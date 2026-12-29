@@ -421,7 +421,7 @@ After the move, `<home>/kanban/coordinator.json` on the old computer names the n
 
 #### Who the board's home trusts
 
-The old computer reaches the new home with plain ssh: `ssh <destination> "hermes kanban coordinator serve"` (also `serve-piped`, `serve-tool` and `serve-reader`), with the request as one JSON line on stdin. After a `serve-piped` line comes the caller's own stdin, which the home reads only if the verb does. The home does not check who sent that line. Whoever can open an ssh session as the board's user on the home, or run a command as that user there, can send one, and has the rights of a shell on the home: every board, every operator verb. So the ssh key for that account is the boundary. Give the route only to a computer whose gateway and dashboard you trust as much as the home's own, and do not put that key on a pool host.
+The old computer reaches the new home with plain ssh: `ssh <destination> "hermes kanban coordinator serve"` (also `serve-piped`, `serve-tool` and `serve-reader`), with the request as one JSON line on stdin. A `serve-piped` call may ask for the caller's own stdin, which the caller reads and sends only when the verb on the home reads it. The home does not check who sent that line. Whoever can open an ssh session as the board's user on the home, or run a command as that user there, can send one, and has the rights of a shell on the home: every board, every operator verb. So the ssh key for that account is the boundary. Give the route only to a computer whose gateway and dashboard you trust as much as the home's own, and do not put that key on a pool host.
 
 What the home takes from the caller's word, because only the caller can know it:
 

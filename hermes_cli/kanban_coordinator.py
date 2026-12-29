@@ -39,7 +39,6 @@ import asyncio
 import base64
 import contextlib
 import errno
-import io
 import itertools
 import json
 import os
@@ -953,80 +952,68 @@ def _carried(args: argparse.Namespace) -> list[dict]:
     return files
 
 
-# The caller's stdin follows the request line of a ``serve-piped`` call, as base64 lines. The home reads them when, and
-# only if, the verb there reads its stdin: which calls do is said by the verb's own code and nowhere else, so a call
-# that is refused, or whose option is text, is answered without waiting for a stdin that never ends.
-_STDIN_END, _STDIN_FAILED = b".", b"!"
-
-
-def _stdin_lines() -> Iterator[bytes]:
-    """This process's stdin as it arrives, then its end or why it cannot be read."""
+# A ``serve-piped`` call may read its caller's stdin. The home asks for it (the call's ``ask`` line on stderr) when the
+# verb there reads its stdin, and only then does the caller read its own. Which calls do is said by the verb's code and
+# nowhere else: one that is refused, or whose option is text, neither waits for a stdin nor takes it from the next command.
+def _own_stdin() -> dict:
+    """This process's stdin to its end, or why it cannot be read."""
     if sys.stdin is None:
-        yield _STDIN_FAILED + kvi.STDIN_CLOSED.encode()
-        return
+        return {"error": [kvi.STDIN_CLOSED]}
     try:
-        while chunk := os.read(sys.stdin.fileno(), 65536):
-            yield base64.b64encode(chunk)
+        return {"b64": base64.b64encode(sys.stdin.buffer.read()).decode()}
     except OSError as exc:
-        yield _STDIN_FAILED + str(exc).encode()
-        return
-    yield _STDIN_END
+        return {"error": list(exc.args)}
 
 
-class _CallersStdin(io.RawIOBase):
-    """On the board's home: the caller's stdin, read from the call's connection as the verb asks for it. One that
+def _callers_stdin(wire: BinaryIO, ask: str) -> str:
+    """On the board's home: the text of the caller's stdin, decoded as this process's own would be. A connection that
     breaks off is an error, never a shorter text."""
-
-    def __init__(self, wire: BinaryIO):
-        self.wire, self.left, self.ended = wire, b"", False
-
-    def readable(self) -> bool:
-        return True
-
-    def readinto(self, buffer: Any) -> int:
-        while not self.left and not self.ended:
-            line = self.wire.readline()
-            if not line.endswith(b"\n"):
-                raise OSError("the connection to the caller ended before its stdin did")
-            line = line[:-1]
-            if line.startswith(_STDIN_FAILED):
-                raise OSError(line[1:].decode())
-            self.ended = line == _STDIN_END
-            self.left = b"" if self.ended else base64.b64decode(line)
-        n = min(len(buffer), len(self.left))
-        buffer[:n], self.left = self.left[:n], self.left[n:]
-        return n
+    print(ask, file=sys.stderr, flush=True)
+    line = wire.readline()
+    if not line.endswith(b"\n"):
+        raise OSError("the connection to the caller ended before its stdin did")
+    answer = json.loads(line)
+    if "error" in answer:
+        raise OSError(*answer["error"])
+    _stdin_holds(base64.b64decode(answer["b64"]))
+    return sys.stdin.read()
 
 
 def _send_piped(pointer: Pointer, payload: dict) -> int:
-    """:func:`_send` of one ``hermes kanban`` call with this process's stdin behind it. The time limit runs from the
-    end of stdin; the call may end before that."""
+    """:func:`_send` of one ``hermes kanban`` call that gets this process's stdin if it asks. The time limit does not
+    run while that stdin is read."""
+    ask = uuid.uuid4().hex
     proc = subprocess.Popen([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator serve-piped"],
-                            stdin=subprocess.PIPE)
-    out = proc.stdin
-    assert out is not None      # PIPE
+                            stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    to_home, said = proc.stdin, proc.stderr
+    assert to_home is not None and said is not None      # PIPE
 
-    def pump() -> None:
-        try:
-            for line in itertools.chain([json.dumps(payload).encode()], _stdin_lines()):
-                out.write(line + b"\n")
-                out.flush()
-        except OSError:
-            pass                # the home has answered without reading further
-        with contextlib.suppress(OSError):
-            out.close()
+    def tell(message: dict) -> threading.Timer:
+        with contextlib.suppress(BrokenPipeError):      # the home is gone: its exit code says so
+            to_home.write(json.dumps(message).encode() + b"\n")
+            to_home.flush()
+        limit = threading.Timer(CALL_S, proc.kill)
+        limit.daemon = True
+        limit.start()
+        return limit
 
-    # A daemon: when the home answers first, this thread is still waiting for a stdin nobody needs.
-    feeding = threading.Thread(target=pump, name="kanban-stdin", daemon=True)
+    limit = tell({**payload, "ask": ask})
     try:
-        feeding.start()
-        while feeding.is_alive() and proc.poll() is None:
-            feeding.join(0.05)
+        for line in said:
+            text, asked, _ = line.decode("utf-8", "replace").partition(ask)
+            if text and sys.stderr is not None:
+                with contextlib.suppress(OSError):
+                    print(text, end="", file=sys.stderr, flush=True)
+            if asked:
+                limit.cancel()
+                limit = tell(_own_stdin())
         return proc.wait(CALL_S)
     except BaseException:
         proc.kill()
         proc.wait()
         raise
+    finally:
+        limit.cancel()
 
 
 def kanban_entry(args: argparse.Namespace) -> int:
@@ -1104,7 +1091,7 @@ def _with_file(argv: list, option: str, token: str, landed: str) -> list:
     return out
 
 
-def _serve(payload: dict, stdin: Optional[io.TextIOBase] = None) -> int:
+def _serve(payload: dict) -> int:
     """On the board's home: run one forwarded ``hermes kanban`` call as the caller made it."""
     _as_caller(payload)
     with tempfile.TemporaryDirectory(prefix="kanban-forwarded-") as tmp:
@@ -1118,24 +1105,27 @@ def _serve(payload: dict, stdin: Optional[io.TextIOBase] = None) -> int:
             landed.write_bytes(base64.b64decode(sent["b64"]))
             here = ("@" if sent["token"].startswith("@") else "") + str(landed)
             argv = _with_file(argv, sent["option"], sent["token"], here)
-        return _serve_argv(argv, payload, stdin)
+        return _serve_argv(argv)
 
 
 def _serve_piped() -> int:
-    """:func:`_serve` with the caller's stdin behind the request line."""
+    """:func:`_serve` of a call whose verb may ask for the caller's stdin."""
     fd = os.dup(0)
     wire = open(fd, "rb")
     payload = json.loads(wire.readline())
-    text = io.TextIOWrapper(io.BufferedReader(_CallersStdin(wire)), encoding=sys.stdin.encoding, errors=sys.stdin.errors)
-    return _serve(payload, text)
+    kvi.stdin_text = partial(_callers_stdin, wire, payload["ask"])
+    return _serve(payload)
 
 
-def _serve_argv(argv: list, payload: dict, stdin: Optional[io.TextIOBase]) -> int:
-    with tempfile.TemporaryFile() as piped:     # no child of the verb gets the connection as its stdin
-        piped.write(base64.b64decode(payload.get("stdin") or ""))
+def _stdin_holds(data: bytes) -> None:
+    with tempfile.TemporaryFile() as piped:
+        piped.write(data)
         piped.seek(0)
         os.dup2(piped.fileno(), 0)
-    sys.stdin = stdin or sys.stdin
+
+
+def _serve_argv(argv: list) -> int:
+    _stdin_holds(b"")       # no child of the verb gets the connection as its stdin
     sys.argv = ["hermes", "kanban", *argv]
     from hermes_cli import main as cli
     return int(cli.main() or 0)

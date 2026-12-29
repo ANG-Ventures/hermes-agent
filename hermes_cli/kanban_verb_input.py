@@ -23,7 +23,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 from hermes_cli import kanban_review_schema as rs
 
@@ -92,6 +92,16 @@ VERB_INPUT = {
 }
 
 
+def _own_stdin_text() -> str:
+    if sys.stdin is None:
+        raise OSError(STDIN_CLOSED)
+    return sys.stdin.read()
+
+
+# On the board's home, for a forwarded call: asks the caller for its stdin.
+stdin_text: Callable[[], str] = _own_stdin_text
+
+
 def read_input(path: str) -> str:
     """The text of the file an option names; ``-`` is stdin. THE one place a kanban verb reads its stdin.
     ``OSError`` when there is nothing to read from (the caller words the refusal)."""
@@ -101,9 +111,7 @@ def read_input(path: str) -> str:
         return Path(path).expanduser().read_text(encoding="utf-8-sig")
     if IN_SLASH.get():
         raise OSError("stdin (-) is not available from /kanban; pass a file")
-    if sys.stdin is None:
-        raise OSError(STDIN_CLOSED)
-    return sys.stdin.read()
+    return stdin_text()
 
 
 def names_stdin(args) -> bool:

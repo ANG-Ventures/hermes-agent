@@ -203,27 +203,28 @@ def test_a_slash_never_reads_the_process_stdin(hosts, monkeypatch, verb):
 SILENT, CLOSED = object(), object()     # a stdin that stays open and never says anything; none at all
 
 
-def _ask(argv: list, stdin, env: dict) -> tuple[int, str]:
-    """The call's exit code and everything it printed. One that waits for a silent stdin fails the test."""
+def _ask(argv: list, stdin, env: dict) -> tuple[int, str, str]:
+    """The call's exit code, stdout and stderr. One that waits for a silent stdin fails the test."""
     command = [sys.executable, "-m", "hermes_cli.main", "kanban", *argv]
     if stdin is CLOSED:
         command = ["/bin/sh", "-c", 'exec "$@" <&-', "sh", *command]
-    with tempfile.TemporaryFile("w+", encoding="utf-8") as out:
-        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT, env=env)
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as out, tempfile.TemporaryFile("w+", encoding="utf-8") as err:
+        proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=env)
         try:
             if isinstance(stdin, str):
                 proc.stdin.write(stdin.encode())
                 proc.stdin.close()
             code = proc.wait(90)
         except subprocess.TimeoutExpired:
-            return -1, f"waited: {argv}"
+            return -1, "", f"waited: {argv}"
         finally:
             proc.kill()
             proc.wait()
             if not proc.stdin.closed:
                 proc.stdin.close()
         out.seek(0)
-        return code, out.read()
+        err.seek(0)
+        return code, out.read(), err.read()
 
 
 def _asked(verb: str, card: str, tmp_path: Path) -> Iterator[tuple[list, object, str]]:
@@ -275,18 +276,48 @@ def test_the_answer_is_the_same_with_the_board_away(hosts, tmp_path, verb):
         asked = [(argv, said, pool.submit(_ask, argv, stdin, here), pool.submit(_ask, argv, stdin, away))
                  for argv, stdin, said in _asked(verb, card, tmp_path)]
         for argv, said, at_home, forwarded in asked:
-            assert at_home.result()[0] >= 0 and said in at_home.result()[1], (argv, at_home.result())
+            assert at_home.result()[0] >= 0 and said in "".join(at_home.result()[1:]), (argv, at_home.result())
             assert forwarded.result() == at_home.result(), argv
 
 
-def test_a_stdin_cut_off_on_the_way_is_not_a_shorter_text(hosts, monkeypatch):
+def _away(hosts) -> tuple[dict, dict, str]:
+    """``(environment with the board here, with it away, a card)``."""
+    a = hosts("a")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    away = dict(os.environ)
     hosts("b")
-    card = _card()
-    for wire, said in ((b"aGFsZg==\n", "ended before its stdin did"), (b"aGFsZg==\n!no\n", "no")):
-        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BufferedReader(kco._CallersStdin(io.BytesIO(wire)))))
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            assert kanban.kanban_command(_parse().parse_args(["comment", card, "--body-file", "-"])) == 2
-        assert said in err.getvalue()
+    return dict(os.environ), away, _card()
+
+
+def _piped(argv: list, env: dict, data: bytes) -> bytes:
+    """What a call leaves of its stdin for the next command of the same pipe."""
+    command = [sys.executable, "-m", "hermes_cli.main", "kanban", *argv]
+    return subprocess.run(["/bin/sh", "-c", '"$@" >/dev/null 2>&1; exec cat', "sh", *command], input=data, env=env,
+                          stdout=subprocess.PIPE, timeout=120, check=False).stdout
+
+
+def test_a_stdin_the_verb_does_not_read_is_left_for_the_next_command(hosts):
+    here, away, card = _away(hosts)
+    for argv in (["comment", card, "--body=-"], ["--board", "nowhere", "comment", card, "--body-file", "-"]):
+        assert [_piped(argv, env, b"keep me\n") for env in (here, away)] == [b"keep me\n"] * 2, argv
+    assert _piped(["comment", card, "--body-file", "-"], away, b"taken") == b""
+
+
+def test_a_forwarded_stdin_is_stored_as_the_same_text(hosts):
+    here, away, card = _away(hosts)
+    for env in (here, away):
+        _piped(["comment", card, "--body-file", "-"], env, "one\r\ntwo\rthree \u00e9".encode())
+    with kbc.connect_closing() as conn:
+        assert [c.body for c in kb.list_comments(conn, card)] == ["one\r\ntwo\rthree \u00e9"] * 2
+
+
+def test_a_stdin_cut_off_on_the_way_is_not_a_shorter_text(hosts):
+    env, _, card = _away(hosts)
+    call = {"argv": ["comment", card, "--body-file", "-"], "env": {}, "files": [], "ask": "ASKED"}
+    for sent, said in (('{"b64": "aGFsZg==', "ended before its stdin did"), ('{"error": ["no"]}\n', "--body-file: no")):
+        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "coordinator", "serve-piped"], env=env,
+                              input=json.dumps(call) + "\n" + sent, capture_output=True, text=True, encoding="utf-8",
+                              timeout=120, check=False)
+        assert done.returncode == 2 and "ASKED\n" in done.stderr and said in done.stderr, done.stderr
     with kbc.connect_closing() as conn:
         assert kb.list_comments(conn, card) == []
