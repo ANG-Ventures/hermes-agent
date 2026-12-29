@@ -146,11 +146,13 @@ def start_refusal() -> str | None:
         return None
     path = Path(pin).expanduser()
     try:
-        _compare(board_id_at(path), expected, path, mode)
+        actual = board_id_at(path)
+        _compare(actual, expected, path, mode)
     except BoardPinMismatch as exc:
         return str(exc)
     except (OSError, sqlite3.Error, kb.KanbanDbNotABoardError):
         return None
     if mode == 'shadow':
-        print(f'kanban: board pin checked at start, expected {expected} (records.board_refs shadow)', file=sys.stderr, flush=True)
+        print(f'kanban: board pin checked at start, expected {expected}, file holds {actual} (records.board_refs shadow)',
+              file=sys.stderr, flush=True)
     return None

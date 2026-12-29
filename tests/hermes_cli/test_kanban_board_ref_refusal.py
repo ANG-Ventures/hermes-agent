@@ -1,4 +1,5 @@
 """What follows a worker refused by the board pin check: the card, the respawn bound and the waits."""
+import contextlib
 import os
 import shutil
 import sqlite3
@@ -32,48 +33,61 @@ def board_home(tmp_path, monkeypatch):
     return tmp_path
 
 
-def _replace_board(root):
-    """Put another board at the default board's path, as a wrong restore does. Open connections keep the old file."""
+@contextlib.contextmanager
+def _replaced_board(root):
+    """Another board at the default board's path, as a wrong restore leaves it; the board's own file is put back after."""
     path, other = kb.kanban_db_path(board="default"), kb.kanban_db_path(board="other")
-    with sqlite3.connect(other) as conn:
+    with contextlib.closing(sqlite3.connect(other)) as conn:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    conn.close()
-    for suffix in ("", "-wal", "-shm"):
-        if Path(f"{path}{suffix}").exists():
-            os.rename(f"{path}{suffix}", root / f"claimed.db{suffix}")
+    files = [(Path(f"{path}{suffix}"), root / f"claimed.db{suffix}") for suffix in ("", "-wal", "-shm")]
+    for here, aside in files:
+        if here.exists():
+            here.rename(aside)
     shutil.copy(other, path)
+    yield
+    for here, aside in files:
+        here.unlink(missing_ok=True)
+        if aside.exists():
+            aside.rename(here)
 
 
 @pytest.mark.slow_test(150, reason="starts the real worker twice")
 @pytest.mark.platforms("posix")
 def test_a_refused_worker_releases_its_card_and_the_breaker_bounds_the_respawns(board_home, monkeypatch):
+    """Each tick opens and closes its own connection, as the gateway and the daemon do. While the wrong file is at the
+    path a tick can neither read nor write the claimed card, so its release waits for the card's own file."""
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
     monkeypatch.setattr(kb, "_worker_processes", {})
     with kb.connect_closing(board="default") as conn:
         card = kb.create_task(conn, title="x", assignee="coder")
 
-        def tick():
+    def tick():
+        with kb.connect_closing(board="default") as conn:
             return kbd.dispatch_once(conn, board="default", failure_limit=2, reconcile_orphans=False)
 
-        def worker_ends():
-            proc = list(kb._worker_processes.values())[-1]
+    def refused_run():
+        proc = list(kb._worker_processes.values())[-1]
+        with _replaced_board(board_home):
             try:
                 assert proc.wait(50) == 1, "the refused worker went on without a board"
             finally:
                 proc.kill()
+            away = tick()
+            assert not away.spawned and not away.crashed
 
-        assert [s[0] for s in tick().spawned] == [card]
-        _replace_board(board_home)
-        worker_ends()
-        second = tick()     # books the death and, the card being ready again, starts it once more
-        assert second.crashed == [card] and [s[0] for s in second.spawned] == [card]
-        worker_ends()
-        third = tick()
-        assert third.auto_blocked == [card] and not third.spawned
-        assert not tick().spawned
+    assert [s[0] for s in tick().spawned] == [card]
+    refused_run()
+    second = tick()     # books the death and, the card being ready again, starts it once more
+    assert second.crashed == [card] and [s[0] for s in second.spawned] == [card]
+    refused_run()
+    kb._recent_worker_exits.clear()     # a dispatcher restarted meanwhile has only the run log
+    third = tick()
+    assert third.auto_blocked == [card] and not third.spawned
+    assert not tick().spawned
+    with kb.connect_closing(board="default") as conn:
         task = kb.get_task(conn, card)
-        assert (task.status, task.claim_lock) == ("blocked", None)
         errors = [r["error"] for r in conn.execute("SELECT error FROM task_runs ORDER BY id")]
+    assert (task.status, task.claim_lock) == ("blocked", None)
     for error in (*errors, task.last_failure_error):
         assert "kanban: worker expected board brd_" in error and "holds brd_" in error
     assert len(errors) == 2
