@@ -121,3 +121,51 @@ def test_new_wait_during_lookup(board):
     gate.reevaluate_pr_gates(c, query_fn=query)
     assert kb.get_task(c, tid).status == 'blocked'
     assert any(w.kind == 'unknown' for w in waits.open_waits(c, tid))
+
+
+@pytest.mark.parametrize('suffix, expected', [
+    ('Do not auto-unblock; Apollo owns the unblock.', ('pr_merged', 'operator')),
+    ('Do not resume until this fix is deployed to ~/.hermes/runtime/hermes-agent.', ('pr_deployed', 'auto')),
+    ('unblock_when:', ('unknown', 'operator')),
+])
+@pytest.mark.parametrize('backfill', [False, True])
+def test_legacy_constraints(board, suffix, expected, backfill):
+    c, home = board
+    if backfill:
+        rec.switch(home, waits='off')
+    tid = kb.create_task(c, title='legacy park')
+    reason = 'unblock_when: pr_merged:ANG-Ventures/hermes-agent#1\n' + suffix
+    assert kb.block_task(c, tid, kind='needs_input', reason=reason)
+    if backfill:
+        rec.switch(home, waits='on')
+        waits.reconcile(c)
+    tick(c)
+    assert kb.get_task(c, tid).status == 'blocked'
+    assert [(w.kind, w.release_by) for w in waits.open_waits(c, tid)] == [expected]
+
+
+def test_edit_before_recompute(board):
+    c, _ = board
+    tid = kb.create_task(c, title='edit', body='unblock_when: pr_merged:o/r#1')
+    assert kb.block_task(c, tid, kind='needs_input', reason='pending')
+    assert kb.edit_task(c, tid, body='unblock_when: pr_merged:o/r#2')
+    tick(c, lambda r, n: merged(r, n) if n == 1 else {'state': 'OPEN'})
+    assert kb.get_task(c, tid).status == 'blocked'
+    assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#2']
+
+
+def test_missing_sibling_still_settles_merge(board):
+    c, _ = board
+    tid = block(c, 'unblock_when: pr_merged:o/r#1\nunblock_when: pr_merged:o/r#2')
+    tick(c, lambda r, n: merged(r, n) if n == 1 else None)
+    assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#2']
+
+
+def test_deploy_rollback_before_last_merge(board):
+    c, _ = board
+    tid = block(c, 'unblock_when: pr_deployed:ANG-Ventures/hermes-agent#1\nunblock_when: pr_merged:o/r#2')
+    tick(c, lambda r, n: merged(r, n) if n == 1 else {'state': 'OPEN'}, live=True)
+    gate.clear_cache()
+    tick(c, live=False)
+    assert kb.get_task(c, tid).status == 'blocked'
+    assert tick(c, live=True)[0].action == 'unblocked'

@@ -197,10 +197,10 @@ def _specs(kind, data, body, at):
     return _text_specs(at, data.get('reason'), body) or _UNKNOWN
 
 
-def _text_specs(at, *texts):
-    from hermes_cli.kanban_pr_gate import _gate_ref_text
+def _text_specs(at, reason, body=None):
+    from hermes_cli.kanban_pr_gate import _deploy_checks, _gate_ref_text, PrRef
 
-    for text in texts:
+    for text in (reason, body):
         matches = []
         for line in (text or '').splitlines():
             # Accept the gate's Markdown and inline forms, not PRs in unmarked prose.
@@ -208,9 +208,15 @@ def _text_specs(at, *texts):
                 continue
             ref = _gate_ref_text(line)
             if ref and _PR_RE.fullmatch(ref):
-                matches.append('pr_merged:' + ref)
+                repo, number = ref.rsplit('#', 1)
+                checks = _deploy_checks([PrRef(repo.lower(), int(number))], reason=reason, body=body)
+                matches.append(('pr_deployed:' if checks else 'pr_merged:') + ref)
             else:
-                matches.extend(_LINE.findall(line))
+                declared = _LINE.findall(line)
+                if ref is None and not declared:
+                    # A bare or malformed replacement must not revive an earlier PR.
+                    return _UNKNOWN
+                matches.extend(declared)
         if matches:
             out = []
             for spec in matches:
@@ -222,11 +228,17 @@ def _text_specs(at, *texts):
     return []
 
 
+def _operator_hold(name, data):
+    from hermes_cli.kanban_pr_gate import owner_holds_unblock
+
+    return name in _OPERATOR or (name in ('pr_merged', 'pr_deployed') and owner_holds_unblock(data.get('reason')))
+
+
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
         open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
                   reason=data.get('reason'), resume_status=data.get('source_status'),
-                  release_by='operator' if name in _OPERATOR else 'auto',
+                  release_by='operator' if _operator_hold(name, data) else 'auto',
                   source=source, event_id=event_id, run_id=run_id)
 
 
@@ -281,6 +293,10 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         status = status or row[0]
     if status not in PARKED:
         close_waits(conn, task_id, scope='park', state='released')
+    elif kind == 'edited' and 'body' in data.get('fields', ()):
+        # The dispatcher evaluates PR gates before its periodic repair pass.
+        if any(w.kind in ('pr_merged', 'pr_deployed') for w in open_waits(conn, task_id, scope='park')):
+            reconcile(conn, [task_id])
     elif kind in OPENERS:
         at = conn.execute('SELECT created_at FROM task_events WHERE id=?', (event_id,)).fetchone()[0]
         if kind == 'blocked' and data.get('auto'):
@@ -329,7 +345,7 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
-    for wid, name, origin, opened, state, target, due, writer, closer in waits:
+    for wid, name, origin, opened, state, target, due, writer, closer, release_by in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
@@ -337,6 +353,9 @@ def _repair(conn, task_id, status, body, waits, *, apply):
                 missing.discard((name, target, due))
         elif stale or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
                        and (name, target, due) not in specs):
+            replace.append(wid)
+        elif release_by == 'auto' and origin is not None and _operator_hold(name, data):
+            # Upgrade automatic rows projected before owner reservations were recorded.
             replace.append(wid)
         elif not known:
             missing.clear()
@@ -365,7 +384,7 @@ def reconcile(conn, candidates=None, *, apply=True):
     # Only open waits are indexed. Group history once rather than scan it for each card.
     by_card = {}
     for tid, *wait in conn.execute(
-            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by "
+            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by,w.release_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
@@ -425,19 +444,10 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
     names = tuple(dict.fromkeys(map(str, refs.values())))
     entries = {ref: resolver.resolve(ref) for ref in dict.fromkeys(refs.values())}
     missing = [ref for ref, entry in entries.items() if entry is None]
-    if missing:
-        if resolver.budget_exhausted:
-            return gate.GateOutcome(tid, 'budget_exhausted', names, 'lookup budget spent this tick; deferred')
-        for ref in missing:
-            if apply and ref not in warned:
-                gate._log.warning('kanban PR-gate: could not resolve PR state for %s (%s); taking no action', tid, ref)
-                warned.add(ref)
-        return gate.GateOutcome(tid, 'lookup_failed', names, 'PR state lookup failed')
-
     satisfied, pending = [], []
     for row in rows:
         ref = refs.get(row.id)
-        if not ref or entries[ref].state != 'MERGED':
+        if not entries.get(ref) or entries[ref].state != 'MERGED':
             continue
         entry = entries[ref]
         if row.kind == 'pr_deployed':
@@ -455,12 +465,23 @@ def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, wa
             return gate.GateOutcome(tid, 'unblocked', names, detail)
         with pr_release(conn, tid, rows):
             return gate._apply_satisfied(conn, tid, names, detail)
+    # A merge is permanent. A deploy can roll back before the last sibling clears.
+    satisfied = [row.id for row in rows if row.id in satisfied and row.kind == 'pr_merged']
     if satisfied and apply:
         from hermes_cli import kanban_db as kb
 
         with kb.write_txn(conn):
             if open_waits(conn, tid) == rows and kb._task_status(conn, tid) == 'blocked':
                 close_waits(conn, tid, ids=satisfied, state='satisfied', closed_by='pr_gate')
+    if missing:
+        if resolver.budget_exhausted:
+            return gate.GateOutcome(tid, 'budget_exhausted', names, 'lookup budget spent this tick; deferred')
+        for ref in missing:
+            if apply and ref not in warned:
+                gate._log.warning('kanban PR-gate: could not resolve PR state for %s (%s); taking no action', tid, ref)
+                warned.add(ref)
+        return gate.GateOutcome(tid, 'lookup_failed', names, 'PR state lookup failed')
+
     return _wait_hold(conn, tid, names, entries, pending, apply)
 
 
