@@ -58,6 +58,9 @@ def _change(provider, client, tool, args):
     except hs.NotApplied as e:
         return single._no(str(e))
     except Exception as e:
+        http = getattr(e, "http", None) or getattr(e.__cause__, "http", None)
+        if http is not None and http.code in (401, 403, 503) and (why := single._refusal(client, http, "")):
+            return single._no(why)
         if isinstance(e, hs.LookupFailed):   # counts like a failed inspection; a lookup that works closes nothing
             provider._record_failure()
         logging.getLogger(__name__).exception("Cannot resolve the memory selection")
@@ -203,7 +206,6 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
         results.append(row)
         error = _record(row, result, count)
         if error == single.OFF:   # about the store, not about this id
-            reply["error"] = error
             continue
         if error:
             reply["error"] = f"Stopped at {mid}: {error}. Earlier changes stand; see results."
@@ -211,6 +213,10 @@ def run(provider, client, tool, args, ids, versions, until, *, linked=None, forc
             results.extend({"id": i, "outcome": "skipped"} for i in ids[index + 1:])
             break
         reply[count] += int(row["outcome"] == count)
+    if "error" not in reply and (off := sum(r["outcome"] == "restore_off" for r in results)):
+        reply["error"] = single.OFF if not reply[count] else (
+            f"{off} of {len(results)} not restored: restore is switched off at the store now, an operator has to switch it on. "
+            "What was restored before stands; see results.")
     if count == "forgotten":
         if n := sum(r["outcome"] == "not_live" for r in results):
             reply.update(not_live=n, note="not_live: no live fact to forget; it was hidden before, forgotten or replaced, "
