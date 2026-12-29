@@ -116,6 +116,11 @@ def _snapshot_watermark(conn: sqlite3.Connection) -> float:
     return newest
 
 
+def _event_payload(kind: str, payload: dict) -> dict:
+    # Even with stamping off, later backfill must recognize copied evidence.
+    return {**payload, "replayed": True} if kind == "commented" else payload
+
+
 def replay_into(
     board: Optional[str],
     snapshot: Path,
@@ -293,9 +298,7 @@ def replay_into(
                 continue
             import json as _json
 
-            if kind == "commented":
-                # Even with stamping off, later backfill must recognize copied evidence.
-                payload = {**payload, "replayed": True}
+            payload = _event_payload(kind, payload)
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
             run_id = record.get("run_id")
             if kind in ("placement", "allocation") and run_id is not None:
