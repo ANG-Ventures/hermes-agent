@@ -499,10 +499,9 @@ class StatusMove:
 
 class _CheckpointReadback(dict):
     """Local-only proof alongside normal matching fields, not part of the wire payload."""
-
-    def __init__(self, payload, record, state=None, updated_at=""):
+    def __init__(self, payload, record, state=None, updated_at="", native=None):
         super().__init__(payload)
-        self.checkpoint_record, self.checkpoint_state, self.updated_at = record, state, updated_at
+        self.checkpoint_record, self.checkpoint_state, self.updated_at, self.native = record, state, updated_at, native
 
 
 class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgrade, PartWire, RestoreArchived, DriftRead,
@@ -1804,7 +1803,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             "body": self._unwire(key, local, "body", body)}}
         proof = self._checkpoint_card(issue, key)
         state = ["record", key, card.get("status"), card.get("priority")] if proof and self.as_of else None
-        return _CheckpointReadback(payload, proof, state, issue.get("updatedAt") or "")
+        return _CheckpointReadback(payload, proof, state, issue.get("updatedAt") or "",
+                                   issue if native or self._native_issue(key) else None)   # a person's own, as it is
 
     def _checkpoint_card(self, issue, key):
         # A normal confirmation can compare only live text. For a checkpoint
