@@ -532,7 +532,7 @@ For bot-token platforms (Telegram, Discord, Slack, Signal, SMS, WhatsApp-CloudAP
 | Option | Description |
 |--------|-------------|
 | `-t`, `--to <TARGET>` | Delivery target. Formats: `platform` (uses home channel), `platform:chat_id`, `platform:chat_id:thread_id`, or `platform:#channel-name`. Examples: `telegram`, `telegram:-1001234567890`, `discord:#ops`, `slack:C0123ABCD`, `signal:+15551234567`. |
-| `-f`, `--file <PATH>` | Read the message body from `PATH` (text files only — logs, reports, markdown). Pass `-` to force reading from stdin. To send an image or other binary file, use `MEDIA:<path>` (see below). |
+| `-f`, `--file <PATH>` | Read the message body from `PATH` (text files only — logs, reports, markdown). It replaces the `message` argument; giving both is a usage error. Pass `-` to force reading from stdin. To send an image or other binary file, use `MEDIA:<path>` (see below). |
 | `-s`, `--subject <LINE>` | Prepend a subject/header line before the message body. |
 | `--mention <PHONE_OR_JID>` | WhatsApp only: add a native participant mention. Repeat for several people; bare phone numbers are normalized to JIDs. Put each matching `@<number>` near the start of the message text, e.g. `hermes send --to whatsapp:GROUP@g.us --mention 15551234567 "@15551234567 hello"`. |
 | `-l`, `--list [platform]` | List configured targets across all platforms (or only the given platform). |
@@ -549,7 +549,10 @@ If neither a positional `message` argument nor `--file` is provided, `hermes sen
 hermes send --to telegram "MEDIA:~/.hermes/cache/scratch/screenshot.png"
 hermes send --to telegram "Build chart for today MEDIA:~/.hermes/cache/scratch/chart.png"   # with caption
 hermes send --to discord:#ops "MEDIA:~/.hermes/cache/scratch/report.pdf"
+hermes send --to telegram "MEDIA:./chart.png"                             # relative to the current directory
 ```
+
+If an attachment cannot be sent (the file is missing or not allowed, the path is a URL, or the platform's sends are text only, like SMS and email), the command sends nothing, names the file on stderr and exits `1`. If the platform refuses the upload after the text went out, it also exits `1`. To write about a `MEDIA:` tag without sending a file, put the tag in backticks.
 
 By default, image files are sent as photos (platforms like Telegram recompress these). Add `[[as_document]]` to the message to deliver them as uncompressed file attachments instead:
 
