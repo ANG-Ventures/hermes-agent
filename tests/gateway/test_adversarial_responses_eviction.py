@@ -76,7 +76,7 @@ async def test_failed_terminal_retry_after_eviction_keeps_envelope(api, owner):
 
 
 @pytest.mark.asyncio
-async def test_retired_terminal_retry_after_eviction_keeps_compact_outcome(api, owner):
+async def test_retired_terminal_retry_after_eviction_is_refused_without_the_answer(api, owner):
     calls = []
     async def handle(event):
         from gateway.session_results import execution_result
@@ -92,7 +92,6 @@ async def test_retired_terminal_retry_after_eviction_keeps_compact_outcome(api, 
     headers = {'Idempotency-Key': 'retired-eviction'}
     async with TestClient(TestServer(app)) as client:
         response = await client.post('/v1/responses', json={'input': 'work'}, headers=headers)
-        original = await response.json()
         sid = response.headers['X-Hermes-Session-Id']
         removed = owner.persistence.sessions.delete(sid, media_root=str(native_inputs_root()))
         after_sessions_removed(owner.persistence, owner.persistence.scope.profile_dir, removed, reason='delete',
@@ -102,14 +101,9 @@ async def test_retired_terminal_retry_after_eviction_keeps_compact_outcome(api, 
         store._max_size = 1
         store.put('unrelated', {'response': {}})
         repeated = await client.post('/v1/responses', json={'input': 'work', 'stream': True}, headers=headers)
-        assert repeated.status == 200
-        frames = [json.loads(line[6:]) for line in (await repeated.text()).splitlines() if line.startswith('data: ')]
-        value = frames[-1]['response']
-        assert all('output_index' not in frame for frame in frames)
+        text = await repeated.text()
     assert calls == ['work']
-    assert value['id'] == original['id'] and value['status'] == original['status']
-    assert 'deleted-sentinel' not in str(value)
-    assert value['output'][-1]['content'][0]['text'] == 'answer'
+    assert 'session_deleted' in text and 'deleted-sentinel' not in text and 'answer' not in text, text
 
 
 @pytest.mark.asyncio

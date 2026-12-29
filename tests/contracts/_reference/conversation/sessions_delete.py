@@ -19,6 +19,7 @@ from persistence.conversation.messages import TranscriptRead, TranscriptView
 from persistence.conversation.sessions import (
     END_REASON_COMPRESSION,
     PROVIDER_OUTAGE_PREFIX,
+    SESSION_TEXT_PREFIXES,
     RETAG_GATE_PREFIX,
     RETAG_SOURCE_FROM,
     RETAG_SOURCE_TO,
@@ -99,7 +100,7 @@ class SessionDeleteMixin:
     @staticmethod
     def _retire_staged(staged_scope: dict[str, Any], staged_authority: dict[str, Any], doomed: Sequence[str], media_root: Optional[str]) -> None:
         """Record the spillover archives their rows name, remove the rows, drop their routing entries, retire their admissions' media under ``media_root``, clear their queue holds and publish their permanent retirement markers on one staged view (published as one atomic swap)."""
-        from ..authority.admissions import _identity_key, _terminal_key
+        from ..authority.admissions import _identity_key, _result_key, _terminal_key
         from ..authority.admissions_rows import QUEUE_HOLD_PREFIX
 
         sessions: dict[str, dict[str, Any]] = staged_scope.get("sessions", {})
@@ -113,6 +114,7 @@ class SessionDeleteMixin:
             _retire_media(meta, row, media_root)
             row["payload"] = {}
             row["lineage"] = []
+            meta.pop(_result_key(admission_id), None)
             meta[_terminal_key(admission_id)] = row
             meta[_identity_key(row["principal_id"], row["target_session_id"], row["request_id"])] = admission_id
             del admissions[admission_id]
@@ -146,6 +148,8 @@ class SessionDeleteMixin:
         # The chat's provider-outage records (one per route) leave with it, as SQLite's ``retire_routes`` drops them.
         state_meta = staged_scope.get("state_meta", {})
         for sid in doomed:
+            for text_prefix in SESSION_TEXT_PREFIXES:
+                state_meta.pop(text_prefix + sid, None)
             prefix = f"{PROVIDER_OUTAGE_PREFIX}{sid}:"
             for key in [k for k in state_meta if k.startswith(prefix) and ":" not in k[len(prefix):]]:
                 del state_meta[key]
