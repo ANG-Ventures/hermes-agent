@@ -47,6 +47,8 @@ from contextlib import contextmanager, suppress
 import copy
 import json
 import os
+import re
+import sys
 import threading
 import time
 import uuid
@@ -61,6 +63,7 @@ LATEST_FILENAME = "latest.json"
 LATEST_UPDATE_FILENAME = "latest-update.json"
 LOCK_FILENAME = ".pm-write.lock"
 _LOCK_HELD = threading.local()
+_COMMAND_WORD = re.compile(r"[a-z][a-z-]{0,30}")
 
 # Scoped current receipt — per-context (threads get their own via
 # context isolation), same pattern as agent/context_compressor's pin.
@@ -85,17 +88,44 @@ _worker_update: contextvars.ContextVar[tuple[Optional[str]] | None] = contextvar
 _last_completed: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
     "pm_last_completed", default=None
 )
+_worker_caller: contextvars.ContextVar[Optional[dict[str, Any]]] = contextvars.ContextVar(
+    "pm_worker_caller", default=None
+)
+
+
+def current_caller() -> dict[str, Any]:
+    """The process that asked for this operation: the one the PM worker serves, else this one."""
+    return _worker_caller.get() or {"argv": _argv_shape(sys.argv), "pid": os.getpid(), "parent_pid": os.getppid()}
+
+
+def _argv_shape(argv: Sequence[str]) -> list[str]:
+    """The program and, for the ``hermes`` CLI, its command; ``...`` stands for every other argument.
+
+    Any other argument can be a prompt or a credential, and a receipt stays on disk. So the command
+    is read only right after the program or an exact profile flag: after any other option a word may
+    be that option's value. No CLI parser here: the image's tool stage runs PM without it.
+    """
+    args = list(argv[1:])
+    shape = list(argv[:1])
+    program = Path(shape[0]) if shape else Path()
+    if program.stem == "hermes" or program.parts[-2:] == ("hermes_cli", "main.py"):
+        at = 2 if args[:1] in (["-p"], ["--profile"]) else 1 if args and args[0].startswith("--profile=") else 0
+        if at < len(args) and _COMMAND_WORD.fullmatch(args[at]):
+            shape.append(args[at])
+    return [*shape, "..."] if len(args) >= len(shape) else shape
 
 
 @contextmanager
-def worker_context(update_id: Optional[str]):
-    """Carry correlation across the worker seam without consulting disk state."""
+def worker_context(update_id: Optional[str], caller: Optional[dict[str, Any]] = None):
+    """Carry correlation and the calling process across the worker seam without consulting disk state."""
     token = _worker_update.set((update_id,))
+    called_by = _worker_caller.set(caller)
     completed = _last_completed.set(None)
     try:
         yield
     finally:
         _last_completed.reset(completed)
+        _worker_caller.reset(called_by)
         _worker_update.reset(token)
 
 
@@ -156,6 +186,7 @@ def begin(kind: str) -> contextvars.Token:
             "schema": 1,
             "kind": kind,
             "update_id": _ambient_update_id(),
+            "caller": current_caller(),
             "started_at": _utc_now_iso(),
             "steps": [],
             "venv_rebuild": None,

@@ -263,3 +263,34 @@ def test_the_cached_archive_equals_a_parse_of_the_file(tmp_path):
             got.clear()
     state.archive_path.write_bytes(first.encode() + b"\n\xff\xfe\n")  # not UTF-8: read as empty, as before
     assert state._read_archive() == {}
+
+
+def test_no_reader_hands_out_or_changes_a_cached_archive_record(tmp_path, monkeypatch):
+    """t_4060d18a: the read-only calls use the cached records without copying all of them first."""
+    from gateway import kanban_wake_queue as wq
+
+    monkeypatch.setattr(ah, "state_path", lambda: tmp_path / ah.STATE_FILENAME)
+    state = ah.BoomerangWakeState()
+    state.path.write_text(json.dumps({"claims": {}, "retries": {"t_00000001": 2}, "restart_spent": {},
+                                      "blocked_spent": {}}))
+    records = [{"key": _key(i), "task_id": f"t_{i:08x}", "state": T, "outcome": "surface"} for i in (1, 2)]
+    records[1]["assessed_card_text"] = ["title", "body"]  # an old record: a read gives its digest instead
+    state.archive_path.write_text("".join(json.dumps(r) + "\n" for r in records))
+
+    read_archive = ah.BoomerangWakeState._read_archive
+
+    def shared_only(self, *, shared=False):
+        assert shared, "a read-only call copied the whole archive"
+        return read_archive(self, shared=shared)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ah.BoomerangWakeState, "_read_archive", shared_only)
+        for _ in range(2):
+            assert state.retries("t_00000001") == 2
+            assert wq.claim_outcomes("default", "t_00000001", [1001]) == {1001: "surface"}
+            assert state.has_claim(_key(1)) and state.restart_spent("t_00000001") == state.blocked_spent("t_00000001") == 0
+            assert "assessed_card_digest" in state.get_claim(_key(2))
+            for got in (state.get_claim(_key(1)), state.claims()[_key(1)]):
+                assert got["outcome"] == "surface"
+                got["outcome"] = "changed by a caller"
+    assert jsonl.read_keyed_jsonl(state.archive_path, "key") == {r["key"]: r for r in records}

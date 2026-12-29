@@ -1245,12 +1245,13 @@ def test_parent_route_re_resolves_a_raw_named_custom_provider(monkeypatch):
 
 def test_no_working_file_lock_keeps_the_unit_in_process(eligible, monkeypatch):
     """7bf4070bc0f0: flock unsupported (ENOLCK) in the lock directory -> the unit stays in-process."""
+    import errno
     import fcntl
 
     real = fcntl.flock
 
     def no_lock(fd, op):
-        raise OSError(37, "No locks available")
+        raise OSError(errno.ENOLCK, "No locks available")  # 37 on Linux, 77 on macOS
 
     monkeypatch.setattr(fcntl, "flock", no_lock)
     assert akb.ineligible_reason(**eligible) == "no_file_locks"

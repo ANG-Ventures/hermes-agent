@@ -991,7 +991,7 @@ def test_create_operator_default_assignee_untouched(worker_env, monkeypatch):
     """Operator/CLI creates (no worker marker) may still assign 'default'."""
     from hermes_cli import kanban_worker_policy as kwp
     _pin_kanban_cfg(monkeypatch, {"default_assignee": "daedalus"})
-    monkeypatch.delenv(kwp.WORKER_ENV_MARKER, raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     from tools import kanban_tools as kt
     d = json.loads(kt._handle_create({"board": "default", "title": "mine", "assignee": "default"}))
     assert d["ok"] is True

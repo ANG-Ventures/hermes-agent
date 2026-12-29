@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+import json
 import re
 import socket
 import time
@@ -24,6 +25,7 @@ from agent.i18n import t
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.wake import session_owned_by_profile
+from hermes_cli.kanban_db_busy_cap import busy_wait_capped
 
 
 def _kbc():
@@ -373,6 +375,14 @@ def unwritten_settles(runner: Any) -> set:
     return runner._kanban_unwritten_settles
 
 
+def slow_settles(runner: Any) -> set:
+    """Those of :func:`unwritten_settles` whose retry let the home run into its time limit. The next ticks retry them
+    after the others, which then do not wait behind them."""
+    if not hasattr(runner, "_kanban_slow_settles"):
+        runner._kanban_slow_settles = set()
+    return runner._kanban_slow_settles
+
+
 def _board_slugs_once(kb: Any):
     """Each live board's slug, once per database file: several slugs map to one DB when HERMES_KANBAN_DB pins the
     board path. Call under ``_pin_first()``: on a dispatcher-pinned box each enumerated slug must map to the pinned
@@ -392,6 +402,34 @@ def _board_slugs_once(kb: Any):
         yield slug
 
 
+class _HomeQuiet:
+    """Per board: since when the board's home has let a subscription write to it run into its time limit in this
+    tick. The writes to that board after it (one cursor write per delivery) and the owner-wake scan would each wait
+    that limit in turn, minutes in which the loop delivers nothing; they fail at once instead, as they would after
+    the wait, and are made up like any call that failed. A write to another board is still sent: one board's
+    timeout stops no other board's write. The next tick asks again, and so does any call after one time limit has
+    passed. Only a write trips it: the facts before them read GitHub on the home and may be slow on a home that
+    takes writes."""
+    since: dict = {}
+
+
+def _ask_home(reader: str, pointer: Any, **kwargs: Any) -> Any:
+    """``kanban_coordinator.at_home`` for a subscription write (``board`` in ``kwargs``) or the owner-wake scan, which
+    reads every board (see :class:`_HomeQuiet`)."""
+    from hermes_cli import kanban_coordinator as kco
+    since = max((at for board, at in _HomeQuiet.since.items() if "board" not in kwargs or board == kwargs["board"]),
+                default=None)
+    if since is not None and time.monotonic() - since < kco.NOTIFY_S:
+        raise kco.HomeUnanswered(f"{pointer.line()}; it did not answer {time.monotonic() - since:.0f} s "
+                                 f"ago in this tick, so {reader} was not sent")
+    try:
+        return kco.at_home(reader, pointer, **kwargs)
+    except kco.HomeUnanswered:
+        if "board" in kwargs:
+            _HomeQuiet.since[kwargs["board"]] = time.monotonic()
+        raise
+
+
 def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
     """``kanban_db_notify.<op>`` for one subscription on its board, on the computer that has the board. A cursor write
     ends the claim ``sub`` was claimed with (its ``open_claim``) and no other."""
@@ -405,11 +443,14 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
         extra.setdefault("made", sub["made"] or "")       # the row the caller read, not one made since under its key
     pointer = kco.away()
     if pointer is not None:
-        return kco.at_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)
+        return _ask_home("notify-sub-op", pointer, board=board, op=op, sub=_sub_key(sub), **extra)
     # Cursor writes are machine flow: the sub's board slug must resolve through the env pin on a
     # dispatcher-pinned box (same as the notifier tick), or advance/rewind land on a per-slug DB the
     # notifier never reads and cursors silently reset.
-    with _pin_first():
+    # Asked by a gateway elsewhere (this process answers a forwarded call): the wait for the board's lock ends
+    # before the asker's does, so a held board is an answer ("locked"), not a silence.
+    lock_wait = busy_wait_capped(_HOME_LOCK_WAIT_MS) if kco._served else contextlib.nullcontext()
+    with _pin_first(), lock_wait:
         conn = None
         try:
             conn = _kbc().connect(board=board)
@@ -513,24 +554,22 @@ def _has_news(conn: Any, sub: dict) -> bool:
 # The asker stops waiting at ``kanban_coordinator.NOTIFY_S``, and an answer that comes later is lost with every board's
 # part in it. The board's own limit is 120 s, and writes on the live board have waited 94 s.
 _HOME_LOCK_WAIT_MS = 5_000
+# What one notifier call on the board's home may wait for locks over all its boards. Half of what the asker waits:
+# the rest is for ssh, the start of the process that answers, and the reads.
+_HOME_CALL_S = 60.0
+_HOME_MIN_WAIT_MS = 50
 
 
-class _HomeBoards:
-    """The boards one notifier call opens on the board's home, and the one place a board's failure stops. ANY failure
-    of one board (it will not open, it is corrupt, another writer holds it past the lock wait, a row does not decode)
-    costs that board's notices in this call; the answer for the other boards is still sent. Not ``KanbanBoardAway``:
-    a home that gave the board on answers nothing, and the asker counts that as silence."""
+class BoardsLeftOut:
+    """The one place a board's failure stops in an answer the board's home builds for a gateway elsewhere (the
+    notifier's, the owner-wake scan's). ANY failure of one board inside :meth:`only` (it will not open, it is
+    corrupt, another writer holds it past the lock wait, a row does not decode, a value cannot be sent, a card
+    cannot be read) costs that board's part of the answer; the other boards' part is still sent, and the answer names
+    the board in ``left_out`` so the asking gateway can say so. Not ``KanbanBoardAway``: a home that gave the board
+    on answers nothing, and the asker counts that as silence."""
 
-    def __init__(self, stack: contextlib.ExitStack) -> None:
-        self._stack, self._conns, self.failed = stack, {}, set()
-
-    def open(self, slug: str) -> Any:
-        if slug not in self._conns:
-            conn = self._stack.enter_context(contextlib.closing(_kbc().connect(board=slug)))
-            wait_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            conn.execute(f"PRAGMA busy_timeout={min(wait_ms, _HOME_LOCK_WAIT_MS)}")
-            self._conns[slug] = conn
-        return self._conns[slug]
+    def __init__(self) -> None:
+        self.left_out: dict = {}
 
     @contextlib.contextmanager
     def only(self, slug: str):
@@ -540,50 +579,83 @@ class _HomeBoards:
         except KanbanBoardAway:
             raise
         except Exception as exc:  # health: allow BLE001 -- any failure of one board costs that board only
-            self.failed.add(slug)
+            self.left_out.setdefault(slug, f"{type(exc).__name__}: {exc}"[:300])
             logger.warning("kanban notifier: board %s left out of this answer, the next tick asks again: %s", slug, exc)
 
 
-def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> list[dict]:
-    """On the board's home: the subscriptions of ``profiles`` that have unseen events (``news``) or a claim nobody
-    settled, as ``{board, sub, news}``. Nothing is claimed: the asking gateway first drops those it has no adapter for.
-    ``gc_days`` runs the stale-sub sweep."""
+class _HomeBoards(BoardsLeftOut):
+    """The boards one notifier call opens on the board's home. The call has one time budget for locks
+    (``_HOME_CALL_S``), split over the boards not opened yet: each board's wait is set before it is opened, so its
+    open and first-open checks keep to it too."""
+
+    def __init__(self, stack: contextlib.ExitStack, slugs: list) -> None:
+        super().__init__()
+        self._stack, self._conns = stack, {}
+        self._unopened = set(slugs)
+        self._deadline = time.monotonic() + _HOME_CALL_S
+
+    def open(self, slug: str) -> Any:
+        if slug not in self._conns:
+            share_ms = (self._deadline - time.monotonic()) * 1000 / max(1, len(self._unopened))
+            self._unopened.discard(slug)
+            kbc = _kbc()
+            # Never under _HOME_MIN_WAIT_MS: with the time used up a board nobody holds is still answered.
+            wait_ms = max(_HOME_MIN_WAIT_MS, share_ms / (kbc._BUSY_MAX_RETRIES + 1))
+            with busy_wait_capped(min(_HOME_LOCK_WAIT_MS, wait_ms)):
+                self._conns[slug] = self._stack.enter_context(contextlib.closing(kbc.connect(board=slug)))
+        return self._conns[slug]
+
+
+def home_pending(profiles: list, include_unowned: bool, gc_days: int = 0) -> dict:
+    """On the board's home: ``items``, the subscriptions of ``profiles`` that have unseen events (``news``) or a claim
+    nobody settled, as ``{board, sub, news}``, and ``left_out``, ``{board: why}`` for each board that could not be
+    listed. Nothing is claimed: the asking gateway first drops those it has no adapter for. ``gc_days`` runs the
+    stale-sub sweep."""
     from hermes_cli import kanban_db as kb
     out: list[dict] = []
     with _pin_first(), contextlib.ExitStack() as stack:
-        boards = _HomeBoards(stack)
-        for slug in _board_slugs_once(kb):
+        slugs = list(_board_slugs_once(kb))
+        boards = _HomeBoards(stack, slugs)
+        for slug in slugs:
             with boards.only(slug):
                 conn = boards.open(slug)
                 if gc_days:
                     _kbn().purge_stale_done_notify_subs(conn, max_age_days=gc_days)
+                listed = []
                 for sub in _kbn().list_notify_subs(conn, notifier_profiles=set(profiles), include_unowned=include_unowned):
                     news = _has_news(conn, sub)
                     mode = _wake_mode(sub)
                     candidates = _wake_candidates(conn, sub, mode)
                     if news or sub.get("open_claim") or candidates:
-                        out.append({"board": slug, "sub": sub, "news": news,
-                                    "wake_mode": mode, "candidates": candidates})
-    return out
+                        listed.append({"board": slug, "sub": sub, "news": news,
+                                       "wake_mode": mode, "candidates": candidates})
+                json.dumps(listed)      # a value that cannot be sent is this board's fault, found here
+                out += listed
+    return {"items": out, "left_out": boards.left_out}
 
 
-def home_claim(items: list) -> list[dict]:
+def home_claim(items: list) -> dict:
     """On the board's home: claim each ``{board, task_id, platform, chat_id, thread_id, how}``'s unseen events, ``how``
-    from ``_Collector._claim_how``. One row per item that had any, with ``i`` its place in ``items``."""
+    from ``_Collector._claim_how``. ``rows``: one per item that had any, with ``i`` its place in ``items``;
+    ``left_out`` as in :func:`home_pending`. The card is read, and encoded, before the claim: a card that cannot be
+    sent takes no claim, so no gateway counts a try against a batch it never got. A row that cannot be sent after
+    its claim stays on its subscription as an ``open_claim`` and the next tick takes it over."""
     from dataclasses import asdict
     from hermes_cli import kanban_db as kb
     out: list[dict] = []
     with _pin_first(), contextlib.ExitStack() as stack:
-        boards = _HomeBoards(stack)
+        boards = _HomeBoards(stack, [item["board"] for item in items])
         for i, item in enumerate(items):
             board = item["board"]
-            if board in boards.failed:
+            if board in boards.left_out:
                 continue
             key = _sub_key(item)
             how = item.get("how", {})
-            events, task = None, None
-            with boards.only(board):        # a claim that was made still reaches the asker, with or without its card
+            with boards.only(board):
                 conn = boards.open(board)
+                task = kb.get_task(conn, item["task_id"])
+                card = asdict(task) if task else None
+                json.dumps(card)
                 sub = next((s for s in _kbn().list_notify_subs(conn, item["task_id"]) if _sub_key(s) == key), None)
                 if not sub:
                     continue
@@ -591,13 +663,14 @@ def home_claim(items: list) -> list[dict]:
                 if wake.get("mode", "off") != _wake_mode(sub):
                     continue  # switch changed, or an old gateway cannot resolve this row
                 old_cursor, cursor, events, wake = _claim_batch(conn, sub, how, wake)
-                task = kb.get_task(conn, item["task_id"]) if events else None
-            if events:
-                out.append({"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
-                            **({"wake": wake} if wake else {}),
-                            "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")),
-                            "task": asdict(task) if task else None})
-    return out
+                if not events:
+                    continue
+                row = {"i": i, "old_cursor": old_cursor, "cursor": cursor, "events": [asdict(ev) for ev in events],
+                       **({"wake": wake} if wake else {}),
+                       "claim": _kbn().claim_text(old_cursor, cursor, how.get("stamp")), "task": card}
+                json.dumps(row)
+                out.append(row)
+    return {"rows": out, "left_out": boards.left_out}
 
 
 # --- Collection (runs in a worker thread) ---
@@ -864,6 +937,12 @@ def home_facts(items: list) -> list:
     return out
 
 
+def _home_answer(got: Any, key: str, left_out: dict) -> list:
+    """The rows of ``home_pending`` / ``home_claim``; the boards the home left out are added to ``left_out``."""
+    left_out.update(got.get("left_out") or {})
+    return got[key]
+
+
 def _facts_from_wire(got: dict) -> dict:
     """``home_facts``' answer as ``board_facts`` returns it: JSON made the event ids strings and the set a list."""
     facts = {key: {int(ev_id): value for ev_id, value in (got.get(key) or {}).items()} for key in _EVENT_KEYED_FACTS}
@@ -948,39 +1027,78 @@ class _Collector:
 
     # -- the board on another computer --
 
+    def _wanted(self, pending: list) -> list:
+        """The listed subscriptions this tick claims, each with its ``how``. One that cannot be judged (its claim
+        does not parse, its batch cannot be given up) is passed over; the others are still claimed."""
+        wanted = []
+        slow = slow_settles(self.runner)
+        for item in sorted(pending, key=lambda item: item["sub"].get("open_claim") in slow):
+            try:
+                how = self._claim_how(item["board"], item["sub"], lambda item=item: item["news"]) if self._routable(
+                    item["sub"]) else None
+            except Exception as exc:  # health: allow BLE001 -- as collect_board: one subscription costs no other
+                logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
+                               item["sub"].get("task_id"), item["board"], exc)
+                continue
+            if how is not None:
+                wanted.append({**item, "how": how})
+        return wanted
+
+    def _claimed_rows(self, claimed: list, wanted: list, left_out: dict) -> tuple[list, list]:
+        """The home's claimed rows as this computer's objects, beside the wire rows they came from. A row this
+        commit cannot read (the home runs another one) leaves its board out: the claim stays open on the home."""
+        from dataclasses import fields
+        kept, rows = [], []
+        for got in claimed:
+            item = wanted[got["i"]]
+            try:
+                event_fields, task_fields = ({f.name for f in fields(cls)} for cls in (self.kb.Event, self.kb.Task))
+                events = [self.kb.Event(**{k: v for k, v in ev.items() if k in event_fields}) for ev in got["events"]]
+                task = self.kb.Task(**{k: v for k, v in got["task"].items() if k in task_fields}) if got["task"] else None
+            except Exception as exc:  # health: allow BLE001 -- one row that cannot be read costs its board only
+                left_out.setdefault(item["board"], f"its answer cannot be read here ({type(exc).__name__}: {exc}); "
+                                                   "the two computers may run different commits")
+                continue
+            kept.append(got)
+            rows.append({"wake": got.get("wake"), "sub": {**item["sub"], "open_claim": got.get("claim")},
+                         "old_cursor": got["old_cursor"],
+                         "cursor": got["cursor"], "board": item["board"], "events": _readable_payloads(events),
+                         "task": task})
+        return kept, rows
+
     def _collect_at_home(self, pointer: Any) -> list[dict]:
         """The board is on another computer: its home lists and claims, this gateway routes and delivers."""
         from gateway.kanban_home_link import home_link
-        from hermes_cli.kanban_coordinator import KanbanBoardAway, at_home
+        from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, at_home
         link = home_link(self.runner)
+        _HomeQuiet.since.clear()
+        if pointer.state == MOVING:
+            link.moving(pointer)
+            return self.deliveries
+        left_out: dict = {}
         try:
-            pending = at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
-                              include_unowned=self.include_unowned,
-                              gc_days=self.gc_retention_days if self.gc_due else 0)
-            wanted = [{**item, "how": how} for item in pending if self._routable(item["sub"]) and (
-                how := self._claim_how(item["board"], item["sub"], lambda item=item: item["news"])) is not None]
+            pending = _home_answer(at_home("notify-pending", pointer, profiles=list(self.notifier_profiles),
+                                           include_unowned=self.include_unowned,
+                                           gc_days=self.gc_retention_days if self.gc_due else 0), "items", left_out)
             from hermes_cli.conversations import ConversationStoreUnavailable
-            requests, resolved = [], []
-            for item in wanted:
+            requests, wanted = [], []
+            for item in self._wanted(pending):
                 try:
                     wake = _wake_plan(item["sub"], item.get("wake_mode", "off"), item.get("candidates", ()))
                 except ConversationStoreUnavailable as exc:
                     logger.warning("kanban notifier: keeping %s for conversation retry: %s", item["sub"]["task_id"], exc)
                     continue
                 requests.append({"board": item["board"], **_sub_key(item["sub"]), "how": item["how"], "wake": wake})
-                resolved.append(item)
-            wanted = resolved
-            claimed = at_home("notify-claim", pointer, items=requests) if requests else []
+                wanted.append(item)
+            claimed = _home_answer(at_home("notify-claim", pointer, items=requests), "rows", left_out) if requests else []
         except KanbanBoardAway as exc:
             link.missed(pointer, exc)
             return self.deliveries
-        link.answered(pointer)
+        _HomeQuiet.since.clear()    # the home answers: a give-up that ran into the limit was one board's wait
+        claimed, rows = self._claimed_rows(claimed, wanted, left_out)
+        link.answered(pointer, left_out)
         if not claimed:
             return self.deliveries
-        rows: list[dict[str, Any]] = [
-            {"wake": got.get("wake"), "sub": {**wanted[got["i"]]["sub"], "open_claim": got.get("claim")},
-             "old_cursor": got["old_cursor"], "cursor": got["cursor"], "board": wanted[got["i"]]["board"], "events": _readable_payloads([self.kb.Event(**ev) for ev in got["events"]]),
-             "task": self.kb.Task(**got["task"]) if got["task"] else None} for got in claimed]
         # Boomerang-wake keeps its retry counters in a file on THIS computer and its child works the card: off
         # while the board is away, so every wake surfaces (what its stop file does).
         ready = [(got, row, inputs) for got, row in zip(claimed, rows) if (inputs := self._inputs_or_put_back(row))]
@@ -1129,12 +1247,16 @@ class _Collector:
                         raw, sub["task_id"], sub["last_event_id"])
             return {"stamp": _stamp(), "take_over": raw}
         if raw in unwritten_settles(self.runner):
+            quiet = len(_HomeQuiet.since)
             try:   # delivered, only the board did not take it
                 sub_op(slug, "advance_notify_cursor", sub, new_cursor=claim.new_cursor)
             except Exception as exc:  # health: allow BLE001 -- the next tick tries again
                 logger.debug("kanban notifier: settled claim of %s still open: %s", sub["task_id"], exc)
+                if len(_HomeQuiet.since) > quiet:   # this write ran into the limit
+                    slow_settles(self.runner).add(raw)
                 return None
             unwritten_settles(self.runner).discard(raw)
+            slow_settles(self.runner).discard(raw)
             return None if self.alone else {"stamp": _stamp()}
         tries = min(claim.tries + 1, MAX_CLAIMS)
         if claim.claimant == claimant_id():   # not put back: no gateway died of it
@@ -1145,7 +1267,11 @@ class _Collector:
             if not elsewhere or not news():
                 return None
         elif claim.tries >= MAX_CLAIMS:
-            self._give_up(slug, sub, claim)
+            try:
+                self._give_up(slug, sub, claim)
+            except Exception as exc:  # health: allow BLE001 -- a batch the board will not end costs no other batch or board
+                logger.warning("kanban notifier: the batch of %s on board %s that was given up is not ended on its "
+                               "board, the next tick tries again: %s", sub["task_id"], slug, exc)
             return None
         if tries >= MAX_CLAIMS:
             if not self.alone or self.deliveries or self.alone_taken:

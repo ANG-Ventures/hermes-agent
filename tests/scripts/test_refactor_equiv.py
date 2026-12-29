@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
-import textwrap
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +14,7 @@ import pytest
 from scripts.refactor_equiv.coverage_gate import CoverageGateError, require_full_branch_coverage
 from scripts.refactor_equiv.determinism import Determinism, FROZEN_MONOTONIC, preflight_scan
 from scripts.refactor_equiv.equiv_normalize import AllowlistError, lint_allowlist
+from scripts.refactor_equiv import mutate
 from scripts.refactor_equiv.mutate import Mutation, MutationMissed, replace_once, run_mutations
 from scripts.refactor_equiv.runner import capture
 
@@ -62,19 +63,7 @@ def test_mutation_harness_exits_nonzero_when_mutation_is_not_detected(tmp_path):
 
 def test_mutation_cli_exits_nonzero_when_mutation_is_not_detected(tmp_path):
     module = tmp_path / "relay_headers.py"
-    module.write_text(
-        textwrap.dedent(
-            '''
-            _POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf"})
-            def f():
-                out = {}
-                sid = "x"
-                out["x-hermes-session"] = sid
-                return "background" if (delegated or noninteractive) else "interactive"
-            '''
-        ),
-        encoding="utf-8",
-    )
+    shutil.copyfile("agent/fork_ext/relay_headers.py", module)
     result = subprocess.run(
         [
             sys.executable,
@@ -92,6 +81,25 @@ def test_mutation_cli_exits_nonzero_when_mutation_is_not_detected(tmp_path):
         capture_output=True,
     )
     assert result.returncode != 0
+    assert "MutationMissed: mutation was not detected: return-value" in result.stderr
+
+
+@pytest.mark.parametrize("module, mutations", [
+    ("agent/fork_ext/relay_headers.py", mutate.relay_header_mutations),
+    ("cron/fork_ext/scheduler_ext.py", mutate.scheduler_ext_mutations),
+    ("agent/fork_ext/compaction_ext.py", mutate.compaction_ext_mutations),
+    ("agent/fork_ext/tool_gate.py", mutate.tool_gate_mutations),
+    ("hermes_state_ext.py", mutate.state_ext_mutations),
+    ("gateway/fork_ext/restart_codec.py", mutate.restart_codec_mutations),
+    ("gateway/fork_ext/route_identity.py", mutate.route_identity_mutations),
+    ("gateway/fork_ext/restart_policy.py", mutate.restart_policy_mutations),
+])
+def test_every_registered_mutation_still_applies_to_its_module(tmp_path, module, mutations):
+    """A mutation whose text is gone from the module stops the self-test before it tests anything."""
+    copy = tmp_path / "module.py"
+    for mutation in mutations():
+        shutil.copyfile(module, copy)
+        mutation.apply(copy)
 
 
 def test_branch_coverage_gate_red_on_uncovered_branch(tmp_path):

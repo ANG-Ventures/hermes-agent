@@ -221,12 +221,12 @@ def test_deferred_drop(rig):
 def test_coordinator_recovery(rig):
     import json
     collect(rig)
-    item, = notifier.home_pending(["default"], True)
+    item, = notifier.home_pending(["default"], True)["items"]
     assert not item["news"]
     batch, = json.loads(json.dumps(notifier.home_claim([
         {"board": item["board"], **notifier._sub_key(item["sub"]), "how": {"stamp": notifier._stamp()},
          "wake": notifier._wake_plan(item["sub"], item["wake_mode"], item["candidates"])}
-    ])))
+    ])))["rows"]
     assert batch["wake"]["recipient"] == rig.cid
     assert batch["wake"]["replay"] == [batch["events"][0]["id"]]
 
@@ -315,7 +315,7 @@ def test_away_gateway_resolves_before_home_claim(rig, monkeypatch):
             fn = {"notify-pending": notifier.home_pending, "notify-claim": notifier.home_claim,
                   "notify-facts": notifier.home_facts}[op]
             return json.loads(json.dumps(fn(**json.loads(json.dumps(kwargs)))))
-    monkeypatch.setattr(co, "away", lambda: "remote")
+    monkeypatch.setattr(co, "away", lambda: co.Pointer(co.AWAY, "remote"))
     monkeypatch.setattr(co, "at_home", at_home)
     batch, = notifier._notifier_collect(rig.runner(), kb, notifier_profile="default", gc_due=False, gc_retention_days=0)
     assert batch["wake"]["recipient"] == rig.cid and rig.states() == [("owed",)]

@@ -865,10 +865,17 @@ def _scoped_name(base_url) -> str:
 
 
 @contextmanager
-def naming_route(provider, requested_provider=None, base_url=None):
-    """Name the route everything inside belongs to. A bare ``custom`` clears an outer name: it is another route."""
-    token = _route_name.set((_own_name(provider) or _own_name(requested_provider),
-                             _relay_origin(base_url) if base_url else ""))
+def naming_route(provider, requested_provider=None, base_url=None, *, api_key=None):
+    """Name the route everything inside belongs to. A bare ``custom`` clears an outer name: it is another route.
+
+    An unnamed route takes ``requested_provider``'s name. When that is a lane and ``base_url`` is known, only a route
+    with the lane's address or its key takes it: an unnamed fallback at another vendor still carries the lane's name."""
+    name = _own_name(provider)
+    if not name and (name := _own_name(requested_provider)) and base_url and (lane := _named_route(requested_provider)[0]):
+        from agent.fork_ext.lane_settings import stores_key_of
+        if _asked_lane(base_url, requested_provider, False, api_key) is None and not stores_key_of(lane, api_key):
+            name = ""   # its address may still make it a lane's
+    token = _route_name.set((name, _relay_origin(base_url) if base_url else ""))
     try:
         yield
     finally:
@@ -888,6 +895,20 @@ def _lane_at(origin) -> str:
     return lane_set_to(origin)
 
 
+def _asked_lane(base_url, requested_provider, just_resolved, api_key) -> Optional[str]:
+    """The lane (``""``: none) that ``requested_provider`` makes a route with no name of its own; None when that name
+    says nothing about a route at ``base_url``. The rule is :func:`_loopback_lane`'s."""
+    origin = _relay_origin(base_url) if base_url else ""
+    lane, entry_origin = _named_route(requested_provider)
+    if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
+        return lane
+    if lane and api_key:
+        from agent.fork_ext.lane_settings import holds_key_of
+        if holds_key_of(lane, requested_provider, api_key):
+            return lane
+    return None
+
+
 def _loopback_lane(base_url, provider, requested_provider, just_resolved, api_key) -> str:
     """The loopback-only lane this route names; for a route with no name, the one whose endpoint ``base_url`` is.
 
@@ -898,17 +919,12 @@ def _loopback_lane(base_url, provider, requested_provider, just_resolved, api_ke
     route holds that lane's own key: a fallback brings a key of its own."""
     if _own_name(provider):
         return _named_route(provider)[0]
-    origin = _relay_origin(base_url) if base_url else ""
-    lane, entry_origin = _named_route(requested_provider)
-    if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
-        return lane
-    if lane and api_key:
-        from agent.fork_ext.lane_settings import holds_key_of
-        if holds_key_of(lane, requested_provider, api_key):
-            return lane
+    asked = _asked_lane(base_url, requested_provider, just_resolved, api_key)
+    if asked is not None:
+        return asked
     if scoped := _scoped_name(base_url):
         return _named_route(scoped)[0]
-    return _lane_at(origin)
+    return _lane_at(_relay_origin(base_url) if base_url else "")
 
 
 def require_loopback_lane(base_url, provider=None, requested_provider=None, *, just_resolved=False, api_key=None) -> str:

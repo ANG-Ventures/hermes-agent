@@ -40,7 +40,8 @@ _LISTED = {str(_REPO / name) for name in (
     "hermes_cli/quiet_single_query.py", "hermes_cli/single_query_steer.py",
     "plugins/kanban-home-cards/__init__.py", "agent/fork_ext/bridge_envelope.py", "gateway/session_context.py",
     "gateway/session_local_inventory.py", "hermes_cli/doctor_tools.py", "hermes_cli/kanban_branch_base.py",
-    "hermes_cli/kanban_coordinator.py", "hermes_cli/kanban_survivor.py", "hermes_cli/kanban_worker_hosts.py")}
+    "hermes_cli/kanban_coordinator.py", "hermes_cli/kanban_survivor.py", "hermes_cli/kanban_worker_hosts.py",
+    "hermes_cli/kanban_resume_guard.py", "hermes_cli/kanban_worker_policy.py")}
 _PLACES = ("worker", "nested", "delegate", "cron", "chat")
 
 
@@ -558,6 +559,44 @@ def _base_check_reads_the_card(rig):
     return parser.parse_args([]).task == rig.card.id
 
 
+def _resumes_a_worker_transcript(rig):
+    from hermes_cli.kanban_resume_guard import kanban_resume_refusal
+
+    return kanban_resume_refusal(SimpleNamespace(is_kanban_owned_session=lambda _s: True), "s_worker") is None
+
+
+def _created_card_parks(rig):
+    from hermes_cli import kanban_worker_policy as policy
+
+    rig.mp.setattr(policy, "_load_config", dict)
+    parked = policy.resolve_park_status(initial_status="running") == "triage"
+    payloads = (policy.park_event_payload("triage"), policy.ruled_mint_event_payload({}))
+    assert {payload["worker_task_id"] for payload in payloads} == {rig.card.id if parked else None}
+    return parked
+
+
+def _placeholder_assignee_is_remapped(rig):
+    from hermes_cli import kanban_worker_policy as policy
+
+    rig.mp.setattr(policy, "_load_config", lambda: {"kanban": {"default_assignee": "daedalus"}})
+    named = [policy.resolve_worker_assignee("default", parent_lane=lane) for lane in (None, "argus")]
+    remapped = [assignee for assignee, _payload, _error in named] == ["daedalus", "argus"]
+    assert [(payload or {}).get("worker_task_id") for _a, payload, _e in named] == [rig.card.id if remapped else None] * 2
+    return remapped
+
+
+def _sibling_of_its_own_ruled_mint(rig):
+    from hermes_cli import kanban_worker_policy as policy
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript("CREATE TABLE tasks (id, status, assignee); CREATE TABLE task_comments (id, task_id, author);"
+                           "CREATE TABLE task_events (id, task_id, kind, payload); INSERT INTO tasks VALUES ('t_p', 'todo', 'x')")
+        conn.execute("INSERT INTO task_events VALUES (1, 't_p', ?, ?)",
+                     (policy.RULED_MINT_EVENT, f'{{"worker_task_id": "{rig.card.id}"}}'))
+        return policy.find_ruled_parent(conn, ["t_p"]) is not None
+
+
 _OWNER = (True, False, False, False, False)  # what only the worker itself does
 _BELOW = (True, True, True, True, False)  # what everything that runs under a card does
 _NOT_BELOW = (False, False, False, False, True)
@@ -616,6 +655,10 @@ _ANSWERS = {
     _shows_the_override: _NOT_BELOW,
     _failed_placement_on_the_run: (True, True, False, True, False),  # the board takes no write from a delegate child
     _base_check_reads_the_card: _BELOW,
+    _resumes_a_worker_transcript: _BELOW,
+    _created_card_parks: _BELOW,
+    _placeholder_assignee_is_remapped: _BELOW,
+    _sibling_of_its_own_ruled_mint: _BELOW,
 }
 
 
@@ -712,13 +755,9 @@ _MAY_NAME_IT = {
     "hermes_cli/kanban_loop_stub.py": (_BOOT + "; and " + _STARTS, {"<module>", "Stub.__init__", "loop_env"}),
     "hermes_cli/kanban_native_worker.py": (_BOOT, {"_keep_message", "run"}),
     "hermes_cli/kanban_proc_bounds.py": (_OTHER, {"census_worker_trees"}),
-    "hermes_cli/kanban_resume_guard.py": (_LATER, {"_dispatcher_owned_run"}),
     "hermes_cli/kanban_work_obligations.py": (
         "refuses on any worker variable, also in a script that entered no execution", {"<module>", "current_actor"}),
     "hermes_cli/kanban_worker_client.py": (_BOOT, {"_submit"}),
-    "hermes_cli/kanban_worker_policy.py": (_LATER, {
-        "<module>", "find_ruled_parent", "is_dispatched_worker", "park_event_payload", "resolve_worker_assignee",
-        "ruled_mint_event_payload"}),
     "hermes_cli/main.py": (_BOOT, {"_chat_runs_at_gateway", "_set_process_title"}),
     "hermes_constants.py": ("the list of a card's variables, which no .env may set", {"<module>"}),
 }
@@ -775,7 +814,8 @@ def test_a_text_that_only_mentions_it_is_no_reader():
 
 @pytest.mark.parametrize("guard", [_trusts_the_launch_dir, _asap_refused_at_once, _judge_fault_refuses_the_handoff,
                                    _detached_work_reaches_the_session, _write_is_forwarded, _shows_the_override,
-                                   _base_check_reads_the_card, _bridge_purpose],
+                                   _base_check_reads_the_card, _bridge_purpose, _created_card_parks,
+                                   _placeholder_assignee_is_remapped],
                          ids=lambda guard: guard.__name__.strip("_"))
 def test_a_guard_refuses_a_process_that_entered_no_execution(rig, guard):
     """A script that imports our modules, under a worker: its variables still refuse it, also in a cron job it starts."""

@@ -133,6 +133,24 @@ fallback_providers:
     key_env: MY_LOCAL_KEY            # env var name containing the API key
 ```
 
+### Entries With Their Own Key
+
+An entry's own `api_key` or `key_env` is only sent to the endpoint that belongs to that key, never to one Hermes found for your stored key, for a pooled credential, or for the main model's `base_url`. Without a `base_url` on the entry:
+
+- **Anthropic, OpenRouter:** the request goes to the provider's public API. If the key is for a relay or proxy, set the entry's `base_url` to it, even when the main model already uses the same relay.
+- **Kimi:** the key's prefix selects the endpoint, unless `KIMI_BASE_URL` is set.
+- **Z.AI:** the entry is skipped with one warning (`... skipped: it has its own key and no base_url ... Fix: add base_url to the entry.`), because Z.AI keys work on one of several endpoints. It is used without `base_url` only when `GLM_BASE_URL` is set, or when the saved endpoint was detected for that same key.
+
+```yaml
+fallback_providers:
+  - provider: zai
+    model: glm-5
+    key_env: MY_BACKUP_GLM_KEY
+    base_url: https://api.z.ai/api/coding/paas/v4   # the endpoint this key works on
+```
+
+This covers `fallback_providers`, every `auxiliary.<task>.fallback_chain`, and the `auxiliary.curator` and `auxiliary.background_review` blocks, whose review runs on the main model when the key is skipped. For any other `auxiliary.<task>` block with its own key, set `base_url` too.
+
 ### When Fallback Triggers
 
 The fallback activates automatically when the primary model fails with:

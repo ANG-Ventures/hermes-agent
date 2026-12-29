@@ -2,6 +2,7 @@
 import asyncio
 import logging
 
+from gateway.loop_lag import LoopLagMeter
 from gateway.run_shutdown import _log_suppressed
 from gateway.shutdown_watchdog import (
     DEFAULT_LIVENESS_STARVATION_LOAD_FACTOR, DEFAULT_LIVENESS_STARVATION_MAX_HOLD_S,
@@ -13,8 +14,8 @@ logger = logging.getLogger("gateway.run")
 
 
 def start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
-    """Arm the selector floor and out-of-loop watchdog before adapters. Disabled entirely with
-    ``gateway.loop_watchdog: false`` in config.yaml (config-only knob).
+    """Arm the lag meter, the selector floor and the out-of-loop watchdog before adapters. The last two are
+    disabled entirely with ``gateway.loop_watchdog: false`` in config.yaml (config-only knob).
 
     See #69089.
     """
@@ -22,6 +23,9 @@ def start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
     from gateway.run import _load_gateway_config
     from hermes_state_loop_guard import install_from_config
     install_from_config(_load_gateway_config())  # gateway.sessiondb_loop_guard (debug, default off)
+    if getattr(self, "_loop_lag_meter", None) is None:
+        with _log_suppressed(logging.DEBUG, "Failed to arm gateway loop lag meter", exc_info=True):
+            self._loop_lag_meter = LoopLagMeter(loop)
     config = getattr(self, "config", None)
     if config is not None and not getattr(config, "loop_watchdog", True):
         return
@@ -57,3 +61,19 @@ def start_loop_liveness_guards(self, loop: asyncio.AbstractEventLoop) -> None:
             )
         except Exception:
             logger.debug("Failed to start gateway loop liveness watchdog", exc_info=True)
+
+
+def stop_loop_liveness_guards(self) -> None:
+    """Disarm lifetime liveness guards before shutdown can load the loop — including the
+    heartbeat writer, which would otherwise make a draining gateway look healthy to probes."""
+    for attr, method, what in (
+        ("_loop_liveness_watchdog", "stop", "stop gateway loop liveness watchdog"),
+        ("_loop_floor_timer_handle", "cancel", "cancel gateway loop floor timer"),
+        ("_loop_lag_meter", "stop", "stop gateway loop lag meter"),
+        ("_loop_heartbeat_task", "cancel", "cancel gateway loop heartbeat task"),
+    ):
+        guard = getattr(self, attr, None)
+        setattr(self, attr, None)
+        if guard is not None:
+            with _log_suppressed(logging.DEBUG, "Failed to %s", what, exc_info=True):
+                getattr(guard, method)()

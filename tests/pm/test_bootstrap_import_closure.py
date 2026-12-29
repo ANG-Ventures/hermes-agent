@@ -30,6 +30,9 @@ with Store(root).install_lock():
     facts = Facts(root / 'facts.json')
     facts.record_state('probe', 'checked', [])
 assert facts.path.is_file()
+# Every PM request names its caller, also in the image's tool stage.
+from pm import receipt
+assert receipt.current_caller()['argv'] == ['-c']
 print(root)
 """
     result = subprocess.run([sys.executable, "-S", "-c", script], cwd=stage, env=env,

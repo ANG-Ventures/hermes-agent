@@ -49,7 +49,12 @@ def test_the_dispatchers_command_line_runs_the_unit(unit, monkeypatch, capsys): 
     refuses the command the dispatcher spawns."""
     from agent.subagents import spawn as delegate_tool
     from hermes_cli.main import _build_cli_parser, _parse_cli_args
+    from tools import delegation_code_pin
 
+    # Pinning the code is for a fresh unit process. This one is pytest: a repo file saved since it started (or in the
+    # second before, which its start time may miss) reads as a checkout move, and pin_code would exec pytest again.
+    pinned = []
+    monkeypatch.setattr(delegation_code_pin, "pin_code", lambda **_kw: pinned.append(1))
     model = Model()
     monkeypatch.setattr(duw, "build_parent", _parent)
     monkeypatch.setattr(delegate_tool, "build_recovered_delegation_runner",
@@ -57,7 +62,7 @@ def test_the_dispatchers_command_line_runs_the_unit(unit, monkeypatch, capsys): 
     parser, subparsers = _build_cli_parser()
     args = _parse_cli_args(parser, subparsers, ["delegation-unit"])
     assert args.func(args) == 0
-    assert model.calls == 1, "the unit never ran"
+    assert (pinned, model.calls) == ([1], 1), "the unit never ran"
     assert "delegation-unit" not in parser.format_help(), "an internal command is listed in --help"
 
 

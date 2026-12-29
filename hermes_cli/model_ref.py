@@ -23,8 +23,9 @@ _CLAUDE_LANE = re.compile(r"(?:hermes-)?claude-[a-z0-9-]+")
 _OTHER_LANES = frozenset(("cpa", "gemini-bridge", "openai-codex", "openai-elr", "openrouter", "redpill", "refuseless",
                           "spark-glm53", "xai-oauth", "yunwu"))
 _WINDOW = "900k"
-# Ids served today whose name carries no digit; any other name without one stays "unknown". gemini-bridge serves this one.
-_DIGITLESS_IDS = frozenset(("orchestrator-argon",))
+# Ids served today whose name carries no digit; any other name without one stays "unknown". gemini-bridge serves
+# the first, claude-duet the rest.
+_DIGITLESS_IDS = frozenset(("orchestrator-argon", "fable-t", "opus-t", "sonnet-t"))
 
 
 def _split_lane(text: str, provider: str | None) -> tuple[str | None, str]:

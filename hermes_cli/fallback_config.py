@@ -124,16 +124,23 @@ def resolve_entry_api_key(entry: dict[str, Any] | None) -> str | None:
     return None
 
 
-def fallback_entry_runtime_kwargs(entry: dict[str, Any]) -> dict[str, Any]:
-    """``resolve_runtime_provider`` kwargs for one fallback entry: its provider pin, model, ``base_url``
-    and :func:`resolve_entry_api_key`. The one shape every resolution-time walker (CLI, gateway, TUI,
-    cron) and ``hermes fallback check`` resolve an entry with, so a readiness verdict is the switch's."""
+def fallback_entry_runtime_kwargs(entry: dict[str, Any], label: str = "fallback entry") -> dict[str, Any]:
+    """``resolve_runtime_provider`` kwargs for one fallback entry: its provider pin, model, and the key and
+    ``base_url`` ``pair_entry_key`` gives it (``AuthError`` when the entry must be skipped). The one shape every
+    resolution-time walker (CLI, gateway, TUI, cron) and ``hermes fallback check`` resolve an entry with, so a
+    readiness verdict is the switch's. The curator and background-review routes use it for their task block."""
+    from agent.auxiliary_chain_entry import pair_entry_key
+
     kwargs: dict[str, Any] = {
         "requested": str(entry.get("provider") or "").strip(), "target_model": str(entry.get("model") or "").strip()}
-    if entry.get("base_url"):
-        kwargs["explicit_base_url"] = entry["base_url"]
-    if entry_key := resolve_entry_api_key(entry):
-        kwargs["explicit_api_key"] = entry_key
+    if (route := pair_entry_key(entry, label)) is None:
+        from hermes_cli.auth import AuthError  # what every walker skips an entry on
+        raise AuthError(f"no endpoint is known for the {label}'s own key; add base_url to it",
+                        provider=kwargs["requested"])
+    if route.get("base_url"):
+        kwargs["explicit_base_url"] = route["base_url"]
+    if route.get("api_key"):
+        kwargs["explicit_api_key"] = route["api_key"]
     return kwargs
 
 
