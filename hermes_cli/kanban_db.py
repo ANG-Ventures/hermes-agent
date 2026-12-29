@@ -9106,7 +9106,7 @@ def _validate_comment_provenance(
 
 
 def _validate_comment_args(
-    author: str, body: str, *, kernel_approve: bool = False, conn=None, task_id: Optional[str] = None,
+    author: str, body: str, *, kernel_approve: bool = False, conn=None, task_id: Optional[str] = None, answers_on=None,
 ) -> None:
     """:func:`add_comment`'s author/body refusals (read-only with ``conn``), so a
     batch can judge every comment it will insert before its first write
@@ -9117,10 +9117,10 @@ def _validate_comment_args(
         raise ValueError("comment body is required")
     if not author or not author.strip():
         raise ValueError("comment author is required")
-    # The one place every comment writer shares, so the body is exact (t_ebc8eb87).
+    # The one place every comment writer shares, so the body is exact (t_ebc8eb87). answers_on: the plain comment's card.
     from hermes_cli.kanban_close_on_guard import check_approve_stamp, check_comment
 
-    check_comment(author, body)
+    check_comment(author, body, conn, answers_on)
     if not kernel_approve:
         check_approve_stamp(author, body)
     _check_flagship_override_body(author, body)
@@ -9189,7 +9189,7 @@ def add_comment(
     card, author, verb and session inside the insert's transaction; else
     :class:`~hermes_cli.kanban_sign_grants.GrantRefused` and nothing is written.
     """
-    _validate_comment_args(author, body, kernel_approve=_kernel_approve, conn=conn)
+    _validate_comment_args(author, body, kernel_approve=_kernel_approve, conn=conn, answers_on=task_id)
     if claimed_author is not None:
         if not isinstance(claimed_author, str) or not claimed_author.strip():
             raise ValueError("claimed_author must be a non-empty string")
