@@ -1821,7 +1821,7 @@ def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, Any]:
     would write the secret itself. The row is the one that wins once loaded (``model_switch._load_direct_aliases``:
     variables expanded, managed layer on top), never another row of that name that wins only as written. ``raw_cfg``
     None reads the active profile's raw file. A literal key in the managed file stays there: ``{"api_key": None}``, so
-    the saved route has no key and no other key stands in."""
+    the saved route has no key of its own; at launch only a ``providers:`` entry at that same URL can lend it one."""
     from hermes_cli.config import _expand_env_vars, read_user_config_raw
     from hermes_cli.config_secret_refs import is_env_reference
     from hermes_cli.managed_scope import apply_managed_overlay

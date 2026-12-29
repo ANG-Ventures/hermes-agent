@@ -232,8 +232,25 @@ class CLIInitMixin:
         self._explicit_model_override = bool(model)
         self.model = model or _config_model or ""
         _cfg_provider = _model_config.get("provider") or os.getenv("HERMES_INFERENCE_PROVIDER")
+        # `--provider <custom>` without `-m` uses that entry's default_model, else the global
+        # default goes to the custom endpoint and the compressor gets the wrong context length.
+        # Explicit `-m` still wins. See #86978.
+        # Resolved first: the default alias this launch does not run must not lend it its endpoint.
+        _provider_default = ""
+        if not model and provider:
+            try:
+                from hermes_cli.runtime_provider import _get_named_custom_provider
+
+                _named_custom = _get_named_custom_provider(provider)
+            except Exception as exc:
+                logger.warning(
+                    "Could not resolve --provider %s default model; keeping global model.default (%s)",
+                    provider, exc, exc_info=True,
+                )
+                _named_custom = None
+            _provider_default = str((_named_custom or {}).get("model") or "").strip()
         _startup_provider_override = _startup_base_url_override = _startup_api_key_override = ""
-        if self.model:
+        if self.model and not _provider_default:
             from hermes_cli.model_switch import AliasKeyBlank, resolve_startup_model_route
 
             try:
@@ -313,24 +330,9 @@ class CLIInitMixin:
         # gateway's to resolve, and a resume compares launch policy against the session's frozen route.
         self._explicit_provider = _moa_provider_override or provider or _startup_provider_override or None
         self._typed_provider = provider or None  # `--provider` itself: the only pick a launch without -m sends
-        # `--provider <custom>` without `-m` uses that entry's default_model, else the global
-        # default goes to the custom endpoint and the compressor gets the wrong context length.
-        # Explicit `-m` still wins. See #86978.
-        if not model and provider:
-            try:
-                from hermes_cli.runtime_provider import _get_named_custom_provider
-
-                _named_custom = _get_named_custom_provider(provider)
-            except Exception as exc:
-                logger.warning(
-                    "Could not resolve --provider %s default model; keeping global model.default (%s)",
-                    provider, exc,
-                )
-                _named_custom = None
-            _provider_default = str((_named_custom or {}).get("model") or "").strip()
-            if _provider_default:
-                self.model = _provider_default
-                self._model_is_default = False
+        if _provider_default:
+            self.model = _provider_default
+            self._model_is_default = False
         self._provider_source: Optional[str] = None
         self.provider = self.requested_provider
         self.api_mode = "chat_completions"

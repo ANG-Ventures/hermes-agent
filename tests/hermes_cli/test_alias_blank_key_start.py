@@ -121,6 +121,35 @@ def test_session_create_refuses_it_with_the_same_words(tmp_path, monkeypatch):
     assert refused.value.detail == _refusal_of_a_pick()
 
 
+def test_session_create_judges_the_default_alias_only_when_the_launch_runs_on_it(monkeypatch):
+    from gateway.session_local_route import create_launch_route
+    from persistence.core.errors import AuthorityRefusal
+    from hermes_cli.config import load_config
+
+    _config(PROVIDER_URL, default="second")
+    lane = {"lane": {"base_url": OTHER_URL, "api_key": "sk-lane", "default_model": "lane-model"}}
+    config = {**load_config(), "providers": lane}
+    with pytest.raises(AuthorityRefusal) as refused:  # `hermes -z ping`, and a client that names no model
+        create_launch_route({"source": "cli"}, config)
+    assert refused.value.detail == _refusal_of_a_pick()
+    for params in ({"model": "openai/gpt-4o"}, {"provider": "lane"}, {"api_key": "sk-typed"}):
+        assert create_launch_route(params, config) is params
+    monkeypatch.setenv("T0239_KEY", "sk-own")
+    params = {"source": "cli"}
+    assert create_launch_route(params, load_config()) is params
+
+
+@pytest.mark.parametrize("key", ["", "sk-own"])
+def test_a_provider_with_its_own_model_does_not_run_on_the_default_alias(monkeypatch, key):
+    """`--provider lane`: its key went to the default alias's host, and that alias's blank key refused the start."""
+    monkeypatch.setenv("T0239_KEY", key)
+    _config(ALIAS_URL, default="second")
+    path = get_hermes_home() / "config.yaml"
+    lane = {"lane": {"base_url": OTHER_URL, "api_key": "sk-lane", "default_model": "lane-model"}}
+    path.write_text(yaml.safe_dump({**yaml.safe_load(path.read_text(encoding="utf-8")), "providers": lane}), encoding="utf-8")
+    assert _start(monkeypatch, provider="lane") == (OTHER_URL, "sk-lane")
+
+
 def test_oneshot_prints_the_words_of_the_refusal(monkeypatch, capsys):
     from hermes_cli import gateway_chat, gateway_chat_startup
     from hermes_cli.gateway_client import GatewayRPCError

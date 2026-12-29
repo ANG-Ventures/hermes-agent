@@ -81,10 +81,13 @@ def resolve_launch_route(params: dict, config: dict) -> dict:
 
 def create_launch_route(params: dict, config: dict) -> dict:
     """:func:`resolve_launch_route` for ``session.create``: an alias whose own key is blank refuses the session, in the
-    words a ``/model`` pick of it gets."""
+    words a ``/model`` pick of it gets. So does one the profile names as its default, when the launch runs on that."""
+    from gateway.run import _resolve_gateway_model
     from persistence.core.errors import AuthorityRefusal
     from hermes_cli.model_switch_providers import AliasKeyBlank
     try:
+        if params.get('model') is None and not entry_default_model(params, config):
+            resolve_launch_route({**params, 'model': _resolve_gateway_model(config)}, config)  # only to refuse
         return resolve_launch_route(params, config)
     except AliasKeyBlank as exc:
         raise AuthorityRefusal('invalid_params', field='model', detail=str(exc)) from exc
