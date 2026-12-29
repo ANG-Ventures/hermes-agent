@@ -1,6 +1,8 @@
 """Home and creator in the Kanban CLI's detail and list views."""
 import argparse
 import json
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -41,6 +43,70 @@ def test_before_backfill_uses_session_origin_and_creation_event(board, capsys):
         conn.commit()
     line = next(line for line in run(capsys, "list").splitlines() if moved in line)
     assert "telegram:55/7" in line and "creator: origin-session" in line
+
+
+@pytest.mark.parametrize("kind,profile", [(None, "other"), ("conversation", "default")])
+def test_missing_conversation_uses_owning_profile(board, capsys, kind, profile):
+    moved, _, _ = board
+    scope = cards.profile_scope(profile)
+    scope.profile_dir.mkdir(parents=True, exist_ok=True)
+    if profile != "default":
+        cards.rec.switch(scope.profile_dir, conversations="shadow")
+    with cards.open_persistence(scope) as store:
+        store.sessions.create(cards.NewSession(session_id="home-session", source="telegram",
+                                               origin={"platform": "telegram", "chat_id": "55"}))
+    with kb.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET home_kind=?, home_conversation_id=NULL", (kind,))
+        conn.commit()
+    assert "telegram:55" in run(capsys, "show", moved)
+    assert run(capsys, "list").count("telegram:55") == 2
+
+
+def test_show_before_schema_upgrade(board, capsys):
+    moved, _, _ = board
+    cards.rec.switch(cards.profile_scope().profile_dir, card_homes="off")
+    with cards.open_persistence(cards.profile_scope()) as store:
+        store.sessions.create(cards.NewSession(session_id="home-session", source="telegram",
+                                               origin={"platform": "telegram", "chat_id": "55"}))
+    with kb.connect_closing() as conn:
+        for name in cards.NEW_COLUMNS:
+            conn.execute(f"ALTER TABLE tasks DROP COLUMN {name}")
+        conn.commit()
+    task = json.loads(run(capsys, "show", moved, "--json"))["task"]
+    assert task["creator_session_id"] == "origin-session"
+    assert task["home_chat"] == "telegram:55"
+    assert "telegram:55" in run(capsys, "show", moved)
+    with closing(sqlite3.connect(kb.kanban_db_path())) as conn:
+        assert "home_kind" not in cards.rec.columns(conn, "tasks")
+
+
+def test_addressless_record_is_not_a_chat(board, capsys):
+    moved, _, cid = board
+    cards.conversations.give_up_address(cid)
+    assert json.loads(run(capsys, "show", moved, "--json"))["task"]["home_chat"] is None
+    assert "[home: discord:" not in run(capsys, "list")
+
+
+def test_list_batches_distinct_chats_and_tolerates_purge(board, capsys, monkeypatch):
+    moved, own, _ = board
+    cards.chat("room-43", "second-session")
+    with kb.connect_closing() as conn:
+        second = cards.card(conn, "second-session")
+    original = cli._card_homes
+
+    def after_purge(conn, tasks):
+        # Simulate a stale task snapshot without deleting its event history.
+        from dataclasses import replace
+        stale = replace(next(t for t in tasks if t.id == own), id="t_ffffffff")
+        tasks.append(stale)
+        return original(conn, tasks)
+
+    monkeypatch.setattr(cli, "_card_homes", after_purge)
+    monkeypatch.setattr(cards.conversations, "get", lambda cid: pytest.fail("per-card lookup"))
+    rows = {t["id"]: t["home_chat"] for t in json.loads(run(capsys, "list", "--json"))}
+    assert rows[moved] == "discord:room-42"
+    assert rows[second] == "discord:room-43"
+    assert rows["t_ffffffff"] is None
 
 
 def test_show_home_and_distinct_creator(board, capsys):

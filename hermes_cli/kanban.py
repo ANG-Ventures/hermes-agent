@@ -1396,39 +1396,80 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
     return 0
 
 
-def _chat_label(cid, sid):
-    from gateway.kanban_home_route import SessionLookupError, home_from_row, read_session_row, recorded_chat
-
-    try:
-        # A rehomed card's recorded conversation wins even if its session moved elsewhere.
-        chat = recorded_chat(cid) if cid else home_from_row(sid, read_session_row(sid)).target
-    except SessionLookupError:
-        return None
-    if not chat:
+def _chat_label(chat):
+    if not chat or not chat.chat_id or not chat.platform:
         return None
     topic = f"/{chat.thread_id}" if chat.thread_id and chat.thread_id != chat.chat_id else ""
     return f"{chat.platform}:{chat.chat_id}{topic}"
 
 
+def _session_labels(sids):
+    """Same profile order as home backfill, but only one reader per profile per listing."""
+    from gateway.kanban_home_route import home_from_row
+    from hermes_cli.profiles import get_profile_dir, list_profile_names
+    from persistence.core.errors import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
+
+    labels = {}
+    for name in list_profile_names():
+        missing = sids - labels.keys()
+        if not missing:
+            break
+        home = get_profile_dir(name)
+        if not (home / "state.db").is_file():
+            continue
+        try:
+            with open_persistence_reader(home, record_init_error=False) as store:
+                for sid in missing:
+                    record = store.sessions.get(sid)
+                    if record is not None:
+                        labels[sid] = _chat_label(home_from_row(sid, record.as_session_row()).target)
+        except (OSError, *STORE_FAILURES):
+            continue  # A missing label must not prevent reading the board.
+    return labels
+
+
+def _conversation_labels(cids):
+    from hermes_cli import conversations
+
+    labels = {}
+    try:
+        if len(cids) > 1:
+            labels = {c.conversation_id: _chat_label(c) for c in conversations.live() if c.conversation_id in cids}
+        # Single-card lookup, or ids that may have merged into another conversation.
+        for cid in cids - labels.keys():
+            labels[cid] = _chat_label(conversations.get(cid))
+    except conversations.ConversationStoreUnavailable:
+        pass
+    return labels
+
+
 def _card_homes(conn, tasks):
-    """Resolve each distinct home once per listing, without changing ownership labels."""
-    homes, labels = {}, {}
-    ids = [t.id for t in tasks]
+    """Read-only show can precede schema migration. Project only columns the board has."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+    fields = ("home_kind", "home_conversation_id", "creator_session_id", "creator_class")
+    projection = [name if name in columns else "NULL" for name in fields]
+    if any(row[1] == "actor_session_id" for row in conn.execute("PRAGMA table_info(task_events)")):
+        projection[2] = (f"COALESCE({projection[2]}, (SELECT actor_session_id FROM task_events "
+                         "WHERE task_id = tasks.id AND kind = 'created' ORDER BY id LIMIT 1))")
+    # Keep a null entry if a task was purged after the initial read.
+    homes = {t.id: dict.fromkeys((*fields, "home_chat")) for t in tasks}
+    ids = list(homes)
     for start in range(0, len(ids), 900):
         batch = ids[start:start + 900]
-        rows = conn.execute(
-            "SELECT id, session_id, home_kind, home_conversation_id, "
-            "COALESCE(creator_session_id, (SELECT actor_session_id FROM task_events "
-            "WHERE task_id = tasks.id AND kind = 'created' ORDER BY id LIMIT 1)), creator_class "
-            f"FROM tasks WHERE id IN ({','.join('?' * len(batch))})", batch,
-        ).fetchall()
-        for tid, sid, kind, cid, creator, source in rows:
-            key = (kind, cid, None if cid else sid)
-            if key not in labels:
-                legacy = not kind and sid and not kb.is_unhomed(sid) and not kb.is_operator_home(sid)
-                labels[key] = _chat_label(cid, sid) if cid or legacy else None
-            homes[tid] = dict(home_kind=kind, home_conversation_id=cid, home_chat=labels[key],
-                              creator_session_id=creator, creator_class=source)
+        for tid, *values in conn.execute(
+            f"SELECT id, {', '.join(projection)} FROM tasks WHERE id IN ({','.join('?' * len(batch))})", batch,
+        ):
+            homes[tid].update(zip(fields, values))
+
+    # A recorded conversation wins even if its session has since moved elsewhere.
+    chats = _conversation_labels({h["home_conversation_id"] for h in homes.values() if h["home_conversation_id"]})
+    legacy = {t.id: t.session_id for t in tasks if not homes[t.id]["home_conversation_id"]
+              and homes[t.id]["home_kind"] in (None, "conversation") and t.session_id
+              and not kb.is_unhomed(t.session_id) and not kb.is_operator_home(t.session_id)}
+    sessions = _session_labels(set(legacy.values())) if legacy else {}
+    for tid, home in homes.items():
+        home["home_chat"] = chats.get(home["home_conversation_id"]) or sessions.get(legacy.get(tid))
     return homes
 
 

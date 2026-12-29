@@ -426,6 +426,11 @@
   "hermes_cli/kanban.py": {
    "_card_homes": [
     {
+     "callee": "conn.execute:PRAGMA",
+     "count": 2,
+     "kind": "raw_sql"
+    },
+    {
      "callee": "conn.execute:fstring",
      "count": 1,
      "kind": "raw_sql"
