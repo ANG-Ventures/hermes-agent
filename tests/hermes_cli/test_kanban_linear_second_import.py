@@ -13,7 +13,7 @@ import sys
 import pytest
 
 from hermes_cli import (kanban_db as kb, kanban_linear_in as li, kanban_linear_out as lo, kanban_linear_person as person,
-                        kanban_linear_transport as lt)
+                        kanban_linear_quota as lq, kanban_linear_transport as lt)
 from tests.hermes_cli import test_kanban_linear_masked_texts as masked
 from tests.hermes_cli.linear_fake import PERSON, RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_checkpoint import cold, matched
@@ -455,6 +455,208 @@ def test_a_save_a_rule_of_the_board_refuses_is_held(b):
     b.monkeypatch.setattr(kb, "edit_task", refuse)
     assert b.sync()["exit"] == 3
     assert b.held == [f"person_edit {b.field}"] and b.both == (HALF, FULL)
+
+
+# --- the new text under the old date (t_181c3f2d) ---------------------------------------------------------------------
+# Linear answered two live reads with an issue's new description and its old updatedAt; the next one had the new date.
+
+def early(b, text, for_good=False) -> None:
+    """The person saves ``text``, and the next read of the issue shows it under the date from before. ``for_good``: every
+    read does, until something else changes the issue."""
+    issue = b.fake.issues[b.iid]
+    at = issue["updatedAt"]
+    b.save(text)
+    if for_good:
+        issue["updatedAt"] = at
+    else:
+        b.fake._old[b.iid], b.fake.stale[b.iid] = {**b.fake._node(issue), "updatedAt": at}, 1
+
+
+def later(monkeypatch) -> None:
+    """Linear has had the time it takes to show a new date."""
+    at = lq.now() + li.DATED_WITHIN
+    monkeypatch.setattr(lq, "now", lambda: at)
+
+
+def waits(b, board, linear) -> None:
+    """One sync that sends nothing, holds nothing and leaves both sides as they are."""
+    n = len(b.fake.requests)
+    step = b.sync()
+    assert step["exit"] == 3 and f"{lo.PENDING} {b.card}: {li.WAITS}" in step["stdout"], step
+    assert b.held == [] and b.both == (board, linear) and b.state == lo.PENDING
+    assert not {"IssueUpdate", "AttachmentCreate"} & set(b.fake.ops()[n:])
+
+
+@FIELDS
+def test_a_new_text_under_the_old_date_waits_for_its_date(b):
+    b.save(HALF)
+    b.fake.at["ReadBatch"] = lambda: early(b, FULL)
+    waits(b, HALF, FULL)
+    assert b.fake.stale[b.iid] == 0
+    b.confirmed()
+    b.settled(FULL)
+
+
+@FIELDS
+def test_a_date_that_never_catches_up_holds_the_card(b):
+    b.half_imported()
+    early(b, FULL, for_good=True)
+    waits(b, HALF, FULL)
+    waits(b, HALF, FULL)   # too soon to tell
+    later(b.monkeypatch)
+    assert b.sync()["exit"] == 3
+    assert b.held == [f"person_edit {b.field}"] and b.both == (HALF, FULL)
+    assert b.sync()["exit"] == 3 and b.held == [f"person_edit {b.field}"]   # it does not end by itself
+    assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
+    b.confirmed()
+    b.settled(FULL)
+
+
+@FIELDS
+def test_another_text_under_the_old_date_is_waited_for_again(b):
+    b.half_imported()
+    at = b.fake.issues[b.iid]["updatedAt"]
+    for text in (f"{HALF} c", FULL):
+        early(b, text)
+        b.fake._old[b.iid]["updatedAt"] = at
+        waits(b, HALF, text)
+        later(b.monkeypatch)
+    b.confirmed()
+    b.settled(FULL)
+
+
+@FIELDS
+def test_a_text_seen_early_before_a_confirmation_is_waited_for_again_after_it(b):
+    """The read between the two shows what both sides had, and confirms it under the same date."""
+    before = b.fake._node(b.fake.issues[b.iid])
+    for reply, confirms in ((None, False), (before, True), (None, False)):
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            lo.mark_card(conn, b.card)
+        if reply is None:
+            b.fake.issues[b.iid]["updatedAt"] = before["updatedAt"]
+            early(b, FULL)
+            waits(b, OLD, FULL)
+            later(b.monkeypatch)
+        else:
+            b.fake._old[b.iid], b.fake.stale[b.iid] = reply, 1
+            assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED
+    b.confirmed()
+    b.settled(FULL)
+
+
+@FIELDS
+def test_a_confirmed_text_of_the_board_is_not_replaced_under_the_date_of_its_confirmation(b):
+    b.edit(b.field, AGENT)
+    b.confirmed()
+    assert b.run("archive", b.card)["exit"] == 0
+    early(b, FULL, for_good=True)
+    waits(b, AGENT, FULL)
+    later(b.monkeypatch)
+    assert b.sync()["exit"] == 3
+    assert b.held == [f"person_edit {b.field}"] and b.both == (AGENT, FULL)
+
+
+@FIELDS
+@pytest.mark.parametrize("other", [False, True], ids=["this field", "the other field"])
+def test_an_early_text_beside_an_edit_of_the_board_is_held_at_once(b, other):
+    b.half_imported()
+    b.edit({"title": "body", "body": "title"}[b.field] if other else b.field, AGENT)
+    early(b, FULL)
+    assert b.sync()["exit"] == 3
+    assert b.held == [f"person_edit {b.field}"] and b.both == (HALF if other else AGENT, FULL)
+
+
+@FIELDS
+def test_an_early_text_on_a_card_with_no_dated_confirmation_is_held_at_once(b):
+    b.half_imported()
+    undated(b)
+    early(b, FULL)
+    assert b.sync()["exit"] == 3
+    assert b.held == [f"person_edit {b.field}"] and b.both == (HALF, FULL)
+
+
+@FIELDS
+@pytest.mark.parametrize("text", [FULL, "x" * 50001], ids=["taken", "refused"])
+def test_an_early_text_of_an_issue_a_person_created(tmp_path, monkeypatch, all_assignees_spawnable, field, text):
+    """This board sends at once, as every one without ``send: deferred``: its linear-sync flushes the card twice, and both
+    flushes read the old date. A text that the poll would refuse is not waited for."""
+    linear = Linear()
+    _inject(monkeypatch, linear)
+    _native_board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(linear, title=OLD, description=OLD)
+    assert cli("linear-sync")["exit"] == 0
+    key, issue = "description" if field == "body" else "title", linear.issues[NATIVE]
+    linear.person_edit(NATIVE, **{key: HALF})
+
+    def act():
+        at = issue["updatedAt"]
+        linear.person_edit(NATIVE, **{key: text})
+        issue["updatedAt"] = at
+    linear.at["ReadBatch"] = act
+    n = len(linear.requests)
+    step = cli("linear-sync")
+    with contextlib.closing(kb.connect()) as conn:
+        held = [r[0] for r in conn.execute("SELECT reason FROM kanban_linear_out_conflict")]
+    assert step["exit"] == 3 and held == ([] if text == FULL else [f"person_edit {field}"]), step
+    if text == FULL:
+        assert linear.ops()[n:].count("ReadBatch") == 2
+        issue["updatedAt"] = linear._now()
+        assert cli("linear-sync")["exit"] == 0
+        with contextlib.closing(kb.connect()) as conn:
+            assert conn.execute(f"SELECT {field} FROM tasks").fetchone()[0].endswith(FULL)
+
+
+@FIELDS
+def test_an_early_text_in_the_read_back_of_a_record_write_waits(b):
+    b.save(HALF)
+    at = b.fake.issues[b.iid]["updatedAt"]
+
+    def read_back():
+        node = {**b.fake._node(b.fake.issues[b.iid]), "updatedAt": at}
+        b.fake._old[b.iid], b.fake.stale[b.iid] = node, 99
+
+    def written():
+        b.save(FULL)
+        b.fake.at["ReadBatch"] = read_back
+    b.fake.at["WriteBatch"] = written
+    step = b.sync()
+    assert step["exit"] == 3 and "readback_mismatch" in step["stdout"], step
+    assert b.held == [] and b.both == (HALF, FULL) and b.state == lo.PENDING
+    b.fake.stale[b.iid] = 0
+    b.confirmed()
+    b.settled(FULL)
+
+
+@FIELDS
+def test_an_early_text_in_the_reread_after_an_import_waits(b):
+    b.half_imported()
+    b.save(f"{HALF} c")
+    b.fake.at["Issue"] = lambda: b.fake.at.update(Issue=lambda: early(b, FULL))
+    with contextlib.closing(kb.connect()) as conn:
+        got = lo.flush(conn, b.card, lo.linear_gate(conn).transport.bind(conn))
+    assert b.fake.stale[b.iid] == 0 and got.status == lo.PENDING
+    assert b.held == [] and b.both == (f"{HALF} c", FULL)
+    b.confirmed()
+    b.settled(FULL)
+
+
+def test_an_early_text_beside_a_mask_keeps_the_hidden_line(fake, monkeypatch):
+    card = _card("job", masked.BODY)
+    assert cli("linear-sync")["exit"] == 0
+    iid = _iid(fake, card)
+    sent = fake.issues[iid]["description"]
+    fake.person_edit(iid, description=sent.replace("Fix", "Check"))
+    with monkeypatch.context() as ctx:
+        ctx.setattr(fake, "_ReadBatch", lambda v: down())
+        assert cli("linear-sync")["exit"] == 3
+    at = fake.issues[iid]["updatedAt"]
+    fake.person_edit(iid, description=sent.replace("Fix", "Check and log"))
+    fake._old[iid], fake.stale[iid] = {**fake._node(fake.issues[iid]), "updatedAt": at}, 1
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and li.WAITS in step["stdout"] and masked._body(card) == masked.BODY.replace("Fix", "Check"), step
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    assert masked._body(card) == masked.BODY.replace("Fix", "Check and log") and _state(card) == lo.CONFIRMED
 
 
 # --- a card that main already holds -----------------------------------------------------------------------------------

@@ -1193,7 +1193,8 @@ async def _start_gateway_runtime(config: Optional[GatewayConfig] = None, replace
         if config is None:  # the first load read the default root's platforms under its scope
             resolved_config = _reload_config_keeping_multiplex_verdict(resolved_config)
 
-    exit_on_unavailable_settings(home for _name, home in profile_homes)
+    # In a worker: it reads every served profile's config under that profile's scope, the first build of each.
+    await asyncio.to_thread(exit_on_unavailable_settings, [home for _name, home in profile_homes])
 
     # Multiplex-only: the ONE host gateway decides first. Attach to it, make it serve this profile,
     # replace it (--replace) or refuse — before anything below binds a port or claims a PID file.
