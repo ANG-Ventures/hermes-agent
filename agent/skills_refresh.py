@@ -6,7 +6,8 @@ A turn needs two of them: the skills index the session would build now
 call hands the GIL to another thread, so a walk of 0.02 s alone took over 10 s in front of the
 reply. A turn therefore only :func:`read`\\ s the newest kept answer; one background thread works
 all of them out again ``REFRESH_SECONDS`` after the end of its last full pass, and at once after an in-process skill write
-(:func:`expire`). The same pass fills the skill name table (``tools.skill_name_index``) that ``skill_view``
+(:func:`expire`). A new session's prompt takes the kept index too (:func:`settled`) unless a skill was written in
+this process since; only then, or with nothing kept, is it worked out on the turn. The same pass fills the skill name table (``tools.skill_name_index``) that ``skill_view``
 looks names up in; it is dropped, not kept, by a write. Within one pass every skill folder is walked once, whoever asks (:data:`WALKED`).
 ``skills.background_refresh: false`` turns the background work off for a profile: each turn then
 works both answers out itself.
@@ -23,13 +24,15 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Callable, Optional, TypeVar
 
-from agent.skill_utils import _skills_cfg_get
+from agent.skill_utils import _skills_cfg_get, iter_skill_index_files
 
 logger = logging.getLogger(__name__)
 
 # A skill added or edited by another process is seen by the turns that start this much later, plus one pass.
 REFRESH_SECONDS = 30.0
 KEPT_MAX = 64
+# A new session does not take an answer older than this: passes that take or fail this long are not refreshing it.
+SETTLED_MAX_AGE_SECONDS = 300.0
 
 # Key kind of the name tables. A write in this process drops them at once; other answers stay readable meanwhile.
 NAMES = "names"
@@ -75,6 +78,8 @@ _kept: OrderedDict[tuple, _Kept] = OrderedDict()
 _wake = threading.Event()
 _thread: Optional[threading.Thread] = None
 _next_pass = 0.0
+_written = 0.0  # when this process last wrote a skill (monotonic)
+_last_walks: tuple[float, dict] = (-math.inf, {})  # the folder walks of the newest full pass, and when it began
 
 
 def _entry(key: tuple, compute: Callable[[], Any]) -> _Kept:
@@ -120,6 +125,31 @@ def fresh(key: tuple, compute: Callable[[], Any]) -> Any:
     return value
 
 
+def _settled(started: float) -> bool:
+    """Whether an answer begun at *started* saw every skill this process wrote and is recent."""
+    return started > _written and time.monotonic() - started < SETTLED_MAX_AGE_SECONDS
+
+
+def settled(key: tuple, compute: Callable[[], Any]) -> Any:
+    """:func:`read` for a caller that must have an answer: the kept one, or else one worked out now, from the
+    folder walks of the last pass when those are still good (another session's tools or platform, same folders)."""
+    if not enabled():
+        return fresh(key, compute)
+    with _lock:
+        item = _entry(key, compute)
+        if item.value is not None and not item.failures and _settled(item.started):
+            return item.value
+        walked_at, walks = _last_walks
+    if not _settled(walked_at):
+        return fresh(key, compute)
+    context = contextvars.copy_context()
+    context.run(WALKED.set, dict(walks))
+    value = context.run(compute)
+    with _lock:
+        item.publish(value, walked_at)
+    return value
+
+
 def once_per_pass(walk: Callable[[Path], _T]) -> Callable[[Path], _T]:
     """Within one background pass, *walk* a folder once and hand every asker that result."""
 
@@ -136,12 +166,17 @@ def once_per_pass(walk: Callable[[Path], _T]) -> Callable[[Path], _T]:
     return walked
 
 
+@once_per_pass
+def skill_files(root: Path) -> list[Path]:
+    return list(iter_skill_index_files(root, "SKILL.md"))
+
+
 def expire() -> None:
     """Skill files changed in this process: start the next pass now instead of at its time."""
-    global _next_pass
+    global _next_pass, _written
     drop_names()
     with _lock:
-        _next_pass = 0.0
+        _next_pass, _written = 0.0, time.monotonic()
     _wake.set()
 
 
@@ -155,6 +190,7 @@ def drop_names() -> None:
 
 def refresh(*, everything: bool = True) -> None:
     """One pass on the calling thread: every kept answer, or only the missing ones."""
+    global _last_walks
     with _pass_lock:
         with _lock:
             # The prompt index and the name tables first ("index" < "names" < "search"): they are cheap, a
@@ -179,12 +215,17 @@ def refresh(*, everything: bool = True) -> None:
                 continue
             with _lock:
                 item.publish(value, started)
+        if everything:
+            with _lock:
+                _last_walks = started, walked
 
 
 def clear() -> None:
     """Test / maintenance hook: drop every kept answer once a running pass is done."""
+    global _last_walks
     with _pass_lock, _lock:
         _kept.clear()
+        _last_walks = -math.inf, {}
 
 
 def _loop() -> None:

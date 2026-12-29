@@ -30,6 +30,8 @@ _CHILD = textwrap.dedent("""
     from hermes_constants import get_process_hermes_home
     from providers import get_provider_profile
     from providers import plugin_reload
+    if sys.argv[2] == "private":  # a host where copies cannot be shared
+        plugin_reload.shared_snapshot = lambda plugin_dir: None
 
     before = get_provider_profile("snapshot-demo")
     assert before is not None
@@ -112,7 +114,7 @@ def installation(tmp_path):
 
 
 @contextmanager
-def _provider_process(home: Path, os_temp: Path, stderr_path: Path):
+def _provider_process(home: Path, os_temp: Path, stderr_path: Path, copies: str = "private"):
     env = hermes_child_env(
         ("PATH",), HOME=str(home), HERMES_HOME=str(home), HERMES_RUNTIME_DIR=str(home / "tools"),
         TMPDIR=str(os_temp), TMP=str(os_temp), TEMP=str(os_temp), LANG="C.UTF-8", TZ="UTC",
@@ -122,7 +124,7 @@ def _provider_process(home: Path, os_temp: Path, stderr_path: Path):
             env[key] = str(home) if key != "SYSTEMROOT" else os.environ[key]
     with stderr_path.open("w", encoding="utf-8") as stderr:
         process = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", _CHILD, str(_REPO)],
+            [sys.executable, "-I", "-B", "-c", _CHILD, str(_REPO), copies],
             cwd=_REPO, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=stderr, text=True,
         )
@@ -174,16 +176,17 @@ def _age_cleanup(os_temp: Path) -> list[str]:
     return sorted(removed)
 
 
+@pytest.mark.parametrize("copies", ["private", "shared"])
 @pytest.mark.parametrize("access", ["lazy", "helper"])
 @pytest.mark.parametrize("cleanup", [False, True], ids=["healthy", "aged-temp"])
-def test_retained_release_survives_temp_cleanup_and_update(installation, tmp_path, record_property, access, cleanup):
+def test_retained_release_survives_temp_cleanup_and_update(installation, tmp_path, record_property, access, cleanup, copies):
     home, plugin, os_temp = installation
     stale = os_temp / "stale-control"
     stale.write_text("old", encoding="utf-8")
     os.utime(stale, (_OLD, _OLD))
     fresh = os_temp / "fresh-control"
     fresh.write_text("new", encoding="utf-8")
-    with _provider_process(home, os_temp, tmp_path / "child.stderr") as (ready, send):
+    with _provider_process(home, os_temp, tmp_path / "child.stderr", copies) as (ready, send):
         assert not ready["lazy_loaded"]
         assert (Path(ready["package"]) / "lazy.py").stat().st_mtime < _CUTOFF
         _write_release(plugin, 2)

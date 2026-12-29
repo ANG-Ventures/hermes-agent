@@ -28,8 +28,8 @@ from .db_bootstrap import (
     ensure_external_content_fts,
     integrity_flagged,
     refuse_schema_version_too_new,
-    run_versioned_migrations,
 )
+from .migrate_once import migrate_once
 
 _DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
 _DELETE_SESSION_SCOPE_INSERT_CHUNK = 512
@@ -223,7 +223,8 @@ class SummaryDAG:
             self._conn,
             build_nodes_fts_spec(),
         )
-        run_versioned_migrations(self._conn)
+        assert self._conn is not None
+        migrate_once(self._conn)
         self._ensure_source_window_columns()
         self._conn.commit()
         ensure_lcm_file_permissions(self.db_path)

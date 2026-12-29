@@ -71,6 +71,67 @@ def test_a_turn_never_walks_the_skill_folders(skills, folder_reads):
     assert _by_this_thread(folder_reads) == []
 
 
+@pytest.fixture
+def skill_stats(skills, monkeypatch):
+    """Paths under the skills folder that this thread asked the filesystem about."""
+    seen, me = [], threading.current_thread()
+
+    def spy(name):
+        real = getattr(os, name)
+
+        def call(path=".", *args, **kwargs):
+            if threading.current_thread() is me and not isinstance(path, int) and os.fspath(path).startswith(str(skills)):
+                seen.append(os.fspath(path))
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(os, name, call)
+    for name in ("stat", "lstat", "scandir"):
+        spy(name)
+    return seen
+
+
+def test_a_second_new_session_does_not_look_at_the_skill_files(skills, skill_stats):
+    """t_23b7c3c2: 4,112 stat calls per new session took 0.1 s alone and 10 to 17 s in a gateway with other turns."""
+    first = _skills_prompt(_agent())
+    assert [p for p in skill_stats if p.endswith("SKILL.md")]
+    skill_stats.clear()
+
+    assert _skills_prompt(_agent()) == first
+    assert skill_stats == []
+
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")  # another program's write
+    skills_refresh.refresh()
+    skill_stats.clear()
+    assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+    assert skill_stats == []
+
+
+def test_a_new_kind_of_session_uses_the_walk_of_the_last_pass(skills, skill_stats):
+    """A subagent or another platform has its own index over the same files."""
+    _skills_prompt(_agent())
+    skills_refresh.refresh()
+    skill_stats.clear()
+    other = _agent()
+    other.valid_tool_names = {"skills_list", "skill_view", "terminal"}
+
+    assert "- orchard-ledger:" in _skills_prompt(other)
+    assert not [p for p in skill_stats if p.endswith((".md", "orchard-ledger"))]
+
+
+def test_a_skill_this_process_wrote_is_in_the_next_new_session(skills):
+    _skills_prompt(_agent())
+    skills_refresh.refresh()
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
+    pb.clear_skills_system_prompt_cache()  # what every in-process writer calls
+    assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+
+
+def test_a_new_session_does_not_trust_an_index_that_stopped_refreshing(skills, monkeypatch):
+    _skills_prompt(_agent())
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
+    monkeypatch.setattr(skills_refresh, "SETTLED_MAX_AGE_SECONDS", 0.0)
+    assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+
+
 def test_a_skill_added_and_edited_elsewhere_is_seen_without_a_turn_asking(skills, monkeypatch):
     """The file changes alone reach the next turn; nothing in this process announces them. The live
     interval leaves room for a slow pass inside a minute."""

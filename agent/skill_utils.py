@@ -187,6 +187,12 @@ def skill_matches_environment(frontmatter: dict[str, Any]) -> bool:
     return any(_detect_environment(tag) for tag in tags if tag)
 
 
+def requires_apps_list(frontmatter: dict) -> list[str]:
+    raw = frontmatter.get("requires_apps")
+    items = raw if isinstance(raw, list) else [raw] if raw else []
+    return [str(a).strip() for a in items if str(a).strip()]
+
+
 def skill_matches_apps(frontmatter: dict[str, Any]) -> bool:
     """True when every app named in ``requires_apps:`` has a registered declaration this host satisfies.
 

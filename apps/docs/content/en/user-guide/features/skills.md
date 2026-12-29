@@ -222,7 +222,9 @@ skills:
 ### Background refresh
 
 Hermes checks the skill folders on one background thread, every 30 seconds and right after it
-changes a skill itself. Turns only read the result, so a reply never waits for the folders. If
+changes a skill itself. Turns only read the result, so a reply never waits for the folders. A new
+session also starts from that result: a skill or a `config.yaml` change made by another program
+reaches sessions started after the next check, and a skill Hermes wrote itself is always there. If
 that thread misbehaves, turn it off; no restart is needed:
 
 ```yaml
