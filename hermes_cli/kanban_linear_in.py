@@ -357,6 +357,8 @@ def saved_again(conn, transport: Any, rev: Any, remote: Optional[dict]) -> str:
     if not (remote.get("record_stale") or cp.last_proven(conn, rev.key, remote)):
         return ""
     iid, at = transport._card_iid(rev.key), getattr(remote, "updated_at", "")   # of the read that has the text
+    if not _watermark(conn, iid, CONFIRMED):   # its last confirmation was not dated: the read may be older than that
+        return ""
     return at if at > max(_watermark(conn, iid, f) for f in (*lo.TEXT_FIELDS, CONFIRMED)) else ""
 
 
@@ -368,6 +370,10 @@ def second_import(conn, transport: Any, rev: Any, remote: Optional[dict]) -> tup
     at, live = saved_again(conn, transport, rev, remote), lo._texts(remote)
     if not at or live is None:
         return rev, remote, None
+    if native := getattr(remote, "native", None):   # a person's own issue: the poll does not take each text of it
+        from hermes_cli.kanban_linear_transport import _native_egress
+        if _native_egress(native.get("title"), native.get("description"), real_text=transport.real_text, large=transport.large):
+            return rev, remote, None
     state = rev.payload["state"]
     given = None if lo.origin_in_linear(live["body"], state["body"]) else km.imported(conn, rev.key, live, state["body"])
     if given is None:
@@ -390,7 +396,8 @@ def second_import(conn, transport: Any, rev: Any, remote: Optional[dict]) -> tup
         remote = transport.read(now.kind, now.remote_id)   # in a batch the same reply, against the card as it is now
     except Exception:   # health: allow BLE001 -- as every read of a flush: whatever stopped it, the card waits
         return now, remote, (lo.PENDING, "read_failed")
-    return now, remote, (lo.PENDING, person.MOVED) if saved_again(conn, transport, now, remote) else None
+    older = getattr(remote, "updated_at", at) < at   # than the save just taken in: it says nothing of the card
+    return now, remote, (lo.PENDING, person.MOVED) if older or saved_again(conn, transport, now, remote) else None
 
 
 def _ack_current(conn, enr: InEnrollment, kind: str, key: str) -> None:

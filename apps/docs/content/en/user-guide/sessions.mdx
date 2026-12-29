@@ -1124,10 +1124,10 @@ That reverts groups/channels to a single shared session per room, which preserve
 Not available yet. The `session_search` tool searches every session the agent has, so in a group chat
 the agent can find and quote one member's conversation, or yours, while answering another. The setting
 meant to limit that, `group_sessions.recall_scope: sender`, cannot be enforced yet, so this version
-refuses a config that sets it: the gateway does not start, and `hermes doctor` names the setting. It will
-return when it can be enforced. Until then recall is not limited by sender: do not put this agent in a
-chat with people who must not reach the operator's history, and to keep people fully apart, give each of
-them their own [profile](./profiles.md).
+refuses a config that sets it: `hermes config set` and the dashboard do not save it, the gateway does not
+start, and `hermes doctor` names the setting. It will return when it can be enforced. Until then recall is
+not limited by sender: do not put this agent in a chat with people who must not reach the operator's
+history, and to keep people fully apart, give each of them their own [profile](./profiles.md).
 
 ### Keeping group chats out of long-term memory
 

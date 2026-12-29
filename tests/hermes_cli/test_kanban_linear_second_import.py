@@ -12,7 +12,8 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_in as li, kanban_linear_out as lo, kanban_linear_transport as lt
+from hermes_cli import (kanban_db as kb, kanban_linear_in as li, kanban_linear_out as lo, kanban_linear_person as person,
+                        kanban_linear_transport as lt)
 from tests.hermes_cli import test_kanban_linear_masked_texts as masked
 from tests.hermes_cli.linear_fake import PERSON, RecoveryLinear
 from tests.hermes_cli.test_kanban_linear_checkpoint import cold, matched
@@ -223,6 +224,25 @@ def test_a_second_save_of_an_issue_a_person_created(tmp_path, monkeypatch, all_a
         assert text.endswith(FULL) and lo.card_state(conn, card) == lo.CONFIRMED
 
 
+@FIELDS
+def test_a_second_save_the_poll_would_refuse_of_an_issue_a_person_created_is_held(
+        tmp_path, monkeypatch, all_assignees_spawnable, field):
+    linear = Linear()
+    _inject(monkeypatch, linear)
+    _native_board(tmp_path, monkeypatch, creators=[PERSON])
+    _native(linear, title=OLD, description=OLD)
+    assert cli("linear-sync")["exit"] == 0
+    key = "description" if field == "body" else "title"
+    linear.person_edit(NATIVE, **{key: HALF})
+    linear.at["ReadBatch"] = lambda: linear.person_edit(NATIVE, **{key: "x" * 50001})
+    step = cli("linear-sync")
+    assert step["exit"] == 3 and "applied=1" in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert [r[0] for r in conn.execute("SELECT reason FROM kanban_linear_out_conflict")] == [f"person_edit {field}"]
+        (text,), = conn.execute(f"SELECT {field} FROM tasks").fetchall()
+        assert text.endswith(HALF)
+
+
 # --- what the board has not sent is never overwritten -----------------------------------------------------------------
 
 @FIELDS
@@ -327,6 +347,62 @@ def test_an_old_read_that_confirms_does_not_make_a_later_old_read_a_save(b):
         b.fake._old[b.iid], b.fake.stale[b.iid] = old, 1
         assert b.sync()["exit"] == status and b.fake.stale[b.iid] == 0
     assert b.both == (AGENT, AGENT) and b.held == [f"person_edit {b.field}"]
+
+
+def undated(b) -> None:
+    """``b``'s card as one last confirmed before a confirmation kept the date of its read."""
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        assert conn.execute("DELETE FROM linear_in_watermarks WHERE field = ?", (li.CONFIRMED,)).rowcount == 1
+
+
+@FIELDS
+def test_an_old_read_of_a_card_with_no_dated_confirmation_is_held(b):
+    """The board's text is newer than the person's, and nothing on the board says so."""
+    b.half_imported()
+    b.edit(b.field, AGENT)
+    b.save(FULL)
+    assert b.sync()["exit"] == 3
+    behind = b.fake._node(b.fake.issues[b.iid])
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    b.confirmed()
+    undated(b)
+    assert b.run("archive", b.card)["exit"] == 0
+    b.fake._old[b.iid], b.fake.stale[b.iid] = behind, 1
+    assert b.sync()["exit"] == 3
+    assert b.held == [f"person_edit {b.field}"] and b.both == (AGENT, AGENT)
+
+
+@FIELDS
+def test_a_second_save_is_taken_in_again_from_the_next_confirmation_on(b):
+    undated(b)
+    b.half_imported()
+    b.save(FULL)
+    assert b.sync()["exit"] == 3
+    assert b.held == [f"person_edit {b.field}"] and b.both == (HALF, FULL)
+    assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
+    b.confirmed()
+    b.half_imported()
+    b.save(FULL)
+    b.confirmed()
+    b.settled(FULL)
+
+
+@FIELDS
+def test_a_reread_from_before_the_save_just_taken_in_is_not_held_against_it(b):
+    """A single card's flush reads again after the import, and that read may lag."""
+    b.half_imported()
+    behind = b.fake._node(b.fake.issues[b.iid])
+    b.save(FULL)
+
+    def lag():
+        b.fake._old[b.iid], b.fake.stale[b.iid] = behind, 1
+    b.fake.at["Issue"] = lambda: b.fake.at.update(Issue=lag)
+    with contextlib.closing(kb.connect()) as conn:
+        got = lo.flush(conn, b.card, lo.linear_gate(conn).transport.bind(conn))
+    assert b.fake.stale[b.iid] == 0 and (got.status, got.reason) == (lo.PENDING, person.MOVED)
+    assert b.held == [] and b.both == (FULL, FULL)
+    b.confirmed()
+    b.settled(FULL)
 
 
 def test_a_flush_before_the_first_poll_of_a_board_takes_a_save_in(tmp_path, monkeypatch, all_assignees_spawnable):

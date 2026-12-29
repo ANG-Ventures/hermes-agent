@@ -635,6 +635,7 @@ def config_write_generation() -> int:
 def _write(config_path: PathLike, changes: Changes) -> None:
     global _WRITE_GENERATION
     refuse_ignored_write()
+    _refuse_unavailable(config_path, changes)
     backend, home = _route(config_path)
     try:
         backend.write_changes(home, changes)
@@ -659,7 +660,9 @@ def create_config_if_absent(config_path: PathLike, document: dict) -> bool:
             code="config_exclusive_create_unsupported",
         )
     from utils.files import atomic_roundtrip_yaml_create_exclusive
+    from hermes_cli.config_unavailable import refuse_unavailable_document
 
+    refuse_unavailable_document(document, dict)
     target = Path(config_path)
     created = atomic_roundtrip_yaml_create_exclusive(target, document)
     if created:
@@ -697,13 +700,23 @@ def _refuse_redacted_sets(config_path: PathLike, sets: Mapping[str, Any]) -> Non
     check the document writer (``hermes_cli.config._write_config_state``) runs."""
     from hermes_cli.config_credential_values import refuse_redacted_config_sets
 
-    def read_old() -> Any:  # a guard read: never the read base a Remote Config edit diffs against
-        try:
-            return keeping_read_base(lambda: read_config_doc(config_path)) or {}
-        except FileNotFoundError:
-            return {}
+    refuse_redacted_config_sets(sets, lambda: _guard_read(config_path))
 
-    refuse_redacted_config_sets(sets, read_old)
+
+def _refuse_unavailable(config_path: PathLike, changes: Changes) -> None:
+    """No write adds a setting this version refuses to load (``hermes_cli.config_unavailable``)."""
+    from hermes_cli.config_unavailable import refuse_unavailable_document, refuse_unavailable_sets
+
+    refuse_unavailable_document(changes.document, lambda: _guard_read(config_path))
+    refuse_unavailable_sets(changes.set)
+
+
+def _guard_read(config_path: PathLike) -> Any:
+    """The config on disk for a write guard: never the read base a Remote Config edit diffs against."""
+    try:
+        return keeping_read_base(lambda: read_config_doc(config_path)) or {}
+    except FileNotFoundError:
+        return {}
 
 
 def keeping_read_base(read):
