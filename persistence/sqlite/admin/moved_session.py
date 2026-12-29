@@ -6,7 +6,10 @@ one snapshot, and in the transaction of every append by what any change to them 
 count and not a second reading of the transcript under the write lock.
 
 :func:`missing` is the last word before the source goes: everything it holds against this store, field for field and in
-order, in one read snapshot of each side.
+order, in one read snapshot of each side. What the caller does when nothing is missing (*then*: it marks the source for
+deletion) runs under this store's write lock, after a check there that no compared session changed since the snapshot
+(:func:`_stamp` again, and the row and usage): a writer that removes a session during the look cannot leave the source
+deleted and nothing here.
 """
 
 from __future__ import annotations
@@ -17,12 +20,12 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Collection, Iterator, Literal, Mapping, Optional
+from typing import Any, Callable, Collection, Iterator, Literal, Mapping, Optional
 
 from persistence import CorruptStoreError
 from persistence.conversation.sessions import MAX_TITLE_LENGTH
 from persistence.core.admin import MoveProgress, MoveSourceUnreadable
-from persistence.core.errors import SessionFileRefused
+from persistence.core.errors import SessionFileRefused, TransientStoreError
 from persistence.sqlite._state.dbfile import _connect_tracked_db, has_invalid_sqlite_header_preopen
 
 from .._holder import StoreHolder
@@ -237,10 +240,13 @@ def _usage_plan(conn, session_id: str, usage: list[dict[str, Any]]) -> tuple[lis
         texts = any(row[c] not in (None, resident.get(c)) for c in ("cost_status", "cost_source"))
         if behind and ahead or texts and not (behind or ahead):
             return [], f"its usage of {row['model']} differs"
+        # The range in which the bucket was used is both sides', whichever counted more.
+        seen = {c: pick(v) for c, pick in (("first_seen", min), ("last_seen", max))
+                if (v := [x for x in (row.get(c), resident.get(c)) if x is not None])}
         if behind:
-            seen = {"first_seen": min, "last_seen": max}
-            writes.append({**row, **{c: pick(v) for c, pick in seen.items()
-                                     if (v := [x for x in (row[c], resident[c]) if x is not None])}})
+            writes.append({**row, **seen})
+        elif any(resident.get(c) != v for c, v in seen.items()):
+            writes.append({**resident, **seen})
     return writes, ""
 
 
@@ -374,9 +380,32 @@ def land(  # health: allow CC -- one loop: read ahead, check, write, let others 
             time.sleep(min(timings["exec_s"] + timings["commit_s"], hold_s))  # others wait for the lock too
 
 
-def missing(target: Any, source: Any, *, copies: Collection[str], only: Optional[Collection[str]]) -> dict[str, str]:
+def missing(target: Any, source: Any, *, copies: Collection[str], only: Optional[Collection[str]],
+            then: Optional[Callable[[], None]] = None, deadline: Optional[float] = None) -> dict[str, str]:
     """See ``ProfileRepairAdmin.moved_sessions_missing``."""
+    out, seen = _compare(target, source, copies=copies, only=only)
+    if out or then is None:
+        return out
+
+    def _fenced(conn) -> bool:
+        """Under this store's write lock, where no writer can come between the check and what *then* does."""
+        if not all(_stamp(conn, payload["session"]["id"]) == stamp and _plan(conn, payload) == ({}, [], "")
+                   for stamp, payload in seen):
+            return False
+        then()
+        return True
+    with target._writer("moved_sessions_missing") as holder:
+        if holder._execute_write(_fenced, None if deadline is None else max(deadline - time.monotonic(), 1.0)):
+            return {}
+    raise TransientStoreError("a compared session changed in this store during the comparison", reason="busy")
+
+
+def _compare(target: Any, source: Any, *, copies: Collection[str], only: Optional[Collection[str]],
+             ) -> tuple[dict[str, str], list[tuple[tuple, Mapping[str, Any]]]]:
+    """What is missing here, and of each session compared with this store what it looked like here (:func:`_stamp`)
+    and the source's row and usage."""
     out: dict[str, str] = {}
+    seen: list[tuple[tuple, Mapping[str, Any]]] = []
     with _snapshot(target) as home, _source_snapshot(source) as unit:
         with _source_read():
             columns = [c for c in _table_columns(unit, "messages") if c not in _DERIVED]
@@ -391,11 +420,13 @@ def missing(target: Any, source: Any, *, copies: Collection[str], only: Optional
                     out[session_id] = "the unit wrote to its copy of this session"
             elif absent:
                 out[session_id] = f"the session store has no message column {', '.join(sorted(absent))}"
-            elif not _stamp(home, session_id):
+            elif not (stamp := _stamp(home, session_id)):
                 out[session_id] = "it is not in the session store"
             elif why := _first_gap(home, payload, columns, first, theirs):
                 out[session_id] = why
-    return out
+            else:
+                seen.append((stamp, payload))
+    return out, seen
 
 
 def _first_gap(home, payload: Mapping[str, Any], columns: list[str], first: Optional[tuple], theirs: sqlite3.Cursor) -> str:

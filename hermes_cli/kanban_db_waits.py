@@ -1,6 +1,8 @@
-"""D2: project park and review events into task_waits. Never drive a transition from this projection."""
+"""D2: project park and review waits. Read and settle explicit park waits."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import re
 import sqlite3
@@ -11,7 +13,6 @@ from typing import Iterable, Optional
 from hermes_cli import record_switch
 from hermes_cli import kanban_records as records
 from hermes_cli.kanban_db_schedule import parse_until_iso
-from hermes_cli.kanban_pr_gate import _gate_ref_text
 
 SCOPES = ("park", "review", "spawn")
 STATES = ("open", "satisfied", "released", "withdrawn")
@@ -87,7 +88,7 @@ def parse_spec(spec: str) -> tuple[str, Optional[str]]:
 def open_wait(conn: sqlite3.Connection, task_id: str, *, scope: str, kind: str, target: Optional[str] = None,
               on_actor: Optional[str] = None, release_by: str = "auto", due_at: Optional[int] = None,
               resume_status: Optional[str] = None, reason: Optional[str] = None, source: str = "declared",
-              event_id: Optional[int] = None, run_id: Optional[int] = None) -> int:
+              event_id: Optional[int] = None, run_id: Optional[int] = None, opened_by: Optional[str] = None) -> int:
     # A review can precede PR publication or have no PR at all. Keep declared specs strict.
     if not (source in ('event', 'backfill') and scope == 'review' and _ONLY_SCOPE.get(kind) == scope and target is None):
         target = _target(kind, target)
@@ -99,11 +100,11 @@ def open_wait(conn: sqlite3.Connection, task_id: str, *, scope: str, kind: str, 
         raise WaitRefused("wait kind 'time' needs due_at")
     cur = conn.execute(
         "INSERT INTO task_waits (task_id, scope, kind, target, on_actor, release_by, due_at, resume_status, reason, "
-        "source, opened_event_id, opened_run_id, opened_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
+        "source, opened_event_id, opened_run_id, opened_by, opened_at) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? "
         "WHERE NOT EXISTS (SELECT 1 FROM task_waits WHERE task_id=? AND state='open' AND scope=? "
         "AND kind=? AND target IS ? AND due_at IS ? AND on_actor IS ?)",
         (task_id, scope, kind, target, on_actor, release_by, due_at, resume_status, reason, source, event_id, run_id,
-         int(time.time()), task_id, scope, kind, target, due_at, on_actor))
+         opened_by, int(time.time()), task_id, scope, kind, target, due_at, on_actor))
     if cur.rowcount:
         return cur.lastrowid
     return conn.execute("SELECT id FROM task_waits WHERE task_id=? AND state='open' AND scope=? "
@@ -135,7 +136,16 @@ def _filters(**given) -> tuple[str, list]:
 
 def open_waits(conn: sqlite3.Connection, task_id: str, *, scope: Optional[str] = None) -> tuple[Wait, ...]:
     """Oldest first. ``()`` means none is open; a table that cannot be read raises ``RecordsUnreadable``."""
-    where, args = _filters(task_id=task_id, scope=scope)
+    return _read_open(conn, task_id=task_id, scope=scope)
+
+
+def find_open(conn: sqlite3.Connection, *, kind=None, scope=None) -> tuple[Wait, ...]:
+    """Board-wide open waits, with the same fail-closed contract as open_waits."""
+    return _read_open(conn, kind=kind, scope=scope)
+
+
+def _read_open(conn, **filters):
+    where, args = _filters(**filters)
     try:
         cur = conn.execute(f"SELECT * FROM task_waits {where} ORDER BY id", args)
         names = [col[0] for col in cur.description]
@@ -189,8 +199,11 @@ def _specs(kind, data, body, at):
     return _text_specs(at, data.get('reason'), body) or _UNKNOWN
 
 
-def _text_specs(at, *texts):
-    for text in texts:
+def _text_specs(at, reason, body=None):
+    from hermes_cli.kanban_pr_gate import _deploy_checks, _gate_ref_text, _LINE_LEAD, PrRef
+
+    prose = _PR_RE.sub(' ', reason or '')
+    for text in (reason, body):
         matches = []
         for line in (text or '').splitlines():
             # Accept the gate's Markdown and inline forms, not PRs in unmarked prose.
@@ -198,9 +211,15 @@ def _text_specs(at, *texts):
                 continue
             ref = _gate_ref_text(line)
             if ref and _PR_RE.fullmatch(ref):
-                matches.append('pr_merged:' + ref)
+                repo, number = ref.rsplit('#', 1)
+                checks = _deploy_checks([PrRef(repo.lower(), int(number))], reason=prose, body=body)
+                matches.append(('pr_deployed:' if checks else 'pr_merged:') + ref)
             else:
-                matches.extend(_LINE.findall(line))
+                declared = _LINE.findall(line)
+                if ref is None and not declared and line.lstrip(_LINE_LEAD).lower().startswith('unblock_when'):
+                    # A bare or malformed replacement must not revive an earlier PR.
+                    return _UNKNOWN
+                matches.extend(declared)
         if matches:
             out = []
             for spec in matches:
@@ -212,12 +231,28 @@ def _text_specs(at, *texts):
     return []
 
 
+def _operator_hold(name, data):
+    from hermes_cli.kanban_pr_gate import owner_holds_unblock
+
+    return name in _OPERATOR or (name in ('pr_merged', 'pr_deployed') and owner_holds_unblock(data.get('reason')))
+
+
+# W1 projected merge waits without operator/deploy constraints. Only trust
+# projected rows opened by the corrected writer, never parse prose at gate time.
+_PR_WRITER = 'pr_wait_projection'
+
+
+def _legacy_pr(name, source, opener):
+    return name in ('pr_merged', 'pr_deployed') and source in ('event', 'backfill') and opener != _PR_WRITER
+
+
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
         open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
                   reason=data.get('reason'), resume_status=data.get('source_status'),
-                  release_by='operator' if name in _OPERATOR else 'auto',
-                  source=source, event_id=event_id, run_id=run_id)
+                  release_by='operator' if _operator_hold(name, data) else 'auto',
+                  source=source, event_id=event_id, run_id=run_id,
+                  opened_by=_PR_WRITER if name in ('pr_merged', 'pr_deployed') else None)
 
 
 def card_turn(conn: sqlite3.Connection, task_id: str) -> Optional[Wait]:
@@ -232,33 +267,59 @@ def _review_claim(conn, task_id):
         "THEN json_extract(e.payload,'$.source_status')='review' END LIMIT 1", (task_id,)).fetchone()
 
 
-def _review_spec(conn, task_id, reviewer):
+def _review_prs(conn, args):
+    # Only open PRs are indexed by card. Read merged history once per repair pass.
+    first = {}
+    for tid, repo, number, ended in conn.execute(
+            "SELECT task_id,repo,number,ended_at FROM card_prs WHERE role='implements' "
+            "AND (ended_at IS NULL OR end_reason='merged') "
+            "AND (?1 IS NULL OR task_id IN (SELECT value FROM json_each(?1))) "
+            "ORDER BY ended_at IS NOT NULL,id", args):
+        first.setdefault(tid, (repo, number, ended))
+    return first
+
+
+def _approved(conn, task_id, repo, number):
+    from hermes_cli import kanban_records_reviews as reviews
+
+    # D1 clears the head when an approval is invalidated by its own comment.
+    verdict = conn.execute(
+        "SELECT v.verdict,v.head_sha,c.id,c.open_event,c.opened_at FROM pr_verdicts v "
+        "JOIN review_cycles c ON c.id=v.cycle_id AND c.task_id=v.task_id "
+        "WHERE v.task_id=? AND c.closed_at IS NULL AND v.verdict IN ('approve','changes_requested') "
+        "AND (? IS NULL OR (v.repo IS NULL AND v.number IS NULL) OR (v.repo=? AND v.number=?)) "
+        "ORDER BY v.id DESC LIMIT 1", (task_id, repo, repo, number)).fetchone()
+    if not verdict or verdict[0] != 'approve' or not verdict[1]:
+        return False
+    # A switch-off or raw exit can leave D1's cycle open. Use its read-only
+    # episode checks, never its mutating cycle repair during a preview.
+    seen = reviews._seen(conn, task_id)
+    after = verdict[3] or 0
+    return not (reviews._ended_by_event(conn, task_id, after, seen.event)
+                or reviews._entered_again(conn, task_id, after, seen.event)
+                or reviews._ended_raw(conn, task_id, verdict[2:], seen))
+
+
+def _review_spec(conn, task_id, reviewer, prs):
     from hermes_cli.kanban_db import is_review_hold_assignee
 
-    # One turn per card. Prefer a still-open PR as its target; corrections that
-    # retired an old PR do not count as pending merges.
-    prs = conn.execute(
-        "SELECT repo,number,ended_at FROM card_prs WHERE task_id=? AND role='implements' "
-        "AND (ended_at IS NULL OR end_reason='merged') ORDER BY ended_at IS NOT NULL,id", (task_id,)).fetchall()
-    target = f'{prs[0][0]}#{prs[0][1]}' if prs else None
-    if prs and prs[0][2] is not None and conn.execute(
+    repo, number, ended = prs.get(task_id, (None, None, None))
+    target = f'{repo}#{number}' if repo else None
+    if ended is not None and conn.execute(
             "SELECT 1 FROM close_conditions WHERE task_id=? AND kind='evidence' AND state='open'",
             (task_id,)).fetchone():
         return 'live_evidence', target, None
-    verdict = conn.execute(
-        "SELECT v.verdict FROM pr_verdicts v JOIN review_cycles c ON c.id=v.cycle_id AND c.task_id=v.task_id "
-        "WHERE v.task_id=? AND c.closed_at IS NULL AND v.verdict IN ('approve','changes_requested') "
-        "ORDER BY v.id DESC LIMIT 1", (task_id,)).fetchone()
-    if verdict and verdict[0] == 'approve':
+    # After merge the review lane owns final closure, not the lander.
+    if ended is None and _approved(conn, task_id, repo, number):
         return 'land', target, None
     if is_review_hold_assignee(reviewer):
         return 'checks', target, None
     return 'verdict', target, reviewer
 
 
-def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None):
+def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None, prs=None):
     current = open_waits(conn, task_id, scope='review')
-    if status != 'review' and not (status == 'running' and current and _review_claim(conn, task_id)):
+    if status != 'review' and not (status == 'running' and _review_claim(conn, task_id)):
         if not current:
             return False
         if apply:
@@ -266,7 +327,9 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
         return True
     if reviewer is None:
         reviewer = conn.execute('SELECT assignee FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
-    spec = _review_spec(conn, task_id, reviewer)
+    if prs is None:
+        prs = _review_prs(conn, (json.dumps([task_id]),))
+    spec = _review_spec(conn, task_id, reviewer, prs)
     if len(current) == 1 and (current[0].kind, current[0].target, current[0].on_actor) == spec:
         return False
     if apply:
@@ -279,11 +342,12 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
 
 
 def _repair_reviews(conn, args, apply):
-    return [tid for tid, status in conn.execute(
-        "SELECT id,status FROM tasks WHERE (status='review' OR id IN "
+    cards = conn.execute(
+        "SELECT id,status FROM tasks WHERE (status IN ('review','running') OR id IN "
         "(SELECT task_id FROM task_waits WHERE scope='review' AND state='open')) "
-        "AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
-        if _review(conn, tid, status, apply=apply)]
+        "AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args).fetchall()
+    prs = _review_prs(conn, (json.dumps([tid for tid, _ in cards]),)) if cards else {}
+    return [tid for tid, status in cards if _review(conn, tid, status, apply=apply, prs=prs)]
 
 
 def _project(conn, fn, *args):
@@ -303,7 +367,27 @@ def _project(conn, fn, *args):
         conn.execute('RELEASE shadow_waits')
 
 
+# unblock_task owns its IMMEDIATE transaction. Check the gate's evidence inside
+# that transaction, before the ordinary exit projection releases all park rows.
+_pr_release = ContextVar('pr_release', default=None)
+
+
+@contextmanager
+def pr_release(conn, task_id, expected):
+    token = _pr_release.set((conn, task_id, expected))
+    try:
+        yield
+    finally:
+        _pr_release.reset(token)
+
+
 def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
+    release = _pr_release.get()
+    if release and release[:2] == (conn, task_id) and kind == 'unblocked':
+        expected = release[2]
+        if mode() != 'on' or open_waits(conn, task_id) != expected:
+            raise WaitRefused('waits changed during PR gate evaluation')
+        close_waits(conn, task_id, state='satisfied', ids=[w.id for w in expected], closed_by='pr_gate')
     _project(conn, _event, task_id, kind, payload, event_id, run_id, landing)
 
 
@@ -319,6 +403,10 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status not in PARKED:
         close_waits(conn, task_id, scope='park', state='released')
+    elif kind == 'edited' and 'body' in data.get('fields', ()):
+        # The dispatcher evaluates PR gates before its periodic repair pass.
+        if any(w.kind in ('pr_merged', 'pr_deployed') for w in open_waits(conn, task_id, scope='park')):
+            reconcile(conn, [task_id])
     elif kind in OPENERS:
         at = conn.execute('SELECT created_at FROM task_events WHERE id=?', (event_id,)).fetchone()[0]
         if kind == 'blocked' and data.get('auto'):
@@ -367,19 +455,30 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
-    for wid, name, origin, opened, state, target, due, writer, closer in waits:
+    settled = set()
+    for wid, name, origin, opened, state, target, due, writer, closer, release_by, opener in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
             if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
-        elif stale or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
+                if closer == 'pr_gate' and state == 'satisfied':
+                    settled.add((name, target, due))
+        elif stale or (writer in ('event', 'backfill') and (name == 'unknown' or eid)
                        and (name, target, due) not in specs):
+            replace.append(wid)
+        elif release_by == 'auto' and (
+                _legacy_pr(name, writer, opener) or (origin is not None and _operator_hold(name, data))):
+            # Replace W1 projections even when the predicate itself is unchanged.
             replace.append(wid)
         elif not known:
             missing.clear()
         else:
             missing.discard((name, target, due))
+    # An edit can leave only previously settled merges. Give the ordinary
+    # gate one retained predicate to recheck and perform the actual unblock.
+    if replace and set(specs) <= settled:
+        missing.add(specs[0])
     if apply:
         if replace:
             # An edited body can later restore the same predicate. This isn't a manual close.
@@ -403,7 +502,8 @@ def reconcile(conn, candidates=None, *, apply=True):
     # Only open waits are indexed. Group history once rather than scan it for each card.
     by_card = {}
     for tid, *wait in conn.execute(
-            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by "
+            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,"
+            "w.closed_by,w.release_by,w.opened_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
@@ -430,3 +530,112 @@ def pending_repairs(conn):
 
 def on_tick(conn, candidates):
     _project(conn, reconcile, candidates)
+
+
+def pr_cards(conn, contexts=None):
+    """Group by card, retaining non-PR and manual holds for the all-clear check."""
+    from hermes_cli import kanban_db as kb, kanban_pr_gate as gate
+
+    groups = {}
+    try:
+        for row in find_open(conn):
+            groups.setdefault(row.task_id, []).append(row)
+        cards = {}
+        for tid, rows in sorted(groups.items()):
+            refs = {}
+            for row in rows:
+                if row.scope == 'park' and row.release_by == 'auto' and row.kind in ('pr_merged', 'pr_deployed'):
+                    repo, number = _target(row.kind, row.target).rsplit('#', 1)
+                    refs[row.id] = gate.PrRef(repo, int(number))
+            if not refs or kb._task_status(conn, tid) != 'blocked':
+                continue
+            snapshot = tuple(rows)
+            if contexts is None or contexts.get(tid) == (snapshot, None):
+                cards[tid] = snapshot, refs
+        # Edits while projection was off leave even corrected writers stale.
+        # Preview only projected candidates; explicit waits are authoritative.
+        projected = [tid for tid, (rows, refs) in cards.items()
+                     if any(r.id in refs and r.source in ('event', 'backfill') for r in rows)]
+        if projected:
+            for tid in reconcile(conn, projected, apply=False):
+                cards.pop(tid, None)
+        return cards
+    except (records.RecordsUnreadable, sqlite3.Error, ValueError, AttributeError) as exc:
+        gate._log.warning('kanban PR-gate: waits unavailable; holding row decisions: %s', exc)
+        return {}
+
+
+def pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, apply, warned):
+    from hermes_cli import kanban_pr_gate as gate
+
+    names = tuple(dict.fromkeys(map(str, refs.values())))
+    entries = {ref: resolver.resolve(ref) for ref in dict.fromkeys(refs.values())}
+    missing = [ref for ref, entry in entries.items() if entry is None]
+    satisfied, pending = [], []
+    for row in rows:
+        ref = refs.get(row.id)
+        if not entries.get(ref) or entries[ref].state != 'MERGED':
+            continue
+        entry = entries[ref]
+        if row.kind == 'pr_deployed':
+            tree = gate.deploy_tree_for(ref.repo)
+            live = gate._deployment(tree, entry.sha, prefetched, deploy_fn)
+            if not live:
+                if live is False:
+                    pending.append((ref, entry, tree))
+                continue
+        satisfied.append(row.id)
+
+    if len(satisfied) == len(rows):
+        detail = gate._satisfied_sentence(list(entries.items()))
+        if not apply:
+            return gate.GateOutcome(tid, 'unblocked', names, detail)
+        with pr_release(conn, tid, rows):
+            return gate._apply_satisfied(conn, tid, names, detail)
+    # A merge is permanent. A deploy can roll back before the last sibling clears.
+    satisfied = [row.id for row in rows if row.id in satisfied and row.kind == 'pr_merged']
+    if satisfied and apply:
+        from hermes_cli import kanban_db as kb
+
+        with kb.write_txn(conn):
+            if open_waits(conn, tid) == rows and kb._task_status(conn, tid) == 'blocked':
+                close_waits(conn, tid, ids=satisfied, state='satisfied', closed_by='pr_gate')
+    if missing:
+        if resolver.budget_exhausted:
+            return gate.GateOutcome(tid, 'budget_exhausted', names, 'lookup budget spent this tick; deferred')
+        for ref in missing:
+            if apply and ref not in warned:
+                gate._log.warning('kanban PR-gate: could not resolve PR state for %s (%s); taking no action', tid, ref)
+                warned.add(ref)
+        return gate.GateOutcome(tid, 'lookup_failed', names, 'PR state lookup failed')
+
+    return _wait_hold(conn, tid, names, entries, pending, apply)
+
+
+def _wait_hold(conn, tid, names, entries, pending, apply):
+    from hermes_cli import kanban_pr_gate as gate
+
+    closed = [(r, e) for r, e in entries.items() if e.state == 'CLOSED']
+    if closed:
+        detail = gate._closed_sentence(closed)
+        if apply and not gate._already_flagged_closed(conn, tid, (r for r, _ in closed)):
+            gate._safe_comment(conn, tid, detail)
+        return gate.GateOutcome(tid, 'closed_unmerged', names, detail)
+    if pending:
+        detail = gate._awaiting_deploy_sentence(pending)
+        marker = gate._deploy_marker((tree or gate._UNVERIFIABLE_TREE, e.sha) for _, e, tree in pending)
+        if apply and not gate._has_comment_marker(conn, tid, marker):
+            gate._safe_comment(conn, tid, detail)
+        return gate.GateOutcome(tid, 'awaiting_deploy', names, detail)
+    return gate.GateOutcome(tid, 'held', names, 'at least one wait is still open')
+
+
+def compare_pr_outcomes(conn, cards, outcomes, resolver, prefetched, deploy_fn):
+    from hermes_cli import kanban_pr_gate as gate
+
+    old = {o.task_id: o.action for o in outcomes}
+    new = {tid: pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, False, set()).action
+           for tid, (rows, refs) in cards.items()}
+    for tid in old.keys() | new.keys():
+        if old.get(tid) != new.get(tid):
+            gate._log.warning('kanban PR-gate shadow %s: text=%s waits=%s', tid, old.get(tid), new.get(tid))

@@ -274,6 +274,15 @@ def linear_requeue_removed_links(conn: sqlite3.Connection, stamps: dict[str, str
                 "task_links WHERE parent_id = ? AND child_id = ?)", (key, kind, child, parent, child))
 
 
+def linear_take_over_retained(conn: sqlite3.Connection, table: str) -> None:
+    """Keep what an earlier enrollment's retained ``table`` holds of the sent comments that are not queued. Not one whose
+    card is gone (t_c59cf230): :func:`_state` reads it as gone too, so no read-back could confirm it."""
+    conn.execute("INSERT OR IGNORE INTO kanban_capture_retained SELECT r.* "
+                 f'FROM "{table}" r JOIN tasks t ON t.id = r.task_id '
+                 "JOIN kanban_linear_out_sent s ON s.kind = 'comment' AND s.key = CAST(r.comment_id AS TEXT) "
+                 "WHERE NOT EXISTS (SELECT 1 FROM kanban_capture_dirty d WHERE d.kind = 'comment' AND d.key = s.key)")
+
+
 def linear_disposition(conn: sqlite3.Connection) -> tuple[int, dict[str, int], dict[str, int], dict[str, int]]:
     """Included count, excluded by status, cross-scope links and excluded-only links (both by kind)."""
     cohort = _COHORT if has_linear_exclusion_table(conn) else "WITH cohort(id) AS (SELECT id FROM tasks)"
@@ -589,7 +598,8 @@ CAPTURE_TRIGGERS = {
 _SNAPSHOT = (
     "INSERT INTO kanban_capture_dirty (kind, key, generation) SELECT 'card', id, 1 FROM tasks",
     "INSERT INTO kanban_capture_dirty (kind, key, generation) "
-    "SELECT 'comment', CAST(id AS TEXT), 1 FROM task_comments",
+    "SELECT 'comment', CAST(id AS TEXT), 1 FROM task_comments "
+    "WHERE task_id IN (SELECT id FROM tasks)",   # one a raw card delete orphaned is gone (see _state), nothing to send
     "INSERT INTO kanban_capture_dirty (kind, key, generation) "
     "SELECT 'link', parent_id || '>' || child_id, 1 FROM task_links",
 )
