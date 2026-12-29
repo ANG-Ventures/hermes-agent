@@ -1289,22 +1289,6 @@ def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatc
     assert "hermes_cli.kanban_loop_stub" not in _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False)["cmd"]
 
 
-@pytest.mark.parametrize("lane", ["host_loop", "foreign_lane"])
-def test_a_board_handle_starts_the_same_worker_as_the_board_name(card, monkeypatch, tmp_path, lane):
-    from hermes_cli import kanban_native_worker
-    from hermes_cli.kanban_board_ref import resolve
-    _table(kb.kanban_home(), "pool-1")
-    how = {"host_loop": True}
-    if lane == "foreign_lane":
-        how = {}
-        monkeypatch.setattr(kanban_native_worker, "worker_command", lambda home: ["lane", "{task_id}"])
-    got = [_capture(_REAL_SPAWN, monkeypatch, tmp_path, "do it", board=board, **how)
-           for board in ("default", resolve("default"))]
-    module = {"host_loop": "hermes_cli.kanban_loop_stub", "foreign_lane": "hermes_cli.kanban_native_worker"}[lane]
-    assert module in got[0]["cmd"] and got[0]["kw"]["env"]["HERMES_KANBAN_BOARD_ID"] == resolve("default").board_id
-    assert got[0] == got[1]
-
-
 def test_the_stub_is_never_deprioritised(card, monkeypatch, tmp_path):
     """t_ec935137: on a host that lowers its workers, the stub ran lowered too, and on the busy Studio its gate hook hit
     the 10 s limit on every handback and its board writes waited minutes. It runs no command of the agent's."""

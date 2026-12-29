@@ -39,6 +39,10 @@ _released: deque[str] = deque()
 # object early, while the connection is still open).
 _RELEASE_FUNCTION = f"_hermes_release_{secrets.token_hex(8)}"
 
+# What a short read of a board waits for another thread's raw copy of it: sqlite3's own default lock timeout.
+# The kanban worker's turn-end guard reads that way, so a long copy must not hold up the worker's exit.
+READER_WAIT_SECONDS = 5.0
+
 
 class UntrackableConnectionError(RuntimeError):
     """A connection to a probe-able database could not be tracked. Raised rather than returning an

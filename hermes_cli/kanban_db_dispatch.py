@@ -26,8 +26,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
-from hermes_cli import kanban_board_ref as _refs
-from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
+from hermes_cli import kanban_board_ref as _refs, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
@@ -10527,10 +10526,7 @@ def _default_spawn(
     _kb._register_worker_identity(proc.pid, task.id, task.current_run_id, spawned_at, spawned_boot)
     return proc.pid
 
-
-# Only this function takes a BoardRef; whatever else stands in as ``_default_spawn`` gets the board's name.
-_REAL_SPAWN = _default_spawn
-
+_REAL_SPAWN = _default_spawn    # it alone takes a BoardRef: a stand-in for ``_default_spawn`` gets the board's name
 
 # ---------------------------------------------------------------------------
 # Long-lived dispatcher daemon

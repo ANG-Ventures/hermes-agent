@@ -119,9 +119,11 @@ def check_pin(conn: sqlite3.Connection, path: Path) -> None:
     if not pin or Path(pin).expanduser().resolve() != path.resolve():
         return
     mode = _mode()
-    if mode == 'off':
-        return
-    actual = identity(conn)
+    if mode != 'off':
+        _compare(identity(conn), expected, path, mode)
+
+
+def _compare(actual: str | None, expected: str, path: Path, mode: record_switch.Mode) -> None:
     if actual and actual != expected:
         message = f'kanban: worker expected board {expected}, pinned file {path} holds {actual}'
         if mode == 'on':
@@ -137,16 +139,18 @@ def start_refusal() -> str | None:
     to those opens, as before. In shadow it prints one line to the run log, so a day without a mismatch is
     distinguishable from a day without a check."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import board_id_at
 
-    expected = os.environ.get(BOARD_ID_ENV, '').strip()
-    if not expected:
+    expected, pin = os.environ.get(BOARD_ID_ENV, '').strip(), kb.raw_db_pin()
+    if not expected or not pin or (mode := _mode()) == 'off':
         return None
+    path = Path(pin).expanduser()
     try:
-        kb.connect_readonly().close()
+        _compare(board_id_at(path), expected, path, mode)
     except BoardPinMismatch as exc:
         return str(exc)
-    except (OSError, sqlite3.Error, RuntimeError, ValueError):
+    except (OSError, sqlite3.Error, kb.KanbanDbNotABoardError):
         return None
-    if _mode() == 'shadow':
+    if mode == 'shadow':
         print(f'kanban: board pin checked at start, expected {expected} (records.board_refs shadow)', file=sys.stderr, flush=True)
     return None
