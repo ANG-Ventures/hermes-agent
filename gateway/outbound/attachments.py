@@ -10,15 +10,19 @@ import re
 from gateway.platforms.base import BasePlatformAdapter, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
 from gateway.platforms.media_tag_names import MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path
 
+# A tag may be glued to the file name before it, as ``extract_media`` allows: "a.pdfMEDIA:b.pdf".
+_AFTER_EXT = "|".join(rf"(?<=\.\w{{{length}}})" for length in range(1, 11))
 # Upper case only, as documented: "media: see a.png" is prose.
-_TAG_RE = re.compile(r"""(?<![\w/])MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
+_TAG_RE = re.compile(rf"""(?:(?<![\w/])|{_AFTER_EXT})"""
+                     r"""MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
                      r"""(?P<token>(?!MEDIA:)[^\s`"'<{$*](?:(?!MEDIA:)[^\s`"'])*)(?=(?P<rest>[^\n]*))""")
 # A line that begins with the tag, or with a delivery directive and the tag, asks for a file whatever follows.
 _LINE_TAG_RE = re.compile(r"^(?:[^\S\n]|\[\[(?:as_document|audio_as_voice)\]\])*(?P<tag>MEDIA:)[^\S\n]*(?P<path>(?:[^\n]*\S)?)", re.MULTILINE)
 _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
 _URL_RE = re.compile(r"\w+://")
-_PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w))", re.IGNORECASE)
+_PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?:(?!\w)|(?=(?-i:MEDIA:))))", re.IGNORECASE)
 _KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\.?\w)", re.IGNORECASE)
+_GLUED_NAME_RE = re.compile(r"(?:(?!MEDIA:).)*\.\w{1,10}(?=MEDIA:)")
 _WORD_END_RE = re.compile(rf"\S(?=[\s{MEDIA_CJK_TERMINATORS}]|$)")
 _MAX_PATH_CHARS = 4096
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
@@ -41,12 +45,14 @@ def _quoted(path: str) -> str:
 def _existing_name(match: re.Match, base_dir: str) -> str:
     """The longest text from the tag's path on that names a file on disk, "" when none does. Unquoted, the name may
     have spaces and a caption may follow it, so every place it can end is tried. A name is tried as written before
-    its closing punctuation is dropped, as the delivery check does."""
+    its closing punctuation is dropped, as the delivery check does. A name glued to the next tag has no caption, so it is
+    returned whole even when it is missing."""
     line = (match["token"] + match["rest"])[:_MAX_PATH_CHARS]
-    ends = [len(line.partition(match["quote"])[0])] if match["quote"] else sorted(
+    glued = _GLUED_NAME_RE.match(line)
+    ends = [len(line.partition(match["quote"])[0])] if match["quote"] else [glued.end()] if glued else sorted(
         {end.end() for pattern in (_KNOWN_EXT_RE, _WORD_END_RE) for end in pattern.finditer(line)}, reverse=True)
     names = (name for end in ends for name in media_path_readings(line[:end]))
-    return next((name for name in names if _is_file(name, base_dir)), "")
+    return next((name for name in names if _is_file(name, base_dir)), glued.group() if glued and not match["quote"] else "")
 
 
 def _names_file(match: re.Match, base_dir: str) -> bool:
@@ -106,10 +112,12 @@ def bind_relative_media_tags(message: str, base_dir: str) -> str:
     exists: ``extract_media`` would otherwise guess again where an unquoted name with spaces ends."""
     message = _bind_line_tags(message, base_dir)
     for match in reversed(_requested(message, base_dir)):
-        if not _ABSOLUTE_RE.match(match["token"]) and not _URL_RE.match(match["token"]):
-            start = match.start("token")
+        start, absolute = match.start("token"), _ABSOLUTE_RE.match(match["token"])
+        # An absolute path is left to ``extract_media``, which would take a shorter file for a name glued to a tag.
+        glued = not match["quote"] and _GLUED_NAME_RE.match(message, start)
+        if not _URL_RE.match(match["token"]) and (glued or not absolute):
             name = "" if match["quote"] else _existing_name(match, base_dir)
-            path = os.path.join(base_dir, name)
+            path = name if absolute else os.path.join(base_dir, name)
             message = message[:start] + (_quoted(path) if name else path) + message[start + len(name):]
     return message
 
