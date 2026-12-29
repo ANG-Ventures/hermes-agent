@@ -463,9 +463,9 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("path", nargs="?", default=".", help="checkout or workspace dir (default: .)")
     ap.add_argument("--base", default=None, help="trunk ref to compare against (default: fetched remote trunk)")
     ap.add_argument("--scope", action="append", default=[],
-                    help="declared scope path/glob (repeatable); default: paths named in --task's body")
+                    help="declared scope path/glob (repeatable); default: scope declared by --task")
     ap.add_argument("--task", default=inherited_card(),
-                    help="card id: scope from its body, foreign-commit cutoff from its creation time")
+                    help="card id: declared scope, foreign-commit cutoff from its creation time")
     ap.add_argument("--max-behind", type=int, default=MAX_BEHIND)
     ap.add_argument("--no-fetch", action="store_true")
     ap.add_argument("--json", action="store_true")

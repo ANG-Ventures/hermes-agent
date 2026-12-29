@@ -49,6 +49,10 @@ def test_no_pr_prose(board, tmp_path, monkeypatch, caplog, switch):
     assert check()['kind'] == 'artifact'
     monkeypatch.setattr(survivor, '_repos', lambda path: [path])
     assert check() is None
+    if switch == 'on':
+        board.execute('DROP TABLE task_attrs')
+        with pytest.raises(survivor.SurvivorUnavailable, match='cannot read no_pr'):
+            check()
 
 
 def test_scope_rows_and_any(board, monkeypatch):
