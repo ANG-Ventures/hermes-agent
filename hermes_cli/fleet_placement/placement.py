@@ -353,9 +353,6 @@ class HostSpec:
     # the kill switch)
     settle_s: float = admission.DEFAULT_SETTLE_S
     ram_settle: tuple = ()        # t_e25aa78b: the table's top-level ram_settle_s as ((base job class, seconds), ...)
-    # t_3ba7e819: hosts.<id>.mem_swap_return (admission.Limits.swap_return): the memory axis also holds back the
-    # sample's swapped-out pages that can return (admission.swap_return_check). Absent / false = the rule before
-    mem_swap_return: bool = False
     # t_6eb55df0: a managed-only row (_admitted_to_no_work) kept only because another row takes pressure from it: a
     # pressure source, never a placement target (policy_refusal ``closed:managed-only``, Prism 96cc3be46241)
     managed_only: bool = False
@@ -515,14 +512,6 @@ def _ram_settle_errors(doc) -> List[str]:
         return [f"{RAM_SETTLE_KEY} must be an object of consumer: seconds"]
     return [f"{RAM_SETTLE_KEY}.{c} must be a known consumer with a positive number of seconds, not {s!r}"
             for c, s in v.items() if c not in work_estimate.CONSUMER_CLASS or not _settle_s_ok(s)]
-
-
-def _swap_return_errors(doc) -> List[str]:
-    """hosts.<id>.mem_swap_return (t_3ba7e819): absent, or exactly true|false."""
-    hosts = doc.get("hosts") if isinstance(doc.get("hosts"), dict) else {}
-    return [f"hosts.{hid}.mem_swap_return must be true|false, not {h['mem_swap_return']!r}"
-            for hid, h in hosts.items()
-            if isinstance(h, dict) and "mem_swap_return" in h and not isinstance(h["mem_swap_return"], bool)]
 
 
 def _edit_errors(doc) -> Dict[str, str]:
@@ -703,7 +692,6 @@ def validate(doc) -> List[str]:
     errs.extend(_ramp_by_sample_age_errors(doc))
     errs.extend(_settle_s_errors(doc))
     errs.extend(_ram_settle_errors(doc))
-    errs.extend(_swap_return_errors(doc))
     sc = doc.get("scorer", DEFAULT_SCORER)
     if sc not in SCORERS:
         errs.append(f"scorer must be one of {list(SCORERS)}, not {sc!r}")
@@ -1018,7 +1006,7 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
             ramp_cpus=tuple((job_class_for(c), float(v["ramp_cpus"])) for c, v in h["consumers"].items()
                             if isinstance(v, dict) and _num(v.get("ramp_cpus")) and v["ramp_cpus"] >= 0),
             fleet_cap=tuple(sorted((h.get("fleet_cap") or {}).items())), managed_only=_admitted_to_no_work(h),
-            settle_s=_settle_s_of(h), ram_settle=ram_settle, mem_swap_return=h.get("mem_swap_return") is True,
+            settle_s=_settle_s_of(h), ram_settle=ram_settle,
             ramp_by_sample_age=doc.get(RAMP_BY_SAMPLE_AGE_KEY) is True, video_edit=_edit_share(doc, hid))
     for hid, s in list(hosts.items()):
         # a guest runs on its machine's power: the machine's power_policy binds it too, so another venue on the same
@@ -1031,8 +1019,6 @@ def load_hosts(path=None, inventory=None, *, speed_path=None, scorer: Optional[s
                 s, power_policy=s.power_policy if s.power_policy is not None else src.get("power_policy"),
                 # the same for a serving source (t_163921b8): its guest shares the memory the model holds
                 serving_policy=s.serving_policy if s.serving_policy is not None else src.get("serving_policy"),
-                # t_3ba7e819: a guest judged on its source's sample shares the source's swap
-                mem_swap_return=s.mem_swap_return or src.get("mem_swap_return") is True,
                 unmeasurable_axes=tuple(dict.fromkeys((*s.unmeasurable_axes, *src.get("unmeasurable_axes", [])))))
     for hid in [g for g, s in hosts.items() if s.machine and s.machine not in hosts]:
         # the guest is judged on its host's sample and in its host's resource domain: with that host closed it would
@@ -1110,8 +1096,7 @@ class Sample:
     operator_reach: Optional[bool] = None
     operator_endpoint: Optional[str] = None
     # t_3ba7e819: the linux sampler's swap fields, from the same /proc/meminfo read as mem_available_gb
-    # (admission.swap_return_check reads them; charged only on a mem_swap_return host). Carried RAW from the pressure
-    # row: a malformed value stays malformed so admission refuses it as such, never None-then-something-else
+    # (telemetry: no verdict charges them). Carried RAW from the pressure row
     swap_total_gb: Optional[float] = None
     swap_used_gb: Optional[float] = None
     swap_return_gb: Optional[float] = None
@@ -1219,7 +1204,7 @@ def samples_from_pressure(doc: Mapping, *, now: float, stale_after_s: Optional[f
             serving=row.get("serving") if isinstance(row.get("serving"), bool) else None,
             **_fleet_fields(row.get("fleet")),
             **_reach_fields(row.get("operator_reach")),
-            **{k: row.get(k) for k in SWAP_FIELDS},     # t_3ba7e819: raw; admission.swap_return_check judges them
+            **{k: row.get(k) for k in SWAP_FIELDS},     # t_3ba7e819: raw
         )
         if row.get("status") not in (None, "fresh"):
             s.status, s.note = "absent", str(row.get("status"))
@@ -1322,7 +1307,7 @@ def sample_from_probe(load1: float, memavail_gb: Optional[float], *, load5: Opti
     host unless ``require_axes`` is relaxed at choose() time (test-gate passes the axes its probe reads).
     A non-finite reading (NaN, inf, a string) is UNMEASURED, never a number the gate compares against.
     t_3ba7e819: the swap fields, when the probe read them from the SAME /proc/meminfo read as memavail_gb, ride RAW
-    (as _sample_row carries them); admission.swap_return_check judges them on a mem_swap_return host only."""
+    (as _sample_row carries them)."""
     def fin(v):
         return float(v) if _num(v) else None
     # a probe sample is stamped NOW by default so the decision-time freshness check can vouch for it (Prism 6704368b)
@@ -1697,14 +1682,7 @@ def headroom(spec: HostSpec, sample: Optional[Sample], fp: Footprint, *, consume
             return h
     r_mem, r_thr = (reserved.ram_gb, reserved.threads) if reserved else (0.0, 0.0)
     h.reserved_gb, h.reserved_threads = r_mem, r_thr
-    if spec.mem_swap_return:          # t_3ba7e819: the legacy formula holds back the same swap term admit() does
-        swap, why = admission.swap_return_check(_sample_row(spec, sample))
-        if swap is None:
-            h.reason = f"closed:{why}"
-            return h
-        h.mem_gb = h.mem_available_gb - spec.mem_reserve_gb - swap - r_mem - fp.ram_gb
-    else:                             # switched off: the rule before, term for term (float order matters)
-        h.mem_gb = h.mem_available_gb - spec.mem_reserve_gb - r_mem - fp.ram_gb
+    h.mem_gb = h.mem_available_gb - spec.mem_reserve_gb - r_mem - fp.ram_gb
     if spec.scorer == "v2":
         return _headroom_v2(h, spec, sample, fp, reserved)
     h.cores = spec.cores - spec.cores_reserve - h.load - r_thr - fp.threads
@@ -1792,7 +1770,7 @@ def _limits(spec: HostSpec) -> "admission.Limits":
                             unmeasurable=tuple(a for a in spec.unmeasurable_axes if a.startswith("psi_")),
                             ramp_cpus=spec.ramp_cpus,
                             ramp_by_sample_age=spec.ramp_by_sample_age,
-                            fleet_cap=spec.fleet_cap, settle_s=spec.settle_s, ram_settle=spec.ram_settle, swap_return=spec.mem_swap_return)
+                            fleet_cap=spec.fleet_cap, settle_s=spec.settle_s, ram_settle=spec.ram_settle)
 
 
 def need_of(fp: Footprint) -> "admission.Estimate":
@@ -2871,20 +2849,33 @@ def admission_mode(path=None, *, root: Optional[Path] = None) -> str:
 # has done (admission.counted_from). shadow: age decides, and allocd records where phase would have answered differently.
 ADMISSION_RULE_KEY = "admission_rule"
 ADMISSION_RULES = ("age", "shadow", "phase")
-#: The consumers whose launcher calls /started. Every other consumer's rows keep the age rule, or they would be charged
-#: in full for as long as they live. Today: the kanban dispatcher (hermes-agent kanban_headroom.report_started).
-STARTS_REPORTED = ("kanban",)
+#: Leaving age moves where every worker, CI job and review runs, with no restart, and is the operator's decision on this
+#: card. A policy that names another rule without ``_admission_rule_set_by: "<rule>: <card> ..."`` is an error: read as age.
+ADMISSION_RULE_CARD = "t_8da20276"
+#: What a card's own ask names: ``<card>`` or ``<card>#<nonce>`` (hermes-agent kanban_headroom.admission_key).
+CARD_ASK = re.compile(r"(t_[0-9a-f]+)(?:#[0-9a-f]{12})?")
+#: The launchers that call /started: {consumer: the job ids of their capacity rows}. Every other row keeps the age rule,
+#: or it would be charged in full for as long as it lives. Today: the kanban dispatcher (hermes-agent
+#: kanban_headroom.report_started). Delegated children (``delegate:<id>#<nonce>``) and the Studio's scheduled jobs book as
+#: ``kanban`` too and never report: t_8da20276 counted 309 and 1,755 such rows in 12 h, none of them started.
+STARTS_REPORTED = {"kanban": CARD_ASK}
 _RULE_CACHE: Dict[str, tuple] = {}
 
 
 def admission_rule_errors(policy: Mapping) -> List[str]:
     v = policy.get(ADMISSION_RULE_KEY, "age")
-    return [] if v in ADMISSION_RULES else [f"{ADMISSION_RULE_KEY} must be one of {', '.join(ADMISSION_RULES)}, not {v!r}"]
+    if v not in ADMISSION_RULES:
+        return [f"{ADMISSION_RULE_KEY} must be one of {', '.join(ADMISSION_RULES)}, not {v!r}"]
+    signed = f"{v}: {ADMISSION_RULE_CARD}"
+    if v == "age" or str(policy.get("_admission_rule_set_by", "")).startswith(signed):
+        return []
+    return [f"{ADMISSION_RULE_KEY} {v!r} is the operator's step on {ADMISSION_RULE_CARD}: it needs "
+            f'"_admission_rule_set_by": "{signed} <who, when>" beside it']
 
 
 def admission_rule(*, root: Optional[Path] = None) -> str:
     """The rule in force: "age" for a policy that is absent, unreadable or names no known rule (said once per file
-    version). Cached on (mtime, size)."""
+    version), or one that nobody signed. Cached on (mtime, size)."""
     try:
         p = fleet_root(root=root) / "fleet" / "allocation-policy.json"
         st = p.stat()
@@ -2906,15 +2897,18 @@ def admission_rule(*, root: Optional[Path] = None) -> str:
     return rule
 
 
-def reports_starts(consumer: str) -> bool:
-    """``consumer`` may be a door identity (``<workload>@<host>``)."""
-    return consumer.split("@", 1)[0] in STARTS_REPORTED
+def reports_starts(row: Mapping) -> bool:
+    """The launcher of this ledger row (or of its journal line) says when its job starts. The start door is asked only by
+    the dispatcher, under the unit's name, so a ``start`` row needs no job id. ``consumer`` may be a door identity
+    (``<workload>@<host>``)."""
+    asks, kind = STARTS_REPORTED.get(row["consumer"].split("@", 1)[0]), row_kind(row)
+    return asks is not None and (kind == "start" or kind == "capacity" and bool(asks.fullmatch(str(row.get("job_id")))))
 
 
 def _phase_from(row: Mapping) -> Optional[float]:
     """admission.Lease.phase_from of a capacity or start row. A row that names no phase (written by an older copy) or
-    whose consumer reports no starts: None."""
-    if "phase" not in row or not reports_starts(row["consumer"]) or row_kind(row) not in ("capacity", "start"):
+    whose launcher reports no starts: None."""
+    if "phase" not in row or not reports_starts(row):
         return None
     if row["phase"] != "started":
         return math.inf
