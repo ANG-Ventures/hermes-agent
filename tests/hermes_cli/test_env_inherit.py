@@ -433,3 +433,13 @@ def test_one_scope_build_walks_the_plugin_directories_once_however_many_names_ar
     walks.clear()
     assert len(_scope(many).as_env()) == 30
     assert len(walks) == for_one
+
+
+def test_a_platform_plugin_added_between_two_builds_is_seen_by_the_second(root):
+    (root / ".env").write_text("ACME_CHAT_TOKEN=bot\n")
+    home = _profile(root, "a", "[ACME_CHAT_TOKEN]")
+    assert _scope(home).as_env() == {"ACME_CHAT_TOKEN": "bot"}
+    plugin = root / "plugins" / "acme"
+    plugin.mkdir(parents=True)
+    (plugin / "plugin.yaml").write_text("name: acme\nkind: platform\nrequires_env: [ACME_CHAT_TOKEN]\n")
+    assert _scope(home).as_env() == {}
