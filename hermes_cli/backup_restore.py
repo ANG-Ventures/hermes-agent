@@ -38,6 +38,7 @@ from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported
+from persistence.core.errors import SessionFileRefused
 from persistence_assembly import open_store_admin
 from sqlite_support import read_only_db_uri
 from hermes_cli.config_backend import drop_other_access, nixos_manages_config_mode
@@ -419,6 +420,14 @@ def quick_snapshot_entries(state_files, home: Path, manifest):
         print(f"  ⚠ Snapshot: {len(session_files)} session file(s) NOT captured: state.db was not, "
               "and they are restored only with it")
         logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
+
+
+def snapshot_failure_level(exc: BaseException) -> int:
+    """How loud the failure of a sibling profile's pre-update snapshot is: WARNING for a profile set to session
+    files outside a lab home (no store of it opens, the staged copy's included, so it gets no snapshot); DEBUG
+    for any other, as before."""
+    refused = isinstance(exc, SessionFileRefused) and exc.reason == "lab"
+    return logging.WARNING if refused else logging.DEBUG
 
 
 def _session_door(home: Path):
