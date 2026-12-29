@@ -685,7 +685,7 @@ def touch_session_activity(
     label = bound_activity_description(description).encode("utf-8", "replace").decode("utf-8")
     stamps = activity_stamps(holder)
     stamps.put(session_id, ActivityStamp(when, label, normalize_activity_provenance(provenance).value))
-    stamps.write_waiting(holder)
+    stamps.write_waiting(holder, session_id)
 
 
 def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
