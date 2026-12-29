@@ -489,7 +489,8 @@ def test_ac16_review_rows_never_routed_or_held(kanban_home, monkeypatch):
 
 def test_ac16_route_row_only_sees_ready_rows():  # noqa: source-proxy structural call-graph check over every _route_row call site (AC-16)
     """Call-graph check: every ``_route_row`` call in ``_dispatch_once_locked``
-    iterates ``ready_rows``, which only ever holds ``status = 'ready'``."""
+    iterates ``ready_rows``, which only ever holds ``status = 'ready'``: the routing itself, and the shadow
+    comparison (#2236), which walks ``ready_rows`` beside ``_typed``, the same rows read another way."""
     src = textwrap.dedent(inspect.getsource(kbd._dispatch_once_locked))
     tree = ast.parse(src)
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
@@ -497,15 +498,22 @@ def test_ac16_route_row_only_sees_ready_rows():  # noqa: source-proxy structural
     assert calls, "_route_row is no longer called from dispatch_once"
     comps = [n for n in ast.walk(tree) if isinstance(n, ast.DictComp)
              and any(c in ast.walk(n) for c in calls)]
-    assert len(comps) == len(calls) == 1
+    loops = [n for n in ast.walk(tree) if isinstance(n, ast.For) and any(c in n.body or c in [
+        a.value for a in n.body if isinstance(a, ast.Assign)] for c in calls)]
+    assert (len(comps), len(loops), len(calls)) == (1, 1, 2)
     (gen,) = comps[0].generators
     assert isinstance(gen.iter, ast.Name) and gen.iter.id == "ready_rows"
+    assert ast.unparse(loops[0].iter) == "zip(ready_rows, _typed)"
+    typed = {t.id: ast.unparse(n.value) for n in ast.walk(tree) if isinstance(n, ast.Assign)
+             for t in n.targets if getattr(t, "id", None) in ("_typed", "_views", "_originals")}
+    assert typed["_typed"] == "list(_views.values())" and "for r in ready_rows}" in typed["_views"]
+    assert typed["_originals"] == "ready_rows"
     assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign)
                and any(getattr(t, "id", None) == "ready_rows" for t in n.targets)]
     for a in assigns:
         text = ast.unparse(a.value)
         assert "review" not in text
-        assert "status = 'ready'" in text or "ready_rows" in text
+        assert "status = 'ready'" in text or "ready_rows" in text or text in ("_typed", "_originals")
 
 
 # -- AC-17 ----------------------------------------------------------------------
