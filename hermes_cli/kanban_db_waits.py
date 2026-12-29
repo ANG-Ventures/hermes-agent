@@ -1,4 +1,4 @@
-"""D2: project park and review waits. Read and settle explicit park waits."""
+"""D2: project park and review events into task_waits. Read and settle explicit park waits and track ready-card spawn holds."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -355,6 +355,71 @@ def _repair_reviews(conn, candidates, apply):
             if _review(conn, tid, task.status, apply=apply, reviewer=task.assignee, prs=prs)]
 
 
+def open_overlap(conn, task_id, event_id, data):
+    # Supersede the previous event; each matched card is a distinct target.
+    hits = data.get('overlaps')
+    if not isinstance(hits, list) or not hits or not all(
+            isinstance(hit, dict) and isinstance(hit.get('id'), str) and hit['id'] for hit in hits):
+        return  # Legacy events without a target remain on the event fallback.
+    close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
+    for hit in hits:
+        open_wait(conn, task_id, scope='spawn', kind='overlap', target=hit['id'],
+                  due_at=int(data['hold_until']), event_id=event_id, source='event')
+
+
+def spawn_deadline(conn, task_id, rows, now, kinds, writable):
+    """Trust projected holds even after pruning. Only import unrepresented events (until Z1)."""
+    from . import kanban_overlap as overlap
+    from .kanban_db_connect import write_txn
+
+    active = [r for r in rows if r.kind == 'overlap']
+    current = active[-1] if active else None
+    if current and not isinstance(current.due_at, int):
+        raise records.RecordsUnreadable('overlap wait missing deadline')
+    projected = (current.opened_event_id or 0, current.due_at) if current else None
+    event = {}
+    until = overlap.overlap_hold_until(conn, task_id, kinds, projected=projected, detail=event)
+    if event and until is not None and until > now:
+        if _represented(conn, task_id, event['event_id']):
+            return None
+        if writable:
+            with write_txn(conn, allow_nested=True):
+                # Do not resurrect a hold released while we waited for the writer.
+                latest = {}
+                if overlap.overlap_hold_until(conn, task_id, kinds, detail=latest) != until or latest != event:
+                    raise records.RecordsUnreadable('overlap changed during backfill')
+                if _represented(conn, task_id, event['event_id']):
+                    return None
+                open_overlap(conn, task_id, event['event_id'], event['data'])
+        return until
+    if current and writable and (until is None or until <= now):
+        close_waits(conn, task_id, ids=[r.id for r in active], state='released' if until is None else 'satisfied')
+    return until if until is not None and until > now else None
+
+
+def _represented(conn, task_id, event_id):
+    # Even a closed wait supersedes older holds left behind by event pruning.
+    return conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' "
+                        "AND kind='overlap' AND opened_event_id>=? LIMIT 1", (task_id, event_id)).fetchone()
+
+
+def sync_spawn(conn, task_id, rows, hold):
+    """Run and PR ownership are live facts. Only write on a change, never per tick."""
+    from .kanban_db_connect import write_txn
+
+    active = [r for r in rows if r.kind in ('cooldown', 'pr_owner')]
+    if not hold and not active:
+        return
+    if hold and any((r.kind, r.target, r.due_at) == (hold['kind'], hold['target'], hold.get('due_at'))
+                    for r in active):
+        return
+    with write_txn(conn, allow_nested=True):
+        if active:
+            close_waits(conn, task_id, ids=[r.id for r in active], state='satisfied')
+        if hold:
+            open_wait(conn, task_id, scope='spawn', source='trigger', **hold)
+
+
 def _project(conn, fn, *args):
     switch = mode()
     if switch == 'off':
@@ -398,6 +463,26 @@ def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
 
 def _event(conn, task_id, kind, data, event_id, run_id, landing):
     data = data if isinstance(data, dict) else {}
+    from . import kanban_db as kb, kanban_overlap as overlap
+
+    if (kind == overlap.OVERLAP_EVENT and isinstance(data.get('hold_until'), (int, float))
+            and not isinstance(data['hold_until'], bool)):
+        open_overlap(conn, task_id, event_id, data)
+    elif kind in kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS:
+        # Requeue can precede the first guard after cutover. Persist the release
+        # even if the requeue event itself is pruned before the hold event.
+        event = {}
+        until = overlap.overlap_hold_until(conn, task_id, (), detail=event)
+        if until and until > time.time() and not _represented(conn, task_id, event['event_id']):
+            open_overlap(conn, task_id, event['event_id'], event['data'])
+        close_waits(conn, task_id, scope='spawn', kind='overlap', state='released')
+    elif kind == 'respawn_guarded' and data.get('reason') == 'pr_owner_busy' and data.get('owner'):
+        sync_spawn(conn, task_id, open_waits(conn, task_id, scope='spawn'),
+                   dict(kind='pr_owner', target=data['owner']))
+    elif kind == 'pr_owner_reassigned' and data.get('to') == task_id:
+        active = open_waits(conn, task_id, scope='spawn')
+        close_waits(conn, task_id, ids=[r.id for r in active if r.kind == 'cooldown' or
+                                       (r.kind == 'pr_owner' and r.target == data.get('from'))], state='satisfied')
     status = landing or data.get('status_after') or data.get('status')
     if not status or kind in OPENERS:
         row = conn.execute('SELECT status, body FROM tasks WHERE id=?', (task_id,)).fetchone()
@@ -406,6 +491,8 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         status = status or row[0]
     _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
             event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
+    if status != 'ready':
+        close_waits(conn, task_id, scope='spawn', state='released')
     if status not in PARKED:
         close_waits(conn, task_id, scope='park', state='released')
     elif kind == 'edited' and 'body' in data.get('fields', ()):
