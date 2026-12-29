@@ -738,8 +738,7 @@ class GatewayInboundMixin(
         cancelled the adapter task that ran it and dropped its pending slot. First cancels the still-queued
         ``messaging:*`` rows and their goal reminders (other automation, LOCAL/API input and ``unknown`` rows are
         untouched; settled silently, no pause notice), then interrupts the claimed generation (one still building
-        its agent latches the Stop for adopt_agent), last cancels the sender of a reply still on its way out. Returns whether there was one: it can have ended
-        before the command answers."""
+        its agent latches the Stop for adopt_agent), last cancels a reply's sender (True: one was still sending)."""
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         sid = authority.logical_owner(self.session_store.peek_session_id(_quick_key)) if authority else None

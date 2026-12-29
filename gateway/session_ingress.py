@@ -182,8 +182,8 @@ async def previous_reply_out(authority, ref, live):
 def waits_out_external_drain(authority, ref, row):
     """A person's message, which an operator's external drain keeps queued: claimed, the turn gate in
     ``_handle_message`` would answer it with the maintenance notice and settle it. That gate lets internal and API
-    turns run (an automation row is restored as an internal event), and managed workers never reach it. A finite prompt (``chat -q``) still gets the notice: its caller
-    waits for a verdict."""
+    turns run (an automation row is restored as an internal event), and managed workers never reach it. A finite
+    prompt (``chat -q``) still gets the notice: its caller waits for a verdict."""
     payload = row['payload']
     if 'native_text_v1' in payload:
         return 'automation' not in payload['native_text_v1']

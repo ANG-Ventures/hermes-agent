@@ -59,6 +59,8 @@ def _pin_of_sent(path: str) -> Optional[dict]:
 
 def _still_pinned(path: str, pin: Optional[dict]) -> bool:
     """Whether *path* holds the pinned file. A sandbox file is opened as its send opens it (``_stage_file``)."""
+    if pin is None:
+        return False
     from gateway.platforms.base import _docker_env_active
     from terminal_backends.docker import find_docker
     from terminal_backends.docker_ownership import open_sandbox_media
@@ -68,7 +70,7 @@ def _still_pinned(path: str, pin: Optional[dict]) -> bool:
         if file is None:
             return False
         with file:
-            return pin is not None and os.fstat(file.fileno()).st_size == pin["size"] and _pin(file) == pin
+            return os.fstat(file.fileno()).st_size == pin["size"] and _pin(file) == pin
     except OSError:
         return False
 
