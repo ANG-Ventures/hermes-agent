@@ -46,6 +46,8 @@ def card_landing(conn: sqlite3.Connection, task_id: str) -> str:
             return "not_expected" if _no_pr(conn, task_id) else "unknown"
     except (records.RecordsUnreadable, sqlite3.Error, ValueError):
         return "unknown"
+    # A failed prerequisite prevents landing even if another is still open.
+    pending = unknown = False
     live = True
     for ref, reason in rows:
         if reason == "abandoned":
@@ -53,8 +55,14 @@ def card_landing(conn: sqlite3.Connection, task_id: str) -> str:
         data = gate.query_pr(ref.repo, ref.number) or {}
         state = data.get("state")
         if reason != "merged" and state != "MERGED":
-            return {"OPEN": "pending", "CLOSED": "abandoned"}.get(state, "unknown")
+            if state == "CLOSED":
+                return "abandoned"
+            pending |= state == "OPEN"
+            unknown |= state != "OPEN"
+            continue
         tree, sha = gate.deploy_tree_for(ref.repo), gate._merge_sha(data)
         if not tree or not sha or not gate.is_deployed(tree, sha):
             live = False
+    if unknown or pending:
+        return "unknown" if unknown else "pending"
     return "live" if live else "merged"

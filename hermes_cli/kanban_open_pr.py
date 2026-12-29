@@ -1139,7 +1139,10 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
             except records.RecordsUnreadable:
                 implemented = []  # keep the legacy lint rather than hide a possible open PR
             if implemented:
-                refs = split_fleet([ref for ref, reason in implemented if not reason])[0]
+                # Typed endings supersede only the matching legacy reference.
+                known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}
+                refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]
+                refs.extend(split_fleet([ref for ref, reason in implemented if not reason])[0])
         opened = []
         for ref in refs:
             key = (ref.repo.lower(), ref.number)

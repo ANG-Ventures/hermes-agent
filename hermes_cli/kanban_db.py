@@ -17670,6 +17670,7 @@ def invalidate_descendants_for_parent_reopen(
     invalidated: list[dict[str, Any]] = []
     terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
     with write_txn(conn, allow_nested=True):
+        _landing.record_close(conn, task_id, None)
         rows = conn.execute(
             """
             WITH RECURSIVE descendants(id) AS (
@@ -17709,6 +17710,8 @@ def invalidate_descendants_for_parent_reopen(
                     summary=f"ancestor {task_id} reopened",
                 )
             bring_back(conn, [row["id"]])
+            if previous_status == "done":
+                _landing.record_close(conn, row["id"], None)
             # consecutive_failures = 0: deliberate operator reset — see
             # docstring for why this diverges from reopen_review_task.
             conn.execute(
@@ -17934,6 +17937,8 @@ def triage_resolve_task(
         )
         if cur.rowcount != 1:
             return False, f"task {task_id} status changed during resolve"
+        if to in ("done", "archived"):
+            _landing.record_close(conn, task_id, "completed" if to == "done" else "abandoned")
         if actor and actor.strip():
             # Inline INSERT: we're already inside this function's write_txn and
             # ``add_comment`` would open a nested BEGIN IMMEDIATE.
@@ -18132,7 +18137,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
         elif not release_children:
             _refuse_if_waiting(conn, task_id)
         prior = conn.execute(
-            "SELECT worker_pid, claim_lock, current_run_id, worker_started_at FROM tasks WHERE id = ?",
+            "SELECT status, worker_pid, claim_lock, current_run_id, worker_started_at FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         live_pid = int(prior["worker_pid"]) if prior is not None and prior["worker_pid"] else None
@@ -18157,7 +18162,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
         )
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)   # t_328f78fc: survives retention of the rows it reads
-        _landing.record_close(conn, task_id, "abandoned", archive=True)
+        _landing.record_close(conn, task_id, "completed" if prior["status"] == "done" else "abandoned", archive=True)
         _append_event(conn, task_id, "archived", None, run_id=run_id)
         _krv.record_end(conn, task_id, _krv.WITHDRAWN, "archived")
     # Stop the worker before its workspace is reaped below. Same identity-checked

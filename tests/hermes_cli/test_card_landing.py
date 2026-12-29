@@ -182,3 +182,71 @@ def test_record_only_parent_is_not_prless(board):
     assert not am.release_prless_closed_parents(board)
     assert not am.release_merged_edges(board, query_fn=_oracle("OPEN"))
     assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+
+
+def close_kind(conn, task):
+    return conn.execute("SELECT close_kind FROM tasks WHERE id=?", (task,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("target,kind", [("done", "completed"), ("archived", "abandoned"), ("todo", None)])
+def test_triage_close(board, target, kind):
+    task = kb.create_task(board, title="decide", triage=True)
+    assert kb.triage_resolve_task(board, task, to=target, reason="decision")[0]
+    assert close_kind(board, task) == kind
+
+
+def test_archive_historical_done(board):
+    task = kb.create_task(board, title="historical")
+    board.execute("UPDATE tasks SET status='done' WHERE id=?", (task,))
+    assert kb.archive_task(board, task)
+    assert close_kind(board, task) == "completed"
+
+
+def test_direct_reopen(board):
+    parent = kb.create_task(board, title="first")
+    child = kb.create_task(board, title="second", parents=[parent])
+    for task in (parent, child):
+        assert kb.complete_task(board, task, summary="local", metadata={"no_pr": True})
+        kb.recompute_ready(board)
+        assert close_kind(board, task) == "completed"
+    assert move._set_status_direct(board, parent, "ready")
+    assert [close_kind(board, task) for task in (parent, child)] == [None, None]
+
+
+def test_partial_lint(board):
+    from hermes_cli import kanban_open_pr as lint
+    task = kb.create_task(board, title="mixed")
+    board.execute("UPDATE tasks SET status='done',completed_at=1,result=? WHERE id=?",
+                  ("ANG-Ventures/hermes-agent#1 ANG-Ventures/hermes-agent#2", task))
+    board.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
+                  "VALUES (?,'ang-ventures/hermes-agent',1,'implements','verb',1,2,'merged')", (task,))
+    oracle = _oracle("OPEN")
+    assert lint.find_done_with_open_pr(board, now=2, query_fn=oracle)[0]["open_prs"] == ["ANG-Ventures/hermes-agent#2"]
+
+
+@pytest.mark.parametrize("states", [("OPEN", "CLOSED"), ("CLOSED", "OPEN")])
+def test_mixed_landing(board, monkeypatch, states):
+    from hermes_cli import kanban_pr_gate as gate, kanban_card_state as landing
+    task = kb.create_task(board, title="mixed")
+    for number in (1, 2):
+        board.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) "
+                      "VALUES (?,'ang-ventures/hermes-agent',?,'implements','verb',1)", (task, number))
+    monkeypatch.setattr(gate, "query_pr", lambda repo, n: {"state": states[n-1]})
+    assert landing.card_landing(board, task) == "abandoned"
+
+
+def test_rollback_relink(board, kanban_home):
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    kb.recompute_ready(board)
+    # Operator undo must also work when the old runtime handles the next link.
+    board.executescript("""BEGIN IMMEDIATE;
+        UPDATE task_links SET kind='derived-from' WHERE kind='after-merge' AND EXISTS
+          (SELECT 1 FROM task_link_releases r WHERE r.parent_id=task_links.parent_id AND r.child_id=task_links.child_id);
+        DELETE FROM task_link_releases;
+        COMMIT;""")
+    config = kanban_home / "config.yaml"
+    config.write_text("records: {landing: 'off'}\n")
+    assert kb.link_tasks(board, p, c, kind="after-merge")
+    config.write_text("records: {landing: 'on'}\n")
+    assert not kb._parents_satisfied(board, c)
