@@ -70,6 +70,10 @@ def read_prs(key, field, legacy, rows):
     if mode == "on":
         return answer
     old = legacy()
+    return compare_prs(key, field, old, answer)
+
+
+def compare_prs(key, field, old, answer):
     if old != answer:
         _log.warning("record_mismatch name=prs key=%s field=%s old=%s new=%s", key, field, old, answer)
     return old
@@ -1122,21 +1126,6 @@ def route_comment(refs) -> str:
     return f"{ROUTE_COMMENT} ({', '.join(f'{r.repo}#{r.number}' for r in refs)})"
 
 
-def _done_refs(conn, row):
-    run = conn.execute(
-        "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
-        "ORDER BY id DESC LIMIT 1",
-        (row["id"],),
-    ).fetchone()
-    summary = run["summary"] if run else None
-    try:
-        meta = json.loads(run["metadata"]) if run and run["metadata"] else None
-    except (TypeError, ValueError):
-        meta = None
-    return split_fleet(extract_pr_refs(row["result"], summary,
-                                       metadata=meta if isinstance(meta, dict) else None))[0]
-
-
 def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_DAYS,
                            query_fn: Optional[QueryFn] = None,
                            now: Optional[float] = None) -> list:
@@ -1154,9 +1143,27 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     cache = {}
     budget = MAX_LINT_LOOKUPS
     hits = []
+    mode = record_switch.mode("prs")
     for row in rows:
-        refs = read_prs(row["id"], "done", lambda: _done_refs(conn, row),
-                        lambda: split_fleet(implementing_refs(row["id"]))[0])
+        if mode != "off":
+            typed = split_fleet(implementing_refs(row["id"]))[0]
+        if mode == "on":
+            refs = typed
+        else:
+            run = conn.execute(
+                "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (row["id"],),
+            ).fetchone()
+            summary = run["summary"] if run else None
+            try:
+                meta = json.loads(run["metadata"]) if run and run["metadata"] else None
+            except (TypeError, ValueError):
+                meta = None
+            refs = split_fleet(extract_pr_refs(row["result"], summary,
+                                               metadata=meta if isinstance(meta, dict) else None))[0]
+            if mode == "shadow":
+                compare_prs(row["id"], "done", refs, typed)
         opened = []
         for ref in refs:
             key = (ref.repo.lower(), ref.number)

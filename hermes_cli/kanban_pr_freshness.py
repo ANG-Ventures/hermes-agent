@@ -333,7 +333,10 @@ def handoff_refs(metadata=None, survivor_pr=None) -> list:
 
 
 def _owns_draft(ref, pr: dict, task_id: str) -> bool:
-    """The worker's own draft: head branch names THIS card and the repo is a worker-draft repo."""
+    return _owns_pr(ref, pr, task_id) and ref.repo.casefold() in worker_draft_repos()
+
+
+def _owns_pr(ref, pr: dict, task_id: str) -> bool:
     from hermes_cli.kanban_open_pr import branch_names_card, read_prs
     from hermes_cli.kanban_records_prs import implementer_card
 
@@ -342,8 +345,7 @@ def _owns_draft(ref, pr: dict, task_id: str) -> bool:
         return row is not None and row.task_id == task_id
 
     head_ref = str(((pr.get("head") or {}).get("ref")) or "")
-    return read_prs(task_id, f"draft:{ref}", lambda: branch_names_card(head_ref, task_id), owns) and (
-        ref.repo.casefold() in worker_draft_repos())
+    return read_prs(task_id, f"draft:{ref}", lambda: branch_names_card(head_ref, task_id), owns)
 
 
 def _intent_due(ref, pr: Optional[dict], task_id: str, entry: dict, due: Optional[DueFn]) -> bool:
@@ -527,8 +529,7 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
                 # An explicit draft_ok is the audited override path, unchanged (Prism 400b19850a8f).
             drafts.append(key)
             entry["draft"] = True
-            from hermes_cli.kanban_open_pr import branch_names_card
-            if branch_names_card(str(((pr.get("head") or {}).get("ref")) or ""), task_id):
+            if _owns_pr(ref, pr, task_id):
                 # Prism 759df257d672: this read's head-branch provenance, for a ref whose first lookup failed.
                 report.setdefault("draft_owned", []).append(key)
             if worker_draft_flip_enabled() and _owns_draft(ref, pr, task_id):
@@ -581,12 +582,10 @@ def check(refs, *, task_id: str, allow_arm: bool, gh: Optional[GhFn] = None,
     if proof is not None:
         # t_3e0a8bd2: the handback's proof as a `worker-proof` PR artifact on each OWN PR, pinned to the head
         # read above and written BEFORE (b) can update-branch it away. Never raises, never refuses.
-        from hermes_cli.kanban_open_pr import branch_names_card
         for ref, key, pr, entry in views:
             head = str(((pr.get("head") or {}).get("sha")) or "")
-            head_ref = str(((pr.get("head") or {}).get("ref")) or "")
             if not head or not (armable_keys is None or key.lower() in armable_keys
-                                or branch_names_card(head_ref, task_id)):
+                                or _owns_pr(ref, pr, task_id)):
                 continue
             try:
                 entry["proof"] = proof(ref.repo, ref.number, head)

@@ -53,8 +53,8 @@ from typing import Callable, Iterable, Optional
 
 from hermes_cli import kanban_archive_read as _kar
 from hermes_cli import kanban_pr_gate as _prg
-from hermes_cli import kanban_records_prs as prs
-from hermes_cli.kanban_open_pr import FLEET_OWNERS, read_prs
+from hermes_cli import kanban_records_prs as prs, record_switch
+from hermes_cli.kanban_open_pr import FLEET_OWNERS, compare_prs
 
 _log = logging.getLogger(__name__)
 
@@ -123,15 +123,16 @@ def targets_from(title: Optional[str], idempotency_key: Optional[str],
 _BARE_TITLE_RE = re.compile(r"(?<![\w/#])#(\d+)\b")
 
 
-def card_pr_targets(conn: sqlite3.Connection, task_id: str, _depth: int = 0, *, archived: bool = False) -> set:
+def card_pr_targets(conn: sqlite3.Connection, task_id: str, _depth: int = 0, *, archived: bool = False,
+                    _legacy: bool = False) -> set:
     """``archived=True`` also reads run metadata R8 moved to kanban-archive.db (PR -> card lookups,
     t_589fb988). The dispatcher's running-owner scan stays live-only: R8 only moves cards done > 14 d."""
-    return read_prs(task_id, "targets", lambda: _legacy_targets(conn, task_id, _depth, archived),
-                    lambda: {(r.repo, r.number) for r in prs.prs_for_card(task_id)
-                             if r.role in (prs.IMPLEMENTS, prs.WORKS_ON) and _fleet(r.repo)})
-
-
-def _legacy_targets(conn, task_id, _depth, archived):
+    mode = record_switch.mode("prs") if not (_depth or _legacy) else "off"
+    if mode != "off":
+        typed = {(r.repo, r.number) for r in prs.prs_for_card(task_id)
+                 if r.role in (prs.IMPLEMENTS, prs.WORKS_ON) and _fleet(r.repo)}
+        if mode == "on":
+            return typed
     row = conn.execute("SELECT title, idempotency_key FROM tasks WHERE id = ?",
                        (task_id,)).fetchone()
     if row is None:
@@ -150,8 +151,8 @@ def _legacy_targets(conn, task_id, _depth, archived):
     if bare and _depth < 3:
         for (parent,) in conn.execute("SELECT parent_id FROM task_links WHERE child_id = ?",
                                       (task_id,)).fetchall():
-            out.update(t for t in _legacy_targets(conn, parent, _depth + 1, archived) if t[1] in bare)
-    return out
+            out.update(t for t in card_pr_targets(conn, parent, _depth + 1, archived=archived) if t[1] in bare)
+    return compare_prs(task_id, "targets", out, typed) if mode == "shadow" else out
 
 
 def fmt_pr(target: tuple) -> str:
@@ -337,40 +338,38 @@ def spawn_owners(conn: sqlite3.Connection, task_id: str, *, now: Optional[int] =
 
 def pr_cards(conn: sqlite3.Connection, target: tuple) -> list:
     """Every non-archived card working on ``target``, oldest first: ``[(id, status, assignee)]``."""
-    return read_prs(fmt_pr(target), "cards", lambda: _legacy_cards(conn, target), lambda: _row_cards(conn, target))
-
-
-def _row_cards(conn, target):
-    ids = [r.task_id for r in prs.cards_for_pr(*target)
-           if r.role in (prs.IMPLEMENTS, prs.WORKS_ON) and _fleet(r.repo)]
-    if not ids:
-        return []
-    return [tuple(row) for row in conn.execute(
-        "SELECT id, status, assignee FROM tasks WHERE status != 'archived' AND id IN (%s) "
-        "ORDER BY created_at, rowid" % ",".join("?" * len(ids)), ids)]
-
-
-def _legacy_cards(conn, target):
-    repo, n = target
-    meta_like = (f"%{repo}#{n}%", f"%{repo}/pull/{n}%")
-    # Live first, then the archive, then the tasks rows of archived ids: R8 commits the archive before it
-    # deletes the live runs, so a move between the two reads is seen by one of them (t_589fb988, t_78dbef10).
-    rows = conn.execute(
-        "SELECT id, status, assignee, created_at, rowid FROM tasks WHERE status != 'archived' AND ("
-        "title LIKE ? OR title LIKE ? OR idempotency_key LIKE ? OR id IN (SELECT task_id FROM task_runs "
-        "WHERE metadata LIKE ? OR metadata LIKE ?))",
-        (f"%#{n}%", f"%pull/{n}%", f"rebase:{repo}#{n}@%", *meta_like),
-    ).fetchall()
-    # R8 moves a long-done card's runs to kanban-archive.db; its tasks row stays.
-    archived = sorted(_kar.task_ids_with_run_metadata_like(conn, repo, n))
-    seen = {r[0] for r in rows}
-    if archived:
-        rows += [r for r in conn.execute(
+    mode = record_switch.mode("prs")
+    ids = set()
+    if mode != "off":
+        ids = {r.task_id for r in prs.cards_for_pr(*target)
+               if r.role in (prs.IMPLEMENTS, prs.WORKS_ON) and _fleet(r.repo)}
+    rows, archived = [], set()
+    if mode != "on":
+        repo, n = target
+        meta_like = (f"%{repo}#{n}%", f"%{repo}/pull/{n}%")
+        # Live first, then the archive, then the tasks rows of archived ids: R8 commits the archive before it
+        # deletes the live runs, so a move between the two reads is seen by one of them (t_589fb988, t_78dbef10).
+        rows = conn.execute(
+            "SELECT id, status, assignee, created_at, rowid FROM tasks WHERE status != 'archived' AND ("
+            "title LIKE ? OR title LIKE ? OR idempotency_key LIKE ? OR id IN (SELECT task_id FROM task_runs "
+            "WHERE metadata LIKE ? OR metadata LIKE ?))",
+            (f"%#{n}%", f"%pull/{n}%", f"rebase:{repo}#{n}@%", *meta_like),
+        ).fetchall()
+        # R8 moves a long-done card's runs to kanban-archive.db; its tasks row stays.
+        archived = set(_kar.task_ids_with_run_metadata_like(conn, repo, n))
+    legacy_ids = archived | {r[0] for r in rows}
+    missing = sorted((ids | archived) - {r[0] for r in rows})
+    if missing:
+        rows += conn.execute(
             "SELECT id, status, assignee, created_at, rowid FROM tasks WHERE status != 'archived' "
-            "AND id IN (%s)" % ",".join("?" * len(archived)), archived).fetchall() if r[0] not in seen]
-    # rowid, not id: ids are random hex, so a same-second tie on id is a coin flip.
+            "AND id IN (%s)" % ",".join("?" * len(missing)), missing).fetchall()
     rows.sort(key=lambda r: (r[3], r[4]))
-    return [(r[0], r[1], r[2]) for r in rows if target in _legacy_targets(conn, r[0], 0, True)]
+    typed = [tuple(r[:3]) for r in rows if r[0] in ids]
+    if mode == "on":
+        return typed
+    old = [tuple(r[:3]) for r in rows if r[0] in legacy_ids and
+           target in card_pr_targets(conn, r[0], archived=True, _legacy=True)]
+    return compare_prs(fmt_pr(target), "cards", old, typed) if mode == "shadow" else old
 
 
 def pr_card_map(conn: sqlite3.Connection, task_id: str) -> dict:
