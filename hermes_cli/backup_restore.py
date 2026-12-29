@@ -488,19 +488,20 @@ def restorable_store_copy(src: Path, dst: Path) -> bool:
 def is_session_own_file(home: Path, path: Path) -> bool:
     """Whether ``path`` is ``sessions/<2 hex>/<id>.db`` directly under ``home``, by the file's own word a session's
     file, and the file ``home``'s ``state.db`` says that session is in. No archive holds one: it is folded into the
-    copy of ``state.db``. A session's file ``state.db`` does not name (one a restore or a fold left in its shard,
-    kept there because it may hold the only copy of its turns) is carried as any other file, as ``sessions/.trash``
-    is, and so is another program's database. A registry that cannot be read is not one that names none:
-    every session's file is then left out, and the copy of ``state.db`` is refused for it (``whole_store_copy``)."""
+    copy of ``state.db``. Every other file there is carried, as ``sessions/.trash`` is: a session's file
+    ``state.db`` does not name (one a restore or a fold left in its shard, which may hold the only copy of its
+    turns), another program's database, and any session's file when this cannot say the copy of ``state.db`` will
+    hold it: ``state.db`` is a link (a full backup and an export archive no copy of the store through one), or its
+    registry cannot be read (the copy is then refused, or names none)."""
     if path.parent.parent.parent != home or not is_session_file(path.relative_to(home).as_posix()):
         return False
-    door = _session_door(home)
+    door = None if (home / "state.db").is_symlink() else _session_door(home)
     if door is None or door.session_file_record(path) is None:
         return False
     try:
         return path.stem in door.sessions_in_files()
     except PersistenceError:
-        return True
+        return False
 
 
 def snapshot_failure_level(exc: BaseException) -> int:
