@@ -599,6 +599,45 @@ def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(
     assert _rows(home)[1] == ["other"]
 
 
+def test_a_configured_off_sent_on_a_reroute_is_recorded_as_off(home, monkeypatch):
+    """Prism d28f0456a254: the request says ``none``; the agent it was rerouted to is set to ``high``."""
+    _configure(home, {**SPARK, **OTHER})
+    agent = _agent("spark-ds41f")
+    agent.reasoning_config = {"enabled": False}
+
+    def _reroute(api_kwargs, dispatch, **_k):
+        _use(agent, "other", "other-model")
+        return dispatch({**api_kwargs, "model": "other-model"})
+
+    monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", _reroute)
+    agent.run_conversation("hello")
+    (call,) = agent.client.chat.completions.create.call_args_list
+    assert call.kwargs["reasoning_effort"] == _turn_effort(home) == "none"
+
+
+@pytest.mark.parametrize("put, want", [({}, "high"), ({"output_config": {"effort": "max"}}, "max")])
+def test_a_one_shot_off_sent_as_low_does_not_name_the_turns_effort(put, want):
+    """Prism d28f0456a254: Opus 5.6 takes no off, so the one-shot continuation goes out at ``low``."""
+    from agent.anthropic_adapter import build_anthropic_kwargs
+    from agent.chat_completion_helpers import _reasoning_config_for_wire
+    from agent.dispatch_route import built_request, sent_route
+
+    agent = SimpleNamespace(provider="anthropic", model="claude-opus-5-6", base_url="", api_mode="anthropic_messages",
+                            reasoning_config={"enabled": True, "effort": "high"}, _ephemeral_reasoning_off=True)
+
+    def _build():
+        return build_anthropic_kwargs(model=agent.model, messages=[{"role": "user", "content": "hi"}], tools=None,
+                                      max_tokens=4096, reasoning_config=_reasoning_config_for_wire(agent))
+
+    request = _build()
+    assert request["output_config"]["effort"] == "low"
+    assert sent_route(agent, {**request, **put}, built_request(agent, request))["reasoning_effort"] == want
+    agent.reasoning_config = {"enabled": True, "effort": "low"}
+    request = _build()  # the next request is an ordinary one: its ``low`` is the turn's, whatever the agent is set to now
+    agent.reasoning_config = {"enabled": True, "effort": "high"}
+    assert sent_route(agent, request, built_request(agent, request))["reasoning_effort"] == "low"
+
+
 def test_a_one_shot_answer_without_thinking_does_not_name_the_turns_effort(home):
     """The length continuation turns reasoning off for one request; the turn still ran at its own effort."""
     _configure(home, SPARK)

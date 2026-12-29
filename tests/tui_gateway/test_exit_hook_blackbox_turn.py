@@ -103,6 +103,27 @@ def test_an_exit_mid_turn_books_that_turn(hooks, leave):
     assert [h["turn_id"] for h in hooks] == [TURN, TURN]  # plugins heard both ends
 
 
+def test_an_exit_hook_that_timed_out_does_not_cost_the_turn_its_own_row(hooks, monkeypatch):
+    """Prism bb386320a7d6: another process holds turns.db, so the exit's callback outlives its budget. The dispatcher
+    skipped the turn's own end as the same call still running, and the interrupted row stayed."""
+    from hermes_cli.plugins import PluginManager
+
+    manager, agent = PluginManager(), _agent()
+    manager._hooks["on_session_end"] = [blackbox._on_session_end]
+    monkeypatch.setattr("hermes_cli.plugins._resolve_hook_callback_timeout", lambda: 0.2)
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook", manager.invoke_hook)
+    before = set(threading.enumerate())
+    with sqlite3.connect(store._db_path(), isolation_level=None) as other:
+        other.execute("BEGIN IMMEDIATE")
+        _close_tui(agent)
+        _finish(agent)
+        other.execute("ROLLBACK")
+    for thread in set(threading.enumerate()) - before:
+        if thread.name.startswith("hermes-hook-"):
+            thread.join(30)
+    assert [(r[0], r[-1]) for r in _rows()] == [(TURN, 0)]
+
+
 def test_an_exit_after_a_signal_row_adds_to_it(hooks):
     """A signalled one-shot run is booked at the signal, then again at its exit: the tool that finished between the
     two is on the row, and the user's text the exit does not carry stays."""
