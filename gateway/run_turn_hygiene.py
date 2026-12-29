@@ -80,7 +80,8 @@ class GatewayTurnHygieneMixin:
     def _hmwa_hygiene_read_config(hs, data):
         """Apply model / compression knobs from the gateway config onto ``hs`` (invalid values keep the defaults)."""
         # Resolve model name (same logic as run_sync)
-        _model_cfg = data.get("model", {})
+        from hermes_cli.runtime_provider_custom import default_model_block
+        _model_cfg = default_model_block(data)
         if isinstance(_model_cfg, str):
             hs.model = _model_cfg
         elif isinstance(_model_cfg, dict):
