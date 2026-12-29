@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "Gekanselleer"
     prompt:
       truncated_marker: "... [afgekap]"
-      clarify_title: "Hermes het jou insette nodig"
       clarify_hint_text: "Antwoord in hierdie kanaal met jou antwoord."
       default_hint: " (verstek: {default})"
       update_title: "Opdatering het jou insette nodig"

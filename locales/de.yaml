@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "Abgebrochen"
     prompt:
       truncated_marker: "... [gekürzt]"
-      clarify_title: "Hermes benötigt Ihre Eingabe"
       clarify_hint_text: "Antworten Sie in diesem Kanal mit Ihrer Antwort."
       default_hint: " (Standard: {default})"
       update_title: "Update benötigt Ihre Eingabe"

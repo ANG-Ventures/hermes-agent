@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "취소됨"
     prompt:
       truncated_marker: "... [잘림]"
-      clarify_title: "Hermes가 입력을 기다리고 있어요"
       clarify_hint_text: "이 채널에 답변을 남겨 주세요."
       default_hint: " (기본값: {default})"
       update_title: "업데이트에 입력이 필요해요"

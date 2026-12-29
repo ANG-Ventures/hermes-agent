@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent.i18n import t
+from approval import clarify_gateway
 from gateway.approval_actor import clarify_refusal
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.helpers import numbered_clarify_choices
@@ -159,7 +160,7 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
                 try:
                     await interaction.response.defer()
                 except Exception:
-                    pass
+                    logger.debug("Discord clarify defer failed for %s", self.clarify_id, exc_info=True)
             finally:
                 self.stop()  # answered (or handed to typed text): release the view and its timeout
 
@@ -183,31 +184,17 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
                 return
             await self._finish(interaction, "platform.discord.prompt.answered_by", choice=choice)
             # Round-trip the canonical choice text from the entry, not the button label.
-            resolved_text: Optional[str] = None
-            try:
-                from approval.clarify_gateway import get_pending
-                entry = get_pending(self.clarify_id)
-                if entry and entry.choices and 0 <= index < len(entry.choices):
-                    resolved_text = entry.choices[index]
-            except Exception:
-                resolved_text = None
-            if resolved_text is None:
-                resolved_text = choice
-            elif entry and self.asks_dir:  # before the waiting agent gets the answer
-                await ask_buttons.record_tap(
-                    self.asks_dir, interaction, ref=self.clarify_id, ask_id=self.clarify_id, number=1,
-                    question=entry.question, choice=resolved_text, choice_index=index, session_key=entry.session_key)
-            resolved = False
-            try:
-                from approval.clarify_gateway import resolve_gateway_clarify
-                resolved = resolve_gateway_clarify(self.clarify_id, resolved_text)
-                logger.info(
-                    "Discord clarify button resolved (id=%s, choice_index=%d, user=%s, ok=%s)",
-                    self.clarify_id, index, getattr(getattr(interaction, "user", None), "id", "?"), resolved,
-                )
-                logger.debug("Discord clarify choice text (id=%s): %.100r", self.clarify_id, resolved_text)
-            except Exception as exc:
-                logger.error("Discord clarify resolve_gateway_clarify failed (id=%s): %s", self.clarify_id, exc)
+            entry = clarify_gateway.get_pending(self.clarify_id)
+            if entry and entry.choices and index < len(entry.choices):
+                choice = entry.choices[index]
+                if self.asks_dir:  # before the waiting agent gets the answer
+                    await ask_buttons.record_tap(
+                        self.asks_dir, interaction, ref=self.clarify_id, ask_id=self.clarify_id, number=1,
+                        question=entry.question, choice=choice, choice_index=index, session_key=entry.session_key)
+            resolved = clarify_gateway.resolve_gateway_clarify(self.clarify_id, choice)
+            logger.info("Discord clarify button resolved (id=%s, choice_index=%d, user=%s, ok=%s)",
+                        self.clarify_id, index, getattr(getattr(interaction, "user", None), "id", "?"), resolved)
+            logger.debug("Discord clarify choice text (id=%s): %.100r", self.clarify_id, choice)
             if not resolved and self.asks_dir:
                 await ask_buttons.void_tap(self.asks_dir, self.clarify_id)
 
@@ -216,8 +203,7 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             the text he replied to."""
             if not await self._may_answer(interaction):
                 return
-            from approval.clarify_gateway import SKIPPED, resolve_gateway_clarify
-            if not resolve_gateway_clarify(self.clarify_id, SKIPPED):
+            if not clarify_gateway.resolve_gateway_clarify(self.clarify_id, clarify_gateway.SKIPPED):
                 await interaction.response.send_message(
                     t("platform.discord.prompt.clarify_already_answered"), ephemeral=True)
                 return
@@ -229,11 +215,7 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             if not await self._may_answer(interaction):
                 return
             # Don't pop: the gateway text-intercept needs the entry until the user types.
-            try:
-                from approval.clarify_gateway import mark_awaiting_text
-                mark_awaiting_text(self.clarify_id)
-            except Exception as exc:
-                logger.warning("Discord clarify mark_awaiting_text failed (id=%s): %s", self.clarify_id, exc)
+            clarify_gateway.mark_awaiting_text(self.clarify_id)
             await self._finish(interaction, "platform.discord.prompt.awaiting_typed")
 
     return ClarifyChoiceView
@@ -241,6 +223,5 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
 
 def _open_question_timeout() -> Optional[float]:
     """Skip works as long as the agent waits for the answer (None: no limit)."""
-    from approval.clarify_gateway import get_clarify_timeout
-    seconds = get_clarify_timeout()
+    seconds = clarify_gateway.get_clarify_timeout()
     return seconds if seconds > 0 else None

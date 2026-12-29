@@ -1245,7 +1245,6 @@ platform:
       resolved_cancel: "Megszakítva"
     prompt:
       truncated_marker: "... [csonkolva]"
-      clarify_title: "A Hermes a válaszodra vár"
       clarify_hint_text: "Válaszolj ebben a csatornában."
       default_hint: " (alapértelmezett: {default})"
       update_title: "A frissítés a válaszodra vár"

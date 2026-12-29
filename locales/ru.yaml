@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "Отменено"
     prompt:
       truncated_marker: "... [обрезано]"
-      clarify_title: "Hermes нужен ваш ответ"
       clarify_hint_text: "Ответьте в этом канале."
       default_hint: " (по умолчанию: {default})"
       update_title: "Обновлению нужен ваш ответ"

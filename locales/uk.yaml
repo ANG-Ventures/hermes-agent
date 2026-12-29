@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "Скасовано"
     prompt:
       truncated_marker: "... [скорочено]"
-      clarify_title: "Hermes потребує вашої відповіді"
       clarify_hint_text: "Надішліть відповідь у цьому каналі."
       default_hint: " (за замовчуванням: {default})"
       update_title: "Оновлення потребує вашої відповіді"

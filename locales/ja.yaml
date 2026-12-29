@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "キャンセルしました"
     prompt:
       truncated_marker: "... [省略]"
-      clarify_title: "Hermes が入力を求めています"
       clarify_hint_text: "このチャンネルで回答を返信してください。"
       default_hint: " (デフォルト: {default})"
       update_title: "アップデートに入力が必要です"

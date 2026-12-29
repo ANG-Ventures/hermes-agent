@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "Cancelado"
     prompt:
       truncated_marker: "... [truncado]"
-      clarify_title: "Hermes necesita tu respuesta"
       clarify_hint_text: "Responde en este canal con tu respuesta."
       default_hint: " (predeterminado: {default})"
       update_title: "La actualización necesita tu respuesta"

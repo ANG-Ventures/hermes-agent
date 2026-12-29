@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "已取消"
     prompt:
       truncated_marker: "... [已截断]"
-      clarify_title: "Hermes 需要你的输入"
       clarify_hint_text: "请在此频道回复你的答案。"
       default_hint: " （默认：{default}）"
       update_title: "更新需要你的输入"

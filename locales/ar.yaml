@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "أُلغي"
     prompt:
       truncated_marker: "... [مقتطع]"
-      clarify_title: "Hermes يحتاج إلى ردّك"
       clarify_hint_text: "أجب في هذه القناة بردّك."
       default_hint: " (افتراضي: {default})"
       update_title: "التحديث يحتاج إلى ردّك"

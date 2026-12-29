@@ -1228,7 +1228,6 @@ platform:
       resolved_cancel: "İptal edildi"
     prompt:
       truncated_marker: "... [kısaltıldı]"
-      clarify_title: "Hermes girdinize ihtiyaç duyuyor"
       clarify_hint_text: "Yanıtınızı bu kanala yazın."
       default_hint: " (varsayılan: {default})"
       update_title: "Güncelleme Girdinizi Bekliyor"
