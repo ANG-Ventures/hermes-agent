@@ -655,7 +655,7 @@ _ANSWERS = {
     _shows_the_override: _NOT_BELOW,
     _failed_placement_on_the_run: (True, True, False, True, False),  # the board takes no write from a delegate child
     _base_check_reads_the_card: _BELOW,
-    _resumes_a_worker_transcript: _BELOW,
+    _resumes_a_worker_transcript: _OWNER,  # was _BELOW: a card without its grant let a TUI resume a worker (t_3fbd5608)
     _created_card_parks: _BELOW,
     _placeholder_assignee_is_remapped: _BELOW,
     _sibling_of_its_own_ruled_mint: _BELOW,

@@ -163,13 +163,18 @@ _UNSTAMPED = [
 ]
 
 
-# Stamped with its own pid where asked, then: does a profile limited to the file tools still get the kanban ones?
-_FORCED = f"""
+# Stamped with its own pid where asked, then: does a profile limited to the file tools still get the kanban ones, and may
+# this process resume a worker's transcript?
+_GRANTED = f"""
 if os.environ.pop("STAMP", ""):
     os.environ[{dc.KANBAN_OWNER_PID_ENV!r}] = str(os.getpid())
 def report(*_a, **_k):
+    from types import SimpleNamespace
     from tools.toolsets import _select_tool_names
-    print("FORCED", "kanban_complete" in _select_tool_names(["file"], None, True), flush=True)
+    from hermes_cli.kanban_resume_guard import kanban_resume_refusal
+    store = SimpleNamespace(is_kanban_owned_session=lambda _s: True)
+    print("GRANTED", "kanban_complete" in _select_tool_names(["file"], None, True),
+          kanban_resume_refusal(store, "worker-1") is None, flush=True)
     os._exit(0)
 """
 
@@ -211,13 +216,13 @@ def test_a_process_given_a_card_without_an_owner_stamp_does_not_own_it(clean, st
 
 
 @pytest.mark.parametrize("start", [pytest.param(_TUI, id="tui"), pytest.param(_SLASH, id="slash-worker")])
-@pytest.mark.parametrize(("card", "forced"), [
+@pytest.mark.parametrize(("card", "granted"), [
     pytest.param({}, False, id="no-card"),
     pytest.param({"HERMES_KANBAN_TASK": "t_1"}, False, id="unstamped"),  # D3-18: the variable alone is no grant
     pytest.param({"HERMES_KANBAN_TASK": "t_1", "STAMP": "own"}, True, id="stamped"),
 ])
-def test_a_tui_process_is_forced_to_carry_the_kanban_tools_only_for_a_card_it_owns(clean, start, card, forced):
-    assert _state(f"{_FORCED}\n{start}", mark="FORCED ", **card) == f"FORCED {forced}"
+def test_a_tui_process_has_a_workers_tools_and_transcripts_only_for_a_card_it_owns(clean, start, card, granted):
+    assert _state(f"{_GRANTED}\n{start}", mark="GRANTED ", **card) == f"GRANTED {granted} {granted}"
 
 
 @pytest.mark.parametrize("start", [pytest.param(_ACP, id="hermes-acp"), pytest.param(_BATCH, id="batch-runner")])
