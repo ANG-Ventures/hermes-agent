@@ -9,7 +9,10 @@ import argparse
 from collections import Counter
 from contextlib import closing, nullcontext
 import json
+import math
+import os
 import re
+import time
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import NamedTuple, Optional
@@ -67,6 +70,12 @@ FALLBACK = _index([
 _GRANT = re.compile(r"\[grant:[^\]]*\]\s*")
 _UNVERIFIED = "unverified:"
 _SUBAGENT = "(subagent)"
+# hermes_cli.kanban.WEB_CHAT_ENV: a CLI child of a browser request. A literal, so that a board write never imports the
+# CLI under the lock; a test pins them equal.
+WEB_CHAT_ENV = "HERMES_KANBAN_WEB_CHAT"
+
+_KEEP_S = 60.0
+_KEPT: dict = {}   # (pid, question...) -> (answer, monotonic time it holds until)
 
 
 def _split(label) -> tuple:
@@ -156,6 +165,43 @@ def may_rule(actor: Actor, proof: str) -> bool:
     return actor.operator and proof in RULING_PROOFS
 
 
+def _kept(question, look, seconds):
+    key = (os.getpid(), *question)
+    answer, until = _KEPT.get(key, (None, 0.0))
+    if time.monotonic() >= until:
+        answer = look()
+        _KEPT[key] = answer, time.monotonic() + seconds(answer)
+    return answer
+
+
+def _worker_ancestor():
+    """Each look walks the process tree and opens every board, under the write lock. Who is under a worker stays so.
+    "No worker" is asked again: a worker can write before the dispatcher has recorded its pid."""
+    from hermes_cli import kanban_identity as ident
+
+    return _kept(("worker",), ident.worker_ancestor_profile, lambda profile: math.inf if profile else _KEEP_S)
+
+
+def _under_gateway(author):
+    """Only a yes is kept, and not for long: a gateway that is still starting has no pid record yet, and a child
+    can outlive its gateway."""
+    from hermes_cli import kanban_identity as ident
+
+    return _kept(("gateway", author), lambda: ident._runs_under_operator_gateway(author),
+                 lambda yes: _KEEP_S if yes else 0.0)
+
+
+def _typed_in_chat():
+    """A person typed this command in a gateway chat or the browser. The process that runs it holds the operator's
+    proof, not the sender; the chat's admin list says who may run a verb, not who is the operator."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_slash_surface import slash_surface
+
+    if (os.environ.get(WEB_CHAT_ENV) or "").strip() not in ("", "0"):
+        return True
+    return kb.HAND_TYPED_SLASH.get() and (kb.asked_from_gateway() or slash_surface() is not None)
+
+
 def _proof(author, actor, run_id, grant_id, cron_job):
     from hermes_cli import kanban_db as kb, kanban_identity as ident
 
@@ -165,17 +211,17 @@ def _proof(author, actor, run_id, grant_id, cron_job):
         return "grant"
     if author.lower().endswith(_SUBAGENT):
         return "run" if run_id else "none"
-    if run_id is not None or ident.worker_ancestor_profile():
+    if run_id is not None or _worker_ancestor():
         return "run"
     if author.lower().startswith(_UNVERIFIED) or _GRANT.match(author.lower()):
         return "none"
     # Same two checks as operator_label_proven, kept separate so token rotation
-    # cannot relabel a token as gateway. The CLI accepts a token for any alias;
+    # cannot relabel a token as gateway. The token is read every time. The CLI accepts a token for any alias;
     # only the kernel's operator labels qualify for gateway ancestry.
     operator_label = ident.is_operator_label(author)
     if (operator_label or actor.operator) and kb._operator_token_state() == "ok":
         return "token"
-    if operator_label and ident._runs_under_operator_gateway(author):
+    if operator_label and _under_gateway(author):
         return "gateway"
     return "none"
 
@@ -187,8 +233,32 @@ def _fields(author, actor, proof):
 _UPDATE = "UPDATE task_comments SET actor_id=?, actor_kind=?, actor_proof=?, via_child=? WHERE id=?"
 
 
-def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None,
-                  cron_job=None, proof=None, task_id=None, session_ref=None):
+def _session_claimed(conn, task_id, run_id):
+    """A session claimed this run for review (``claim --review``, a send-back): no worker was started for it."""
+    from hermes_cli import kanban_db as kb
+
+    row = kb._latest_event(conn, task_id, "claimed", run_id)
+    claim = kb._json_dict(row[0]) if row else {}
+    return claim.get("source_status") == "review" and bool(claim.get("operator_claim") or claim.get("session_ref"))
+
+
+def _send_back_proof(conn, task_id, author, actor, run_id, held_run, session_ref):
+    """-> (the run that proves the author of ``request_changes``' coverage comment, explicit proof or None).
+
+    The comment is always linked to the review run it closes. That run is the author's own only when the caller holds
+    it (``held_run``) and it was dispatched. A caller that names neither a run nor a session (the dashboard route,
+    whose author is a display name) has not been identified, so an operator label from it proves nothing."""
+    from hermes_cli import kanban_identity as ident
+
+    if held_run is not None or session_ref:
+        return (run_id if held_run is not None and not _session_claimed(conn, task_id, run_id) else None), None
+    if actor.kind in ("person", "operator_agent") or ident.is_operator_label(_split(author)[0]):
+        return None, "none"
+    return run_id, None
+
+
+def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None, cron_job=None, proof=None,
+                  task_id=None, session_ref=None, send_back=False, held_run=None):
     """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
 
     These are fields of the inserted row itself, not a side table: deferring a shadow
@@ -201,10 +271,14 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None,
         actor = resolve(author)
         # The CLI also associates human comments with a claimed review run.
         # Keep that link on the row without mistaking it for a worker.
-        if run_id and task_id and session_ref and actor.operator:
+        if send_back:
+            run_id, proof = _send_back_proof(conn, task_id, author, actor, run_id, held_run, session_ref)
+        elif run_id and task_id and session_ref:
             from hermes_cli import kanban_db as kb
             if kb.review_claim_run_for_session(conn, task_id, session_ref) == run_id:
                 run_id = None
+        if proof is None and _typed_in_chat():
+            proof = "none"
         fields = _fields(author, actor, proof or _proof(author, actor, run_id, grant_id, cron_job))
         conn.execute(_UPDATE, (*fields, comment_id))
     except Exception as exc:
@@ -213,7 +287,16 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None,
         records.failed("actors", exc)
 
 
-def _historical_proof(payload, run_id, author, grant_id, cron_job):
+def _worker_had(conn, task_id, run_id):
+    """Retained evidence that a worker process had this run. A review claim links a person's comments to a run too."""
+    from hermes_cli import kanban_db as kb
+
+    run = kb.get_run(conn, run_id)
+    return (run is not None and not _session_claimed(conn, task_id, run_id) and bool(
+        run.worker_pid or any(kb._latest_event(conn, task_id, kind, run_id) for kind in ("spawned", "worker_registered"))))
+
+
+def _historical_proof(conn, task_id, payload, run_id, author, grant_id, cron_job):
     # Never attest old labels using the backfill process. A retained event has to
     # identify this exact comment; no nearest-time or author-only matches.
     if not isinstance(payload.get("author"), str) or payload["author"].strip() != author:
@@ -222,7 +305,7 @@ def _historical_proof(payload, run_id, author, grant_id, cron_job):
         return "grant"
     if cron_job and payload.get("cron_job") == cron_job:
         return "cron"
-    return "run" if run_id else "none"
+    return "run" if run_id and _worker_had(conn, task_id, run_id) else "none"
 
 
 def backfill(conn, *, apply=False):
@@ -233,7 +316,7 @@ def backfill(conn, *, apply=False):
         raise ValueError("enable records.actors before applying")
     counts = Counter()
     with records._reading("comment attribution"), kb.write_txn(conn) if apply else nullcontext():
-        for table in ("tasks", "task_comments", "task_events", "board_identity"):
+        for table in ("tasks", "task_comments", "task_events", "task_runs", "board_identity"):
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise records.RecordsAbsent(table)
         events = {}
@@ -259,7 +342,7 @@ def backfill(conn, *, apply=False):
                 "SELECT c.task_id,c.id,c.author,c.grant_id,c.cron_job FROM task_comments c JOIN tasks t ON t.id=c.task_id "
                 "WHERE t.status NOT IN ('done','archived') AND c.actor_proof IS NULL"):
             payload, run = events.get((tid, cid), ({}, None))
-            proof = _historical_proof(payload, run, author, grant, job)
+            proof = _historical_proof(conn, tid, payload, run, author, grant, job)
             fields = _fields(author, resolve(author), proof)
             counts[f"{fields[1]}/{proof}"] += 1
             if apply:
