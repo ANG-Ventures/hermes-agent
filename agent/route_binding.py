@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
-from utils import base_url_host_matches
+from utils import base_url_host_matches, is_unrouted_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +63,16 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     return RouteEntryClient(client, model, api_mode_explicit, api_mode, choice if client is not None else None)
 
 
+def unusable_route(agent: Any, provider: str, base_url: str) -> str:
+    """Why a request on the resolved route cannot be served right now, or ""."""
+    from agent.chat_completion_helpers import _behind_down_door
+    if is_unrouted_base_url(base_url):
+        return "its lane has no address right now"
+    if _behind_down_door(agent, provider, base_url):
+        return f"its lane door has no relay ({agent._relay_door_down[0]})"
+    return ""
+
+
 def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: str, *,
                      commit_pool_choice: bool = True) -> Optional[tuple[str, str]]:
     """Swap ``agent`` onto ``entry`` (a fallback-chain-shaped dict). Returns ``(old_model,
@@ -71,7 +81,7 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
     ``commit_pool_choice=False`` leaves the pool's pick uncounted in ``agent._route_pool_choice``
     for a caller that may still refuse the route (it calls ``.commit()`` once it keeps it)."""
     from agent.chat_completion_helpers import (
-        _behind_down_door, _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
+        _fallback_api_mode_resolved, _rebind_fallback_credential_pool,
         _regate_fallback_service_tier, _reresolve_fallback_reasoning_config, _rescope_fallback_extra_body,
         _update_fallback_context_compressor,
     )
@@ -87,8 +97,8 @@ def bind_route_entry(agent: Any, entry: dict[str, Any], provider: str, model: st
         base_url, api_mode = "moa://local", "chat_completions"
     else:
         base_url = str(client.base_url)
-        if _behind_down_door(agent, provider, base_url):  # fork: same check as the fallback walk, before any swap
-            raise RuntimeError(f"its lane door has no relay ({agent._relay_door_down[0]})")
+        if why := unusable_route(agent, provider, base_url):  # fork: same check as the fallback walk, before any swap
+            raise RuntimeError(why)
         from hermes_cli.providers import is_actual_route
         if is_actual_route(provider, base_url):
             api_mode = "chat_completions"
