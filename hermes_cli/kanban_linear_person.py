@@ -262,7 +262,9 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
         if decision is None and both:
             _tell_overwritten(conn, rev, theirs)
         return rev, remote, decision
-    return rev, remote, lo._before_send(conn, rev, remote, comments)
+    from hermes_cli import kanban_linear_in as li
+    rev, remote, decided = li.second_import(conn, transport, rev, remote)
+    return rev, remote, decided or lo._before_send(conn, rev, remote, comments)
 
 
 def refused_card(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, why: str) -> tuple[str, Any]:

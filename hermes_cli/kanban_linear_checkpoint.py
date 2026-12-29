@@ -757,12 +757,25 @@ def projection_proof(record):
     return hashlib.sha256(_json([DOMAIN, "readback", record])).hexdigest()
 
 
-def confirm(conn, kind, key, generation, record, state=None):
-    """Only called by outbound confirmation, and atomically with its generation CAS. ``state``: on an :data:`AS_OF`
-    board, the card's status and priority row."""
+def confirm(conn, kind, key, generation, record, remote=None):
+    """Only called by outbound confirmation, and atomically with its generation CAS. ``remote``: the read ``record`` is
+    of. It has when the card's issue was last changed and, on an :data:`AS_OF` board, the card's status and priority row."""
+    if kind == "card" and (at := getattr(remote, "updated_at", "")):
+        from hermes_cli.kanban_linear_in import mark_confirmed
+        mark_confirmed(conn, record[2], at)
+    state = getattr(remote, "checkpoint_state", None)
     if _present(conn):
         conn.executemany(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?, ?)",
                          [(k, key, generation, projection_proof(r)) for k, r in ((kind, record), ("record", state)) if r])
+
+
+def last_proven(conn, card, remote):
+    """Linear shows ``card``, its texts and our record alike, exactly as its last confirmation read it."""
+    record = getattr(remote, "checkpoint_record", None)
+    if not record or not _present(conn):
+        return False
+    row = conn.execute(f"SELECT digest FROM {PROOF} WHERE kind='card' AND key=?", (card,)).fetchone()
+    return row is not None and row[0] == projection_proof(record)
 
 
 def _stored_form(conn, iid, body):
