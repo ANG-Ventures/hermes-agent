@@ -71,11 +71,23 @@ def test_event_alone_cannot_release_creation_hold(board):
     assert kb.get_task(board, child).status == "blocked"
 
 
+def test_unreadable_release_table_does_not_promote(board):
+    import sqlite3
+
+    child = kb.create_task(board, title="hold", assignee="builder", initial_status="blocked")
+    kb._append_event(board, child, "after_merge_released", {})
+    board.execute("DROP TABLE task_link_releases")
+    with pytest.raises(sqlite3.OperationalError, match="task_link_releases"):
+        kb.recompute_ready(board)
+    assert kb.get_task(board, child).status == "blocked"
+
+
 def test_marker_has_no_effect(board, monkeypatch):
     monkeypatch.setattr(kb, "configured_review_policy", lambda: "milestone_only")
     tid = kb.create_task(board, title="[milestone] QA: wave", body="qa:required", assignee="builder")
     task = kb.claim_task(board, tid)
     assert not kb.is_milestone_card(board, tid)
     assert "sdlc-review" not in (task.skills or [])
-    assert kb.request_review(board, tid, summary="verified", expected_run_id=task.current_run_id)
+    assert kb.request_review(board, tid, summary="verified", metadata={"tests_run": 1},
+                             expected_run_id=task.current_run_id)
     assert kb.get_task(board, tid).status == "done"

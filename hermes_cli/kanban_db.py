@@ -6126,6 +6126,18 @@ def factory_intake() -> str:
     return "open" if isinstance(value, str) and value.strip().lower() == "open" else "paused"
 
 
+def _read_attrs_for_kernel(mode, read):
+    if mode == "off":
+        return None
+    try:
+        return read()
+    except Exception as exc:
+        if mode == "on":
+            raise
+        _krec.failed("attrs", exc)
+        return None
+
+
 def check_factory_first(title: Optional[str], body: Optional[str], creator_task_id: Optional[str] = None) -> None:
     """Raise :class:`FactoryFirstError` when the card's only repos are factory repos and no fallback is stated.
     Never while ``kanban.factory_intake`` is not ``open`` (:func:`factory_intake`)."""
@@ -6140,13 +6152,14 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
     enabled, factory = _factory_first_cfg()
     if not enabled or not factory:
         return
-    rows = _krec.prepare("attrs", lambda: _attrs.attrs_from_body(body))
+    mode = record_switch.mode("attrs")
+    rows = _read_attrs_for_kernel(mode, lambda: _attrs.attrs_from_body(body))
     if rows is not None:
         repos = {a.value for a in rows if a.name == "repo"}
         kinds = {a.value.replace("_", "-") for a in rows if a.name == "work_kind"}
         if (kinds and kinds <= set(FACTORY_KIND_VALUES)) or any(a.name == "factory_fallback" for a in rows):
             repos = set()
-    if record_switch.mode("attrs") != "on":
+    if mode != "on":
         legacy = body_repos(body)
         if _FACTORY_NONCODE_KIND_RE.search(body or "") or any(
                 len(m[1].strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
@@ -12427,11 +12440,12 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
 
 
 def _handback_scope(conn: sqlite3.Connection, task: Task) -> list[str]:
-    paths = _krec.prepare("attrs", lambda: [
+    mode = record_switch.mode("attrs")
+    paths = _read_attrs_for_kernel(mode, lambda: [
         a.value for a in _attrs.read_attrs(conn, task.id, "scope_path")])
     if paths is not None:
         scope = [] if paths == ["any"] else sorted(set(paths))
-        if record_switch.mode("attrs") == "on":
+        if mode == "on":
             return scope
     legacy = card_declared_scope(task.body)[0]
     if paths is not None and scope != legacy:
@@ -22890,6 +22904,8 @@ def inferred_scope_warning(body: Optional[str]) -> Optional[str]:
     scope, source = card_declared_scope(body)
     if source != "inferred" or not scope:
         return None
+    if record_switch.mode("attrs") == "on":
+        return "prose paths do not restrict handback; declare a `## Declared file scope` block or `scope: any`"
     return (
         "this card's handback will be limited to: " + ", ".join(scope)
         + "; add a `## Declared file scope` block or `scope: any`"
