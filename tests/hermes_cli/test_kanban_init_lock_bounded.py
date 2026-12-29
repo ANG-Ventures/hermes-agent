@@ -201,3 +201,63 @@ def test_first_init_connect_is_bounded_when_lock_held(kanban_home, monkeypatch, 
         holder.join(timeout=30)
         if t is not None:
             t.join(timeout=30)
+
+
+@contextlib.contextmanager
+def _watch_init_lock(monkeypatch):
+    entries: list[str] = []
+    real = kbc._cross_process_init_lock
+
+    @contextlib.contextmanager
+    def _spy(path: Path):
+        entries.append(str(path))
+        with real(path):
+            yield
+
+    with monkeypatch.context() as m:
+        m.setattr(kbc, "_cross_process_init_lock", _spy)
+        yield entries
+
+
+def _forget_process_state(db_path: Path) -> None:
+    """What a fresh process knows about the board: nothing but the files."""
+    kbc._INITIALIZED_PATHS.discard(str(db_path.resolve()))
+    kbc._INITIALIZED_FILES.pop(str(db_path.resolve()), None)
+
+
+def _migrated_board() -> Path:
+    """A board another process created and then opened once: receipt current, integrity stamp fresh."""
+    db_path = kb.kanban_db_path(board="default")
+    for _ in range(2):              # the creating open leaves no stamp, the next one checks and stamps
+        kbc.connect().close()
+        _forget_process_state(db_path)
+    return db_path
+
+
+def test_fresh_process_opens_a_migrated_board_without_the_init_lock(kanban_home, monkeypatch):
+    _migrated_board()
+    with _watch_init_lock(monkeypatch) as entries:
+        with contextlib.closing(kbc.connect()) as conn:
+            tid = kb.create_task(conn, title="written through the lock-free open")
+            assert kb.get_task(conn, tid) is not None
+        kbc.connect().close()       # the per-process fast path was primed too
+    assert entries == []
+
+
+@pytest.mark.parametrize("why", ["receipt from other code", "no integrity verdict", "forced"])
+def test_a_board_that_needs_init_work_still_takes_the_init_lock(kanban_home, monkeypatch, why):
+    db_path = _migrated_board()
+    if why == "receipt from other code":
+        with contextlib.closing(kbc.connect()) as conn:
+            conn.execute("UPDATE kanban_initialization SET signature = 'older'")
+    elif why == "no integrity verdict":
+        kbc._integrity_stamp_path(db_path.resolve()).unlink()
+    _forget_process_state(db_path)
+    with _watch_init_lock(monkeypatch) as entries:
+        if why == "forced":
+            kb.init_db()
+        else:
+            kbc.connect().close()
+    assert entries == [str(db_path)]
+    with contextlib.closing(kbc.connect()) as conn:
+        assert kbc._initialization_is_current(conn)
