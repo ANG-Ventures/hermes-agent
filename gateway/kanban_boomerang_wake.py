@@ -1746,7 +1746,7 @@ def _moved_noise(row: Any, episode: Optional[int], *, action: Optional[str] = No
     own review episode; a boomerang delivery marker; kernel bookkeeping (:data:`_KERNEL_NOISE_KINDS`); for a
     ``request_changes`` verdict only, a pipeline-derived APPROVE record (a reader's send-back is not refused by a
     derived approval). Anything carrying a session (owner, worker, another child) and every other kind still counts."""
-    from hermes_cli.kanban_close_on_guard import MACHINE_AUTHORS
+    from hermes_cli.kanban_identity import is_machine_author
 
     if row[0]:
         return False
@@ -1762,7 +1762,7 @@ def _moved_noise(row: Any, episode: Optional[int], *, action: Optional[str] = No
         return False
     if row[1] == "commented":
         author = str(payload.get("author") or "").strip().lower()
-        if author in MACHINE_AUTHORS or author.startswith("unverified:"):
+        if author.startswith("unverified:") or is_machine_author(author):
             return True
         return (action == "request_changes" and conn is not None and bool(task_id)
                 and _derived_approve(conn, task_id, payload, row[3] if len(row) > 3 else None))

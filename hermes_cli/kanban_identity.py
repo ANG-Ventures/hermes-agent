@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Optional
 
 from agent import execution
+from hermes_cli import kanban_actors, record_switch
 
 _log = logging.getLogger(__name__)
 
@@ -369,6 +370,52 @@ def worker_ancestor_profile() -> Optional[str]:
     return None
 
 
+def actor_answer(reader, label, legacy, candidate, mode):
+    if mode == "shadow" and legacy != candidate:
+        _log.warning("records.actors %s label=%r legacy=%r candidate=%r", reader, label, legacy, candidate)
+    return candidate if mode == "on" else legacy
+
+
+# Machine authors whose card comments are status lines or reads for the card OWNER, never an
+# instruction to the running worker: they stay on the card (kanban_show) but are not steered in
+# as "from the operator" (t_718e6208: a boomerang child's owner read became an unasked gate change
+# on t_949dac2e). Worker-addressed automation (fleetreview-route, pr-only-ci-reds, the dispatcher's
+# SOFT DEADLINE, kanban-dispatcher collision warnings) and every human/operator author still deliver.
+_MIDRUN_SKIP_AUTHORS = frozenset({
+    "boomerang-wake", "kanban", "detached-run", "obligations", "review-failsafe", "ci-dead-run",
+})
+
+
+def _machine_id(label: str) -> Optional[str]:
+    from hermes_cli.kanban_close_on_guard import MACHINE_AUTHORS
+
+    actor = kanban_actors.resolve(label)
+    # C2 returns unknown for machines when its operator-only fallback is in use.
+    if actor.kind == "automation" or (
+            actor.kind == "unknown" and (actor.id in MACHINE_AUTHORS or actor.id in _MIDRUN_SKIP_AUTHORS)):
+        return actor.id
+    return None
+
+
+def is_machine_author(label: str) -> bool:
+    from hermes_cli.kanban_close_on_guard import MACHINE_AUTHORS
+
+    label = label.strip().lower()
+    old = label in MACHINE_AUTHORS
+    mode = record_switch.mode("actors")
+    if mode == "off":
+        return old
+    return actor_answer("machine", label, old, _machine_id(label) is not None, mode)
+
+
+def skip_midrun_note(label: str) -> bool:
+    old = label in _MIDRUN_SKIP_AUTHORS
+    mode = record_switch.mode("actors")
+    if mode == "off" or label.startswith("unverified:"):
+        return old
+    return actor_answer("midrun", label, old, _machine_id(label) in _MIDRUN_SKIP_AUTHORS, mode)
+
+
 def is_operator_label(name: Optional[str]) -> bool:
     """An author label operator-trust readers honour: a ruling author, an
     operator profile, or ``human:<name>``."""
@@ -376,7 +423,13 @@ def is_operator_label(name: Optional[str]) -> bool:
     from hermes_cli.kanban_worker_policy import RULING_AUTHORS
 
     v = (name or "").strip().lower()
-    return v in RULING_AUTHORS or v in OPERATOR_PROFILES or v.startswith("human:")
+    old = v in RULING_AUTHORS or v in OPERATOR_PROFILES or v.startswith("human:")
+    mode = record_switch.mode("actors")
+    if mode == "off" or v.startswith("human:"):
+        return old
+    # This predicate also gates proof checks. Never promote a new operator alias.
+    actor = kanban_actors.resolve(v)
+    return actor_answer("operator", v, old, old and actor.operator, mode)
 
 
 # Prefix on an operator label the caller could not prove it holds (t_3b9dbdb1).
@@ -388,6 +441,16 @@ UNVERIFIED_AUTHOR_PREFIX = "unverified:"
 
 # Operator labels that name the ROOT profile's gateway (Apollo runs as ``default``).
 _ROOT_PROFILE_LABELS = frozenset({"default", "apollo"})
+
+
+def is_root_profile(label: str) -> bool:
+    old = label in _ROOT_PROFILE_LABELS
+    mode = record_switch.mode("actors")
+    if mode == "off" or not old:
+        return old
+    # Other Apollo aliases (notably user) do not name a gateway home.
+    actor = kanban_actors.resolve(label)
+    return actor_answer("root", label, old, actor.operator and actor.id == "apollo", mode)
 
 
 def _operator_gateway_pids(name: str) -> frozenset[int]:
@@ -403,7 +466,7 @@ def _operator_gateway_pids(name: str) -> frozenset[int]:
 
     v = (name or "").strip().lower()
     root = Path(get_default_hermes_root())
-    if v in _ROOT_PROFILE_LABELS:
+    if is_root_profile(v):
         home = root
     else:
         from hermes_cli.kanban_db import OPERATOR_PROFILES

@@ -63,9 +63,6 @@ NEVER_SUPPRESS = frozenset({
 # children going done is a decision for the owner, not an echo).
 NEVER_SUPPRESS_TRIGGERS = frozenset({"last_blocker_done"})
 
-# Apollo runs as the root ``default`` profile; its review records say ``apollo``.
-_ROOT_OPERATOR_LABELS = frozenset({"default", "apollo"})
-
 _SUMMARY_TAG_RE = re.compile(r"\(([^()]{1,80})\)")
 _COVERAGE_RE = re.compile(r"review_coverage:\s*(\{.*)", re.S)
 
@@ -322,10 +319,12 @@ def _s(v: Any) -> str:
 
 
 def _operator_label(name: Any) -> str:
+    from hermes_cli.kanban_identity import is_root_profile
+
     v = _s(name).lower()
     if v.startswith("human:"):
         v = v[len("human:"):]
-    return "default" if v in _ROOT_OPERATOR_LABELS else v
+    return "default" if is_root_profile(v) else v
 
 
 def same_operator(a: Any, b: Any) -> bool:
