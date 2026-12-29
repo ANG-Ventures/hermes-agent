@@ -761,7 +761,7 @@ def gated_ready_children(kb: Any, conn: Any, task_id: str) -> list[dict]:
     """Open children whose every gating parent is now done/archived."""
     out = []
     for child_id, kind in kb.child_links(conn, task_id):
-        if kind not in kb.GATING_LINK_KINDS:
+        if kind not in kb.GATING_LINK_KINDS or task_id not in kb.gating_parents(conn, child_id):
             continue
         row = conn.execute("SELECT status FROM tasks WHERE id = ?", (child_id,)).fetchone()
         if row is None or row["status"] in ("done", "archived", "running", "review"):
