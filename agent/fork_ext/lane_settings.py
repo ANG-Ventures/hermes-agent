@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Iterator
+from urllib.parse import urlsplit
 
 from agent.fork_ext import relay_headers as rh
 
@@ -52,6 +53,25 @@ def _config_endpoints() -> Iterator[tuple[str, str, str]]:
         for field in ("base_url", "url", "api"):
             if origin := rh._relay_origin(entry.get(field)):
                 yield f"{path}.{field} in config.yaml", rh._own_name(name), origin
+
+
+def entry_origin(name) -> str:
+    """The origin of the enabled config.yaml entry whose own key is ``name``, when it is on this machine, else ``""``.
+    Another machine is never a relay lane's address: its reply would name an account nobody vouches for."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+    from hermes_cli.config_providers import is_provider_enabled
+    from hermes_cli.runtime_provider_custom import _entry_url
+
+    try:
+        entries = list(_config_entries())
+    except ConfigBackendUnavailable:   # a SystemExit: recording a call never ends a turn
+        return ""
+    for path, key, entry in entries:
+        if path != "model" and rh._own_name(key) == name and is_provider_enabled(entry) and (
+                origin := rh._relay_origin(url := _entry_url(entry))):
+            # The host as written: an origin has lost the root dot that makes ``localhost.`` a DNS name.
+            return origin if rh._is_loopback_literal(urlsplit(url).hostname) else ""
+    return ""
 
 
 def entry_named(name) -> tuple[str, str]:
