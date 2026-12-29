@@ -605,8 +605,8 @@ def _ignore_pricing(model: Optional[str], reason: str) -> None:
 #: (a context-window key), so a row under it is never read and its price has a row of its own (hermes-home
 #: ``scripts/subs_data/pricing.py`` SPARK_SERVED_ALIASES). A turn stored as bare ``custom`` has no URL, so the name
 #: alone decides; with a URL the ``providers:`` entry owning it does (``_priced_row_id``). A named route arrives here
-#: with any vendor prefix already dropped (``resolve_billing_route``), so ``deepseek/<name>`` is priced there too;
-#: bare ``custom`` keeps the prefix and does not match.
+#: with any vendor prefix already dropped (``resolve_billing_route``; kept on a loopback URL), so
+#: ``deepseek/<name>`` is priced there too; bare ``custom`` keeps the prefix and does not match.
 _SERVED_NAME_PRICE_ROWS = {
     (lane, "deepseek-v4.1-flash"): "deepseek-v4.1-flash-peak"
     for lane in ("spark-ds41f", "custom:spark-ds41f", "custom")
@@ -618,10 +618,16 @@ def _priced_row_id(model: Optional[str], provider: Optional[str], base_url: Opti
     name = (model or "").lower()
     row_id = _SERVED_NAME_PRICE_ROWS.get((provider or "", name))
     if row_id and provider == "custom" and base_url:
-        from hermes_cli.runtime_provider_custom import find_custom_provider_identity
+        from agent.custom_entry_pool import bare_custom_owner
+        from hermes_cli.config_backend import ConfigBackendUnavailable
 
-        # Another endpoint may serve the same name: it is never billed at our serve's rate.
-        row_id = _SERVED_NAME_PRICE_ROWS.get((find_custom_provider_identity(base_url) or "", name))
+        # Another endpoint, or another account on a shared URL, may serve the same name: it is never billed
+        # at our serve's rate. The owner is the ``providers:`` entry the runtime itself runs bare custom on.
+        try:
+            owner = bare_custom_owner(base_url)
+        except ConfigBackendUnavailable:  # a SystemExit: unknown owner, unknown cost, never a lost turn
+            owner = None
+        row_id = _SERVED_NAME_PRICE_ROWS.get(((owner[1].get("provider_key") or "") if owner else "", name))
     return row_id or model
 
 

@@ -71,6 +71,40 @@ def test_bare_custom_with_a_url_takes_it_only_on_the_spark_gate(home, monkeypatc
     assert rate(unpriced) is None  # somebody else's endpoint: unknown, not our rate
 
 
+@pytest.mark.parametrize("model_key, priced", [("spark-key", True), ("other-key", False)])
+@pytest.mark.parametrize("order", [("other", "spark-ds41f"), ("spark-ds41f", "other")])
+def test_on_a_shared_url_the_account_in_use_decides(home, monkeypatch, order, model_key, priced):
+    _registry(home)
+    url = "http://relay.test/v1"
+    keys = {"spark-ds41f": "spark-key", "other": "other-key"}
+    (home / "config.yaml").write_text(json.dumps({
+        "model": {"provider": "custom", "base_url": url, "api_key": model_key},
+        "providers": {name: {"base_url": url, "api_key": keys[name]} for name in order}}), encoding="utf-8")
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_, **__: {})
+    assert (get_pricing_entry(SERVED, provider="custom", base_url=url) is not None) is priced
+
+
+def test_a_legacy_display_name_is_not_the_spark_gate(home, monkeypatch):
+    _registry(home)
+    url = "http://foreign.test/v1"
+    (home / "config.yaml").write_text(json.dumps(
+        {"custom_providers": [{"name": "Spark DS41F", "base_url": url}]}), encoding="utf-8")
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_, **__: {})
+    assert get_pricing_entry(SERVED, provider="custom", base_url=url) is None
+
+
+def test_a_config_outage_leaves_the_cost_unknown(home, monkeypatch):
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    def down(*_, **__):
+        raise ConfigBackendUnavailable("down")
+
+    _registry(home)
+    monkeypatch.setattr("hermes_cli.config.load_config", down)
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_, **__: {})
+    assert get_pricing_entry(SERVED, provider="custom", base_url="http://gate.test/v1") is None
+
+
 def test_reprice_heals_stored_turns(home):
     import plugins.blackbox.store as store
     from plugins.blackbox.cost import compute_turn_cost
