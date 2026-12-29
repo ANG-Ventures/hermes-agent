@@ -161,9 +161,9 @@ def interrupt_for_stop(authority, agent, message, tool_reason=None):
     """Hard-interrupt one agent for a profile/runtime stop. Its raise must not abort the stop of every
     other turn: it is logged once per agent until the stop join ends (the join re-polls until its
     deadline). Returns False when it raised."""
-    from agent.interrupt_compat import request_hard_interrupt
+    from agent.interrupt_control import deliver_for_gateway_stop, request_hard_interrupt
     try:
-        return request_hard_interrupt(agent, message, tool_reason=tool_reason)
+        return deliver_for_gateway_stop(request_hard_interrupt, agent, message, tool_reason=tool_reason)
     except Exception:
         failed = getattr(authority, '_stop_interrupt_failures', None)
         if failed is None:
