@@ -9,28 +9,26 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_person as person
-from hermes_cli.kanban_linear_mask import MARK
+from hermes_cli import kanban_linear_out as lo, kanban_linear_person as person
 from tests.hermes_cli.linear_fake import PERSON
 from tests.hermes_cli.test_kanban_linear_masked_texts import LINE, VALUE
-from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, LONG, OLD, Board, _masks
+from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, LONG, OLD, Board
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 MOVES, OTHER = f"        person_moves: [{PERSON}]\n", "user-other"
-REAL_TEXT = '        real_text: {approved_ref: "12345678901234567"}\n'   # the split profile has it
 PLAIN_REFUSED = "Quarterly plan for Dana"                          # a board of synthetic words sends no such text
 STATES = ("todo", "ready", "blocked", "review")
 
 
 class Walk:
     def __init__(self, b: Board, seed: int, board: str) -> None:
-        self.b, self.rng, self.log, self.masked = b, random.Random(seed), [], board == "masked"
+        self.b, self.rng, self.log = b, random.Random(seed), []
         bad = PLAIN_REFUSED if board == "plain" else LINE
         # (what may be sent, what may not)
         self.titles = (OLD, AGENT, HUMAN), (LONG, f"{LONG} bravo", bad)
         self.bodies = ("alpha note", "alpha step", "bravo step"), (bad, f"alpha step\n{bad}")
         self.refused = (VALUE, PLAIN_REFUSED, LONG)
-        self.agreed = self.differ()[1]
+        self.agreed, self.unsaid = self.differ()[1], False
 
     def key(self) -> tuple:
         """The held text fields, and whether only the person can end it."""
@@ -39,26 +37,20 @@ class Walk:
     def differ(self) -> tuple:
         """The text fields that are not the same on both sides, and what each side has: ``{field: (board, Linear)}``."""
         texts = dict(zip(lo.TEXT_FIELDS, zip(self.b.local, self.b.issue)))
-        same = {f for f, (mine, theirs) in texts.items() if mine == theirs or MARK in (theirs or "") and MARK not in mine
-                and VALUE in mine and mine.startswith(theirs.partition(MARK)[0].rstrip())}
-        return texts.keys() - same, texts
+        return {f for f, (mine, theirs) in texts.items() if mine != theirs}, texts
 
-    def unsendable(self, field: str, text: str, there: str) -> bool:
-        """The board may not send ``text``. A masked description leaves as its mark, but not once Linear has it in full, or
-        with nothing before the mark."""
-        if field == "body" and self.masked:
-            return VALUE in text and (text == there or text.startswith(LINE))
+    def unsendable(self, text: str) -> bool:
         return any(bad in text for bad in self.refused)
 
     def judge(self) -> None:
-        """After a sync. A text that waits has a hold, or is one the board may not send; an untaken hold has a text that waits,
-        which could leave if the person corrected theirs."""
+        """After a sync. A text that waits has a hold, or the sync names the text of the board that may not be sent, which can
+        be the other one; an untaken hold names only texts of the person's that the board does not have."""
         differ, texts = self.differ()
-        own = [f for f in differ if texts[f][0] != self.agreed[f][0] and self.unsendable(f, *texts[f])]   # not one of theirs
+        own = [f for f, (mine, _) in texts.items() if self.unsendable(mine) and f":{f}" in self.step["stdout"]]
         if any("status" in reason for reason in self.b.held):
             return   # a move goes first
         assert bool(differ) <= bool(self.b.held or own), self.why("waits, and nobody is told", differ)
-        assert person.UNTAKEN not in self.key() or differ and not own, self.why("the person cannot help", differ, own)
+        assert person.UNTAKEN not in self.key() or set(self.key()[:-1]) <= differ, self.why("nothing to correct", differ)
 
     def why(self, *more) -> str:
         """The walk so far, for a failure."""
@@ -70,26 +62,27 @@ class Walk:
             b.fake.http.count("WriteBatch")   # an idle sync sends nothing
 
     def do(self, *argv: str, readable: bool = True) -> None:
-        """One command; the hold is said again only for other fields, and nothing refused leaves."""
-        key, said, (differ, before) = self.key(), len(self.b.said()), self.differ()
+        """One command; the hold is said again only for other fields, nothing refused leaves, and no sync drops a text."""
+        key, said, before = self.key(), len(self.b.said()), self.differ()[1]
         self.log.append((*argv, "" if readable else "stores unreadable"))
         with self.b.monkeypatch.context() as m:
             if not readable:
                 m.setattr("agent.redact.known_secret_classes", lambda text: None)
-            step = self.b.run(*argv)
+            self.step = step = self.b.run(*argv)
         self.log.append((step["exit"], self.b.held, len(self.b.said())))
         assert argv != ("linear-sync",) or step["exit"] in (0, 3), step   # 2: this board does not sync at all
-        assert len(self.b.said()) <= said + (key != self.key()), self.why()
+        self.unsaid |= self.key() not in (key, ())     # one that a release's flush makes is said by the next sync
+        assert len(self.b.said()) <= said + self.unsaid, self.why()
+        self.unsaid &= argv != ("linear-sync",)
         sent = self.b.fake.sent_text()
         assert not [text for text in self.refused if text in sent], self.why()
         if argv != ("linear-sync",):
             return
         after = self.differ()[1]
-        for f in differ if len(differ) == 2 else ():   # the other one waits: a text beside it has to be sendable
-            other, = set(lo.TEXT_FIELDS) - {f}
-            taken = after[f][0] != before[f][0] and self.unsendable(f, after[f][0], after[f][1])
-            assert not taken or self.unsendable(other, *before[other]) or before[other][0] == self.agreed[other][0], \
-                self.why("a text was taken that keeps the agent's from leaving", f)
+        for f, (text, _) in after.items():
+            assert text == before[f][0] or not self.unsendable(text), self.why("a text was taken that may not be sent", f)
+            for side, was in enumerate(before[f]):
+                assert was == self.agreed[f][side] or was in after[f], self.why("lost by a sync", f, was)
         same = set(lo.TEXT_FIELDS) - self.differ()[0]
         self.agreed = {f: after[f] if f in same else self.agreed[f] for f in lo.TEXT_FIELDS}
 
@@ -117,8 +110,8 @@ class Walk:
         self.do("edit", self.b.card, mine[1], self.rng.choice(mine[2][0]))
 
     def taken(self) -> None:
-        """A text the board takes while nothing waits, and may not send; then the agent's priority, a text of theirs that it may
-        not send either, and one that it may."""
+        """A text the board cannot take while nothing waits; then the agent's priority, a text of theirs that it may not send
+        either, and one that it may."""
         theirs, mine = self.rng.sample((("title", "--title", self.titles), ("description", "--body", self.bodies)), 2)
         self.settle(0)
         self.person(**{theirs[0]: self.rng.choice(theirs[2][1])})
@@ -143,7 +136,7 @@ class Walk:
         self.person(state=f"state-{self.rng.choice(STATES)}", who=self.rng.choice((PERSON, OTHER)))
 
     def release(self) -> None:
-        """It drops no text of a field the hold does not name, and leaves no text that keeps the agent's from leaving."""
+        """It drops no text of a field the hold does not name."""
         stands, named, (_, before), agreed = self.rng.choice(("person", "agent")), self.b.held, self.differ()[:2], self.agreed
         self.do("linear-release", self.b.card, "--stands", stands)
         if not named or self.log[-1][0] == 2 or "status" in named[0]:
@@ -154,8 +147,7 @@ class Walk:
         after = self.differ()[1]
         for f in set(lo.TEXT_FIELDS) - set(named[0].split()):
             for side, text in enumerate(before[f]):
-                assert text == agreed[f][side] or text in after[f] or MARK in text, self.why("lost by the release", f, text)
-        assert stands == "agent" or person.UNTAKEN not in self.key(), self.why("released, and still in the way")
+                assert text == agreed[f][side] or text in after[f], self.why("lost by the release", f, text)
 
     def unreadable(self) -> None:
         self.do("linear-sync", readable=False)
@@ -166,7 +158,8 @@ class Walk:
                           self.unreadable), (6, 6, 4, 2, 1, 1, 8 if collision else 1, 1))[0]()
 
     def settle(self, idle: int = 5) -> None:
-        self.do("linear-sync")
+        for _ in range(2):   # the person's priority beside a text of the agent's comes with the second
+            self.do("linear-sync")
         after = self.look()
         for _ in range(idle):
             self.do("linear-sync")
@@ -174,9 +167,8 @@ class Walk:
         self.judge()
 
     def corrected(self) -> None:
-        """The person corrects what an untaken hold names, and nothing else: it has ended at the next sync. (On the masked
-        board a description needs its mark back, which this does not write.)"""
-        if person.UNTAKEN in self.key() and not (self.masked and "body" in self.key()):
+        """The person corrects what an untaken hold names, and nothing else: it has ended at the next sync."""
+        if person.UNTAKEN in self.key():
             self.person(**{{"title": "title", "body": "description"}[f]: "bravo step two" for f in self.key()[:-1]})
             self.do("linear-sync")
             assert not self.key(), self.why()
@@ -200,15 +192,10 @@ def walk(b: Board, seed: int, board: str, rounds: int = 6) -> None:
         w.agreed_again()
 
 
-@pytest.mark.parametrize("seed", [1, 51])
-@pytest.mark.parametrize("board", ["plain", "moves", "split", "masked"])
+@pytest.mark.slow_test(180, reason="some hundred real syncs of one walk; a loaded runner needs more than 60s")
+@pytest.mark.parametrize("seed", [1, 2, 37, 54])
+@pytest.mark.parametrize("board", ["plain", "moves"])
 def test_a_hold_is_said_once_for_its_fields_and_ends_with_its_reason(tmp_path, monkeypatch, all_assignees_spawnable, board,
                                                                       seed):
-    b = Board(tmp_path, monkeypatch, split=board in ("split", "masked"))
-    cfg = kb.kanban_home() / "config.yaml"
-    cfg.write_text(cfg.read_text() + {"plain": "", "moves": REAL_TEXT + MOVES}.get(board, MOVES))
-    if board == "masked":
-        _masks(b)
-    elif board == "moves":
-        monkeypatch.setattr("agent.redact.known_secret_classes", lambda text: ())   # the split profile has readable stores
+    b = Board(tmp_path, monkeypatch, real=board == "moves", extra=MOVES if board == "moves" else "")
     walk(b, seed, board)

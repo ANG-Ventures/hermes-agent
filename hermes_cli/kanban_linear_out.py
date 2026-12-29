@@ -1559,6 +1559,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                                   (card,)).fetchone()[0])
         if reason.startswith("status_request ") or first.get("status_request"):
             raise LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
+        from hermes_cli import kanban_linear_person as person
+        if getattr(transport, "person_edits", False):
+            return person.release(conn, transport, card, reason, first, stands)
         live = _guarded(first)
         # B3: the found tuple becomes the confirmed one. Priority is a held field when the hold named it or Linear's
         # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now
@@ -1569,17 +1572,16 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
-        from hermes_cli import kanban_linear_person as person
-        before, whole = person.before_release(conn, transport, card, found if stands == "person" else None)
+        before = (cap._state(conn, "card", card) or {}).get("body")
         if stands == "person":   # t_1e895c38: what the mark of a masked text hides is back
-            restored = found if whole or origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
+            restored = found if origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
             if restored is None:
                 raise LinearOutRefused(REFUSE_MARK, f"refused: the mark '{km.MARK}' in {card}'s Linear "
                                        "text was changed or removed; put it back in Linear, then release again, "
                                        "or let the agent's text stand")
             found, live = restored, {**(live or {}), **restored}
         with _txn(conn):
-            local = (state := cap._state(conn, "card", card) or {}).get("body")   # in here: an agent's edit until now is in it
+            local = (cap._state(conn, "card", card) or {}).get("body")   # in here: an agent's edit until now is in it
             origin = origin_in_linear(found["body"], local)
             if stands == "person" and origin:
                 raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
@@ -1589,14 +1591,10 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             baseline = _text_values(live, local, remote=True)
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
-            if getattr(transport, "person_edits", False):
-                found, baseline = person.release(conn, transport, card, reason, first, found, state, baseline, stands,
-                                                 before if whole else local)
-                person.settle_ack(conn, first, {"status", *baseline})
-            elif first.get("ack_issue"):
+            if first.get("ack_issue"):
                 conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
                              "WHERE linear_id=?", (*first["ack_observed"], first["ack_issue"]))
-            km.keep(conn, card, baseline, whole)
+            km.keep(conn, card, baseline)
             _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
@@ -1605,7 +1603,6 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END WHERE id = ?",
                              (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
-            person.refuse_to_strand(conn, transport, card, reason, state, stands)
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 

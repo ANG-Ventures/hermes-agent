@@ -1,0 +1,307 @@
+"""t_22229858: ``person_edits`` judges the title and the description each on its own. The whole state table, both releases of
+every hold in it, and what the earlier rules got wrong. Real verbs against the recorded GraphQL fake; made-up text, no network."""
+from __future__ import annotations
+
+import contextlib
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_person as person
+from hermes_cli import kanban_ruling_citation as citation
+from hermes_cli.kanban_linear_mask import MARK
+from tests.hermes_cli.linear_fake import PERSON
+from tests.hermes_cli.test_kanban_linear_masked_texts import LINE
+from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, Board, _new_card_unread
+from tests.hermes_cli.test_kanban_linear_person_edits_alone import REAL_TEXT, _drop, _native_card, _rule, _writes
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+TABLES = ("tasks", "kanban_linear_out_text", "task_events", "kanban_linear_out_conflict", "kanban_capture_dirty")
+
+
+@pytest.fixture
+def b(tmp_path, monkeypatch, all_assignees_spawnable):
+    return Board(tmp_path, monkeypatch)
+
+
+def _everything(b):
+    return [b.rows(f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES], b.issue
+
+
+# --- the state table ----------------------------------------------------------------------------------------------------
+
+TAKE, SEND, AGREE, COLLISION, UNTAKEN, OWN = "take", "send", "agree", "collision", "untaken", "own"
+RULED = "ruled out text"                                           # a rule of the board refuses it
+MINE = {"title": AGENT, "body": "alpha step"}
+THEIRS = {"title": HUMAN, "body": "bravo step"}
+IN_LINEAR = {"title": "title", "body": "description"}
+REFUSED = ("secret", "rule", "origin", "mark")                     # what the board cannot take
+REMOTE = ("same", "edited", *REFUSED, "empty", "as_board")
+IDLE = (AGREE, TAKE, UNTAKEN, UNTAKEN, UNTAKEN, UNTAKEN, TAKE, AGREE)
+BOTH = (COLLISION,) * 6
+TABLE = {                                                          # what the board did to the field: by REMOTE
+    "clean": IDLE,
+    "edited": (SEND, *BOTH, AGREE),
+    "unsendable": (OWN, COLLISION, AGREE, *BOTH[:4], AGREE),       # "secret": the same text on both sides
+    "sent_unread": IDLE,
+    "sent_unread_then_edited": (SEND, *BOTH, AGREE),
+    "other_field_edited": IDLE,
+    "priority_edited": IDLE,
+}
+STATES = [(field, local, remote, outcome) for field in lo.TEXT_FIELDS for local, row in TABLE.items()
+          for remote, outcome in zip(REMOTE, row, strict=True)
+          if field == "body" or remote not in ("origin", "mark", "empty")]   # a title has none of these
+RELEASES = [(*state, stands) for state in STATES if state[3] in (COLLISION, UNTAKEN) for stands in ("person", "agent")]
+
+
+@pytest.fixture
+def table(tmp_path, monkeypatch, all_assignees_spawnable):
+    """A plain ``real_text`` board, as every live one is, with a rule that refuses :data:`RULED`."""
+    real = citation.validate_fields
+
+    def rule(conn, fields):
+        if any(RULED in (text or "") for _, text in fields):
+            raise ValueError("synthetic rule")
+        return real(conn, fields)
+    monkeypatch.setattr(citation, "validate_fields", rule)
+    monkeypatch.setattr("agent.redact.known_secret_classes", lambda text: ())
+    b = Board(tmp_path, monkeypatch)
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + REAL_TEXT)
+    assert b.sync()["exit"] == 0
+    return b
+
+
+def _unread(b, *argv):
+    """The edit lands in Linear and its read-back is lost."""
+    write, read = b.fake._write_batch, b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+
+    def then_down(query, v):
+        reply = write(query, v)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        return reply
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_down)
+    b.edit(*argv)
+    assert b.sync()["exit"] == 3 and b.state == lo.PENDING
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+
+
+def _reach(b, field, local, remote):
+    """Both sides' texts of ``field`` in that state, before any sync looks at it."""
+    other, = set(MINE) - {field}
+    if local == "edited":
+        b.edit(f"--{field}", MINE[field])
+    elif local == "unsendable":
+        b.edit(f"--{field}", LINE)
+    elif local.startswith("sent_unread"):
+        _unread(b, f"--{field}", MINE[field])
+        if local.endswith("edited"):
+            b.edit(f"--{field}", MINE[field] + " three")
+    elif local == "other_field_edited":
+        b.edit(f"--{other}", MINE[other])
+    elif local == "priority_edited":
+        b.edit("--priority", "10")
+    text = {"edited": THEIRS[field], "secret": LINE, "rule": RULED, "origin": "origin: vendor\n\nbravo",
+            "mark": f"bravo\n\n{MARK}", "empty": "", "as_board": _texts(b, field)[0]}.get(remote)
+    if text is not None:
+        b.fake.person_edit(b.iid, **{IN_LINEAR[field]: text})
+    return _texts(b, field)
+
+
+def _texts(b, field):
+    at = lo.TEXT_FIELDS.index(field)
+    return b.local[at], b.issue[at]
+
+
+def _settled(b, field, outcome, mine, theirs):
+    """After a sync: what the table says, and the text of neither side is gone without a word."""
+    step = b.sync()
+    seen = b.held, len(b.said()), _texts(b, field)
+    if outcome in (COLLISION, UNTAKEN):
+        reason = f"person_edit {field}{f' {person.UNTAKEN}' if outcome == UNTAKEN else ''}"
+        assert seen == ([reason], 1, (mine, theirs)) and step["exit"] == 3, step
+    elif outcome == OWN:
+        assert seen == ([], 0, (mine, theirs)) and step["exit"] == 3 and f":{field}" in step["stdout"], step
+    else:
+        assert seen == ([], 0, (theirs, theirs) if outcome == TAKE else (mine, mine)), step
+    return seen
+
+
+def test_the_table_has_every_state():
+    assert len(STATES) == len(set(STATES)) == 91
+
+
+@pytest.mark.parametrize("field,local,remote,outcome", STATES)
+def test_a_field_is_judged_by_who_changed_it_and_whether_the_board_can_take_it(table, field, local, remote, outcome):
+    b = table
+    mine, theirs = _reach(b, field, local, remote)
+    seen = _settled(b, field, outcome, mine, theirs)
+    writes = _writes(b)
+    for _ in range(3):                                             # idle: nothing is sent, nothing is said again
+        assert _settled(b, field, outcome, mine, theirs) == seen
+    assert _writes(b) == writes
+    if local == "priority_edited" and outcome != UNTAKEN:
+        assert (b.local[2], b.issue[2]) == (10, 4)
+    if local == "other_field_edited" and outcome != UNTAKEN:
+        other, = set(MINE) - {field}
+        assert _texts(b, other) == (MINE[other], MINE[other])
+
+
+@pytest.mark.parametrize("field,local,remote,outcome,stands", RELEASES)
+def test_a_release_settles_the_held_field_or_changes_nothing(table, field, local, remote, outcome, stands):
+    b = table
+    mine, theirs = _reach(b, field, local, remote)
+    _settled(b, field, outcome, mine, theirs)
+    before = _everything(b)
+    step = b.run("linear-release", b.card, "--stands", stands)
+    if remote in REFUSED if stands == "person" else local == "unsendable":
+        assert step["exit"] == 2 and "Nothing changed" in step["stderr"] and _everything(b) == before, step
+        assert {"title": "title", "body": "description"}[field] in step["stderr"]
+        return
+    assert step["exit"] == 0 and b.held == [], step
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and len(b.said()) == 1
+        assert _texts(b, field) == ((theirs, theirs) if stands == "person" else (mine, mine))
+
+
+# --- what the earlier rules got wrong -------------------------------------------------------------------------------------
+
+def test_a_release_of_the_title_is_not_refused_for_a_description_its_hold_does_not_name(b):
+    """Prism de5dc4b2bc3b."""
+    _rule(b.monkeypatch, "ruled")
+    b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, title=HUMAN, description="ruled")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
+    step = b.run("linear-release", b.card, "--stands", "person")
+    assert step["exit"] == 3 and b.held == ["person_edit body untaken"], step   # its flush holds what is left
+    assert b.local[:2] == (HUMAN, "alpha note") and b.issue[:2] == (HUMAN, "ruled")
+    b.fake.person_edit(b.iid, description="bravo step")
+    assert b.sync()["exit"] == 0 and b.held == [] and b.local[:2] == b.issue[:2] == (HUMAN, "bravo step")
+
+
+def test_a_priority_write_that_does_not_show_is_no_collision(b):
+    """Prism 8be9417c88ca. Nobody changed it in Linear, and it is not given up: it goes out again."""
+    _drop(b, "_IssueUpdate", "_AttachmentCreate")
+    b.edit("--priority", "40")
+    for _ in range(3):
+        assert b.sync()["exit"] == 3 and b.held == [person.MISMATCH] and len(b.said()) == 1
+    assert b.events(person.PRIORITY_EVENT) == [] and (b.local[2], b.issue[2]) == (40, 2)
+
+
+def test_an_agent_release_takes_no_title_its_hold_does_not_name(b):
+    """Prism 43ac02460846: only the person changed the title, so the board takes it at once."""
+    _rule(b.monkeypatch, "ruled", body_rule=True)
+    b.edit("--priority", "10")
+    b.fake.person_edit(b.iid, title=HUMAN, description="ruled")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and b.local[0] == HUMAN
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED
+    assert b.local == (HUMAN, "alpha note", 10) and b.issue == (HUMAN, "alpha note", 4)
+
+
+@pytest.mark.parametrize("text", ["origin: bravo", "x" * 50001], ids=["origin", "long"])
+def test_an_agent_release_on_an_issue_a_person_created_is_sent(tmp_path, monkeypatch, all_assignees_spawnable, text):
+    """Handback a of #1936: released with 0, and the send then refused Linear's old text at every sync."""
+    b = _native_card(tmp_path, monkeypatch)
+    b.fake.person_edit(b.iid, description=text)
+    b.edit("--body", "alpha step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    step = b.sync()
+    assert step["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED, step
+    assert b.local[1] == b.issue[1] == "alpha step"
+
+
+# --- a card with no baseline ----------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("unsent", [True, False], ids=["unsent", "nothing_unsent"])
+@pytest.mark.parametrize("stands", ["person", "agent"])
+def test_a_persons_edit_of_a_card_that_was_never_confirmed_is_left_to_the_flush(b, unsent, stands):
+    """The first send landed, its reply and its read-back were lost: the poll has nothing to measure the person's texts
+    against. The flush has what was sent. A title that differs is the person's; a description can also be Linear's own form
+    of ours, so it is held with both texts."""
+    _new_card_unread(b, "alpha note")
+    assert b.rows("SELECT hash FROM kanban_linear_out_text WHERE card = ? AND hash IS NOT NULL", b.card) == []
+    if not unsent:
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            conn.execute("DELETE FROM kanban_capture_dirty WHERE key = ?", (b.card,))
+    b.fake.person_edit(b.iid, title=HUMAN, description="bravo step")
+    for _ in range(2):
+        step = b.sync()
+        assert step["exit"] == 3 and b.held == ["person_edit body"] and len(b.said()) == 1, step
+        assert (b.local[:2], b.issue[:2]) == ((HUMAN, "alpha note"), (HUMAN, "bravo step"))
+    assert b.run("linear-release", b.card, "--stands", stands)["exit"] == 0 and b.sync()["exit"] == 0
+    assert b.held == [] and b.state == lo.CONFIRMED
+    assert b.local[:2] == b.issue[:2] == (HUMAN, "bravo step" if stands == "person" else "alpha note")
+
+
+@pytest.mark.parametrize("unsent", [True, False], ids=["unsent", "nothing_unsent"])
+def test_a_persons_title_on_a_card_that_was_never_confirmed_is_taken(b, unsent):
+    _new_card_unread(b, "alpha note")
+    if not unsent:
+        with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+            conn.execute("DELETE FROM kanban_capture_dirty WHERE key = ?", (b.card,))
+    b.fake.person_edit(b.iid, title=HUMAN)
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.said() == []
+        assert b.local[:2] == b.issue[:2] == (HUMAN, "alpha note")
+
+
+# --- a rule of the board that nobody asked before the write ----------------------------------------------------------------
+
+@pytest.mark.parametrize("agent", [(), ("--priority", "10")], ids=["poll", "flush"])
+def test_a_text_that_only_the_write_refuses_is_held_and_the_other_is_taken(b, agent):
+    edit = kb.edit_task
+
+    def refuses(conn, card, **fields):
+        if "bravo step" in (fields.get("body") or ""):
+            raise ValueError("synthetic rule")
+        return edit(conn, card, **fields)
+    b.monkeypatch.setattr(kb, "edit_task", refuses)
+    if agent:
+        b.edit(*agent)
+    b.fake.person_edit(b.iid, title=HUMAN, description="bravo step")
+    for _ in range(3):
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and len(b.said()) == 1
+        assert b.local[:2] == (HUMAN, "alpha note") and b.issue[:2] == (HUMAN, "bravo step")
+    b.fake.person_edit(b.iid, description="bravo note")
+    assert b.sync()["exit"] == 0 and b.held == [] and b.local[:2] == b.issue[:2] == (HUMAN, "bravo note")
+
+
+# --- priority -------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("native,theirs,value", [(False, 1, 90), (True, 1, 90), (True, 0, 0)],
+                         ids=["ours", "a_persons_issue", "a_persons_issue_cleared"])
+def test_a_priority_both_changed_is_the_boards_and_one_event_has_both(tmp_path, monkeypatch, all_assignees_spawnable, native,
+                                                                      theirs, value):
+    b = _native_card(tmp_path, monkeypatch) if native else Board(tmp_path, monkeypatch)
+    write = b.fake._write_batch
+
+    def down(query, v):
+        raise OSError("synthetic outage")
+    monkeypatch.setattr(b.fake, "_write_batch", down)
+    b.edit("--priority", "10")
+    b.fake.person_edit(b.iid, priority=theirs)
+    for _ in range(2):                                             # not sent yet: said once all the same
+        assert b.sync()["exit"] == 3 and b.held == []
+    monkeypatch.setattr(b.fake, "_write_batch", write)
+    for _ in range(3):
+        step = b.sync()
+        assert step["exit"] == 0 and b.held == [] and b.said() == [] and (b.local[2], b.issue[2]) == (10, 4), step
+    (event, actor), = b.events(person.PRIORITY_EVENT)
+    assert (event["person"], event["agent"], actor) == (value, 10, None)
+
+
+def test_a_priority_only_the_person_changed_is_imported(b):
+    b.fake.person_edit(b.iid, priority=1)
+    assert b.sync()["exit"] == 0 and (b.local[2], b.issue[2]) == (90, 1)
+    assert b.events("reprioritized")[-1] == ({"priority": 90}, f"linear:{PERSON}")
+    b.edit("--title", AGENT)                                       # and beside an edit of the agent's, one sync later
+    b.fake.person_edit(b.iid, priority=3)
+    b.sync()
+    assert b.sync()["exit"] == 0 and b.local == (AGENT, "alpha note", 40) and b.issue == (AGENT, "alpha note", 3)
+    assert b.events(person.PRIORITY_EVENT) == []

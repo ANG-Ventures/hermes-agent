@@ -257,34 +257,23 @@ def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
     return True
 
 
-def _judged(conn, transport: Any, it: RemoteIssue, task, given: dict, why: str, report: PollReport,
-            barred: bool = False) -> dict:
-    """On a ``person_edits`` board, for an edit that :func:`_apply_text` cannot take: ``kanban_linear_person.judge`` holds the
-    card (nothing is taken: {}), or says what of ``given`` goes into it."""
-    if _pending(conn, task.id):
-        raise _Pending()
-    from hermes_cli import kanban_linear_person as person
-    take = person.inbound(conn, transport, it, barred)
-    if take is None or barred:
-        report.rejected.append((task.id, why))
-        return {}
-    return {f: take.get(f, v) for f, v in given.items() if f in take or f == "priority"}
-
-
 def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report: PollReport, transport: Any = None) -> None:
     given = {k: v for k, v in (("title", it.title), ("body", it.description), ("priority", it.priority))
              if v is not None and it.updated_at > _watermark(conn, iid, k)}
     if not given:
         return
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_person as person
     merges = getattr(transport, "person_edits", False)
-    origin = "body" in given and lo.origin_in_linear(given["body"], task.body)
-    restored = None if origin else km.imported(conn, task.id, given, task.body)
-    if merges and restored is None:
-        restored = _judged(conn, transport, it, task, given, lo.ORIGIN_LINE if origin else km.CHANGED, report)
-        if not restored:
+    if merges:
+        taken = person.inbound(conn, transport, it, given)
+        if taken is None:
+            raise _Pending()
+        if taken.keys() != given.keys():
+            report.rejected.append((task.id, "person_edit_held"))
+        if not taken:
             return
-    elif origin:
+        given = taken
+    elif it.description is not None and "body" in given and lo.origin_in_linear(it.description, task.body):
         # H1: a Linear description led by ``origin:`` is an unsupported record: never imported, the card is held
         # (unless an agent release already chose the local text, which the next flush sends over it)
         with kb.write_txn(conn):
@@ -294,14 +283,15 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
                 lo.hold_rejected_text(conn, task.id, lo.ORIGIN_LINE)
         report.rejected.append((task.id, lo.ORIGIN_LINE))
         return
-    if restored is None:   # t_1e895c38: what the mark hides cannot be put back: nothing is imported
+    elif (restored := km.imported(conn, task.id, given, task.body)) is not None:
+        given = restored
+    else:   # t_1e895c38: what the mark hides cannot be put back: nothing is imported
         with kb.write_txn(conn):
             if _pending(conn, task.id):
                 raise _Pending()
             lo.hold_rejected_text(conn, task.id, km.CHANGED)
         report.rejected.append((task.id, km.CHANGED))
         return
-    given = restored
     # Native priority on the local bucket can still be a move from the bound provider baseline. Schedule a
     # metadata refresh inside the same guarded transaction even if capture sees no changed card fields.
     changes = {k: v for k, v in given.items() if getattr(task, k) != v or (it.native_record and k == "priority")}
@@ -315,10 +305,10 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
                                lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
     except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
-        if merges:
-            _judged(conn, transport, it, task, given, f"edit_refused:{type(exc).__name__}", report, barred=True)
-        else:
-            report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
+        if merges:   # one that ``person.takeable`` does not ask: the flush holds the text and says so in Linear
+            person.leave_to_flush(conn, task.id)
+            raise _Pending() from None
+        report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
         _advance(conn, task.id, iid, given, it.updated_at)
         return
     if not ok or rev is None:
@@ -546,9 +536,11 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport, t
             # before workflow reconciliation can retire a previous status-only hold.
             from hermes_cli import kanban_linear_out as lo
             if getattr(transport, "person_edits", False):
-                if not _pending(conn, task.id):   # else its flush judges it
-                    from hermes_cli import kanban_linear_person as person
-                    person.inbound(conn, transport, it)
+                if _pending(conn, task.id):   # its flush judges the texts, or sends what a release let stand over them
+                    report.skipped_pending.append(task.id)
+                    return True
+                from hermes_cli import kanban_linear_person as person
+                person.inbound(conn, transport, it, {})
             else:
                 reason = lo.ORIGIN_LINE if it.hold == lo.ORIGIN_LINE_EGRESS else "native_text_rejected"
                 with kb.write_txn(conn):

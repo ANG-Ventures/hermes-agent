@@ -1440,7 +1440,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         ack = self._issue_ack(iid)
         if ack is not None and (issue is None or self._issue_tuple(issue) != ack[:4]):
             raise TransportRefused("acknowledged_issue_changed")
-        if native and issue is not None:
+        if native and issue is not None and not self.person_edits:   # there ``judge`` or a release has decided on its texts
             refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text,
                                      large=self.large)
             if refused:
