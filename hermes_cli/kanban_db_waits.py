@@ -1,7 +1,8 @@
-"""D2: project park events into task_waits. Never drive a transition from this projection."""
+"""D2: project park events into task_waits and gate kernel reads during rollout."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -12,6 +13,44 @@ from hermes_cli import record_switch
 from hermes_cli import kanban_records as records
 from hermes_cli.kanban_db_schedule import parse_until_iso
 from hermes_cli.kanban_pr_gate import _gate_ref_text
+
+HOST_TRANSIENT_REASON_RE = re.compile(
+    r"EAGAIN|Resource temporarily unavailable|BlockingIOError|Errno 35"
+    r"|process slots|out of process|maxprocperuid|fork\(?\)?:? "
+    r"(?:fails|failed|returns|Resource)|host_emergency|\bload1\b|host load",
+    re.IGNORECASE,
+)
+_log = logging.getLogger(__name__)
+
+
+def answer(question, task_id, legacy, typed, *, hold):
+    """Never consult the event fallback on a failed authoritative read."""
+    switch = mode()
+    if switch == 'off':
+        return legacy()
+    try:
+        result = typed()
+    except (records.RecordsUnreadable, sqlite3.Error) as exc:
+        _log.warning('waits %s %s %s unreadable: %s', switch, question, task_id, exc)
+        return hold if switch == 'on' else legacy()
+    if switch == 'on':
+        return result
+    old = legacy()
+    if old != result:
+        _log.warning('waits shadow difference: %s %s', question, task_id)
+    return old
+
+
+def park(conn, task_id):
+    return open_waits(conn, task_id, scope='park')
+
+
+def block_source(conn, task_id):
+    kinds = {wait.kind for wait in park(conn, task_id)}
+    if kinds == {'start_hold'}:
+        return 'initial_status'
+    return 'explicit' if kinds else None
+
 
 SCOPES = ("park", "review", "spawn")
 STATES = ("open", "satisfied", "released", "withdrawn")
@@ -175,6 +214,8 @@ def _specs(kind, data, body, at):
         return [(name, _target(name, target), None) for name, target in data['waits']]
     if data.get('source') == 'initial_status':
         return [('start_hold', None, None)]
+    if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
+        return [('host_load', None, None)]
     if kind == 'gave_up':
         return [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
     wake = {'scheduled': 'until', 'schedule_wake_set': 'wake_at'}.get(kind)
@@ -212,10 +253,13 @@ def _text_specs(at, *texts):
 
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
-        open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
+        wid = open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
                   reason=data.get('reason'), resume_status=data.get('source_status'),
                   release_by='operator' if name in _OPERATOR else 'auto',
                   source=source, event_id=event_id, run_id=run_id)
+        if source == 'backfill' and event_id is not None:
+            conn.execute('UPDATE task_waits SET opened_at=(SELECT created_at FROM task_events WHERE id=?) WHERE id=?',
+                         (event_id, wid))
 
 
 def _project(conn, fn, *args):
@@ -247,6 +291,8 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if not row:
             return
         status = status or row[0]
+    if kind == 'assigned' and data.get('assignee') and data.get('assignee') != data.get('from'):
+        close_waits(conn, task_id, scope='park', kind='breaker', state='released', closed_by='assigned')
     if status not in PARKED:
         close_waits(conn, task_id, scope='park', state='released')
     elif kind in OPENERS:
@@ -254,6 +300,14 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if kind == 'blocked' and data.get('auto'):
             _, kind, data, _, _ = _current(conn, task_id, None)
         specs = _specs(kind, data, row[1], at)
+        if kind == 'scheduled' and data.get('waits') and len(specs) == 1 and specs[0][0] == 'event':
+            wid = open_wait(conn, task_id, scope='park', kind='event', target=specs[0][1])
+            conn.execute("UPDATE task_waits SET opened_event_id=?, opened_run_id=?, opened_at=?, "
+                         "resume_status=?, reason=?, source='declared' WHERE id=?",
+                         (event_id, run_id, at, data.get('source_status'), data.get('reason'), wid))
+            close_waits(conn, task_id, scope='park', state='withdrawn',
+                        ids=[wait.id for wait in park(conn, task_id) if wait.id != wid])
+            return
         close_waits(conn, task_id, scope='park', state='withdrawn')
         _open(conn, task_id, specs, data, event_id, run_id, 'declared' if data.get('waits') else 'event')
 
@@ -293,6 +347,13 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=? AND new_status=? '
                          'AND old_status IS NOT new_status ORDER BY id DESC LIMIT 1', (task_id, status)).fetchone()
     eid, kind, data, at, run = _current(conn, task_id, audit)
+    # Retention is not an exit. Preserve the original wait (including a deliberate
+    # close) unless a later status transition proves it belongs to an older park.
+    if eid is None and any(origin is not None and (not audit or opened > audit[0] or
+            (opened == audit[0] and audit[1] != 'unknown')) and not conn.execute(
+                'SELECT 1 FROM task_events WHERE id=?', (origin,)).fetchone()
+            for _, _, origin, opened, *_ in waits):
+        return False
     specs = _specs(kind, data, body, at) if eid else _UNKNOWN
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []

@@ -183,7 +183,7 @@ def _remind_idle_apollo(conn: sqlite3.Connection, now: int, cfg: dict) -> None:
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
-    wake_at: Optional[int] = None,
+    wake_at: Optional[int] = None, event: Optional[str] = None,
 ) -> bool:
     """Park in ``scheduled`` until a validated wake time, atomically with ending the run.
 
@@ -195,14 +195,17 @@ def schedule_task(
     that does not parse."""
     from hermes_cli import kanban_db as _kb
     from hermes_cli.kanban_lifecycle_guards import has_event_gate
+    from hermes_cli import kanban_db_waits as waits
 
     if wake_at is None:
         wake_at = resolve_deadline(reason, until)
     if wake_at is not None:
         wake_at = _kb.validate_wake_at(wake_at)
     with _kb.write_txn(conn):
-        row = conn.execute("SELECT status, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        if wake_at is None and not (row and has_event_gate(row["body"])):
+        row = conn.execute("SELECT status, body, current_run_id FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if event is not None and (waits.mode() != 'on' or wake_at is not None):
+            raise ValueError('an event requires records.waits on and no deadline')
+        if wake_at is None and event is None and not (row and has_event_gate(row["body"], conn, task_id)):
             raise ValueError("scheduled needs a wake time (--at or --now) or unblock_when: event:<name>")
         parked_from = _kb._resume_phase_for_park(conn, task_id, row["status"]) if row else "ready"
         params: list[Any] = [wake_at, task_id]
@@ -219,11 +222,21 @@ def schedule_task(
         if expected_run_id is not None:
             sql += " AND current_run_id = ?"
             params.append(int(expected_run_id))
+        payload = {"reason": reason, "source_status": parked_from, "until": wake_at}
+        if wake_at is None and waits.mode() == 'on':
+            if not row or row['status'] not in ('todo', 'ready', 'running', 'blocked', 'review') or (
+                    expected_run_id is not None and row['current_run_id'] != int(expected_run_id)):
+                return False
+            if event is None:
+                event = next((w.target for w in waits.park(conn, task_id) if w.kind == 'event'), None)
+            if event is not None:
+                waits.open_wait(conn, task_id, scope='park', kind='event', target=event,
+                                reason=reason, resume_status=parked_from)
+                payload['waits'] = [['event', event.strip()]]
         if conn.execute(sql, params).rowcount != 1:
             return False
         run_id = _kb._end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
-        _kb._append_event(conn, task_id, "scheduled",
-                          {"reason": reason, "source_status": parked_from, "until": wake_at}, run_id=run_id)
+        _kb._append_event(conn, task_id, "scheduled", payload, run_id=run_id)
         return True

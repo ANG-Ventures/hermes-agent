@@ -5679,20 +5679,31 @@ def _is_ruling_answer(body: str) -> bool:
 
 def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when an operator ruling comment was written after the card's latest block."""
+    def latest():
+        return conn.execute(
+            "SELECT MAX(id) FROM task_events WHERE task_id = ? AND kind IN (?, ?)",
+            (task_id, *_BLOCK_REASON_EVENTS),
+        ).fetchone()[0]
+
+    def question():
+        return max((w.opened_event_id for w in _kwaits.park(conn, task_id)
+                    if w.kind in ('ruling', 'person_step') and w.opened_event_id is not None), default=None)
+
+    return _kwaits.answer('answered', task_id, lambda: _answered_after(conn, task_id, latest()),
+                          lambda: _answered_after(conn, task_id, question()), hold=False)
+
+
+def _answered_after(conn, task_id, event_id):
     from .kanban_worker_policy import RULING_AUTHORS
 
-    row = conn.execute(
-        "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind IN (?, ?)",
-        (task_id, *_BLOCK_REASON_EVENTS),
-    ).fetchone()
-    if row is None or row["id"] is None:
+    if event_id is None:
         return False
     # add_comment logs one ``commented`` event in the comment's own txn, so the
     # newest N comments are the N written after the block. A comment written by a
     # path that logs no event only shrinks that window (fails toward paging).
     n = conn.execute(
         "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'commented' AND id > ?",
-        (task_id, row["id"]),
+        (task_id, event_id),
     ).fetchone()[0]
     if not n:
         return False
@@ -5759,10 +5770,25 @@ def needs_input_page_candidates(
     ``channel`` (origin channel id or None), ``session_id`` (the card's home
     session, which the pager resolves to a chat when ``channel`` is None).
     """
+    def legacy():
+        return {tid: _latest_block_reason(conn, tid) for tid, status in conn.execute(
+            "SELECT id,status FROM tasks WHERE status IN ('blocked','triage') AND block_kind='needs_input'")
+            if not (status == 'blocked' and _block_was_rekinded_no_open_parent(conn, tid))
+            and not _ruled_since_block(conn, tid)}
+
+    def typed_questions():
+        return {tid: (reason or '').strip() for tid, reason, eid in conn.execute(
+            "SELECT t.id,w.reason,w.opened_event_id FROM tasks t JOIN task_waits w ON w.task_id=t.id "
+            "WHERE t.status IN ('blocked','triage') AND w.scope='park' AND w.state='open' "
+            "AND w.kind IN ('ruling','person_step') ORDER BY w.id")
+            if not _answered_after(conn, tid, eid)}
+
+    questions = _kwaits.answer('questions', 'board', legacy, typed_questions, hold={})
     rows = list(conn.execute(
-        "SELECT id, title, body, priority, status, block_kind, session_id FROM tasks "
-        "WHERE status IN ('blocked', 'triage') AND block_kind = 'needs_input' ORDER BY id"
+        "SELECT id, title, body, priority, status, 'needs_input' AS block_kind, session_id FROM tasks "
+        "WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id", (json.dumps(list(questions)),)
     ))
+
     if include_dependency:
         rows += list(conn.execute(
             "SELECT id, title, body, priority, status, block_kind, session_id FROM tasks t "
@@ -5798,13 +5824,7 @@ def needs_input_page_candidates(
             continue
         if not needs_input_page_enabled(conn, row["id"]):
             continue
-        # A re-kinded dependency is a time/external wait only while it sits in
-        # ``blocked``; once it recurs into ``triage`` it needs a human decision.
-        if row["block_kind"] == "needs_input" and (
-            _ruled_since_block(conn, row["id"])
-            or (row["status"] == "blocked" and _block_was_rekinded_no_open_parent(conn, row["id"]))
-        ):
-            continue
+
         if row["block_kind"] == "dependency":
             parents = [
                 (r["id"], _latest_block_reason(conn, r["id"]))
@@ -5819,7 +5839,7 @@ def needs_input_page_candidates(
                 f"waiting on blocked parent {pid}: {why or '(no reason)'}" for pid, why in parents
             )
         else:
-            reason = _latest_block_reason(conn, row["id"])
+            reason = questions[row["id"]]
         out.append({
             "task_id": row["id"],
             "title": row["title"],
@@ -10046,6 +10066,11 @@ def _synthesize_ended_run(
 # Dependency resolution (todo -> ready)
 # ---------------------------------------------------------------------------
 def _latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
+    return _kwaits.answer('source', task_id, lambda: _legacy_latest_block_source(conn, task_id),
+                          lambda: _kwaits.block_source(conn, task_id), hold='explicit')
+
+
+def _legacy_latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """Classify the task's active block as ``initial_status`` or ``explicit``.
 
     The exact legacy reason is recognized so cards created before the source
@@ -10091,6 +10116,17 @@ def _had_after_merge_release(conn: sqlite3.Connection, task_id: str) -> bool:
 
 
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
+    def sticky():
+        source = _kwaits.block_source(conn, task_id)
+        if source != 'initial_status':
+            return source is not None
+        parents = any(kind in GATING_LINK_KINDS for _, kind in parent_links(conn, task_id))
+        return not ((parents or _had_after_merge_release(conn, task_id)) and _parents_satisfied(conn, task_id))
+
+    return _kwaits.answer('sticky', task_id, lambda: _legacy_has_sticky_block(conn, task_id), sticky, hold=True)
+
+
+def _legacy_has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when ``task_id`` has an active block event, or the newest
     ``gave_up`` says the block must wait for an operator.
 
@@ -10107,7 +10143,7 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     ``failure_limit`` or ``assign_task`` to a fresh profile still releases it; a
     task with no such event at all (direct DB edit) auto-recovers.
     """
-    if _latest_block_source(conn, task_id) is not None:
+    if _legacy_latest_block_source(conn, task_id) is not None:
         return True
     trip = conn.execute(
         "SELECT payload FROM task_events "
@@ -10247,7 +10283,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
         # Explicit worker/operator blocks always require an unblock. Parentless creation holds are the
         # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
         # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
-        if _latest_block_source(conn, task_id) != "initial_status" or not (
+        if _kwaits.mode() == "on" or _latest_block_source(conn, task_id) != "initial_status" or not (
                 parents or _had_after_merge_release(conn, task_id)):
             return None
     # A still-present after-merge edge is open even past a done parent.
@@ -10296,8 +10332,17 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     _am.release_prless_closed_parents(conn)
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status IN ('todo', 'blocked')")
+    # Reconcile stale waits (including raw re-parks) before trusting them, not after promotion.
+    try:
+        repairs = _kwaits.pending_repairs(conn)
+    except (sqlite3.Error, _krec.RecordsUnreadable):
+        _log.warning("Cannot read park waits; holding promotions", exc_info=True)
+        return 0
+    if repairs and _kwaits.mode() == 'on':
+        with write_txn(conn):
+            _kwaits.on_tick(conn, repairs)
+        repairs = []
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
-    repairs = _kwaits.pending_repairs(conn)
     if not due and not repairs:
         return 0
     promoted = 0
@@ -17555,12 +17600,8 @@ def unblock_task(
 # Transient blocks for anything else (time gates, a lander, a judge error)
 # are NOT host conditions and stay put: requeueing those every healthy tick
 # would just walk them into the recurrence breaker.
-HOST_TRANSIENT_REASON_RE = re.compile(
-    r"EAGAIN|Resource temporarily unavailable|BlockingIOError|Errno 35"
-    r"|process slots|out of process|maxprocperuid|fork\(?\)?:? "
-    r"(?:fails|failed|returns|Resource)|host_emergency|\bload1\b|host load",
-    re.IGNORECASE,
-)
+HOST_TRANSIENT_REASON_RE = _kwaits.HOST_TRANSIENT_REASON_RE
+
 HOST_TRANSIENT_MIN_BLOCKED_SECONDS = 120
 
 
@@ -17582,31 +17623,44 @@ def requeue_host_transient_blocks(
     worker reads why it is running again.
     """
     now = int(time.time()) if now is None else int(now)
-    rows = conn.execute(
-        "SELECT t.id AS id, "
-        "(SELECT e.payload FROM task_events e WHERE e.task_id = t.id "
-        " AND e.kind = 'blocked' ORDER BY e.id DESC LIMIT 1) AS payload, "
-        "(SELECT e.created_at FROM task_events e WHERE e.task_id = t.id "
-        " AND e.kind = 'blocked' ORDER BY e.id DESC LIMIT 1) AS blocked_at "
-        "FROM tasks t WHERE t.status = 'blocked' AND t.block_kind = 'transient'"
-    ).fetchall()
+    def legacy():
+        found = {}
+        rows = conn.execute(
+            "SELECT t.id AS id, "
+            "(SELECT e.payload FROM task_events e WHERE e.task_id = t.id "
+            " AND e.kind = 'blocked' ORDER BY e.id DESC LIMIT 1) AS payload, "
+            "(SELECT e.created_at FROM task_events e WHERE e.task_id = t.id "
+            " AND e.kind = 'blocked' ORDER BY e.id DESC LIMIT 1) AS blocked_at "
+            "FROM tasks t WHERE t.status = 'blocked' AND t.block_kind = 'transient'"
+        ).fetchall()
+        for row in rows:
+            if row["blocked_at"] is None or now - int(row["blocked_at"]) < min_blocked_seconds:
+                continue
+            try:
+                payload = json.loads(row["payload"]) if row["payload"] else {}
+            except (json.JSONDecodeError, TypeError):
+                payload = {}
+            reason = str((payload or {}).get("reason") or "") if isinstance(payload, dict) else ""
+            if not HOST_TRANSIENT_REASON_RE.search(reason):
+                continue
+            found[row['id']] = reason
+        return found
+
+    def typed():
+        return dict(conn.execute(
+            "SELECT t.id, COALESCE(w.reason, '') FROM tasks t JOIN task_waits w ON w.task_id=t.id "
+            "WHERE t.status='blocked' AND t.block_kind='transient' AND w.scope='park' "
+            "AND w.state='open' AND w.kind='host_load' AND w.opened_at<=?", (now - min_blocked_seconds,)))
+
     out: list[str] = []
-    for row in rows:
-        if row["blocked_at"] is None or now - int(row["blocked_at"]) < min_blocked_seconds:
-            continue
-        try:
-            payload = json.loads(row["payload"]) if row["payload"] else {}
-        except (json.JSONDecodeError, TypeError):
-            payload = {}
-        reason = str((payload or {}).get("reason") or "") if isinstance(payload, dict) else ""
-        if not HOST_TRANSIENT_REASON_RE.search(reason):
-            continue
+    for task_id, reason in _kwaits.answer('host_load', 'board', legacy, typed, hold={}).items():
+
         body = (
             f"auto-requeue: host recovered ({note}). This card was blocked "
             f"kind=transient for a host condition: {reason[:300]}"
         )
-        if unblock_task(conn, row["id"], comment=("kanban-dispatcher", body, None, None)):
-            out.append(row["id"])
+        if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None)):
+            out.append(task_id)
     return out
 
 

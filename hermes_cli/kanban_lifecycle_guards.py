@@ -7,8 +7,14 @@ import weakref
 from typing import Optional
 
 
-def has_event_gate(body: str | None) -> bool:
-    return bool(re.search(r"(?m)^unblock_when:[ \t]*event:[A-Za-z0-9_.:-]+[ \t]*$", body or ""))
+def has_event_gate(body: str | None, conn=None, task_id=None) -> bool:
+    from hermes_cli import kanban_db_waits as waits
+
+    legacy = bool(re.search(r"(?m)^unblock_when:[ \t]*event:[A-Za-z0-9_.:-]+[ \t]*$", body or ""))
+    if conn is None or task_id is None:
+        return legacy
+    return waits.answer('event', task_id, lambda: legacy,
+                        lambda: legacy or any(w.kind == 'event' for w in waits.park(conn, task_id)), hold=False)
 
 
 def install(conn: sqlite3.Connection) -> None:
@@ -38,6 +44,11 @@ def install_session(conn: sqlite3.Connection) -> None:
     the status write."""
     from hermes_cli import record_switch
 
+    # The persistent guard must work for raw SQLite writers too. Refresh its
+    # SQL on a mode change without requiring a schema migration or a UDF.
+    guard = conn.execute("SELECT sql FROM sqlite_master WHERE name='tasks_scheduled_wake_update'").fetchone()
+    if guard and ('task_waits' in guard[0]) != (record_switch.mode('waits') == 'on'):
+        install(conn)
     if record_switch.mode("reviews") == "off":
         return
     from hermes_cli.kanban_records import failed, left_review
@@ -82,7 +93,10 @@ def install_session(conn: sqlite3.Connection) -> None:
 
 
 def _trigger_definitions() -> dict[str, str]:
+    from hermes_cli import record_switch
     definitions = {}
+    typed = """AND NOT EXISTS (SELECT 1 FROM task_waits WHERE task_id=NEW.id
+                    AND scope='park' AND kind='event' AND state='open')""" if record_switch.mode('waits') == 'on' else ''
     # Existing legacy rows remain readable/repairable. Only entering scheduled,
     # or clearing an existing wake, is rejected; unrelated edits stay possible.
     for operation in ("INSERT", "UPDATE OF status, next_eligible_at, body"):
@@ -90,7 +104,7 @@ def _trigger_definitions() -> dict[str, str]:
         definitions[f"tasks_scheduled_wake_{name}"] = f"""
             CREATE TRIGGER tasks_scheduled_wake_{name}
             BEFORE {operation} ON tasks
-            WHEN NEW.status = 'scheduled' AND NEW.next_eligible_at IS NULL
+            WHEN NEW.status = 'scheduled' AND NEW.next_eligible_at IS NULL {typed}
               AND NOT EXISTS (
                 WITH RECURSIVE lines(line, rest) AS (
                     SELECT '', COALESCE(NEW.body, '') || char(10)
