@@ -133,6 +133,7 @@ from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row
 from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, named_custom_runtime, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
+from agent.message_sanitization import with_normalized_finish_reason
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
 from tools.connectors.data_use import bind_session_data_use, session_data_use
 from hermes_cli.config import get_hermes_home
@@ -7295,9 +7296,8 @@ def _validate_llm_response(
 
     Also the single aux-usage accounting chokepoint: every successful non-streaming response
     passes here exactly once; *provider*/*base_url* are optional hints. Async callers
-    await this off-loop because accounting may commit through synchronous worker RPC.
-
-    See #7264.
+    await this off-loop because accounting may commit through synchronous worker RPC. See #7264.
+    The returned ``finish_reason`` is the OpenAI spelling (a gateway's ``MAX_TOKENS`` is ``length``).
     Recording is best-effort and never affects validation. *provider*/*base_url* are optional accounting
     hints — fallback-path calls omit them and the row keeps the model (read from the response itself) with
     an empty route. See #23270. *client* produced *response*; only its credential's cost lookup reads it.
@@ -7342,7 +7342,7 @@ def _validate_llm_response(
     if context is not None and isinstance(model, str) and model.strip():
         context["response_model"] = model
     _complete_relay_auxiliary_call()
-    return response
+    return with_normalized_finish_reason(response)
 
 
 def _scope_client_for_task(client: Any, task: Optional[str], effective_timeout: float) -> "tuple[Any, dict[str, Any]]":

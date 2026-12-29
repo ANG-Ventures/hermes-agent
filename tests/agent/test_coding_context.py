@@ -282,6 +282,14 @@ class TestProjectFacts:
         assert facts.verify_commands == ["pnpm run test"]  # dev excluded
         assert facts.context_files == []
 
+    def test_verify_line_names_test_files_not_a_bare_pytest(self, tmp_path):
+        """A bare ``pytest`` is a whole-suite run, which a host's command guard may refuse (t_beec42bd)."""
+        (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+        (tmp_path / "Makefile").write_text("lint:\n\ttrue\n")
+        verify_line = cc.build_coding_workspace_block(tmp_path).split("Verify: ")[1].splitlines()[0]
+        assert verify_line == "pytest <test files>; make lint"
+        assert cc.detect_project_facts(tmp_path).verify_commands == ["pytest", "make lint"]  # evidence matches on it
+
     def test_project_facts_for_matches_prompt_block(self, tmp_path):
         # Invariant: the structured facts the UI consumes must not drift from the
         # commands the prompt snapshot renders — one detector feeds both.

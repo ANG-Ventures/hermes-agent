@@ -199,9 +199,11 @@ def build_verify_on_stop_nudge(
     addendum = f"\n\n{guidance}" if guidance else ""
 
     if verify_commands:
+        from agent.coding_context import verify_command_hint
+
         command_instruction = (
             "Run the relevant verification command now ("
-            + ", ".join(f"`{cmd}`" for cmd in verify_commands[:3])
+            + ", ".join(f"`{verify_command_hint(cmd)}`" for cmd in verify_commands[:3])
             + (", ..." if len(verify_commands) > 3 else "")
             + "), read any failure, repair the code, and summarize what passed."
         )
