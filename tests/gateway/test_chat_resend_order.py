@@ -19,6 +19,7 @@ from tests.gateway.test_shared_busy_receive_loop import Adapter
 from tests.waiting import async_wait_until
 
 TELEGRAM = Platform.TELEGRAM
+SLOTS = 2  # resends one bot may have open; not imported, so that the file also runs against the code before them
 
 
 @pytest.fixture(params=["in-process", "durable"])
@@ -340,13 +341,13 @@ async def test_a_new_reply_does_not_overtake_a_waiting_resend(queue, rig):
 @pytest.mark.asyncio
 async def test_a_new_reply_sends_its_chats_waiting_rows_when_every_slot_is_blocked(rig):
     """The bound holds resends of other chats; it never makes a new reply wait for a stranger's hung send."""
-    hung = [f"H{i}" for i in range(4)]
+    hung = [f"H{i}" for i in range(SLOTS)]
     for oid in hung:
         failed(oid, oid)
     failed("X1", "X")
     rig.block(*hung)
     rig.sweep()
-    await rig.begun("H3")
+    await rig.begun(hung[-1])
     await asyncio.wait_for(rig.live("X2"), 10)
     assert rig.wire.sent == ["X1", "X2"]
 
@@ -474,35 +475,35 @@ async def test_a_new_reply_waits_for_a_reply_boot_has_claimed_but_not_sent(rig, 
 # ---- the bound and the deadline -----------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_many_chats_start_few_tasks_and_at_most_four_sends(rig):
+async def test_many_chats_start_few_tasks_and_few_sends(rig):
     count = 120
     for i in range(count):
         failed(f"C{i:03}", f"c{i}")
     rig.block(*(f"C{i:03}" for i in range(count)))
     before = len(asyncio.all_tasks())
     rig.sweep()
-    await async_wait_until(lambda: rig.wire.open >= 4)
+    await async_wait_until(lambda: rig.wire.open >= SLOTS)
     await rig.quiet()
-    assert rig.wire.open == 4
+    assert rig.wire.open == SLOTS
     assert len(asyncio.all_tasks()) - before <= 12
     rig.release()
     await async_wait_until(lambda: len(rig.wire.sent) == count, timeout=60)
-    assert rig.wire.peak == 4
+    assert rig.wire.peak == SLOTS
 
 
 @pytest.mark.asyncio
 async def test_hung_chats_are_parked_and_starve_nobody(rig, monkeypatch):
-    """Four sends that never return give their slots back at the deadline and are tried again later."""
+    """Sends that never return in every slot give their slots back at the deadline and are tried again later."""
     from gateway import obligation_resend
     monkeypatch.setattr(obligation_resend, "LINE_DEADLINE_SECONDS", 0.2, raising=False)
-    hung = [f"H{i}" for i in range(4)]
+    hung = [f"H{i}" for i in range(SLOTS)]
     for oid in hung:
         failed(oid, oid)
     failed("H0-next", "H0")
     failed("Y1", "Y")
     rig.block(*hung)
     rig.sweep()
-    await rig.begun("H3")
+    await rig.begun(hung[-1])
     live = rig.live("H0-new", "H0")
     await rig.sent("Y1", "H0-new")
     await live
@@ -697,10 +698,10 @@ async def test_shutdown_joins_the_resends_and_keeps_every_row(monkeypatch, tmp_p
         failed(oid, oid[0] if oid[0] == "X" else oid)
         wire.hold[oid] = asyncio.Event()
     sweep = asyncio.create_task(runner._redeliver_failed_obligations_for_platform(TELEGRAM))
-    await async_wait_until(lambda: wire.open == 4)
+    await async_wait_until(lambda: wire.open == SLOTS)
     with patch("gateway.status.remove_pid_file"), patch("gateway.status.publish_runtime_status"):
         await runner.stop()
-    assert len(unwound) == 4 and wire.open == 0
+    assert len(unwound) == SLOTS and wire.open == 0
     assert states() == dict.fromkeys(oids, "failed")
     assert not [t for t in asyncio.all_tasks() if t.get_name().startswith("resend")]
     await asyncio.wait([sweep])

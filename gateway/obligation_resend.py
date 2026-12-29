@@ -24,11 +24,12 @@ logger = logging.getLogger("gateway.run")
 
 # Resends in flight per bot. The key is (platform, profile), so an adapter and its replacement, which share the
 # bot's token and its flood limits, share the count. A split reply sends its parts one after another inside its
-# one slot, so this caps open requests; the request rate is at most this over the platform's round trip.
-MAX_CONCURRENT_RESENDS = 4
+# one slot, so this caps open requests; the request rate is at most this over the platform's round trip. It is
+# also the most replies one crash can show twice.
+MAX_CONCURRENT_RESENDS = 2
 # For one send, and for a line to start its last one. Longer than one request may take on its own (Telegram gives
-# up after 30 s, Matrix after 45 s), so a cut send is one that hangs.
-LINE_DEADLINE_SECONDS = 60.0
+# up after 30 s, Matrix after 45 s), with room for a long split reply, so a cut send is one that hangs.
+LINE_DEADLINE_SECONDS = 120.0
 _UNWIND_SECONDS = 5.0  # how long a cancelled send may take to end
 _HELD = "resend held back"  # an ordinary error to the ledger, so the retry timer owns the row
 
