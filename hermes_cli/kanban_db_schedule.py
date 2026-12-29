@@ -126,8 +126,10 @@ def wait_input(wait, reason=None, *, block=False):
     """Build W1 opener data before changing status or ending a run."""
     from hermes_cli import kanban_db_waits as waits
 
-    if not wait:
+    if wait is None:
         return reason, {}
+    if not isinstance(wait, (str, list)) or not wait:
+        raise ValueError("expected --wait kind:target")
     mode = waits.mode()
     if mode != 'on' and not (block and mode == 'shadow'):
         raise ValueError('--wait requires records.waits: on')

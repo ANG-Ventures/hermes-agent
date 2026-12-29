@@ -126,3 +126,75 @@ def test_verdict(board, cli):
     wait, = waits.open_waits(c, tid)
     assert (wait.scope, wait.on_actor) == ("review", "apollo")
     assert waits.card_turn(c, tid) == wait
+
+
+def test_edit_and_manage(board, cli):
+    home, c = board
+    tid = kb.create_task(c, title="edit")
+    before = kb.get_task(c, tid).body
+    cli("edit", tid, "--requires", "docker=build", "--reach", "ci-a", "--repo", "O/R",
+        "--kind", "code", "--scope", "src/a", "--scope", "src/b")
+    assert kb.get_task(c, tid).body == before
+    assert {(a.name, a.value, a.reason) for a in attrs.read_attrs(c, tid)} == {
+        ("requires", "docker", "build"), ("reach", "ci-a", None), ("repo", "o/r", None),
+        ("work_kind", "code", None), ("scope_path", "src/a", None), ("scope_path", "src/b", None)}
+    cli("attr", "set", tid, "host", "ci-a")
+    assert attrs.requirements(c, tid).host == "ci-a"
+    cli("attr", "rm", tid, "host", "ci-a")
+    assert attrs.requirements(c, tid).host is None
+    cli("waits", "open", tid, "overlap:t_123")
+    assert waits.open_waits(c, tid)[0].scope == "spawn"
+    rec.switch(home, attrs="off", placement="off", waits="off")
+    assert "docker" in cli("attr", tid)
+    assert "overlap" in cli("waits", tid)
+    shown = cli("show", tid)
+    assert "docker" in shown and "overlap" in shown
+    saved = snapshot(c)
+    cli("attr", "rm", tid, "requires", "docker", error="records.placement")
+    cli("edit", tid, "--repo", "a/b", error="records.attrs")
+    cli("attr", "set", tid, "scope", "src/c", error="records.attrs")
+    assert snapshot(c) == saved
+
+
+def test_studio_and_factory(board, cli, monkeypatch):
+    _, c = board
+    before = snapshot(c)
+    cli("create", "test pin", "--host", "studio", error="Studio")
+    monkeypatch.setattr(kb, "factory_intake", lambda: "open")
+    monkeypatch.setattr(kb, "_factory_first_cfg", lambda: (True, {"o/r"}))
+    cli("create", "implement", "--repo", "o/r", error="factory first")
+    assert snapshot(c) == before
+
+
+def test_tools_and_human_shape(board, monkeypatch):
+    from hermes_cli import kanban_human_ask
+    home, c = board
+    monkeypatch.setattr(kanban_human_ask, "enabled", lambda: True)
+    tid = kb.create_task(c, title="tools")
+    args = dict(task_id=tid, board="default", reason="pending", kind="needs_input")
+    assert "Need:" in json.loads(kanban_tools._handle_block(dict(args, wait=[PR, "ruling:q"])))['error']
+    before = snapshot(c)  # existing malformed-question refusal posts a comment
+    rec.switch(home, waits="off", attrs="on", placement="shadow")
+    assert "records.waits" in json.loads(kanban_tools._handle_block(dict(args, wait=[PR])))['error']
+    data = json.loads(kanban_tools._handle_create(dict(title="pin", assignee="coder", board="default",
+                                                       requires=["docker"], unhomed=True)))
+    assert "records.placement" in data.get("error", ""), data
+    assert snapshot(c) == before
+    rec.switch(home, waits="shadow")
+    assert "records.waits" in json.loads(kanban_tools._handle_block(
+        dict(args, wait=[PR], reason="unblock_when: card_done:t_12345678")))['error']
+    assert snapshot(c) == before
+    rec.switch(home, waits="on")
+    result = json.loads(kanban_tools._handle_block(dict(args, wait=[PR, "pr_deployed:o/r#2"])))
+    assert not result.get('error'), result
+    assert [w.kind for w in waits.open_waits(c, tid)] == ['pr_merged', 'pr_deployed']
+
+
+def test_reschedule_preserves_wait(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="reschedule")
+    at = int(time.time()) + 3600
+    cli("schedule", tid, "--at", str(at), "--wait", PR)
+    cli("schedule", tid, "--at", str(at + 60))
+    assert kb.wake_due_scheduled(c, now=at + 60) == []
+    assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#1']

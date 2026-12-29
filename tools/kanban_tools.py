@@ -1320,6 +1320,12 @@ def _handle_block(args: dict, **kw) -> str:
         _check(kind is None or kind in kb.VALID_BLOCK_KINDS,
                f"kind must be one of {sorted(kb.VALID_BLOCK_KINDS)} (or omit it)")
         from hermes_cli import kanban_human_ask
+        if args.get("wait") is not None:
+            from hermes_cli.kanban_db_schedule import wait_input
+            try:
+                wait_input(args["wait"], reason, block=True)
+            except ValueError as exc:
+                return tool_error(str(exc))  # switch refusals must not post a comment
         ask_refusal = kanban_human_ask.refusal(kind, reason, args.get("wait"))
         _check(ask_refusal is None, ask_refusal or "")
         until = None

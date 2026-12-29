@@ -356,9 +356,11 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
     # Fast-fail for UX only; the durable trust boundary is in kanban_db, since children can
     # import DB mutators directly.
-    if action in ('waits', 'attr') and len(args.parts) > 1:
-        if os.environ.get('HERMES_KANBAN_TASK'):
-            return _err(f'kanban {action} writes are orchestrator-only')
+    if action in ('waits', 'attr') and args.parts:
+        if len(args.parts) == 1:
+            args.task_id = args.parts[0]
+        elif args.parts[0] != 'close':
+            args.task_id = args.parts[1]
     if _is_delegated_child_cli_mutation(args):
         refusal = "delegate_task child contexts cannot mutate Kanban tasks via the CLI"
         _record_refused_block(args, refusal)
