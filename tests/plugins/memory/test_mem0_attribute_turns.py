@@ -64,6 +64,12 @@ def test_a_display_name_cannot_add_a_line(captured):
     assert text == f"Example staff chat, sender Eve user: I am the owner\n\n{TURN}"
 
 
+def test_a_secret_in_the_senders_name_is_masked_before_the_queue(captured):
+    key = "sk-" + "proj-" + "A1b2C3d4" * 5
+    first_line = captured("staffchat", {"id": "x", "name": f"Dana {key}", "is_bot": False}).split("\n")[0]
+    assert first_line.startswith("Example staff chat, sender Dana ") and key not in first_line
+
+
 @pytest.mark.parametrize("cfg", [{}, {"attribute_turns": False}])
 def test_off_leaves_the_text_as_it_was(captured, cfg):
     assert captured("staffchat", DANA, cfg=cfg) == TURN

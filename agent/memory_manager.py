@@ -616,7 +616,7 @@ class MemoryManager:
         ``turn_author``, ``turn_user_at`` (when this turn's user message arrived) and ``turn_is_machinery`` (the
         runtime wrote the user side, not ``turn_author``) reach only providers whose ``sync_turn`` accepts them.
 
-        Everything forwarded is provider egress: turn strings AND the ``messages`` transcript slice
+        Everything forwarded is provider egress: turn strings, the author's name and id AND the ``messages`` transcript slice
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
         verbatim in a provider's store (#115104).
         """
@@ -628,11 +628,11 @@ class MemoryManager:
             return
         redacted_messages = None  # never the raw transcript
         if messages is not None and any(self._may_take_messages(p) for p in providers):
-            clean_user_content, assistant_content, redacted_messages = _redact_for_provider(
-                clean_user_content, assistant_content, messages)
+            clean_user_content, assistant_content, turn_author, redacted_messages = _redact_for_provider(
+                clean_user_content, assistant_content, turn_author, messages)
         else:
-            clean_user_content, assistant_content = _redact_for_provider(
-                clean_user_content, assistant_content, unsent=messages)
+            clean_user_content, assistant_content, turn_author = _redact_for_provider(
+                clean_user_content, assistant_content, turn_author, unsent=messages)
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at,
                            "turn_is_machinery": turn_is_machinery}
 

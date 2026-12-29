@@ -87,6 +87,14 @@ class TestSyncExternalMemoryForTurn:
         )
         assert agent._memory_manager.sync_all.call_args.kwargs.get("turn_is_machinery") is sent
 
+    def test_an_internal_turn_somebody_wrote_is_no_notice(self):
+        agent = _bare_agent()
+        agent._turn_display_kind, agent._turn_authored = "internal_notification", True
+        agent._sync_external_memory_for_turn(
+            original_user_message="I ordered gloves", final_response="Good.", interrupted=False,
+        )
+        assert "turn_is_machinery" not in agent._memory_manager.sync_all.call_args.kwargs
+
     def test_no_turn_user_at_sends_no_kwarg(self):
         agent = _bare_agent()
         agent._sync_external_memory_for_turn(

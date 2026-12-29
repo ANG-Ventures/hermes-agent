@@ -122,7 +122,8 @@ fact has one. Ranking does not change.
 |---|---|---|
 | `attribute_turns` | `false` | `true`: the text of each captured turn starts with a line that names the surface and the sender of that turn, then the `user:` and `assistant:` lines follow as before |
 
-The surface is the platform's label. The sender is the display name the platform gives, else the id. Examples:
+The surface is the platform's label. The sender is the display name the platform gives, else the id; a turn
+merged from several people's messages names them all. Examples:
 `Telegram, sender Dana`, `Slack, sender U0123`, `Slack, bot Relay`, `Local session at the machine, the owner`,
 `Telegram, sender not known`. A turn the gateway started itself (a finished process, a scheduled wake) reads
 `Telegram, automatic notice, not a person's words`. Read when a provider is built (a new session). Turns stored before keep

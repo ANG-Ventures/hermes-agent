@@ -266,6 +266,8 @@ class MessageEvent:
     # What its sender said in this message, for session_model's consent (``inbound_record.Said``, t_73b5f25b). An
     # init field, so every copy (``dataclasses.replace``, a restart replay) keeps it.
     _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # ``(id, name)`` of each sender once several messages merged into this one (``inbound_record.mark_merged``).
+    _senders: tuple = field(default=(), kw_only=True, repr=False, compare=False)
     # The sender used the platform's own reply on ``reply_to_message_id`` (a Discord forward names its message too).
     # Set only by an adapter whose questions such a reply closes (``base_asks.reply_reached_turn``).
     native_reply: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)

@@ -1116,8 +1116,9 @@ class AIAgent(
             turn_user_at = getattr(self, "_turn_user_at", None)
             if turn_user_at is not None:
                 sync_kwargs["turn_user_at"] = turn_user_at
-            # A notice the gateway injected still names the session's user as its author.
-            if getattr(self, "_turn_display_kind", None) in MACHINERY_DISPLAY_KINDS:
+            # A notice the gateway injected still names the session's user as its author; an API request or a bot's
+            # delivery has the same kind but is its author's text (the gateway says so per turn).
+            if getattr(self, "_turn_display_kind", None) in MACHINERY_DISPLAY_KINDS and not getattr(self, "_turn_authored", False):
                 sync_kwargs["turn_is_machinery"] = True
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
