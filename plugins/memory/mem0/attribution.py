@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
-
-from agent.turn_author import joined_names
+from typing import Any, Iterable, Optional
 
 # The surfaces of the machine itself: a turn there without a named author is the owner's.
 _LOCAL_LANES = frozenset({"cli", "tui", "desktop", "oneshot", "local", "acp"})
@@ -38,6 +36,11 @@ def _one_line(text: Any) -> str:
     return " ".join(str(text or "").split())
 
 
+def _joined(names: Iterable[str]) -> str:
+    """``agent.turn_author.joined_names``: each name once, the bots last (a plugin does not import the core)."""
+    return " and ".join(sorted(dict.fromkeys(map(_one_line, names)), key=lambda name: name.startswith("bot ")))
+
+
 # What only ``spoken`` may write: the start of its first line, and the label of the others.
 _SPEAKER_LINE = re.compile(r"^\s*user\s*[:\uff1a]|,\s*during the turn\s*[:\uff1a]", re.IGNORECASE)
 
@@ -49,7 +52,7 @@ def _fenced(text: str) -> str:
 
 def _label(names: list[str]) -> str:
     """No colon that ends a word: a name cannot close its own label and go on as somebody's words. Ids keep theirs."""
-    return re.sub(r"[:\uff1a](?=\s|$)", "", _one_line(joined_names(names)))
+    return re.sub(r"[:\uff1a](?=\s|$)", "", _joined(names))
 
 
 def spoken(speakers: list[dict[str, Any]]) -> str:
@@ -84,7 +87,7 @@ def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = Fal
     if machinery and not speakers:
         who = "automatic notice, not a person's words"
     elif several:
-        who = f"sender {joined_names(map(_one_line, several))}"
+        who = f"sender {_joined(several)}"
     elif author.get("is_bot"):
         who = f"bot {name or sender_id}"
     elif name:
