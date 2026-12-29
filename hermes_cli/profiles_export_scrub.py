@@ -1,4 +1,4 @@
-"""What a profile export scrubs from its staged copy, and the saved-gateways stores profiles never carry.
+"""What a profile export stages and scrubs from its staged copy, and the saved-gateways stores profiles never carry.
 
 Split out of :mod:`hermes_cli.profiles` (its facade over the clone/export paths).
 """
@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from pathlib import Path
 
 # The machine's saved-gateways list and its OAuth sign-ins (``hermes_cli.gateway_connections``), with
@@ -81,3 +82,33 @@ def scrub_export_secrets(staged: Path) -> None:
         if is_link:
             path.unlink()
         path.write_text(redacted, encoding="utf-8")
+
+
+def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
+    """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names. No archive holds a
+    session's own file (``sessions/<2 hex>/<id>.db``): each is left out with what SQLite keeps beside it, and a
+    ``state.db`` the copy carries is brought to hold what the files it names hold
+    (``backup_restore.whole_store_copy``, which only reads the profile). ValueError when it cannot be: an
+    archive whose ``state.db`` lacks the turns that are only in a session's file is not written."""
+    from persistence.core.admin import AdminUnsupported
+    from persistence_assembly import open_store_admin
+    from hermes_cli.backup_restore import is_session_own_file, whole_store_copy  # heavy: not at CLI start
+
+    def without_session_files(directory: str, contents: list) -> set:
+        ignored, folder = set(ignore(directory, contents)), Path(directory)
+        if folder.parent.name == "sessions" and folder.parent.parent == profile_dir:
+            own = {entry for entry in contents if entry not in ignored and is_session_own_file(profile_dir, folder / entry)}
+            ignored |= own | {entry + side for entry in own for side in ("-wal", "-shm", "-journal")}
+        return ignored
+
+    shutil.copytree(profile_dir, staged, symlinks=True, ignore=without_session_files)
+    source, copy = profile_dir / "state.db", staged / "state.db"
+
+    def fresh_copy(dst: Path) -> bool:  # only for a copy that names a session whose home went on meanwhile
+        admin = open_store_admin(source)
+        return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+
+    if copy.is_file() and not copy.is_symlink():  # a link is archived as a link: nothing of the store is copied
+        if not whole_store_copy(fresh_copy, source, copy, staged=True):
+            raise ValueError(f"refusing export: the copy of {source} does not hold every message of the sessions "
+                             "that are in files of their own (the reason is printed above)")

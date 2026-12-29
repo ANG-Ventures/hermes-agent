@@ -9,7 +9,7 @@ listing or a config file.
 
 A copy that cannot be made whole is refused (``CopyNotWhole``) and the caller does not keep it. A registry that
 cannot be read never counts as "names none" once the registry column is seen: such a copy would be kept as whole
-without the turns that are only in files. Nothing calls this yet.
+without the turns that are only in files. Its callers copy a home out (``hermes_cli.backup_restore.whole_store_copy``).
 """
 
 from __future__ import annotations
