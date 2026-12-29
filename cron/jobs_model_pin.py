@@ -24,11 +24,24 @@ def _main_model_pin() -> tuple[Optional[str], Optional[str]]:
         cfg = load_user_config_effective(cfg_path) if config_exists(cfg_path) else {}
     except ConfigBackendUnavailable as exc:
         raise ValueError(f"cannot pin the job to the main model: {exc.code}") from exc
-    model_cfg = cfg.get("model") or {}
-    model = model_cfg.get("default") or model_cfg.get("model") if isinstance(model_cfg, dict) else model_cfg
+    from hermes_cli.runtime_provider_custom import (
+        configured_default, configured_request, default_alias, has_named_custom_provider, is_alias_pick)
+    asked, model = configured_request(cfg)
     model = _normalize_job_optional_text(model)
     if not model:
         return None, None
+    block = cfg["model"] if isinstance(cfg.get("model"), dict) else {}
+    if default_alias(cfg) or is_alias_pick(block):
+        # Bare ``custom`` plus this model is that alias's route (``configured_alias_runtime``); an entry that shares
+        # its URL holds another account's key.
+        saved_as_custom = not default_alias(cfg) and str(block.get("provider")).strip().lower() == "custom"
+        if not saved_as_custom and has_named_custom_provider("custom"):
+            raise ValueError("cannot pin the job to the main model: that is an alias with its own endpoint, and the "
+                             "providers: entry named `custom` would be used for the job instead. Rename that entry, or "
+                             "leave the job unpinned.")
+        return "custom", model
+    if asked and model != configured_default(cfg):
+        return asked.lower(), model  # an alias without an endpoint: the provider and model it stands for
     provider = None
     with contextlib.suppress(Exception):
         from hermes_cli.runtime_provider import resolve_runtime_provider

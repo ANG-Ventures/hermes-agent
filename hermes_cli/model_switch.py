@@ -191,7 +191,7 @@ class DirectAlias(NamedTuple):
     api_key: str = ""
     key_env: str = ""
     from_plugin: bool = False  # a provider plugin's answer, not a config row or built-in
-    key_blank: bool = False  # the row declares an ``api_key: ${VAR}`` whose variable is set but blank
+    key_blank: bool = False  # the row declares an ``api_key: ${VAR}`` whose variable is unset or blank
 
 
 # Built-in direct aliases (extended via config.yaml model_aliases:)
@@ -390,7 +390,7 @@ def resolve_startup_model_route(
     aggregator-native slug (``anthropic/claude-opus-4.6`` on OpenRouter) the input stays on the aggregator — a
     ``providers:`` block for the same vendor must not steal the route. ``alias_config`` is a caller's config snapshot to
     read aliases from instead of the process-global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's
-    own. Raises :class:`AliasKeyBlank` for an alias ``/model`` refuses because its own key is set but empty."""
+    own. Raises :class:`AliasKeyBlank` for an alias ``/model`` refuses because its own key is unset or empty."""
     raw = _clean(raw_model)
     if not raw:
         return None

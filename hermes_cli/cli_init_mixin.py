@@ -249,8 +249,6 @@ class CLIInitMixin:
                 )
                 _named_custom = None
             _provider_default = str((_named_custom or {}).get("model") or "").strip()
-            if _named_custom and provider.strip().lower() == "custom":
-                provider = "custom:custom"  # typed: the entry of that name, never a saved bare ``custom`` route
         _startup_provider_override = _startup_base_url_override = _startup_api_key_override = ""
         if self.model and not _provider_default:
             from hermes_cli.model_switch import AliasKeyBlank, resolve_startup_model_route
@@ -275,6 +273,9 @@ class CLIInitMixin:
                 _startup_provider_override = _startup_route.provider
                 _startup_base_url_override = _startup_route.base_url
                 _startup_api_key_override = _startup_route.api_key
+        if provider and not base_url and not _startup_base_url_override:
+            from hermes_cli.runtime_provider_custom import typed_provider
+            provider = typed_provider(provider)
         # Fork: resolve an explicit `-m <alias>` / `-m <provider>/<model>` exactly like the
         # interactive `/model` command would (config `model.aliases` + inline provider
         # qualification, incl. the `provider/model` slash form for registered providers that

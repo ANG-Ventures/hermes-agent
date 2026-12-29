@@ -61,6 +61,9 @@ def _resolve_startup_runtime() -> tuple[str, str | None]:
     model = _resolve_model()
     full_cfg = _load_cfg()
     explicit_provider = os.environ.get("HERMES_TUI_PROVIDER", "").strip() or None
+    if explicit_provider:
+        from hermes_cli.runtime_provider_custom import typed_provider
+        explicit_provider = typed_provider(explicit_provider)
     if not (explicit_model := _env_model_seed()):
         from hermes_cli.runtime_provider_custom import configured_default, configured_model
         # A default that names an alias with its own endpoint: the resolver takes the route, this its model id.

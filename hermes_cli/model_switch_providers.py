@@ -1733,10 +1733,10 @@ def user_alias_table(cfg: Any, reserved: Any = ()) -> dict[str, tuple[str, Any]]
 
 
 class AliasKeyBlank(ValueError):
-    """A pick of, or a start on, an alias whose ``api_key`` variable is set but blank: no other key stands in."""
+    """A pick of, or a start on, an alias whose ``api_key`` variable is unset or blank: no other key stands in."""
 
     def __init__(self, name: str) -> None:
-        super().__init__(f"Alias `{name}` cannot be used: the variable in its `api_key` is set but empty. "
+        super().__init__(f"Alias `{name}` cannot be used: the variable in its `api_key` is not set, or is set but empty. "
                          "Set it, then pick the alias again.")
 
 
@@ -1784,9 +1784,16 @@ def managed_literal_key(cfg: Any, section: str, row: Any) -> bool:
     return isinstance(managed, dict) and bool(managed.get("api_key")) and not is_env_reference(managed["api_key"])
 
 
+def unset_reference(value: Any) -> bool:
+    """Whether *value* is still a whole ``${VAR}`` after expansion, and the profile's own scope has no value for it."""
+    from hermes_cli.config_secret_refs import is_env_reference
+    from hermes_cli.model_switch import _scoped_key_env
+    return is_env_reference(value) and not _scoped_key_env(value.strip()[2:-1].strip().removeprefix("env:"))
+
+
 def blank_key_aliases(cfg: Any, reserved: Any = ()) -> frozenset[str]:
-    """Names in the loaded (expanded) *cfg* whose alias ``api_key`` is blank only since expansion: the config as
-    written (user file and managed layer) has one. A row that says ``api_key: ""`` itself declares none. Each name
+    """Names in the loaded (expanded) *cfg* whose alias ``api_key`` names a variable with no value: the config as
+    written (user file and managed layer) has a key, and expansion left it blank or as written. A row that says ``api_key: ""`` itself declares none. Each name
     is judged by the row that won in *cfg*: as written, another row of that name can win."""
     from hermes_cli.config_store import ConfigLayer, ConfigStore
     from hermes_cli.managed_scope import apply_managed_overlay
@@ -1794,7 +1801,7 @@ def blank_key_aliases(cfg: Any, reserved: Any = ()) -> frozenset[str]:
     def blank(row: dict[str, Any]) -> bool:
         return not str(row["api_key"] or "").strip()
     suspects = {name: (section, row) for name, (section, row) in user_alias_table(cfg, reserved).items()
-                if isinstance(row, dict) and "api_key" in row and blank(row)}
+                if isinstance(row, dict) and "api_key" in row and (blank(row) or unset_reference(row["api_key"]))}
     if not suspects:
         return frozenset()
     raw = apply_managed_overlay(ConfigStore.active().read(ConfigLayer.RAW, readonly=True), expand=False)

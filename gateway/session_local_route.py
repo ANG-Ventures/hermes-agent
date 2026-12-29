@@ -87,7 +87,8 @@ def create_launch_route(params: dict, config: dict) -> dict:
     from utils import same_base_url_origin
     from hermes_cli.model_switch import startup_alias_for
     from hermes_cli.model_switch_providers import AliasKeyBlank
-    from hermes_cli.runtime_provider_custom import AliasPickUnclear, configured_default, saved_alias_pick
+    from hermes_cli.runtime_provider_custom import (AliasPickUnclear, asks_for_another_model, configured_default,
+                                                    saved_alias_pick)
     try:
         model = params.get('model')
         if model is None and not entry_default_model(params, config):
@@ -99,7 +100,8 @@ def create_launch_route(params: dict, config: dict) -> dict:
                 raise AliasKeyBlank(model.strip().lower())  # its own host again, as the classic start refuses it
         route = resolve_launch_route(params, config)
         block = config.get('model')
-        if isinstance(block, dict) and not {'provider', 'base_url', 'api_key'} & set(_without_auto_pick(route)):
+        if (isinstance(block, dict) and not {'provider', 'base_url', 'api_key'} & set(_without_auto_pick(route))
+                and not asks_for_another_model(block, route.get('model'))):
             saved_alias_pick(block.get('provider'), config, block)  # the launch runs on it: only to refuse
         return route
     except (AliasKeyBlank, AliasPickUnclear) as exc:
