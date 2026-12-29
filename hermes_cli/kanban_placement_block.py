@@ -382,8 +382,8 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
         with _kb.write_txn(conn):
             if rows_only != (record_switch.mode("placement") == "on"):
                 continue  # retry next tick with a consistent placement view
-            if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='blocked' AND body IS ?",
-                                (tid, row["body"])).fetchone():
+            current = _kb.get_task(conn, tid)
+            if not current or current.status != 'blocked' or current.body != row["body"]:
                 continue
             if rows_only and attrs.placement_lines(attrs.requirements(conn, tid)) != text:
                 continue
@@ -420,9 +420,9 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                     if not rows_only:
                         conn.execute("UPDATE tasks SET body=? WHERE id=? AND status='blocked' AND body IS ?",
                                      (row["body"], tid, new_body))
-                        current = conn.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()
+                        current = _kb.get_task(conn, tid)
                         if current:
-                            _kb.sync_body(conn, tid, current[0])
+                            _kb.sync_body(conn, tid, current.body)
         if not unblocked:
             continue
         with _kb.write_txn(conn):
