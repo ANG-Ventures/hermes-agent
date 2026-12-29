@@ -44,6 +44,67 @@ def test_block(c):
     assert not rows(c)
 
 
+def test_clean_shadow_tick_never_takes_lock(c, home):
+    rec.switch(home, waits='shadow')
+    card(c, initial_status='blocked')
+    trace = []
+    c.set_trace_callback(trace.append)
+    assert kb.recompute_ready(c) == 0
+    c.set_trace_callback(None)
+    assert not [sql for sql in trace if sql.upper().startswith(('BEGIN', 'SAVEPOINT'))]
+
+
+def test_recheck_after_lock(c, home, monkeypatch):
+    from hermes_cli import kanban_db_connect as kbc
+    rec.switch(home, waits='off')
+    t = card(c)
+    assert kb.block_task(c, t, reason=PR)
+    rec.switch(home, waits='shadow')
+    boundary = kbc._execute_boundary_with_retry
+    trace = []
+    c.set_trace_callback(trace.append)
+
+    def change(conn, sql, *args, **kwargs):
+        if sql == 'BEGIN IMMEDIATE':
+            assert any('FROM task_waits' in stmt for stmt in trace)
+            conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (t,))
+        return boundary(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(kbc, '_execute_boundary_with_retry', change)
+    assert kb.recompute_ready(c) == 0
+    c.set_trace_callback(None)
+    assert kb.get_task(c, t).status == 'ready' and not rows(c)
+
+
+def test_undo_tick(c, home):
+    from hermes_cli import kanban_wait_backfill as bf
+    rec.switch(home, waits='off')
+    assert kb.block_task(c, card(c), reason=PR)
+    rec.switch(home, waits='shadow')
+    assert kb.recompute_ready(c) == 0
+    assert rows(c) == [('pr_merged', 'o/r#1', event(c))]
+    live = card(c, initial_status='blocked')
+    rec.switch(home, waits='off')
+    assert bf.main(['--undo']) == 0
+    assert [tuple(r) for r in c.execute('SELECT task_id,source FROM task_waits')] == [(live, 'event')]
+
+
+def test_undo_keeps_manual_close(c, home):
+    from hermes_cli import kanban_db_waits as waits, kanban_wait_backfill as bf
+    rec.switch(home, waits='off')
+    t = card(c)
+    assert kb.block_task(c, t, reason=PR)
+    rec.switch(home, waits='shadow')
+    assert bf.main(['--apply']) == 0
+    wid = waits.open_waits(c, t)[0].id
+    assert waits.close_waits(c, t, ids=[wid], state='withdrawn', evidence='superseded') == 1
+    rec.switch(home, waits='off')
+    assert bf.main(['--undo']) == 0
+    rec.switch(home, waits='shadow')
+    assert bf.main(['--apply']) == 0 and not rows(c)
+    assert c.execute('SELECT evidence FROM task_waits WHERE id=?', (wid,)).fetchone()[0] == 'superseded'
+
+
 def test_raw(c):
     # An unsatisfied parent keeps the existing promotion rule from releasing the raw park.
     t = card(c, parents=[card(c)])

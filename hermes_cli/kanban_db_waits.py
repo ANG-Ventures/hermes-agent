@@ -277,7 +277,7 @@ def _current(conn, task_id, audit):
     return sticky or (None, None, {}, None, None)
 
 
-def _repair(conn, task_id, status, body, waits, *, apply, source):
+def _repair(conn, task_id, status, body, waits, *, apply):
     audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=? AND new_status=? '
                          'AND old_status IS NOT new_status ORDER BY id DESC LIMIT 1', (task_id, status)).fetchone()
     eid, kind, data, at, run = _current(conn, task_id, audit)
@@ -303,16 +303,18 @@ def _repair(conn, task_id, status, body, waits, *, apply, source):
             # An edited body can later restore the same predicate. This isn't a manual close.
             close_waits(conn, task_id, state='withdrawn', ids=replace, closed_by='wait_reconcile')
         if missing:
-            _open(conn, task_id, [spec for spec in specs if spec in missing], data, eid, run, source)
+            _open(conn, task_id, [spec for spec in specs if spec in missing], data, eid, run, 'backfill')
     return bool(missing or replace)
 
 
-def reconcile(conn, *, apply=True, source='event'):
-    """One board pass, within the caller's transaction. Return cards needing repair."""
+def reconcile(conn, candidates=None, *, apply=True):
+    """Preview the board or recheck only the selected cards in the write transaction."""
+    # Bind one list even on boards larger than SQLite's parameter limit.
+    args = (json.dumps(candidates) if candidates is not None else None,)
     stale = [tid for tid, in conn.execute(
         "SELECT DISTINCT task_id FROM task_waits WHERE state='open' AND scope='park' "
         "AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_id AND status IN ('blocked','scheduled')) "
-        "ORDER BY task_id")]
+        " AND (?1 IS NULL OR task_id IN (SELECT value FROM json_each(?1))) ORDER BY task_id", args)]
     if apply:
         for tid in stale:
             close_waits(conn, tid, state='released', scope='park')
@@ -321,12 +323,27 @@ def reconcile(conn, *, apply=True, source='event'):
     for tid, *wait in conn.execute(
             "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
-            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"):
+            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"
+            " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
         by_card.setdefault(tid, []).append(wait)
     return stale + [tid for tid, status, body in conn.execute(
-        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled') ORDER BY id")
-        if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply, source=source)]
+        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled')"
+        " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
+        if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
 
 
-def on_tick(conn):
-    _project(conn, reconcile)
+def pending_repairs(conn):
+    switch = mode()
+    if switch == 'off':
+        return []
+    try:
+        return reconcile(conn, apply=False)
+    except Exception as exc:  # health: allow BLE001 -- a shadow read cannot block promotions
+        if switch == 'on':
+            raise
+        records.failed('waits', exc)
+        return []
+
+
+def on_tick(conn, candidates):
+    _project(conn, reconcile, candidates)

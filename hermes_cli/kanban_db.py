@@ -10294,7 +10294,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status IN ('todo', 'blocked')")
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
-    if not due and _kwaits.mode() == "off":
+    repairs = _kwaits.pending_repairs(conn)
+    if not due and not repairs:
         return 0
     promoted = 0
     with _krec.journal_at_commit(conn), write_txn(conn):
@@ -10312,7 +10313,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                 {"status": resume_status} if resume_status != "ready" else None,
             )
             promoted += 1
-        _kwaits.on_tick(conn)
+        if repairs:
+            _kwaits.on_tick(conn, repairs)
     return promoted
 
 
