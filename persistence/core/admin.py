@@ -15,7 +15,7 @@ from .errors import PermanentStoreError, PersistenceError, SessionFileRefused
 
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "MoveProgress", "MoveSourceUnreadable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
-    "SessionFileMove", "SessionFileRecord", "SessionFileRelease", "SessionCopyDelta", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "SessionFileFetch", "SessionFileMove", "SessionFileRecord", "SessionFileRelease", "SessionCopyDelta", "SessionCopyWhole", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
 
@@ -136,6 +136,18 @@ class SessionFileRecord:
     session_id: str
     generation: Optional[int]
     heat: Optional[int]
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCopyWhole:
+    """What ``StoreAdmin.make_whole`` did to a copy of a store: the ``sessions`` whose files it folded into the copy (none for a copy that named none, which was only read) and the message ``rows`` that changed in it."""
+
+    sessions: tuple[str, ...]
+    rows: int
+
+
+# Puts the file of the session named first at the path named second, which is not there yet, and says whether it did: False when the session has no file at its place. ``StoreAdmin.make_whole`` calls it once for each session a copy names.
+SessionFileFetch = Callable[[str, Path], bool]
 
 
 @dataclass(frozen=True, slots=True)
@@ -394,6 +406,10 @@ class StoreAdmin(Protocol):
 
     def change_stamp(self) -> Optional[int]:
         """A value that changes whenever the store's content changes; None when it cannot be read."""
+        ...
+
+    def make_whole(self, fetch: "SessionFileFetch | Path") -> SessionCopyWhole:
+        """Fold into this file, a COPY of a store with no live store behind it in a folder of its own, every session it says is in a file of its own, so that it holds every message and names no file: what a backup, a snapshot or an import does with a copy before it keeps it or puts it into a home. The copy's own registry says which sessions (``sessions.file_state``), never a directory listing or a config file. ``fetch`` puts each named file beside the copy (``SessionFileFetch``); a folder (a home, a snapshot) stands for copying the file from its place under it with the backup API, which only reads it. Every named file is fetched before the first is folded, and what was fetched is taken away again. A copy that names none is only read, in one statement, and nothing is left beside it: one with no ``sessions.file_state`` column or no ``sessions`` table, and a file no schema can be read from. Nothing calls this yet. ``CopyNotWhole`` when the copy cannot be made whole, and then it must not be kept: ``session_id`` and ``reason`` say why, and ``retry`` that the home went on between the two copies (the file is not at its place, or is another heat's or an older one), so a fresh copy of the store may do. Once the registry column is seen, a registry that cannot be read is that error too (``registry``), never "names none"."""
         ...
 
 
