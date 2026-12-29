@@ -239,8 +239,8 @@ class _Fold:
     (another fold, a release or another heat may have settled since) and holds the session's pass for its length, so
     the guard triggers let these rows through and no one else's."""
 
-    def __init__(self, holder, file: sqlite3.Connection, session_id: str, path: Path) -> None:
-        self.holder, self.file, self.session_id, self.path = holder, file, session_id, path
+    def __init__(self, holder, file: sqlite3.Connection, session_id: str, path: Path, *, paced: bool = True) -> None:
+        self.holder, self.file, self.session_id, self.path, self.paced = holder, file, session_id, path, paced
         self.generation, self.heat = session_file.block_of(file), session_file.heat_of(file)
         self.version = file.execute("SELECT version FROM session_copy_clock").fetchone()[0]
         self.mark = self._mark(self.version)
@@ -293,7 +293,8 @@ class _Fold:
                 self.rows = max(min(_FOLD_FEWEST_ROWS, FOLD_BATCH_ROWS), self.rows // 2)
             elif held < FOLD_HOLD_S / 2:
                 self.rows = min(FOLD_BATCH_ROWS, self.rows * 2)
-            time.sleep(held)
+            if self.paced:  # ``offline``: no other process is there to wait for the lock
+                time.sleep(held)
 
     def read(self, sql: str) -> list:
         return self.holder._read_retrying_ioerr(lambda conn: conn.execute(sql, (self.session_id,)).fetchall())
@@ -497,14 +498,31 @@ def _seen(file: sqlite3.Connection) -> _Seen:
 
 def _holds_nothing(path: Path, session_id: str) -> bool:
     """Whether a file that is not a session's file (``SessionFileDamaged``) holds no session row and no message:
-    what a heat that died before it copied the session left. False for anything that cannot be told."""
+    what a heat that died before it copied the session left. False for anything that cannot be told, and never
+    True for a file that does not read whole (``quick_check``: a first page gone back to an earlier state shows no
+    table while every row is still in the file) or that holds a table a session's file does not have (another
+    program's database)."""
     try:
         with closing(session_file._connect(path, session_id, write=False, busy_s=0.0)) as conn:
+            if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                return False
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
+            if tables - session_file.table_names():
+                return False
             return not any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
                            for table in ("sessions", "messages") if table in tables)
-    except (sqlite3.Error, SessionFileMissing, SessionFileRefused):
+    except (sqlite3.Error, SessionFileMissing, SessionFileRefused, ValueError):
         return False
+
+
+#: What reading a damaged file raises that is not SQLite's own error: a record row that is not there or holds NULL
+#: (``TypeError``), and text that is not text (``UnicodeDecodeError``). Such a file is damaged, and that is all it
+#: costs: the sweep and the purge go on to the next file.
+_NOT_ROWS = (TypeError, ValueError)
+
+
+def _not_rows(exc: BaseException) -> str:
+    return f"a row of it cannot be read ({type(exc).__name__}: {exc})"
 
 
 def _in_use(path: Path, exc: BaseException) -> SessionFileRefused:
@@ -531,6 +549,8 @@ def _examine(path: Path, session_id: str, home: Optional[Callable[[Callable[[sql
         raise
     except sqlite3.Error as exc:
         raise _in_use(path, exc) from exc
+    except _NOT_ROWS as exc:
+        return _Damaged(_not_rows(exc))
     with closing(reader):
         try:
             reader.execute("BEGIN")
@@ -543,6 +563,8 @@ def _examine(path: Path, session_id: str, home: Optional[Callable[[Callable[[sql
             if (detail := session_file.damage(exc)) is not None:
                 return _Damaged(detail)
             raise _in_use(path, exc) from exc
+        except _NOT_ROWS as exc:
+            return _Damaged(_not_rows(exc))
     return _Kept(seen, ids, home(lambda conn: _messages(conn, session_id, names)))
 
 
@@ -831,12 +853,15 @@ def _begin(file: sqlite3.Connection) -> bool:
     return True
 
 
-def fold(admin: AdminFile, session_id: str, *, offline: bool = False,
+def fold(admin: AdminFile, session_id: str, *, offline: bool = False, give_up: bool = True,
          on_step: Step = lambda step: None) -> SessionFileMove:
     """Check a session's file back in. ``busy`` (nothing changed) when another connection is writing the file. The
     fold holds the FILE's write lock from its first read to the registry's last word, ``offline`` too, so no writer
     commits a row the fold did not read. ``offline`` is for a home whose processes are stopped: the file is not
-    marked. ``on_step``: ``fold:1`` the file is marked, ``fold:2`` the home file holds what the file holds, ``fold:3``
+    marked, and the fold does not stay off the home file's write lock between its transactions. Without
+    ``give_up`` (a copy that is being made whole, ``session_whole``) a file that cannot be read changes nothing:
+    the session stays registered, where a home gives it back to ``state.db`` with what ``state.db`` holds.
+    ``on_step``: ``fold:1`` the file is marked, ``fold:2`` the home file holds what the file holds, ``fold:3``
     the registry says so, ``fold:4`` the file is checkpointed and closed. ``sweep`` renames the file into ``.trash/``
     ``TRASH_GRACE_S`` later."""
     started = time.monotonic()
@@ -852,7 +877,8 @@ def fold(admin: AdminFile, session_id: str, *, offline: bool = False,
                      session_id, path)
         raise
     except SessionFileDamaged:
-        _give_up(admin, session_id, path, damaged)
+        if give_up:
+            _give_up(admin, session_id, path, damaged)
         raise
     except sqlite3.OperationalError as exc:
         if not is_sqlite_lock_error(exc):
@@ -876,7 +902,8 @@ def fold(admin: AdminFile, session_id: str, *, offline: bool = False,
                 raise  # a read that failed for another reason says nothing about the file: it stays the truth
         if health != "ok":
             file.close()
-            _give_up(admin, session_id, path, damaged)
+            if give_up:
+                _give_up(admin, session_id, path, damaged)
             raise SessionFileDamaged(session_id, path, health)
         rows, hold_s = _check_in(admin, session_id, path, file, offline, on_step)
     on_step("fold:4")
@@ -892,7 +919,7 @@ def _check_in(admin: AdminFile, session_id: str, path: Path, file: sqlite3.Conne
         logger.error("fold of session %s stopped: %s; the session stays in its file", session_id, why)
 
     with admin._writer("fold_session") as holder:
-        moving = _Fold(holder, file, session_id, path)
+        moving = _Fold(holder, file, session_id, path, paced=not offline)
         try:
             rows = moving.apply()
             on_step("fold:2")
@@ -1248,6 +1275,8 @@ def _why_kept(read: Read, home: Path, path: Path, session_id: str) -> str:
         return str(exc)
     except sqlite3.Error as exc:
         return f"it cannot be read through ({exc})"
+    except _NOT_ROWS as exc:
+        return f"it cannot be read through: {_not_rows(exc)}"
     finally:
         if not _beside(path):  # nothing was written to it: what the read left holds nothing
             for side in made:
