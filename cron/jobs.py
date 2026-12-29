@@ -2465,7 +2465,9 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
             with _runtime_txn(lands=False) as conn:
                 _rs.keep_definitions(conn, dropped, _current_cron_store().jobs_file.name, finished=True)
         _write_shown_file(payload, removed_ids=records.standing)
-        ids = _rs.foldable(records, payload) if _record_mode() == "0" else set()
+        with override_scope_read(fresh=True):  # not the section's memo: folding deletes the records
+            folds = _record_mode() == "0"
+        ids = _rs.foldable(records, payload) if folds else set()
         for job in payload:  # the file's definition wins over a local one: journal what the fold then drops
             if (jid := str(job.get("id"))) in ids and jid in records.local:
                 local = _rs._apply_overrides(records.local[jid], records.overrides.get(jid, {}))[0]
