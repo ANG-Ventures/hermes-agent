@@ -639,7 +639,7 @@ def test_a_rolled_back_copy_whose_closed_card_is_out_of_scope_fails_and_is_named
     assert board["sent"] == {"card": 2, "comment": 3, "link": 1}
 
 
-def _rolled_back(home, monkeypatch, unread, refused=False, stateless=False):
+def _rolled_back(home, monkeypatch, unread, refused=False, stateless=False, comments=3):
     """The side board, enrolled and rolled back; the read-back of the last send of card ``unread(parent, child)`` never
     came. ``refused``: the parent was never sent, its title was too long until now.
     ``stateless``: its send was begun and refused, the team had no such workflow state then.
@@ -647,7 +647,7 @@ def _rolled_back(home, monkeypatch, unread, refused=False, stateless=False):
     config = (home / "config.yaml").read_text(encoding="utf-8")
     (home / "config.yaml").write_text(config.replace("namespace: rehearsal-side\n", "namespace: rehearsal-side\n"
                                                      "        reenrol_continues: true\n"), encoding="utf-8")
-    parent, child = _clean_board("side-board", comments=3)
+    parent, child = _clean_board("side-board", comments=comments)
     fake, build = MeteredLinear(), lt.build
     fake.org = "space-one"
     monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "synthetic"))
@@ -736,6 +736,18 @@ def test_a_rolled_back_copy_that_lacks_a_sent_comment_fails_at_once(home, monkey
     (board,) = report["boards"]
     assert done.returncode == 1 and board["syncs"] == [], done.stdout + done.stderr
     assert f"STOPPED: 1 record(s) of the earlier enrolment could not be made: comment {gone}\n" in done.stdout
+
+
+def test_a_stopped_rehearsal_reports_every_missing_record_as_json(home, monkeypatch):
+    """t_c59cf230: the printed line stops at 20 of them, the report is where the others are."""
+    _rolled_back(home, monkeypatch, lambda parent, child: parent, comments=25)
+    with contextlib.closing(kb.connect(board="side-board")) as conn, kb.write_txn(conn):
+        gone = {f"comment {cid}" for cid, in conn.execute("SELECT id FROM task_comments")}
+        conn.execute("DELETE FROM task_comments")
+    done, report = _rehearse(home, "--board", "side-board")
+    (board,) = report["boards"]
+    assert len(gone) > 20 and set(board["not_made"]) == gone, board
+    assert done.returncode == 1 and f" and {len(gone) - 20} more\n" in done.stdout, done.stdout + done.stderr
 
 
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):

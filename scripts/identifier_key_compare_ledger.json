@@ -492,10 +492,10 @@
    "why": "prefilter on PROSE/JSON (no identifier key in the pattern; the literal is a constant marker); every matched row is re-parsed and checked exactly in Python.",
    "where": "hermes_cli/kanban_terminal_pending.py:86 approve_head"
   },
-  "hermes_cli/kanban_worker_policy.py::find_ruled_parent::sql::lower(author) IN::\"SELECT id, author FROM task_comments WHERE task_id = ? AND \"": {
+  "hermes_cli/kanban_worker_policy.py::find_ruled_parent::sql::lower(author) IN::f\"SELECT {fields} FROM task_comments WHERE task_id = ? AND \"": {
    "verdict": "kept",
    "why": "comment authors are display labels, not keys: live boards carry `Apollo` (37 rows on default, 13 on others, 2026-10-12) for the ruling author `apollo`; byte-exact would silently stop honouring those rulings.",
-   "where": "hermes_cli/kanban_worker_policy.py:248 find_ruled_parent"
+   "where": "hermes_cli/kanban_worker_policy.py:285 find_ruled_parent"
   },
   "hermes_cli/kanban_worker_route.py::_is_sibling_pool_same_model::fold::to_provider::if _SIBLING_POOL.get(pinned) != str(to_provider or \"\").strip().lower():": {
    "verdict": "kept",
@@ -726,6 +726,11 @@
    "verdict": "kept",
    "why": "SQLite GLOB is case-sensitive and compares exact bytes (unlike LIKE); the pattern is this module's own table name kanban_capture_unenrolled_<id>_retained with one wildcard for the enrollment id, read from sqlite_master, so no identifier is folded.",
    "where": "hermes_cli/kanban_linear_checkpoint.py:589 retained_before"
+  },
+  "hermes_cli/kanban_db_waits.py::_text_specs::fold::repo::checks = _deploy_checks([PrRef(repo.lower(), int(number))], reason=prose, body=body)": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive. The folded PrRef only asks _deploy_checks whether the repo has a deploy tree, and deploy_tree_for looks it up in DEPLOY_TREES by the same lower-case key; the wait target itself keeps `ref` as written.",
+   "where": "hermes_cli/kanban_db_waits.py:213 _text_specs"
   }
  }
 }
