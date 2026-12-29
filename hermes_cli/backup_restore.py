@@ -433,13 +433,46 @@ def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path, *, s
     return False
 
 
+def restorable_store_copy(src: Path, dst: Path) -> bool:
+    """False when ``dst``, the copy a snapshot took of the ``state.db`` at ``src``, is one no restore could read:
+    the first thing a restore reads of it is its runtime epoch (``restore_epoch_floor``), on a read-only
+    connection, and that read fails. The backup API copies pages and does not read them, so the copy of a store
+    whose schema is damaged is made without an error. Such a copy is removed: it is no recovery point, and
+    counted as one it would rotate the last readable snapshot out. One statement; what it left beside the copy is
+    taken away. Any other store, and a ``state.db`` with no epoch yet (an empty file), is restorable here."""
+    if "state.db" not in (src.name, src.resolve().name):
+        return True
+    made = [side for side in ("-wal", "-shm") if not os.path.lexists(f"{dst}{side}")]
+    try:
+        copy = open_store_admin(dst, read_only=True, provider="sqlite")
+        if not isinstance(copy, AdminUnsupported):
+            copy.restore_epoch_floor()
+        return True
+    except OSError as exc:
+        logger.error("The snapshot's copy of %s cannot be read as a database: %s", src, exc.__cause__ or exc)
+        dst.unlink(missing_ok=True)
+        return False
+    finally:
+        for side in made:
+            dst.with_name(dst.name + side).unlink(missing_ok=True)
+
+
 def is_session_own_file(home: Path, path: Path) -> bool:
-    """Whether ``path`` is ``sessions/<2 hex>/<name>.db`` directly under ``home`` and, by the file's own word, a
-    session's file. No archive holds one. Another program's database at such a path is not one."""
+    """Whether ``path`` is ``sessions/<2 hex>/<id>.db`` directly under ``home``, by the file's own word a session's
+    file, and the file ``home``'s ``state.db`` says that session is in. No archive holds one: it is folded into the
+    copy of ``state.db``. A session's file ``state.db`` does not name (one a restore or a fold left in its shard,
+    kept there because it may hold the only copy of its turns) is carried as any other file, as ``sessions/.trash``
+    is, and so is another program's database. A registry that cannot be read is not one that names none:
+    every session's file is then left out, and the copy of ``state.db`` is refused for it (``whole_store_copy``)."""
     if path.parent.parent.parent != home or not is_session_file(path.relative_to(home).as_posix()):
         return False
     door = _session_door(home)
-    return door is not None and door.session_file_record(path) is not None
+    if door is None or door.session_file_record(path) is None:
+        return False
+    try:
+        return path.stem in door.sessions_in_files()
+    except PersistenceError:
+        return True
 
 
 def snapshot_failure_level(exc: BaseException) -> int:
