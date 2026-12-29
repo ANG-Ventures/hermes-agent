@@ -74,7 +74,10 @@ def each() -> Iterator[BoardRef]:
 
 def pin_worker(env: dict[str, str], path: Path, claimed_id: str | None) -> None:
     from hermes_cli.kanban_db_connect import board_id_at
+    from hermes_cli.kanban_db import kanban_home
 
+    # Only the identity switch follows the dispatcher. Never redirect board resolution.
+    env['HERMES_KANBAN_BOARD_SWITCH_HOME'] = str(kanban_home())
     env['HERMES_KANBAN_DB'] = str(path)
     env.pop(BOARD_ID_ENV, None)
     # Direct launches without a claim connection (including older callers).
@@ -94,7 +97,8 @@ def check_pin(conn: sqlite3.Connection, path: Path) -> None:
     pin = raw_db_pin()
     if not pin or Path(pin).expanduser().resolve() != path.resolve():
         return
-    mode = record_switch.mode('board_refs')
+    owner = os.environ.get('HERMES_KANBAN_BOARD_SWITCH_HOME')
+    mode = record_switch.mode('board_refs', home=Path(owner) if owner else None)
     if mode == 'off':
         return
     actual = identity(conn)

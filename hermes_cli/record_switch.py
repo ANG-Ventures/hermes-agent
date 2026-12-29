@@ -97,9 +97,12 @@ def modes() -> Mapping[str, Mode]:
     return {name: found[name] for name in NAMES}
 
 
-def mode(name: str) -> Mode:
+def mode(name: str, *, home: Path | None = None) -> Mode:
     if name not in NAMES:
         raise KeyError(f"unknown record switch {name!r}")
+    if home is not None:
+        from hermes_cli import kanban_db as kb
+        return _read(home / "config.yaml", kb._board_home_config_raw)[name]
     return modes()[name]
 
 

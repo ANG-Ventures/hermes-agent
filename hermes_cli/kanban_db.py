@@ -3289,7 +3289,8 @@ def _open_board_reader(path: Path, *, worker: bool) -> sqlite3.Connection:
             f"<root>/kanban/boards/<slug>/kanban.db (or <root>/kanban.db "
             f"for the '{DEFAULT_BOARD}' board)."
         )
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    conn = connect_tracked(path.resolve().as_uri() + "?mode=ro", tracking_path=path, uri=True)
     try:
         assert_is_board_db(path, conn)
         if worker:

@@ -10,7 +10,7 @@ from hermes_cli import kanban_db as kb
 @pytest.fixture
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    for key in ('DB', 'BOARD_ID', 'HOME', 'SANDBOX', 'WORKSPACES_ROOT'):
+    for key in ('DB', 'BOARD_ID', 'BOARD_SWITCH_HOME', 'HOME', 'SANDBOX', 'WORKSPACES_ROOT'):
         monkeypatch.delenv('HERMES_KANBAN_' + key, raising=False)
     kb.init_db(board='default')
     return tmp_path
@@ -107,7 +107,8 @@ def test_failed_list_is_not_empty(home, monkeypatch, caplog):
         list(refs.each())
 
 
-def test_spawn(home, monkeypatch):
+@pytest.fixture
+def spawned(home, monkeypatch):
     from hermes_cli import kanban_db_dispatch as dispatch, process_env_files
 
     captured = {}
@@ -118,7 +119,6 @@ def test_spawn(home, monkeypatch):
 
     monkeypatch.setattr(kb, '_worker_processes', {})
     monkeypatch.setattr(kb, '_register_worker_identity', lambda *args: None)
-    monkeypatch.setattr(subprocess, 'Popen', popen)
     task = kb.Task(id='t_abc', title='worker', body=None, assignee='teknium', status='ready',
                    priority=0, created_by='user', created_at=0, started_at=None, completed_at=None,
                    workspace_kind='scratch', workspace_path=None, claim_lock=None, claim_expires=None, tenant=None)
@@ -126,7 +126,50 @@ def test_spawn(home, monkeypatch):
     monkeypatch.setenv('HERMES_KANBAN_HOME', str(owner))
     monkeypatch.setitem(process_env_files._OVERLAY, 'HERMES_KANBAN_HOME', (None, str(owner)))
     kb.init_db(board='default')
-    dispatch._default_spawn(task, str(home / 'ws'), board='default')
-    assert captured.get('HERMES_KANBAN_HOME') == str(owner)
+    with monkeypatch.context() as launch:
+        launch.setattr(subprocess, 'Popen', popen)
+        dispatch._default_spawn(task, str(home / 'ws'), board='default')
+    return owner, captured
+
+
+def test_spawn(spawned):
+    owner, captured = spawned
+    assert captured.get('HERMES_KANBAN_BOARD_SWITCH_HOME') == str(owner)
     with kb.connect_closing() as conn:
         assert kb.board_identity_matches(conn, captured['HERMES_KANBAN_BOARD_ID'])
+
+def test_redirected_worker_home_refuses_inherited_pin(spawned, home, monkeypatch):
+    _, env = spawned
+    monkeypatch.delenv('HERMES_KANBAN_HOME')
+    for key, value in env.items():
+        if key.startswith('HERMES_KANBAN_'):
+            monkeypatch.setenv(key, value)
+    monkeypatch.setattr(kb, '_PIN_AT_IMPORT', env['HERMES_KANBAN_DB'])
+    monkeypatch.setattr(kb, '_HERMES_HOME_AT_IMPORT', env['HERMES_HOME'])
+    monkeypatch.setenv('HERMES_HOME', str(home / 'scratch'))
+    with pytest.raises(kb.KanbanPinDivergenceError):
+        kb.kanban_db_path()
+
+
+@pytest.mark.platforms('posix')
+def test_worker_overlay_cannot_replace_claim_or_switch_owner(spawned, home, monkeypatch):
+    from hermes_cli import process_env_files
+
+    owner, env = spawned
+    (owner / 'config.yaml').write_text("records: {board_refs: 'on'}\n")
+    (home / 'config.yaml').write_text("records: {board_refs: 'off'}\n")
+    claimed = env['HERMES_KANBAN_BOARD_ID']
+    with kb.connect_closing(home / 'kanban.db') as conn:
+        other = conn.execute('SELECT board_id FROM board_identity').fetchone()[0]
+    overlay = home / 'worker.sh'
+    overlay.write_text(f'export HERMES_KANBAN_BOARD_SWITCH_HOME="{home}"\n'
+                       f'export HERMES_KANBAN_HOME="{home}"\n'
+                       f'export HERMES_KANBAN_BOARD_ID={other}\n')
+    process_env_files.apply_process_env_files({'agent': {'process_env_files': [str(overlay)]}}, env)
+    assert env['HERMES_KANBAN_HOME'] == str(home)  # the overlay actually ran
+    for key, value in env.items():
+        if key.startswith('HERMES_KANBAN_'):
+            monkeypatch.setenv(key, value)
+    monkeypatch.setenv('HERMES_KANBAN_DB', str(home / 'kanban.db'))
+    with pytest.raises(ValueError, match=f'{claimed}.*{other}'):
+        kb.connect_readonly().close()

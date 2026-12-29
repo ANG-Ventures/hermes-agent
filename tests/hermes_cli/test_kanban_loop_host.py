@@ -1228,7 +1228,7 @@ def test_one_connection_names_the_commit(monkeypatch, tmp_path):
 # It makes "main's function" below provably main's and not a copy. A deliberate change of the spawn path re-pins it.
 # t_142eefbf: select the delegation runner by card kind rather than board slug.
 # t_146f848f: pin the claimed board ID and switch owner for all workers.
-MAIN_SPAWN_SHA256 = "17e6f5588c33c7c2d5bf76dce270f9b9cd0b2543abb6e0a104552aeaaba43f1a"
+MAIN_SPAWN_SHA256 = "6255dff7ab00b173a722d1b9448907928fd0ba05d1b38a5a402639a2249c257e"
 
 
 def _mains_default_spawn():
