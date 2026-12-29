@@ -1511,7 +1511,8 @@ The generated systemd unit sizes `TimeoutStopSec` from this value: the larger of
 (`gateway/restart.py`, `resolve_systemd_timeout_stop_sec`). If you raise `restart_drain_timeout`,
 re-run `hermes gateway install` so the unit picks up the new budget. Otherwise systemd SIGKILLs the
 gateway in the middle of its drain. launchd caps its stop timeout at 60 s, so on macOS the drain
-is limited to what fits inside that.
+is limited to what fits inside that: the drain ends at most 20 s into the stop, however long
+`restart_drain_timeout` is, and the whole stop is planned to be over at 35 s.
 :::
 
 ### Detached managed workers
