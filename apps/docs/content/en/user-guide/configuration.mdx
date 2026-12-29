@@ -218,6 +218,9 @@ The kanban board can store facts about a card as rows instead of working them ou
 records:
   prs: "off"             # which pull requests belong to a card
   reviews: "off"         # review turns, and the verdicts on pull requests
+  holds: "off"           # PR holds, card holds and releases at a particular head
+  changes: "off"         # the change identified at each PR head
+  links: "off"           # which PR must land before another
   run_workers: "off"     # each worker process of a run, with its exit code
   workspaces: "off"      # which machine holds a card's working directory
   conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
