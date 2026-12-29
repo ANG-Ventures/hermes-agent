@@ -62,7 +62,7 @@ from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
-from hermes_cli import kanban_linear_mask as km, kanban_linear_secret_release as sr
+from hermes_cli import kanban_linear_mask as km, kanban_linear_person as person, kanban_linear_secret_release as sr
 from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
@@ -325,10 +325,10 @@ class Unbound:
     def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
 
-    def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False) -> "LinearTransport":
-        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent).
-        t_eb9d3edf: the comment index format stored at enrollment must equal the configured one, checked before the
-        viewer query; a drift either way refuses (reads, writes and claims all bind here)."""
+    def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False, proves: bool = False) -> "LinearTransport":
+        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent). ``proves``: as
+        in ``kanban_linear_person.bound``. t_eb9d3edf: the comment index format stored at enrollment must equal the configured
+        one, checked before the viewer query; a drift either way refuses (reads, writes and claims all bind here)."""
         e = self.enrollment
         large, compact, split = self._large(), self._compact(), self._split()
         if conn is not None:
@@ -336,7 +336,7 @@ class Unbound:
             if stored is not None and stored != lo.index_format(compact, split):
                 raise TransportRefused(f"comment_index_format_mismatch: stored {stored}, configured "
                                        f"{lo.index_format(compact, split)}")
-        return (DryRunTransport if dry_run else LinearTransport)(
+        return person.bound(conn, e, proves, lambda: (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
@@ -344,7 +344,7 @@ class Unbound:
             as_of=bool(e.get(settings.AS_OF_KEY)), relations=settings.PERSON_RELATIONS_KEY in e,
             person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits,
             live_panel=li.goes_by_text(conn, e), person_comments=bool(e.get(settings.PERSON_COMMENTS_KEY)),
-            masking=bool(e.get(settings.MASKED_TEXTS_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY)))
+            masking=bool(e.get(settings.MASKED_TEXTS_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY))))
 
     def _large(self) -> bool:
         e = self.enrollment

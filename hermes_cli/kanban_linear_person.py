@@ -12,18 +12,24 @@ without the first only :func:`edits`, the collision check, runs.
 * **Comments** (``person_comments``). A person's edit or deletion of their own comment becomes a note on the card (:func:`note_changes`). Our
   comment that a person edited gets its text back (:func:`put_back`, then the ordinary flush). A deleted comment of ours
   is not looked for here (t_45676716).
+* **Proven first** (t_003374ba). A person who deletes the mark of a masked text would delete the hidden rest from the card.
+  So the first ``linear-sync`` with the switch on reads the whole team for a mark (:func:`prove`), once for each enrollment.
+  Until that is on record nothing else is bound or claimed (:func:`refusal`).
 """
 from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import sqlite3
+import time
 import uuid
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
 from hermes_cli import kanban_close_on_main, kanban_linear_parts as pt, kanban_ruling_citation, kanban_studio_pin
+from hermes_cli import kanban_backend_setting as settings, kanban_linear_secret_release as sr
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
@@ -44,6 +50,9 @@ _SHOWN = 6000                             # characters of a board text shown in 
 _PLACES = ("query CommentPlaces($comments: [ID!], $n: Int!) { comments(first: $n, includeArchived: true, filter: { id: {"
            " in: $comments } }) { nodes { id archivedAt issue { id archivedAt } } } }")
 _NAMES = {"title": "title", "body": "description"}   # as Linear calls them
+PROOF = "kanban_linear_out_person_proof"  # the enrollments for which :func:`prove` found no mark
+UNPROVEN = "person_edits_unproven"
+CLAIM_UNPROVEN = f"linear_{UNPROVEN}"     # every refusal of the claim door begins with ``linear_``
 
 
 @dataclass(frozen=True)
@@ -54,6 +63,82 @@ class CommentChanges:
 
     def __bool__(self) -> bool:
         return bool(self.withdrawn or self.ours)
+
+
+# --- the proof that this board never had a mask -----------------------------------------------------------------------
+
+def refusal(conn: sqlite3.Connection, entry: dict) -> str:
+    """Why the board with the settings ``entry`` may not be synced or claimed from yet, '' when it may: it has no
+    ``person_edits``, or :func:`prove` found no mark for this enrollment and no mask was made here since. Local only."""
+    if not entry.get(settings.PERSON_EDITS_KEY):
+        return ""
+    if sr._has(conn, km.TABLE):
+        return (f"this board has had masked texts (table {km.TABLE}), and a person who deletes a mark in Linear would delete "
+                f"what it hides here. Remove {settings.PERSON_EDITS_KEY} from its entry")
+    enr = cap.enrollment(conn)
+    if enr and sr._has(conn, PROOF) and conn.execute(
+            f"SELECT 1 FROM {PROOF} WHERE enrollment_id = ?", (enr.enrollment_id,)).fetchone():
+        return ""
+    return ("no linear-sync has read the team yet for a mark of a masked text. Run linear-sync, or remove "
+            f"{settings.PERSON_EDITS_KEY} from the board's entry")
+
+
+def bound(conn: Optional[sqlite3.Connection], entry: dict, proves: bool, make: Callable[[], Any]) -> Any:
+    """The transport ``make`` gives for the board with the settings ``entry``. While that has a :func:`refusal` there is one
+    for ``linear-sync`` alone (``proves``), and only once :func:`prove` has read the team; before a request for any other
+    caller, and for every caller on a board that has had masked texts."""
+    from hermes_cli.kanban_linear_transport import TransportRefused
+    if conn is None or not (why := refusal(conn, entry)):
+        return make()
+    if not proves or sr._has(conn, km.TABLE):
+        raise TransportRefused(f"{UNPROVEN}: {why}")
+    transport = make()
+    prove(transport)
+    return transport
+
+
+def refuse_claim(conn: sqlite3.Connection, entry: dict) -> None:
+    """:func:`refusal` as the claim door and an inline verb say it."""
+    if why := refusal(conn, entry):
+        raise lo.LinearOutRefused(CLAIM_UNPROVEN, f"refused ({CLAIM_UNPROVEN}): {why}")
+
+
+def prove(transport: Any) -> None:
+    """Read every issue of the team once, archived ones too, for our mark: in its title, its description, and our record on
+    it, which still has the mark when a person deleted it from the text. ``TransportRefused`` names the issues that have one;
+    else :func:`keep_proof` stores that there is none. A mark that was removed and whose record was written again since
+    cannot be seen."""
+    from hermes_cli.kanban_linear_request import QuotaPaced
+    from hermes_cli.kanban_linear_transport import URL_ROOT, LinearError, TransportRefused
+    read, marked = 0, []
+    try:
+        for issue in transport.recovery_issues():
+            read += 1
+            records = [a.get("metadata") for a in transport.recovery_children(issue, "attachments")
+                       if str(a.get("url")).startswith(URL_ROOT)]
+            places = {"title": issue["title"], "description": issue["description"], "our record": records}
+            if found := [name for name, value in places.items() if km.MARK in json.dumps(value)]:
+                marked.append(f"{issue['id']} ({', '.join(found)})")
+    except QuotaPaced:   # it says until when
+        raise
+    except (LinearError, TransportRefused) as exc:
+        raise type(exc)(f"{UNPROVEN}: {exc}") from exc
+    if marked:
+        raise TransportRefused(f"{UNPROVEN}: {len(marked)} issue(s) of the team have the mark of a masked text: "
+                               f"{lo.first_ids(marked)}. A person who deletes a mark would delete what it hides on the board. "
+                               f"Remove {settings.PERSON_EDITS_KEY} from the board's entry")
+    transport.proved = read
+
+
+def keep_proof(conn: sqlite3.Connection, transport: Any) -> None:
+    """Store what :func:`prove` found in this run, if it read the team, with the enrollment the board has now."""
+    enr = cap.enrollment(conn)
+    if transport.proved is not None and enr is not None:
+        with kb.write_txn(conn):
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {PROOF} (enrollment_id TEXT PRIMARY KEY, "
+                         "issues INTEGER NOT NULL, read_at INTEGER NOT NULL)")
+            conn.execute(f"INSERT OR REPLACE INTO {PROOF} VALUES (?, ?, ?)",
+                         (enr.enrollment_id, transport.proved, int(time.time())))
 
 
 # --- fields -----------------------------------------------------------------------------------------------------------
@@ -716,6 +801,7 @@ class PersonEdits:
 
     def _init_person(self: Any, on: bool) -> None:
         self.person_edits = on
+        self.proved: Optional[int] = None   # how many issues :func:`prove` read in this run, none with a mark
         self.editors: dict = {}      # a card's remote id -> the person who last changed its issue, from this run's poll
         self._comment_on: dict = {}  # comment id -> the issue a scoped read found it on
         self._reread: Optional[dict] = None   # this batch's comments, read once more before the first is put back
@@ -754,14 +840,16 @@ class PersonEdits:
             self.recorded.append("CommentCreate")
         return True   # also when it was there already: an earlier send whose reply was lost
 
-    def _comment_changes(self: Any, n: dict, card: str, rid: str, meta: dict, listed: list) -> CommentChanges:
-        """``meta``: the record on issue ``n`` that indexes our comments there. ``rid``: the card's remote id when ``n`` is
-        its own issue, '' for a further part: who changed that did not change the card."""
-        from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1, _comment_digest
+    def _note_editor(self: Any, n: dict, rid: str) -> None:
+        """``n``: the own issue of the card with the remote id ``rid``. Who changed a further part did not change the card."""
         people = [h for h in (n.get("history") or {}).get("nodes") or []
                   if (h.get("actor") or {}).get("id") not in (None, self.me)]
         if people:
             self.editors[rid] = max(people, key=lambda h: h.get("createdAt") or "")["actor"]["id"]
+
+    def _comment_changes(self: Any, n: dict, card: str, meta: dict, listed: list) -> CommentChanges:
+        """``meta``: the record on issue ``n`` that indexes our comments there."""
+        from hermes_cli.kanban_linear_transport import COMMENT_EXACT_V1, _comment_digest
         index = meta.get("comments")
         sent = {e["id"]: (key, e.get(COMMENT_EXACT_V1)) for key, e in (index if isinstance(index, dict) else {}).items()
                 if isinstance(e, dict) and "id" in e}

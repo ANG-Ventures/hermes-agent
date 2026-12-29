@@ -147,7 +147,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
               "kanban_linear_out_move", "kanban_linear_out_history", cap.LINEAR_PANEL_TABLE, "kanban_linear_out_put_back",
               "kanban_linear_out_drift", "kanban_linear_out_drift_at",   # by the first finding (kanban_linear_drift)
-              sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # created by the first release / known value / masked text
+              "kanban_linear_out_person_proof", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # each created by its first row
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
@@ -1774,13 +1774,13 @@ def linear_settings(conn: sqlite3.Connection) -> Optional[tuple[str, dict, cap.E
 
 
 def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate]:
-    """The gate of the board file ``conn`` has open (:func:`linear_settings` decides; it may raise
-    :data:`REFUSE_REPAIR`), or None for a file never enrolled for Linear. ``build`` replaces
-    ``kanban_linear_transport.build`` (tests); a failing build is a transport whose reads raise (cards stay pending)."""
-    found = linear_settings(conn)
-    if found is None:
+    """The gate of the board file ``conn`` has open, None if never enrolled for Linear; refused by :func:`linear_settings` and
+    ``person.refuse_claim``. ``build``: for tests. A failing build is a transport whose reads raise (cards stay pending)."""
+    from hermes_cli import kanban_linear_person as person
+    if (found := linear_settings(conn)) is None:
         return None
     _board, settings, enr = found
+    person.refuse_claim(conn, settings)
     try:
         cap.upgrade_link_capture(conn, namespace=enr.namespace, enrollment_id=enr.enrollment_id)
     except cap.CaptureUnsupported as exc:
