@@ -43,9 +43,9 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, NamedTuple, Optional
 
-from gateway.kanban_hold_wake import WAKE_SOURCE as _OPERATOR_HOLD_WAKE
 from hermes_cli.kanban_studio_load_wake import WAKE_SOURCE as _STUDIO_LOAD_WAKE
 
+_OPERATOR_HOLD_WAKE = "operator-read-hold"  # written by hermes-home scripts/lib/operator_read.py
 AUTO, SURFACE, NONE = "auto", "surface", "none"
 VERDICTS = frozenset({AUTO, SURFACE, NONE})
 MODE_FORK = "fork"   # the only auto mode (t_cbd87e59: the history fold is deleted)
