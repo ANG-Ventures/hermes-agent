@@ -306,12 +306,15 @@ def test_pool_budget_is_the_plan_budget_before_any_take():
 
 
 @pytest.mark.asyncio
-async def test_leases_are_renewed_before_the_boards_are_dispatched(two_boards, monkeypatch):
+async def test_leases_are_renewed_before_the_pool_is_probed_and_the_boards_dispatched(two_boards, monkeypatch):
     """2026-12-29: leases last renewed 05:21 lapsed 05:51:27 while the restarted gateway's first tick (05:48-05:59)
-    was still dispatching; the renewal waited for the tick's end."""
+    was still dispatching; the renewal waited for the tick's end. Pool planning (ssh probes) comes after the renewal."""
     order: list = []
-    real_dispatch = kbd.dispatch_once
-    monkeypatch.setattr(kgt.GateTickBuilder, "renew_reservations", lambda self, **kw: order.append("renew"))
+    real_dispatch, real_plan = kbd.dispatch_once, kgt.GateTickBuilder.plan_pool
+    monkeypatch.setattr(kgt.GateTickBuilder, "renew_reservations",
+                        lambda self, **kw: order.append("renew" if self._boards else "renew without boards"))
+    monkeypatch.setattr(kgt.GateTickBuilder, "plan_pool",
+                        lambda self, *a, **kw: (order.append("plan"), real_plan(self, *a, **kw))[1])
     monkeypatch.setattr(kbd, "dispatch_once", lambda conn, **kw: (order.append("dispatch"), real_dispatch(conn, **kw))[1])
     await _run_ticks(two_boards.clock, 2)
-    assert "dispatch" in order and order[0] == "renew", order
+    assert order[:3] == ["renew", "plan", "dispatch"], order
