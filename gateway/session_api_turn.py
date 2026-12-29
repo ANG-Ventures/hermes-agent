@@ -654,6 +654,29 @@ def api_runtime_locked():
     return current if current and current['settings'].get('confirmed_runtime_lock') else None
 
 
+def api_base_route(resolve_default):
+    """``(model, runtime_kwargs, origin)`` the turn starts from: ``resolve_default()``, unless an API request names
+    a chat whose ``/model`` choice brings its own provider. The default's credentials are not resolved then: they
+    are not used, and a broken default login must not refuse a choice that works. ``prepare_api_runtime`` applies
+    the choice read here."""
+    current = api_execution.get()
+    if current is None:
+        return resolve_default()
+    options = current['settings']
+    if not options.get('gateway_session_key') or options.get('confirmed_runtime_lock'):
+        return resolve_default()
+    choice = current['chat_choice'] = current['adapter']._session_model_override_for(options['gateway_session_key'])
+    if not (choice and choice.get('provider')):
+        return resolve_default()
+    from agent.primary_auth_fallback import set_pending_fallback, set_pending_primary_auth_failure
+    from gateway.run import _resolve_gateway_model
+    from gateway.run_turn_prepare import RouteOrigin
+    from hermes_cli.runtime_provider import _get_model_config
+    set_pending_fallback(None)  # as every resolution starts: no other turn's notice attaches to this one
+    set_pending_primary_auth_failure(None)
+    return _resolve_gateway_model(), {'provider': _get_model_config().get('provider')}, RouteOrigin()
+
+
 def prepare_api_runtime(model, runtime_kwargs):
     """The route this API turn runs on. A request that names a chat's key (``X-Hermes-Session-Key``) runs that
     chat's ``/model`` choice, ahead of its own ``model``/``provider``: the documented precedence, and what the
@@ -666,11 +689,15 @@ def prepare_api_runtime(model, runtime_kwargs):
     configured = current['adapter']._model_routes.get(options.get('requested_model'))
     if configured and {k: v for k, v in configured.items() if k != 'api_key'} == route:
         route = configured
+    chosen = {}
+    if 'chat_choice' in current:
+        choice = current['chat_choice']
+        chosen = {'session_override': choice, 'require_selected_provider': bool(choice and choice.get('provider'))}
     model, _, _, _ = current['adapter']._select_agent_runtime(runtime_kwargs, model,
         requested_model=options.get('requested_model'), requested_provider=options.get('requested_provider'),
         route=route, session_model=options.get('session_model'),
         confirmed_runtime_lock=bool(options.get('confirmed_runtime_lock')),
-        gateway_session_key=options.get('gateway_session_key'), session_id=None)
+        gateway_session_key=options.get('gateway_session_key'), session_id=None, **chosen)
     if options.get('confirmed_runtime_lock'):
         # The lock's provider as the catalog resolved it (a named ``providers:`` entry -> ``custom``):
         # the settled turn is checked against this, not the request's alias (#148601).
