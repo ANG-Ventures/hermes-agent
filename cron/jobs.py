@@ -5256,11 +5256,33 @@ def _next_run_or_reject_past_oneshot(
 # D-lane first, then a B-lane. A job pinned to an A-lane with no chain of its own is otherwise
 # pin-filtered by the scheduler (``_filter_fallback_chain_for_pinned_job``) down to alr->alr,
 # which lane-fallback-census pages (t_6c0138c7; hand fixes t_a23f5558, t_edf30aab, t_c10eb59a).
-_A_LANE_DEFAULT_FALLBACK_PROVIDERS = ("claude-dtlr", "claude-btpr")
+# The lanes are ``cron.a_lane_fallback_providers``: a client install must not get our relays.
+def _a_lane_fallback_providers() -> list[str]:
+    """The configured lanes, ``[]`` for none. A malformed value or an unreadable config.yaml raises:
+    reading either as the default would store a relay the config meant to exclude. ``auto`` is
+    refused because the runtime resolves it to whatever provider the profile has, not a named lane."""
+    from hermes_cli.config import cfg_get
+    from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
+
+    try:
+        config = ConfigStore.active().read(ConfigLayer.MERGED, on_error=OnReadError.RAISE, readonly=True)
+    except Exception as exc:
+        raise ValueError(
+            "config.yaml cannot be read, so cron.a_lane_fallback_providers is unknown and the job was not "
+            f"created; fix the file first ({type(exc).__name__})") from exc
+    lanes = cfg_get(config, "cron", "a_lane_fallback_providers")
+    if lanes is None:
+        return []
+    if not isinstance(lanes, list) or not all(
+            isinstance(lane, str) and lane.strip().lower() not in ("", "auto") for lane in lanes):
+        raise ValueError(
+            "cron.a_lane_fallback_providers in config.yaml must be a list of provider names, "
+            "without 'auto' ([] = none)")
+    return [lane.strip() for lane in lanes]
 
 
 def _apply_a_lane_default_fallback(job: dict[str, Any]) -> None:
-    """Give a new A-lane-pinned job the ruling's chain (dtlr, then btpr, same model) plus
+    """Give a new A-lane-pinned job the configured chain (default dtlr, then btpr; same model) plus
     ``allow_cross_provider_fallback`` so the scheduler's pin filter keeps it. A job that already
     carries a ``fallback`` or the opt-in is left alone. A rung whose lane list refuses the model
     is dropped (never a route the job cannot fire on); an unreadable list is admitted, as
@@ -5278,7 +5300,7 @@ def _apply_a_lane_default_fallback(job: dict[str, Any]) -> None:
     # ids, so each rung is checked with the slot's current id (Prism 07e86974b011).
     check = slot_resolve(model)[0] or model
     chain = []
-    for rung in _A_LANE_DEFAULT_FALLBACK_PROVIDERS:
+    for rung in _a_lane_fallback_providers():
         try:
             ok = resolve(rung, check, resolve_aliases=False).ok
         except Exception:

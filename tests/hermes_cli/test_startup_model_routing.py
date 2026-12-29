@@ -186,6 +186,17 @@ def test_startup_route_decodes_custom_colon_qualified_model(tmp_path, monkeypatc
         user_providers=cfg.get("providers")) is None
 
 
+def test_startup_route_keeps_a_slash_form_on_an_aggregator(monkeypatch):
+    """On an aggregator a slash belongs to the slug, as ``/model`` reads it: never bare ``custom`` + ``box/qwen``."""
+    monkeypatch.setattr(model_switch, "DIRECT_ALIASES", {})
+    box = [{"name": "box", "base_url": "http://127.0.0.1:8000/v1"}]
+    assert model_switch.resolve_startup_model_route(
+        "custom:box/qwen", current_provider="openrouter", custom_providers=box) is None
+    for typed, current in (("custom:box/qwen", "anthropic"), ("custom:box:qwen", "openrouter")):
+        assert model_switch.resolve_startup_model_route(
+            typed, current_provider=current, custom_providers=box) == model_switch.StartupModelRoute("qwen", "custom:box")
+
+
 def test_tui_qualified_model_never_reaches_default_provider(tmp_path, monkeypatch):
     """``hermes --tui -m custom:<name>:<model>`` routes through the startup owner, so provider
     auto-detection never hands the qualified string to the configured default (#73943)."""

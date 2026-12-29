@@ -1205,7 +1205,7 @@ class AsyncSessionStore:
 
 # ---- fork-only module helpers carried from gateway/session.py monolith (parity 2026-10-01, lane L02) ----
 
-PERSISTABLE_MODEL_IDENTITY_KEYS = ("model", "provider", "api_mode")
+PERSISTABLE_MODEL_IDENTITY_KEYS = ("model", "provider", "api_mode", "alias")  # alias: a name, never its URL or key
 
 
 class PersistedSessionRouteLookup(NamedTuple):

@@ -74,6 +74,7 @@ class CompactingModel(BaseHTTPRequestHandler):
             pass
 
 
+@pytest.mark.slow_test(240, reason='two real daemon boots, 54 s CPU: 51-74 s at load 250-300, 167 s on 40% of a core')
 @pytest.mark.platforms('linux')
 @pytest.mark.parametrize('restart', ['graceful', 'crash'])
 def test_followers_survive_compression_and_restart_in_order_exactly_once(tmp_path, restart):

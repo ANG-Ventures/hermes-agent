@@ -11,7 +11,7 @@ import threading
 
 import pytest
 
-from agent import skills_refresh
+from agent import skill_folders, skills_refresh
 from tests.tools.test_skill_search import _set_config, _write_skill, home
 from tools import skill_manager_tool as smt, skill_name_index, skills_tool as st
 
@@ -81,8 +81,8 @@ def test_a_pass_walks_the_folders_once_for_the_index_and_the_table(skills, monke
     from agent.prompt_builder import build_skills_system_prompt
     skills_refresh.fresh(("index", "probe"), build_skills_system_prompt)
     _warm()
-    walks, real = [], os.walk
-    monkeypatch.setattr(os, "walk", lambda top, **kw: walks.append(top) or real(top, **kw))
+    walks, real = [], skill_folders.walk
+    monkeypatch.setattr(skill_folders, "walk", lambda top: walks.append(top) or real(top))
     skills_refresh.refresh()
     assert walks == [str(skills)]
 

@@ -30,6 +30,7 @@ from .sqlite_util import connect_read
 
 if TYPE_CHECKING:
     from .engine import LCMEngine
+    from .store import MessageStore
 
 
 # -- Pooled VectorStore instances -------------------------------------------
@@ -192,6 +193,14 @@ def _shape_summary_hit(node: Any) -> dict[str, Any]:
         "_sort_rank": node.search_rank,
         "_sort_directness": node.search_directness or 0.0,
     }
+
+
+def stored_sessions(store: "MessageStore") -> list[str]:
+    """Every session with a message in *store*; none once it is closed."""
+    with store._write_lock:
+        connection = store.connection
+        return [] if connection is None else [
+            str(row[0]) for row in connection.execute("SELECT DISTINCT session_id FROM messages")]
 
 
 def _resolve_semantic_conversation_scope(

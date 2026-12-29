@@ -2241,16 +2241,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # ── FORK-ONLY knobs (parity merge 2026-08-07) ─────────────────────────
     # Re-homed here from hermes_cli/config.py when upstream extracted
     # DEFAULT_CONFIG into this module. Fork-owned; keep on future syncs.
-        # Suppress the IMMEDIATE per-run failure page when a self-healing
-        # RECURRING job fails on a TRANSIENT provider-capacity/rate-limit/timeout
-        # blip (e.g. the Claude sub relay returns 503 "no eligible sub" when the
-        # subscription pool is momentarily capped). The run is still recorded
-        # (last_status reflects the error, output is saved) and the separate
-        # consecutive-sample monitor still pages loud when the condition
-        # persists — this only silences the single-blip chat noise from a job
-        # that re-fires on its own schedule. One-shot jobs are never suppressed
-        # (their only signal is that one delivery). Set false to restore the old
-        # page-on-every-transient-failure behavior.
+        # Suppress the IMMEDIATE per-run failure page when a self-healing RECURRING job fails on a
+        # TRANSIENT provider-capacity/rate-limit/timeout blip (e.g. the Claude sub relay returns 503
+        # "no eligible sub" when the subscription pool is momentarily capped). The run is still
+        # recorded (last_status reflects the error, output is saved) and the separate
+        # consecutive-sample monitor still pages loud when the condition persists — this only
+        # silences the single-blip chat noise from a job that re-fires on its own schedule. One-shot
+        # jobs are never suppressed (their only signal is that one delivery). Set false to restore
+        # the old page-on-every-transient-failure behavior.
         "suppress_transient_failure_page": True,
         # Deliver target (deliver grammar, e.g. "discord:<logs channel id>") for the "run was cut
         # short by a gateway restart" notice of a RECURRING job, which simply re-runs on schedule.
@@ -2258,6 +2256,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # rerouted; one-shots, finite repeat.times jobs and failure-lane=local jobs keep their own lane.
         "interrupt_deliver": "",
         "fallback_alert_deliver": "",  # where "ran on a fallback model" alerts go; "" = built-in; a job's own wins
+        # Fallback lanes a NEW job on a claude-a* lane gets when it names none; [] = its own lane only.
+        "a_lane_fallback_providers": ["claude-dtlr", "claude-btpr"],
         "media_send_timeout_seconds": 300,
         # Managed systemd gateway with no user session (containers, no linger): false runs
         # cron jobs as a direct external subprocess (warns once; no cgroup isolation), true
@@ -2291,7 +2291,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
     # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
-    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "workspaces": "off", "conversations": "off", "card_homes": "off", "delegation_units": "off", "executions": "off", "turn_facts": "off", "cron_occurrences": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
+    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "workspaces": "off", "conversations": "off", "card_homes": "off", "owed_wakes": "off", "delegation_units": "off", "executions": "off", "turn_facts": "off", "cron_occurrences": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.

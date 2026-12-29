@@ -48,6 +48,8 @@ from gateway.kanban_watchers_notifier import (
     diagnostic_event,
     _adapter_for_subscription,
     _notifier_collect,
+    take_wakes,
+    finish_wakes,
     ready_relay,
     _safe_review_reason,
     _refused_subscriber,
@@ -1900,6 +1902,18 @@ class GatewayKanbanWatchersMixin:
         """
         from gateway.session import SessionSource
 
+        if "_wake_key" in sub:
+            from dataclasses import replace
+
+            key = sub["_wake_key"]
+            entry = self.session_store.lookup_by_session_key(key)
+            if not entry or not entry.origin or entry.origin.platform != plat:
+                raise RuntimeError("stored wake route unavailable")
+            source = replace(entry.origin)
+            if self.session_store._generate_session_key(source) != key:
+                raise RuntimeError("stored wake route changed")
+            return source, _WakeRoutingIdentity(source.user_id or "", source.user_id_alt or "", source.scope_id or "")
+
         if not profile:
             profile = self._wake_route_profile(plat, sub)
 
@@ -2366,7 +2380,11 @@ class GatewayKanbanWatchersMixin:
                         continue
                     title = (task.title if task else sub["task_id"])[:120]
                     board_tag = f"[{board_slug}] " if board_slug else ""
+                    plan = d.get("wake") or {}
+                    recorded = plan.get("mode") == "on"
                     mode = sub.get("delivery_mode") or "notify"
+                    if recorded and not plan.get("recipient"):
+                        mode = "notify"
                     # Contention gate (t_74bf5296): under measured host load
                     # or a capped waker lane, THIS event's wake is sent as a
                     # notify. The subscription row is not changed.
@@ -2730,7 +2748,7 @@ class GatewayKanbanWatchersMixin:
                             )
                         elif ev.id in _alerts_ids:
                             continue  # t_5763e008: the wake into the #alerts home is the delivery
-                        if ev.id in _sent_event_ids:
+                        if ev.id in plan.get("replay", ()) or ev.id in _sent_event_ids:
                             continue  # posted by an earlier try that was put back
                         # Handoff artifacts upload only beside a line posted
                         # NOW to a conversation (subscriber chat or an
@@ -2953,6 +2971,9 @@ class GatewayKanbanWatchersMixin:
                         except Exception as exc:
                             # Put back so a later tick can retry. After too many failures,
                             # dropping the subscription is the terminal action.
+                            if plan and (_target_gone or sub_fail_counts.get(sub_key, 0) + 1 >= MAX_SEND_FAILURES):
+                                await take_wakes(d)
+                                await finish_wakes(d, "dead", reason="passive send failed")
                             await _settle.delivery_failed(
                                 self, d, f"send failed for {sub['task_id']} on {platform_str}", exc,
                                 noun="send failures", gone=_target_gone,
@@ -2996,7 +3017,10 @@ class GatewayKanbanWatchersMixin:
                         # never land in _sent_event_ids, so their wake (the
                         # sole delivery) stays.
                         _self_ids = (set(d.get("self_event_ids") or ()) & _sent_event_ids) | _alerts_own_ids
+                        await take_wakes(d)
                         await _settle.withhold_claimed(d)
+                        if recorded:
+                            d["suppressed"].update({i: "wake-already-owned" for i in d.get("skip_wakes", ())})
                         # t_4c7da648: a suppressed event never wakes, sent or not.
                         _suppressed_ids = set(d.get("suppressed") or ())
                         # S5 (t_4f6afb67): an event whose wake is no decision for the
@@ -3045,6 +3069,11 @@ class GatewayKanbanWatchersMixin:
                                     _fresh.log_dropped(sub["task_id"], _k, _ev_ts.get(_k),
                                                        "notifier", _now_status)
                                     _wake_kinds.discard(_k)
+                        if d.get("held"):
+                            handled = {i for i, why in d["suppressed"].items() if why == "boomerang-claimed"}
+                            await finish_wakes(d, "handled", handled)
+                            live_ids = {i for i, kind in _wake_evs.items() if kind in _wake_kinds}
+                            await finish_wakes(d, "dropped", d["held"].keys() - live_ids)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
                                 "kanban notifier: wake skipped for %s on %s/%s: %s",
@@ -3091,6 +3120,11 @@ class GatewayKanbanWatchersMixin:
                                     or getattr(task, "session_id", None)
                                     or ""
                                 )
+                        if recorded and _wake_kinds:
+                            _session_key = plan["key"] if _is_push_adapter else plan["sid"]
+                        elif plan.get("mode") == "shadow" and not _is_push_adapter and _wake_kinds:
+                            if plan.get("sid") != _session_key:
+                                logger.warning("record_mismatch name=owed_wakes key=%s session differs", sub["task_id"])
                         if _wake_kinds:
                             _title = (task.title if task else sub["task_id"])[:120]
                             _assignee = task.assignee if task else ""
@@ -3180,6 +3214,10 @@ class GatewayKanbanWatchersMixin:
                             _wake_kinds = await _ah.notifier_dispatch(
                                 self, d, sub, board_slug, task, _wake_kinds, _synth,
                             )
+                            if d.get("held"):
+                                await _settle.withhold_claimed(d)
+                                await finish_wakes(d, "handled", {i for i, kind in _wake_evs.items()
+                                    if kind not in _wake_kinds or d["suppressed"].get(i) == "boomerang-claimed"})
                         if _ah_load_exempt and not (wake_agent or _defer_pending):
                             # whatever no claim took stays a notify, as today (INV-6 at load)
                             _wake_kinds = set()
@@ -3192,6 +3230,7 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _defer.record(
                                     self, board=board_slug, sub=sub,
+                                    wake_refs=[[wid, gen + 1, attempt] for wid, gen, attempt in d.get("held", {}).values()],
                                     sub_profile=sub_profile or None,
                                     cursor=int(d["cursor"]), kinds=_wake_kinds,
                                     text=_synth, reason=str(wake_downgrade),
@@ -3215,9 +3254,23 @@ class GatewayKanbanWatchersMixin:
                                     "claim rewound for retry",
                                     sub["task_id"], platform_str, sub["chat_id"], _persist_exc,
                                 )
+                                await finish_wakes(d, "retry")
                                 await _settle.put_back(self, d)
                                 continue
+                            await finish_wakes(d, "deferred", reason=str(wake_downgrade))
                             _wake_kinds = set()
+
+                        async def _failed_wake(label, exc):
+                            if d.get("held"):
+                                dead = {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES}
+                                await finish_wakes(d, "dead", dead)
+                                if recorded:
+                                    # Do not unsubscribe younger coalesced wakes with the oldest.
+                                    sub_fail_counts[sub_key] = min((ref[2] - 1 for ref in d["held"].values()),
+                                                                   default=MAX_SEND_FAILURES - 1)
+                                await finish_wakes(d, "retry")
+                            await _settle.delivery_failed(self, d, f"{label} for {sub['task_id']}", exc,
+                                                          noun="wake failures", exc_info=True)
 
                         if not _is_push_adapter and _wake_kinds and _session_key:
                             # Wake self-post IS the delivery on this path —
@@ -3247,10 +3300,7 @@ class GatewayKanbanWatchersMixin:
                                 sub_fail_counts.pop(sub_key, None)
                             except Exception as _wk_err:
                                 # Put back so the next tick retries it: the event is NOT lost.
-                                await _settle.delivery_failed(
-                                    self, d, f"wake self-post failed for {sub['task_id']}", _wk_err,
-                                    noun="wake failures", exc_info=True,
-                                )
+                                await _failed_wake("wake self-post failed", _wk_err)
                                 continue
 
                         async def _push_wake() -> None:
@@ -3271,6 +3321,10 @@ class GatewayKanbanWatchersMixin:
                                     event_ts=max((ev.created_at for ev in d["events"]), default=None),
                                     carried_ids=_red_ids,
                                 )
+                                if plan and plan.get("key") != _alerts_entry.session_key:
+                                    if plan["mode"] == "shadow":
+                                        logger.warning("record_mismatch name=owed_wakes key=%s alerts home", sub["task_id"])
+                                    await finish_wakes(d, "handled", reason="alerts home")
                                 if _red_ids:
                                     from gateway import kanban_owner_wake as _ow_home
 
@@ -3284,7 +3338,11 @@ class GatewayKanbanWatchersMixin:
                                 profile=sub_profile or None,
                                 creator_session_key=_session_key,
                             )
-                            if _wake_identity.participant and not (
+                            if plan.get("mode") == "shadow" and plan.get("key"):
+                                store = getattr(self, "session_store", None)
+                                if store and store._generate_session_key(_source) != plan["key"]:
+                                    logger.warning("record_mismatch name=owed_wakes key=%s route differs", sub["task_id"])
+                            if not recorded and _wake_identity.participant and not (
                                 sub.get("user_id") or sub.get("user_id_alt")
                             ):
                                 logger.info(
@@ -3308,7 +3366,8 @@ class GatewayKanbanWatchersMixin:
                                 session_id=_session_key,
                                 source=_source,
                                 wake_kind="kanban",
-                                metadata={**wake_meta(sub=kanban_wake_sub(_wake_kinds),
+                                metadata={**({"gateway_session_key": _session_key} if recorded else {}),
+                                          **wake_meta(sub=kanban_wake_sub(_wake_kinds),
                                                       card_id=sub["task_id"]),
                                           _fresh.META_KEY: [_fresh.card_entry(
                                     board_slug, sub["task_id"], _wake_kinds,
@@ -3342,10 +3401,7 @@ class GatewayKanbanWatchersMixin:
                                 sub_fail_counts.pop(sub_key, None)
                             except Exception as _wk_err:
                                 # Put back so the next tick retries it: the event is NOT lost.
-                                await _settle.delivery_failed(
-                                    self, d, f"wake-only delivery failed for {sub['task_id']}", _wk_err,
-                                    noun="wake failures", exc_info=True,
-                                )
+                                await _failed_wake("wake-only delivery failed", _wk_err)
                                 continue
 
                         if _is_push_adapter and send_passive and _alerts_entry is None and _wake_kinds:
@@ -3357,12 +3413,20 @@ class GatewayKanbanWatchersMixin:
                                 await _push_wake()
                             # A wake that keeps failing must show in normal logs: WARNING, with its traceback.
                             except Exception as _wk_err:  # health: allow BLE001 -- must not wedge the tick
+                                if recorded:
+                                    # The passive delivery succeeded. Retry just the debt;
+                                    # do not rewind its line or count against the subscription.
+                                    dead = {i for i, ref in d["held"].items() if ref[2] >= MAX_SEND_FAILURES}
+                                    await finish_wakes(d, "dead", dead)
+                                    d["waiting"] = bool(d["held"]) or d.get("waiting")
+                                await finish_wakes(d, "retry")
                                 logger.warning(
                                     "kanban notifier: wakeup injection failed for %s: %s",
                                     sub["task_id"], _wk_err, exc_info=True,
                                 )
                         # Delivery complete: the batch is settled and not
                         # delivered again.
+                        await finish_wakes(d, "delivered" if _wake_kinds else "dropped")
                         await _settle.settle(self, d)
                         if not _is_push_adapter:
                             # Nothing left to deliver on this path (the wake,
@@ -3373,7 +3437,7 @@ class GatewayKanbanWatchersMixin:
                         # before reaching here). A reopened ``done`` card is
                         # re-subscribed explicitly by its controller; leaving
                         # the row would keep waking the origin session.
-                        if task_terminal:
+                        if task_terminal and not (d.get("waiting") or plan.get("waiting")):
                             await _to_thread_process_service(
                                 self._kanban_unsub, sub, board_slug,
                             )

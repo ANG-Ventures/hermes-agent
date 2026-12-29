@@ -238,17 +238,94 @@ class GatewayAgentCacheMixin:
         """:meth:`_session_model_override` with its endpoint and credentials, resolved now, for a command that
         works from the route in force. Blank ones when they do not resolve; ``{}`` without a choice. Blocking."""
         held = self._held_model_override(session_key)
-        if held is not None:
-            return dict(held)
-        pin = self._pinned_model_choice(session_key)
+        pin = held if held is not None else self._pinned_model_choice(session_key)
         if not pin:
             return {}
+        return dict(self._resolve_model_choice(pin, held) or {**pin, "base_url": "", "api_key": ""})
+
+    def _resolve_model_choice(self, pin: dict, held: Optional[dict]) -> Optional[dict]:
+        """The route of *pin* now, None when it does not resolve. *held*, the copy in memory, is that route,
+        except that one picked on an alias's endpoint follows the alias's config: it keeps what the live
+        catalog gave it only while the endpoint is the same."""
+        if held is not None and not held.get("alias"):
+            return held
         try:
-            resolved = self._reresolve_model_override_credentials(pin)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-        except Exception:
+            resolved = self._reresolve_model_override_credentials(pin)
+        except Exception:  # health: allow BLE001 -- None stops the turn: a pin never falls back to the default
             logger.debug("Pinned model credentials did not resolve", exc_info=True)
-            resolved = None
-        return resolved or {**pin, "base_url": "", "api_key": ""}
+            return None
+        if held and resolved and str(resolved["base_url"]).rstrip("/") == str(held.get("base_url")).rstrip("/"):
+            return {**held, "api_key": resolved["api_key"]}
+        return resolved
+
+    @staticmethod
+    def _reresolve_model_override_credentials(identity: dict) -> Optional[dict]:
+        """Resolve a pinned model choice's api_key + base_url from provider config
+        at each use (P3b/RC-3) — NEVER read from disk.
+
+        ``identity`` is a pin (``PERSISTABLE_MODEL_IDENTITY_KEYS``). Returns a full runtime
+        override dict (with re-resolved api_key/base_url) or None when the provider is
+        no longer configured, resolution yields no usable credential, or the pick's own
+        endpoint cannot be named again. Callers keep the preference persisted and fail
+        the turn closed rather than changing route.
+        """
+        model = (identity or {}).get("model")
+        provider = (identity or {}).get("provider")
+        if not model or not provider:
+            return None
+        alias = identity.get("alias")
+        from gateway.run import _load_gateway_config
+        from hermes_cli.config_providers import get_compatible_custom_providers
+        from hermes_cli.model_registry import slot_resolve
+        from hermes_cli.model_switch import direct_alias_api_key, direct_alias_for, switch_model
+        try:
+            cfg = _load_gateway_config() or {}
+        except Exception:  # health: allow BLE001 -- moved as it was: built-in providers resolve without a config
+            cfg = {}
+        user_provs = cfg.get("providers")
+        try:
+            custom_provs = get_compatible_custom_providers(cfg)
+        except Exception:  # health: allow BLE001 -- moved as it was: a malformed entry leaves the raw list
+            custom_provs = cfg.get("custom_providers")
+        try:
+            result = switch_model(
+                raw_input=alias or model,
+                current_provider=provider,
+                current_model=model,
+                explicit_provider="" if alias else provider,  # an alias names its own provider
+                user_providers=user_provs,
+                custom_providers=custom_provs,
+                # Credential re-resolution only: NO live /v1/models probe.
+                # This runs on the event loop (every /model persist and every
+                # lazy rehydrate); the probe is a sync urllib GET with a 5 s
+                # timeout that blocked Discord for 10 s on 2026-09-24.
+                probe_catalog=False,
+            )
+        except Exception:  # health: allow BLE001 -- any fault stops the turn (None), never runs another route
+            return None
+        if result is None or not getattr(result, "api_key", None):
+            return None
+        if alias and not (
+            # By name: switch_model also finds another alias by its model id.
+            result.alias_endpoint_applied and result.resolved_via_alias == alias and result.target_provider == provider
+            and slot_resolve(result.new_model)[0] == slot_resolve(model)[0]
+        ):
+            return None  # the alias or its endpoint is gone, or it means another model or provider now
+        row = direct_alias_for(alias) if alias else None
+        if row and (row.api_key or row.key_env) and not direct_alias_api_key(row):
+            return None  # its own key is gone: switch_model then sends the provider's key, or none
+        return {
+            "model": model if alias else getattr(result, "new_model", model),
+            "provider": getattr(result, "target_provider", provider),
+            "api_key": result.api_key,
+            "base_url": getattr(result, "base_url", None),
+            "api_mode": getattr(result, "api_mode", identity.get("api_mode")),
+            # Every turn builds its route here, so it carries what the pick itself carried.
+            "owns_credentials": getattr(result, "alias_endpoint_applied", False),
+            "alias": alias or "",
+            "request_overrides": dict(getattr(result, "request_overrides", None) or {}),
+            "capabilities": dict(getattr(result, "runtime_capabilities", None) or {}),
+        }
 
     def _rehydrate_session_model_override(self, session_key: str) -> None:
         """Lazily restore a persisted /model override after a gateway restart: non-secret parts

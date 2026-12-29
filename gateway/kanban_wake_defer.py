@@ -168,7 +168,7 @@ class PendingWakes:
 
     def add(self, *, board: Optional[str], sub: dict, sub_profile: Optional[str], cursor: int,
             kinds: Iterable[str], text: str, reason: str, owner: str, home_sid: Optional[str],
-            session_key: str, event_ts: Any, now: Optional[float] = None) -> dict:
+            session_key: str, event_ts: Any, now: Optional[float] = None, wake_refs=None) -> dict:
         now = time.time() if now is None else now
         key = row_key(board, sub)
         existing = self.rows.get(key)
@@ -197,6 +197,20 @@ class PendingWakes:
             # clock: the owner has been waiting since then.
             "first_seen": float(existing["first_seen"]) if existing else now,
         }
+        if existing and (existing.get("has_legacy_wake") or bool(existing.get("wake_refs")) != bool(wake_refs)):
+            # A mixed batch owes a turn independently of the recorded generations.
+            row["has_legacy_wake"] = True
+        if existing and existing.get("wake_refs") and not wake_refs:
+            # A switch rollback must not orphan the recorded part of this batch.
+            row["wake_refs"] = existing["wake_refs"]
+            row["sub"]["conversation_id"] = existing["sub"]["conversation_id"]
+            if "_wake_key" in existing["sub"]:
+                row["session_key"] = row["sub"]["_wake_key"] = existing["sub"]["_wake_key"]
+        if wake_refs:
+            row["sub"]["conversation_id"] = sub["conversation_id"]
+            if "_wake_key" in sub:
+                row["sub"]["_wake_key"] = session_key
+            row["wake_refs"] = (existing or {}).get("wake_refs", []) + wake_refs
         self.rows[key] = row
         return row
 
@@ -453,7 +467,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
 
     from gateway.config import Platform as _Platform
     from gateway.kanban_watchers_common import _to_thread_process_service, _wake_downgrade_reason
-    from gateway.kanban_watchers_notifier import _adapter_for_subscription
+    from gateway.kanban_watchers_notifier import _adapter_for_subscription, finish_pending
     from gateway.wake import adapter_supports_push, deliver_wake
     from gateway.wake_kind import KANBAN, kanban_wake_sub, wake_meta
     from hermes_cli import kanban_db as kb
@@ -470,6 +484,12 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     for key, row in list(state.rows.items()):
         task_id, platform_str, chat_id = row["task_id"], row["platform"], row["chat_id"]
         try:
+            if row.get("wake_refs") and not await finish_pending(row, "reconcile"):
+                # A stale receipt cancels only the recorded part of a mixed batch.
+                if not row.get("has_legacy_wake"):
+                    state.rows.pop(key, None)
+                    dirty = True
+                    continue
             drop = await asyncio.to_thread(_read_drop_reason, kb, row)
         except Exception as exc:
             logger.warning("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
@@ -477,6 +497,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if drop:
             logger.info("kanban wake deferred dropped for %s on %s/%s: %s",
                         task_id, platform_str, chat_id, drop)
+            await finish_pending(row, "dropped")
             state.rows.pop(key, None)
             dirty = True
             continue
@@ -491,6 +512,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         except ValueError:
             logger.warning("kanban wake deferred dropped for %s on %s/%s: unknown platform",
                            task_id, platform_str, chat_id)
+            await finish_pending(row, "dropped")
             state.rows.pop(key, None)
             dirty = True
             continue
@@ -521,6 +543,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                     adapter, text=text, session_id=row.get("session_key") or "", source=source,
                     wake_kind=KANBAN,
                     metadata={**wake_meta(sub=kanban_wake_sub(row.get("kinds") or ()), card_id=task_id),
+                              **({"gateway_session_key": sub["_wake_key"]} if "_wake_key" in sub else {}),
                               _fresh.META_KEY: [_fresh.card_entry(
                         row.get("board") or None, task_id, row.get("kinds") or (),
                         row.get("event_ts"), text,
@@ -535,6 +558,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             logger.warning("kanban wake deferred-fire failed for %s on %s/%s: %s; kept for retry",
                            task_id, platform_str, chat_id, exc, exc_info=True)
             continue
+        await finish_pending(row, "delivered")
         fired += 1
         logger.info("kanban wake deferred-fire for %s on %s/%s after %dm: %s",
                     task_id, platform_str, chat_id, int(age // 60), why)

@@ -6,9 +6,10 @@ import logging
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Dict, Iterator, List, NamedTuple, Optional
+from agent.tool_guardrails import LoopCapConfig
 from tools.delegate_tool_routing import shown_endpoint
 from utils import base_url_hostname, is_truthy_value, same_base_url_origin
-from hermes_cli.config import resolve_turn_limit
+from hermes_cli.config import load_config_readonly, resolve_turn_limit
 from hermes_cli.fallback_config import is_auto_chain, remodel_chain_for_child, scoped_fallback_chain
 
 logger = logging.getLogger("agent.subagents.spawn")  # log-record parity with the origin module
@@ -121,6 +122,15 @@ def _get_max_concurrent_children() -> int:
             "independently. High values multiply cost linearly.", result,
         )
     return result
+
+def _get_max_subagents_per_turn() -> int:
+    """tool_loop_guardrails.loop_caps.max_subagents, parsed as the turn guard parses it (0 = no cap)."""
+    try:
+        guardrails = load_config_readonly().get("tool_loop_guardrails")
+    except Exception:
+        logger.debug("tool_loop_guardrails config unreadable; using its defaults", exc_info=True)
+        guardrails = None
+    return LoopCapConfig.from_mapping(guardrails.get("loop_caps") if isinstance(guardrails, dict) else None).max_subagents
 
 def _get_independent_completions() -> bool:
     """delegation.independent_completions (bool, default False): split a background call into per-task / per-group
