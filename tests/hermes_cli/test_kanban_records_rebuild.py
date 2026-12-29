@@ -110,6 +110,47 @@ def test_closed_approval_cannot_permit(board):
     assert tuple(c.execute('SELECT verdict,proof,head_sha FROM pr_verdicts').fetchone()) == ('approve', 'rebuilt', None)
 
 
+@pytest.mark.parametrize('mode', ['off', 'shadow'])
+def test_writer_proof_survives_restore(board, tmp_path, monkeypatch, mode):
+    from hermes_cli import kanban_actors as actors
+
+    c, tid = board
+    boards.switch(tmp_path / '.hermes', actors=mode)
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
+    monkeypatch.setattr(actors, '_worker_ancestor', lambda: None)
+    monkeypatch.setattr(actors, '_under_gateway', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'absent')
+    snapshot = tmp_path / 'before'
+    with closing(sqlite3.connect(snapshot)) as dest:
+        c.backup(dest)
+    kb.add_comment(c, tid, 'apollo', 'close-on: merged')
+    kb.add_comment(c, tid, 'apollo', 'close-on: manual: later', unproven_author=True)
+    entries = [e['payload'] for e in kanban_journal.read_entries(None) if e['kind'] == 'comment_body']
+    assert [e.get('actor_proof') for e in entries] == ['gateway', None]
+    target = tmp_path / 'after'
+    assert kanban_journal_replay.replay_into(None, snapshot, target, since=0).comments_restored == 2
+    with closing(sqlite3.connect(target)) as restored:
+        assert restored.execute('SELECT kind,proof FROM close_conditions').fetchall() == [('merge', 'rebuilt')]
+
+
+def test_sendback_journals_operator_proof(board, tmp_path, monkeypatch):
+    from hermes_cli import kanban_actors as actors
+    from tests.hermes_cli import test_kanban_records_reviews as reviews
+
+    c, _ = board
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL_DIR', str(tmp_path / 'journal'))
+    monkeypatch.setenv('HERMES_KANBAN_JOURNAL', '1')
+    monkeypatch.setattr(actors, '_worker_ancestor', lambda: None)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
+    tid = reviews._in_review(c)
+    ok, why = kb.request_changes(c, tid, reason='fix', claimer='default',
+                                 coverage=json.dumps(reviews.LENSES), session_ref=kb.derive_session_ref('s'))
+    assert ok, why
+    entries = [e for e in kanban_journal.read_entries(None) if e['kind'] == 'comment_body' and e['task_id'] == tid]
+    assert entries[-1]['payload']['actor_proof'] == 'token'
+
+
 def test_restore(board, tmp_path, monkeypatch):
     c, tid = board
     snapshot = tmp_path / 'snapshot'
