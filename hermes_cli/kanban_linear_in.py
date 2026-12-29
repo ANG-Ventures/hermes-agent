@@ -339,6 +339,8 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
                            enrollment_id=enr.capture_enrollment_id)
         accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text
+        if merges and "priority" in given:
+            person.agree(conn, task.id, given["priority"])
     report.applied.append((task.id, sorted(changes)))
 
 
