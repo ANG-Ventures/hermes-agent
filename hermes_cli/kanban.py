@@ -5926,6 +5926,7 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
     import sqlite3
     from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_linear_out as lo
     from hermes_cli import kanban_linear_rebuild as klr, kanban_linear_transport as klt, linear_client as lc
+    from hermes_cli import kanban_linear_say as say
 
     counts = {"upgraded": 0, "already": 0, "refused": 0, "uncertain": 0}
     confirmed = {}
@@ -5970,8 +5971,7 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         print("checkpoint: pending: an attribution write is uncertain; re-run --attribution-upgrade")
     elif checkpoint_on:
         try:
-            checkpoint.publish(conn, board, enr, capture, tr, polled)
-            print("checkpoint: confirmed")
+            print(f"checkpoint: confirmed{say.ended_note(checkpoint.publish(conn, board, enr, capture, tr, polled))}")
         except (checkpoint.CheckpointError, OSError, sqlite3.Error) as exc:
             counts["refused"] += 1
             print(f"checkpoint: pending: {exc}")
@@ -6114,7 +6114,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         try:
             witness = checkpoint.publish(conn, board, enr, capture, tr, polled)
             print(f"checkpoint: confirmed generation={witness['generation']}{say.as_of_note(witness.get(checkpoint.AS_OF))}"
-                  f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}; projected records only")
+                  f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}{say.ended_note(witness)}; projected records only")
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     sys.stdout.write(history.report(conn, tr, enr, capture, dry_run=dry_run) + quota_lines)   # last: display only

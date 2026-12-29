@@ -38,6 +38,11 @@ def as_of_note(as_of) -> str:
             + (f" ({', '.join(names[:20])}{', ...' if len(names) > 20 else ''})" if names else ""))
 
 
+def ended_note(witness) -> str:
+    """For the checkpoint line, when another flush began to send while the board was read for it."""
+    return " (ended by a send since: pending until the next sync)" if witness["state"] == "pending" else ""
+
+
 def withheld_texts_note(texts) -> str:
     """`` withheld_texts=N (code=n, ...)`` for a checkpoint line; '' when Linear holds every text."""
     return (f" withheld_texts={len(texts['texts'])} ("

@@ -318,6 +318,12 @@ def _mark_pending(path, obj):
             os.close(directory)
 
 
+def _end(path, obj):
+    """:data:`AS_OF`: pending from now on, under a new serial also when it was pending already: a :func:`publish` that is
+    still reading sees by the serial that what it read may be old."""
+    _changed(path, obj, "pending")
+
+
 # Separate persistent triggers, not a change to the legacy capture wire/SQL.
 # UPDATE OF deliberately leaves heartbeat/run pointers untouched. A raw writer
 # lacks the UDF and SQLite refuses the covered statement at prepare time.
@@ -680,7 +686,7 @@ def invalidate(conn):
     with kb.write_txn(conn), _lock(_path(db)):
         obj = read(_path(db))
         _require(obj is not None and obj["state"] != "retired", "checkpoint enrollment is retired")
-        _mark_pending(_path(db), obj)
+        _end(_path(db), obj)
         return obj[AS_OF]["at"] if AS_OF in obj else None
 
 
@@ -688,7 +694,7 @@ def before_send(conn, tr):
     """Before a flush sends: mark a clean witness pending unless its names are still exactly what is refused. A release
     moves no generation, and a send that then fails changes no guarded row. A witness without names needs no look: it is
     clean only while nothing is unsent. One :data:`AS_OF` a time ends here and only linear-sync's :func:`publish`
-    writes the next: that reads every receipt of the board under the sync lock, and a claim's flush, one of many threads
+    writes the next: that reads every receipt of the board, and a claim's flush, one of many threads
     in the gateway, must cost what its card costs (t_a7f3c5ae). Caller holds the board sync lock."""
     from hermes_cli import kanban_db as kb
 
@@ -697,8 +703,8 @@ def before_send(conn, tr):
     db, _ = _bound(conn)
     with kb.write_txn(conn), _lock(_path(db)):
         obj = read(_path(db))
-        if obj is not None and AS_OF in obj:
-            return _mark_pending(_path(db), obj)
+        if obj is not None and (AS_OF in obj or getattr(tr, "as_of", False) and obj["state"] == "pending"):
+            return _end(_path(db), obj)
         if obj is None or TEXTS not in obj:
             return
         try:
@@ -1092,13 +1098,14 @@ def _owned(conn, board, settings, enrollment):
     obj = _check_owner(path, obj, now.enrollment_id, expected_scope, opened)
     _require(now.revision >= obj["generation"] and obj["state"] != "retired",
              "checkpoint enrollment retired or local generation went backwards")
+    end = _end if settings.get(AS_OF) else _mark_pending
     refused = lo.unrecoverable_cards(conn)
     if refused:   # t_7cf15b0c: a rebuild would refuse this board, also when an older run certified it clean
-        _mark_pending(path, obj)
+        end(path, obj)
         raise CheckpointError("; ".join(f"card {card}: {lo.CARD_ID}" for card in refused))
     held = now.paused or conn.execute("SELECT 1 FROM kanban_linear_out_conflict LIMIT 1").fetchone()
-    if held and AS_OF in obj:   # no local write says so there: Linear may hold another text than at that time
-        _mark_pending(path, obj)
+    if held and settings.get(AS_OF):   # no local write says so there: Linear may hold another text than at that time
+        _end(path, obj)
     _require(not held, UNSETTLED)
     return now, path, obj
 
@@ -1200,21 +1207,24 @@ def _certify_as_of(conn, tr, obj, refused, unsent, at):
 
 
 def _publish_as_of(conn, board, settings, enrollment, tr, at):
-    """:func:`publish` for a board with :data:`AS_OF`. It reads one snapshot and holds neither the write lock nor, while
-    it reads, the witness lock that every local write takes; the board sync lock keeps every send out. With no ``at``
-    (no poll dates what Linear holds) nothing is certified and a clean witness stands."""
-    from hermes_cli import kanban_db as kb
+    """:func:`publish` for a board with :data:`AS_OF`. It takes one snapshot between two flushes, under the board sync
+    lock, and reads the whole board from it without that lock, the write lock or the witness lock: that takes seconds on a
+    big board, and the claims wait for the sync lock (t_40ee483b). A flush that began to send since has ended the witness
+    (:func:`_end`), as it does one that is there already: this one is then returned as pending and not written. With no
+    ``at`` (no poll dates what Linear holds) nothing is certified and a clean witness stands."""
+    from hermes_cli import kanban_db as kb, kanban_linear_out as lo
     from hermes_cli.kanban_linear_rebuild import unconfirmed
 
     db, _ = _bound(conn)
     kb._assert_not_delegated_child_mutation(str(db))
-    conn.execute("BEGIN")
     try:
-        with _lock(_path(db)):
-            now, path, obj = _owned(conn, board, settings, enrollment)
-            if obj["version"] != FORMAT:
-                _mark_pending(path, obj)
-                raise CheckpointError(LEGACY_FORMAT)
+        with lo.board_sync_lock(conn):
+            conn.execute("BEGIN")
+            with _lock(_path(db)):
+                now, path, obj = _owned(conn, board, settings, enrollment)
+                if obj["version"] != FORMAT:
+                    _end(path, obj)
+                    raise CheckpointError(LEGACY_FORMAT)
         _require(at is not None, UNPOLLED)
         unsent = {} if settings.get(TEXTS) else unconfirmed(conn, draining=True)
         refused = _refused_texts(conn, tr, unsent) if settings.get(TEXTS) else None
@@ -1222,12 +1232,18 @@ def _publish_as_of(conn, board, settings, enrollment, tr, at):
             new = _certify_as_of(conn, tr, {**obj, "generation": now.revision}, refused, unsent, at)
         except CheckpointError:
             with _lock(path):
-                _mark_pending(path, read(path))
+                last = read(path)
+                if last["state"] != "retired":   # unenrolled since: that stays
+                    _end(path, last)
             raise
     finally:
-        conn.execute("ROLLBACK")
-    with _lock(path):   # local writes may have marked it pending or renumbered its device since; nothing else can
-        return _changed(path, {**new, "file": read(path)["file"]}, "clean")
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    with _lock(path):
+        last = read(path)
+        if last["serial"] != obj["serial"]:
+            return {**new, "state": "pending"}
+        return _changed(path, new, "clean")
 
 
 def _certify(path, conn, tr, obj, excluded, refused):
@@ -1245,7 +1261,7 @@ def publish(conn, board, settings, enrollment, tr, at=None):
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 
     if settings.get(AS_OF):
-        with lo.board_sync_lock(conn), lo.sr.one_store_reading():
+        with lo.sr.one_store_reading():
             return _publish_as_of(conn, board, settings, enrollment, tr, at)
     with lo.board_sync_lock(conn), lo.sr.one_store_reading(), kb.write_txn(conn):
         db, _ = _bound(conn)
