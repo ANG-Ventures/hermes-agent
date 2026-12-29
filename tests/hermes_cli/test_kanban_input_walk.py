@@ -254,6 +254,11 @@ def _asked(verb: str, card: str, tmp_path: Path) -> Iterator[tuple[list, object,
                 yield [*base, *extra, other, "{}", option, token], SILENT, "are the same input; pass one"
         if option != "--body-file":
             yield [*base, "--body-file", "-", option, "-"], SILENT, "both name stdin"
+            # refused by the other input: before stdin is waited for
+            beside = [*base, *extra[2:], "--body-file", "-", option]        # `extra` without its --body
+            yield [*beside, file(tmp_path / "missing")], SILENT, "No such file or directory"
+            yield [*beside, file(empty)], SILENT, "is not valid JSON"
+            yield [*beside, file(tmp_path / "good")], "text", "piped" if verb == "request-changes" else ""
     if verb == "request-changes":
         for option in ("--json", "--coverage"):
             for token in ("-", f"@{pipe}"):

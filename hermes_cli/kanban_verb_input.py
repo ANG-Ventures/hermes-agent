@@ -226,6 +226,8 @@ def resolve_text(args, verb: str) -> tuple[Optional[str], Optional[str]]:
     refused here drops the ``--json`` it would read, so that nothing is opened or waited for to say so.
     """
     refusal = input_refusal(args, verb)
+    if not refusal and getattr(args, "body_file", None) == "-":
+        refusal = _json_before_stdin(args)
     text, error = (None, refusal) if refusal else _read_text(args, verb)
     if verb == "request-changes" and not error and not text:
         error = REASON_MISSING
@@ -233,6 +235,21 @@ def resolve_text(args, verb: str) -> tuple[Optional[str], Optional[str]]:
     if (refusal and names_source(json_input)) or (error and json_input in STDIN_TOKENS):
         args.json_input = None
     return text, error
+
+
+def _json_before_stdin(args) -> Optional[str]:
+    """Why the ``--json`` or ``--coverage`` beside a text from stdin is refused, or None: asked before that stdin is
+    waited for. What it holds stays in ``args`` as inline ``--json``, for a pipe can be read once."""
+    for dest, flag in (("json_input", "--json"), ("coverage", "--coverage")):
+        value = getattr(args, dest, None)
+        if value is None or (dest == "coverage" and not names_source(value)):    # inline --coverage is the record itself
+            continue
+        obj, error = resolve_json(value, flag)
+        setattr(args, dest, None)
+        if error:
+            return error
+        args.json_input = json.dumps(obj)
+    return None
 
 
 def _read_text(args, verb: str) -> tuple[Optional[str], Optional[str]]:
