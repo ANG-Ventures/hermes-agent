@@ -1040,18 +1040,8 @@ class GatewayStartupMixin:
         start_loop_liveness_guards(self, loop)
 
     def _stop_loop_liveness_guards(self) -> None:
-        """Disarm lifetime liveness guards before shutdown can load the loop — including the
-        heartbeat writer, which would otherwise make a draining gateway look healthy to probes."""
-        for attr, method, what in (
-            ("_loop_liveness_watchdog", "stop", "stop gateway loop liveness watchdog"),
-            ("_loop_floor_timer_handle", "cancel", "cancel gateway loop floor timer"),
-            ("_loop_heartbeat_task", "cancel", "cancel gateway loop heartbeat task"),
-        ):
-            guard = getattr(self, attr, None)
-            setattr(self, attr, None)
-            if guard is not None:
-                with _log_suppressed(logging.DEBUG, "Failed to %s", what, exc_info=True):
-                    getattr(guard, method)()
+        from gateway.run_startup_liveness import stop_loop_liveness_guards
+        stop_loop_liveness_guards(self)
 
     async def _consume_clean_shutdown_marker(self, marker_path) -> int:
         """Discard orphan turn markers before consuming a clean-exit receipt. Raises (fail closed):
