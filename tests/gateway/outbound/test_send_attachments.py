@@ -46,9 +46,16 @@ def test_a_relative_tag_becomes_a_deliverable_absolute_one(folder, tag, name):
 
 
 @pytest.mark.parametrize("tag", ["MEDIA:https://example.com/a.png", "MEDIA:/nowhere/run.log", "MEDIA:gone.pdf",
-                                 "MEDIA:my gone file.pdf", 'MEDIA: "my gone file.pdf"'])
+                                 "MEDIA:my gone file.pdf", 'MEDIA: "my gone file.pdf"',
+                                 "MEDIA: https://example.com/download", 'MEDIA: "https://example.com/download"'])
 def test_a_tag_left_in_the_text_is_reported(tag):
     assert len(unsent_media_tags(f"see {tag}")) == 1
+
+
+def test_a_spaced_name_with_an_extension_inside_is_not_taken_for_prose(folder):
+    (folder / "my draft.pdf final.pdf").write_bytes(b"x")
+    assert bind_relative_media_tags("see MEDIA: my draft.pdf final.pdf", str(folder)) \
+        == f"see MEDIA: {folder}/my draft.pdf final.pdf"
 
 
 def _tool_send(target, message, *, send_result=None, **args):

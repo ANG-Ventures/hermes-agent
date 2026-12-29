@@ -50,6 +50,7 @@ def _send(rig, *argv):
     (["Your report MEDIA:missing.pdf"], "missing.pdf"),
     (["Your report MEDIA:/nowhere/missing.pdf"], "missing.pdf"),
     (["Your report MEDIA:/nowhere/run.log"], "run.log"),
+    (["Your report MEDIA: https://example.com/download"], "example.com/download"),
     (["Both MEDIA:./report.pdf MEDIA:./missing.pdf"], "missing.pdf"),
 ])
 def test_an_attachment_that_cannot_be_sent_fails_and_sends_nothing(rig, argv, named) -> None:

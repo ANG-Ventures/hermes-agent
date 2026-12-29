@@ -18,6 +18,7 @@ _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
 _DOT_PATH_RE = re.compile(r"\.\.?[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _KNOWN_FILE_RE = re.compile(rf"(?:(?!MEDIA:)[^`\"])+?\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
+_KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
 
 # How the bundled senders word an attachment they did not deliver beside text that they did.
@@ -33,12 +34,13 @@ def _names_file(match: re.Match, base_dir: str) -> bool:
     absolute, has_ext = _ABSOLUTE_RE.match(token) is not None, _ANY_EXT_RE.search(name) is not None
     if _DOT_PATH_RE.match(token) or _KNOWN_FILE_RE.fullmatch(name):
         return True
-    known = _KNOWN_FILE_RE.match(line)
-    if match["gap"]:  # "MEDIA: /mnt/media 92%" is a label
-        on_disk = (os.path.join(base_dir, _normalize_media_tag_path(text)) for text in (name, known and known[0]) if text)
-        return absolute and has_ext or any(map(os.path.isfile, on_disk))
-    return bool(absolute or has_ext or match["quote"] or _URL_RE.match(token)
-                or known or os.path.isfile(os.path.join(base_dir, name)))
+    url = _URL_RE.match(token)
+    if match["gap"]:  # "MEDIA: /mnt/media 92%" and "MEDIA: https://example.com is down" are labels
+        names = (name, *(line[:end.end()] for end in _KNOWN_EXT_RE.finditer(line)))
+        return (absolute and has_ext or url is not None and not match["rest"].strip(" \t`\"'")
+                or any(os.path.isfile(os.path.join(base_dir, _normalize_media_tag_path(text))) for text in names))
+    return bool(absolute or has_ext or match["quote"] or url or _KNOWN_FILE_RE.match(line)
+                or os.path.isfile(os.path.join(base_dir, name)))
 
 
 def _requested(text: str, base_dir: str) -> list[re.Match]:
