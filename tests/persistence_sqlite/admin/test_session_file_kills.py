@@ -42,6 +42,7 @@ getattr(admin, verb + "_session")(session_id, on_step=step)
 
 def _store(name: str, session_ids: list[str]):
     home = profile_home(name)
+    (home / "config.yaml").write_text("persistence:\n  provider: sqlite-sessions\n", encoding="utf-8")  # a heat asks it
     scope = persistence_assembly.profile_scope(home=home)
     with persistence_assembly.open_persistence(scope) as store:
         for session_id in session_ids:

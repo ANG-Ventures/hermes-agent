@@ -31,6 +31,7 @@ async def test_a_delete_through_the_gateway_moves_the_file_a_fold_left_to_the_tr
         with _profile_runtime_scope(home, {}):
             ref = create_local_session(authority, actor, {'request_id': 'r', 'source': 'gui',
                                                           'cwd': str(tmp_path), 'model': 'frozen', 'toolsets': []})
+            (home / 'config.yaml').write_text('persistence:\n  provider: sqlite-sessions\n', encoding='utf-8')  # a heat asks it
             door = open_profile_repair(authority.persistence.scope, read_only=False)
             door.prepare_session_files()
             assert door.heat_session(ref.session_id).status == 'heated'

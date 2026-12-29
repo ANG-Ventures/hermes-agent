@@ -165,6 +165,8 @@ def _ledgered_session_ids(holder: StoreHolder) -> set[str]:
 class SQLiteProfileRepairAdmin(AdminFile):
     """Per-store crossed-profile identity: find, relabel, sever, move, and settle routing/topic rows."""
 
+    session_provider: Optional[Callable[[], str]] = None
+
     def _absent(self) -> bool:
         """A read-only handle on a file that does not exist: reads answer empty, nothing is opened."""
         return self.read_only and not self.db_path.exists()
@@ -413,7 +415,8 @@ class SQLiteProfileRepairAdmin(AdminFile):
 
     def heat_session(self, session_id: str, *, source: Optional[str] = None,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
-        return session_move.heat(self, session_id, source=source, on_step=on_step or (lambda step: None))
+        return session_move.heat(self, session_id, source=source, on_step=on_step or (lambda step: None),
+                                 provider=self.session_provider)
 
     def fold_session(self, session_id: str, *, offline: bool = False,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
@@ -434,8 +437,8 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def purge_session_files(self, *, dry_run: bool = False) -> list[dict[str, Any]]:
         return [] if self._absent() else session_move.purge(self, dry_run=dry_run)
 
-    def session_files_in_the_way(self) -> list[str]:
-        return session_move.in_the_way(self)
+    def leave_session_files(self, switch: Callable[[], None], *, accept_set_aside: bool = False) -> dict[str, list[str]]:
+        return session_move.leave(self, switch, accept_set_aside=accept_set_aside)
 
     def remove_session_files(self, session_ids: Iterable[str]) -> int:
         return 0 if self._absent() else session_move.trash_removed(self, session_ids)

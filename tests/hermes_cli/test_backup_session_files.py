@@ -1,11 +1,10 @@
 """A backup, a quick snapshot, an import, a snapshot restore and the update's ``state.db`` guard do not handle
-session files (card t_7a997dfd, round 6): on a home where ``state.db`` is not the whole home each refuses before
-it touches anything and names ``hermes sessions fold --all``; on a home that never had a session file each runs
-as before, and ``state.db`` is not opened for the check."""
+session files (card t_7a997dfd, round 7): each refuses, before it touches anything, on a profile whose config says
+``persistence.provider: sqlite-sessions`` and names ``hermes sessions leave``; on any other profile each runs as
+before and nothing of the home is looked at for the check."""
 from __future__ import annotations
 
 import os
-import shutil
 import sqlite3
 import types
 from contextlib import closing
@@ -16,21 +15,29 @@ import pytest
 import persistence_assembly
 from hermes_cli import backup, update_cmd_maint
 from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot
-from hermes_cli.session_file_gate import session_files_refusal
+from hermes_cli.config_store import ConfigStore
+from hermes_cli.session_file_gate import profile_homes, session_files_refusal
 from persistence.sqlite.admin import session_file
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home
 
 INSERT = "INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES ('one', 'user', ?, 9.0, ?)"
-WAY_OUT = "Run `hermes sessions fold --all` for that home, then try again."
+WAY_OUT = "`hermes sessions fold --all`, `hermes sessions purge`, then `hermes sessions leave`"
+ON, OFF = "persistence:\n  provider: sqlite-sessions\n", "persistence:\n  provider: sqlite\n"
+
+
+def _provider(home, text: str) -> None:
+    (home / "config.yaml").write_text(text, encoding="utf-8")
+    ConfigStore.clear_all_caches()
+
 
 
 @pytest.fixture
 def home(monkeypatch):
     """A prepared profile under ``sqlite-sessions`` holding session ``one`` with one message, closed."""
     home = profile_home("snapshots")
-    (home / "config.yaml").write_text("persistence:\n  provider: sqlite-sessions\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
+    _provider(home, ON)
     monkeypatch.setattr(backup, "_revive_gateway_after_import", lambda root: None)
     store, door = _opened(home)
     seed_session(store, "one", "telegram")
@@ -60,26 +67,14 @@ def _texts(path) -> list[str]:
         return [row[0] for row in conn.execute("SELECT content FROM messages WHERE session_id = 'one' ORDER BY id")]
 
 
-def _copy_of_state(home, name: str) -> Path:
-    copy = home.parent / name
-    with closing(sqlite3.connect(home / "state.db")) as source, closing(sqlite3.connect(copy)) as target:
-        source.backup(target)
-    return copy
-
-
-def _put_back(home, copy: Path) -> None:
-    persistence_assembly.close_all_stores()
-    for side in ("-wal", "-shm"):
-        Path(f"{home / 'state.db'}{side}").unlink(missing_ok=True)
-    shutil.copy(copy, home / "state.db")
-
-
 class _Taken:
-    """The snapshot and the archive that were taken of a home while it had no session file."""
+    """The snapshot and the archive that were taken of a home while its profile was on the default provider."""
 
     def __init__(self, home: Path) -> None:
+        _provider(home, OFF)
         self.snapshot = create_quick_snapshot(hermes_home=home)
         self.archive = backup._write_full_zip_backup(home.parent / "before.zip", home)
+        _provider(home, ON)
         assert self.snapshot and self.archive and self.archive.is_file()
 
 
@@ -133,29 +128,56 @@ def _everything(home) -> dict[str, bytes]:
 
 
 @pytest.mark.parametrize("command", sorted(COMMANDS))
-def test_each_command_refuses_a_home_with_a_session_in_its_file_and_changes_nothing(home, command, capsys, caplog):
-    """Ruling 1: none of them handles session files, so each refuses with the one message before it touches
-    anything."""
+def test_each_command_refuses_a_profile_on_sqlite_sessions_and_changes_nothing(home, command, capsys, caplog):
+    """Ruling 1 (round 7): the profile's config decides. None of them handles session files, so each refuses with
+    the one message before it touches anything."""
     taken = _Taken(home)
     _heated(home, "in the file")
     before = _everything(home)
     capsys.readouterr()
     COMMANDS[command](home, taken)
-    said = capsys.readouterr().out + "".join(record.getMessage() for record in caplog.records)
-    assert WAY_OUT in said and "1 session(s) are in a file of their own: one" in said
+    said = " ".join((capsys.readouterr().out + "".join(record.getMessage() for record in caplog.records)).split())
+    assert WAY_OUT in said and "`persistence.provider: sqlite-sessions`" in said
     persistence_assembly.close_all_stores()
     assert _everything(home) == before
     assert _texts(home / "state.db") == ["before the heat"]
     assert _texts(session_file.path_for(home, "one")) == ["before the heat", "in the file"]
 
 
-def test_after_the_fold_each_command_runs_again(home, capsys):
-    """The message's way out is the whole way out: the file a fold leaves in its shard is not in the way."""
-    _heated(home, "in the file")
-    assert _opened(home)[1].fold_session("one").status == "folded"
-    persistence_assembly.close_all_stores()
-    assert session_file.path_for(home, "one").is_file() and session_files_refusal([home]) is None
+def test_a_refused_snapshot_says_that_an_update_goes_on_without_one(home, capsys):
+    assert create_quick_snapshot(hermes_home=home) is None
+    assert "No snapshot or backup of this profile was made" in capsys.readouterr().out
+
+
+def test_snapshot_restore_in_the_chat_shows_the_refusal(home, capsys):
+    """Reader 4, F6: it said "was not fully restored; some files were refused (see logs)", with nothing touched."""
+    from hermes_cli import cli_snapshot
+
     taken = _Taken(home)
+    capsys.readouterr()
+    cli_snapshot.restore_snapshot_command(types.SimpleNamespace(_session_db=None), ["/snapshot", "restore", taken.snapshot])
+    said = capsys.readouterr().out
+    assert WAY_OUT in said and "not fully restored" not in said
+
+
+def test_no_file_decides_it_a_profile_on_sqlite_sessions_with_no_session_file_is_refused(home):
+    """Ruling 1: "No scan decides it". Nothing was heated here."""
+    assert WAY_OUT in session_files_refusal([home])
+    _provider(home, OFF)
+    assert session_files_refusal([home]) is None
+
+
+def test_after_fold_and_leave_each_command_runs_again(home, capsys):
+    """The message's way out is the whole way out."""
+    _heated(home, "in the file")
+    door = _opened(home)[1]
+    assert door.fold_session("one").status == "folded"
+    assert door.leave_session_files(lambda: _provider(home, OFF)) == {
+        "in_the_way": [], "set_aside": [str(session_file.path_for(home, "one"))]}
+    persistence_assembly.close_all_stores()
+    assert not session_file.path_for(home, "one").exists() and session_files_refusal([home]) is None
+    taken = _Taken(home)
+    _provider(home, OFF)
     assert backup.run_backup(types.SimpleNamespace(output=str(home.parent / "full.zip"))) is True
     assert restore_quick_snapshot(taken.snapshot, hermes_home=home) is True
     assert backup.run_import(types.SimpleNamespace(zipfile=str(taken.archive), force=True, keep_host=False)) is None
@@ -163,64 +185,38 @@ def test_after_the_fold_each_command_runs_again(home, capsys):
     assert _texts(home / "state.db") == ["before the heat", "in the file"]
 
 
-def test_a_file_that_holds_a_turn_state_db_lacks_is_in_the_way_in_its_shard_and_set_aside(home):
-    """Ruling 1, "set aside": not only a session the registry names. A ``state.db`` put back from before the heat
-    names no file, and the file holds every turn since; the same file moved to the trash holds them still."""
-    before = _copy_of_state(home, "state.before")
-    _heated(home, "since the heat")
-    _put_back(home, before)
-    path = session_file.path_for(home, "one")
-    refusal = session_files_refusal([home])
-    assert refusal and str(path) in refusal and "1 message(s) of session one" in refusal and WAY_OUT in refusal
-    aside = _opened(home)[1].set_session_file_aside("one")
-    persistence_assembly.close_all_stores()
-    refusal = session_files_refusal([home])
-    assert refusal and str(aside) in refusal and "1 message(s) of session one" in refusal
-    assert create_quick_snapshot(hermes_home=home) is None
-    aside.unlink()  # by hand: the one way such a file goes
-    assert session_files_refusal([home]) is None
-
-
-def test_a_home_whose_provider_was_set_back_with_a_session_still_in_its_file_is_refused_too(home):
+@pytest.mark.parametrize("config", ["model: x\n", "persistence:\n  provider: no-such-provider\n", ": not yaml: [\n"])
+def test_a_profile_not_on_sqlite_sessions_runs_whatever_its_home_holds_and_nothing_is_read_for_the_check(
+        home, config, monkeypatch):
+    """Ruling 2: main's code, no added check. A session still in its file (the provider set back by hand), a
+    config that names no known provider or cannot be parsed: none refuses, and neither ``state.db`` nor
+    ``sessions/`` is opened to decide it."""
     _heated(home, "in the file")
-    (home / "config.yaml").write_text("model: x\n", encoding="utf-8")
-    assert create_quick_snapshot(hermes_home=home) is None
-    (home / "config.yaml").write_text("persistence:\n  provider: no-such-provider\n", encoding="utf-8")
-    assert WAY_OUT in session_files_refusal([home])
-
-
-def test_a_state_db_that_cannot_be_read_shows_no_session_file_to_be_a_copy(home):
-    """The update guard runs on a damaged ``state.db``: it does not put an older one in its place while a session
-    file is there, whatever that ``state.db`` would have said of it."""
-    taken = _Taken(home)
-    _heated(home, "in the file")
-    with open(home / "state.db", "r+b") as raw:
-        raw.write(b"\0" * 100)
-    damaged = (home / "state.db").read_bytes()
-    _guard(home, taken)
-    assert (home / "state.db").read_bytes() == damaged
-    assert "state.db cannot be read" in session_files_refusal([home])
-
-
-def test_a_home_that_never_had_a_session_file_is_not_opened_for_the_check(monkeypatch):
-    """Ruling 2: on such a home the check looks at the names under ``sessions/`` and nothing else. A read of
-    ``state.db`` would leave a ``-wal`` and a ``-shm`` beside it. Another program's database at a session's place
-    there is not a session file, and a snapshot takes it as before."""
-    home = profile_home("plain")
-    (home / "config.yaml").write_text("model: x\n", encoding="utf-8")
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home)) as store:
-        seed_session(store, "one", "telegram")
-    persistence_assembly.close_all_stores()
-    other = home / "sessions" / "ab" / "x.db"
-    other.parent.mkdir(parents=True)
-    with closing(sqlite3.connect(other)) as conn:
-        conn.execute("CREATE TABLE messages (id INTEGER PRIMARY KEY, content TEXT)")
-        conn.execute("INSERT INTO messages (content) VALUES ('not ours')")
-        conn.commit()
+    _provider(home, config)
     for side in ("-wal", "-shm"):
         Path(f"{home / 'state.db'}{side}").unlink(missing_ok=True)
-    names = sorted(os.listdir(home))
-    assert session_files_refusal([home]) is None and sorted(os.listdir(home)) == names
-    snapshot = create_quick_snapshot(hermes_home=home)
-    assert snapshot and (home / "state-snapshots" / snapshot / "sessions" / "ab" / "x.db").is_file()
+    def names() -> list[str]:
+        return sorted(path.relative_to(home).as_posix() for path in home.rglob("*"))
+
+    before = names()
+    monkeypatch.setattr(persistence_assembly, "open_profile_repair", None)
+    monkeypatch.setattr(persistence_assembly, "open_store_admin", None)
+    assert session_files_refusal([home]) is None
+    assert names() == before
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads a directory of mode 000")
+def test_a_profile_folder_that_cannot_be_read_is_not_taken_for_one_with_session_files(home):
+    """Reader 4, F5: one profile owned by another account stopped the backup of the whole install."""
+    _provider(home, OFF)
+    locked = home / "profiles" / "other"
+    locked.mkdir(parents=True)
+    os.chmod(locked, 0)
+    try:
+        assert profile_homes(home) == [home, locked] and session_files_refusal(profile_homes(home)) is None
+        os.chmod(home / "profiles", 0)
+        assert profile_homes(home) == [home]
+    finally:
+        os.chmod(home / "profiles", 0o700)
+        os.chmod(locked, 0o700)

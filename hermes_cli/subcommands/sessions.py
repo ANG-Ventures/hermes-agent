@@ -70,8 +70,9 @@ def _add_session_files(sessions_subparsers) -> None:
         "fold", help="Check a session's own file back into state.db",
         description="Apply the file's rows to state.db by id, 500 message rows a transaction, compare the two, then "
             "record the session as held by state.db again. A file being written is reported busy and left alone. "
-            "--all goes on past a session that fails and exits 1. Run `fold --all` before setting the provider back "
-            "to sqlite and before rolling back to a release without session files." + back)
+            "--all goes on past a session that fails and exits 1. Run `fold --all`, then `hermes sessions leave` "
+            "(it sets the provider back to sqlite), before rolling back to a release without session files. It "
+            "needs the gateway stopped." + back)
     fold.add_argument("session_id", nargs="?", default=None, help="Session to check back in")
     _flag(fold, "--all", help="Check in every session that has a file")
     _flag(fold, "--offline", help="For a home whose processes are stopped: do not mark each file; refused while "
@@ -91,8 +92,8 @@ def _add_session_files(sessions_subparsers) -> None:
         "status", help="Session files: how many sessions are in one, and what is set aside and never deleted",
         description="Print the number of sessions in a file of their own, the count and size of the files set aside "
             "in sessions/.trash, of the files kept in their shards and of the staging files killed heats left, and "
-            "whether a backup, an import, a snapshot and a restore run on this home (they refuse while state.db "
-            "is not the whole home) with each reason. Nothing deletes these files on its own." + any_provider)
+            "whether a backup, an import, a snapshot and a restore run on this profile (they refuse while its "
+            "persistence.provider is sqlite-sessions). Nothing deletes these files on its own." + any_provider)
     purge = sessions_subparsers.add_parser(
         "purge", help="List the session files set aside in sessions/.trash and delete those held elsewhere",
         description="List each file set aside in sessions/.trash with its size and why it is there, and delete "
@@ -101,6 +102,18 @@ def _add_session_files(sessions_subparsers) -> None:
             "the only thing that deletes a session file that holds messages. It needs the gateway stopped (it "
             "holds the reservation an import holds); --dry-run does not." + any_provider)
     _flag(purge, "--dry-run", help="Delete nothing: print what would be deleted and what would be kept")
+    leave = sessions_subparsers.add_parser(
+        "leave", help="Set persistence.provider back to sqlite, only when no session is left in a file of its own",
+        description="The one way back from sqlite-sessions, on which a backup, an import, a snapshot and a restore "
+            "refuse. Under state.db's write lock it checks that state.db names no session in a file and that no "
+            "file at a session's place holds a message state.db lacks, sets aside in sessions/.trash what folds "
+            "and killed heats left, and only then writes persistence.provider: sqlite to this profile's "
+            "config.yaml. Otherwise it changes nothing and names each session or file in the way. Run `hermes "
+            "sessions fold --all` first. A file set aside in sessions/.trash that holds messages nothing else "
+            "holds is in the way too, unless its fold had finished, its session was deleted or it was released. "
+            "It needs the gateway stopped." + any_provider)
+    _flag(leave, "--accept-set-aside", help="Leave with files in sessions/.trash that hold messages state.db "
+                                            "lacks: they stay there, and nothing brings them home")
 
 
 def _add_browse(sessions_subparsers) -> None:

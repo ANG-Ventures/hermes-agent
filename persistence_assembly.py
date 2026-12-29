@@ -40,10 +40,10 @@ __all__ = [
     "open_profile_repair",
     "open_store_admin",
     "persistence_provider",
+    "persistence_provider_now",
     "production_state_roots",
     "profile_scope",
     "session_file_settings",
-    "session_files_in_the_way",
     "state_guard_bypass",
     "storage_health",
     "store_exists",
@@ -253,6 +253,21 @@ def persistence_provider(scope: ProfileScope) -> str:
     return _provider_for_home(scope.profile_dir)
 
 
+def persistence_provider_now(home: Path) -> str:
+    """The ``persistence.provider`` that ``home/config.yaml`` itself names at this moment, parsed again whenever
+    the file changed and nothing else read or written; ``sqlite`` when the file, the key or a readable mapping is
+    absent. For what is decided on the file alone: a heat, under the store's write lock; ``hermes sessions
+    leave``, which writes the key there; and the commands that refuse on ``sqlite-sessions``
+    (``hermes_cli.session_file_gate``), which must not load the process's config to ask."""
+    from utils import load_yaml_file_readonly
+
+    try:
+        section = load_yaml_file_readonly(Path(home) / "config.yaml").get("persistence")
+    except Exception:  # health: allow BLE001 -- absent, unreadable or not a mapping: no provider is named
+        return "sqlite"
+    return str(isinstance(section, dict) and section.get("provider") or "sqlite")
+
+
 def _provider_for_home(home: Path) -> str:
     """The configured ``persistence.provider`` for ``home``. An absent section or file means ``sqlite``."""
     section = _persistence_section(home)
@@ -433,18 +448,12 @@ def open_store_admin(target: ProfileScope | Path, *, read_only: bool = True,
 def open_profile_repair(scope: ProfileScope, *, read_only: bool) -> ProfileRepairAdmin | AdminUnsupported:
     """The crossed-profile repair handle bound to ``scope``'s store; ``AdminUnsupported`` when the configured backend
     has no physical admin capability."""
-    return _admin_door(_provider_for_home(scope.profile_dir), {scope.hermes_home_key: _state_db(scope)}, read_only,
-                       lambda backend: backend.open_profile_repair(scope, read_only=read_only))
-
-
-def session_files_in_the_way(home: Path) -> list[str]:
-    """Why ``state.db`` is not the whole of the profile home ``home``, one line each
-    (``ProfileRepairAdmin.session_files_in_the_way``); empty on a home that never had a session file. Reads no
-    configuration: a session file is SQLite's whatever provider the home names now, and a home whose provider was
-    set back with sessions still in files has them all the same."""
-    scope = profile_scope(home=home)
-    return _admin_door("sqlite", {scope.hermes_home_key: _state_db(scope)}, True,
-                       lambda backend: backend.open_profile_repair(scope, read_only=True)).session_files_in_the_way()
+    admin = _admin_door(_provider_for_home(scope.profile_dir), {scope.hermes_home_key: _state_db(scope)}, read_only,
+                        lambda backend: backend.open_profile_repair(scope, read_only=read_only))
+    if not isinstance(admin, AdminUnsupported):
+        # A heat asks this under the store's write lock: no session goes to a file on a profile that left the provider.
+        admin.session_provider = lambda: persistence_provider_now(scope.profile_dir)
+    return admin
 
 
 def store_home_key(store: Any) -> Optional[str]:

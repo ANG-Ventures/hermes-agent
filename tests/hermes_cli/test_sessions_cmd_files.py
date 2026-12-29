@@ -29,7 +29,8 @@ def home(monkeypatch):
 
 
 def _run(capsys, action, **kwargs) -> tuple[int, list[str]]:
-    defaults = {"session_id": None, "all": False, "offline": False, "accept_loss": False, "discard_file": False}
+    defaults = {"session_id": None, "all": False, "offline": False, "accept_loss": False, "discard_file": False,
+                "accept_set_aside": False}
     code = cmd_sessions(argparse.Namespace(sessions_action=action, **{**defaults, **kwargs}))
     persistence_assembly.close_all_stores()
     return code, capsys.readouterr().out.strip().splitlines()
@@ -168,7 +169,6 @@ def test_a_fold_of_a_damaged_file_says_the_file_was_set_aside_and_the_store_hold
     next((home / "sessions").glob("??/a.db")).write_bytes(b"not a database, and long enough to be read as a header" * 4)
     code, out = _run(capsys, "fold", all=True)
     assert code == 1 and [line.split("\t")[0] for line in out[:2]] == ["a", "b"]
-    assert "still keep a backup" in out[2] and ".damaged: it cannot be read as a session's file" in out[3]
     assert "damaged" in out[0] and "sessions/.trash" in out[0] and "state.db holds the session again" in out[0]
     assert "refused" not in out[0] and out[1].split("\t")[::3] == ["b", "folded"]
     assert _states(home) == {"a": None, "b": None, "c": None} and _files(home) == ["b.db"]  # b's goes at the sweep
@@ -208,7 +208,6 @@ def test_fold_all_goes_on_past_a_session_whose_file_fails_with_a_raw_sqlite_erro
         for side in path.parent.glob("b.db*"):  # SQLite gave the sidecars it made the file's mode
             os.chmod(side, 0o600)
     assert code == 1 and [line.split("\t")[0] for line in out[:3]] == ["a", "b", "c"] and "refused" in out[1]
-    assert "1 session(s) are in a file of their own: b" in out[4]
     assert _states(home) == {"a": None, "b": "file", "c": None}
     assert _run(capsys, "fold", all=True)[0] == 0 and _states(home)["b"] is None
 
@@ -270,30 +269,142 @@ def _released(home, capsys, session_id: str, *, turn: str | None = None) -> None
     assert _run(capsys, "release", session_id=session_id, discard_file=True, accept_loss=True)[0] == 0
 
 
-def test_fold_all_says_which_file_still_keeps_a_backup_from_running_and_why(home, capsys):
-    """Ruling 1: a backup refuses and names ``fold --all``; when that cannot clear the way it says what is left."""
-    _released(home, capsys, "a", turn="only in the file")
-    assert _run(capsys, "heat", session_id="b")[0] == 0
-    code, lines = _run(capsys, "fold", all=True)
+def _provider(home) -> str:
+    return (home / "config.yaml").read_text(encoding="utf-8")
+
+
+def test_leave_sets_the_provider_back_only_when_no_session_is_in_a_file_and_a_heat_is_then_refused(home, capsys):
+    """Ruling 3 (round 7): the switch back is the one gate."""
+    _run(capsys, "prepare")
+    assert _run(capsys, "heat", session_id="a")[0] == 0
+    code, lines = _run(capsys, "leave")
+    assert code == 1 and "was not changed (it is sqlite-sessions)" in lines[0]
+    assert "1 session(s) are in a file of their own (a): run `hermes sessions fold --all`" in lines[1]
+    assert "sqlite-sessions" in _provider(home) and _files(home) == ["a.db"]
+    assert _run(capsys, "status")[1][-1].startswith("persistence.provider: sqlite-sessions. Backup, import, snapshot "
+                                                    "and restore REFUSE")
+    assert _run(capsys, "fold", all=True)[0] == 0
+    code, lines = _run(capsys, "leave")
+    assert code == 0 and lines[0].startswith("set aside in sessions/.trash:") and lines[1].startswith("✓")
+    assert "provider: sqlite\n" in _provider(home) and _files(home) == [] and len(_trash(home)) == 1
+    assert _run(capsys, "status")[1][-1] == ("persistence.provider: sqlite. Backup, import, snapshot and restore run "
+                                             "on this profile")
+    code, lines = _run(capsys, "heat", session_id="a")
+    assert code == 1 and "needs `persistence.provider: sqlite-sessions`" in lines[0] and _states(home)["a"] is None
+
+
+def test_fold_all_then_leave_is_a_way_out_after_state_db_dropped_a_message_the_fold_brought_home(home, capsys):
+    """Reader 4, F4: one undo after the fold made the file the fold left "the only copy" and blocked for good.
+    A fold FINISHED at the version the file is at, so what state.db lacks was taken out of state.db since: the
+    file is set aside, with the message still in it, and the profile leaves."""
+    _run(capsys, "prepare")
+    assert _run(capsys, "heat", session_id="a")[0] == 0 and _run(capsys, "fold", all=True)[0] == 0
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("DELETE FROM messages WHERE id = (SELECT MAX(id) FROM messages WHERE session_id = 'a')")
+        conn.commit()
+    code, lines = _run(capsys, "leave")
+    assert code == 0 and "provider: sqlite\n" in _provider(home) and _files(home) == []
     (aside,) = _trash(home)
-    assert code == 0 and lines[0].endswith("folded") and _states(home)["b"] is None
-    assert "still keep a backup" in lines[1] and str(aside) in lines[2] and "1 message(s) of session a" in lines[2]
-    aside.unlink()
-    assert _run(capsys, "fold", all=True) == (0, [])
+    with closing(sqlite3.connect(aside)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 2
 
 
-def test_status_says_whether_a_backup_runs_on_this_home(home, capsys):
-    _released(home, capsys, "a", turn="only in the file")
-    code, lines = _run(capsys, "status")
+def test_leave_refuses_on_a_file_no_row_names_that_holds_a_turn_state_db_never_had(home, capsys):
+    """A state.db put back from before the heat names no file, and no fold of that file finished: its turn is in
+    the file alone. Nothing is switched and nothing is moved."""
+    import shutil
+
+    _run(capsys, "prepare")
+    before = home.parent / "state.before"
+    with closing(sqlite3.connect(home / "state.db")) as source, closing(sqlite3.connect(before)) as target:
+        source.backup(target)
+    assert _run(capsys, "heat", session_id="a")[0] == 0
+    (path,) = (home / "sessions").glob("??/a.db")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) VALUES ('a', 'user', 'x', 9.0, 'x')")
+        conn.commit()
+    for side in ("-wal", "-shm"):
+        (home / f"state.db{side}").unlink(missing_ok=True)
+    shutil.copy(before, home / "state.db")
+    code, lines = _run(capsys, "leave")
+    assert code == 1 and str(path) in lines[1] and "1 message(s) of session a that state.db does not have" in lines[1]
+    assert "sqlite-sessions" in _provider(home) and _files(home) == ["a.db"] and _trash(home) == []
+    assert any(line.startswith("persistence.provider: sqlite-sessions") for line in _run(capsys, "status")[1])
+    # Set aside by a restore, the turn is still nowhere else: in the way there too, until a person says so.
+    door = persistence_assembly.open_profile_repair(persistence_assembly.profile_scope(home=home), read_only=False)
+    aside = door.set_session_file_aside("a")
+    persistence_assembly.close_all_stores()
+    code, lines = _run(capsys, "leave")
+    assert code == 1 and str(aside) in lines[1] and "--accept-set-aside" in lines[1] and "sqlite-sessions" in _provider(home)
+    code, lines = _run(capsys, "leave", accept_set_aside=True)
+    assert code == 0 and "provider: sqlite\n" in _provider(home) and _trash(home) == [aside]
+
+
+def test_a_file_that_holds_a_tool_attempt_state_db_lacks_is_not_a_copy(home, capsys):
+    """Reader 4, F6: the copy test compared messages only, and the purge deleted such a file."""
+    _released(home, capsys, "a")
     (aside,) = _trash(home)
-    assert code == 0 and any("REFUSED on this home, 1 reason(s)" in line for line in lines) and str(aside) in lines[-1]
-    aside.unlink()
-    assert _run(capsys, "status")[1][-1] == "backup, import, snapshot and restore: run on this home"
+    with closing(sqlite3.connect(aside)) as conn:
+        columns = [(row[1], row[2]) for row in conn.execute("PRAGMA table_info(tool_attempts)") if row[3] and row[4] is None or row[1] == "request_row"]
+        request = conn.execute("SELECT MAX(id) FROM messages").fetchone()[0]
+        conn.execute(f"INSERT INTO tool_attempts ({', '.join(name for name, _ in columns)}) VALUES ({', '.join('?' * len(columns))})",
+                     [request if name == "request_row" else ("x" if "TEXT" in kind else 1) for name, kind in columns])
+        conn.commit()
+    code, lines = _run(capsys, "purge", dry_run=False)
+    assert code == 0 and "KEPT: it holds 1 tool attempt(s) of session a that state.db does not hold" in lines[0] and aside.exists()
 
 
-def test_purge_is_refused_while_the_home_is_reserved_and_a_dry_run_is_not(home, capsys):
-    """Ruling 3: the purge holds the reservation an import and a restore hold, so neither replaces state.db
-    between a file's compare and its unlink."""
+def test_a_released_file_and_a_deleted_sessions_file_are_not_in_the_way_of_leave(home, capsys):
+    """Reader 4, F4: a person let those go. Each holds a turn state.db lacks, and stays in the trash."""
+    _released(home, capsys, "a", turn="only in the file")
+    assert _run(capsys, "heat", session_id="b")[0] == 0 and _run(capsys, "fold", all=True)[0] == 0
+    door = persistence_assembly.open_profile_repair(persistence_assembly.profile_scope(home=home), read_only=False)
+    with closing(sqlite3.connect(home / "state.db")) as conn:
+        conn.execute("DELETE FROM messages WHERE session_id = 'b'")
+        conn.execute("DELETE FROM sessions WHERE id = 'b'")
+        conn.commit()
+    assert door.remove_session_files(["b"]) == 1
+    persistence_assembly.close_all_stores()
+    assert sorted(path.name.rsplit(".", 1)[1] for path in _trash(home)) == ["deleted", "released"]
+    code, lines = _run(capsys, "leave")
+    assert code == 0 and "provider: sqlite\n" in _provider(home) and len(_trash(home)) == 2
+
+
+def test_a_heat_asks_the_provider_under_the_write_lock_at_the_claim_and_at_the_registration(home, capsys):
+    """Ruling 3: nothing heats between the gate and a backup. The command's first look at the provider is not
+    under any lock; the claim's and the registration's are, on every handle the assembly gives out."""
+    from persistence.core.errors import SessionFileRefused
+
+    _run(capsys, "prepare")
+    door = persistence_assembly.open_profile_repair(persistence_assembly.profile_scope(home=home), read_only=False)
+    on, off = _provider(home), "persistence:\n  provider: sqlite\n"
+    (home / "config.yaml").write_text(off, encoding="utf-8")
+    steps: list[str] = []
+    with pytest.raises(SessionFileRefused) as refused:
+        door.heat_session("a", on_step=steps.append)
+    assert refused.value.reason == "provider" and steps == []  # at the claim: no file was made, no block taken
+    (home / "config.yaml").write_text(on, encoding="utf-8")  # ``leave`` runs between the claim and the registration
+    with pytest.raises(SessionFileRefused) as refused:
+        door.heat_session("a", on_step=lambda step: step == "heat:2" and (home / "config.yaml").write_text(off, encoding="utf-8"))
+    persistence_assembly.close_all_stores()
+    assert refused.value.reason == "provider" and _states(home)["a"] is None and _files(home) == []
+    assert not list((home / "sessions").glob("??/.*.heating"))
+
+
+def test_status_warns_of_a_provider_set_back_by_hand_with_a_session_still_in_its_file(home, capsys):
+    """Reader 4, F3 and ruling 4: never "1 session in a file" beside "run on this home"."""
+    _run(capsys, "prepare")
+    assert _run(capsys, "heat", session_id="a")[0] == 0
+    (home / "config.yaml").write_text("model: x\n", encoding="utf-8")
+    lines = _run(capsys, "status")[1]
+    assert lines[0] == "sessions in a file of their own: 1" and lines[-1].startswith("⚠ persistence.provider: sqlite, set by hand")
+    assert not any("run on this" in line for line in lines)
+
+
+@pytest.mark.parametrize("action", ["purge", "heat", "fold", "leave"])
+def test_each_is_refused_while_the_home_is_reserved_and_a_purge_dry_run_is_not(home, capsys, action):
+    """The purge, a heat, a fold and ``leave`` hold the reservation an import and a restore hold: neither
+    replaces state.db under them, and none of them runs beside another."""
     import threading
 
     from gateway.runtime_ownership import exclusive_maintenance
@@ -311,8 +422,8 @@ def test_purge_is_refused_while_the_home_is_reserved_and_a_dry_run_is_not(home, 
     holder.start()
     try:
         assert reserved.wait(60)
-        code, lines = _run(capsys, "purge", dry_run=False)
-        assert code == 1 and "Nothing was deleted" in lines[0] and aside.exists()
+        code, lines = _run(capsys, action, dry_run=False, session_id="a")
+        assert code == 1 and "Nothing was changed" in lines[0] and aside.exists() and _states(home)["a"] is None
         code, lines = _run(capsys, "purge", dry_run=True)
         assert code == 0 and lines[0].endswith("would delete") and aside.exists()
     finally:

@@ -1,7 +1,9 @@
-"""The one check `hermes backup`, a quick snapshot, `hermes import`, a snapshot restore and the update's
-``state.db`` guard make before they touch anything: none of them handles session files (``sqlite-sessions``), so on
-a home where ``state.db`` is not the whole home each refuses with one message. A home that never had a session file
-passes on the names under ``sessions/`` alone: its ``state.db`` is not opened.
+"""The one check `hermes backup`, a quick snapshot, `hermes import`, a snapshot restore, the automatic backup and
+the update's ``state.db`` guard make before they touch anything: none of them handles session files, so each
+refuses on a profile whose config says ``persistence.provider: sqlite-sessions``. The config decides and nothing
+else: ``config.yaml`` is read (``persistence_assembly.persistence_provider_now``) and no other file, and the
+process's config is not loaded for it, so a profile on the default provider runs these as before.
+`hermes sessions leave` is the one way back to the default provider.
 """
 from __future__ import annotations
 
@@ -15,21 +17,24 @@ logger = logging.getLogger("hermes_cli.backup")
 
 
 def profile_homes(root: Path) -> list[Path]:
-    """``root`` and every profile directory under it: the homes a full backup reads and an import writes."""
-    profiles = root / "profiles"
-    return [root, *(sorted(path for path in profiles.iterdir() if path.is_dir()) if profiles.is_dir() else ())]
+    """``root`` and every profile directory under it: the homes a full backup reads and an import writes. A
+    ``profiles/`` that cannot be listed names none."""
+    try:
+        return [root, *sorted(path for path in (root / "profiles").iterdir() if path.is_dir())]
+    except OSError:
+        return [root]
 
 
 def session_files_refusal(homes: Iterable[Path]) -> Optional[str]:
-    """The message to refuse with, naming the first home where ``state.db`` is not the whole home
-    (``persistence_assembly.session_files_in_the_way``); None when it is in each."""
-    from persistence_assembly import session_files_in_the_way
+    """The message to refuse with, naming the first home whose profile is on ``sqlite-sessions``; None when none is."""
+    from persistence_assembly import persistence_provider_now
 
     for home in homes:
-        if home.is_dir() and (why := session_files_in_the_way(home)):
-            return (f"Refused, nothing was changed: {home} has session files, and this command does not handle them "
-                    f"({why[0]}" + (f"; and {len(why) - 1} more" if len(why) > 1 else "") + "). Run `hermes sessions "
-                    "fold --all` for that home, then try again.")
+        if persistence_provider_now(home) == "sqlite-sessions":
+            return (f"Refused, nothing was changed: the profile at {home} has `persistence.provider: sqlite-sessions`, "
+                    "and this command does not handle session files. In that profile run `hermes sessions fold "
+                    "--all`, `hermes sessions purge`, then `hermes sessions leave` (it sets the provider back to "
+                    "sqlite once no session is left in a file), then run this again.")
     return None
 
 
@@ -53,7 +58,9 @@ def refuse_exit(message: str) -> None:
 
 
 def refuse_none(message: str) -> None:
-    """A snapshot or an automatic backup: say it, and answer that none was made."""
+    """A snapshot or an automatic backup: say it, and answer that none was made. An update goes on without one."""
+    message += (" No snapshot or backup of this profile was made: an update that goes on has none to fall back on, "
+                "and its state.db guard refuses on this profile the same way.")
     print(f"  ⚠ {message}")
     logger.warning("%s", message)
 
