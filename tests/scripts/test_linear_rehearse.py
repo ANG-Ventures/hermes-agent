@@ -172,6 +172,7 @@ def test_one_refused_comment_stops_the_checkpoint_of_the_whole_board(home, rewri
         assert shows["source_differ"] == [child]
 
 
+@pytest.mark.slow_test(180, reason="a real rehearsal of 230 comments beside a writer: 17 s alone, 77-104 s on a crowded CPU")
 def test_a_card_past_linears_limit_refused_texts_and_writers_that_never_stop(tmp_path):
     """t_721ce4c3, small: more comments than a card may create in one run, while the board is written ten times a second.
     t_a37f8f66: with a refused title and a refused comment, every check still passes, and none by looking away."""
