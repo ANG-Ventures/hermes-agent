@@ -32,6 +32,14 @@ async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_conten
     return result, delivery_adapter
 
 
+async def clear_turn_marker(adapter: Any, event: Any) -> None:
+    """Clear the crash marker handed to this delivery lifecycle. Before a ledgered send this is all that
+    happens: the drain stays asleep until the reply is out (``BasePlatformAdapter._release_turn_marker``)."""
+    if (getattr(event, "_turn_marker_handoff", False) and getattr(event, "_gateway_active_turn_token", None)
+            and adapter.gateway_runner is not None):
+        await adapter.gateway_runner._clear_durable_active_turn(event)
+
+
 async def send_ledgered_final(adapter: Any, event: Any, session_key: str, text_content: str,
                               metadata: dict[str, Any], *, reply_to: Optional[str],
                               is_ephemeral_response: bool) -> "tuple[Any, Any]":
@@ -45,7 +53,7 @@ async def send_ledgered_final(adapter: Any, event: Any, session_key: str, text_c
         logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
                     len(text_content), event.source.chat_id)
         if obligation_id is not None:
-            await adapter._release_turn_marker(event)  # the ledger now owns the crash recovery
+            await clear_turn_marker(adapter, event)  # the ledger now owns the crash recovery
         result = await delivery_adapter._send_with_retry(
             chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
