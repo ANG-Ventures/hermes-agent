@@ -267,6 +267,17 @@ stamp is more than 120 s old, `hermes gateway status` prints
 for N s …` and the dashboard badge reads **Heartbeat stale** — the "looks
 running but nothing is scheduled" case. Restart the gateway.
 
+### Event-loop lag and garbage-collection pauses in the log
+
+Once a minute the gateway logs how late its event loop ran a timer that is due
+five times a second. Each full garbage collection that stopped the process for
+more than 100 ms gets its own line, with the thread it ran on:
+
+```text
+PHASE=loop_lag window_s=60 samples=287 p50_ms=0.6 p99_ms=413.0 max_ms=1866.0 over_200ms=6
+PHASE=gc_pause generation=2 ms=425 collected=1032 thread=MainThread
+```
+
 ### Optional Linux event-loop watchdog
 
 A systemd-managed gateway can opt into process recovery when Python's asyncio
