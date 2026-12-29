@@ -283,7 +283,7 @@ def _comment_links(c, tid, body, by, proof, *, local=False):
         except ValueError:   # not a declaration
             continue
         if source != target:
-            _link(c, source, target, by, proof, local=local)
+            _link(c, source, target, by, rec._link_proof.get() or proof, local=local)
 
 
 def record_comment(c, tid, author, body, *, run_id, grant_id=None):

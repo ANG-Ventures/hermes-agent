@@ -76,12 +76,17 @@ def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable
 _replay_proof: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("records_replay", default=None)
 
 
+_link_proof: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("records_link_proof", default=None)
+
+
 @contextlib.contextmanager
-def replay_as(proof: str):
+def replay_as(proof: str, *, copy: bool):
     token = _replay_proof.set(proof)
+    link = _link_proof.set(None if copy else "rebuilt")
     try:
         yield
     finally:
+        _link_proof.reset(link)
         _replay_proof.reset(token)
 
 

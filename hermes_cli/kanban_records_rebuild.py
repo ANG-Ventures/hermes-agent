@@ -75,21 +75,25 @@ def _own(c, only_open):
             'WHERE r.metadata IS NOT NULL' + where + ' ORDER BY r.id'):
         own = kb._json_dict(data).get('own_prs')
         if own:
-            for ref in op.extract_pr_refs(metadata={'own_prs': own}):
+            for ref in op.split_fleet(op.extract_pr_refs(metadata={'own_prs': own}))[0]:
                 yield tid, run, at, prs._key(ref.repo, ref.number)
+
+
+def _known(c, tid, key):
+    return c.execute('SELECT 1 FROM card_prs WHERE task_id=? AND repo=? AND number=?', (tid, *key)).fetchone()
 
 
 def _states(c, only_open):
     from hermes_cli import kanban_open_pr as op
 
-    keys = {key for *_, key in _own(c, only_open)}
+    keys = {key for tid, _, _, key in _own(c, only_open) if not _known(c, tid, key)}
     with ThreadPoolExecutor(max_workers=4) as pool:
         return dict(zip(keys, pool.map(lambda key: op.query_pr_state(*key), keys)))
 
 
 def _owners(c, only_open, states, copy):
     for tid, run, at, key in _own(c, only_open):
-        if c.execute('SELECT 1 FROM card_prs WHERE task_id=? AND repo=? AND number=?', (tid, *key)).fetchone():
+        if _known(c, tid, key):
             continue
         if not states.get(key):
             raise ValueError(f'cannot verify merge state of {key[0]}#{key[1]}; retry')
@@ -125,7 +129,7 @@ def _comment(c, row, *, copy, opened, local, holds):
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
-    with rec.replay_as(proof):
+    with rec.replay_as(proof, copy=copy):
         if 'review_coverage:' in body:
             last = _last(c, 'card_prs')
             prs.record_comment(c, tid, body, run_id=run)
@@ -142,10 +146,7 @@ def _comment(c, row, *, copy, opened, local, holds):
         if holds and ('review_coverage:' in body or 'merge-hold:' in body.lower()):
             _hold(c, row, by, proof, grant, copy)
         if proof in ('operator','worker_run') and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower()):
-            last = _last(c, 'pr_links')
             state._comment_links(c, tid, body, by, proof, local=local)
-            if local or not any(x[1] == 'records_default' for x in c.execute('PRAGMA database_list')):
-                c.execute('UPDATE pr_links SET proof=?,created_at=? WHERE id>?', (proof if copy else 'rebuilt', at, last))
 
 
 def _hold(c, row, by, proof, grant, copy):
@@ -207,8 +208,17 @@ def _fill(c, only_open, states, copy, local):
             _project_holds(c, tid, holds, copy)
 
 
-def _counts(c):
-    return {table: c.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in _TABLES}
+def _counts(c, default=None):
+    from hermes_cli import kanban_db as kb
+
+    counts = {table: c.execute(f'SELECT count(*) FROM {table}').fetchone()[0] for table in _TABLES}
+    if default:
+        if any(x[1] == 'records_default' for x in c.execute('PRAGMA database_list')):
+            counts['pr_links'] = c.execute('SELECT count(*) FROM records_default.pr_links').fetchone()[0]
+        else:
+            with kb.connect_closing(default, readonly=True) as source:
+                counts['pr_links'] = source.execute('SELECT count(*) FROM pr_links').fetchone()[0]
+    return counts
 
 
 @contextmanager
@@ -216,7 +226,17 @@ def _target(path, apply):
     from hermes_cli import kanban_db as kb
 
     if apply:
-        with kb.connect_closing(path) as c:
+        # Ordinary connect can migrate tasks/runs. Open the existing board
+        # with the store's pin and writer fences, but no schema initialization.
+        from hermes_cli import kanban_db_connect as store
+        from hermes_cli.kanban_coordinator import refuse_if_away
+
+        kb._assert_live_board_write_allowed(path)
+        kb._assert_not_delegated_child_mutation(path)
+        kb._refuse_noncanonical_board_path(path)
+        refuse_if_away(path)
+        with closing(store._sqlite_connect(path)) as c:
+            c.row_factory = sqlite3.Row
             yield c
     else:
         with closing(sqlite3.connect(':memory:', isolation_level=None)) as c:
@@ -240,12 +260,21 @@ def _command(args):
         else:
             board = kanban_board_select.resolve(args)
             path = kb.kanban_db_path(board=board).resolve(strict=True)
+        default = None if copy or board == kb.DEFAULT_BOARD else kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD)
         with _target(path, args.apply) as c:
+            if default and not args.apply:
+                # A named board's links live on default. Seed only that table
+                # in the private preview, including already-existing edges.
+                c.execute('DELETE FROM pr_links')
+                with kb.connect_closing(default, readonly=True) as source:
+                    c.executemany('INSERT INTO pr_links VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                                  source.execute('SELECT * FROM pr_links'))
+                default = None
             states = _states(c, args.open_cards)  # no network inside a write transaction
             with kb.write_txn(c):
-                before = _counts(c)
+                before = _counts(c, default)
                 _fill(c, args.open_cards, states, copy, copy or not args.apply)
-                after = _counts(c)
+                after = _counts(c, default)
         print(f"{board}: {'applied' if args.apply else 'dry run'}")
         if not copy:
             print('Skipping approvals for open cards; rebuilt approvals never permit landing.')

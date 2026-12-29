@@ -66,6 +66,32 @@ def test_into_isolated_and_live_target_default(board, tmp_path):
     assert not c.execute('SELECT * FROM pr_verdicts').fetchall()
 
 
+def test_named_links_are_counted_on_default(board, capsys):
+    c, _ = board
+    kb.create_board('other')
+    with kb.connect_closing(board='other') as other:
+        tid = kb.create_task(other, title='other', board='other')
+        post(other, tid, f'lands-after: {PR} ANG-Ventures/hermes-agent#17')
+        args = ('--board', 'other', 'records', 'rebuild')
+        assert _cli(*args) == 0 and not c.execute('SELECT * FROM pr_links').fetchall()
+        for delta in (1, 0):
+            capsys.readouterr()
+            assert _cli(*args, '--apply') == 0
+            assert f'pr_links: {1-delta} -> 1 (+{delta})' in capsys.readouterr().out
+            assert c.execute('SELECT proof FROM pr_links').fetchone()[0] == 'rebuilt'
+            assert not other.execute('SELECT * FROM pr_links').fetchall()
+
+
+def test_closed_approval_cannot_permit(board):
+    c, tid = board
+    post(c, tid, stamp())
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+    assert rebuild('--open-cards', '--apply') == 0
+    assert not c.execute('SELECT * FROM pr_verdicts').fetchall()
+    assert rebuild('--apply') == 0
+    assert tuple(c.execute('SELECT verdict,proof,head_sha FROM pr_verdicts').fetchone()) == ('approve', 'rebuilt', None)
+
+
 def test_restore(board, tmp_path, monkeypatch):
     c, tid = board
     snapshot = tmp_path / 'snapshot'
@@ -88,10 +114,11 @@ def test_run_cycle_and_source_preservation(board):
     c.execute('INSERT INTO task_runs(task_id,profile,status,started_at,metadata) VALUES(?,?,?,?,?)',
               (tid, 'builder', 'done', 1, json.dumps({'own_prs': [PR], 'pr_url': 'ANG-Ventures/hermes-agent#12'})))
     c.execute("UPDATE tasks SET status='review',assignee='last' WHERE id=?", (tid,))
+    at = c.execute('SELECT max(changed_at) FROM task_status_audit WHERE task_id=?', (tid,)).fetchone()[0]
     for kind, payload in [('changes_requested', {}), ('review_requested', dict(implementer='builder', reviewer='first')),
                           ('assigned', dict(assignee='last'))]:
-        c.execute('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,10)',
-                  (tid, kind, json.dumps(payload)))
+        c.execute('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)',
+                  (tid, kind, json.dumps(payload), at))
     post(c, tid, 'CHANGES REQUESTED\nmerge-hold: wait')
     def sources():
         return [c.execute(f'SELECT * FROM {t}').fetchall() for t in ('tasks','task_comments','task_runs','task_events')]
