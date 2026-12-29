@@ -1013,8 +1013,8 @@ class GatewayGoalsMixin:
     def _loop_route_source(self, route: dict, profile: Optional[str]) -> tuple[Any, Optional[str]]:
         """``(source, session_key)`` a gateway-owned loop's route resolves to (source None: unroutable)."""
         fields = {"platform": route.get("platform", ""), "chat_id": route.get("chat_id", ""),
-                  **{k: route.get(k, "") for k in ("chat_type", "thread_id", "user_id", "user_name")}}
-        source = self._build_process_event_source({"session_key": "", **fields})
+                  **{k: route.get(k, "") for k in ("chat_type", "thread_id", "user_id", "user_name", "scope_id")}}
+        source = self._build_process_event_source({"session_key": "", "key_probe": True, **fields})
         if source is None:
             return None, None
         if profile and not getattr(source, "profile", None):

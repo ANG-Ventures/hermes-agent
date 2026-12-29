@@ -67,6 +67,7 @@ def _make_event(text: str) -> MessageEvent:
             chat_type="channel",
             thread_id="thread-9",
             user_id="user-loop",
+            scope_id="guild-loop",
         ),
         message_id="msg-loop",
     )
@@ -85,6 +86,38 @@ async def test_gateway_loop_create_captures_route(loop_env):
     assert state.route["platform"] == "discord"
     assert state.route["chat_id"] == "chat-loop"
     assert state.route["thread_id"] == "thread-9"
+    assert state.route["scope_id"] == "guild-loop"
+
+
+def _route_runner(origin=None):
+    key = "agent:main:discord:group:chat-loop:user-loop"
+    runner = _make_runner()
+    entries = {key: SimpleNamespace(origin=origin, transport_profile=None)} if origin else {}
+    runner.session_store = SimpleNamespace(_ensure_loaded=lambda: None, _entries=entries)
+    runner._session_key_for_source = lambda _source: key
+    runner._restored_source = lambda entry: entry.origin
+    return runner
+
+
+ROUTE = {"platform": "discord", "chat_id": "chat-loop", "chat_type": "group", "user_id": "user-loop"}
+
+
+def test_loop_wakeup_keeps_the_scope_its_route_recorded(caplog):
+    source, _ = _route_runner()._loop_route_source({**ROUTE, "scope_id": "guild-loop"}, None)
+    assert source.scope_id == "guild-loop"
+    assert "without scope_id" not in caplog.text
+
+
+def test_loop_route_from_before_the_scope_was_recorded(caplog):
+    """The wakeup watcher resolves a due loop's route every 5 s. The chat's persisted origin has the scope, so the
+    key lookup before it reports nothing; with no origin the wakeup really has no scope, and that is reported."""
+    origin = SessionSource(platform=Platform.DISCORD, chat_id="chat-loop", chat_type="group", scope_id="guild-loop")
+    source, _ = _route_runner(origin)._loop_route_source(ROUTE, None)
+    assert source.scope_id == "guild-loop"
+    assert "without scope_id" not in caplog.text
+    source, _ = _route_runner()._loop_route_source(ROUTE, None)
+    assert source.scope_id is None
+    assert caplog.text.count("without scope_id") == 1
 
 
 @pytest.mark.asyncio
