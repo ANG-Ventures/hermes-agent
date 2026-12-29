@@ -231,6 +231,18 @@ def test_a_card_deleted_while_out_is_named(rolled_back):
     assert f"a mapped card is missing or excluded: {CLOSED}, {REOPENED}\n" in step["stdout"], step
 
 
+def test_a_card_deleted_while_out_is_named_when_its_comments_were_deleted_before(tmp_path, monkeypatch, all_assignees_spawnable):
+    """What capture kept of a comment is no use without its card: nothing reads it back, so it is refused as well."""
+    fake = _board(tmp_path, monkeypatch, [3, 2], extra=SWITCHES + CONTINUES)
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"]
+    kept = _take_out(KEEP, archive=False)
+    assert cli("linear-sync")["exit"] == 0 and _unenrol() == []
+    assert cli("archive", KEEP)["exit"] == cli("archive", "--rm", KEEP)["exit"] == 0
+    requests, step = len(fake.http), cli("linear-sync")
+    assert step["exit"] == 2 and f"\n{ca.ENROL_MISSING}:{KEEP}/{kept[0]['id']} and 2 more\n" in step["stderr"], step
+    assert f"cards deleted from the board since: {KEEP}\n" in step["stderr"] and "WriteBatch" not in fake.http[requests:], step
+
+
 def test_over_the_cap_with_the_kept_cards_is_refused_by_name_before_anything_is_sent(rolled_back, monkeypatch):
     fake, requests, tables = rolled_back, len(rolled_back.http), _rows("SELECT name FROM sqlite_master ORDER BY name")
     _status(CLOSED, "done")

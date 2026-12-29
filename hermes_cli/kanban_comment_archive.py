@@ -360,11 +360,12 @@ def enrol_refusal(conn: sqlite3.Connection, board: Optional[str]) -> str:
     it. ``conn`` may be a dry run's copy; the archive is the one beside the board."""
     from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
 
-    # deleted while enrolled: the checkpoint takes those over
-    here = " UNION ALL ".join(["SELECT id FROM task_comments",
-                               *(f'SELECT comment_id FROM "{name}"' for name in cp.retained_before(conn))])
-    gone = sorted(int(r[0]) for r in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'comment' AND "
-                                                  f"CAST(key AS INTEGER) NOT IN ({here})"))
+    # deleted while enrolled: the checkpoint takes those over, unless their card is gone as well
+    kept = dict(r for name in cp.retained_before(conn) for r in conn.execute(f'SELECT comment_id, task_id FROM "{name}"'))
+    here = {card for card, in conn.execute("SELECT id FROM tasks")}
+    gone = sorted(int(key) for key, in conn.execute(
+        "SELECT key FROM kanban_linear_out_sent WHERE kind = 'comment' AND CAST(key AS INTEGER) NOT IN "
+        "(SELECT id FROM task_comments)") if kept.get(int(key)) not in here)
     if not gone:
         return ""
     held: dict[int, dict] = {}
@@ -376,11 +377,10 @@ def enrol_refusal(conn: sqlite3.Connection, board: Optional[str]) -> str:
         found = f"{ARCHIVE_NAME} cannot be read ({exc})"
     cards: dict[str, list[int]] = {}
     for cid in gone:
-        cards.setdefault(str(held[cid]["task_id"]) if cid in held else "unknown", []).append(cid)
+        cards.setdefault(str(held[cid]["task_id"]) if cid in held else kept.get(cid, "unknown"), []).append(cid)
     lines = [f"{ENROL_MISSING}:{card}/{ids[0]}" + (f" and {len(ids) - 1} more" if len(ids) > 1 else "")
              for card, ids in sorted(cards.items())]
-    deleted = [r[0] for r in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'card' AND key NOT IN "
-                                          "(SELECT id FROM tasks)")]
+    deleted = [key for key, in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'card'") if key not in here]
     return "\n".join([
         f"refused ({ENROL_MISSING}): {len(gone)} comment(s) an earlier enrolment gave a Linear id are not on this board, so "
         f"no checkpoint could confirm; nothing enrolled, nothing sent. {found}: write them back to the board (the retention "
