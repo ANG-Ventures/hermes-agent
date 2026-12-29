@@ -352,6 +352,255 @@ def _real_resume_result(row: dict[str, Any]) -> bool:
     return not is_unfinished_tool_result(row)
 
 
+def _call_arguments(call: dict) -> Any:
+    args = call["function"].get("arguments")
+    if isinstance(args, str):
+        try:
+            return json.loads(args)
+        except ValueError:
+            return args
+    return args
+
+
+def _work_command(command: Any) -> bool:
+    from gateway.fork_ext.restart_policy import _command_invokes_safe_restart
+
+    if not isinstance(command, str) or not command.strip():
+        return False
+    # Reject stand-alone clock probes, not a target or search term named date.
+    import re
+    if re.fullmatch(r"(?:env +)?(?:[\w./-]+/)?date(?: +[^;&|\n]*)?", command.strip()):
+        return False
+    if re.fullmatch(r"(?:/bin/)?(?:ba)?sh +-c +['\"]date['\"]", command.strip()):
+        return False
+    if _command_invokes_safe_restart(command):
+        return False
+    if "gateway restart" not in " ".join(command.split()):
+        return True
+    # A literal search is not a restart. Keep compound commands conservative.
+    return bool(re.fullmatch(r"(?:grep|rg)\s+[^;&|`$\n]+", command.strip()))
+
+
+def _process_wait_identity(args: Any, result: dict) -> str | None:
+    if not isinstance(args, dict) or args.get("action") != "wait":
+        return None
+    session_id = args.get("session_id")
+    if (not isinstance(session_id, str) or not session_id.strip() or result.get("completion_reason") != "exited"
+            or ("session_id" in result and result["session_id"] != session_id.strip())
+            or result.get("termination_source") or type(result.get("exit_code")) is not int
+            or not isinstance(result.get("output"), str)
+            or not _work_command(result.get("command"))):
+        return None
+    return session_id.strip()
+
+
+def _receipt_text(name: str, row: dict) -> str:
+    content = row.get("content")
+    if not isinstance(content, str) or not content.strip() or not _real_resume_result(row):
+        return ""
+    text = content.strip()
+    if name in ("web_search", "web_extract") and text.startswith(f'<untrusted_tool_result source="{name}">\n'):
+        # Inspect only the stored JSON payload. Never rewrite the model-visible row.
+        closing = "\n</untrusted_tool_result>"
+        if not text.endswith(closing):
+            return ""
+        text = text[:-len(closing)].partition("\n\n")[2].strip()
+        if is_unfinished_tool_result({"content": text, "effect_disposition": row.get("effect_disposition")}):
+            return ""
+    return text
+
+
+def _successful_receipt(name: str, text: str) -> dict | None:
+    from tools.results import shape_failure_error
+
+    try:
+        result = json.loads(text)
+        if not isinstance(result, dict):
+            return None
+    except ValueError:
+        return None
+    statuses = ("exited",) if name == "process_manage" else ("success", "ok", "completed", "done")
+    if (result.get("error") or result.get("failed") or result.get("skipped") or result.get("guardrail_refusal")
+            or shape_failure_error(result) or result.get("success") is False or result.get("ok") is False
+            or result.get("verified") is False or result.get("exit_code", 0) != 0
+            or result.get("status", "success") not in statuses
+            or result.get("auto_backgrounded") or result.get("yielded_session_id")):
+        return None
+    return result
+
+
+def _web_receipts(name: str, result: dict) -> set[tuple[str, str]]:
+    if name == "web_search":
+        data = result.get("data")
+        hits = data.get("web") if isinstance(data, dict) else None
+        if result.get("success") is not True or not isinstance(hits, list):
+            return set()
+        # Queries, result limits and rankings can change while serving the same cached hits.
+        evidence = set()
+        for hit in hits:
+            if isinstance(hit, dict) and not hit.get("error"):
+                fields = [hit.get(field) for field in ("url", "title", "description")]
+                if any(isinstance(field, str) and field.strip() for field in fields):
+                    evidence.add((name, json.dumps(fields, sort_keys=True)))
+        return evidence
+    pages = result.get("results")
+    if not isinstance(pages, list):
+        return set()
+    # A fresh redirect can report its final URL while the cached page reports
+    # the requested URL. The extracted body is the evidence in both receipts.
+    return {(name, page["content"])
+            for page in pages if isinstance(page, dict) and not page.get("error")
+            and isinstance(page.get("content"), str) and page["content"].strip()}
+
+
+def _command_receipt(command: str, cwd: Any) -> tuple[str, str]:
+    # A completed wait and a foreground result prove the same work.
+    directory = os.path.normpath(cwd) if isinstance(cwd, str) and cwd else None
+    import shlex
+    try:
+        words = shlex.split(command, comments=True)
+    except ValueError:
+        words = [command.strip()]
+    return ("terminal", json.dumps([words, directory]))
+
+
+def _object_receipts(name: str, args: Any, result: dict, text: str) -> set[tuple[str, str]]:
+    from tools.results import file_mutation_result_landed
+
+    if name in ("web_search", "web_extract"):
+        return _web_receipts(name, result)
+    if name == "process_manage":
+        session_id = _process_wait_identity(args, result)
+        if session_id is None:
+            return set()
+        return {("process_id", session_id), _command_receipt(result["command"], result.get("cwd"))}
+    if name == "terminal":
+        # An acknowledgement from the spawner carries its own exit code.
+        if not isinstance(args, dict) or args.get("background") or result.get("session_id"):
+            return set()
+        command = args.get("command") or args.get("cmd") or args.get("script")
+        if not _work_command(command) or type(result.get("exit_code")) is not int:
+            return set()
+        # Output can vary on every poll. A repeat at the same target is still one step.
+        return {_command_receipt(command, result.get("cwd") or args.get("workdir"))}
+    if name == "read_file":
+        # File tools return JSON envelopes, even for HTML/XML/JSON source files.
+        body = result.get("content")
+        if not isinstance(body, str) or not body.strip():
+            return set()
+        path = args.get("path") if isinstance(args, dict) else None
+        if not isinstance(path, str) or not path:
+            return {(name, body)}
+        # Reading a changing log again or paging over lines already seen is
+        # not new work. Credit only the source positions actually returned.
+        start = args.get("offset", 1)
+        if type(start) is not int:
+            return set()
+        target = os.path.normpath(path)
+        if start < 0:
+            return {(name, json.dumps([target, "tail"]))}
+        return {(name, json.dumps([target, n])) for n in range(start, start + len(body.splitlines()))}
+    if name in ("write_file", "patch") and not file_mutation_result_landed(name, text):
+        return set()
+    if not (name in ("write_file", "patch") or result.get("success") is True or result.get("ok") is True
+            or result.get("verified") is True or "status" in result or (name in _READ_ONLY_TOOLS and bool(result))):
+        return set()
+    if name == "write_file" and isinstance(args, dict):
+        path = result.get("resolved_path") or args.get("path")
+        if isinstance(path, str) and path and isinstance(args.get("content"), str):
+            return {(name, json.dumps([os.path.normpath(path), args["content"]]))}
+    return {(name, json.dumps([args, result], sort_keys=True))}
+
+
+def _progress_receipts(call: dict, row: dict) -> set[tuple[str, str]]:
+    """Canonical evidence from a successful matched result, with no transcript edits."""
+    from tools.results import has_failure_marker
+
+    name, _ = _tool_name(call)
+    if name is None or (name not in _READ_ONLY_TOOLS and name not in _MUTATING_TOOLS and name != "process_manage"):
+        return set()
+    text = _receipt_text(name, row)
+    if not text:
+        return set()
+    args = _call_arguments(call)
+    if text.startswith("{"):
+        result = _successful_receipt(name, text)
+        return _object_receipts(name, args, result, text) if result is not None else set()
+    if (name in _READ_ONLY_TOOLS and name not in ("web_search", "web_extract") and not has_failure_marker(text)
+            and not text.lower().startswith(("error", "failed", "skipped", "cancelled", "interrupted", "not run", "<", "["))):
+        if name == "read_file":
+            return _object_receipts(name, args, {"content": text}, text)
+        return {(name, json.dumps([args, text], sort_keys=True))}
+    return set()
+
+
+def resume_progress_checkpoint(messages: Iterable[dict[str, Any]]) -> int | None:
+    """Latest matched successful batch after a synthetic resume, never the initial interruption."""
+    seen: set[str] = set()
+    pending: dict[str, dict] = {}
+    receipts: set[tuple[str, str]] = set()
+    batch_receipts: set[tuple[str, str]] = set()
+    unresolved_writes: set[str] = set()
+    returned_writes: set[str] = set()
+    checkpoint = batch = None
+    complete = novel = resumed = False
+    for item in _turn_segment(messages):
+        role = item.get("role")
+        if role == "user":
+            resumed = item.get("content") == ""
+            pending.clear()
+        elif role == "assistant":
+            pending.clear()
+            batch_receipts.clear()
+            batch = _message_id(item)
+            complete = True
+            novel = False
+            calls = item.get("tool_calls")
+            if calls is not None and not isinstance(calls, list):
+                return None  # damaged call data cannot exclude an unresolved mutation
+            if isinstance(calls, list):
+                for call in calls:
+                    name, call_id = _tool_name(call)
+                    if not name or not call_id or call_id in seen:
+                        if name in ("write_file", "patch") or call_id in unresolved_writes:
+                            return None  # no receipt can resolve an ambiguously identified write
+                        complete = False
+                        continue
+                    pending[call_id] = call
+                    if name in ("write_file", "patch"):
+                        unresolved_writes.add(call_id)
+                    seen.add(call_id)
+        elif role == "tool" and batch:
+            call_id = item.get("tool_call_id")
+            if not isinstance(call_id, str) or call_id in returned_writes:
+                return None  # conflicting write results cannot establish a reliable checkpoint
+            call = pending.pop(call_id, None)
+            if call:
+                if call_id in unresolved_writes:
+                    returned_writes.add(call_id)
+                evidence = _progress_receipts(call, item)
+                # Publish credit only for a fully verified batch. A read must not
+                # reset the breaker while an adjacent mutation is unresolved.
+                if not evidence:
+                    complete = False
+                    if item.get("effect_disposition") == "none":
+                        unresolved_writes.discard(call_id)
+                else:
+                    read_only = call["function"]["name"] in _READ_ONLY_TOOLS
+                    unresolved_writes.discard(call_id)
+                    if resumed and evidence - receipts and not (
+                        call["function"]["name"] == "process_manage" and evidence & receipts
+                    ):
+                        novel = True
+                    # Only reads may be retried for credit when a sibling fails.
+                    (batch_receipts if read_only else receipts).update(evidence)
+                if not pending and complete:
+                    receipts.update(batch_receipts)
+                    if novel:
+                        checkpoint = batch
+    return None if unresolved_writes else checkpoint
+
+
 def _stable_turn_rowid(rows: list[dict[str, Any]]) -> int | None:
     """Automatic continuations are counted per checkpoint, not per boot.
 
@@ -370,28 +619,7 @@ def _stable_turn_rowid(rows: list[dict[str, Any]]) -> int | None:
             prior = [rowid for rowid in prior if rowid is not None]
             if not prior:
                 return None
-            checkpoint = prior[-1]
-            batch: int | None = None
-            pending: set[str] = set()
-            for item in rows[index + 1:]:
-                role = item.get("role")
-                if role in ("assistant", "user"):
-                    pending.clear()
-                    batch = _message_id(item) if role == "assistant" else None
-                    calls = item.get("tool_calls")
-                    if batch and isinstance(calls, list):
-                        for call in calls:
-                            name, call_id = _tool_name(call)
-                            if name and call_id:
-                                pending.add(call_id)
-                elif role == "tool" and batch and batch > checkpoint:
-                    call_id = item.get("tool_call_id")
-                    content = item.get("content")
-                    if (isinstance(call_id, str) and call_id in pending
-                            and isinstance(content, str) and content.strip()
-                            and _real_resume_result(item)):
-                        checkpoint = batch
-            return checkpoint
+            return resume_progress_checkpoint(rows) or prior[-1]
 
     interrupted = [
         _message_id(row)
@@ -491,6 +719,11 @@ def assess_interrupted_turn(
                 for position, result in results.get(call_id, [])
             )
             if name in _READ_ONLY_TOOLS:
+                continue
+            if name == "process_manage" and any(
+                position > index and _progress_receipts(call, result)
+                for position, result in results.get(call_id, [])
+            ):
                 continue
             if name in _MUTATING_TOOLS:
                 if completed:
@@ -774,6 +1007,9 @@ class AutoResumeAttemptStore:
                 "count": count,
                 "attempted_at": float(attempted_at),
             }
+            checkpoint = item.get("progress_rowid")
+            if type(checkpoint) is int and checkpoint > 0:
+                validated[session_key]["progress_rowid"] = checkpoint
         return validated
 
     def _load_state(self) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]] | None:
@@ -1005,6 +1241,35 @@ class AutoResumeAttemptStore:
     # question the 2026-09-20 replay storm needed answered.
 
     @_serialized_store_call
+    def credit_progress(
+        self, session_key: str, checkpoint: int, apply_breaker_credit: Callable[[int], int],
+    ) -> bool:
+        """Spend a transcript checkpoint once across boots, before either loop gate runs."""
+        state = self._load_state()
+        if state is None or self._credits_lost:
+            return False
+        attempts, counters = state
+        counter = counters.get(session_key)
+        if counter is None:
+            from gateway.fork_ext.restart_policy import _auto_resume_max_attempts
+            if _auto_resume_max_attempts() > 0:
+                return False
+            # Disabled attempt accounting still needs a durable breaker watermark.
+            counter = counters[session_key] = {}
+        if checkpoint <= counter.get("progress_rowid", 0):
+            return False
+        if any(item["session_key"] == session_key and item["assistant_rowid"] >= checkpoint
+               for item in attempts):
+            return False
+        # The breaker records its reset atomically with its own watermark.
+        # On retry it can skip an applied reset while we finish this write.
+        # After a partial write, subtract only the attempts covered by that reset.
+        count = counter.get("count", 0)
+        covered = apply_breaker_credit(count)
+        counter.update(count=max(0, count - covered), progress_rowid=checkpoint, attempted_at=float(self._now()))
+        return self._persist(attempts, counters)
+
+    @_serialized_store_call
     def session_attempt_count(self, session_key: str) -> int | None:
         """Attempts recorded for ``session_key``; ``None`` when unknowable.
 
@@ -1090,6 +1355,7 @@ class AutoResumeAttemptStore:
         attempts, session_attempts = state
         count = int(session_attempts.get(session_key, {}).get("count", 0)) + 1
         session_attempts[session_key] = {
+            **session_attempts.get(session_key, {}),
             "count": count,
             "attempted_at": float(self._now()),
         }

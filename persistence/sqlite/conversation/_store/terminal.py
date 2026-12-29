@@ -31,8 +31,8 @@ _STORED = '_stored'
 def encode_result(result):
     """The stored row keeps the reply once. When the turn's closing assistant message carries
     exactly ``final_response``, its ``content`` is stored as null and the row gets
-    ``_stored: {v: 1, reply_ref: <that message's index>}``. Retirement drops ``messages`` and
-    keeps ``final_response``, so a deleted session's exact retry still has its reply. A result
+    ``_stored: {v: 1, reply_ref: <that message's index>}``. Compaction drops ``messages`` and
+    keeps ``final_response``, so an old exact retry still has its reply. A result
     that already has ``_stored`` is stored whole with that value escaped as ``{v: 1, raw: ...}``."""
     if not isinstance(result, dict):
         return result

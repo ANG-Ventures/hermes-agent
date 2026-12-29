@@ -76,9 +76,13 @@ from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_attachment_files as _files
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
+from hermes_cli import kanban_db_waits as _kwaits
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
+from hermes_cli import kanban_actors as _actors
 from hermes_cli import kanban_records as _krec
+from hermes_cli import kanban_records_decisions as _krd
+from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
@@ -3167,15 +3171,15 @@ def _assert_live_board_write_allowed(path: Path) -> None:
     A deliberate operator pin to a board outside every production root — the
     documented ``HERMES_KANBAN_DB`` use — is untouched.
     """
-    live_root: Optional[Path] = None
     roots = _production_kanban_roots()
-    for target in _path_spellings(path):
-        live_root = next((r for r in roots if _is_production_board_db(target, r)), None)
-        if live_root is not None:
-            break
-    if live_root is None:
+    spellings, pinned = (_path_spellings(Path(p)) for p in (path, os.environ.get("HERMES_KANBAN_DB", "").strip() or path))
+    # A board symlinked off the root is only recognisable by the pin's spelling of the same file; resolve() keeps case.
+    same_file = pinned[0] == spellings[0] or (_path_identity(path) or ()) == _path_identity(pinned[0])
+    targets = spellings + (pinned if same_file else ())
+    hit = next(((t, r) for t in targets for r in roots if _is_production_board_db(t, r)), None)
+    if hit is None:
         return  # not a live board — nothing this guard is about.
-    _refuse_live_kanban_write(target, live_root, "open the live board read-write")
+    _refuse_live_kanban_write(*hit, "open the live board read-write")
 
 
 def _refuse_live_kanban_write(target: Path, live_root: Path, action: str) -> None:
@@ -5373,10 +5377,17 @@ def record_foreign_action(
     # here leaves no takeover/operator_override line in the journal.
     _validate_foreign_action_comments(conn, actor, action, prev_home, task_id)
     if actor.operator:
-        last = conn.execute(
-            "SELECT kind, payload FROM task_events WHERE task_id = ? "
-            "ORDER BY id DESC LIMIT 1", (task_id,),
-        ).fetchone()
+        recent = conn.execute(
+            "SELECT kind, payload, run_id FROM task_events WHERE task_id = ? "
+            "ORDER BY id DESC LIMIT 2", (task_id,),
+        ).fetchall()
+        last = recent[0] if recent else None
+        # A human send-back now commits its mirror after the override. Look
+        # past just that comment, never across runs or unrelated mutations.
+        if (action == "request-changes" and len(recent) == 2
+                and last["kind"] == "commented" and last["run_id"] is not None
+                and last["run_id"] == recent[1]["run_id"]):
+            last = recent[1]
         if last is not None and last["kind"] == "operator_override":
             try:
                 prev = json.loads(last["payload"] or "{}")
@@ -9180,6 +9191,7 @@ def add_comment(
     if_latest_release: Optional[int] = None,
     _kernel_approve: bool = False,
     grant_id: Optional[str] = None,
+    unproven_author: bool = False,
 ) -> int:
     """Append a comment, recording who wrote it and from which run/session.
 
@@ -9237,7 +9249,7 @@ def add_comment(
         with delegated_child_write(conn):
             return _add_comment_txn(
                 conn, task_id, author, body, run_id, session_ref, now,
-                claimed_author, if_latest_release,
+                claimed_author, if_latest_release, unproven_author=unproven_author,
             )
     if os.environ.get("HERMES_CRON_JOB_ID"):
         # A scheduled script's first comment can race the scheduler recording its child (Prism dc3374f870f1): wait
@@ -9247,7 +9259,7 @@ def add_comment(
         await_cron_comment_receipt()
     return _add_comment_txn(
         conn, task_id, author, body, run_id, session_ref, now, claimed_author,
-        if_latest_release,
+        if_latest_release, unproven_author=unproven_author,
     )
 
 
@@ -9318,11 +9330,13 @@ def _add_comment_txn(
     claimed_author: Optional[str] = None,
     if_latest_release: Optional[int] = None,
     grant_id: Optional[str] = None,
+    unproven_author: bool = False,
 ) -> int:
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
     signer = author.strip()
     said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
+    rulings = _krd.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
     with write_txn(conn, allow_nested=True, journals=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
@@ -9367,11 +9381,17 @@ def _add_comment_txn(
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
         _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
+        _krstate.record_comment(conn, task_id, signer, body, run_id=run_id, grant_id=grant_id)
         _krv.record_comment(conn, task_id, said, cur.lastrowid)
+        _krd.record_comment(conn, task_id, rulings, cur.lastrowid, now)
         receipt = None
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
                 conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
+        _actors.stamp_comment(conn, cur.lastrowid, author=author.strip(), run_id=run_id,
+                              task_id=task_id, session_ref=session_ref,
+                              proof="none" if unproven_author else None,
+                              grant_id=grant_id, cron_job=receipt[0] if receipt else None)
         _append_event(
             conn,
             task_id,
@@ -9714,7 +9734,9 @@ def _insert_comment(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
+    _actors.stamp_comment(conn, cur.lastrowid, author=author, run_id=run_id)
     _krp.record_comment(conn, task_id, body, run_id=run_id)
+    _krstate.record_comment(conn, task_id, author, body, run_id=run_id)
     _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
 
 
@@ -9804,16 +9826,18 @@ def _append_event(
                 "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
             )
+            _kwaits.on_event(conn, task_id, kind, payload, event_id=provisional[0], run_id=run_id, landing=_status_after)
             _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999))
             return
     now = time.time()
-    conn.execute(
+    event = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
         "actor_profile, actor_session_id, boottime, boot_id) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, run_id, kind, _json_or_null(payload), int(now), actor_profile, actor_session_id,
          boot[0] if boot else None, boot[1] if boot else None),
     )
+    _kwaits.on_event(conn, task_id, kind, payload, event_id=event.lastrowid, run_id=run_id, landing=_status_after)
     # Append-only mutation journal (card t_357330bf), stamped with the row's second. This is the single choke
     # point every lifecycle mutation already flows through, so journaling here
     # covers every event kind -- including ones added later -- without touching
@@ -10291,7 +10315,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status IN ('todo', 'blocked')")
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
-    if not due:
+    repairs = _kwaits.pending_repairs(conn)
+    if not due and not repairs:
         return 0
     promoted = 0
     with _krec.journal_at_commit(conn), write_txn(conn):
@@ -10309,6 +10334,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                 {"status": resume_status} if resume_status != "ready" else None,
             )
             promoted += 1
+        if repairs:
+            _kwaits.on_tick(conn, repairs)
     return promoted
 
 
@@ -16520,6 +16547,7 @@ def request_changes(
     claimer: Optional[str] = None,
     coverage: Optional[str] = None,
     session_ref: Optional[str] = None,
+    human_mirror: Optional[tuple[str, Optional[str]]] = None,
     operator: Optional[str] = None,
     operator_kind: Optional[str] = None, merge_main: bool = False, answer_ok: bool = False, nested: bool = False,
 ) -> tuple[bool, Optional[str]]:
@@ -16709,6 +16737,8 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
+            _actors.stamp_comment(conn, comment_cur.lastrowid, author=comment_author, run_id=int(current_run_id), task_id=task_id, send_back=True, held_run=expected_run_id, session_ref=session_ref)
+            _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _append_event(
                 conn, task_id, "commented",
@@ -16783,6 +16813,12 @@ def request_changes(
                 },
                 run_id=run_id,
             )
+        if human_mirror is not None:
+            # Bind the human verdict to the run just closed, including a parked
+            # review opened above. A rejected comment rolls back the handoff.
+            body, mirror_session = human_mirror
+            add_comment(conn, task_id, comment_author, body,
+                        run_id=int(current_run_id), session_ref=mirror_session)
         return True, implementer
 
     try:
@@ -17913,6 +17949,8 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
+            _actors.stamp_comment(conn, cur.lastrowid, author=actor.strip(), run_id=_run_id)
+            _krstate.record_comment(conn, task_id, actor, reason, run_id=_run_id)
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
             _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _append_event(
@@ -22921,12 +22959,13 @@ def _insert_dispatcher_comment(
     body: str,
 ) -> None:
     now = int(time.time())
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO task_comments "
         "(task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, 'kanban-dispatcher', ?, NULL, NULL, ?)",
         (task_id, body, now),
     )
+    _actors.stamp_comment(conn, cur.lastrowid, author="kanban-dispatcher", proof="none")
     _append_event(
         conn,
         task_id,

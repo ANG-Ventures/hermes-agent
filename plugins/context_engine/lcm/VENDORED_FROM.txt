@@ -89,6 +89,18 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.
   - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
     `GuardedConnection`, so it covers every writer. Canary: tests/context_engine/test_lcm_refused_write_leaves_no_transaction.py.
+  - A cut-off or refused model reply is not used as complete (t_39fe90b6, 2026-12-29): expansion_answer.py (fork-only)
+    reads the lcm_expand_query reply for tools.py; a cut-off answer carries `truncated: true` and a sentence, a refused one
+    is degraded, and the default cap is 16,000 (upstream main 6d5b946: 2,000, no finish-reason check). schemas.py states
+    the same default. escalation.py `SUMMARY_MIN_MAX_TOKENS` = 16,000 is the least `_call_llm_for_summary` sends as
+    max_tokens (upstream sends twice the summary budget, so 2,000 for a small condensation).
+    A reply that ended in `schema_enforcement_failed` is a failed one for both (t_e46cb4ed).
+    Canaries: tests/context_engine/test_lcm_expand_query_truncated.py, test_lcm_summary_truncated.py.
+  - Kept turns lose the thinking a compaction made worthless (t_e46cb4ed, 2026-12-29): sanitize.py `strip_unbound_thinking`,
+    called at the end of engine.py `compress`, uses the host's agent/preserved_thinking.py (route check and strip), as the
+    built-in compressor does. Only on routes that replay signed thinking to Anthropic, a host concept upstream lacks.
+    engine.py's unused copies of two sanitize.py part-type sets are gone.
+    Canary: tests/context_engine/test_lcm_strip_kept_thinking.py.
   - Lone surrogates are stored as U+FFFD (t_18e89bb6): message_content.py `scrub_surrogates` (dict keys too; one already
     taken gets `#2`), used by `normalize_content_value`, ingest_protection.py and reconcile.py. Canary: tests/context_engine/test_lcm_surrogate_text.py.
   - MessageStore connection `PRAGMA temp_store = MEMORY` (store.py _init_db; t_ba5a93d0, 2026-11-17).
@@ -124,6 +136,8 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     `_rows_the_text_matcher_reads`; `_store_id_map_by_host_uid` in front of the text map; `_emit_row`, called where
     engine.py `_assemble_context` and `_sanitize_tool_pairs` write a row of their own. A refresh that drops it leaves
     old sessions on text for ever; canary tests/context_engine/test_lcm_host_uid_bind.py fails.
+    Its cost (t_378b8346, 2026-12-29): user rows are looked up by reconcile.py `_user_row_lookup_key` (the whole text, not
+    the first paragraph), and a resume waits `_BIND_BUSY_MS` for the write lock, not the connection's 30 s.
     Origin (t_5204e295, 2026-12-28): compaction.py `CompactionMixin._emit_row` runs before reconcile.py's and puts the
     host's `origin` on a user row the engine writes: `summary`, or `context_note` for a kept objective or a note. A
     refresh that drops it leaves those rows without one; canary tests/agent/test_origin_producers.py fails.

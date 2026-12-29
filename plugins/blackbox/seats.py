@@ -33,7 +33,7 @@ _CHUNK = 400
 _PT = ZoneInfo("America/Los_Angeles")
 _USABLE_LINKS = ("linked", "claude_input_counts_cache")
 _UNLINKED = ("pending", "no_row")
-# Lanes whose recorded key is a constant, also on auxiliary rows, which do not carry ``attribution='pinned'``.
+# Lanes that may record a constant key. A main-line row says so (``attribution='pinned'``); an auxiliary row does not.
 _CONSTANT_KEY_PROVIDERS = ("gemini-bridge", "openrouter")
 
 _TURN_COLUMNS = "turn_id, parent_turn_id, platform, chat_id, is_subagent, ts_end, api_calls, interrupted, terminal_error"
@@ -123,7 +123,8 @@ def _call(row: sqlite3.Row, turn: sqlite3.Row) -> Call:
         aux=attribution.partition(":")[2] or "task" if store.is_aux_attribution(attribution) else "",
         request_id=row["cpa_request_id"])
     key = (row["sub_key"] or "").strip()
-    if key and key not in ("none", provider) and attribution != "pinned" and provider not in _CONSTANT_KEY_PROVIDERS:
+    if key and key not in ("none", provider) and attribution != "pinned" \
+            and not (call.aux and provider in _CONSTANT_KEY_PROVIDERS):
         if "@" in key:
             call.source = "withheld, not an opaque id"
         else:

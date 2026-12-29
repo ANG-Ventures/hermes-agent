@@ -1307,6 +1307,22 @@ def test_remove_without_a_retirement_deletes_both_halves(home):
     assert not (home / "cron" / "runtime_state.db").exists() and not (home / "cron" / "jobs.json").exists()
 
 
+@pytest.mark.parametrize("mode", ["0", "both", "only"])
+def test_a_removed_store_loads_empty_and_takes_a_new_job(home, monkeypatch, mode):
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", mode)
+    _job(cj, "old", 1)
+    cj.maybe_flush_runtime_mirror(force=True)
+    assert (home / "cron" / "jobs.runtime.json").exists()
+    store_pair.remove(home)
+    assert cj.load_jobs() == []
+    _job(cj, "new", 0)
+    assert [j["name"] for j in cj.load_jobs()] == ["new"]
+
+
 @pytest.mark.parametrize("journal", ["wal", "delete"])
 def test_remove_refuses_locked_database(home, journal):
     from cron import store_pair

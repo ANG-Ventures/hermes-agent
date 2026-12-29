@@ -70,6 +70,8 @@ _USER_ROW_TIMESTAMP_PREFIX = re.compile(r"^\[(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) \d{
 _USER_ROW_DISCORD_NOTE_PREFIX = re.compile(
     r"^\[Triggering message id: `[^`\n]*` — use as `message_id` for reply/react/pin via the discord tools\.\](?:\n\n)?"
 )
+_USER_ROW_PARAGRAPH_WRAPPERS = re.compile(
+    f"(?:{_USER_ROW_TIMESTAMP_PREFIX.pattern[1:]}|{_USER_ROW_DISCORD_NOTE_PREFIX.pattern[1:]})*")
 # Lines ingest_protection adds before </persisted-output> on the write path.
 _INLINE_PERSISTED_OUTPUT_METADATA_LINES = re.compile(
     r"\r?\n\[LCM persisted-output (?:marker identity: preview_sha256=[0-9a-f]{64}"
@@ -1595,35 +1597,47 @@ class ReconcileMixin(host_uid.HostUidMixin):
         return not host_sep
 
     @staticmethod
+    def _user_row_lookup_key(content: Any) -> str:
+        """A text that two user rows share whenever ``_user_row_rerenders_stored`` holds for them: without the stamps
+        and triggering notes that open a paragraph, which that rule lets a stored row have and the host row not."""
+        text, parts, start = ReconcileMixin._user_row_rerender_key(content), [], 0
+        while (end := text.find("\n\n", start)) >= 0:
+            parts.append(text[start:end])
+            wrappers = _USER_ROW_PARAGRAPH_WRAPPERS.match(text, end + 2)
+            start = wrappers.end() if wrappers else end + 2
+        return "\n\n".join([*parts, text[start:]])
+
+    @staticmethod
     def _user_row_stamps_differ(host: Any, stored: Any) -> bool:
         """Whether both user rows carry a gateway timestamp on their text and they differ.
 
         The host re-renders a stored row by adding or dropping its timestamp,
         never by changing it, so two different stamps are two sends: a re-sent
         prompt after an interrupted turn, not a re-render of the old one (Prism
-        cb28d89fa826). The stamp compared is the one right before the text; a
-        restart's ``[ts] [System note: ...]`` opening carries its own.
+        cb28d89fa826).
         """
-
-        def text_stamp(content: Any) -> str:
-            text, stamp = str(content or ""), ""
-            left = {wrapper: 1 for wrapper in _USER_ROW_WRAPPER_PREFIXES}
-            while True:
-                for wrapper in _USER_ROW_WRAPPER_PREFIXES:
-                    found = wrapper.match(text) if left[wrapper] else None
-                    if found and found.end():
-                        text = text[found.end():]
-                        left[wrapper] -= 1
-                        if wrapper is _USER_ROW_SYSTEM_NOTE_PREFIX:
-                            left[_USER_ROW_TIMESTAMP_PREFIX] = 1
-                        elif wrapper is _USER_ROW_TIMESTAMP_PREFIX:
-                            stamp = found.group(0).strip()
-                        break
-                else:
-                    return stamp
-
-        host_stamp, stored_stamp = text_stamp(host), text_stamp(stored)
+        host_stamp, stored_stamp = ReconcileMixin._user_row_stamp(host), ReconcileMixin._user_row_stamp(stored)
         return bool(host_stamp and stored_stamp and host_stamp != stored_stamp)
+
+    @staticmethod
+    def _user_row_stamp(content: Any) -> str:
+        """The gateway timestamp right before the text of a user row, or ``""``. A restart's
+        ``[ts] [System note: ...]`` opening carries its own, which is not the text's."""
+        text, stamp = str(content or ""), ""
+        left = {wrapper: 1 for wrapper in _USER_ROW_WRAPPER_PREFIXES}
+        while True:
+            for wrapper in _USER_ROW_WRAPPER_PREFIXES:
+                found = wrapper.match(text) if left[wrapper] else None
+                if found and found.end():
+                    text = text[found.end():]
+                    left[wrapper] -= 1
+                    if wrapper is _USER_ROW_SYSTEM_NOTE_PREFIX:
+                        left[_USER_ROW_TIMESTAMP_PREFIX] = 1
+                    elif wrapper is _USER_ROW_TIMESTAMP_PREFIX:
+                        stamp = found.group(0).strip()
+                    break
+            else:
+                return stamp
 
     @staticmethod
     def _stored_user_run_merged_by_host(

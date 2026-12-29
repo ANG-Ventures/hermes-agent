@@ -1,0 +1,286 @@
+"""D1 A4: the actual records verbs, comment writes and multi-board reads."""
+import json
+import sqlite3
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as rec
+from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
+from tests.hermes_cli import kanban_records_board as boards, test_kanban_records_prs as prs
+
+REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
+A, B = 'a' * 40, 'b' * 40
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    root = boards.isolate(tmp_path, monkeypatch)
+    boards.switch(root, holds='on', changes='on', links='on', prs='on')
+    monkeypatch.setattr(ident, 'operator_label_proven', lambda name: name in ('apollo', 'default'))
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    kb.init_db()
+    return root
+
+
+def held(head=A, kind='derived', carried=None):
+    from hermes_cli import kanban_records_pr_state as state
+    return state.active_holds(REPO, 11, head, approval_kind=kind, carried_from=carried)
+
+
+def stamp(head=A, **kw):
+    return 'review_coverage: ' + json.dumps(dict(pr=PR, verdict='approve', head_sha=head, **kw))
+
+
+def cli(*args):
+    return prs._cli('records', *args)
+
+
+def test_lift_again_after_push_and_retire_previous_group(home, monkeypatch):
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('worker', 'worker_run'))
+    assert cli('hold', 'set', PR, '--reason', 'one') == 0
+    assert cli('hold', 'lift', PR, '--head', A) != 0
+    assert held()[0].set_proof == 'worker_run'
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert cli('hold', 'set', PR, '--reason', 'two') == 0
+    for x, y in [(A, B), (B, A)]:
+        assert cli('hold', 'lift', PR, '--head', x) == 0
+        assert not held(x) and len(held(y)) == 2
+    assert cli('hold', 'set', PR, '--cause', 'label', '--reason', 'three') == 0
+    assert cli('hold', 'lift', PR, '--head', A, '--cause', 'label') == 0
+    assert [h.reason for h in held(B)] == ['three']
+    assert len(held(A)) == 2
+    assert cli('hold', 'set', PR, '--reason', 'four') == 0
+    assert cli('hold', 'lift', PR, '--head', A) == 0
+    assert [h.reason for h in held(B)] == ['four']
+    assert held(B, carried=A)  # a carried approval cannot release a ledger hold
+
+
+def test_batch_atomic_and_repeatable(home, monkeypatch):
+    path = home / 'batch.json'
+    row = dict(repo=REPO, number=11, cause='operator', reason='why', set_at=123, set_by='reader',
+               reads=['read.md'], lifted_head=A, lifted_at=234, lifted_by='operator')
+    args = ('hold', 'set', '--batch', str(path))
+    path.write_text(json.dumps([row, dict(row, number=-1)]))
+    assert cli(*args) != 0 and not held(B)
+    path.write_text(json.dumps([row]))
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('worker', 'worker_run'))
+    assert cli(*args) != 0 and not held(B)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('apollo', 'operator'))
+    assert cli(*args) == cli(*args) == 0
+    (h,) = held(B)
+    assert not held(A) and (h.set_by, h.set_at, json.loads(h.reads)) == ('reader', 123, ['read.md'])
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+def test_card_hold_and_link_on_second_board(home, mode):
+    boards.switch(home, holds=mode, links=mode, prs=mode)
+    from hermes_cli import kanban_records_pr_state as state
+    kb.create_board('other')
+    with kb.connect_closing(board='other') as c:
+        tid = kb.create_task(c, title='another board', board='other')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait\nstacked-on: x/y#7')
+        assert 'records_default' not in [r[1] for r in c.execute('PRAGMA database_list')]
+        assert not held(kind='operator') and held()[0].board == 'other'
+        kb.add_comment(c, tid, 'worker', 'merge-hold: release\nlands-after: x/y#8')
+        assert held()
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: release\nnot lands-after: x/y#9')
+        assert not held()
+        assert not c.execute('SELECT 1 FROM main.pr_links').fetchall()
+        assert [r.to_number for r in state.links(REPO, 11)] == [7]
+    assert cli('lands-after', PR, 'x/y#7') == 0
+    assert [(l.board, l.to_number, l.kind) for l in state.links(REPO, 11)] == [('default', 7, 'lands_after')]
+
+
+def test_stamp_hold_carry_and_limited_release(home):
+    kb.create_board('other')
+    with kb.connect_closing(board='other') as c:
+        tid = kb.create_task(c, title='other', board='other')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        assert held(A[:7].upper(), 'operator') and not held(B)
+        assert held(B, carried=A)[0].task_id == tid
+        for who in ('derived/foo', 'themis/foo', 'lane/owner', 'boomerang/operator'):
+            kb.add_comment(c, tid, 'apollo', stamp(B, by=who, release=True))
+            assert held(B, carried=A)
+        kb.add_comment(c, tid, 'worker', stamp(B, release=True))
+        assert held(B, carried=A)
+        kb.add_comment(c, tid, 'apollo', stamp(B, release=True))
+        assert not held(B, carried=A) and held(A)
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        assert not held(A) and not held(B, carried=A)
+
+
+def test_grant_release_expires_with_its_grant(home):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        limited = grants._mint(tid, verbs=['approve'])['grant_id']
+        grants._child_comment(tid, stamp(release=True), limited)
+        assert held()
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(release=True), gid)
+        assert not held()
+        assert grants.ksg.revoke(c, gid) == 1
+        assert held()
+
+
+def test_peer_release_and_machine_are_limited(home):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='peer')
+        (home / 'state').mkdir(exist_ok=True)
+        marker = home / 'state/peer-operator.disabled'
+        marker.touch()
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        peer = stamp(by='aegis/operator', release=True)
+        kb.add_comment(c, tid, 'apollo', peer)
+        kb.add_comment(c, tid, 'apollo', stamp(operator_kind='machine', release=True))
+        assert held()
+        marker.unlink()
+        kb.add_comment(c, tid, 'apollo', peer)
+        assert not held()
+
+
+def test_first_change_wins(home):
+    from hermes_cli import kanban_records_pr_state as state
+    args = ('change-set', PR, '--head', A, '--merge-base', B, '--base-ref', 'main', '--change-id', PR + ':' + B)
+    assert cli(*args, '--proof', 'prose_split', '--from-head', B) == 0
+    cli(*args, '--proof', 'generated', '--from-head', B)
+    assert state.change_of(REPO, 11, A).proof == 'prose_split'
+    assert state.change_of(REPO, 11, B) is None
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
+def test_comment_transaction(home, mode, caplog):
+    boards.switch(home, holds=mode)
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='fault')
+        c.execute('DROP TABLE pr_holds')
+        if mode == 'on':
+            with pytest.raises(sqlite3.Error):
+                kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        else:
+            kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        assert bool(kb.list_comments(c, tid)) == (mode != 'on')
+        assert caplog.text.count('holds failed in shadow') == (mode == 'shadow')
+
+
+def test_linear_rebuild(home, monkeypatch):
+    monkeypatch.setattr(prs.wire.lt, 'READ_DELAYS', (0.0,))
+    fake = prs.wire.FakeLinear()
+    a, transport, enr = prs._linear(home, 'a.db', fake)
+    tid = kb.create_task(a, title='alpha card', body='synthetic fixture note')
+    assert lo.flush(a, tid, transport).status == lo.CONFIRMED
+    fake.person_comment(prs.wire._rid(a, 'card', tid), '8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4', stamp(hold=True))
+    lin.poll(a, enr, transport)
+    b, transport, enr = prs._linear(home, 'b.db', fake)
+    lin.rebuild(b, enr, transport)
+    for c in (a, b):
+        assert [tuple(r) for r in c.execute('SELECT repo,number,held_head,blocks,set_proof FROM pr_holds')] == [
+            (REPO.lower(), 11, A, 'all', 'machine')]
+        for table in ('pr_links', 'pr_changes'):
+            assert not c.execute(f'SELECT * FROM {table}').fetchall()
+        c.close()
+
+def test_grant_repeat_cannot_replace_operator_release(home):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(release=True), gid)
+        assert grants.ksg.revoke(c, gid) == 1
+        assert not held()
+
+
+def test_human_review_claim_keeps_operator_authority(home, monkeypatch):
+    from tests.hermes_cli import test_kanban_human_review_sendback as human
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='review', assignee='builder', session_id=human.SESSION)
+        run = kb.claim_task(c, tid)
+        assert kb.request_review(c, tid, summary='ready', reviewer='human', expected_run_id=run.current_run_id)
+        rid = human._claim(monkeypatch, tid)
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(release=True), run_id=rid + 1)
+        assert held()
+        kb.add_comment(c, tid, 'apollo', stamp(release=True), run_id=rid)
+        assert not held()
+
+
+def test_child_comment_is_not_an_implementer(home, monkeypatch):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with kb.connect_closing() as c:
+        tid = prs._card(c)
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        monkeypatch.setattr(rec, 'own_run', lambda c, tid: 1)
+        monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: 'worker')
+        grants._child_comment(tid, 'lands-after: x/y#7', None, author='worker')
+        assert not c.execute('SELECT * FROM pr_links').fetchall()
+        kb.add_comment(c, tid, 'worker', 'lands-after: x/y#7')
+        assert c.execute('SELECT to_number FROM pr_links').fetchone()[0] == 7
+
+
+def test_import_requires_local_release(home, tmp_path):
+    from hermes_cli.kanban_transfer import export_board, import_board
+    kb.create_board('src')
+    with kb.connect_closing(board='src') as c:
+        tid = kb.create_task(c, title='import', board='src')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        assert not held()
+    board = import_board(export_board('src', str(tmp_path / 'x.tar.gz'))['archive'])['board']
+    assert held()[0].set_proof == 'imported'
+    with kb.connect_closing(board=board) as c:
+        kb.add_comment(c, tid, 'apollo', stamp(release=True))
+        assert not held()
+
+
+def test_retarget_conflict_not_reported_as_replay(home):
+    args = ('change-set', PR, '--head', A, '--change-id', PR + ':' + A)
+    first = (*args, '--merge-base', B, '--base-ref', 'main', '--proof', 'first')
+    assert cli(*first) == cli(*first) == 0
+    assert cli(*args, '--merge-base', A, '--base-ref', 'release', '--proof', 'retarget', '--from-head', A) != 0
+    from hermes_cli import kanban_records_pr_state as state
+    assert state.change_of(REPO, 11, A).base_ref == 'main'
+
+
+def test_triage_first_line_marker(home):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='triage', triage=True)
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        assert kb.triage_resolve_task(c, tid, to='todo', reason='lands-after: x/y#7', actor='apollo')[0]
+        assert [link.to_number for link in state.links(REPO, 11)] == [7]
+
+
+def test_card_hold_excludes_works_on(home, caplog):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='helper')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='works_on', source='opened')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        assert not held()
+        assert tid in caplog.text and 'No implementing PR' in caplog.text
+
+
+def test_later_release_preserves_direct_release(home):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='two heads')
+        for head in (A, B):
+            kb.add_comment(c, tid, 'apollo', stamp(head, hold=True))
+            assert held(head)
+            kb.add_comment(c, tid, 'apollo', stamp(head, release=True))
+        assert not held(A) and not held(B)
+
+
+def test_missing_ownership_is_diagnosed(home, caplog):
+    boards.switch(home, holds='shadow', links='shadow')
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='unmapped')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait\nlands-after: x/y#7')
+        assert c.execute('SELECT reason FROM pr_holds').fetchone()[0] == 'wait'
+        assert 'records.prs' in caplog.text and tid in caplog.text

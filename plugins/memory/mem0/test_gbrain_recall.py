@@ -324,7 +324,7 @@ def test_flag_off_is_inert_no_gbrain_call(monkeypatch):
                   mem0_rows=[{"memory": "fact one"}])
     out = _run_prefetch(p, "where did we decide the local dns split")
     assert called["n"] == 0
-    assert out == "## Mem0 Memory\n- fact one"  # exactly the legacy render
+    assert out == "## Fleet Memory\n- fact one"  # exactly the legacy render
     # explicit tool path also inert
     assert p._gbrain_pointers("q", limit=3, deadline_s=1.0) == []
     reply = json.loads(p.handle_tool_call("memory_search", {"query": "local dns split"}))
@@ -344,8 +344,8 @@ def test_gbrain_prefetch_injects_docs_block(monkeypatch):
     out = _run_prefetch(p, "where did we decide the local dns split")
     assert "## Local Docs (gbrain)" in out
     assert "ai/dora-doorbell/dora-ai-doorbell" in out
-    assert "## Mem0 Memory\n- fact one" in out
-    assert out.index("## Mem0 Memory") < out.index("## Local Docs")  # mem0 first
+    assert "## Fleet Memory\n- fact one" in out
+    assert out.index("## Fleet Memory") < out.index("## Local Docs")  # mem0 first
 
 
 def test_gbrain_search_docs_key(monkeypatch):
@@ -365,7 +365,7 @@ def test_gbrain_down_keeps_mem0_block(monkeypatch):
     monkeypatch.setattr(gbrain_recall, "gbrain_search", lambda *a, **k: [])
     p = _provider(gbrain_enabled=True, mem0_rows=[{"memory": "fact one"}])
     out = _run_prefetch(p, "where did we decide the local dns split")
-    assert out == "## Mem0 Memory\n- fact one"
+    assert out == "## Fleet Memory\n- fact one"
 
 
 def test_non_lookup_skips_gbrain(monkeypatch):
