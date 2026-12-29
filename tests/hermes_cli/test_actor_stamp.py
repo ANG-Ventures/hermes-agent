@@ -1,0 +1,203 @@
+"""D2 C2: the durable claim is not proof, even inside an operator's process."""
+import json
+import re
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_identity as ident, record_switch
+from hermes_cli import kanban_close_on_guard as guard, kanban_journal_replay as replay
+from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
+from tests.hermes_cli import kanban_records_board as rec, test_kanban_records_reviews as reviews
+from tests.hermes_cli import test_kanban_sign_grants as grants, test_kanban_linear_transport as wire
+
+COLS = 'actor_id, actor_kind, actor_proof, via_child'
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    rec.switch(home, actors='shadow')
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
+    monkeypatch.setattr(ident, 'operator_label_proven', lambda name: False)
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def board(home):
+    with kb.connect_closing() as c:
+        yield c, kb.create_task(c, title='comment test')
+
+
+def rows(c):
+    return [tuple(r) for r in c.execute(f'SELECT author, {COLS} FROM task_comments ORDER BY id')]
+
+
+def test_unproven_default(board):
+    c, tid = board
+    kb.add_comment(c, tid, 'default', 'note', session_ref=kb.derive_session_ref('session'))
+    assert rows(c) == [('default', 'apollo', 'operator_agent', 'none', 0)]
+    from hermes_cli import kanban_actors as actors
+    assert not actors.may_rule(actors.resolve('default'), rows(c)[0][3])
+
+
+def test_switch(home, board):
+    c, tid = board
+    for value in ('on', 'yes', 'bogus', '[', 'off'):
+        (home / 'config.yaml').write_text('records:\n  actors: ' + value)
+        assert record_switch.mode('actors') == 'off'
+        kb.add_comment(c, tid, 'default', value)
+        assert rows(c)[-1][1:] == (None,) * 4
+    rec.switch(home, actors='on')
+    kb.add_comment(c, tid, 'default', 'enabled')
+    assert rows(c)[-1][3] == 'none'
+
+
+def test_proofs_and_child(board, monkeypatch):
+    c, tid = board
+    monkeypatch.setattr(ident, 'operator_label_proven', lambda name: True)
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'absent')
+    kb.add_comment(c, tid, 'default', 'gateway')
+    monkeypatch.setattr(kb, '_operator_token_state', lambda: 'ok')
+    kb.add_comment(c, tid, 'default', 'token')
+    kb.add_comment(c, tid, 'unverified:default', 'claimed')
+    kb.add_comment(c, tid, 'default', 'worker', run_id=9)
+    monkeypatch.setattr(kb, '_persist_cron_receipt', lambda *a: ('job', 'execution'))
+    kb.add_comment(c, tid, 'default', 'receipt')
+    with grants.delegated_child_context(grants.CHILD_SID):
+        kb.add_comment(c, tid, 'default', 'delegated')
+    assert [r[3] for r in rows(c)] == ['gateway', 'token', 'none', 'run', 'cron', 'none']
+    assert rows(c)[-1] == ('default (subagent)', 'apollo', 'operator_agent', 'none', 1)
+
+
+def test_grant(home, board):
+    c, tid = board
+    (home / 'config.yaml').write_text("kanban:\n  sign_grants: 'on'\nrecords:\n  actors: shadow\n")
+    grant = grants._mint(tid)
+    grants._child_comment(tid, grants._approve(), grant['grant_id'])
+    assert rows(c) == [(grants._marked(grant), 'apollo', 'operator_agent', 'grant', 1)]
+
+
+def test_inline_dispatch_and_triage(board):
+    c, tid = board
+    with kb.write_txn(c):
+        kb._insert_comment(c, tid, 'kanban', 'inline', 1)
+        kb._insert_dispatcher_comment(c, tid, 'warning')
+        assert rows(c) == [('kanban', 'kanban', 'unknown', 'none', 0),
+                           ('kanban-dispatcher', 'kanban-dispatcher', 'unknown', 'none', 0)]
+    triage = kb.create_task(c, title='triage', triage=True)
+    assert kb.triage_resolve_task(c, triage, to='todo', reason='resolved', actor='ace')[0]
+    assert rows(c)[-1] == ('ace', 'ace', 'person', 'none', 0)
+
+
+def test_review_coverage(board):
+    c, _ = board
+    reviews._send_back(c, reviews._in_review(c))
+    assert rows(c)[-1][3:] == ('run', 0)
+
+
+def test_release_probe_in_savepoint(board):
+    c, tid = board
+    def latest(conn, task_id, **kw):
+        assert rows(conn) == [('apollo', 'apollo', 'operator_agent', 'none', 0)]
+        return {'raw': 'gate'}
+    assert guard._restates(c, tid, 'gate', latest, SimpleNamespace(is_machine=lambda _: False),
+                           lambda *args: True, re.compile('(?P<gate>gate)'), 'gate', 'apollo', 1)
+    assert not rows(c)
+
+
+def test_replay_never_proves(home, board, monkeypatch):
+    c, tid = board
+    with sqlite3.connect(home / 'snap') as snapshot:
+        c.backup(snapshot)
+    monkeypatch.setattr(replay.kanban_journal, 'read_entries', lambda _: [dict(
+        ts=1, task_id=tid, kind='comment_body', run_id=7, payload=dict(author='ace', body='note'))])
+    assert replay.replay_into(None, home / 'snap', home / 'copy', since=0).comments_restored == 1
+    with sqlite3.connect(home / 'copy') as restored:
+        assert rows(restored) == [('ace', 'ace', 'person', 'none', 0)]
+
+
+def test_backfill(home, board, monkeypatch):
+    from hermes_cli import kanban_actors as actors
+    c, tid = board
+    rec.switch(home, actors='off')
+    kb.add_comment(c, tid, 'default', 'run', run_id=7)
+    lost = kb.add_comment(c, tid, 'default', 'pruned', run_id=7)
+    c.execute("DELETE FROM task_events WHERE json_extract(payload,'$.comment_id')=?", (lost,))
+    for status in ('done', 'archived'):
+        other = kb.create_task(c, title=status)
+        kb.add_comment(c, other, 'default', 'closed')
+        c.execute('UPDATE tasks SET status=? WHERE id=?', (status, other))
+    rec.switch(home, actors='shadow')
+    monkeypatch.setattr(ident, 'operator_label_proven', lambda name: True)
+    kb.add_comment(c, tid, 'worker', 'already stamped')
+    assert actors.backfill(c) == {'operator_agent/none': 1, 'operator_agent/run': 1}
+    assert rows(c)[0][1:] == (None,) * 4
+    actors.backfill(c, apply=True)
+    assert [r[3] for r in rows(c)] == ['run', 'none', None, None, 'none']
+    assert not actors.backfill(c)
+
+
+def registry(home):
+    path = home / 'config' / 'actors.json'
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(dict(schema=1, external_prefixes=['linear:'], actors=[
+        dict(id='kanban', aliases=['dispatcher'], kind='automation', operator=False, spawnable=False,
+             assignee_label=None)])))
+    return path
+
+
+def test_registry(home):
+    from hermes_cli import kanban_actors as actors
+    profile = home / 'profiles' / 'daedalus-opus'
+    profile.mkdir(parents=True)
+    (profile / 'SOUL.md').touch()
+    path = registry(home)
+    assert actors.resolve('dispatcher') == actors.Actor('kanban', 'automation', False, False, None)
+    assert actors.resolve('linear:4F2A') == actors.Actor('linear:4f2a', 'external', False, False, None)
+    assert actors.resolve('daedalus-opus') == actors.Actor('daedalus-opus', 'worker', False, True, 'daedalus-opus')
+    (home / 'profiles/.deleted/daedalus-opus').mkdir(parents=True)
+    for name in ('daedalus-opus', 'linear:', '../profiles/aegis', '', None, 7):
+        assert actors.resolve(name).kind == 'unknown'
+    for bad in ('{', '[]', '{"schema":1,"actors":[],"external_prefixes":[]}'):
+        path.write_text(bad)
+        assert actors.resolve('dispatcher').kind == actors.resolve('linear:x').kind == 'unknown'
+        assert [actors.resolve(s).id for s in ('human:ace', 'default', 'human:aegis')] == ['ace', 'apollo', 'aegis']
+
+
+def test_labels(home):
+    from hermes_cli import kanban_actors as actors
+    for label in ('apollo', 'default', 'human:apollo', 'user', 'apollo/operator', ' Apollo '):
+        assert actors.resolve(label) == actors.Actor('apollo', 'operator_agent', True, False, 'human:apollo')
+    for label in ('default', 'unverified:default', 'default (subagent)', 'unverified:default (subagent)',
+                  '[grant:g-1] default (subagent)', '[grant:g-1] unverified:default'):
+        actor = actors.resolve(label)
+        assert actor.id == 'apollo'
+        assert actor.operator == (label in ('default', '[grant:g-1] default (subagent)'))
+        assert {p for p in (*actors.PROOFS, '', None) if actors.may_rule(actor, p)} == (
+            {'token', 'gateway', 'grant'} if actor.operator else set())
+
+
+def test_linear_rebuild(home, monkeypatch):
+    # lin.rebuild takes kanban_linear_rebuild.board_sync_lock; the latter has no rebuild verb.
+    registry(home)
+    monkeypatch.setattr(wire.lt, 'READ_DELAYS', (0.0,))
+    fake = wire.FakeLinear()
+    a, transport, enr = reviews._linear(home, 'a.db', fake)
+    tid = reviews._card(a, 'alpha card')
+    assert lo.flush(a, tid, transport).status == lo.CONFIRMED
+    remote = wire._rid(a, 'card', tid)
+    fake.person_comment(remote, '8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4', 'from Linear')
+    lin.poll(a, enr, transport)
+    kb.add_comment(a, tid, 'kanban', 'from our app')
+    assert lo.flush(a, tid, transport).status == lo.CONFIRMED
+    fake.person_edit(remote)
+    b, transport, enr = reviews._linear(home, 'b.db', fake)
+    lin.rebuild(b, enr, transport)
+    local, rebuilt = [ [r[1:] for r in rows(c)] for c in (a, b)]
+    assert len(rebuilt) == 1 and rebuilt[0][1:] == ('external', 'none', 0)
+    assert local == rebuilt + [('kanban', 'automation', 'none', 0)]
+    a.close()
+    b.close()
