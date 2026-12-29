@@ -951,7 +951,6 @@ def inherited_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, str
 def _listed_root_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, str]:
     """The root ``.env`` values *home*'s ``secrets.inherit_env`` lists and may take, whoever else sets the name,
     under the names ``os.environ`` uses for them (upper case on Windows)."""
-    home = Path(home)
     root = profile_layout_root(home)
     if root == home or (_home_runs_elsewhere(home) if elsewhere is None else elsewhere):
         return {}
@@ -974,8 +973,9 @@ def _listed_root_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, 
         warn_once(f"{home}: cannot read {root_env} ({type(exc).__name__}); nothing is inherited for its "
                   f"{len(patterns)} secrets.inherit_env name pattern(s)")
         return {}
+    kept_back = never_inherited((root, home))
     raw = {name: value for name, value in load_env_file(root_env).items()
-           if any(fnmatchcase(name, pattern) for pattern in patterns) and not never_inherited(name, (root, home))}
+           if any(fnmatchcase(name, pattern) for pattern in patterns) and not kept_back(name)}
     if any("${" in value for value in raw.values()):
         resolved = resolve_home_dotenv_layers(root, include_managed=False, process_home=False)[0]
         raw = {name: resolved.get(name, "") for name in raw}

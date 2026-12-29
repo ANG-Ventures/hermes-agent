@@ -7,6 +7,7 @@ stand-in for the door script. Nothing here can reach a phone.
 import asyncio
 import json
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -740,6 +741,36 @@ async def test_a_profile_whose_first_config_is_broken_is_unknown(tmp_path, monke
         assert owner_reach._intake(runner, IDS)[0] == why
     finally:
         await _drain_background_tasks(runner)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("env,why", [("", ""), ("DISCORD_BOT_TOKEN=bot-token-of-alpha-1234567890\n", "discord is unavailable")])
+async def test_the_watcher_opens_no_profile_file_on_the_event_loop(tmp_path, monkeypatch, env, why):
+    """It asks every 15 s for every served profile; those reads froze the gateway for minutes (t_2df41ecd)."""
+    from gateway import run
+    from gateway.config import load_gateway_config
+    from tests.gateway.test_multiplex_secondary_connect_parallel import _make_runner, _mkprofile
+
+    runner, home = _make_runner(tmp_path, monkeypatch)
+    alpha = _mkprofile(home, "alpha", env, "platforms: {discord: {enabled: true}}\n")
+    with run._profile_runtime_scope(alpha):
+        config = load_gateway_config()
+    runner._running, runner._profile_configs = True, {"alpha": config}
+    runner._served_profile_homes, runner._profile_adapters = {"alpha": alpha}, {"alpha": {}}
+    entered, ticks, bind = [], [], run._profile_runtime_scope
+    monkeypatch.setattr(run, "_profile_runtime_scope",
+                        lambda *a, **k: entered.append(threading.current_thread()) or bind(*a, **k))
+
+    async def tick(*read):
+        ticks.append(read)
+        runner._running = False
+
+    monkeypatch.setattr(owner_reach, "_unwatched", SimpleNamespace(dir=tmp_path, owner_ids=IDS, tick=tick))
+    monkeypatch.setattr(owner_reach, "TICK_S", 0)
+    await owner_reach.watch(runner)
+
+    assert [read[0] for read in ticks] == [why]
+    assert entered and threading.current_thread() not in entered
 
 
 def test_a_bot_that_only_a_secondary_profile_runs_counts():
