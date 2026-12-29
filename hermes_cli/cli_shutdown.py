@@ -207,6 +207,8 @@ def _invoke_interrupted_session_end(agent, session_id, reason: str, *, only_open
         with open_turn(agent) as turn:
             if turn is None and only_open:
                 return
+            if turn and only_open:  # the run's only end: an exit reason keeps it a TurnEnded for SDK subscribers
+                turn["turn_exit_reason"] = reason
             _invoke_hook("on_session_end", **{
                 "session_id": session_id, "completed": False, "interrupted": True,
                 "model": getattr(agent, "model", None), "platform": getattr(agent, "platform", None) or "cli",

@@ -923,6 +923,8 @@ def _on_turn_abandoned(turn_id: str = "", **kwargs: Any) -> Optional[bool]:
             args = {**(ours or {}), **{k: v for k, v in kwargs.items() if v is not None}, "turn_id": str(turn_id)}
             record = _abandoned_record(args, cfg)
             if record is not None and store.insert_turn(record, provisional=ours is None, move_last_turn=False):
+                # The session's buffer is this turn's now; a resumed chat's next turn fills it before a late call.
+                args["history"] = (record.ts_start, record.tools, record.tool_calls)
                 _provisional_turns[str(turn_id)] = args
                 return True
         return False
@@ -945,6 +947,7 @@ def _refresh_provisional_turn(turn_id: str) -> None:
                 return
             record = _abandoned_record(args, cfg)
             if record is not None:
+                record.ts_start, record.tools, record.tool_calls = args["history"]
                 store.insert_turn(record, move_last_turn=False)
     except Exception:
         logger.warning("blackbox provisional refresh failed", exc_info=True)

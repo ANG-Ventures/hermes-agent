@@ -124,6 +124,50 @@ def test_an_exit_hook_that_timed_out_does_not_cost_the_turn_its_own_row(hooks, m
     assert [(r[0], r[-1]) for r in _rows()] == [(TURN, 0)]
 
 
+def test_a_call_that_lands_after_the_exit_keeps_the_turns_history(hooks):
+    """Prism 58c5c8081425: the chat is resumed and its next turn fills the session's buffer; then the closed turn's
+    last call lands. Its row takes the call's usage, not the next turn's tools."""
+    agent = _agent()
+    blackbox._on_post_tool_call(tool_name="terminal", session_id="sess", args={"command": "ls"}, result="ok")
+    _close_tui(agent)
+    blackbox._sessions["sess"] = {"ts_start": 900.0, "tools": [], "tool_calls": []}
+    blackbox._on_post_tool_call(tool_name="web_search", session_id="sess", args={}, result="ok")
+    blackbox.record_api_call(
+        turn_id=TURN, seq=1, ts=901.0, provider="claude-bpr", model="claude-opus-5-5",
+        usage=CanonicalUsage(input_tokens=7, output_tokens=5), api_mode="anthropic_messages", sub_key=None,
+        attribution="wire", http_status=200, relay_synthetic=False, route_id=None)
+    assert [r[5] for r in _rows()] == [17]
+    assert _history() == (50.0, '["terminal"]', ["terminal"])
+
+
+@pytest.mark.parametrize("leave", [_close_tui, _quit_cli])
+def test_typed_subscribers_still_tell_an_interactive_exit_from_the_turns_end(hooks, leave):
+    """Prism 7978a6b33a3d: the exit now names its turn, and must stay an ``InterruptedCleanup`` for a subscriber
+    that skips those, also after the event crossed to a plugin host."""
+    from dataclasses import fields
+
+    from hermes_sdk.hooks import InterruptedCleanup, TurnEnded, turn
+
+    agent = _agent()
+    leave(agent)
+    _finish(agent)
+    events = [turn.end.snapshot(h) for h in hooks]
+    assert [(type(e), e.turn_id, e.provisional) for e in events] == [
+        (InterruptedCleanup, TURN, True), (TurnEnded, TURN, None)]
+    assert [type(turn.end.restore({f.name: getattr(e, f.name) for f in fields(e)})) for e in events] == [
+        InterruptedCleanup, TurnEnded]
+
+
+def test_a_signalled_one_shot_run_is_still_a_turn_end_for_typed_subscribers(hooks):
+    """The process is going away: this is the only end that run reports."""
+    import cli as cli_mod
+    from hermes_sdk.hooks import TurnEnded, turn
+
+    cli_mod._emit_interrupted_session_end(SimpleNamespace(agent=_agent()), reason="signal_15")
+    (event,) = [turn.end.snapshot(h) for h in hooks]
+    assert (type(event), event.turn_id, event.turn_exit_reason) == (TurnEnded, TURN, "signal_15")
+
+
 def test_an_exit_after_a_signal_row_adds_to_it(hooks):
     """A signalled one-shot run is booked at the signal, then again at its exit: the tool that finished between the
     two is on the row, and the user's text the exit does not carry stays."""
