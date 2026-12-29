@@ -17,7 +17,7 @@ _TAG_RE = re.compile(r"""(?<![\w/])MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
 _LINE_TAG_RE = re.compile(r"^(?:[^\S\n]|\[\[(?:as_document|audio_as_voice)\]\])*(?P<tag>MEDIA:)[^\S\n]*(?P<path>(?:[^\n]*\S)?)", re.MULTILINE)
 _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
 _URL_RE = re.compile(r"\w+://")
-_PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w))", re.IGNORECASE)
+_PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?:(?!\w)|(?=MEDIA:)))", re.IGNORECASE)
 _KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\.?\w)", re.IGNORECASE)
 _WORD_END_RE = re.compile(rf"\S(?=[\s{MEDIA_CJK_TERMINATORS}]|$)")
 _MAX_PATH_CHARS = 4096
