@@ -212,8 +212,8 @@ def _profile_route(home: Path) -> TaskRoute:
     _refuse_under_worker_snapshot(home)
     with delegated_profile_scope(home):
         cfg = load_config_readonly() or {}
-        request = _profile_model_request(cfg)
         try:
+            request = _profile_model_request(cfg)
             rt, backup = resolve_runtime_with_fallback(cfg, **request)
         except Exception as exc:
             raise DelegationRouteError(f"Profile at {home} has no usable model provider: {exc}") from exc
