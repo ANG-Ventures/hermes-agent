@@ -10,7 +10,7 @@ from tests.fixtures.storage_holder import raw_holder
 
 
 @pytest.mark.asyncio
-async def test_compressed_receipt_chains_its_snapshot_then_retires_history(api, owner):
+async def test_compressed_receipt_chains_its_snapshot_and_leaves_with_its_session(api, owner):
     from gateway.session_api_turn import api_execution
     from gateway.session_results import admission_result, execution_result
     seen = []
@@ -55,6 +55,4 @@ async def test_compressed_receipt_chains_its_snapshot_then_retires_history(api, 
                            primary=sid)
     assert removed
     for row in rows:
-        saved = admission_result(authority_persistence(owner), row['admission_id'])
-        assert saved['result']['messages'] == []
-        assert 'compressed-summary-sentinel' not in str(saved)
+        assert admission_result(authority_persistence(owner), row['admission_id']) is None

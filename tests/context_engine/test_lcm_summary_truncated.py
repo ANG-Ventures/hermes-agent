@@ -41,9 +41,24 @@ def _run(**kw):
 
 
 def test_cut_off_summary_is_retried_as_bullets(send):
-    calls = send(lambda model, cap: _reply(PARTIAL, "length") if cap == 1200 else _reply("- whole", "stop"))
+    replies = iter([_reply(PARTIAL, "length"), _reply("- whole", "stop")])
+    calls = send(lambda model, cap: next(replies))
     assert _run() == ("- whole", 2)
     assert [label for _m, _cap, label in calls] == ["truncated", None]
+
+
+@pytest.mark.parametrize("budget, l1_cap, l2_cap", [(1000, 16_000, 16_000), (6000, 16_000, 16_000), (12_000, 24_000, 16_000)])
+def test_every_summary_call_leaves_room_for_thinking(send, budget, l1_cap, l2_cap):
+    calls = send(lambda model, cap: _reply(PARTIAL, "length"))
+    summarize_with_escalation(text=SEGMENT, source_tokens=3000, token_budget=budget, depth=1, model="m1")
+    assert [cap for _m, cap, _label in calls] == [l1_cap, l2_cap]
+
+
+def test_the_cap_floor_does_not_widen_the_refusal_check(send):
+    """The check compares a reply with 5% of its budget: a 400-token summary of a small segment is no refusal."""
+    summary = "I can't continue the deploy until the owner answers. " + "Step done and checked. " * 70
+    send(lambda model, cap: _reply(summary, "stop"))
+    assert _run() == (summary.strip(), 1)
 
 
 def test_cut_off_summary_moves_to_the_fallback_model(send):
