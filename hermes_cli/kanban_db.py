@@ -17922,7 +17922,7 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
-            _krstate.record_comment(conn, task_id, actor, f"TRIAGE-RESOLVE -> {to}: {reason}", run_id=_run_id)
+            _krstate.record_comment(conn, task_id, actor, reason, run_id=_run_id)
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
             _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _append_event(

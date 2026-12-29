@@ -86,7 +86,7 @@ def active_holds(repo, number, head, *, carried_from=None, approval_kind):
                 rows = c.execute('''SELECT h.* FROM pr_holds h WHERE
                     (h.repo=? AND h.number=? AND (h.task_id IS NOT NULL OR ?)) OR
                     (h.repo IS NULL AND h.task_id IN (SELECT task_id FROM card_prs
-                     WHERE repo=? AND number=? AND ended_at IS NULL)) ORDER BY h.id''',
+                     WHERE repo=? AND number=? AND role='implements' AND ended_at IS NULL)) ORDER BY h.id''',
                                  (*key, slug == kb.DEFAULT_BOARD, *key))
                 for row in rows:
                     h = Hold(**dict(row), board=slug)
@@ -173,7 +173,8 @@ def _holds(c, tid, body, by, proof, grant_id):
             c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lift_reason=? WHERE task_id=?
                          AND repo IS NULL AND blocks='derived' AND lifted_at IS NULL''', (now, by, value, tid))
             if value.lower() != 'release':
-                if not c.execute('SELECT 1 FROM card_prs WHERE task_id=? AND ended_at IS NULL', (tid,)).fetchone():
+                if not c.execute("SELECT 1 FROM card_prs WHERE task_id=? AND role='implements' "
+                                 "AND ended_at IS NULL", (tid,)).fetchone():
                     _missing_owner(tid)
                 c.execute('''INSERT INTO pr_holds(task_id,blocks,cause,reason,set_by,set_proof,set_at)
                              VALUES (?,'derived','operator',?,?,?,?)''', (tid, value, by, proof, now))
@@ -196,10 +197,17 @@ def _holds(c, tid, body, by, proof, grant_id):
                 if not grant or 'release' not in json.loads(grant['verbs']):
                     continue
             lifted_by = grants.granted_author(by, grant_id) if grant_id else by
-            rows = c.execute('''SELECT id, lifted_head, lifted_by FROM pr_holds
+            rows = c.execute('''SELECT id, held_head, lifted_head, lifted_by FROM pr_holds
                                 WHERE repo=? AND number=? AND task_id=? AND held_head IS NOT NULL''',
                              (repo, n, tid)).fetchall()
-            for row_id, prior, actor in rows:
+            for row_id, held, prior, actor in rows:
+                # A direct release covers every carry from this stamp. Don't
+                # replace it with a narrower lift for a different head.
+                if _matches(prior, held) and not _matches(head, held):
+                    if not grants.parse_granted_author(actor) or any(
+                        r['stored_author'] == actor for r in grants.operator_rows_with_live_grants(c, tid)
+                    ):
+                        continue
                 # A revocable repeat must not replace an enduring operator release.
                 if grant_id and _matches(prior, head) and not grants.parse_granted_author(actor):
                     continue

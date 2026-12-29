@@ -249,6 +249,34 @@ def test_retarget_conflict_not_reported_as_replay(home):
     assert state.change_of(REPO, 11, A).base_ref == 'main'
 
 
+def test_triage_first_line_marker(home):
+    from hermes_cli import kanban_records_pr_state as state
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='triage', triage=True)
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        assert kb.triage_resolve_task(c, tid, to='todo', reason='lands-after: x/y#7', actor='apollo')[0]
+        assert [link.to_number for link in state.links(REPO, 11)] == [7]
+
+
+def test_card_hold_excludes_works_on(home, caplog):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='helper')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='works_on', source='opened')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        assert not held()
+        assert tid in caplog.text and 'No implementing PR' in caplog.text
+
+
+def test_later_release_preserves_direct_release(home):
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='two heads')
+        for head in (A, B):
+            kb.add_comment(c, tid, 'apollo', stamp(head, hold=True))
+            assert held(head)
+            kb.add_comment(c, tid, 'apollo', stamp(head, release=True))
+        assert not held(A) and not held(B)
+
+
 def test_missing_ownership_is_diagnosed(home, caplog):
     boards.switch(home, holds='shadow', links='shadow')
     with kb.connect_closing() as c:
