@@ -342,14 +342,14 @@ def snapshot_map(snapshot: Tuple[Optional[bytes], Optional[bytes]]):
     return khc.map_from_bytes(*snapshot)
 
 
-def hard_requirements(cmap, body: Optional[str], skills: Iterable[str]) -> List[str]:
+def hard_requirements(cmap, body: Optional[str], skills: Iterable[str], *, requirements=None) -> List[str]:
     """Declared + attached-skill capabilities (HARD, s2.2) under ``cmap``. A word the map
     does not define stays ``unknown:<word>`` (F4): an unresolved requirement is still a
     requirement, never read as "needs nothing" (470af3484c95). [] for an absent/invalid map."""
     from hermes_cli import kanban_host_capabilities as khc
     if cmap is None or not cmap.valid:
         return []
-    reqs, _none = khc.derive(body, skills, cmap)
+    reqs, _none = khc.derive(body, skills, cmap, requirements=requirements)
     return sorted({r.cap for r in reqs if r.strength == khc.HARD})
 
 
@@ -516,7 +516,10 @@ def boot_check(task_id: str, environ: Optional[Mapping[str, str]] = None, *,
     own = conn is None
     conn = kb.connect() if own else conn
     try:
+        from hermes_cli import kanban_db_attrs as attrs, record_switch
         row = conn.execute("SELECT body, skills FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        # The body hash cannot attest to row-only edits. Re-derive on every row-mode boot.
+        requirements = attrs.requirements(conn, task_id) if row and record_switch.mode('placement') == 'on' else None
     finally:
         if own:
             conn.close()
@@ -531,7 +534,9 @@ def boot_check(task_id: str, environ: Optional[Mapping[str, str]] = None, *,
 
     def check(snapshot):
         cmap = snapshot_map(snapshot)
-        if (isinstance(stamped, list) and record.get(ROUTE_HASH_KEY)
+        if requirements is not None:
+            reqs = hard_requirements(cmap, row["body"], skills, requirements=requirements)
+        elif (isinstance(stamped, list) and record.get(ROUTE_HASH_KEY)
                 == route_hash(row["body"], skills, fleet_dir, snapshot=snapshot)):
             reqs = [c for c in stamped if isinstance(c, str)]
         else:

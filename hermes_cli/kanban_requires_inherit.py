@@ -20,7 +20,7 @@ from hermes_cli import kanban_db_attrs as attrs, record_switch
 NOT_INHERITED_PREFIX = "requires not inherited: "
 
 
-def inherited_line(conn, parents: Iterable[str], fleet_dir, *, continues: Optional[str] = None
+def inherited_line(conn, parents: Iterable[str], fleet_dir, *, continues: Optional[str] = None, origins=None
                    ) -> Tuple[Optional[str], List[Tuple[str, str]]]:
     """``(line or None, [(word, parent), ...] not inherited)`` for a child of ``parents``.
 
@@ -53,6 +53,8 @@ def inherited_line(conn, parents: Iterable[str], fleet_dir, *, continues: Option
                     dropped.append((w, parent))
             else:
                 words.add(w)
+                if origins is not None:
+                    origins.setdefault(w, []).append(parent)
     if not words:
         return None, dropped
     line = "requires: " + ", ".join(sorted(words))
@@ -67,16 +69,27 @@ def prepare_create(conn, body, parents, fleet_dir, continues, pending_pin):
     from hermes_cli.kanban_studio_pin import add_studio_reason
 
     rows_only = record_switch.mode('placement') == 'on'
-    line, dropped = inherited_line(conn, parents, fleet_dir, continues=continues) if parents else (None, [])
+    origins = {}
+    line, dropped = inherited_line(conn, parents, fleet_dir, continues=continues, origins=origins) if parents else (None, [])
     pending = []
     if pending_pin:
         pending.append(('studio-state', 'reroute', pending_pin[0]))
         if not rows_only:
             body = add_studio_reason(body, pending_pin[0])
     if line:
-        reason = 'inherited from ' + (continues or ', '.join(parents))
         existing = set(declared_words(body)) | {item[0] for item in pending}
-        pending.extend((word, 'inherited', reason) for word in declared_words(line) if word not in existing)
+        for word in sorted(origins):
+            if word in existing:
+                continue
+            if not rows_only:
+                # The body projection retains even malformed legacy words as unknown.
+                # Do not reject the birth just to relabel that row as inherited.
+                try:
+                    attrs._check('requires', word)
+                except attrs.AttrRefused:
+                    continue
+            reason = 'inherited from ' + (continues or ', '.join(origins[word]))
+            pending.append((word, 'inherited', reason))
         if not rows_only:
             body = (body or '') + '\n' + line
     return body, pending if rows_only or record_switch.mode('attrs') != 'off' else [], dropped

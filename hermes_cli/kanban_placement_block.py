@@ -391,10 +391,13 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                 changes = [] if attrs.requirements(conn, tid).host == arg else [("host", arg)]
                 changes.extend(("requires", w) for w in words if w not in _khc.declared_words(text))
                 for name, value in changes:
-                    attrs.set_attr(conn, tid, name, value, source="reroute", reason=reroute_note(reason))
-                    written.append(conn.execute(
+                    previous = conn.execute(
                         "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
-                        (tid, name, value)).fetchone()[0])
+                        (tid, name, value)).fetchone()
+                    attrs.set_attr(conn, tid, name, value, source="reroute", reason=reroute_note(reason))
+                    written.append((previous, conn.execute(
+                        "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
+                        (tid, name, value)).fetchone()[0]))
                 if rows_only:
                     note += " Undo with " + " and ".join(
                         f"`kanban attr rm {tid} {name} {value}`" for name, value in changes) + "."
@@ -408,9 +411,12 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
             if not unblocked:
                 with _kb.write_txn(conn):
                     # A replacement, even for the same value, has a fresh id.
-                    if written:
-                        conn.executemany("UPDATE task_attrs SET removed_at=? WHERE id=? AND removed_at IS NULL",
-                                         [(now, rid) for rid in written])
+                    for previous, rid in written:
+                        retired = conn.execute(
+                            "UPDATE task_attrs SET removed_at=? WHERE id=? AND removed_at IS NULL", (now, rid))
+                        if retired.rowcount and previous:
+                            # Only our still-live replacement can undo a soft-to-hard promotion.
+                            conn.execute("UPDATE task_attrs SET removed_at=NULL WHERE id=?", (previous[0],))
                     if not rows_only:
                         conn.execute("UPDATE tasks SET body=? WHERE id=? AND status='blocked' AND body IS ?",
                                      (row["body"], tid, new_body))

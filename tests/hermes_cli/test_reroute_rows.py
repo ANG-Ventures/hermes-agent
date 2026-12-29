@@ -124,3 +124,53 @@ def test_studio_create(board, monkeypatch):
     assert 'requires:' not in kb.get_task(conn, tid).body
     row, = attrs.read_attrs(conn, tid, 'requires')
     assert row.value == 'studio-state' and row.source == 'reroute' and 'studio_launchd' in row.reason
+
+@pytest.mark.parametrize('replace_again', [False, True])
+def test_failed_studio_restores_only_displaced_row(board, cfg, monkeypatch, replace_again):
+    conn, _ = board
+    tid = _placed_block(conn, 'before', 'launchd missing; re-run on the Studio', host='ci-a')
+    attrs.set_attr(conn, tid, 'requires', 'studio-state', strength='soft', source='operator', reason='prefer')
+    before = attrs.read_attrs(conn, tid)
+
+    def fail(*args, **kwargs):
+        assert attrs.requirements(conn, tid).hard == ('studio-state',)
+        if replace_again:
+            attrs.set_attr(conn, tid, 'requires', 'studio-state', source='operator', reason='changed')
+        return False
+
+    monkeypatch.setattr(kb, 'unblock_task', fail)
+    assert blocks.reroute_placement_blocks(conn, cfg, studio_reasons={'studio-state'}) == ([], [])
+    if replace_again:
+        current, = attrs.read_attrs(conn, tid)
+        assert current.reason == 'changed' and current.strength == 'hard'
+    else:
+        assert attrs.read_attrs(conn, tid) == before
+
+
+def test_boot_rechecks_row_even_with_fresh_body_stamp(board):
+    import json
+    from hermes_cli import kanban_host_capabilities as caps
+    from tests.hermes_cli.test_kanban_placement_failfast import FIXTURES, ENFORCE_BROWSER
+    conn, _ = board
+    tid = card(conn, 'cart')
+    record = failfast.placement_record(kb.get_task(conn, tid), FIXTURES)
+    env = {hosts.PLACEMENT_ENV: json.dumps({'host': 'ace-ai', **record}), caps.CAPS_ENV: ENFORCE_BROWSER}
+    attrs.set_attr(conn, tid, 'requires', 'browser-session', source='reroute')
+    assert failfast.boot_check(tid, env, conn=conn, fleet_dir=FIXTURES).startswith('BROWSER_RAIL_ABSENT')
+
+
+def test_inherited_provenance(board):
+    conn, _ = board
+    one, two = card(conn, 'requires: docker'), card(conn, 'requires: screen')
+    child = kb.create_task(conn, title='child', parents=[one, two])
+    assert {r.value: r.reason for r in attrs.read_attrs(conn, child, 'requires')} == {
+        'docker': f'inherited from {one}', 'screen': f'inherited from {two}'}
+
+
+def test_shadow_legacy_word(board):
+    conn, modes = board
+    modes['placement'] = 'shadow'
+    parent = card(conn, 'requires: odd/word')
+    child = kb.create_task(conn, title='child', parents=[parent])
+    assert 'requires: odd/word' in kb.get_task(conn, child).body
+    assert attrs.requirements(conn, child).hard == ('odd/word',)
