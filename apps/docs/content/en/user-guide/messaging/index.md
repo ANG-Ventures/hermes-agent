@@ -383,6 +383,9 @@ Semantics are honest at-least-once:
   way after a growing backoff (30 s, then 2 min); the last budgeted attempt is left for the
   next gateway start, so an outage that outlasts the timer never strands the reply. A
   permanently unreachable chat (blocked bot, deleted group) is not retried.
+- Each chat (or topic) resends on its own, oldest reply first, at most 4 chats at a time per bot. A
+  blocked resend does not hold other chats. A new reply that is not streamed waits for the older ones
+  of its chat; a chat that is still blocked after 60 seconds is retried later and no longer waited for.
 - Redelivery is bounded: 3 attempts, 24-hour freshness, then the row is
   abandoned. Delivered rows are pruned after 7 days.
 

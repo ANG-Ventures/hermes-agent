@@ -9,6 +9,7 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Callable, Optional
 
+from gateway.obligation_resend import chat_key, older_replies_first
 from hermes_cli.observability.shared_metrics_gateway import stop_reply_clock
 
 logger = logging.getLogger("gateway.platforms.base")
@@ -54,6 +55,10 @@ async def send_ledgered_final(adapter: Any, event: Any, session_key: str, text_c
                     len(text_content), event.source.chat_id)
         if obligation_id is not None:
             await clear_turn_marker(adapter, event)  # the ledger now owns the crash recovery
+            source = event.source
+            await older_replies_first(adapter.gateway_runner, chat_key(
+                source.platform, getattr(delivery_adapter, "_owner_profile", None), source.chat_id,
+                getattr(source, "thread_id", None)), obligation_id)
         result = await delivery_adapter._send_with_retry(
             chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
