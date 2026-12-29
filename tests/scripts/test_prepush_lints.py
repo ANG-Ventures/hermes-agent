@@ -84,12 +84,24 @@ def test_a_finding_in_another_numbered_file_is_not_the_inherited_one(repo):
     ("check: 1 violation(s)", "check: 12 violation(s)", False),
     ("27 | import os", "9 | import os", False),
     ("x (bound at line 27 to a value)", "x (bound at line 9 to a value)", False),
+    # one line per file: what counts is how far it is over its allowance
+    ("FAIL a.py: 11 slots token(s), baseline 9: a", "FAIL a.py: 10 slots token(s), baseline 9: a", True),
+    ("FAIL a.py: 10 slots token(s), baseline 9: a", "FAIL a.py: 12 slots token(s), baseline 9: a", False),
+    ("FAIL a.py: 10 slots token(s), baseline 8: a", "FAIL a.py: 10 slots token(s), baseline 9: a", True),
+    ("FAIL baseline a.py: 6 > base 3: b", "FAIL baseline a.py: 5 > base 3: b", True),
+    ("core: a.py (3, baseline 1)", "core: a.py (2, baseline 1)", True),
+    ("board: a.py::f: write x5 > allowed 3 (w)", "board: a.py::f: write x4 > allowed 3 (w)", True),
+    ("board: a.py::f: write x4 > allowed 3 (w)", "board: a.py::f: write x5 > allowed 3 (w)", False),
+    ("a.py: 4 hit(s), baseline allows 2: new", "a.py: 3 hit(s), baseline allows 2: new", True),
+    # advice a cleanup sets off is not a finding
+    ("FAIL b.py: x\nnote: a.py: 2 < baseline 3; lower the row", "FAIL b.py: x", False),
+    ("b.py:1: x\nadvisory: a.py: baseline says 3, now 2: shrink", "b.py:1: x", False),
 ])
 def test_only_positions_and_counts_are_ignored_against_the_merge_base(head, base, new):
     spec = importlib.util.spec_from_file_location("_prepush_lints", REPO / "scripts/prepush-lints.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    assert mod.added({"guard": [head]}, {"guard": [base]}) == (["guard"] if new else [])
+    assert mod.added({"guard": head.splitlines()}, {"guard": base.splitlines()}) == (["guard"] if new else [])
 
 
 def test_an_inherited_ruff_finding_does_not_refuse_when_the_push_changes_the_line_beside_it(repo):

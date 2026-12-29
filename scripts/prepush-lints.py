@@ -46,6 +46,10 @@ _SNAPSHOT = re.compile(r"\S*hermes-check-tree-[^/\\\s]+[/\\]tree[/\\]?")
 _POSITION = re.compile(r"(?<!\d):\d+(?::\d+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")
 # ruff's closing lines: "1 error" against "2 errors", and one that only appears when something is fixable.
 _RUFF_SUMMARY = re.compile(r"Found \d+ errors?\b|\[\*\] \d+ fixable\b|No fixes available \(")
+# A guard that prints one line per file however many findings it has: "a.py: 11 slots token(s), baseline 9",
+# "a.py (3, baseline 1)", "site: write x5 > allowed 3", "a.py: 4 hit(s), baseline allows 2", "a.py: 5 > base 3".
+_OVER_CAP = re.compile(r"(?<!\d)(\d+)\b\D{0,40}?(?:baseline(?: allows)?|> allowed|> base) (\d+)\b")
+_ADVICE = ("note: ", "advisory: ")  # what a guard prints beside its findings: an allowance that can be lowered
 _NEW_ENOUGH = "import sys; raise SystemExit(sys.version_info < (3, 11))"
 
 
@@ -128,9 +132,18 @@ def failures(report):
 
 
 def _comparable(lines):
-    """Finding lines without what moves when nothing about them changed: the snapshot's path, positions and counts."""
-    return collections.Counter(_POSITION.sub("N", _SNAPSHOT.sub("", line)).strip() for line in lines
-                               if line.strip() and not _RUFF_SUMMARY.match(line))
+    """Finding lines without what moves when nothing about them changed: the snapshot's path, positions and counts.
+
+    A line over a file's allowance counts once per finding above it, so one more there is one more here.
+    """
+    out = collections.Counter()
+    for line in lines:
+        if not line.strip() or line.startswith(_ADVICE) or _RUFF_SUMMARY.match(line):
+            continue
+        over = _OVER_CAP.search(line)
+        weight = max(1, int(over.group(1)) - int(over.group(2))) if over else 1
+        out[_POSITION.sub("N", _OVER_CAP.sub("over", _SNAPSHOT.sub("", line))).strip()] += weight
+    return out
 
 
 def added(head, base):

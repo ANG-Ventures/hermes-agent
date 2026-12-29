@@ -12,8 +12,9 @@ For the ``lint`` job of ``.github/workflows/lint.yml``, every step without ``con
 * ``python scripts/<guard>.py ...``: ``_CI_ELSEWHERE`` has a row for that script, with ``selftest`` when the step runs it;
 * ``ruff check``: the ``ruff`` check.
 
-A blocking step of any other shape is red, so a new one is never missed. The other way round, a script of
-``_CI_ELSEWHERE`` that no blocking step runs is red unless ``ELSEWHERE`` says which workflow does.
+A blocking step of any other shape is red, so a new one is never missed. The other way round, a check that
+``scripts/check --blocking`` runs and no blocking step does is red, unless ``ELSEWHERE`` names the file that runs it
+and that file still names its script.
 
 The workflow is read as text: the job's Python has no PyYAML. Usage: python scripts/ci/check_lint_parity.py
 """
@@ -39,8 +40,20 @@ NOT_GUARDS = {
     "Determine base ref and baseline cache key": "input of the advisory ruff/ty diff",
     "Check the checkout is clean": "judges what the job left behind, not the tree",
 }
-# scripts/check name -> where CI runs it instead
-ELSEWHERE = {"boundary": "tests/scripts/test_boundary_lint.py"}
+_REPO_GUARDS = ".github/workflows/repo-guards.yml"
+# scripts/check name -> (where CI runs it instead, what that file calls it)
+ELSEWHERE = {
+    "boundary": ("tests/scripts/test_boundary_lint.py", "boundary_lint"),
+    "agents-md": (_REPO_GUARDS, "run: python3 scripts/ci/check_agents_md_size.py"),
+    "blob-size": (_REPO_GUARDS, "run: python3 scripts/ci/check_blob_size.py"),
+    "case-collisions": (_REPO_GUARDS, "run: python3 scripts/check-case-collisions.py"),
+    "dockerfile-downloads": (_REPO_GUARDS, "run: python3 scripts/ci/check_dockerfile_downloads.py"),
+    "lazy-deps": (_REPO_GUARDS, "run: python3 scripts/ci/check_lazy_deps_imports.py"),
+    "line-endings": (_REPO_GUARDS, "  python3 scripts/ci/check_line_endings.py"),
+    "no-tmp": (_REPO_GUARDS, "  python3 scripts/check_no_tmp_literals.py"),
+    "profile-archives": (_REPO_GUARDS, "run: python3 scripts/ci/check_profile_archive_boundary.py"),
+    "shebangs": (_REPO_GUARDS, "run: python3 scripts/check_bash_shebangs.py"),
+}
 
 _STEP = re.compile(r"^      - (.*)$")
 _KEY = re.compile(r"^        ([\w-]+):\s*(.*)$")
@@ -102,7 +115,7 @@ def _names(run: str) -> set[str] | None:
 def findings(text: str, check: ModuleType, root: Path = ROOT) -> list[str]:
     out: list[str] = []
     rows = {row.argv[0]: (name, row) for name, row in check._CI_ELSEWHERE.items()}
-    ran: set[str] = set()
+    ran: set[str] = set()  # names of scripts/check
     unused = set(NOT_GUARDS)
     blocking = 0
     for step in steps(text):
@@ -118,27 +131,32 @@ def findings(text: str, check: ModuleType, root: Path = ROOT) -> list[str]:
         scripts = _SCRIPT.findall(run)
         only = _names(run) if "just check" in run or "scripts/check " in run else None
         if only:
+            ran |= only
             out += [f"{where} runs check {name!r}, which scripts/check does not have"
                     for name in sorted(only - set(check._CHECKS))]
         elif scripts:
             for script in sorted({path for path, _ in scripts}):
-                ran.add(script)
                 if not (root / script).is_file():
                     out.append(f"{where} runs {script}, which does not exist")
                 if script not in rows:
                     out.append(f"{where} runs {script}, which scripts/check does not: add a row to _CI_ELSEWHERE there")
                     continue
+                ran.add(rows[script][0])
                 selftest = any(path == script and "--selftest" in args for path, args in scripts)
                 if selftest != rows[script][1].selftest:
                     out.append(f"{where} {'runs' if selftest else 'does not run'} {script} --selftest;"
                                f" set selftest={selftest} on {rows[script][0]!r} in scripts/check")
-        elif not re.match(r"ruff check\b", run):
+        elif re.match(r"ruff check\b", run):
+            ran.add("ruff")
+        else:
             out.append(f"{where} blocks and this lint cannot tell what it judges: run a scripts/ guard that scripts/check"
                        " has, or name the step in NOT_GUARDS (scripts/ci/check_lint_parity.py) with the reason")
     if not blocking:
         out.append(f"{WORKFLOW}: no blocking step found; this lint read nothing")
-    out += [f"scripts/check runs {script} ({name}) as a CI step, but no blocking step of {WORKFLOW} does"
-            for script, (name, _) in rows.items() if script not in ran and name not in ELSEWHERE]
+    for name in sorted(set(check._CHECKS) - check._ADVISORY_IN_CI - ran):
+        place, call = ELSEWHERE.get(name, (WORKFLOW, ""))
+        if not call or call not in (root / place).read_text(encoding="utf-8-sig"):
+            out.append(f"scripts/check runs {name!r} as a check CI blocks on, but no blocking step of {place} runs it")
     out += [f"NOT_GUARDS names step {name!r}, which {WORKFLOW} no longer has" for name in sorted(unused)]
     return out
 
