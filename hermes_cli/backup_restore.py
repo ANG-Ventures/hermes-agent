@@ -571,6 +571,23 @@ def set_replaced_aside(db_path: Path, named: list[str]) -> list[str]:
 
 
 _WHOLE_PREFIX = ".state-whole-"
+_STAGING_MARK = ".hermes-staging"
+
+
+def mark_staging(folder: Path) -> None:
+    """Write into a staging folder this code made the marker that says so: the folder's own name. A folder that
+    a kill left is known by it, never by its name alone."""
+    (folder / _STAGING_MARK).write_text(folder.name, encoding="utf-8")
+
+
+def _left_by_a_killed_run(home: Path) -> list[Path]:
+    """The staging folders in ``home`` that hold the marker of the run that made them."""
+    left = []
+    for folder in home.glob(f"{_WHOLE_PREFIX}*"):
+        with suppress(OSError, ValueError):
+            if not folder.is_symlink() and (folder / _STAGING_MARK).read_text(encoding="utf-8") == folder.name:
+                left.append(folder)
+    return left
 
 
 def _copied_leaving_nothing(src: Path, dst: Path) -> bool:
@@ -608,13 +625,15 @@ def whole_state_db(source: Path, home: Path, fetch: Callable[[Path], Any], *, ta
     folder of its own under ``home`` (never beside ``source``: a snapshot is not written in), with every file it
     names folded in; ``fetch(folder)`` is what brings each named file there (``StoreAdmin.make_whole``). With
     ``take`` the caller owns ``source`` and it is moved, not copied. ``CopyNotWhole`` when it cannot be made
-    whole; nothing in ``home`` but that folder was touched, and a kill leaves the folder for the next call."""
+    whole; nothing in ``home`` but that folder was touched, and a kill leaves the folder for the next call, which
+    knows it by the marker written into it (``mark_staging``) and removes no other folder."""
     if not sessions_named_by(source):
         yield source
         return
-    for stale in home.glob(f"{_WHOLE_PREFIX}*"):  # the caller holds the home's reservation: no other is in use
+    for stale in _left_by_a_killed_run(home):  # the caller holds the home's reservation: no other is in use
         shutil.rmtree(stale, ignore_errors=True)
     with tempfile.TemporaryDirectory(prefix=_WHOLE_PREFIX, dir=home) as work:
+        mark_staging(Path(work))
         copy = Path(work) / "state.db"
         if take:
             os.replace(source, copy)
@@ -655,8 +674,9 @@ class SessionFileMembers:
     def left_out(self, member: str, target: Path) -> Optional[str]:
         """None for a member that is imported as any database: one that is not at a session file's place, or that
         the archive's ``state.db`` of the same home does not name and that is not a session's own file by the
-        file's own word (read from a copy taken out of the archive), at a place the home's ``state.db`` says no
-        session's file is at. Else why it is not written into the home.
+        file's own word (read from a copy taken out of the archive), at a place where no session's file is: none
+        by the word of the file that lies there, and none the home's ``state.db`` names. Else why it is not
+        written into the home.
         Empty for one the archive holds a ``state.db`` of the same home for: that ``state.db`` takes the file in
         when it names it, whatever the file holds (one it cannot take in fails that ``state.db``), and holds the
         session itself when it does not (the file is then what a fold left behind, and that is said)."""
@@ -669,9 +689,11 @@ class SessionFileMembers:
             taken = Path(work) / target.name
             _member_to(self.zf, member, taken)
             if not _own_word_session_file(taken):
-                if target.stem in replaced_registry(target.parents[2] / "state.db"):
-                    return ("the home's state.db says a session is in the file at this place; it was not written "
-                            "over, and the file is as it was")
+                # A file that could not be set aside is named by no registry and is still a session's file.
+                if ((os.path.lexists(target) and _own_word_session_file(target))
+                        or target.stem in replaced_registry(target.parents[2] / "state.db")):
+                    return ("a session's file is at this place (by the file's own word, or the home's state.db "
+                            "names it); it was not written over, and the file is as it was")
                 return None
         if named is None:
             return ("a session's own file, and the archive holds no state.db of its home; it was not imported, and "

@@ -231,6 +231,65 @@ def test_an_import_does_not_write_another_programs_database_over_a_file_the_live
     assert kept and result == 1 and _texts(home / "state.db") == ["before the heat"]
 
 
+def test_an_import_does_not_write_another_programs_database_over_a_file_that_could_not_be_set_aside(home, tmp_path):
+    """Prism 7bf0c02a5fa7: the archive's ``state.db`` comes first and replaces the registry, the file it had named
+    cannot be set aside (no ``.trash``), and a later member lies at the file's place. No registry names the file
+    any more; it is a session's file by its own word and keeps its turns."""
+    old = _archive(home, tmp_path, file=False)
+    _heated(home, "only in the live file")
+    (home / "sessions" / ".trash").rename(home / "sessions" / ".trash-gone")
+    theirs = tmp_path / "theirs.db"
+    with closing(sqlite3.connect(theirs)) as conn:
+        conn.execute("CREATE TABLE notes (text TEXT)")
+        conn.commit()
+    archive = tmp_path / "state-first.zip"
+    with zipfile.ZipFile(old) as src, zipfile.ZipFile(archive, "w") as zf:
+        for name in src.namelist():
+            zf.writestr(name, src.read(name))
+        zf.writestr(_place(home).relative_to(home).as_posix(), theirs.read_bytes())
+
+    assert _import(archive) == 1
+    assert _named(home) == [] and _texts(_place(home)) == ["before the heat", "only in the live file"]
+
+
+def test_a_keep_host_import_keeps_what_an_earlier_one_set_aside_in_a_named_profile(home, tmp_path):
+    """Prism 4c08ef6487da: nothing under any home's ``sessions/.trash`` is pruned, whatever its name; only
+    ``hermes sessions purge`` deletes there."""
+    kept = [home / "sessions" / ".trash" / "one.db.1.replaced", home / "sessions" / ".trash" / "one.db.1.replaced-wal",
+            home / "profiles" / "work" / "sessions" / ".trash" / "two.db.2.replaced"]
+    (home / "profiles" / "work").mkdir(parents=True)
+    (home / "profiles" / "work" / "config.yaml").write_text("model: test\n", encoding="utf-8")
+    for path in kept:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"the only copy")
+    archive = tmp_path / "with-profile.zip"
+    with zipfile.ZipFile(_archive(home, tmp_path, file=False)) as src, zipfile.ZipFile(archive, "w") as zf:
+        for name in src.namelist():
+            zf.writestr(name, src.read(name))
+        zf.writestr("profiles/work/config.yaml", "model: test\n")
+
+    assert run_import(Namespace(zipfile=str(archive), force=True, keep_host=True)) is None
+    persistence_assembly.close_all_stores()
+    assert [path.read_bytes() for path in kept] == [b"the only copy"] * 3
+
+
+def test_a_fold_removes_no_folder_it_did_not_make(home, tmp_path):
+    """Prism dc2b078ef72f: a folder in the home whose name starts as the staging folder's does is not this code's
+    by its name. What a killed run left is: it holds the marker that run wrote, which names the folder."""
+    _heated(home, "in the archive's file")
+    archive = _archive(home, tmp_path)
+    (home / ".state-whole-notes").mkdir()
+    (home / ".state-whole-notes" / "notes.txt").write_text("the only copy", encoding="utf-8")
+    killed = home / ".state-whole-killed"
+    killed.mkdir()
+    backup_restore.mark_staging(killed)
+    (killed / "state.db").write_bytes(b"a copy")
+
+    assert _import(archive) is None
+    assert (home / ".state-whole-notes" / "notes.txt").read_text(encoding="utf-8") == "the only copy"
+    assert sorted(path.name for path in home.glob(".state-whole-*")) == [".state-whole-notes"]
+
+
 def test_an_import_into_a_home_with_no_state_db_publishes_a_whole_one(home, tmp_path):
     _heated(home, "in the archive's file")
     archive = _archive(home, tmp_path)
