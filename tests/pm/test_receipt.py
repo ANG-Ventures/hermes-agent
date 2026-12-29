@@ -75,6 +75,15 @@ def test_begin_record_finalize_roundtrip(homed, outcome, exit_code):
     assert json.loads(path.read_text(encoding="utf-8-sig")) == data
 
 
+def test_receipt_names_its_caller_without_argument_values(homed, monkeypatch):
+    monkeypatch.setattr("sys.argv", ["/x/hermes", "config", "set", "sk-live-abc", "--api-key", "hunter", "--token=abc",
+                                     "-z", "my private prompt", "--yes", "-psecret"])
+    receipt.begin("sync")
+    receipt.finalize("ok")
+    assert receipt.latest()["caller"]["argv"] == [
+        "/x/hermes", "config", "set", "...", "--api-key", "...", "--token", "-z", "...", "--yes", "..."]
+
+
 def test_bare_python_can_report_a_failed_bootstrap(tmp_path, monkeypatch):
     import os
     from pathlib import Path

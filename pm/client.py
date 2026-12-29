@@ -258,7 +258,7 @@ def _request(operation, arguments, *, callbacks=None, pause_event=None, project_
         arguments["names"] if "names" in arguments else [arguments["name"]])
     message = {
         "id": request_id, "operation": operation, "arguments": arguments,
-        "update_id": update_id,
+        "update_id": update_id, "caller": receipt.current_caller(),
         "callbacks": list(callbacks),
         "packages": package_definitions(names),
         "context": {"repo": str(Path(project_root).absolute() if project_root is not None else paths.repo_root()),
