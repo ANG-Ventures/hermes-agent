@@ -757,6 +757,7 @@ async def _send_settled(authority, admission_id, delivery):
     adapter, event, session_key, response, home = delivery
     # Registered by the task itself: a cancel before its first step would skip the ``finally`` below.
     send = asyncio.current_task()
+    assert send is not None  # deliver_settled runs this as a task
     _owe(authority, getattr(event, '_reply_route', None) or session_key, send,
          getattr(event, 'source', None), asyncio.Event())
     if (sends := getattr(adapter, '_background_tasks', None)) is not None:
