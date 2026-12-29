@@ -22,6 +22,7 @@ def folder(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("text", [
     "NAS /mnt/MEDIA:92% full", "disk MEDIA:92% full", "check MEDIA:OK", "the MEDIA: tag is documented",
+    "[[note]] MEDIA: tag is documented",
     "Social Media: see https://example.com/a.png", "use MEDIA:<path> to attach", "no tag, ./chart.png",
     "write `MEDIA:./nope.png` in the text", "write `MEDIA:./chart.png` in the text", "```\nMEDIA:chart.png\n```",
     'now on MEDIA: "Dune" is playing', "check MEDIA:OK; see `report.pdf`", "> MEDIA:./chart.png", '{"out": "MEDIA:./chart.png"}',
@@ -48,7 +49,7 @@ def test_a_relative_tag_becomes_a_deliverable_absolute_one(folder, tag, name):
 @pytest.mark.parametrize("tag", ["MEDIA:https://example.com/a.png", "MEDIA:/nowhere/run.log", "MEDIA:gone.pdf",
                                  "MEDIA:my gone file.pdf", 'MEDIA: "my gone file.pdf"',
                                  "MEDIA: https://example.com is down", "MEDIA: my gone file.pdf", "MEDIA: gone.pdf for details",
-                                 "MEDIA: my folder/gone file", "MEDIA: /mnt/media 92% full", "MEDIA: https://example.com/download", 'MEDIA: "https://example.com/download"'])
+                                 "MEDIA: my folder/gone file", r"MEDIA:.\gone file", r"MEDIA: ..\out\gone.log", "MEDIA: /mnt/media 92% full", "MEDIA: https://example.com/download", 'MEDIA: "https://example.com/download"'])
 def test_a_tag_left_in_the_text_is_reported(tag):
     assert len(unsent_media_tags(f"see {tag}")) == 1
 
@@ -87,7 +88,7 @@ def test_a_file_whose_name_ends_in_a_bracket_is_refused_not_dropped(folder):
     ("[[as_document]] MEDIA: my gone file", "my gone file"), ("MEDIA:", ""), ("MEDIA: chart", "chart"),
     ("Your report MEDIA: my gone file.pdf", "my gone file.pdf"), ("MEDIA:./chart.png MEDIA: my gone file.pdf", "my gone file.pdf"),
     ("Your report MEDIA: my folder/gone file", "my folder/gone file"),
-    ("MEDIA: gone \"new\" plan", "gone \"new\" plan"),
+    ("MEDIA: gone \"new\" plan", "gone \"new\" plan"), ("MEDIA: chart.png.sig", "chart.png.sig"),
 ])
 def test_a_missing_file_is_refused_with_the_quoted_form(folder, monkeypatch, message, looked_for):
     monkeypatch.chdir(folder)
