@@ -96,6 +96,32 @@ def test_hook_fails_write(board):
     assert not conn.execute("SELECT id FROM tasks WHERE title='route'").fetchone()
 
 
+def test_two_boards_and_removed_requirement(board, capsys):
+    conn, _ = board
+    tid = card(conn, 'requires: screen -- retain this note\nkeep verbatim')
+    attrs.remove_attr(conn, tid, 'requires')
+    kb.create_board(slug='second', name='second')
+    with kb.connect_closing(board='second') as other:
+        second = card(other, 'no header')
+        attrs.set_attr(other, second, 'requires', 'docker', source='inherited')
+        assert backfill.main(['--to-body', '--apply']) == 0
+        output = capsys.readouterr().out
+        assert tid in output and second in output and output.endswith('different=0\n')
+        assert 'requires:' not in kb.get_task(conn, tid).body
+        assert ' -- retain this note\nkeep verbatim' in kb.get_task(conn, tid).body
+        assert 'requires: docker' in kb.get_task(other, second).body
+
+
+def test_planned_shadow_does_not_replace_actual_answer(board):
+    conn, modes = board
+    modes['placement'] = 'shadow'
+    tid = card(conn, 'host: ace-ai')
+    attrs.set_attr(conn, tid, 'host', 'ace-media', source='reroute')
+    assert tick(conn, _plan()).routes[0]['host'] == 'ace-ai'
+    modes['placement'] = 'on'
+    assert tick(conn, _plan()).routes[0]['host'] == 'ace-media'
+
+
 def test_dependent_switch():
     assert record_switch._parse({'placement': 'on'})['placement'] == 'off'
     assert record_switch._parse({'attrs': 'shadow', 'placement': 'on'})['placement'] == 'on'

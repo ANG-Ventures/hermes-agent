@@ -5254,14 +5254,14 @@ def _placement_inputs(conn, rows):
         return mode, {}, {}
     try:
         batch = _attrs.batch_requirements(conn, (r["id"] for r in rows))
-    except (sqlite3.Error, ValueError, TypeError) as exc:
+    except (sqlite3.Error, _krec.RecordsUnreadable, ValueError, TypeError) as exc:
         _kb._log.warning("kanban placement: attrs_unreadable (%s)", type(exc).__name__)
         return mode, {}, {r["id"]: ("wait", "attrs_unreadable") for r in rows}
     return mode, batch, {}
 
 
 def _placement_diff(conn, tid, body, rows):
-    if body == rows:
+    if body == rows:  # no event lookup on agreement
         return
     pair = json.dumps([body, rows], separators=(",", ":"))
     with _kb.write_txn(conn):
@@ -5669,6 +5669,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
     from hermes_cli import kanban_continuation as _kcont
     if held and row["id"] in held:
         return held[row["id"]]
+    req = getattr(row, "requirements", None)
     _origin = _kcont.origin_route(
         conn, row, plan.config, config=_root_kanban_cfg(),
         states=getattr(plan, "continuation_states", {}), caps=caps,
@@ -5753,7 +5754,6 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # An attached skill needs a capability the Studio serves (identity-only docker included): its
         # `host: studio` pin is justified, in this check and in portable() alike (Prism f5bbe97bc028).
         studio_reasons = None
-    req = getattr(row, "requirements", None)
     pin, ignored, pin_dropped = _kwp.effective_pin(row["body"], plan.config.hosts or (),
                                                    getattr(plan.config, "pin_aliases", None), studio_reasons,
                                                    requirements=req)
@@ -7443,10 +7443,7 @@ def _dispatch_once_locked(
         # A pin is only a host the pool files name: with no pool configured
         # a ``host: <word>`` line is prose and the card runs locally.
         row_route = _unplanned_routes(conn, ready_rows, result.unknown_pins)
-        if _mode == "shadow" and not dry_run and _typed:
-            other = _unplanned_routes(conn, _typed, {})
-            for tid in _batch:
-                _placement_diff(conn, tid, row_route.get(tid, ("local", None)), other.get(tid, ("local", None)))
+
         if dry_run:
             from hermes_cli.kanban_host_affinity import studio_affinity_unplanned
             studio_affinity_unplanned(
@@ -7486,6 +7483,21 @@ def _dispatch_once_locked(
             _held = _studio_deny_unrouted(conn, r, _deny_ctx, "ready", default_assignee)
             if _held is not None:
                 row_route[r["id"]] = ("wait", _held)
+        if _mode == "shadow" and not dry_run and _typed:
+            other = _unplanned_routes(conn, _typed, {})
+            for candidate in _typed:
+                tid = candidate["id"]
+                if tid in _pause_held:
+                    continue
+                if candidate["origin_host"] and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce":
+                    other[tid] = _kcont_unplanned.origin_route(
+                        conn, candidate, _unplanned_pool, config=_root_kanban_cfg(), states={}, dry_run=True,
+                        caps=_capability_tick(_unplanned_pool)) or ("local", None)
+                if other.get(tid, ("local", None))[0] == "local":
+                    why = _studio_deny_unrouted(conn, candidate, _deny_ctx, "ready", default_assignee)
+                    if why is not None:
+                        other[tid] = ("wait", why)
+                _placement_diff(conn, tid, row_route.get(tid, ("local", None)), other.get(tid, ("local", None)))
     # Fleet pause hold, layer 1 (t_133d6efd, spec §5.8): after BOTH routing branches, before any spawn. The
     # pre-route holds win over anything a no-plan branch wrote; the post-route pass applies resume pins and
     # catches a row whose manifest appeared mid-tick.
@@ -7512,7 +7524,7 @@ def _dispatch_once_locked(
             row_route[r["id"]] = _pinned_route(r, _rt, _pins, _worktree_ports.get(r["id"]), _caps_out,
                                                planned=spillover is not None)
     if _mode == "on" and _unreadable:
-        ready_rows = _originals
+        ready_rows = _originals  # publish the wait, never an unclassified start
     # Publish before pressure-gated spawn budgets can hide hot-host demand.
     from hermes_cli import kanban_priority as _priority
     from hermes_cli import kanban_priority_door as _door

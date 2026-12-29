@@ -31,13 +31,18 @@ def _rewrite(body, wanted):
     # including punctuation, and never eat the newline of surrounding prose.
     kept = []
     for line in body.splitlines(keepends=True):
-        if caps.REQUIRES_RE.match(line) or pool.REACH_LINE_RE.match(line):
+        declaration = caps.REQUIRES_RE.match(line) or pool.REACH_LINE_RE.match(line)
+        if declaration:
+            # Keep trailing explanations even when the requirement was removed.
+            note = caps._REQUIRES_NOTE_RE.search(declaration[1])
+            if note and declaration[1][:note.start()].strip():
+                kept.append(line[declaration.start(1) + note.start():])
             continue
         pin = pool.PIN_LINE_RE.search(line)
         if pin:
             start = line.lower().rindex("host:", 0, pin.end())
             if line[:start].strip():
-                kept.append(line[:start] + line[pin.end():])
+                kept.append(line[:start] + line[len(line.rstrip("\r\n")):])
             continue
         kept.append(line)
     declarations = attrs.placement_lines(wanted)
