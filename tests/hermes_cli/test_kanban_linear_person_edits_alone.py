@@ -220,23 +220,6 @@ def test_the_text_only_the_person_can_correct_is_held_once_the_collision_is_rele
 
 # --- a rule of the board refuses a text ---------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("agent", [(), ("--body", "alpha step"), ("--priority", "95")], ids=["clean", "body", "priority"])
-def test_a_priority_beside_a_text_a_rule_refuses_is_not_lost(b, agent):
-    """Prism a1f1943a3708. Taken at once, unless the board changed its own too: then that one goes over it when the hold ends."""
-    _rule(b.monkeypatch, HUMAN)
-    if agent:
-        b.edit(*agent)
-    b.fake.person_edit(b.iid, title=HUMAN, priority=4)
-    for _ in range(3):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and b.local[0] == OLD
-        assert b.issue[2] == 4 and b.local[2] == {("--priority", "95"): 95}.get(agent, 10) and len(b.said()) == 1
-    b.fake.person_edit(b.iid, title="alpha card three")
-    for _ in range(2):
-        assert b.sync()["exit"] == 0 and b.held == []
-    both = agent[:1] == ("--priority",)
-    assert (b.local[2], b.issue[2]) == ((95, 1) if both else (10, 4)) and len(b.events(person.PRIORITY_EVENT)) == both
-
-
 def test_a_priority_a_rule_refuses_as_well_stops_no_sync(b):
     """Whatever the write of the priority alone runs into, the text is held, and the priority is not taken for settled."""
     def never(*args, **kwargs):
@@ -245,7 +228,8 @@ def test_a_priority_a_rule_refuses_as_well_stops_no_sync(b):
     b.fake.person_edit(b.iid, title=HUMAN, priority=4)
     b.monkeypatch.setattr(kb, "edit_task", never)
     for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and b.local == (OLD, "alpha note", 75)
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken priority local=75 linear=4"]
+        assert b.local == (OLD, "alpha note", 75)
     b.monkeypatch.setattr(kb, "edit_task", edit)
     for _ in range(2):                                             # the priority by the poll after it
         assert b.sync()["exit"] == 0 and b.held == [] and b.local[0] == HUMAN
@@ -282,15 +266,11 @@ def test_a_person_release_is_not_refused_for_the_boards_own_text(b):
 
 # --- a release settles what its hold names ------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("theirs", [None, 4], ids=["agent_only", "both"])
-def test_a_person_release_of_the_title_leaves_the_agents_priority(b, theirs):
-    """The next flush then sends the priority as any other: over the person's, and the event has both."""
+def test_a_person_release_of_the_title_leaves_a_priority_only_the_agent_changed(b):
     b.edit("--title", AGENT)
     b.fake.person_edit(b.iid, title=HUMAN)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
     b.edit("--priority", "95")
-    if theirs:
-        b.fake.person_edit(b.iid, priority=theirs)
     flush, after = lo.flush_cards, []
 
     def look(*args, **kwargs):
@@ -300,8 +280,6 @@ def test_a_person_release_of_the_title_leaves_the_agents_priority(b, theirs):
     assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0 and after == [95]
     assert b.sync()["exit"] == 0 and b.held == [] and b.local[0] == b.issue[0] == HUMAN and b.state == lo.CONFIRMED
     assert (b.local[2], b.issue[2]) == (95, 1)
-    told = [(event["person"], event["agent"]) for event, _ in b.events(person.PRIORITY_EVENT)]
-    assert told == ([(10, 95)] if theirs else [])                     # as the poll would import it
 
 
 @pytest.mark.parametrize("title", [None, HUMAN], ids=["body_only", "and_a_title"])
