@@ -121,7 +121,10 @@ def test_live_pin_with_a_board_id_leaves_an_explicit_scratch_board_open(live_roo
     assert not live.exists()
 
 
-def test_writable_open_of_the_pinned_live_board_by_its_resolved_path_is_refused(live_root, monkeypatch, tmp_path):
+@pytest.mark.parametrize("case_alias", [False, True])
+def test_writable_open_of_the_pinned_live_board_by_its_resolved_path_is_refused(
+    live_root, monkeypatch, tmp_path, case_alias
+):
     """``<live>/kanban -> /mnt/k``: only the inherited pin's spelling still says the file is live (Prism on #2240)."""
     from persistence.sqlite import _holder as state_holder
 
@@ -133,6 +136,13 @@ def test_writable_open_of_the_pinned_live_board_by_its_resolved_path_is_refused(
     monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — the inherited pin itself is under test
     monkeypatch.setenv("HERMES_KANBAN_DB", str(live_root / "kanban" / "boards" / "proj" / "kanban.db"))
     monkeypatch.setenv("HERMES_KANBAN_BOARD_ID", "brd_live")
+    if case_alias:
+        alias = tmp_path / "MNT-KANBAN" / "boards" / "proj" / "kanban.db"
+        if not alias.exists():  # case-sensitive volume: a hard link is the same file under the other spelling
+            alias.parent.mkdir(parents=True)
+            alias.hardlink_to(board)
+        assert alias.resolve() != board.resolve() and alias.samefile(board)
+        board = alias
     with pytest.raises(kb.LiveBoardWriteRefused):
         kb.connect(board)
     kb.connect_readonly(board).close()
