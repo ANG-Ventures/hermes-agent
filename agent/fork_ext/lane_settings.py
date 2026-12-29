@@ -87,11 +87,14 @@ def holds_key_of(lane, name, api_key) -> bool:
     return str(api_key).strip() in keys - {"", "no-key-required"}
 
 
-def pool_holds_key_of(lane, api_key) -> bool:
-    """``api_key`` is a key ``hermes auth add`` stored for ``lane``. Reads the store as it is: no seeding, no refresh.
-    True for a store that cannot be read: the key may be the lane's."""
+def stores_key_of(lane, api_key) -> bool:
+    """``api_key`` is a key kept for ``lane`` under any of its names: by a config.yaml entry, or by ``hermes auth add``.
+    Reads the store as it is: no seeding, no refresh. True for a store that cannot be read: the key may be the lane's."""
     from hermes_cli.auth import read_credential_pool
 
+    names = {lane, *(name for _key, name, _at in _config_endpoints() if rh._guarded_lane(name) == lane)}
+    if any(holds_key_of(lane, name, api_key) for name in names):
+        return True
     key = api_key.strip() if isinstance(api_key, str) else ""
     if not key:
         return False
@@ -102,6 +105,12 @@ def pool_holds_key_of(lane, api_key) -> bool:
     return any(
         isinstance(row, dict) and str(row.get("access_token") or "").strip() == key and rh._named_route(slot)[0] == lane
         for slot, rows in pools.items() if isinstance(rows, list) for row in rows)
+
+
+def is_set_to(lane, origin) -> bool:
+    """``lane``'s registry row, variable or config entry points at ``origin``, whichever other lane does too."""
+    return bool(origin) and (origin in rh._relay_origins_of(frozenset({lane})) or _variable_origin(lane) == origin or any(
+        at == origin and rh._guarded_lane(name) == lane for _key, name, at in _config_endpoints()))
 
 
 def lane_set_to(origin) -> str:

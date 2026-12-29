@@ -877,8 +877,8 @@ def naming_route(provider, requested_provider=None, base_url=None, *, api_key=No
     At another lane's address it is that lane."""
     name = _own_name(provider)
     if not name and (name := _own_name(requested_provider)) and base_url and (lane := _named_route(requested_provider)[0]):
-        from agent.fork_ext.lane_settings import pool_holds_key_of
-        if _asked_lane(base_url, requested_provider, False, api_key) is None and not pool_holds_key_of(lane, api_key):
+        from agent.fork_ext.lane_settings import stores_key_of
+        if _asked_lane(base_url, requested_provider, False, api_key) is None and not stores_key_of(lane, api_key):
             name = _lane_at(_relay_origin(base_url))
     token = _route_name.set((name, _relay_origin(base_url) if base_url else ""))
     try:
@@ -938,10 +938,12 @@ def log_only() -> bool:
     return env_var_enabled("HERMES_LANE_DOOR_LOG_ONLY")
 
 
-def refusal_only_logged(lane, host, reason) -> bool:
+def refusal_only_logged(lane, host, reason, *, unnamed_at="") -> bool:
     """The kill switch of ``lane_door`` (its docstring says what it lifts): True when a refusal must not stop the call.
-    Never for gemini-elr, whose side paths were guarded before the door."""
-    if lane == "gemini-elr" or not log_only():
+    Never for gemini-elr, whose side paths were guarded before the door, nor for a route with no name of its own at
+    gemini-elr's address (``unnamed_at``), whichever lane's key it holds."""
+    from agent.fork_ext.lane_settings import is_set_to
+    if not log_only() or lane == "gemini-elr" or is_set_to("gemini-elr", unnamed_at):
         return False
     logger.warning("lane door: %s at %r would be refused (%s); HERMES_LANE_DOOR_LOG_ONLY is set, so the call goes on",
                    lane, host, reason)
@@ -971,7 +973,8 @@ def require_loopback_lane(base_url, provider=None, requested_provider=None, *, j
         _loopback_lane_origins[_relay_origin(base_url)] = lane
         return lane
     if not (main_turn and _loopback_lane(base_url, provider, requested_provider, just_resolved, None, scoped=False)) \
-            and refusal_only_logged(lane, host, "not this machine"):
+            and refusal_only_logged(lane, host, "not this machine",
+                                    unnamed_at="" if _own_name(provider) else _relay_origin(base_url)):
         return ""
     from agent.fork_ext.lane_settings import where_set
     raise LoopbackLaneRefused(

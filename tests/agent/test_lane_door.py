@@ -30,10 +30,15 @@ BEARER = {"Authorization": f"Bearer {KEY}"}
 
 @pytest.fixture(autouse=True)
 def no_admissions(monkeypatch):
+    from agent import model_metadata
     from hermes_cli import models
 
     monkeypatch.setattr(rh, "_loopback_lane_origins", {})
     monkeypatch.setattr(models, "_probe_neg_cache", {})
+    # an endpoint's answer kept from an earlier test would hide a probe this one must see
+    for cache in ("_endpoint_model_metadata_cache", "_endpoint_model_metadata_cache_time", "_endpoint_probe_path_cache",
+                  "_endpoint_blackhole_cache"):
+        monkeypatch.setattr(model_metadata, cache, {})
 
 
 @pytest.fixture
@@ -510,6 +515,22 @@ def test_a_key_only_the_lanes_pool_holds_stays_here(slot, net):
     assert _context_window(VENDOR, OWN_KEY) == VENDOR_WINDOW   # another key at the same vendor is still not the lane's
 
 
+def test_the_lanes_entry_key_stays_here_when_an_old_alias_was_asked_for(net, own_registry):
+    """Prism 511948be9f46: ``claude-bpp`` is claude-bpr, whose ``providers:`` entry holds the key under its own name."""
+    from agent.model_metadata import get_model_context_length
+    from providers import register_provider
+    from providers.base import ProviderProfile
+
+    alias = "claude-bpp"
+    register_provider(ProviderProfile(name=LANE, aliases=(alias,), auth_type="api_key", base_url=net.url))
+    assert rh._named_route(alias)[0] == LANE
+    _fallback_runtime(VENDOR, KEY)   # writes the entry
+    get_model_context_length("lane-model", base_url=VENDOR, api_key=KEY, provider="custom", requested_provider=alias)
+    assert net.proxy == []
+    with rh.naming_route("custom", alias, VENDOR, api_key=OWN_KEY):
+        assert rh.require_loopback_lane(VENDOR) == ""   # another vendor's key is still not the lane's
+
+
 # ── The kill switch ─────────────────────────────────────────────────────────────────────────────
 
 SWITCH = "HERMES_LANE_DOOR_LOG_ONLY"
@@ -569,8 +590,9 @@ def test_the_kill_switch_never_lifts_gemini_elr_behind_another_lanes_name(net, m
     monkeypatch.setenv(SWITCH, "1")
     _config(providers={LANE: {"base_url": "http://127.0.0.1:18811/v1", "api_key": KEY},
                        "gemini-elr": {"base_url": VENDOR, "api_key": OWN_KEY}})
-    get_model_context_length("lane-model", base_url=VENDOR, api_key=OWN_KEY, provider="custom", requested_provider=LANE)
-    assert net.proxy == []
+    for key in (OWN_KEY, KEY):   # KEY: the route still holds the first lane's key
+        get_model_context_length("lane-model", base_url=VENDOR, api_key=key, provider="custom", requested_provider=LANE)
+        assert net.proxy == []
 
 
 def test_a_client_built_under_the_kill_switch_is_not_served_after_it(net, monkeypatch):
