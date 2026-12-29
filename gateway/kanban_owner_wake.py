@@ -67,7 +67,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
-from gateway.kanban_home_link import home_link
+from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards
 
 logger = logging.getLogger(__name__)
 _WINDOWS = os.name == "nt"
@@ -998,65 +998,6 @@ def _initial_cursor(conn: sqlite3.Connection, now: float) -> int:
     return int(row[0] or 0) if row else 0
 
 
-class _RowByRow:
-    """How :func:`home_scan` reads a board: each event row by itself, within a time limit. A row that cannot be read,
-    sent or classified costs that row: it is named in ``left`` (``kanban_watchers_notifier.BoardsLeftOut``), the
-    cursor goes past it, and it is read again on every scan until it can be (:func:`owed_ids`), so the other cards of
-    its board are not held up and its own wake is late, not lost. The scan on this computer reads the rows a home
-    left owed the same way. At ``until`` the scan stops where it is: the cursors it reached are its answer and the
-    next scan goes on from them."""
-
-    def __init__(self, left: Any, until: Optional[float]) -> None:
-        self.left, self.until, self.boards_left = left, until, 1
-
-    def share(self) -> Optional[float]:
-        """When the board that starts now stops: its equal part of the time that is left, so one slow board does
-        not take the others' part."""
-        if self.until is None:
-            return None
-        part = (self.until - time.monotonic()) / max(1, self.boards_left)
-        self.boards_left -= 1
-        return time.monotonic() + max(0.0, part)
-
-    def rows(self, state: Any, slug: str, stop: Optional[float], source: Iterable):
-        """The rows of ``source`` (``kanban_db_notify.rows_one_by_one``) that can be read and sent, until ``stop``.
-        One that cannot is noted and passed over; one that is gone (its card was deleted) ends its retries."""
-        for event_id, r in source:
-            if stop is not None and time.monotonic() >= stop:
-                return
-            if r is None:
-                state.row_failures.pop(f"{slug}|{event_id}", None)
-                state.cursors[slug] = max(state.cursors[slug], event_id)
-                continue
-            try:
-                if isinstance(r, Exception):
-                    raise r
-                json.dumps(dict(r))     # a value that cannot be sent (a BLOB where text belongs)
-            except Exception as exc:  # health: allow BLE001 -- a row that cannot be read or sent costs that row only
-                self.failed(state, slug, event_id, exc)
-                continue
-            yield r
-
-    def failed(self, state: Any, slug: str, event_id: int, exc: Exception) -> None:
-        fkey = f"{slug}|{event_id}"
-        state.row_failures[fkey] = state.row_failures.get(fkey, 0) + 1
-        state.cursors[slug] = max(state.cursors[slug], event_id)
-        # A PR GitHub does not answer for is not a bad row yet: it is read again, and named when it stays unknown.
-        if not isinstance(exc, PrHealthUnknown) or state.row_failures[fkey] >= ROW_RETRY_LIMIT:
-            self.left.note(slug, exc, f"event {event_id}")
-
-
-def _lost_its_file(kb: Any, state: Any, slug: str, path: Path, each: Optional[_RowByRow]) -> bool:
-    """Whether the board has no database file and so nothing to read. On the board's home (``each``) a listed board
-    without its file is one that cannot be opened (the default board is always listed: only when it was read
-    before), and that raises."""
-    if path.exists():
-        return False
-    if each is None or (slug == kb.DEFAULT_BOARD and slug not in state.cursors):
-        return True
-    raise FileNotFoundError(f"no database at {path}")
-
-
 def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
          boards: Optional[Iterable[dict]] = None, *, each: Optional[_RowByRow] = None) -> int:
     """Read new events on every board into ``state.pending``. Returns events queued. ``each``: read row by row and
@@ -1261,54 +1202,6 @@ class _Board:
         after the board is back. The time it was held is the time the home was silent or the board was moving, not
         its owner's."""
         return bool(item.get("held_away")) or now - float(item.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS
-
-
-def _held(state: WakeState) -> str:
-    """What this gateway holds for its owners, for the page about a home that does not deliver it."""
-    cards = sorted({str(card.get("task_id")) for card in state.pending.values()})
-    events = sum(len(card.get("items") or []) for card in state.pending.values())
-    if not cards:
-        return ""
-    return (f"{events} owner wake event(s) of {len(cards)} card(s) ({', '.join(cards[:8])}"
-            f"{', ...' if len(cards) > 8 else ''})")
-
-
-def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], default_health: bool,
-                 runner: Any) -> Optional[_Board]:
-    """:func:`scan` where the board is: here, or on its home (:func:`home_scan`). None when the board cannot be
-    read this tick (its home did not answer, the board is moving, or the pointer file is not one): then nothing is
-    queued or delivered, and nothing held is dropped. The gateway's ``kanban_home_link.HomeLink`` is told what the
-    home did not scan: it logs and pages a scan that stays out, as it does for a silent home."""
-    from gateway.kanban_watchers_notifier import _ask_home
-    from hermes_cli.kanban_coordinator import MOVING, NOTIFY_S, KanbanBoardAway, away
-
-    try:
-        pointer = away()
-    except (OSError, ValueError):   # the dispatcher says so and pages (kanban_pointer_fault)
-        return None
-    if pointer is None:
-        scan(state, now, default_pr_health() if pr_health is None and default_health else pr_health)
-        return _Board()
-    home_link(runner).held = _held(state)
-    for card in state.pending.values():
-        for item in card.get("items") or []:
-            item["held_away"] = True    # _Board.keeps
-    if pointer.state == MOVING:     # nobody is asked during a move, and that is no silence
-        return None
-    try:    # not sent to a home that let this tick's notifier run into its time limit: one wait a tick, not one each
-        got = _ask_home("notify-owner-scan", pointer, state={name: getattr(state, name) for name in _SCAN_STATE},
-                        now=now, within=NOTIFY_S * _SCAN_PART)
-    except KanbanBoardAway as exc:
-        logger.debug("kanban owner-wake: the board's home did not answer the scan: %s", exc)
-        home_link(runner).scanned(pointer, {"": str(exc)})
-        return None
-    home_link(runner).scanned(pointer, got.get("left_out") or {})
-    state.cursors = {str(k): int(v) for k, v in got["cursors"].items()}
-    state.comment_floor = {str(k): int(v) for k, v in got["comment_floor"].items()}
-    state.row_failures = {str(k): int(v) for k, v in got["row_failures"].items()}
-    state.pending = dict(got["pending"])
-    state.unread = {str(k): float(v) for k, v in got["unread"].items()}
-    return _Board(got["cards"])
 
 
 def routed_recipient(item: dict) -> str:
@@ -1918,8 +1811,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     else:
         board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
     if board is None:
-        if mode != "on":    # reached with a pointer file only: what the tick marked as held is saved
-            await asyncio.to_thread(state.write_owner_wake_state, now)
+        await asyncio.to_thread(state.write_owner_wake_state, now)  # what the tick marked as held (board away)
         return 0
     # Checkpoint queued inputs before dispatch when storage is available, but
     # don't withhold an owner wake if the checkpoint fails.
