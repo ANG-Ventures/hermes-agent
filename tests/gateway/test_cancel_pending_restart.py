@@ -31,7 +31,7 @@ class _DummyRunner:
         self.config = SimpleNamespace(multiplex_profiles=False)
         self.session_ticket_store = None
         self.session_runtime_descriptor = {"state": "running", "capabilities": []}
-        self.session_authorities = SimpleNamespace()
+        self.session_authorities = SimpleNamespace(serving=list)
 
     def served_profile_names(self) -> list[str]:
         return ["default"]

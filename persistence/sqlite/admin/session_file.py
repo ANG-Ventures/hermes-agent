@@ -1,8 +1,9 @@
 """A session's own SQLite file (the ``sqlite-sessions`` provider): where it is, what it holds and how it is opened.
 
 ``<home>/sessions/<2 hex>/<session id>.db``; the two digits are the first byte of SHA-256 of the id. ``prepare_home``
-makes ``sessions/`` and its 256 directories once; none is made on demand. ONE function makes a file, ``create``, and
-``session_move.heat`` is its only caller: every other open is of a file that is there and raises
+makes ``sessions/`` and its 256 directories once; none is made on demand. ONE function makes a file, ``create``, under
+a name of the heat's own (``heating_path``), and ``publish`` gives it the session's name once it is whole;
+``session_move.heat`` is their only caller: every other open is of a file that is there and raises
 ``SessionFileMissing`` when it is not. The file holds the tables a turn writes, declared as the home file declares them
 (``schema_statements``), one ``sessions`` row, the session-copy journal and its own version stamp. Which sessions have a
 file is the home file's word (``sessions.file_state``), never the directory's. No turn opens one yet.
@@ -41,6 +42,7 @@ from .._schema_ddl import DEFERRED_INDEX_SQL, PLATFORM_MSG_ID_INDEX_SQL, SCHEMA_
 from .._state import readpool
 from .._state.dbfile import _connect_tracked_db
 from ..conversation._store.uid_projection import UID_INDEX_SQL
+from . import session_copy
 
 logger = logging.getLogger("hermes_state")
 
@@ -77,9 +79,15 @@ _BLOCK_UPDATE_TRIGGER_SQL = (
     "(SELECT first_id FROM session_file_block) AND "
     f"(SELECT first_id FROM session_file_block) + {SESSION_ID_BLOCK - 1} "
     "BEGIN SELECT RAISE(ABORT, 'session_file_block: a message id of this file stays inside its block'); END")
+# A tool attempt is written with no message, session or usage row written, and the triggers of ``session_copy`` do
+# not follow ``tool_attempts``. Without these the file would stay at the version a fold recorded for it
+# (``session_blocks.settle``), and a file with an attempt the home file lacks would pass for what that fold left.
+_ATTEMPT_TICK_SQL = tuple(
+    f"CREATE TRIGGER IF NOT EXISTS session_file_attempt_{verb} AFTER {verb.upper()} ON tool_attempts BEGIN "
+    f"{session_copy.TICK} END" for verb in ("insert", "update", "delete"))
 # _MIGRATIONS[n - 1] takes a file from version n to n + 1. A migration only adds.
 _MIGRATIONS: tuple[tuple[str, ...], ...] = (
-    (_BLOCK_UPDATE_TRIGGER_SQL,), ("ALTER TABLE session_file_block ADD COLUMN heat INTEGER",))
+    (_BLOCK_UPDATE_TRIGGER_SQL,), ("ALTER TABLE session_file_block ADD COLUMN heat INTEGER",), _ATTEMPT_TICK_SQL)
 FILE_VERSION = len(_MIGRATIONS) + 1
 
 #: Every other column: its truth is the home file's row, whatever the session's file says.
@@ -105,9 +113,10 @@ def path_for(home: Path, session_id: str) -> Path:
 
 @lru_cache(maxsize=1)
 def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """``(tables and indexes, triggers on messages)`` of a session file, each as the home file's DDL declares it: no
-    index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control table. The last two
-    triggers are the file's own: they keep the ids of its rows inside its block."""
+    """``(tables and indexes, triggers)`` of a session file, those on ``messages`` each as the home file's DDL
+    declares it: no index on ``sessions``, no full-text table or trigger, no list-revision trigger, no control
+    table. The last five triggers are the file's own: two keep the ids of its rows inside its block, three move
+    its version on at a write of a tool attempt (``_ATTEMPT_TICK_SQL``)."""
     reference = sqlite3.connect(":memory:")
     try:
         reference.executescript(SCHEMA_SQL)
@@ -120,7 +129,7 @@ def schema_statements() -> tuple[tuple[str, ...], tuple[str, ...]]:
     declared = {name: sql for _, name, _, sql in rows}
     return (tuple(declared[name] for name in (*_TABLES, *_INDEXES)),
             (*(sql for kind, _, table, sql in rows if kind == "trigger" and table == "messages"), _BLOCK_TRIGGER_SQL,
-             _BLOCK_UPDATE_TRIGGER_SQL))
+             _BLOCK_UPDATE_TRIGGER_SQL, *_ATTEMPT_TICK_SQL))
 
 
 def look(path: Path) -> Optional[os.stat_result]:
@@ -235,10 +244,32 @@ def _check(conn: sqlite3.Connection, path: Path, session_id: str) -> int:
     return version[0]
 
 
+def heating_path(path: Path, heat: int) -> Path:
+    """Where the heat numbered ``heat`` makes the file it will publish at ``path``: a name in the same directory
+    that no other heat, no reader of ``sessions/<2 hex>/*.db`` and no sweep of session files takes for a session's
+    file. A heat never makes its file at the session's path: a second heat of the session (another process) may
+    move what it finds there to the trash, and SQLite opens a file's WAL by NAME, so the first heat's connection
+    would then write into the WAL of the file the second made at that path."""
+    return path.with_name(f".{path.name}.{heat}.heating")
+
+
+def heated_session(made: Path) -> Optional[str]:
+    """The session a heat's own name for its file is for; None for a file ``heating_path`` could not have made,
+    by its whole name and the shard it lies in: any other hidden ``*.heating`` file is not this store's."""
+    stem, _, number = made.name.removesuffix(".heating").rpartition(".")
+    if not (stem.startswith(".") and stem.endswith(".db") and number.isdigit()):
+        return None
+    session_id = stem[1:-len(".db")]
+    try:
+        return session_id if heating_path(path_for(made.parents[2], session_id), int(number)) == made else None
+    except SessionFileRefused:
+        return None
+
+
 def create(path: Path, session_id: str, first_message_id: int, heat: int) -> sqlite3.Connection:
-    """Make the file of one session and return its writer; ``messages`` numbers its rows from ``first_message_id``
-    and ``heat`` is the number of the heat that makes it (``heat_of``). ``session_move.heat`` is the only caller.
-    The file must not be there and its directory must be."""
+    """Make the file of one session at ``path`` (``heating_path``) and return its writer; ``messages`` numbers its
+    rows from ``first_message_id`` and ``heat`` is the number of the heat that makes it (``heat_of``).
+    ``session_move.heat`` is the only caller. The file must not be there and its directory must be."""
     _ensure_test_isolation(path)
     try:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -261,10 +292,33 @@ def create(path: Path, session_id: str, first_message_id: int, heat: int) -> sql
     try:
         return _set_up(conn, path, session_id, steps)
     except BaseException:
-        for side in ("", "-wal", "-shm"):  # this call made it and nothing names it
-            with suppress(FileNotFoundError):
-                os.unlink(f"{path}{side}")
+        discard(path)  # this call made it, under a name only this heat uses
         raise
+
+
+def discard(made: Path) -> None:
+    """Unlink a heat's own name for its file (``heating_path``) with its WAL and shared memory. Never a session's
+    path: by that name the file may be another heat's, registered."""
+    for side in ("", "-wal", "-shm"):
+        with suppress(FileNotFoundError):
+            os.unlink(f"{made}{side}")
+
+
+def publish(made: Path, path: Path) -> None:
+    """Give the finished file ``made``, which no connection writes, the session's name ``path``: one hard link,
+    which fails when the name is taken, so no file already there is ever replaced. The caller holds the home
+    file's write lock and unlinks ``made`` afterwards (``discard``). A WAL or shared-memory file at ``path`` that
+    belongs to no file (the file it was written for was moved without it) goes to the trash first: SQLite would
+    replay it into the file published here."""
+    if any(look(Path(f"{path}{side}")) is not None for side in ("-wal", "-shm")) and look(path) is None:
+        to_trash(path)
+    try:
+        os.link(made, path)
+    except FileExistsError as exc:
+        if not os.path.samefile(made, path):  # not this publication, run again
+            raise SessionFileRefused("changed", f"{path} is there, put by another heat or a restore since this "
+                                                "heat began; nothing of it was changed: heat the session again") from exc
+    _fsync_dir(path.parent)
 
 
 def open_writer(path: Path, session_id: str, *, busy_s: float = 1.0,

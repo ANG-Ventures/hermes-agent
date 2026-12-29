@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from agent.i18n import t
+from agent.interrupt_control import deliver_for_gateway_stop
 from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
 from gateway.restart import (
     DEFAULT_GATEWAY_BUSY_DRAIN_TIMEOUT, DEFAULT_GATEWAY_BUSY_DRAIN_TURNS,
@@ -352,18 +353,17 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
 
     def _interrupt_deferred_agent_workers(self, reason: str) -> int:
         """Request cancellation of detached executor-backed agent work."""
-        from gateway.run import _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN, request_hard_interrupt
+        from gateway.run import request_hard_interrupt
         workers = getattr(self, "_deferred_agent_workers", None)
         if not isinstance(workers, dict):
             return 0
-        interrupted = 0
-        seen: set[int] = set()
+        interrupted, seen = 0, set()
         for future, agent in list(workers.items()):
             if future.done() or agent is None or id(agent) in seen:
                 continue
             seen.add(id(agent))
             try:
-                request_hard_interrupt(agent, reason, tool_reason=_INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN)
+                deliver_for_gateway_stop(request_hard_interrupt, agent, reason)
                 interrupted += 1
             except Exception as exc:
                 logger.debug("Failed interrupting deferred agent worker during shutdown: %s", exc)
@@ -750,15 +750,13 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         self._external_drain_active = False
         if self._draining or not self._running:
             logger.info(
-                "External drain marker cleared during shutdown — not reverting "
-                "to running (shutdown takes precedence)."
-            )
+                "External drain marker cleared during shutdown — not reverting to running (shutdown takes precedence).")
             return
-        logger.info(
-            "External drain RELEASED (.drain_request.json removed) — "
-            "re-accepting new turns; gateway_state -> %s.", self._serving_state(),
-        )
+        logger.info("External drain RELEASED (.drain_request.json removed) — "
+                    "re-accepting new turns; gateway_state -> %s.", self._serving_state())
         self._update_runtime_status(self._serving_state())
+        from gateway.session_ingress import resume_paused_drains
+        resume_paused_drains(self)  # a restart called off during this drain left them to it
 
     async def _drain_control_watcher(self, interval: float = 1.0) -> None:
         """Poll ``.drain_request.json`` at 1s: present -> enter drain, absent -> exit; a stale epoch = absent."""
@@ -888,12 +886,12 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
 
     def _interrupt_running_agents(self, reason: str) -> None:
         from gateway import kanban_boomerang_wake
-        from gateway.run import _AGENT_PENDING_SENTINEL, _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN, request_hard_interrupt
+        from gateway.run import _AGENT_PENDING_SENTINEL, request_hard_interrupt
         for session_key, agent in list(self._running_agents.items()):
             if agent is _AGENT_PENDING_SENTINEL:
                 continue
             with _log_suppressed(logging.DEBUG, "Failed interrupting agent during shutdown: %s"):
-                request_hard_interrupt(agent, reason, tool_reason=_INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN)
+                deliver_for_gateway_stop(request_hard_interrupt, agent, reason)
                 logger.debug("Interrupted running agent for session %s during shutdown", session_key)
         # API/desk/managed-worker turns and side agents never enter _running_agents: the drain waited.
         for count, what in (

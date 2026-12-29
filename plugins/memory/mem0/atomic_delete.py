@@ -62,6 +62,11 @@ def _never_ends(answer):
     return state and f"a {state} save of this memory is in the way and does not end by itself; an operator has to run it again or remove it"
 
 
+def _timed_out(error):
+    """This call hung up. A socket's own timeout can come just before the deadline's, inside the URLError that _request_once words."""
+    return isinstance(error, TimeoutError) or isinstance(getattr(error.__cause__, "reason", None), TimeoutError)
+
+
 def _inspected(provider, client, mid, until):
     """(the inspection, "") or ({}, why nothing is sent). A save that the store is still writing is waited for."""
     limit = until
@@ -75,8 +80,8 @@ def _inspected(provider, client, mid, until):
             if refusal == "memory not found" and mid.startswith("fact:"):   # a turn that is saved anew gives its facts new ids
                 refusal += "; search again for its id now"
             return {}, refusal or f"inspection failed (HTTP {e.code})"
-        except Exception:
-            if limit < until and time.monotonic() >= limit:   # hung up on by this call: the store's last word stands
+        except Exception as e:
+            if limit < until and time.monotonic() >= limit and _timed_out(e):   # the store's last word stands
                 return {}, _WRITING
             logging.getLogger(__name__).warning("The store did not answer an inspection", exc_info=True)
             provider._record_failure()

@@ -2771,8 +2771,8 @@ def _read_main_field(field: str, *, readonly: bool, lower: bool = False) -> str:
         return value.lower() if lower else value
     with contextlib.suppress(Exception):
         from hermes_cli import config as _cfg_mod
-        cfg = (_cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config)()
-        model_cfg = cfg.get("model", {})
+        from hermes_cli.runtime_provider_custom import default_model_block
+        model_cfg = default_model_block((_cfg_mod.load_config_readonly if readonly else _cfg_mod.load_config)())
         if field == "model" and isinstance(model_cfg, str) and model_cfg.strip():
             return model_cfg.strip()
         if isinstance(model_cfg, dict):
@@ -4542,7 +4542,7 @@ def _try_main_agent_model_fallback(
         client, resolved_model = resolve_provider_client(provider=main_provider, model=main_model)
     except Exception:
         client, resolved_model = None, None
-    if client is None:
+    if client is None or is_unrouted_base_url(getattr(client, "base_url", "")):
         return None, None, ""
     label = f"main-agent({main_provider})"
     logger.info("Auxiliary %s: %s on %s — falling back to main agent model %s (%s)",
@@ -4552,19 +4552,7 @@ def _try_main_agent_model_fallback(
 
 # Context-window screening for runtime fallback chains: the startup feasibility check filters
 # too-small aux models; runtime chains must too, or compression stops at a reachable-but-too-small
-# candidate. ``None`` (unknown) passes through.
-
-# ── Context-window screening for runtime fallback chains (issue #52392) ── When the runtime auxiliary
-# fallback chain selects a candidate that is reachable but has a context window smaller than the compression
-# task requires, the call errors out instead of continuing to the next, viable candidate. The startup
-# feasibility check in ``agent.conversation_compression.check_compression_model_feasibility`` already
-# filters too-small auxiliary models at startup, but the runtime fallback chain
-# (``_try_configured_fallback_chain`` and ``_try_main_fallback_chain``) does not apply the same filter, so
-# compression can stop at the first alive door even if the room behind it is too small. The helpers below
-# screen each candidate by its effective context window before it is returned. ``None`` results from
-# ``get_model_context_length`` are passed through (we cannot prove a model is too small, so we do not block
-# it). This preserves the existing fallback surface for unrecognised/custom models while closing the gap on
-# the well-known ones.
+# candidate. ``None`` (unknown) passes through. (#52392)
 def _task_minimum_context_length(task: Optional[str]) -> Optional[int]:
     """Minimum context length for an auxiliary task; None = no floor (only ``compression`` has one)."""
     return MINIMUM_CONTEXT_LENGTH if task == "compression" else None
@@ -4704,6 +4692,9 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
         api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None, **named_custom_runtime(
             provider, entry.get("requested_provider"), route.get("base_url"), route.get("api_key")),
     )
+    if client is not None and is_unrouted_base_url(getattr(client, "base_url", "")):
+        logger.info("Auxiliary fallback skip: %s/%s has no address right now", provider, model)
+        return None, None
     if client is not None:
         with contextlib.suppress(Exception):
             client._hermes_fallback_destination = _fallback_destination_from_entry(route, client, resolved_model)
@@ -8809,6 +8800,8 @@ def _should_retry_same_provider(task: Optional[str], failure: aux_errors.Failure
     to fallback."""
     if not aux_errors.same_provider_retry(failure.verdict) or aux_errors.is_context_length_error(failure.error):
         return False
+    if is_unrouted_base_url(getattr(failure.client, "base_url", "")):
+        return False  # a lane with no address refuses every retry
     if _should_skip_same_provider_retry(task, failure):
         logger.info("Auxiliary %s%s: timeout on the critical path; "
                     "skipping same-provider retry and falling back: %s", task, tag, failure.error)

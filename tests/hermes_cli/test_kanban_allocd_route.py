@@ -1141,3 +1141,30 @@ def test_measure_with_no_socket_never_runs_ssh(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="no live ssh master"):
         kh.measure_run_footprint(FP, runner=run)
     assert calls == []
+
+
+def test_a_renewal_allocd_did_not_answer_is_not_a_leak(home, allocd, monkeypatch, caplog):  # health: allow F811 -- pytest fixture
+    """2026-12-28 t_11047991: the row stood and was released normally 38 min after it was logged as a leak."""
+    f = Fleet()
+    _pressure_from_fleet(home, f)
+    plan = _plan(home, f, now=time.time())
+    plan.signal.allocd = kh.ALLOCD_ON
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha")
+        kbd.dispatch_once(conn, spawn_fn=lambda *a, **kw: FAKE_PID, max_spawn=4, spawn_paused=None, spawn_limit=0,
+                          spillover=plan, reconcile_orphans=False)
+        run_id = conn.execute("SELECT current_run_id FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
+        rid, _via = kh.run_reservation(conn, tid, run_id)
+    real = alloc_client._call
+
+    def call(path, *a, **kw):
+        if path == "/renew":
+            raise alloc_client.Unreachable("timed out")
+        return real(path, *a, **kw)
+
+    monkeypatch.setattr(alloc_client, "_call", call)
+    got = kh.renew_running([{"slug": "default"}], lambda board=None: kb.connect(board=board),
+                           home / placement.RESERVATIONS_REL)
+    assert got == {"renewed": 0, "lapsed": 0}
+    assert "LEAK" not in caplog.text and f"renewal of reservation {rid}" in caplog.text
+    assert rid in {r["id"] for r in placement._read_ledger(home / placement.RESERVATIONS_REL)["rows"]}

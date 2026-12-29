@@ -71,6 +71,7 @@ from typing import Any, Callable, Iterable, Optional
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_operator_home as _oph
 from gateway import kanban_wake_freshness as _fresh
+from gateway import wake_digest
 from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
 
 logger = logging.getLogger(__name__)
@@ -1639,6 +1640,7 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
                 card_id=single_card(c.get("task_id") for c in cards or []),
             ),
             "kanban_owner_wake": True,
+            **(wake_digest.mechanical_line_meta(_items, describe) if one else {}),
             # t_fae510f4 (Prism 9f4bb886b423): a turn made ONLY of review-deadman pages may be folded into
             # the card's queued wake; a mixed batch (or a boomerang re-surface of a deadman row) never is.
             **({"wake_deadman_only": True} if _items and all(

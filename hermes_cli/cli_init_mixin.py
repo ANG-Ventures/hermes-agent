@@ -250,6 +250,7 @@ class CLIInitMixin:
                 _named_custom = None
             _provider_default = str((_named_custom or {}).get("model") or "").strip()
         _startup_provider_override = _startup_base_url_override = _startup_api_key_override = ""
+        _startup_route = None
         if self.model and not _provider_default:
             from hermes_cli.model_switch import AliasKeyBlank, resolve_startup_model_route
 
@@ -284,7 +285,7 @@ class CLIInitMixin:
         # a different provider+model with only a one-line banner (measured 2026-09-18). Applies
         # ONLY to an explicit CLI arg; config `model.default` is already a concrete id.
         _inline_provider_override: Optional[str] = None
-        if model and not _startup_provider_override and not self.model.lower().startswith("moa:"):
+        if model and _startup_route is None and not self.model.lower().startswith("moa:"):
             from hermes_cli.model_switch import resolve_startup_model_arg
             _inline_provider_override, self.model = resolve_startup_model_arg(
                 self.model,

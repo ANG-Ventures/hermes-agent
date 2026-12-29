@@ -3,7 +3,7 @@ import asyncio
 import logging
 import time
 from contextvars import ContextVar
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
@@ -111,6 +111,9 @@ async def admit_message(authority, event):
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
         return None if status == 'terminal' else await _redelivered_unknown(authority, admissions, receipt, row)
+    if adopters.get(receipt.admission_id) is event:
+        # The chat this task sends the reply to: a /new moves the session off it while the turn runs.
+        event._reply_sender = (authority.sessions[receipt.ref.session_id].route, asyncio.current_task())
     if accepted is not None and not accepted.done():
         accepted.set_result(None)
     try:
@@ -127,6 +130,52 @@ async def admit_message(authority, event):
     finally:
         if adopters.get(receipt.admission_id) is event:
             del adopters[receipt.admission_id]
+
+
+def owe_reply(authority, event):
+    """The task waiting on *event* now sends its reply: until it is out no drain claims a turn of that chat
+    (``previous_reply_out``). Kept per chat, not per session: /new and a reopened restart start another drain."""
+    route, sender = event._reply_sender
+    released = event._gateway_marker_released = asyncio.Event()  # set by the adapter's ``_release_turn_marker``
+    sender.add_done_callback(lambda _task: released.set())
+    _registry(authority, 'replies_owed').setdefault(route, []).append((released, sender, event.source))
+    return released
+
+
+async def previous_reply_out(authority, ref, live):
+    """Hold the drain until the chat's previous reply is sent or its sender has ended, with no time limit (as
+    on the in-process queue). False: the drain must exit; the reply stays owed to the next drain."""
+    if not (owed := _registry(authority, 'replies_owed')):
+        return True
+    while sending := [released for released, *_ in owed.get(live.route, ()) if not released.is_set()]:
+        if authority._drain_stopping(ref, live):
+            return False
+        with suppress(TimeoutError):
+            await asyncio.wait_for(sending[0].wait(), 1.0)
+    owed.pop(live.route, None)
+    return True
+
+
+def resume_paused_drains(runner):
+    """A restart was called off and no external drain is on: messages whose drain exited for it are answered now,
+    not at the chat's next message. No-op for a profile that is being retired."""
+    from gateway.session_authorities import serving_authorities
+    for authority in serving_authorities(runner):
+        paused, authority.paused_by_drain = authority.paused_by_drain, {}
+        for session_id, ref in paused.items():
+            if session_id in authority.sessions:
+                authority._schedule(ref)
+
+
+def cancel_owed_reply(authority, route):
+    """/stop and /new: the reply still being sent to *route* is not sent any more. The chat's next turn
+    waits for the sender to end, not for the command."""
+    for released, sender, source in _registry(authority, 'replies_owed').get(route, ()):
+        if not (released.is_set() or sender.cancelling()):  # a second cancel would cut its cleanup short
+            expected = getattr(authority.runner._adapter_for_source(source), '_expected_cancelled_tasks', set())
+            expected.add(sender)  # reported as cancelled, not failed
+            sender.add_done_callback(expected.discard)
+            sender.cancel()
 
 
 def _marker_adopters(authority):
@@ -736,8 +785,8 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
         finally:
             settle_busy_arrival(event)
             await close_observed_turn(event, delivered)
-            # Clears the marker if no ledgered send did, then wakes the drain's bounded wait,
-            # which listens on the adopter (``event``).
+            # Clears the marker if no ledgered send did, then wakes the drain, which listens on
+            # the adopter (``event``).
             await adapter._release_turn_marker(delivery_event)
             await adapter._release_turn_marker(event)
             await _run_own_post_delivery(adapter, session_key, event)

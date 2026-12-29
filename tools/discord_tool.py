@@ -38,6 +38,7 @@ MAX_ARCHIVE_DELAY_S = 7 * 24 * 3600
 _DISCORD_RESPONSE_BODY_MAX_BYTES = 4 * 1024 * 1024
 _DISCORD_ERROR_BODY_MAX_BYTES = 64 * 1024
 _REPLY_TO_CONTENT_CHARS = 300
+_MESSAGE_TYPE_REPLY = 19
 _REFERENCE_TYPE_FORWARD = 1  # message_reference.type; a reply is 0 or absent
 
 # Application flag bits (GET /applications/@me → "flags"); the *_LIMITED bit is the
@@ -262,10 +263,12 @@ def _author_summary(msg: dict[str, Any]) -> dict[str, Any]:
 
 
 def _reply_to_summary(msg: dict[str, Any]) -> dict[str, Any]:
-    """``{"reply_to": {...}}`` for a message that references another one, else ``{}``. Discord sends
-    ``referenced_message: null`` for a deleted target and omits the key when it did not look it up."""
-    ref = msg.get("message_reference")
-    if not ref:
+    """``{"reply_to": {...}}`` for a reply or a forward, else ``{}``: a pin notice, a thread starter or a
+    crosspost references a message too. Discord sends ``referenced_message: null`` for a deleted target and
+    omits the key when it did not look it up."""
+    ref = msg.get("message_reference") or {}
+    forwarded = ref.get("type") == _REFERENCE_TYPE_FORWARD
+    if not ref or not (forwarded or msg.get("type") == _MESSAGE_TYPE_REPLY):
         return {}
     reply_to: dict[str, Any] = {"message_id": ref.get("message_id")}
     target = msg.get("referenced_message")
@@ -273,7 +276,7 @@ def _reply_to_summary(msg: dict[str, Any]) -> dict[str, Any]:
         reply_to.update(author=_author_summary(target), content=target.get("content", "")[:_REPLY_TO_CONTENT_CHARS])
     elif "referenced_message" in msg:
         reply_to["deleted"] = True
-    if ref.get("type") == _REFERENCE_TYPE_FORWARD:
+    if forwarded:
         reply_to["forwarded"] = True
     return {"reply_to": reply_to}
 

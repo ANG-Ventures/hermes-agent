@@ -46,6 +46,7 @@ import dataclasses
 import json
 import logging
 import math
+import sqlite3
 import threading
 import time
 import uuid
@@ -738,7 +739,8 @@ def _renew_alloc(rid: str) -> bool:
     """Renew a reservation alloc_client booked; a terminal refusal is a failed renewal."""
     from hermes_cli.fleet_placement import alloc_client
     try:
-        return alloc_client.renew(rid, ttl_s=RESERVE_TTL_S, consumer=CONSUMER)
+        # strict: an allocd that did not answer raises; False only means the row is gone
+        return alloc_client.renew(rid, ttl_s=RESERVE_TTL_S, consumer=CONSUMER, strict=True)
     except Exception as exc:  # Refused / an unreadable ledger
         raise placement.PlacementError(f"alloc_client renew: {exc}") from exc
 
@@ -1198,6 +1200,21 @@ def running_reservations(conn) -> List[Tuple[str, str, Optional[str]]]:
     return _krw.running_reservations(conn, out)
 
 
+def _still_holds(connect, slug: str, rid: str) -> bool:
+    """Whether a running card still names ``rid``: a run that ended after the renewal read its board released
+    the row itself. An unreadable board answers True (the leak is reported)."""
+    conn = None
+    try:
+        conn = connect(board=slug)
+        return any(held == rid for _tid, held, _via in running_reservations(conn))
+    except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
+        _log.warning("kanban pool: board %s not re-read, reservation %s is taken as held: %s", slug, rid, exc)
+        return True
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def renew_running(boards, connect, path, *, now: Optional[float] = None) -> Dict[str, int]:
     """Renew the reservation of every live pool run to ``now + RESERVE_TTL_S``
     (Prism 6c6c0c765a1a): a run longer than the admission TTL stays in the
@@ -1239,7 +1256,7 @@ def renew_running(boards, connect, path, *, now: Optional[float] = None) -> Dict
                 continue
             if ok:
                 counts["renewed"] += 1
-            else:
+            elif _still_holds(connect, slug, _alloc_current(rid) if via == VIA_ALLOC_CLIENT else rid):
                 counts["lapsed"] += 1
                 _log.warning("kanban pool: headroom reservation LEAK: %s (%s on board %s) expired while its "
                              "run is live; the scorer did not count it", rid, tid, slug)

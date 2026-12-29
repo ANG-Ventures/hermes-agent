@@ -21,6 +21,7 @@ from gateway import model_cmd_timing as _mct
 from gateway.channel_pin import command_refusal, pick_refusal, pin_drops
 from gateway.platforms.event import MessageEvent
 from hermes_cli.config import atomic_config_write
+from hermes_cli.runtime_provider_custom import default_model_block
 from hermes_cli.runtime_provider_missing_key import switch_probe_key
 from utils import base_url_host_matches
 
@@ -258,11 +259,11 @@ class _ModelSwitchContext:
             cfg = _load_gateway_config(config_path=self.config_path)
             if not cfg:
                 return
-            model_cfg = cfg.get("model", {})
+            model_cfg = default_model_block(cfg)
             if isinstance(model_cfg, dict):
                 self.current_model = model_cfg.get("default", "")
-                self.current_provider = model_cfg.get("provider", self.current_provider)
                 self.route_provider = model_cfg.get("provider")
+                self.current_provider = self.route_provider if "provider" in model_cfg else self.current_provider
                 self.current_base_url = model_cfg.get("base_url", "")
             elif isinstance(model_cfg, str):  # flat ``model: <id>``, as the typed /model reads it
                 self.current_model = model_cfg
@@ -1331,12 +1332,11 @@ class GatewayModelCommandsMixin:
         return speed
 
     def _channel_default_route(self, source, config_path) -> tuple[str, str]:
-        """``(model, provider)`` this chat runs with no session override: channel_overrides, else the
-        owning profile's config.yaml (read from *config_path*: slash dispatch runs outside the routed
-        profile's scope on a multiplexed runner)."""
+        """``(model, provider)`` this chat runs with no session override: channel_overrides, else the owning profile's
+        config.yaml (from *config_path*: a multiplexed runner dispatches outside the routed profile's scope)."""
         from gateway.run import _load_gateway_config, _resolve_gateway_model
         cfg = _load_gateway_config(config_path=config_path) or {}
-        model_cfg = cfg.get("model")
+        model_cfg = default_model_block(cfg)
         provider = str(model_cfg.get("provider") or "") if isinstance(model_cfg, dict) else ""
         channel = self._channel_override_for(source)
         if channel is not None and channel.model:

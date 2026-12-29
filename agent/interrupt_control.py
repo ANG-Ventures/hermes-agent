@@ -8,6 +8,7 @@ import logging
 import threading
 import time
 from contextvars import copy_context
+from functools import partial
 from typing import Any, Callable, Literal, NamedTuple, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
@@ -232,13 +233,13 @@ def interrupt_must_wait(agent) -> bool:
     return any(interrupt_must_wait(child) for child in list(state.get("_active_children") or ()))
 
 
-def deliver_off_loop(agent, request: Callable[[], Any], *, wait_s: float = 0.0) -> None:
+def deliver_off_loop(agent, request: Callable[[], Any], *, wait_s: float = 0.0) -> Optional[threading.Thread]:
     """Run *request*, a hard interrupt of *agent*, for a caller on the gateway's event loop: at once when
     the agent can take it, else on its own thread, waited for *wait_s* at most. It then lands when the
-    compaction commit in flight ends."""
+    compaction commit in flight ends. Returns that thread, or None when the request ran at once."""
     if not interrupt_must_wait(agent):
         request()
-        return
+        return None
 
     def deliver() -> None:
         try:
@@ -253,6 +254,21 @@ def deliver_off_loop(agent, request: Callable[[], Any], *, wait_s: float = 0.0) 
     if thread.is_alive():
         logger.warning("PHASE=stop_interrupt_deferred session=%s waited=%.2fs: the agent is committing a compaction; "
                        "it is interrupted when that ends", vars(agent).get("session_id"), wait_s)
+    return thread
+
+
+def deliver_for_gateway_stop(interrupt: Callable[..., Any], agent, message: str,
+                             tool_reason: Optional[str] = _REASON_GATEWAY_SHUTDOWN) -> bool:
+    """``interrupt(agent, message, tool_reason=...)`` for the gateway's stop, which cannot wait for a commit: its
+    watchdog ends the process (``deliver_off_loop``). The stop's joins repeat the request every 50 ms, so an agent
+    whose interrupt still waits gets no second thread. Returns what *interrupt* returned, True for one that waits."""
+    request = partial(interrupt, agent, message, tool_reason=tool_reason)
+    if not interrupt_must_wait(agent):
+        return bool(request())
+    waiting = vars(agent).get("_gateway_stop_delivery")
+    if waiting is None or not waiting.is_alive():
+        agent._gateway_stop_delivery = deliver_off_loop(agent, request)
+    return True
 
 
 def _ic_lock(agent, attr: str):

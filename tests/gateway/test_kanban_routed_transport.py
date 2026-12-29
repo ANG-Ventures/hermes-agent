@@ -236,6 +236,32 @@ def test_anchorless_thread_subscription_warns_once_instead_of_silent_skip(tmp_pa
     assert unseen(task)
 
 
+def test_a_reconnect_does_not_report_thread_subscriptions_as_undeliverable(tmp_path, monkeypatch, caplog):
+    """2026-12-28 03:55: the Discord adapter was away for 3 s, after the tick had listed the live platforms. Each of
+    582 subscriptions the default profile delivers logged "it will not be delivered"; all were deliverable."""
+    import logging
+    from gateway import kanban_watchers_notifier as notifier
+
+    runner = setup_runner(tmp_path, monkeypatch)
+    runner.config.profile_routes = []
+    monkeypatch.setattr(notifier, "_ANCHORLESS_WARNED", set())
+    task = completion(profile="default", metadata={"chat_type": "thread"})
+    adapter = runner.adapters[Platform.DISCORD]
+
+    def live_then_gone(_runner):
+        runner.adapters.pop(Platform.DISCORD, None)
+        return {"discord"}
+
+    with caplog.at_level(logging.WARNING, logger=notifier.logger.name):
+        with monkeypatch.context() as during_reconnect:
+            during_reconnect.setattr(notifier, "live_platform_names", live_then_gone)
+            assert not collect(runner)
+    assert not [r for r in caplog.records if task in r.getMessage()]
+    assert unseen(task)
+    runner.adapters[Platform.DISCORD] = adapter
+    assert [row["task"].id for row in collect(runner)] == [task]
+
+
 def test_pinned_profile_without_this_platform_delivers_via_primary(tmp_path, monkeypatch, caplog):
     """A profile_routes-pinned profile that runs OTHER-platform adapters but none for the
     subscription's platform is not a dead-end: the primary bot — the only credential serving that

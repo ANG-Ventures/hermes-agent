@@ -3954,12 +3954,10 @@ def _shutdown_reason(runner: Any) -> Optional[str]:
 
 
 def _interrupt_for_shutdown(agent: Any, reason: str) -> bool:
-    from agent.interrupt_compat import request_hard_interrupt
-    from gateway.run import _INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN
+    from agent.interrupt_control import deliver_for_gateway_stop, request_hard_interrupt
 
     try:
-        return bool(agent is not None and request_hard_interrupt(
-            agent, reason, tool_reason=_INTERRUPT_TOOL_REASON_GATEWAY_SHUTDOWN))
+        return agent is not None and deliver_for_gateway_stop(request_hard_interrupt, agent, reason)
     except Exception as exc:
         logger.debug("kanban boomerang-wake: shutdown interrupt of a wake child failed: %s", exc)
         return False

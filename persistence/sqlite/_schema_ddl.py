@@ -695,7 +695,7 @@ SESSION_FILE_HOME_SQL = (
     "inode INTEGER NOT NULL, version INTEGER NOT NULL, mark INTEGER, generation INTEGER, applied_version INTEGER, "
     "applied_mark INTEGER, heat INTEGER)",
     "CREATE TABLE IF NOT EXISTS session_id_blocks (first_id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, "
-    "heat INTEGER)",
+    "heat INTEGER, settled_version INTEGER, settled_mark INTEGER)",
     "CREATE TABLE IF NOT EXISTS session_file_pass (session_id TEXT PRIMARY KEY)",
 )
 SESSION_FILE_HOME_TABLES = ("session_file_positions", "session_id_blocks", "session_file_pass")
@@ -705,9 +705,14 @@ SESSION_FILE_HOME_TABLES = ("session_file_positions", "session_id_blocks", "sess
 #     with its first rows; ``version`` is the one it finished. An older copy of the file is refused against both.
 #   heat (both tables): the random number of the heat that made the file (``session_file.heat_of``). A block does
 #     not name a heat: a ``state.db`` put back from before a heat hands the same block out again.
+#   session_id_blocks.settled_version, settled_mark: the version of its file, and that version's random mark, at
+#     which this store let the heat go: a fold that FINISHED (the store holds what the file held then) or the delete
+#     of the session (the owner gave the file up as it was then). NULL while the heat is live, for one that never
+#     registered, and for one whose file was named again. A file no registry row names is a leftover only when it
+#     is at exactly that version and mark: a record of the heat alone does not say how far it had got.
 SESSION_FILE_HOME_COLUMNS = {"sessions": {"file_state": "TEXT"}, "session_file_positions": {
     "generation": "INTEGER", "applied_version": "INTEGER", "applied_mark": "INTEGER", "heat": "INTEGER"},
-    "session_id_blocks": {"heat": "INTEGER"}}
+    "session_id_blocks": {"heat": "INTEGER", "settled_version": "INTEGER", "settled_mark": "INTEGER"}}
 
 #: The columns of ``sessions`` a turn writes: while ``file_state`` is set their truth is the session's file.
 TURN_OWNED_COLUMNS = frozenset({

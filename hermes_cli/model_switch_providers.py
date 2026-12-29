@@ -1752,13 +1752,19 @@ def _written_alias_row(cfg: Any, written: Any, section: str, row: Any) -> Any:
     return _alias_rows(written, section).get(next(key for key, value in _alias_rows(cfg, section).items() if value is row))
 
 
-def startup_alias_request(alias: Any) -> tuple[str, Any]:
+def startup_alias_request(name: str, alias: Any, config: Any) -> tuple[str, Any]:
     """``direct_alias_runtime_request`` for a start: a ``key_env`` with no value is the keyless placeholder, so the
-    vendor of the alias's host does not lend its key."""
+    vendor of the alias's host does not lend its key. An alias without an endpoint runs on its ``alias_provider``, and
+    its own key goes only to a provider it names."""
+    from hermes_cli.config import load_config_readonly
     from hermes_cli.model_switch import direct_alias_runtime_request
     from hermes_cli.runtime_provider_missing_key import NO_KEY_PLACEHOLDER
     provider, key = direct_alias_runtime_request(alias)
-    return provider, key or (NO_KEY_PLACEHOLDER if alias.base_url and alias.key_env else None)
+    if not alias.base_url:
+        from hermes_cli.runtime_provider_custom import alias_provider
+        provider = alias_provider(name, alias, config or load_config_readonly() or {})
+        return provider, key if provider else None
+    return provider, key or (NO_KEY_PLACEHOLDER if alias.key_env else None)
 
 
 def typed_alias_route(alias: Any, typed: str, key: Any, config: Any, own_route: bool) -> tuple[str, Any]:

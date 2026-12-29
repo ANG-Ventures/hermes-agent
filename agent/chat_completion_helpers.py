@@ -110,7 +110,7 @@ from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
 from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal, note_replayed_tool
 from terminal_backends.lifecycle import is_persistent_env
-from utils import base_url_host_matches, base_url_hostname, env_float, env_int
+from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_unrouted_base_url
 from session_rules.turns import _IMAGE_PART_TYPES
 
 logger = logging.getLogger(__name__)
@@ -4168,7 +4168,7 @@ def try_activate_fallback(
             # Inline, not ``route_binding.bind_route_entry``: the fork skips a down lane door quietly, rolls the
             # whole switch back when any later step raises, and applies the entry's own effort. The client build
             # is the binder's: it takes the fallback's key from its credential pool.
-            from agent.route_binding import resolve_route_entry_client
+            from agent.route_binding import resolve_route_entry_client, unusable_route
             _route = resolve_route_entry_client(fb, fb_provider, fb_model)
             fb_client, fb_model = _route.client, _route.model
             fb_api_mode_explicit, fb_api_mode = _route.api_mode_explicit, _route.api_mode
@@ -4187,9 +4187,8 @@ def try_activate_fallback(
                 fb_base_url, fb_api_mode = "moa://local", "chat_completions"
             else:
                 fb_base_url = str(fb_client.base_url)
-                if _behind_down_door(agent, fb_provider, fb_base_url):
-                    logger.warning("Fallback skip: %s/%s is behind the lane door with no relay (%s)",
-                                   fb_provider, fb_model, agent._relay_door_down[0])
+                if why := unusable_route(agent, fb_provider, fb_base_url):
+                    logger.warning("Fallback skip: %s/%s: %s", fb_provider, fb_model, why)
                     continue
                 from hermes_cli.providers import is_actual_route
                 if is_actual_route(fb_provider, fb_base_url):
@@ -6323,7 +6322,8 @@ class _StreamingCall(StreamingWaitMonitor):
         return self._call_anthropic(request_client)
 
     def _call(self):
-        _max_stream_retries = env_int("HERMES_STREAM_RETRIES", 2)
+        # A lane with no address refuses at once, every time: the turn loop falls back on the first refusal.
+        _max_stream_retries = 0 if is_unrouted_base_url(self.agent.base_url) else env_int("HERMES_STREAM_RETRIES", 2)
         # The one stream_options compatibility retry (#9705) is not a network retry and must not
         # consume the transient budget: on the last attempt (or HERMES_STREAM_RETRIES=0) the
         # handler returned True and the loop ended with neither a response nor an error set.

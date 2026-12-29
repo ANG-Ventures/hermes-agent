@@ -22,6 +22,7 @@ from persistence_assembly import open_persistence, open_profile_repair, profile_
 from tests.fixtures.storage_holder import api_binding_key, policy_key
 from tests.fixtures.storage_read import session_row, transcript_rows
 from tests.fixtures.storage_seed import seed_messages, seed_session
+from tests.persistence_sqlite.conftest import session_files_lab  # noqa: F401 -- autouse: two tests heat a session
 
 ROOT_KEY = "agent:main:telegram:dm:100"
 ACME_KEY = "agent:acme:telegram:dm:200"

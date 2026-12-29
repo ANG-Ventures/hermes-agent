@@ -35,10 +35,12 @@ CHILD = textwrap.dedent(
     TURNS = int(sys.argv[1])
     OPTS = {"exit_timeout_s": 30.0, "drain_s": 30.0, "api_grace_s": 60, "memory_s": 30.0, "row_s": 0.0,
             "record_wait_s": 10.0, "sweep_hangs": True, "reserve_s": None, "busy": None, "snapshot_s": None,
-            "wall": True, **json.loads(sys.argv[2])}
+            "wall": True, "commit_s": 0.0, **json.loads(sys.argv[2])}
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(name)s %(message)s")
     home = Path(os.environ["HERMES_HOME"])
 
+    from agent.conversation_compression import CompressionCommitFence
+    from agent.interrupt_control import InterruptControlMixin
     from agent.usage_pricing import CanonicalUsage
     from gateway import run_shutdown
     from gateway.config import GatewayConfig, Platform
@@ -86,6 +88,27 @@ CHILD = textwrap.dedent(
         def close(self): pass
 
 
+    class CommittingAgent(InterruptControlMixin, BusyAgent):
+        \"\"\"The real interrupt path, over a compaction commit that is in flight when the stop begins.\"\"\"
+        quiet_mode, _execution_thread_id, _interrupt_requested = True, None, False
+
+        def __init__(self, session_id):
+            super().__init__(session_id)
+            self._pending_redirect_lock = threading.Lock()
+            self._hard_interrupt_requested = threading.Event()
+            self._active_compression_commit_fence = fence = CompressionCommitFence()
+            committing = threading.Event()
+
+            def commit():
+                fence.begin_commit()
+                committing.set()
+                time.sleep(OPTS["commit_s"])
+                fence.finish_commit()
+
+            threading.Thread(target=commit, daemon=True).start()
+            committing.wait()
+
+
     if OPTS["snapshot_s"] is not None:  # the store refuses every transcript, and its snapshot is slow to publish
         from gateway import shutdown_flush
         BusyAgent._flush_messages_to_session_db = lambda _self, _messages: False
@@ -131,7 +154,7 @@ CHILD = textwrap.dedent(
         for n in range(TURNS):
             entry = store.get_or_create_session(SessionSource(
                 platform=Platform.TELEGRAM, chat_id=str(100 + n), chat_type="dm", user_id=str(100 + n)))
-            agent = BusyAgent(entry.session_id)
+            agent = (CommittingAgent if OPTS["commit_s"] and n == 0 else BusyAgent)(entry.session_id)
             if OPTS["snapshot_s"] is not None:
                 agent._session_messages = [{"role": "tool", "content": entry.session_id}]
             turn_ids.append(agent._current_turn_id)
@@ -211,6 +234,21 @@ def test_a_stop_with_busy_turns_ends_before_the_watchdog(tmp_path):
     assert marks["exit"] < EXIT_TIMEOUT_S, log
     assert f"0 of {TURNS} agent(s) finalized" in log, log
 
+    assert _resume_marks(tmp_path) == TURNS
+    assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_a_stop_during_a_compaction_commit_ends_before_the_watchdog(tmp_path):
+    """12-27 09:16:55: the interrupt after the drain waited on the event loop for one chat's compaction commit, until
+    the watchdog ended the process. The commit here outlives the watchdog."""
+    log, code, marks = _stop_in_child(
+        tmp_path, exit_timeout_s=EXIT_TIMEOUT_S, drain_s=1.0, reserve_s=RESERVE_S, api_grace_s=1, memory_s=0.0,
+        sweep_hangs=False, commit_s=60.0)
+
+    assert code == 0, log
+    assert f"with {TURNS} active agent(s)" in log, "precondition: the turns outlived the drain\n" + log
+    assert marks["stop"] < WATCHDOG_S, log
     assert _resume_marks(tmp_path) == TURNS
     assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
 

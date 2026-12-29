@@ -1205,7 +1205,10 @@ class _Collector:
         if _adapter_for_subscription(self.runner, route_plat, sub, owner_profile or self.notifier_profile) is None:
             logger.debug("kanban notifier: subscription for %s owned by profile %s has no deliverable adapter on %s; "
                          "skipping", sub.get("task_id"), owner_profile or self.notifier_profile, platform)
-            _warn_anchorless_thread_sub_once(sub, platform)
+            # With the platform's transport down (a reconnect pops the adapter after this tick listed the live
+            # platforms) every subscription resolves to nothing: that says nothing about its route.
+            if self.runner.adapters.get(route_plat) or ready_relay(self.runner, route_plat, None):
+                _warn_anchorless_thread_sub_once(sub, platform)
             return False
         return True
 

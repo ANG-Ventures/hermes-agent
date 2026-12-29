@@ -52,7 +52,7 @@ from agent.turn_recovery_codex import (
     _codex_soft_failure_error, _is_codex_token_expired, _is_xai_bad_credentials_403, _recover_stale_codex_reasoning,
 )
 from hermes_constants import display_hermes_home
-from utils import base_url_host_matches
+from utils import base_url_host_matches, is_unrouted_base_url
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -2284,10 +2284,11 @@ def route_classified_error(
     # slice 2): one provider's limit must not end a turn while the chain has a healthy route. Upstream
     # ends the turn here with a limit card; the card still shows when no fallback takes it.
     _err_ctx = getattr(classified, "error_context", None) or {}
+    _lane_unrouted = _is_transport_failure and is_unrouted_base_url(base_url)
     _should_fallback = (
         (is_rate_limited and _wrapped_output_cap_budget is None
          and not _cpa_transient_429_retries_in_place(api_error, classified))
-        or (_is_transport_failure and retry_count >= 2)
+        or (_is_transport_failure and (retry_count >= 2 or _lane_unrouted))
     ) and not _err_ctx.get("hook_declines_fallback")  # a provider hook opted this error out of fallback
     # A rate limit whose own stated reset outlasts the turn (t_b7884174: Retry-After
     # 375875 s on a 7d_oi cap) cannot be slept out: the pool already had its turn in
@@ -2301,12 +2302,11 @@ def route_classified_error(
             agent._client_log_context(),
         )
     if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
-        # No eager fallback while credential pool rotation may recover. Exception: an
-        # upstream-aggregator 429 — the pool can't help, always fall back.
-        # Fixes #11314.
+        # No eager fallback while credential pool rotation may recover. Exceptions (#11314): an
+        # upstream-aggregator 429, or a lane with no address, which refuses every retry and key.
         _is_upstream = classified.reason == FailoverReason.upstream_rate_limit
         pool_may_recover = (
-            False if (_is_upstream or _long_reset_s is not None)
+            False if (_is_upstream or _long_reset_s is not None or _lane_unrouted)
             else _ra()._pool_may_recover_from_rate_limit(agent._credential_pool)
         )
         if not pool_may_recover:

@@ -6,6 +6,7 @@ linked files. Sibling modules (skills_tool_setup / _plugin / _dedup) re-export h
 
 import contextvars
 import copy
+import difflib
 import hashlib
 import json
 import logging
@@ -14,8 +15,9 @@ import sys
 import threading
 import time
 from contextlib import contextmanager, suppress
+from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from hermes_constants import get_hermes_home
 from tools.registry import registry, tool_error
@@ -380,6 +382,17 @@ def _catalog_row_fields(text: str) -> tuple:
     return frontmatter, description
 
 
+def _read_catalog_row(skill_md: Path) -> tuple:
+    """``(frontmatter, name, description)`` of a catalog row. Raises when the file cannot be read or used."""
+    frontmatter, description = _memo_parse("row", skill_md, _read_skill_text(skill_md)[:4000], _catalog_row_fields)
+    return frontmatter, frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH], description
+
+
+def _is_offered(frontmatter: dict) -> bool:
+    return bool(skill_matches_platform(frontmatter) and skill_matches_environment(frontmatter)
+                and skill_matches_apps(frontmatter))
+
+
 def _parse_tags(tags_value) -> list[str]:
     """Tags from frontmatter: a parsed list, "[a, b]", or "a, b"."""
     if not tags_value:
@@ -501,15 +514,10 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                 if any(part in _EXCLUDED_SKILL_DIRS for part in skill_md.parts):
                     continue
                 try:
-                    frontmatter, description = _memo_parse(
-                        "row", skill_md, _read_skill_text(skill_md)[:4000], _catalog_row_fields)
+                    frontmatter, name, description = _read_catalog_row(skill_md)
                     if not isinstance(description, str):  # memo-shared value: detach it
                         description = copy.deepcopy(description)
-                    rows.append((
-                        skill_md, frontmatter,
-                        frontmatter.get("name", skill_md.parent.name)[:MAX_NAME_LENGTH],
-                        _truncate_description(description),
-                    ))
+                    rows.append((skill_md, frontmatter, name, _truncate_description(description)))
                 except (UnicodeDecodeError, PermissionError) as e:
                     logger.debug("Failed to read skill file %s: %s", skill_md, e)
                 except Exception as e:
@@ -525,9 +533,7 @@ def _skill_catalog(*, skip_disabled: bool = False, include_hidden: bool = False)
                 "name": name,
                 "description": description,
                 "category": _get_category_from_path(skill_md, roots=category_roots), "tier": tier, "root": scan_dir,
-                "path": skill_md, "visible": bool(skill_matches_platform(frontmatter)
-                                                  and skill_matches_environment(frontmatter)
-                                                  and skill_matches_apps(frontmatter)),
+                "path": skill_md, "visible": _is_offered(frontmatter),
                 "_body_description": not frontmatter.get("description", "")}
             # Optional metadata.hermes.redirect_to (raw; skill_search validates it).
             metadata = frontmatter.get("metadata")
@@ -944,8 +950,59 @@ def _owning_search_dir(skill_md: Path, all_dirs) -> Optional[Path]:
     return max(owners, key=lambda d: len(d.parts), default=None)
 
 
+def _offered_names(entries: Iterable[dict]) -> Iterator[Optional[str]]:
+    """The names of *entries* a listing may show, reading each file as it gets there; None for a skill renamed
+    since the pass."""
+    for entry in entries:
+        try:
+            frontmatter, declared, _description = _read_catalog_row(entry["path"])
+        except Exception:  # the catalog skips such a file too
+            logger.debug("Skipping skill at %s", entry["path"], exc_info=True)
+            continue
+        if declared != entry["declared"]:
+            yield None
+        elif _is_offered(frontmatter):
+            yield entry["name"]
+
+
+def _listed_names_from_table(limit: int, near: str = "") -> Optional[list[str]]:
+    """Up to *limit* names close to *near*, closest first; with none close, the first *limit* names of
+    ``sort_skills(find_all_skills())``. Worked out from the name table: only the files of the names it returns (and
+    of hidden skills passed over on the way) are read. None when the table cannot tell."""
+    roots, _ = skill_search_dirs()
+    table = skill_name_index.table_over([d for _t, d in roots])
+    if table is None:
+        return None
+    category_roots = _category_search_dirs()
+    entries = []
+    for tier, root in roots:
+        skills = table.skills(root)
+        if skills is None:
+            return None
+        for path, declared in skills:
+            name = path.parent.name if declared is None else declared
+            if (not isinstance(name, str) or any(part in _EXCLUDED_SKILL_DIRS for part in path.parts)
+                    or (tier == skill_utils.TIER_PROJECT and skill_utils.is_quarantined_project_skill(path))):
+                continue
+            entries.append({"name": name[:MAX_NAME_LENGTH], "tier": tier, "root": root, "path": path,
+                            "category": _get_category_from_path(path, roots=category_roots)})
+    disabled = _get_disabled_skill_names()
+    listed = sort_skills([{**e, "name": e["load_name"], "declared": e["name"]}
+                          for e in skill_utils.resolve_skill_catalog(entries)
+                          if e["load_name"] and not skill_utils.is_disabled_entry(e, disabled)])
+    by_name = {e["name"]: e for e in listed}
+    close = difflib.get_close_matches(near, by_name, n=len(by_name) or 1, cutoff=0.6)
+    if names := list(islice(filter(None, _offered_names(by_name[n] for n in close)), limit)):
+        return names
+    head = list(islice(_offered_names(listed), limit))
+    names = [name for name in head if name is not None]
+    return names if len(names) == len(head) else None
+
+
 def _skill_not_found(name: str) -> str:
-    available = [s["name"] for s in sort_skills(find_all_skills())[:20]]
+    available = _listed_names_from_table(20, near=name)
+    if available is None:
+        available = [s["name"] for s in sort_skills(find_all_skills())[:20]]
     return _fail(f"Skill '{name}' not found.", available_skills=available,
                  hint="Use skills_list to see all available skills")
 

@@ -3540,7 +3540,7 @@ class TestBuildJobPromptSilentHint:
 
     def test_delivery_guidance_precedes_user_prompt(self):
         """System guidance appears before the user's prompt text."""
-        job = {"prompt": "My custom prompt"}
+        job = {"prompt": "My custom prompt", "deliver": "telegram"}
         result = _build_job_prompt(job)
         system_pos = result.index("do NOT use send_message")
         prompt_pos = result.index("My custom prompt")
@@ -3548,7 +3548,7 @@ class TestBuildJobPromptSilentHint:
 
     def test_delivery_guidance_present(self):
         """Cron hint tells agents their final response is auto-delivered."""
-        job = {"prompt": "Generate a report"}
+        job = {"prompt": "Generate a report", "deliver": "telegram"}
         result = _build_job_prompt(job)
         assert "do NOT use send_message" in result
         assert "automatically delivered" in result

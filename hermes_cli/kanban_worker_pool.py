@@ -297,7 +297,7 @@ def _pct(value) -> bool:
 
 def parse_roles(doc) -> Dict[str, Tuple[Dict[str, Optional[int]], str]]:
     """``fleet-roles.json`` with the router's validators; raises PoolError.
-    A ``COUNT_FREE_ROLES`` role may be ``{}`` (parsed as None) or a legacy count."""
+    A ``COUNT_FREE_ROLES`` role may be ``{}`` (None) or a legacy count; ``roles: {}`` (a drained host) serves none."""
     if not isinstance(doc, dict) or set(doc) - _ROLES_TOP:
         raise PoolError("fleet-roles.json: bad top level")
     if isinstance(doc.get("schema"), bool) or doc.get("schema") != 1:
@@ -312,8 +312,8 @@ def parse_roles(doc) -> Dict[str, Tuple[Dict[str, Optional[int]], str]]:
         if not isinstance(row, dict) or not _ROLES_ROW <= set(row) <= _ROLES_ROW | _ROLES_ROW_OPTIONAL:
             raise PoolError(f"fleet-roles.json: host {hid}: fields must be roles, state (+ optional last_change)")
         roles = row["roles"]
-        if not isinstance(roles, dict) or not roles:
-            raise PoolError(f"fleet-roles.json: host {hid}: roles must be a non-empty object")
+        if not isinstance(roles, dict):
+            raise PoolError(f"fleet-roles.json: host {hid}: roles must be an object")
         parsed: Dict[str, Optional[int]] = {}
         for role, spec in roles.items():
             if not isinstance(role, str) or not _ROLE_RE.fullmatch(role):

@@ -4170,7 +4170,7 @@ class GatewayKanbanWatchersMixin:
             # subs-ace board got 0 spawns for 93 min with 7 ready P1 cards).
             from hermes_cli import kanban_tick_steps as _kts
             with _kts.step("gate_build"):
-                _tick = _gate_ticks.build(boards)
+                _tick = _gate_ticks.open_tick(boards)
             _series_tick["tick"] = _tick
             _series_tick["pool_budget"] = (
                 None if _tick.remote_plan is None else _tick.remote_plan.budget)
