@@ -27,6 +27,7 @@ from persistence.core.identity import JsonValue, MessageId, SessionId
 from session_rules.turns import TYPED_ASK
 
 from . import _turn_policy as policy
+from .._lease_fence import _lease_rows
 from .messages_base import MessageBase
 from .transcript_store import (
     _LIVE_MISSING_METADATA,
@@ -156,6 +157,33 @@ class MessageWritesMixin(MessageBase):
         with self._write_transaction(scope):
             self._write_guards(scope, session_id, turn_lease_holder=turn_lease_holder, ttl=turn_lease_ttl_seconds)
             return MessageId(insert_rows(self._ns(scope), self._created(scope, session_id), [message], keep_reasoning=True)[0].id)
+
+    def append_outside_turn(self, session_id: SessionId, role: str, content: str) -> Optional[MessageId]:
+        from ..authority.coordination import conversation_key
+
+        scope = self._backend.scope
+        message = NewMessage(role=role, content=content, timestamp=time.time())
+        waiting = self._backend.scope_store(scope).setdefault("after_turn_rows", {})
+        key = conversation_key(self._backend, scope, str(session_id))
+        live = any(live for kind, _table, _key, live in _lease_rows(self._backend, scope, session_id) if kind == "turn")
+        if live and str(session_id) in self._sessions(scope):
+            waiting.setdefault(key, []).append(message)
+            return None
+        with self._write_transaction(scope):
+            self._write_guards(scope, session_id)
+            rows = [*waiting.pop(key, ()), message]
+            return MessageId(insert_rows(self._ns(scope), self._created(scope, session_id), rows, keep_reasoning=True)[-1].id)
+
+    def append_waiting_rows(self, session_id: SessionId, key: str) -> None:
+        """The rows that waited for the turn just released, appended to the live continuation (called by ``release_turn_lease``)."""
+        from .lineage import compression_tip
+
+        scope = self._backend.scope
+        rows = self._backend.scope_store(scope).get("after_turn_rows", {}).pop(key, ())
+        if rows:
+            tip = SessionId(compression_tip(self._backend, scope, str(session_id)))
+            with self._write_transaction(scope):
+                insert_rows(self._ns(scope), self._created(scope, tip), rows, keep_reasoning=True)
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None, chunk_rows: Optional[int] = None,

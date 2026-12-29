@@ -541,7 +541,7 @@ class CoordinationRepository(SubagentLedger, UndeliveredChatReads, Protocol):
         ...
 
     def release_turn_lease(self, *, session_id: SessionId, holder: str) -> None:
-        """Delete the conversation's row while it names ``holder``; idempotent; empty arguments do nothing."""
+        """Delete the conversation's row while it names ``holder``; idempotent; empty arguments do nothing. The same transaction appends the rows ``MessageRepository.append_outside_turn`` had wait for this turn."""
         ...
 
     # ── hygiene streak ──

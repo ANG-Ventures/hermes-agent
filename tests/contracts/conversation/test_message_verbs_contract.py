@@ -6,6 +6,7 @@ Every case seeds through public protocol operations and observes through public 
 from __future__ import annotations
 
 import json
+import time
 from datetime import UTC, datetime
 
 import pytest
@@ -25,6 +26,7 @@ from persistence.conversation.messages import (
 from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession
 from tests.contracts.conftest import require_capability
 from tests.contracts.conversation.test_messages import rewind_from, totals
+from tests.waiting import wait_until
 
 S = SessionId("verbs-s1")
 CHILD = SessionId("verbs-child")
@@ -135,6 +137,48 @@ def test_append_completion_note_refuses_a_new_note_under_a_live_turn(backend, sc
     with pytest.raises(TurnLeaseLost):
         repo.append_completion_note(S, "adm-2", "new", "completion_note", {})
     assert len(repo.read_transcript(S)) == 7
+
+
+def test_append_outside_turn_waits_for_the_live_turn_and_lands_behind_its_rows(backend, scope_a):
+    """CONTRACT: history a running turn already sent never changes; the release appends the waiting rows, in order."""
+    store_a = backend.open(scope_a)
+    store_a.sessions.create(NewSession(session_id=S, source="cli"))
+    repo, coord = store_a.messages, store_a.coordination
+    assert repo.append_outside_turn(S, "assistant", "idle") is not None
+    assert coord.try_acquire_turn_lease(session_id=S, holder="turn", ttl_seconds=300.0) is True
+    repo.append(S, msg("go"), turn_lease_holder="turn")
+    repo.append(S, msg(None, role="assistant", tool_calls=(CALL,)), turn_lease_holder="turn")
+    assert repo.append_outside_turn(S, "assistant", "sent mid-turn") is None
+    assert repo.append_outside_turn(S, "user", "second") is None
+    repo.append(S, msg("ok", role="tool", tool_call_id="call-1"), turn_lease_holder="turn")
+    coord.release_turn_lease(session_id=S, holder="someone else")
+    sent = [r.content for r in repo.read_transcript(S)]
+    assert sent == ["idle", "go", None, "ok"]
+    repo.append(S, msg("done", role="assistant"), turn_lease_holder="turn")
+    coord.release_turn_lease(session_id=S, holder="turn")
+    assert [r.content for r in repo.read_transcript(S)] == [*sent, "done", "sent mid-turn", "second"]
+    coord.release_turn_lease(session_id=S, holder="turn")
+    assert totals(backend, scope_a, S).message_count == 7
+
+
+def test_append_outside_turn_follows_a_compaction_and_survives_a_dead_turn(backend, scope_a):
+    store_a = backend.open(scope_a)
+    store_a.sessions.create(NewSession(session_id=S, source="cli"))
+    repo, coord = store_a.messages, store_a.coordination
+    assert coord.try_acquire_turn_lease(session_id=S, holder="turn", ttl_seconds=300.0) is True
+    assert repo.append_outside_turn(S, "assistant", "before the rotation") is None
+    store_a.sessions.create(NewSession(session_id=CHILD, source="cli", parent_session_id=S))
+    store_a.sessions.end(S, END_REASON_COMPRESSION)
+    coord.release_turn_lease(session_id=S, holder="turn")
+    assert [r.content for r in repo.read_transcript(CHILD)] == ["before the rotation"]
+    assert coord.try_acquire_turn_lease(session_id=CHILD, holder="dies", ttl_seconds=0.1) is True
+    assert repo.append_outside_turn(CHILD, "assistant", "waits") is None
+    expires = coord.turn_lease_expires_at(session_id=CHILD, holder="dies")
+    wait_until(lambda: time.time() > expires, what="the dead turn's lease expired")
+    assert repo.append_outside_turn(CHILD, "assistant", "next") is not None
+    assert [r.content for r in repo.read_transcript(CHILD)] == ["before the rotation", "waits", "next"]
+    with pytest.raises(CompressionClosed):
+        repo.append_outside_turn(S, "assistant", "late")
 
 
 def test_deactivate_message_takes_an_active_row_off_the_counters_once(backend, scope_a):
