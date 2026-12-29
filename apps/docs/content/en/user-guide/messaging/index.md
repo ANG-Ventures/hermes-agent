@@ -373,6 +373,8 @@ Semantics are honest at-least-once:
   still sending, is redelivered with a visible
   "♻️ Recovered reply — … may be a duplicate" prefix. Ambiguity is labeled,
   never silently resent.
+- A **file attached to a response** is redelivered by the same two rules. If the file is gone or its
+  content has changed since the response, the chat gets a notice with its name instead.
 - A final send refused by **flood control** (such as Telegram rate limits) is retried automatically
   after the recorded penalty expires, without requiring a reconnect or restart.
   A restart during the penalty adopts the stored reply without spending a retry
