@@ -334,9 +334,16 @@ def handoff_refs(metadata=None, survivor_pr=None) -> list:
 
 def _owns_draft(ref, pr: dict, task_id: str) -> bool:
     """The worker's own draft: head branch names THIS card and the repo is a worker-draft repo."""
-    from hermes_cli.kanban_open_pr import branch_names_card
+    from hermes_cli.kanban_open_pr import branch_names_card, read_prs
+    from hermes_cli.kanban_records_prs import implementer_card
+
+    def owns():
+        row = implementer_card(ref.repo, ref.number)
+        return row is not None and row.task_id == task_id
+
     head_ref = str(((pr.get("head") or {}).get("ref")) or "")
-    return branch_names_card(head_ref, task_id) and ref.repo.casefold() in worker_draft_repos()
+    return read_prs(task_id, f"draft:{ref}", lambda: branch_names_card(head_ref, task_id), owns) and (
+        ref.repo.casefold() in worker_draft_repos())
 
 
 def _intent_due(ref, pr: Optional[dict], task_id: str, entry: dict, due: Optional[DueFn]) -> bool:

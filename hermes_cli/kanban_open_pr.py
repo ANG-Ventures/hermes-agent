@@ -45,7 +45,7 @@ import subprocess
 import time
 from typing import Callable, Iterable, Optional
 
-from hermes_cli import kanban_pr_gate as _prg
+from hermes_cli import kanban_pr_gate as _prg, kanban_records_prs as _prs, record_switch
 
 _log = logging.getLogger(__name__)
 
@@ -59,6 +59,27 @@ QueryFn = Callable[[str, int], Optional[dict]]
 
 # Repo owners whose PRs the fleet merges. Lower-case; matched case-insensitively.
 FLEET_OWNERS = frozenset({"ang-ventures", "kyzcreig"})
+
+
+def read_prs(key, field, legacy, rows):
+    """Keep the two reads independent: neither evaluates the other outside shadow."""
+    mode = record_switch.mode("prs")
+    if mode == "off":
+        return legacy()
+    answer = rows()
+    if mode == "on":
+        return answer
+    old = legacy()
+    if old != answer:
+        _log.warning("record_mismatch name=prs key=%s field=%s old=%s new=%s", key, field, old, answer)
+    return old
+
+
+def implementing_refs(task_id: str) -> list:
+    """A merge ends work, not attribution. Corrections and supersessions remove attribution."""
+    return list(dict.fromkeys(_prg.PrRef(r.repo, r.number)
+                              for r in _prs.prs_for_card(task_id, open_only=False)
+                              if r.role == _prs.IMPLEMENTS and (r.ended_at is None or r.end_reason == "merged")))
 
 
 def is_fleet_ref(ref) -> bool:
@@ -1101,6 +1122,21 @@ def route_comment(refs) -> str:
     return f"{ROUTE_COMMENT} ({', '.join(f'{r.repo}#{r.number}' for r in refs)})"
 
 
+def _done_refs(conn, row):
+    run = conn.execute(
+        "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (row["id"],),
+    ).fetchone()
+    summary = run["summary"] if run else None
+    try:
+        meta = json.loads(run["metadata"]) if run and run["metadata"] else None
+    except (TypeError, ValueError):
+        meta = None
+    return split_fleet(extract_pr_refs(row["result"], summary,
+                                       metadata=meta if isinstance(meta, dict) else None))[0]
+
+
 def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_DAYS,
                            query_fn: Optional[QueryFn] = None,
                            now: Optional[float] = None) -> list:
@@ -1109,8 +1145,6 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     the completion gate."""
     if query_fn is None:
         query_fn = _prg.query_pr
-    from hermes_cli import kanban_card_state as landing, kanban_records as records, record_switch
-    use_rows = record_switch.mode("landing") == "on"
     cutoff = int((now if now is not None else time.time()) - days * 86400)
     rows = conn.execute(
         "SELECT id, title, result, completed_at FROM tasks "
@@ -1121,28 +1155,8 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     budget = MAX_LINT_LOOKUPS
     hits = []
     for row in rows:
-        run = conn.execute(
-            "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
-            "ORDER BY id DESC LIMIT 1",
-            (row["id"],),
-        ).fetchone()
-        summary = run["summary"] if run else None
-        try:
-            meta = json.loads(run["metadata"]) if run and run["metadata"] else None
-        except (TypeError, ValueError):
-            meta = None
-        refs = split_fleet(extract_pr_refs(row["result"], summary,
-                                           metadata=meta if isinstance(meta, dict) else None))[0]
-        if use_rows:
-            try:
-                implemented = landing.implementing(conn, row["id"])
-            except records.RecordsUnreadable:
-                implemented = []  # keep the legacy lint rather than hide a possible open PR
-            if implemented:
-                # Typed endings supersede only the matching legacy reference.
-                known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}
-                refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]
-                refs.extend(split_fleet([ref for ref, reason in implemented if not reason])[0])
+        refs = read_prs(row["id"], "done", lambda: _done_refs(conn, row),
+                        lambda: split_fleet(implementing_refs(row["id"]))[0])
         opened = []
         for ref in refs:
             key = (ref.repo.lower(), ref.number)

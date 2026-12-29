@@ -169,7 +169,7 @@ def card_pr_keys(conn: sqlite3.Connection, task_id: str) -> set:
     row = conn.execute("SELECT result FROM tasks WHERE id = ?", (task_id,)).fetchone()
     runs = [{"summary": s, "metadata": m} for s, m in conn.execute(
         "SELECT summary, metadata FROM task_runs WHERE task_id = ? ORDER BY id", (task_id,))]
-    card = {"result": row[0] if row else None, "runs": runs}
+    card = {"id": task_id, "result": row[0] if row else None, "runs": runs}
     return {f"{repo.lower()}#{number}" for repo, number in card_prs(card)}
 
 
@@ -181,6 +181,36 @@ def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_
     profiles = sorted({str(p).strip() for p in profiles or () if str(p).strip()})
     if not profiles:
         return set()
+    from hermes_cli.kanban_open_pr import read_prs
+
+    candidates = set(candidates or ())
+    return read_prs(task_id or sorted(candidates), "authored",
+                    lambda: _legacy_authored(conn, profiles, task_id, candidates),
+                    lambda: _row_authored(conn, profiles, task_id, candidates))
+
+
+def _row_authored(conn, profiles, task_id, candidates):
+    from hermes_cli import kanban_records_prs as prs
+    from hermes_cli.kanban_pr_gate import parse_pr_refs
+
+    rows = prs.prs_for_card(task_id, open_only=False) if task_id else []
+    for key in candidates:
+        for ref in parse_pr_refs(key, default_repo=None):
+            rows.extend(prs.cards_for_pr(ref.repo, ref.number, open_only=False))
+    out = set()
+    for row in rows:
+        if row.role != prs.IMPLEMENTS or (row.ended_at is not None and row.end_reason != "merged"):
+            continue
+        # pr-opened can predate a handback and has no run id. In that case
+        # protect every author on the implementing card from self-review.
+        authors = conn.execute("SELECT profile FROM task_runs WHERE task_id=? AND (? IS NULL OR id=?)",
+                               (row.task_id, row.run_id, row.run_id))
+        if any(profile in profiles for (profile,) in authors):
+            out.add(f"{row.repo}#{row.number}")
+    return out
+
+
+def _legacy_authored(conn, profiles, task_id, candidates):
     marks = ",".join("?" * len(profiles))
     out: set = set()
     if task_id:

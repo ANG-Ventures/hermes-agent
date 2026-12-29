@@ -352,6 +352,11 @@ def resolve_pr_states(refs: Iterable[tuple[str, int]], query: Optional[PrQuery] 
 # --------------------------------------------------------------------------- per-card facts
 
 def card_prs(card: dict) -> list[tuple[str, int]]:
+    return _opr.read_prs(card.get("id"), "closeout", lambda: _legacy_prs(card),
+                         lambda: [(r.repo, r.number) for r in _opr.implementing_refs(card["id"])])
+
+
+def _legacy_prs(card: dict) -> list[tuple[str, int]]:
     """The card's own PRs: every key kanban_open_pr.recorded_pr_refs reads from run metadata, else
     qualified refs in the result."""
     found = []
