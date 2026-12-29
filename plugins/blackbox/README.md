@@ -37,8 +37,20 @@ A `providers:` entry dispatches as provider `custom`. Its turn and call rows
 carry the entry's key instead (`spark-ds41f`), read from the name the route was
 requested under and checked against its address when the call is sent. A route no
 entry name proves stays `custom`: a bare `custom` block, an alias, an entry
-dialled at another address, an entry named like a built-in provider, and an
-entry named like a vendor (`openai`, `refuseless`) on a host that is not that vendor's.
+dialled at another address, an entry named like a built-in provider, an entry
+named like a vendor (`openai`, `refuseless`) on a host that is not that vendor's,
+and an entry named like a subscription lane (`claude-bridge`, `cpa`) on a host that
+is neither its vendor's nor this machine. A child delegated to such an entry is
+recorded as `custom` too.
+
+## Which route a turn row names
+
+`provider`, `model` and `model_slot` of a turn are those its last accepted call
+was sent on. A route that was only live when the turn ended (a primary the
+session was put back on, and which then failed) does not name the turn. A turn
+with no accepted call names the live route. When a turn's billed calls ran on
+more than one route, `lane_family`, `vendor` and `served_provider` read `mixed`
+where the calls disagree. `reasoning_effort` is still the live route's.
 
 ## Seat history of a conversation
 

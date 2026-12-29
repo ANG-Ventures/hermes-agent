@@ -1052,7 +1052,7 @@ def my_callback(session_id: str, completed: bool, interrupted: bool,
 | `session_id` | `str` | Unique identifier for the session |
 | `completed` | `bool` | `True` if the agent produced a final response, `False` otherwise |
 | `interrupted` | `bool` | `True` if the turn was interrupted (user sent new message, `/stop`, or quit) |
-| `model` | `str` | The model identifier |
+| `model` | `str` | The model of the turn's last accepted call; the live model when no call was accepted |
 | `platform` | `str` | Where the session is running |
 
 **Fires:** In two places:
