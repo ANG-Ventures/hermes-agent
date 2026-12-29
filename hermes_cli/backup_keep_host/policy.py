@@ -719,7 +719,7 @@ class KeepHostImport:
             if _home_parts(path.relative_to(self.root).parts) == ("cron", store_pair.JOBS_NAME):
                 store_pair.remove(path.parent.parent)  # both halves: rows without definitions fail the next backup
             else:
-                path.unlink()
+                path.unlink(missing_ok=True)  # the cron store's mirror went with it
         for folder in sorted({p.parent for p in stale}, key=lambda p: len(p.parts), reverse=True):
             while folder not in homes and folder.is_dir() and not any(folder.iterdir()):
                 folder.rmdir()
