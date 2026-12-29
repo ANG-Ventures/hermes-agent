@@ -32,10 +32,11 @@ def _fresh_memo():
 
 
 class LockedOnce:
-    """``kb.connect_readonly``, refusing the first read made by the function named ``reader``."""
+    """``kb.connect_readonly``, refusing the first read made by the function named ``reader`` (``always``: every one)."""
 
-    def __init__(self, monkeypatch, reader):
+    def __init__(self, monkeypatch, reader, message="database is locked", always=False):
         self.reader, self.real, self.raised, self.seen = reader, kb.connect_readonly, 0, []
+        self.message, self.always = message, always
         monkeypatch.setattr(kb, "connect_readonly", self)
 
     def __call__(self, *args, **kwargs):
@@ -43,9 +44,9 @@ class LockedOnce:
         while frame.f_code.co_name in ("_readonly", "<lambda>"):
             frame = frame.f_back
         self.seen.append(frame.f_code.co_name)
-        if frame.f_code.co_name == self.reader and not self.raised:
-            self.raised = 1
-            raise sqlite3.OperationalError("database is locked")
+        if frame.f_code.co_name == self.reader and (self.always or not self.raised):
+            self.raised += 1
+            raise sqlite3.OperationalError(self.message)
         return self.real(*args, **kwargs)
 
 
@@ -200,3 +201,51 @@ def test_an_obligation_wake(store, decisions, monkeypatch):
     event = duties._enqueue(store, duties._text(["ob_66296ecbf9d0"]))
     lock = LockedOnce(monkeypatch, "filter_obligations")
     assert _released([event, event]) == [event, event] and lock.raised
+
+
+# An OperationalError that is not "busy" does not pass by itself: the wake goes on without the read, it never waits.
+_BROKEN = {"message": "unable to open database file", "always": True}
+
+
+@pytest.mark.parametrize("window", [0.0, 0.001])
+def test_a_pending_turn_whose_board_never_opens(env, monkeypatch, window):
+    monkeypatch.setattr(ah, "COALESCE_WINDOW_S", window)
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry, state = boom._claimed_entry(env, tid, state=ah.STATE_TERMINAL), ah.BoomerangWakeState()
+    ah.enqueue_handback(entry, {"summary": "ready", "action": "complete"}, state=state, turn_text="the read")
+    lock = LockedOnce(monkeypatch, "_board_delivered", **_BROKEN)
+    turns = _settle(env)
+    assert lock.raised, lock.seen
+    assert ["the read" in t.text for t in turns] == [True]
+    lock.always = False   # the board opens again: the row closes, no second turn
+    assert len(_settle(env)) == 1 and state.handbacks() == {}
+
+
+def test_a_waiting_deadman_page_whose_board_never_opens(env, monkeypatch):
+    tid, first = boom._running_handoff(env, 3510)
+    boom._deadman_event(tid, first["event_id"])
+    boom._tick(env)
+    env["adapter"].handled.clear()
+    monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
+    lock = LockedOnce(monkeypatch, "_episode_claims", **_BROKEN)
+    _settle(env)
+    assert lock.raised, lock.seen
+    # Dispatched; its child cannot read the board either, so the page itself goes to the owner.
+    page = boom._claims()[f"default|{tid}|{first['event_id'] + 1}"]
+    assert page["outcome"] == "redispatched_after_wait"
+    assert [tid in t.text for t in env["adapter"].handled] == [True]
+
+
+def test_a_restart_claim_whose_board_never_opens(env, monkeypatch):
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING, action="acknowledge")
+    boom._verdict_on_board(entry, "receipt")
+    boom._kill(env, entry)
+    ah.BoomerangWakeState().bump_restart_retry(tid)   # the redispatch is spent: the owner is told
+    lock = LockedOnce(monkeypatch, "_closed_verdict", **_BROKEN)
+    _settle(env)
+    assert lock.raised, lock.seen
+    assert [line for line in env["adapter"].sent if line.startswith("⚠️")] == [
+        f"⚠️ boomerang-wake lost {tid} (reason: gateway restart, retry spent)"]

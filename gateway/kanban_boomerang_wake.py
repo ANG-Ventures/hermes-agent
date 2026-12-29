@@ -37,6 +37,7 @@ from typing import Optional
 from gateway import kanban_wake_queue as wake_queue
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
+from hermes_cli.sqlite_util import is_busy_error
 
 logger = logging.getLogger(__name__)
 
@@ -4784,7 +4785,7 @@ async def _release_deferred(runner: Any, claims: dict, state: BoomerangWakeState
                        and await asyncio.to_thread(review_episode_running, state, board, tid, eid))
             answered = not waiting and await asyncio.to_thread(review_episode_answered, state, board, tid, eid)
         except Exception as exc:   # unreadable board: the page dispatches as today; a busy one is asked next tick
-            waiting, answered = isinstance(exc, sqlite3.OperationalError), False
+            waiting, answered = is_busy_error(exc), False
             logger.warning("kanban boomerang-wake: deferred deadman page %s unread (%s); waits=%s", key, exc, waiting)
         if waiting:
             continue
@@ -4854,7 +4855,7 @@ async def _superseded_by_terminal(runner: Any, entry: dict, reason: str, state: 
         found = await asyncio.to_thread(_closed_verdict, entry)
     except Exception as exc:   # unreadable board: keep today's visible path; a busy one: the claim stays for next tick
         logger.debug("kanban boomerang-wake: verdict read for %s failed (%s)", entry["task_id"], exc)
-        return isinstance(exc, sqlite3.OperationalError)
+        return is_busy_error(exc)
     if found is None:
         return False
     status, how, summary = found

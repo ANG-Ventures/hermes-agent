@@ -27,7 +27,6 @@ import hashlib
 import json
 import logging
 import os
-import sqlite3
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -36,6 +35,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from gateway.kanban_watchers_common import _run_in_fresh_context
+from hermes_cli.sqlite_util import is_busy_error
 
 logger = logging.getLogger(__name__)
 
@@ -525,9 +525,9 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
 
     try:
         return ah._board_delivered(row.get("board"), row["task_id"], delegation_id)
-    except sqlite3.OperationalError:
-        return None
     except Exception as exc:  # health: allow BLE001 -- unreadable board: send; the state row still dedupes
+        if is_busy_error(exc):
+            return None
         logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
         return set()
 
