@@ -9827,6 +9827,15 @@ def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> in
     """Count open cards needing repair, or repair them atomically. Never infer a creator from 'user'."""
     if apply and record_switch.mode("actors") == "off":
         raise ValueError("enable records.actors before applying")
+    # Pin one validated registry for the whole batch. resolve() falls back
+    # on read errors; that would silently replace custom aliases with labels.
+    registry = _actors.load(kanban_home() / "config" / "actors.json")
+
+    def actor_id(label):
+        bare, _ = _actors._split(label)
+        actor = registry.by_label.get(bare)
+        return actor.id if actor else bare or None
+
     with write_txn(conn) if apply else contextlib.nullcontext():
         rows = conn.execute(
             "SELECT id, assignee, assignee_actor, creator_actor, "
@@ -9836,7 +9845,7 @@ def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> in
         updates = []
         for tid, label, old, creator, profile in rows:
             # A mode-off reassignment can leave a non-null, stale assignee.
-            pair = _task_actor_id(label), creator or _task_actor_id(profile)
+            pair = actor_id(label), creator or actor_id(profile)
             if pair != (old, creator):
                 updates.append((*pair, tid))
         if apply:
@@ -9861,6 +9870,13 @@ def _append_event(
         ).fetchone()[0]
     payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _event_actor()
+    if kind == "created" and _EVENT_ACTOR.get() is None:
+        # A multiplexed turn owns its creation event, not the launch process.
+        # Never infer identity from the caller-supplied created_by label.
+        from hermes_constants import get_hermes_home_override
+        if get_hermes_home_override() is not None:
+            from hermes_cli.profiles import current_profile_name
+            actor_profile = current_profile_name()
     if kind in {"created", "assigned", "specified", "decomposed", "review_requested",
                 "changes_requested", "sendback", "reopened"}:
         _stamp_task_actors(conn, task_id, kind, actor_profile)

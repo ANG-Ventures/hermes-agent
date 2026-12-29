@@ -57,6 +57,44 @@ def test_backfill(board):
     assert kb.backfill_task_actors(c) == 0
 
 
+def test_served_creator(board, monkeypatch, kanban_worker):
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from tools import kanban_tools as kt
+
+    c, home = board
+    parent = kb.create_task(c, title='parent', assignee='alpha')
+    kb.claim_task(c, parent)
+    monkeypatch.setenv('HERMES_KANBAN_TASK', parent)
+    monkeypatch.setenv('HERMES_PROFILE', 'launch-host')
+    monkeypatch.delenv('HERMES_PROFILE_NAME', raising=False)
+    profile = home / 'profiles' / 'alpha'
+    profile.mkdir(parents=True)
+    token = set_hermes_home_override(profile)
+    try:
+        result = json.loads(kt._handle_create({'title': 'served child', 'assignee': 'alpha', 'parents': [parent]}))
+    finally:
+        reset_hermes_home_override(token)
+    assert result['ok'], result
+    tid = result['task_id']
+    assert stamps(c, tid)[2] == 'alpha'
+    assert c.execute("SELECT actor_profile FROM task_events WHERE task_id=? AND kind='created'", (tid,)).fetchone()[0] == 'alpha'
+
+
+def test_backfill_requires_registry(board):
+    c, home = board
+    path = home / 'config/actors.json'
+    doc = json.loads(path.read_text())
+    doc['actors'][2]['aliases'] = ['human:agora']
+    path.write_text(json.dumps(doc))
+    tid = kb.create_task(c, title='alias', assignee='human:agora')
+    assert stamps(c, tid)[1] == 'agora'
+    path.unlink()
+    for apply in (False, True):
+        with pytest.raises(kb._actors.RegistryError):
+            kb.backfill_task_actors(c, apply=apply)
+    assert stamps(c, tid)[1] == 'agora'
+
+
 def answer(c, author):
     tid = kb.create_task(c, title='question', initial_status='blocked')
     kb.add_comment(c, tid, author, 'APOLLO RULED: proceed')
