@@ -12,11 +12,15 @@ from types import SimpleNamespace
 import pytest
 
 from agent.memory_manager import MemoryManager
+from gateway import inbound_record
 from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
+from gateway.run_busy import leftover_steer_display_metadata, steer_with_provenance
 from gateway.session import SessionSource
-from gateway.session_context import scoped_turn_actor
+from gateway.session_context import _SESSION_TURN_EVENT, scoped_turn_actor
+from tests.agent.test_redact_cards import VISA
 from tests.gateway.test_queued_followup_turn_clock_and_leftover_steer import _Adapter, _make_runner
+from tests.gateway.test_steer_inbound_record import _agent
 from tests.plugins.memory.test_mem0_hindsight_backend import _drain, make, stores  # noqa: F401
 
 KEY = "agent:main:telegram:group:-1001:17585"
@@ -162,3 +166,44 @@ async def test_a_correction_the_turn_had_no_retry_left_for_runs_as_its_senders_t
     *_, handed_back = await documents("interrupt", _event(*LEE), rounds=4)
     first, user = _parts(handed_back)
     assert first == "Telegram, sender Lee" and user.endswith("please order masks")
+
+
+@pytest.mark.asyncio
+async def test_two_accounts_with_one_name_are_told_apart(documents):
+    [document] = await documents("interrupt", _event("U2", "Dana Example", "please order masks", "m2"))
+    first, user = _parts(document)
+    assert first == "Telegram, sender Dana Example (U1) and Dana Example (U2)"
+    assert user.startswith("user: Dana Example (U1): I ordered gloves\n\nDana Example (U2), during the turn: ")
+
+
+@pytest.mark.asyncio
+async def test_a_card_number_in_a_correction_is_masked(documents):
+    [document] = await documents("interrupt", _event("U2", "Lee", f"card: {VISA}", "m2"),
+                                 _event("U3", "Kim", "cvc: 417", "m3"))
+    assert VISA not in document and f"card: {'X' * 12}{VISA[-4:]}" in document
+    assert "417" not in document   # Kim's message names the code of the card in Lee's
+
+
+def test_a_consumed_correction_with_the_same_words_does_not_sign_an_unread_steer():
+    agent = _agent()
+    agent._model_request_active.set()
+    agent._interrupt_requested = False
+    agent._interrupt_message = None
+    lee, kim = _event("U2", "Lee", "yes", "m2"), _event("U3", "Kim", "yes", "m3")
+    assert steer_with_provenance(agent, agent.steer, "yes", internal=False, event=kim)
+    assert steer_with_provenance(agent, agent.redirect, "yes", internal=False, event=lee)
+    assert agent._drain_pending_redirect() == "yes"
+    unread = agent._drain_pending_steer()
+    assert leftover_steer_display_metadata(agent, unread).senders == (("U3", "Kim"),)
+
+
+@pytest.mark.parametrize("sender, is_bot", [(("U2", "Lee"), False), (("U1", "Relay"), True)])
+def test_a_persons_unread_steer_into_a_bots_turn_is_not_the_bots(sender, is_bot):
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="-1001", chat_type="group", user_id="U1",
+                           user_name="Relay", is_bot=True)
+    token = _SESSION_TURN_EVENT.set(MessageEvent(text="x", message_type=MessageType.TEXT, source=source, _senders=(sender,)))
+    try:
+        author, _authored = inbound_record.turn_author(None, source)
+    finally:
+        _SESSION_TURN_EVENT.reset(token)
+    assert author == {"id": sender[0], "name": sender[1], "is_bot": is_bot}

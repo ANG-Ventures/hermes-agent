@@ -77,6 +77,15 @@ def test_a_correction_by_one_of_a_batchs_senders_names_him_once_in_the_first_lin
         "user: Dana Example and Lee: gloves, masks\n\nLee, during the turn: large ones\n\n")
 
 
+def test_names_that_push_a_turn_over_the_size_cap_do_not_drop_it(captured):
+    words = "x" * 15_900 + "\n\nUser correction during the turn: masks"
+    speakers = [{"names": ["Dana " * 20], "text": "x" * 15_900}, {"names": ["Lee " * 25], "text": "masks"}]
+    text = captured("staffchat", DANA, user_text=words, turn_speakers=speakers)
+    first, _, rest = text.partition("\n\n")
+    assert first.startswith("Example staff chat, sender Dana ") and first.endswith("Lee")
+    assert rest.startswith(f"user: {words}\n\nassistant: ")
+
+
 def test_a_key_in_a_correction_or_its_senders_name_is_masked_before_the_queue(captured):
     key = "sk-" + "proj-" + "A1b2C3d4" * 5
     text = captured("staffchat", DANA, turn_speakers=[

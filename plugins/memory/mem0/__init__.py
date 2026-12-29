@@ -2767,7 +2767,12 @@ class Mem0MemoryProvider(MemoryProvider):
         #   - if the USER side alone exceeds the cap -> skip (true poison prompt, can't succeed), else
         #   - keep the turn but TRUNCATE the assistant side to the remaining budget, preserving the
         #     user fact while staying under the provider's malformed-payload ceiling.
-        user_content = attribution.spoken(turn_speakers) if self._attribute_lane and turn_speakers else user_content or ""
+        user_content = user_content or ""
+        if self._attribute_lane and turn_speakers:
+            # The names never cost a turn its place: one they push over the cap keeps its words, and its first line
+            # still names everybody.
+            labelled = attribution.spoken(turn_speakers)
+            user_content = labelled if len(labelled) <= _CAPTURE_MAX_TURN_CHARS else user_content
         assistant_content = assistant_content or ""
         if len(user_content) > _CAPTURE_MAX_TURN_CHARS:
             logger.debug("mem0 sync_turn: user content exceeds capture size cap (%d chars) — skipped",

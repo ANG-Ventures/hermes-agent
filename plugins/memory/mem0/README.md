@@ -145,6 +145,8 @@ In a shared chat somebody else may write while a turn runs. What happens then de
 - `interrupt` (the default): the message corrects the running turn, and one document holds both. The first line names
   everyone, and each message stands behind its sender's name: `user: Dana: I ordered gloves`, then
   `Lee, during the turn: please order masks`. A correction by the turn's own sender adds no names.
+  Two accounts with one display name get their ids behind it (`Sam (U1)`). When the names push the user side over the
+  16,000-character limit, only the first line names the senders.
 
 Before hermes-agent had this (t_cca42d0c, 2026-12-29) only `queue` was safe in a shared chat: `steer` and `interrupt`
 stored the second person's words under the first one's name. A gateway still on an older build needs `queue`. Text

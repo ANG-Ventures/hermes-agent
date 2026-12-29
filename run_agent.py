@@ -1099,16 +1099,20 @@ class AIAgent(
             return
         # Stashed by build_turn_context() for this turn, None on a human turn.
         turn_author = getattr(self, "_turn_author", None)
-        words = getattr(self, "_turn_words", None)   # who wrote what, once a correction joined the turn
+        # A notice the gateway injected still names the session's user as its author; an API request or a bot's
+        # delivery has the same kind but is its author's text (the gateway says so per turn).
+        machinery = getattr(self, "_turn_display_kind", None) in MACHINERY_DISPLAY_KINDS and not getattr(self, "_turn_authored", False)
         # t_0171c33b: card numbers never reach a memory provider, its capture queue or the prefetch search.
         try:
-            from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep
+            from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep, mask_card_numbers_speakers
+            # Who wrote what, once somebody else's correction joined the turn.
+            speakers = turn_speakers(turn_author, getattr(self, "_turn_words", None), machinery=machinery)
             if card_knob("mask_card_numbers_memory_capture"):
                 user_text, response_text = mask_card_numbers(user_text), mask_card_numbers(response_text)
                 # Providers get a masked copy of the transcript; the stored rows stay as they are. The texts and the
                 # rows are masked alike, so a provider that finds the turn by matching the reply still finds it.
                 messages, turn_author = mask_card_numbers_deep(messages), mask_card_numbers_deep(turn_author)
-                words = mask_card_numbers_deep(words)
+                speakers = speakers and mask_card_numbers_speakers(speakers)
         except Exception:
             return
         try:
@@ -1119,11 +1123,9 @@ class AIAgent(
             turn_user_at = getattr(self, "_turn_user_at", None)
             if turn_user_at is not None:
                 sync_kwargs["turn_user_at"] = turn_user_at
-            # A notice the gateway injected still names the session's user as its author; an API request or a bot's
-            # delivery has the same kind but is its author's text (the gateway says so per turn).
-            if getattr(self, "_turn_display_kind", None) in MACHINERY_DISPLAY_KINDS and not getattr(self, "_turn_authored", False):
+            if machinery:
                 sync_kwargs["turn_is_machinery"] = True
-            if speakers := turn_speakers(turn_author, words, machinery="turn_is_machinery" in sync_kwargs):
+            if speakers:
                 sync_kwargs["turn_speakers"] = speakers
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.

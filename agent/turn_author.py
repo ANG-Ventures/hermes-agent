@@ -93,6 +93,16 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
         return None
 
 
+def sender_names(groups: Any) -> list[list[str]]:
+    """The name to show for each ``(id, name)`` of *groups* (one group per message). Two accounts that show the same
+    name are told apart by their ids."""
+    shown = [[(i, " ".join((_clean_text(n) or _clean_text(i) or UNKNOWN_SENDER).split())) for i, n in g] for g in groups]
+    accounts: dict[str, set] = {}
+    for sender_id, name in (s for group in shown for s in group if s[0]):   # no id: maybe the same person
+        accounts.setdefault(name, set()).add(sender_id)
+    return [[f"{n} ({i})" if i and len(accounts[n]) > 1 else n for i, n in group] for group in shown]
+
+
 def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
     """Remember who wrote what in a turn whose text *opener* gains *corrections*, ``(senders, text)`` each
     (``interrupt_control.steer_senders``). ``build_turn_context`` starts every turn without any."""
@@ -107,12 +117,12 @@ def turn_speakers(author: Optional[dict[str, Any]], words: Any, *, machinery: bo
     if not joined or (not machinery and author.get("id") and all(len(w) == 1 and w[0][0] == author["id"] for w in joined)):
         return None
 
-    def names(senders: Any) -> list:
-        return [_clean_text(n) or _clean_text(i) or UNKNOWN_SENDER for i, n in senders or ((None, None),)]
-
-    first = author.get("names") or names(((author.get("id"), author.get("name")),))
-    first = [MACHINERY_SENDER] if machinery else [f"bot {n}" for n in first] if author.get("is_bot") else first
-    return [{"names": first, "text": words[0][1]}, *({"names": names(who), "text": text} for who, text in words[1:])]
+    batch = tuple((None, name) for name in author.get("names") or ())
+    opener = ((None, MACHINERY_SENDER),) if machinery else batch or ((author.get("id"), author.get("name")),)
+    first, *others = sender_names([opener, *(who or ((None, None),) for who, _text in words[1:])])
+    if author.get("is_bot") and not machinery:
+        first = [f"bot {n}" for n in first]
+    return [{"names": who, "text": text} for who, (_senders, text) in zip([first, *others], words)]
 
 
 def turn_author_from_env(environ: Mapping[str, str] = os.environ) -> Optional[dict[str, Any]]:

@@ -20,8 +20,8 @@ import os
 import re
 from typing import Any, NamedTuple
 
-from agent.interrupt_control import current_steer_senders, steer_senders
-from agent.turn_author import MACHINERY_SENDER, UNKNOWN_SENDER
+from agent.interrupt_control import steer_senders
+from agent.turn_author import MACHINERY_SENDER, sender_names
 
 KEY = "inbound_record"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
@@ -124,9 +124,23 @@ def _senders(event: Any) -> tuple:
     return ((sender_id, name),)
 
 
+_NOTICE = ((None, MACHINERY_SENDER),)
+
+
 def steering(event: Any, internal: bool) -> Any:
     """``interrupt_control.steer_senders`` of the words *event* steers into a running turn: unknown without an event."""
-    return steer_senders(((None, MACHINERY_SENDER),) if internal else _senders(event) if event is not None else None)
+    return steer_senders(_NOTICE if internal else _senders(event) if event is not None else None)
+
+
+def drained_senders(attrs: dict, text: str) -> Any:
+    """``(id, name)`` of everyone whose steer is in *text*, the agent's last steer drain: read off the drained parts,
+    never by matching words, which two people may share. A part nobody recorded a sender for is an unknown sender's
+    beside the others'; None when no person's part says, and for a drain that kept no parts (a stand-in agent)."""
+    drained, parts = attrs.get("_steer_last_drain") or (None, None)
+    who = [part.senders for part in parts] if parts and drained == text else []
+    if not any(w and w != _NOTICE for w in who):
+        return None
+    return tuple(dict.fromkeys(s for w in who for s in w or ((None, None),)))
 
 
 def leftover_senders(meta: Any) -> Any:
@@ -147,9 +161,10 @@ def turn_author(api: Any, source: Any) -> tuple:
     if stamped := admission_author.get():
         return stamped, bool((getattr(event, "metadata", None) or {}).get("turn_author"))
     senders = _senders(event) if event is not None else ((source.user_id or None, source.user_name or None),)
-    is_bot = bool(getattr(source, "is_bot", False))
+    # The flag is the source's own user's: a person's unread steer into a bot's turn runs on the bot's source.
+    is_bot = bool(getattr(source, "is_bot", False)) and any(source.user_id in (None, i) for i, _n in senders)
     if len(senders) > 1:
-        names = [n or i or UNKNOWN_SENDER for i, n in senders]
+        [names] = sender_names([senders])
         return {"id": None, "name": " and ".join(names), "names": names, "is_bot": is_bot}, False
     sender_id, name = senders[0]
     return {"id": sender_id, "name": name, "is_bot": is_bot}, False
@@ -249,7 +264,7 @@ def _words(recorded: Any) -> tuple:
 class SteerMetadata(dict):
     """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words per message)`` of each steer in the text
     that the gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
-    gateway. ``senders``: ``(id, name)`` of everyone whose steer the text holds, None when no entry says. Attributes,
+    gateway. ``senders``: ``drained_senders`` of the text. Attributes,
     so they are never persisted."""
 
     said: Any = None
@@ -269,7 +284,7 @@ def followup_words(event: Any, meta: Any, source: Any) -> tuple:
     return sender_words(event) if event is not None else _words(leftover_said(meta, source))
 
 
-def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
+def steer_display_metadata(drained_text: Any, entries: Any, senders: Any = None) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only
     when it is exactly one entry, that entry is the whole drained text and it has a record; a row built from
@@ -278,11 +293,7 @@ def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
-    # An entry whose text is elsewhere (a redirect the turn took) is no part of this one. A steer nobody recorded a
-    # sender for is an unknown sender's beside the others'; text made of internal steers alone is nobody's.
-    held = [e for e in entries if str(e[0]) in str(drained_text or "")]
-    if any(len(e) > 4 and e[4] and not e[1] for e in held):
-        out.senders = tuple(dict.fromkeys(s for e in held for s in (e[4] if len(e) > 4 and e[4] else ((None, None),))))
+    out.senders = senders
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out
