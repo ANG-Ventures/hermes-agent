@@ -275,6 +275,35 @@ def test_a_read_that_lags_behind_is_not_taken_for_a_save(b, mine):
 
 
 @FIELDS
+def test_a_read_from_before_an_agent_release_was_confirmed_does_not_undo_it(b):
+    """It is newer than the last import, and older than the board's text that Linear has confirmed since."""
+    b.half_imported()
+    b.edit(b.field, AGENT)
+    b.save(FULL)
+    assert b.sync()["exit"] == 3 and b.held == [f"person_edit {b.field}"]
+    behind = b.fake._node(b.fake.issues[b.iid])
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    b.confirmed()
+    assert b.both == (AGENT, AGENT) and b.run("archive", b.card)["exit"] == 0
+    b.fake._old[b.iid], b.fake.stale[b.iid] = behind, 1
+    assert b.sync()["exit"] == 3
+    assert b.held == [f"person_edit {b.field}"] and b.both == (AGENT, AGENT)
+
+
+def test_a_flush_before_the_first_poll_of_a_board_takes_a_save_in(tmp_path, monkeypatch, all_assignees_spawnable):
+    b = Board(tmp_path, monkeypatch, "title")
+    with contextlib.closing(kb.connect()) as conn:
+        conn.execute("DROP TABLE linear_in_watermarks")
+        transport = lo.linear_gate(conn).transport.bind(conn)
+        kb.edit_task(conn, b.card, title=HALF)
+        assert lo.flush(conn, b.card, transport).status == lo.CONFIRMED
+        b.save(FULL)
+        assert kb.archive_task(conn, b.card)
+        assert lo.flush(conn, b.card, transport).status == lo.CONFIRMED
+    assert b.both == (FULL, FULL)
+
+
+@FIELDS
 def test_a_board_write_while_the_save_is_taken_in_is_not_overwritten(b):
     b.half_imported()
     b.save(FULL)

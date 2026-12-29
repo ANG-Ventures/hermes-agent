@@ -62,6 +62,7 @@ _DDL = (
     " DELETE FROM linear_in_comments WHERE task_id = OLD.id; END",
 )
 RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
+CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read the card's own texts back
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
@@ -253,6 +254,12 @@ def _mark(conn, iid: str, fields, at: str) -> None:
                      " (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at", (iid, f, at))
 
 
+def mark_confirmed(conn, iid: str, at: str) -> None:
+    """Outbound may confirm a card before the first poll of its board."""
+    conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
+    _mark(conn, iid, [CONFIRMED], at)
+
+
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
     """Advance watermarks with no card write, in one transaction that re-checks pending. False = pending."""
     with kb.write_txn(conn):
@@ -351,7 +358,7 @@ def saved_again(conn, transport: Any, rev: Any, remote: Optional[dict]) -> str:
         return ""
     iid = transport._card_iid(rev.key)
     at = (transport._issue(iid) or {}).get("updatedAt") or ""   # in a batch no request
-    return at if at > max(_watermark(conn, iid, f) for f in lo.TEXT_FIELDS) else ""
+    return at if at > max(_watermark(conn, iid, f) for f in (*lo.TEXT_FIELDS, CONFIRMED)) else ""
 
 
 def second_import(conn, transport: Any, rev: Any, remote: Optional[dict]) -> tuple:

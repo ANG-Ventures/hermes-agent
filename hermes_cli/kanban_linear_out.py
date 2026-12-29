@@ -778,7 +778,7 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
                      (rev.kind, rev.key, rev.generation))
         if evidence := getattr(remote, "checkpoint_record", None):
             from hermes_cli.kanban_linear_checkpoint import confirm
-            confirm(conn, rev.kind, rev.key, rev.generation, evidence, getattr(remote, "checkpoint_state", None))
+            confirm(conn, rev.kind, rev.key, rev.generation, evidence, remote)
         if rev.kind == "link" and rev.remote_id:
             conn.execute(_LINK_BASELINE)
             conn.execute("INSERT OR REPLACE INTO kanban_linear_out_link_kind VALUES (?, ?, ?)",
