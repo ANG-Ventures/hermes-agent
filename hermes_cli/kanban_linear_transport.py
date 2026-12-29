@@ -1460,7 +1460,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if not isinstance(live_status, str) or type(live_priority) is not int or live_priority not in _PRIORITY_IN:
                 raise TransportRefused("native_workflow_unreadable")
             self._put_meta(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {},
-                                         "native": iid, "native_kept": {"status": live_status, "priority": live_priority},
+                                         "native": iid, "native_kept": self._first_values(rev, live_status, live_priority),
                                          "card": {"id": st["id"], "title": title, "body": body,
                                                   "status": st["status"], "priority": st["priority"]}})
             return

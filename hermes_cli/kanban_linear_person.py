@@ -195,6 +195,17 @@ def agree(conn: sqlite3.Connection, card: str, priority: Any) -> None:
                  (card, AGREED, lo._guard("priority", priority)))
 
 
+def confirm(conn: sqlite3.Connection, rev: lo.Revision, remote: Optional[dict], on: bool) -> None:
+    """``lo._confirm``. ``on``, a ``person_edits`` board: with it both sides have the priority (:func:`agree`), unless Linear's
+    own was let stand. Once for a card: from then on ``lo._confirm`` keeps the baseline."""
+    mine, live = lo._guarded(rev.payload), lo._guarded(remote)
+    if (on and mine and live and lo._guard("priority", live["priority"]) == lo._guard("priority", mine["priority"])
+            and lo.confirmed_guard(conn, rev.key, AGREED) is None):
+        with lo._txn(conn):
+            agree(conn, rev.key, mine["priority"])
+    lo._confirm(conn, rev, remote)
+
+
 def _priority_base(conf: dict, remote: dict) -> Optional[str]:
     """The bucket Linear held before a person moved it: a native record's own first one until the board sent another, or,
     on a ``person_edits`` board, until both sides had the same (:meth:`PersonEdits._retained`)."""
@@ -231,6 +242,7 @@ class Verdict:
     held: tuple = ()                            # the fields the card is held for, then UNTAKEN if only the person can end that
     take: dict = field(default_factory=dict)    # what only the person changed and the board can take, as it goes into the card
     why: str = ""                               # why a card that is not held may not be sent
+    left_out: tuple = ()                        # the fields its send does not write (:func:`_rebinds`)
 
 
 def takeable(conn: sqlite3.Connection, transport: Any, card: str, field: str, text: str, state: dict) -> bool:
@@ -278,14 +290,21 @@ def judge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     return Verdict(tuple(clash) or ((*bad, UNTAKEN) if bad else ()), take)
 
 
-def _landed(conn: sqlite3.Connection, rev: lo.Revision, before: Optional[dict], fields: Iterable = lo.GUARDED) -> None:
-    """Linear accepted the send of ``rev`` and its read-back did not confirm it: a person's edit is from now on measured
-    against what was sent, so a field they set back to its older value is a change too. ``before``: what Linear held. None:
-    no record of ours, so on an issue a person created the send wrote only that, and says nothing of the priority."""
+def _rebinds(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, before: Optional[dict]) -> bool:
+    """Our record on an issue a person created is lost (``before``, what Linear held, is None): the send of ``rev`` writes only
+    that again. It says nothing of the priority, so the baseline and our last send of it stay as they are."""
+    return (rev.kind == "card" and before is None and transport._native_issue(rev.key) is not None
+            and lo.confirmed_guard(conn, rev.key, "priority") is not None)
+
+
+def _landed(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, before: Optional[dict],
+            fields: Iterable = lo.GUARDED) -> None:
+    """Linear accepted the send of ``rev`` over ``before`` and its read-back did not confirm it: a person's edit is from now on
+    measured against what was sent, so a field they set back to its older value is a change too."""
     guarded = lo._guarded(rev.payload)
     if rev.kind == "card" and guarded is not None:
         with lo._txn(conn):
-            if before is None and lo.confirmed_guard(conn, rev.key, AGREED) is not None:   # the record was lost
+            if _rebinds(conn, transport, rev, before):
                 fields = lo.TEXT_FIELDS
             sent = before is not None and "priority" in fields and not lo._loose(conn, rev)   # else Linear may still have its own
             lo._set_texts(conn, rev.key, {f: v for f, v in lo._text_values(guarded).items() if f in fields}, "hash")
@@ -296,7 +315,7 @@ def _landed(conn: sqlite3.Connection, rev: lo.Revision, before: Optional[dict], 
 def landed_unread(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, before: Optional[dict], raised: bool) -> None:
     """``rev`` was sent over ``before`` and its read-back failed."""
     if not raised and getattr(transport, "person_edits", False):
-        _landed(conn, rev, before)
+        _landed(conn, transport, rev, before)
 
 
 def _adopt_first_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: dict, body: str) -> bool:
@@ -361,6 +380,8 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
         except TransportRefused as exc:
             return rev, remote, (lo.PENDING, exc.code)
         theirs, both = _persons_priority(conn, rev, remote)
+        if _rebinds(conn, transport, rev, remote):
+            verdict = replace(verdict, left_out=("priority",))
         decision = lo._before_send(conn, rev, remote, comments, verdict)
         if decision is None and both:
             _tell_overwritten(conn, rev, theirs)
@@ -466,8 +487,8 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     return rev, remote, replace(verdict, why=lo._refusal(conn, transport, rev))
 
 
-def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, before: Optional[dict], remote: Optional[dict],
-                       raised: bool) -> bool:
+def edited_during_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, before: Optional[dict],
+                       remote: Optional[dict], raised: bool) -> bool:
     """The read-back of a sent card, not what Linear held before, has another title, description or priority than was
     sent: the next flush judges it."""
     found, mine = lo._guarded(remote), lo._guarded(rev.payload)
@@ -476,7 +497,7 @@ def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, before: Optio
     theirs, ours, loose = _guards(conn, rev.key, found), _guards(conn, rev.key, mine), lo._loose(conn, rev)
     edited = any(theirs[f] != ours[f] for f in lo.GUARDED if f not in loose)
     if edited and not raised:
-        _landed(conn, rev, before)
+        _landed(conn, transport, rev, before)
     return edited
 
 
@@ -484,7 +505,7 @@ def after_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, befor
                raised: bool) -> tuple[str, str]:
     """``lo._after_send`` for a card of a ``person_edits`` board whose read-back is not what was sent."""
     from hermes_cli.kanban_linear_transport import TransportRefused
-    if remote != before and edited_during_send(conn, rev, before, remote, raised):
+    if remote != before and edited_during_send(conn, transport, rev, before, remote, raised):
         return lo.PENDING, DURING_SEND
     try:   # equal: nothing was sent, or Linear took it and does not show it
         verdict = judge(conn, transport, rev, remote, doubt=() if raised else _unseen(conn, rev.key))
@@ -496,7 +517,7 @@ def after_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, befor
     if raised:
         return lo.PENDING, "send_uncertain"
     # The texts are the same on both sides: what is not as sent is something else of the issue. A priority goes out again.
-    _landed(conn, rev, before, lo.TEXT_FIELDS)
+    _landed(conn, transport, rev, before, lo.TEXT_FIELDS)
     lo._hold(conn, rev, remote, MISMATCH, None)
     return lo.CONFLICT, MISMATCH
 
@@ -833,6 +854,13 @@ class PersonEdits:
         if self.person_edits and isinstance(kept, dict) and lo.confirmed_guard(self.conn, card, AGREED) is not None:
             return {f: v for f, v in kept.items() if f != "priority"}
         return kept
+
+    def _first_values(self: Any, rev: lo.Revision, status: str, priority: int) -> dict:
+        """What a new record on a person's issue keeps of its values. Not the priority where the board has moved its own since
+        both were last confirmed: that one is still to be sent, and a kept one would say that Linear's may stay."""
+        base = lo.confirmed_guard(self.conn, rev.key, "priority") if self.person_edits else None
+        moved = base not in (None, lo._guard("priority", rev.payload["state"]["priority"]))
+        return {"status": status} if moved else {"status": status, "priority": priority}
 
     def _sim_CommentUpdate(self: Any, v: dict) -> tuple[dict, str]:
         node = self._call("Comment", {"id": v["id"]})[0].get("comment")

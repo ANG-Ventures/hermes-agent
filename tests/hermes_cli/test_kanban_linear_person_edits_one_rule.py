@@ -669,6 +669,66 @@ def test_the_boards_priority_is_sent_after_a_lost_record_was_written_again(tmp_p
     assert told == ([] if theirs is None else [(40, 10)])
 
 
+def _confirmed_at(b, how):
+    """A card and its issue, which a person created, have the same priority: the board's own send of it was confirmed, or
+    they never had (``first``: the issue still has the one it came with)."""
+    if how == "sent_after_a_hold":
+        b.edit("--title", AGENT, "--priority", "90")
+        b.fake.person_edit(b.iid, title=HUMAN)
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
+        assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    elif how == "sent":
+        b.edit("--priority", "90")
+    b.sync()
+    assert b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == ((0, 2) if how == "first" else (90, 1))
+
+
+@pytest.mark.parametrize("how", ["sent", "sent_after_a_hold", "first"])
+def test_a_priority_changed_after_our_record_was_lost_reaches_linear(tmp_path, monkeypatch, all_assignees_spawnable, how):
+    """Prism 86b981b94ae0: the record written again kept Linear's priority as the first one, which hid that the board's was never
+    sent. Of an issue's first one nobody can say any more who set it, so an event has it."""
+    b = _native_card(tmp_path, monkeypatch)
+    _confirmed_at(b, how)
+    b.fake.issues[b.iid]["attachments"].clear()
+    b.edit("--priority", "10")
+    for _ in range(3):
+        b.sync()
+    assert b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (10, 4)
+    told = [(event["person"], event["agent"]) for event, _ in b.events(person.PRIORITY_EVENT)]
+    assert told == ([(70, 10)] if how == "first" else [])
+
+
+@pytest.mark.parametrize("how", ["sent", "sent_after_a_hold"])
+def test_a_persons_priority_set_while_our_record_was_lost_is_taken(tmp_path, monkeypatch, all_assignees_spawnable, how):
+    """Prism 86b981b94ae0, the other side: a send the board had confirmed is a priority both sides had."""
+    b = _native_card(tmp_path, monkeypatch)
+    _confirmed_at(b, how)
+    b.fake.issues[b.iid]["attachments"].clear()
+    b.fake.person_edit(b.iid, priority=3)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        lo.mark_card(conn, b.card)
+    for _ in range(3):
+        b.sync()
+    assert b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (40, 3)
+    assert b.events(person.PRIORITY_EVENT) == []
+
+
+def test_a_priority_a_send_of_the_record_alone_left_out_is_not_the_boards(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism 3866697695d8 at 7a20012aeaa4: it was stored as sent, so a person who then chose the same one was overwritten."""
+    b = _native_card(tmp_path, monkeypatch)
+    b.fake.person_edit(b.iid, priority=1)
+    assert b.sync()["exit"] == 0 and (b.local[2], b.issue[2]) == (90, 1)
+    b.fake.issues[b.iid]["attachments"].clear()
+    b.edit("--priority", "10")
+    b.sync()
+    assert b.issue[2] == 1                                         # only the record went out
+    b.edit("--priority", "90")
+    b.fake.person_edit(b.iid, priority=4)
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (10, 4)
+    assert b.events(person.PRIORITY_EVENT) == []
+
+
 def test_the_poll_takes_a_move_back_to_the_first_priority_after_a_hold_it_ended(tmp_path, monkeypatch, all_assignees_spawnable):
     """Prism c3c4d867c10f: the poll ends a hold by a second read, which can agree on a priority with nothing left to send. Our
     record stays as it was, so the poll has to know as well that the priority it keeps no longer counts."""
