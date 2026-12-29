@@ -435,7 +435,7 @@ See [`RecallStatus`](./memory.md#recall-status).
 
 ### MemoryProvider.sync_turn [#memory-provider-sync-turn]
 
-Persist a completed turn (non-blocking). `messages` is the OpenAI-style list so far. `turn_author` (`{"id", "name", "is_bot"}`) is who wrote the user side; the manager sends it only to signatures that accept it.
+Persist a completed turn (non-blocking). `messages` is the OpenAI-style list so far. `turn_author` (`{"id", "name", "is_bot"}`) is who wrote the user side (`names` too when several people did); the manager sends it only to signatures that accept it.
 
 ```python
 MemoryProvider.sync_turn(user_content: str, assistant_content: str, *, session_id: str = '', messages: Optional[list[dict[str, Any]]] = None, turn_author: Optional[dict[str, Any]] = None) -> None

@@ -485,6 +485,37 @@ def test_an_unenrol_while_the_board_is_read_for_the_checkpoint_stands(fake, monk
     assert _witness()["state"] == "retired"
 
 
+@pytest.mark.requires_wal
+@pytest.mark.parametrize("fails", [True, False])
+@pytest.mark.parametrize("rm", [("rm",), ("rm", "--delete")])   # --delete takes the directory of the witness's lock file too
+def test_a_board_removed_while_it_is_read_for_the_checkpoint_gets_none(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                       rm, fails):
+    """t_ca9a2ef0: the sync says what happened to the checkpoint, its own refusal first, and writes none."""
+    slug = "synthetic-house"
+    conn, _ = _configured(tmp_path, monkeypatch, extra=DEFERRED + SPLIT + CHECKPOINT + SWITCH)
+    conn.close()
+    config = kb.kanban_home() / "config.yaml"
+    config.write_text(config.read_text().replace("      default:", f"      {slug}:"))
+    kb.create_board(slug)
+    with contextlib.closing(kb.connect(board=slug)) as conn:
+        _seed(conn, [1, 0], body_first="alpha")
+    assert "checkpoint: confirmed" in cli("--board", slug, "linear-sync")["stdout"]
+    witness, real, done = cp._path(kb.kanban_db_path(board=slug).resolve()), cp._certify_as_of, []
+    assert cp.read(witness)["state"] == "clean"
+
+    def removed(*args):
+        done.extend([cli("--board", slug, "linear-unenrol"), cli("boards", *rm, slug)])
+        if fails:
+            raise cp.CheckpointError("synthetic refusal")
+        return real(*args)
+    monkeypatch.setattr(cp, "_certify_as_of", removed)
+    step = cli("--board", slug, "linear-sync")
+    assert [d["exit"] for d in done] == [0, 0], done
+    said = "unavailable: synthetic refusal" if fails else "pending: a send or an unenrol ended it"
+    assert f"checkpoint: {said}" in step["stdout"], step
+    assert not witness.exists()
+
+
 def test_every_sync_confirms_while_writers_never_stop(fake, tmp_path, monkeypatch):
     """Each sync waits for the writer, not for a time: writes land before it, while it sends, and after it."""
     wrote, during = [], []

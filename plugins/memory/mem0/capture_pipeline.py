@@ -252,12 +252,13 @@ class CapturePipeline:
 
     def enqueue_turn(self, user_content: str, assistant_content: str, *,
                      session_id: str = "", turn_ordinal: int = 0,
-                     provenance: Optional[Dict[str, Any]] = None) -> bool:
+                     provenance: Optional[Dict[str, Any]] = None, attribution: str = "") -> bool:
         """The ONLY synchronous step (INV-3): a tiny durable INSERT. Returns True if enqueued.
         Degrade-safe: any failure is swallowed (never breaks the turn).
 
         provenance: the source_* metadata the drain stamps on every fact this turn yields
-        (capture_provenance switch). None (switch off) leaves the payload byte-identical."""
+        (capture_provenance switch). None (switch off) leaves the payload byte-identical.
+        attribution: the first line of the stored text (attribute_turns switch), "" likewise."""
         if not self.active:
             return False
         try:
@@ -277,6 +278,8 @@ class CapturePipeline:
                        "home": active_home()}
             if provenance:
                 payload["provenance"] = dict(provenance)
+            if attribution:
+                payload["attribution"] = attribution
             enq = self._queue.enqueue(key, payload, target=self._target)
             # Start/restart the worker after every active enqueue. The worker
             # retires itself when the durable queue becomes empty; start() is

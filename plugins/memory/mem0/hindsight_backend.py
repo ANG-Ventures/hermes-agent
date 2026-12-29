@@ -513,7 +513,9 @@ class HindsightClient(_DirectRestMem0Client):
         turn = meta.get("capture_idem")
         wait = bool(turn or wait)
         if turn:
-            content = "\n\n".join(f"{m['role']}: {m['content']}" for m in messages if m.get("content"))
+            # The one system message is the attribution line (attribution.py): it opens the text as it is.
+            content = "\n\n".join(m["content"] if m["role"] == "system" else f"{m['role']}: {m['content']}"
+                                  for m in messages if m.get("content"))
         else:
             content = "\n".join(m["content"] for m in messages)
         # A document id is the key the same write has in the capture queue: a retry replaces the

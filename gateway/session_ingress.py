@@ -18,6 +18,7 @@ from gateway.session_persistence import authority_persistence
 from agent.stream_diag import claimed_turn_trace
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT
 from persistence.core.errors import AuthorityRefusal
+from session_rules.automation import automation_descriptor
 from hermes_cli.profile_env import is_process_home
 
 logger = logging.getLogger(__name__)
@@ -331,8 +332,8 @@ def row_turn_author(policy, row):
     """Who wrote the admitted input, for memory attribution only: the producer's stamp when it
     left one, else the forwarded peer bound into the session policy; never grants anything."""
     payload = row['payload']
-    for key in ('local_automation_v1', 'api_turn_v1', 'cli_turn_v1'):
-        author = (payload.get(key) or {}).get('turn_author')
+    for stamp in (automation_descriptor(payload), payload.get('api_turn_v1'), payload.get('cli_turn_v1')):
+        author = (stamp or {}).get('turn_author')
         if author is not None:
             return author
     from gateway.session_a2a import forward_author
