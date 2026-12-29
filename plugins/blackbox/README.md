@@ -40,6 +40,15 @@ entry name proves stays `custom`: a bare `custom` block, an alias, an entry
 dialled at another address, an entry named like a built-in provider, and an
 entry named like a vendor (`openai`, `refuseless`) on a host that is not that vendor's.
 
+## Which route a turn row names
+
+`provider`, `model` and `model_slot` of a turn are those its last accepted call
+was sent on. A route that was only live when the turn ended (a primary the
+session was put back on, and which then failed) does not name the turn. A turn
+with no accepted call names the live route. When a turn's billed calls ran on
+more than one route, `lane_family`, `vendor` and `served_provider` read `mixed`
+where the calls disagree. `reasoning_effort` is still the live route's.
+
 ## Seat history of a conversation
 
 `/cost seats [N]` lists the newest N calls (default 40, at most 200) of the
