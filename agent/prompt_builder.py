@@ -36,7 +36,7 @@ from agent.skill_utils import (
     get_disabled_skill_names, get_skill_desc_limit, get_skill_search_roots,
     iter_skill_index_files, parse_frontmatter, skill_matches_apps, skill_matches_environment,
     skill_matches_platform, skill_matches_platform_list, _CONDITION_KEYS, _hermes_metadata, _SKILL_PROMPT_DESC_LIMIT_MAX,
-    _skills_cfg_get,
+    _skills_cfg_get, requires_apps_list,
 )
 from approval.threat_patterns import scan_for_threats as _scan_for_threats
 from session_rules.turns import STEER_MARKER_CLOSE, STEER_MARKER_OPEN
@@ -1318,12 +1318,6 @@ def _load_skills_snapshot(skills_dir: Path, manifest: Optional[dict] = None) -> 
     return None
 
 
-def _requires_apps_list(frontmatter: dict) -> list[str]:
-    raw = frontmatter.get("requires_apps")
-    items = raw if isinstance(raw, list) else [raw] if raw else []
-    return [str(a).strip() for a in items if str(a).strip()]
-
-
 def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict, description: str) -> dict:
     """Serialisable metadata dict for one skill."""
     parts = skill_file.relative_to(skills_dir).parts
@@ -1336,7 +1330,7 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
         "rel": skill_file.relative_to(skills_dir).as_posix(),
         "description": description, "platforms": [str(p).strip() for p in platforms if str(p).strip()],
         "conditions": extract_skill_conditions(frontmatter),
-        "requires_apps": _requires_apps_list(frontmatter),
+        "requires_apps": requires_apps_list(frontmatter),
         "redirect_to": str(_hermes_metadata(frontmatter).get("redirect_to") or ""),
     }
     return entry
@@ -1460,12 +1454,13 @@ def _index_description(description: str) -> str:
 
 
 def _parse_skill_frontmatter_cached(
-    skill_file: Path, prepared: Optional[tuple[bytes, dict]] = None,
+    skill_file: Path, prepared: Optional[tuple[bytes, dict]] = None, signature: Optional[tuple] = None,
 ) -> tuple[dict, str]:
     """(index frontmatter, description) of *skill_file*, reused while its stat signature is unchanged. The
     frontmatter holds only the keys the skills index reads (_skill_index_frontmatter). Callers must treat the
     returned frontmatter as read-only (it is shared across builds). *prepared* is the boot warm-up's
-    ``(content digest, header)`` for the file (warm_skill_headers): it saves the YAML parse on a cache miss."""
+    ``(content digest, header)`` for the file (warm_skill_headers): it saves the YAML parse on a cache miss.
+    *signature*: the file's, when the caller's folder walk already took it; it saves the stat."""
     sig = None
     # Absolute but NOT normalised: abspath() would collapse "link/.." lexically while the kernel follows the
     # symlink first, so the key could name another profile's file. The same string is stat'ed and read.
@@ -1474,9 +1469,9 @@ def _parse_skill_frontmatter_cached(
         key = os.path.join(os.getcwd(), key)
     skill_file = Path(key)
     try:
-        st = os.stat(key)
         # Without a change time (Windows) an in-place rewrite can keep the whole stat signature: key on content.
-        sig = file_signature(st) if _CTIME_IS_CHANGE_TIME else file_cache_version(key, st, always_digest=True)
+        sig = ((signature or file_signature(os.stat(key))) if _CTIME_IS_CHANGE_TIME
+               else file_cache_version(key, os.stat(key), always_digest=True))
         with _SKILL_PARSE_CACHE_LOCK:
             hit = _SKILL_PARSE_CACHE.get(key)
             if hit is not None and hit[0] == sig:
@@ -1556,10 +1551,10 @@ def warm_skill_headers(stopping) -> None:
             headers[path] = (digest, header)
 
 
-def _parse_skill_file(skill_file: Path, prepared: Optional[tuple[bytes, dict]] = None) -> tuple[bool, dict, str]:
+def _parse_skill_file(skill_file: Path, prepared: Optional[tuple[bytes, dict]] = None, signature: Optional[tuple] = None) -> tuple[bool, dict, str]:
     """Read a SKILL.md once -> (is_compatible, frontmatter, description); errors yield (True, {}, "")."""
     try:
-        frontmatter, description = _parse_skill_frontmatter_cached(skill_file, prepared)
+        frontmatter, description = _parse_skill_frontmatter_cached(skill_file, prepared, signature)
         # Host-platform / runtime-environment gates are offer-time only; explicit loads bypass them.
         if not skill_matches_platform(frontmatter) or not skill_matches_environment(frontmatter) or not skill_matches_apps(frontmatter):
             return False, frontmatter, description
@@ -1683,12 +1678,16 @@ def _entry_name(entry: dict) -> str:
     return entry.get("frontmatter_name") or entry.get("skill_name") or ""
 
 
-def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str) -> list[tuple[dict, bool]]:
-    """``(entry tagged with tier/root, is_compatible)`` for every skill under a project/create_dir/external root."""
-    rows = []
+def _scan_extra_root(root: Path, skill_files, tier: int, log_fmt: str,
+                     manifest: Optional[dict] = None) -> list[tuple[dict, bool]]:
+    """``(entry tagged with tier/root, is_compatible)`` for every skill under a project/create_dir/external root.
+    *manifest*: the root's, whose file signatures save a stat per skill."""
+    rows, prefix_len = [], len(os.path.join(str(root), ""))
     for skill_file in skill_files:
         try:
-            is_compatible, frontmatter, desc = _parse_skill_file(skill_file)
+            version = (manifest or {}).get(str(skill_file)[prefix_len:])
+            is_compatible, frontmatter, desc = _parse_skill_file(
+                skill_file, signature=tuple(version[:-1]) if version else None)  # the last item is the digest
             rows.append(({**_build_snapshot_entry(skill_file, root, frontmatter, desc), "tier": tier, "root": root}, is_compatible))
         except Exception as e:
             logger.debug(log_fmt, skill_file, e)
@@ -1833,7 +1832,8 @@ def _build_skills_system_prompt_inner(
     # config alone served the pre-change index to every running session until restart (#92313).
     manifest = _build_skills_manifest(skills_dir)
     files = frozenset((rel, *sig) for rel, sig in manifest.items())
-    files |= {(str(d), rel, *sig) for _, d in extra_roots for rel, sig in _build_skills_manifest(d).items()}
+    extra_manifests = {d: _build_skills_manifest(d) for _, d in extra_roots}
+    files |= {(str(d), rel, *sig) for d, found in extra_manifests.items() for rel, sig in found.items()}
     # Folded stubs ("Folded into X") stay loadable by name and searchable; a row for one tells the model nothing.
     hide_redirects = is_truthy_value(_skills_cfg_get("index_hide_redirects"), default=True)
     cache_key = (
@@ -1886,7 +1886,7 @@ def _build_skills_system_prompt_inner(
         rows += _scan_extra_root(root, iter_project_skill_files(root), TIER_PROJECT, "Error reading project skill %s: %s")
     rows += [({**entry, "tier": TIER_LOCAL, "root": skills_dir}, ok) for entry, ok in candidates]
     for tier, root in ((t, d) for t, d in extra_roots if t != TIER_PROJECT and d.exists()):
-        rows += _scan_extra_root(root, iter_skill_index_files(root, "SKILL.md"), tier, "Error reading external skill %s: %s")
+        rows += _scan_extra_root(root, skills_refresh.skill_files(root), tier, "Error reading external skill %s: %s", extra_manifests[root])
     resolved = resolve_skill_catalog([
         {**entry, "name": _entry_name(entry), "path": entry["root"] / entry["rel"],
          "visible": ok and not hides(entry)}

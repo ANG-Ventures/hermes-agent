@@ -28,20 +28,23 @@ def _named_entry(agent: Any) -> str:
 
     A delegated child's provider is already its entry's key (``cpa``, or ``custom:cpa``). It is billed as
     ``custom`` when that is a subscription lane's name on a foreign host, as at dispatch: the stored name
-    carries no URL, so a reprice would find the lane in it. A provider plugin of that name keeps it."""
+    carries no URL, so a reprice would find the lane in it. A provider plugin of that name keeps it, unless
+    an entry with the plugin's key owns this address and the plugin is elsewhere (Prism 561207f2e01f)."""
     route = tuple(str(getattr(agent, attr, "") or "") for attr in ("provider", "requested_provider", "base_url", "api_mode"))
-    if route[0] != "custom":
-        foreign = usage_pricing.lane_name_on_foreign_host(route[0], route[2]) and usage_pricing._is_named_endpoint(route[0])
-        return "custom" if foreign else ""
+    if usage_pricing.lane_name_on_foreign_host(route[0], route[2]) and usage_pricing._is_named_endpoint(route[0]):
+        return "custom"
     known = getattr(agent, "_named_entry_routes", None)
     if not isinstance(known, dict):
         known = agent._named_entry_routes = {}
     if route in known:
         return known[route]
     from hermes_cli.config_backend import ConfigBackendUnavailable
-    from hermes_cli.runtime_provider_custom import dispatched_entry_key
+    from hermes_cli.runtime_provider_custom import dispatched_entry_key, entry_shadows_plugin
     try:
-        name = dispatched_entry_key(*route[1:]) or ""
+        if route[0] == "custom":
+            name = dispatched_entry_key(*route[1:]) or ""
+        else:
+            name = "custom" if entry_shadows_plugin(route[0], route[2]) else ""
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the outage is a SystemExit; billing never ends a turn
         logger.debug("named custom entry lookup failed; billing the route as custom", exc_info=True)
         return ""

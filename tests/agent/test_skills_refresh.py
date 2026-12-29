@@ -5,17 +5,22 @@ a skill added or edited by another process must still reach the turns that follo
 """
 import os
 import threading
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 import tools.skill_search as ss
-from agent import prompt_builder as pb, skill_folders, skills_refresh
+from agent import prompt_builder as pb, skill_folders, skill_utils, skills_refresh
+from agent.skill_commands import reload_skills
 from agent.skills_index_delta import stage_skills_index_note
 from agent.system_prompt import _skills_prompt
 from agent.turn_context import _merge_skill_hints, consume_skills_index_note
 from tests.tools.test_skill_search import _ORCHARD_Q, _orchard, _set_config, _write_skill, home
 from tests.waiting import wait_until
+from tools import skill_usage
+from hermes_cli.profiles import create_profile, delete_profile
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
 
@@ -69,6 +74,128 @@ def test_a_turn_never_walks_the_skill_folders(skills, folder_reads):
     note, hint = _turn(_agent(), prompt)
     assert "    - terraform-ops: Plan infra." in note and "- orchard-ledger:" in hint
     assert _by_this_thread(folder_reads) == []
+
+
+@pytest.fixture
+def skill_stats(skills, monkeypatch):
+    """Paths under the skills folder that this thread asked the filesystem about."""
+    seen, me = [], threading.current_thread()
+
+    def spy(name):
+        real = getattr(os, name)
+
+        def call(path=".", *args, **kwargs):
+            if threading.current_thread() is me and not isinstance(path, int) and os.fspath(path).startswith(str(skills)):
+                seen.append(os.fspath(path))
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(os, name, call)
+    for name in ("stat", "lstat", "scandir"):
+        spy(name)
+    return seen
+
+
+def test_a_second_new_session_does_not_look_at_the_skill_files(skills, skill_stats):
+    """t_23b7c3c2: 4,112 stat calls per new session took 0.1 s alone and 10 to 17 s in a gateway with other turns."""
+    first = _skills_prompt(_agent())
+    assert [p for p in skill_stats if p.endswith("SKILL.md")]
+    skill_stats.clear()
+
+    assert _skills_prompt(_agent()) == first
+    assert skill_stats == []
+
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")  # another program's write
+    skills_refresh.refresh()
+    skill_stats.clear()
+    assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+    assert skill_stats == []
+
+
+def test_a_new_kind_of_session_uses_the_walk_of_the_last_pass(skills, skill_stats):
+    """A subagent or another platform has its own index over the same files."""
+    _skills_prompt(_agent())
+    skills_refresh.refresh()
+    skill_stats.clear()
+    other = _agent()
+    other.valid_tool_names = {"skills_list", "skill_view", "terminal"}
+
+    assert "- orchard-ledger:" in _skills_prompt(other)
+    assert not [p for p in skill_stats if p.endswith((".md", "orchard-ledger"))]
+
+
+def test_a_skill_this_process_wrote_is_in_the_next_new_session(skills):
+    _skills_prompt(_agent())
+    skills_refresh.refresh()
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
+    pb.clear_skills_system_prompt_cache()  # what every in-process writer calls
+    assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+
+
+def test_a_new_session_after_reload_skills_has_the_hand_added_skill(skills):
+    _skills_prompt(_agent())
+    skills_refresh.refresh()
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")  # by hand
+    assert "terraform-ops" in [row["name"] for row in reload_skills()["added"]]
+    assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+
+
+def test_a_new_session_follows_an_archive_and_a_restore_in_this_process(skills):
+    """The curator moves skill folders inside the gateway."""
+    skill_usage.mark_agent_created("orchard-ledger")
+    assert "- orchard-ledger:" in _skills_prompt(_agent())
+    for move, listed in ((skill_usage.archive_skill, False), (skill_usage.restore_skill, True)):
+        skills_refresh.refresh()
+        ok, message = move("orchard-ledger")
+        assert ok, message
+        assert ("- orchard-ledger:" in _skills_prompt(_agent())) is listed
+
+
+@pytest.mark.parametrize("how", ["hermes", "hermes, same inode", "by hand"])
+def test_a_recreated_profile_does_not_inherit_the_deleted_ones_skills(skills, tmp_path, monkeypatch, how):
+    """The multiplexer outlives a profile: the kept index, hints and folder walks were keyed by its path alone."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    if how == "hermes, same inode":  # ext4 hands a freed inode number to the next folder
+        monkeypatch.setattr(skill_utils, "_folder_identity", lambda folder: (1, 2, None))
+
+    def session(tools=("skills_list", "skill_view", "skill_manage")):
+        agent = _agent()
+        agent.valid_tool_names = set(tools)
+        token = set_hermes_home_override(root / "profiles" / "work")
+        try:
+            return _skills_prompt(agent), ss.build_skill_hints(_ORCHARD_Q)[1]
+        finally:
+            reset_hermes_home_override(token)
+
+    def create():
+        made = create_profile("work", no_alias=True, no_skills=True)
+        _set_config(made, suggestions=True)
+        return made
+
+    old = create()
+    _orchard(old)
+    session()
+    skills_refresh.refresh()
+    prompt, hints = session()
+    assert "orchard-ledger" in prompt and "orchard-ledger" in hints
+
+    if how == "by hand":
+        old.rename(tmp_path / "gone")  # still there, so its inode number is not free
+    else:
+        with patch("hermes_cli.profiles._cleanup_gateway_service"), patch("hermes_cli.profiles._stop_profile_backends"):
+            delete_profile("work", yes=True)
+    _write_skill(create() / "skills", "notes", "new-skill", "Take notes.")
+    for tools in (("skills_list", "skill_view", "skill_manage"), ("skills_list", "skill_view", "terminal")):
+        prompt, hints = session(tools)
+        assert "new-skill" in prompt and "orchard-ledger" not in prompt and "orchard-ledger" not in hints
+
+
+def test_a_new_session_does_not_trust_an_index_that_stopped_refreshing(skills, monkeypatch):
+    _skills_prompt(_agent())
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
+    monkeypatch.setattr(skills_refresh, "SETTLED_MAX_AGE_SECONDS", 0.0)
+    assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
 
 
 def test_a_skill_added_and_edited_elsewhere_is_seen_without_a_turn_asking(skills, monkeypatch):
