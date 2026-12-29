@@ -8,6 +8,8 @@ them, labelled archived; with no archive file nothing changes.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import sqlite3
 from pathlib import Path
@@ -222,3 +224,59 @@ def test_row_in_live_and_archive_listed_once_tool(kanban_home, monkeypatch):
     shown = json.loads(kt._handle_show({"task_id": tid}))
     assert len(shown["comments"]) == 1 and len(shown["runs"]) == 1
     assert "archived" not in shown
+
+
+def _move_text(tid: str, **stubs: str) -> dict:
+    """What R12 does to one card: the original to ``task_text``, keyed by the SHA-256 of the stub it leaves."""
+    with kbc.read_scope(False):
+        conn = kbc.connect()
+    try:
+        whole = {}
+        with contextlib.closing(sqlite3.connect(_db_path(conn).parent / "kanban-archive.db")) as arch:
+            arch.execute("CREATE TABLE IF NOT EXISTS task_text (task_id TEXT, col TEXT, stub_sha256 TEXT, text TEXT, "
+                         "moved_at INTEGER, PRIMARY KEY (task_id, col, stub_sha256))")
+            for col, stub in stubs.items():
+                whole[col] = conn.execute(f"SELECT {col} FROM tasks WHERE id = ?", (tid,)).fetchone()[0]
+                arch.execute("INSERT INTO task_text VALUES (?, ?, ?, ?, 1)",
+                             (tid, col, hashlib.sha256(stub.encode()).hexdigest(), whole[col]))
+                conn.execute(f"UPDATE tasks SET {col} = ? WHERE id = ?", (stub, tid))
+            arch.commit()
+        conn.commit()
+        return whole
+    finally:
+        conn.close()
+
+
+STUB = "start\n[retention-stub: 9 chars moved to kanban-archive.db (ghijklmnopqrstuv); more]"
+
+
+def test_show_reads_a_moved_body_and_result_whole(kanban_home, monkeypatch):
+    from tools import kanban_tools as kt
+
+    with contextlib.closing(kbc.connect()) as conn:
+        tid = kb.create_task(conn, title="old", body="start " + "long body " * 200 + "THE END", assignee="daedalus")
+        conn.execute("UPDATE tasks SET result = ? WHERE id = ?", ("long result " * 200, tid))
+        conn.commit()
+    whole = _move_text(tid, body=STUB, result=STUB)
+    shown = json.loads(kc.run_slash(f"show {tid} --json"))["task"]
+    assert (shown["body"], shown["result"]) == (whole["body"], whole["result"])
+    assert "THE END" in kc.run_slash(f"show {tid}")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    tool = json.loads(kt._handle_show({"task_id": tid}))
+    assert tool["task"]["body"] == whole["body"] and "THE END" in tool["worker_context"]
+
+
+def test_an_edited_stub_or_an_unreadable_archive_shows_the_live_text(kanban_home):
+    with contextlib.closing(kbc.connect()) as conn:
+        tid = kb.create_task(conn, title="old", body="the whole text", assignee="daedalus")
+        archive = _db_path(conn).parent / "kanban-archive.db"
+    _move_text(tid, body=STUB)
+    with contextlib.closing(kbc.connect()) as conn:
+        conn.execute("UPDATE tasks SET body = body || ' edited' WHERE id = ?", (tid,))
+        conn.commit()
+        assert kb.get_task(conn, tid).body == STUB + " edited"
+        conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (STUB, tid))
+        conn.commit()
+        assert kb.get_task(conn, tid).body.endswith("the whole text")
+        archive.write_bytes(b"not a sqlite file" * 100)
+        assert kb.get_task(conn, tid).body == STUB
