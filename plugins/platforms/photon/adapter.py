@@ -1845,6 +1845,7 @@ async def _standalone_send(
     base = f"http://{_DEFAULT_SIDECAR_BIND}:{port}"
     headers = {"X-Hermes-Sidecar-Token": token}
     last_message_id: Optional[str] = None
+    delivered = 0
     try:
         async with httpx.AsyncClient(timeout=30.0, trust_env=False) as client:
             async def _post(path: str, body: dict[str, Any]) -> tuple[Any, Optional[dict[str, Any]]]:
@@ -1885,9 +1886,11 @@ async def _standalone_send(
                 if not data:
                     return _standalone_error(resp)
                 last_message_id = data.get("messageId") or last_message_id
+                delivered += 1
                 await _record_sent_text_async(chat_id, data.get("messageId"), _attachment_label(
                     "voice" if is_voice else "attachment", os.path.basename(safe_path)))
-        return {"success": True, "message_id": last_message_id}
+        return {"success": True, "message_id": last_message_id,
+                **({"media_delivered": True} if media_files and delivered == len(media_files) else {})}
     except Exception as e:
         return send_error(f"Photon standalone send failed: {e}")
 

@@ -12,6 +12,7 @@ import re
 logger = logging.getLogger(__name__)
 
 from agent import execution
+from gateway.outbound import attachments
 from gateway.outbound.targets import (
     _HOME_CHANNEL_ENV_OVERRIDES, resolve_send_target, unknown_platform_error,
 )
@@ -382,7 +383,8 @@ def _handle_send(args):
     # Model output delivered by the gateway/cron is already scrubbed upstream
     # (``agent/turn_finalizer.py::finalize_turn``, ``gateway/run.py``).
     from agent.message_sanitization import _sanitize_surrogates
-    message = _sanitize_surrogates(message)
+    require_media = bool(args.get("require_media"))
+    message = attachments.bind_to_cwd(_sanitize_surrogates(message), required=require_media)
     platform_name, chat_id, thread_id, resolution_error = _resolve_tool_target(target)
     if resolution_error:
         return tool_error(resolution_error)
@@ -403,6 +405,9 @@ def _handle_send(args):
     media_files, cleaned_message = BasePlatformAdapter.extract_media(message)
     media_dropped: list = []
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=media_dropped)
+    if refusal := attachments.refusal(platform_name, media_files, media_dropped, cleaned_message,
+                                      required=require_media):
+        return tool_error(refusal)
     unpinned: set[str] = set()
     used_home_channel = False
     used_origin_channel = False
@@ -473,13 +478,7 @@ def _handle_send(args):
                 )
             if mirror_text and _mirror_sent_message(platform_name, chat_id, mirror_text, thread_id):
                 result["mirrored"] = True
-            if media_dropped:
-                # The text went out but an attachment the caller asked for did not: a script reading
-                # ``success`` / exit 0 must not book a delivery that never happened (#115908).
-                result["success"] = False
-                result["partial_success"] = True
-                result["error"] = (f"Delivery incomplete: {len(media_dropped)} requested MEDIA attachment(s) "
-                                   "dropped before delivery (see media_dropped)")
+            attachments.fail_if_incomplete(result, media_files, media_dropped)
         if isinstance(result, dict) and media_dropped:
             result["media_dropped"] = media_dropped
         if isinstance(result, dict) and "error" in result:
