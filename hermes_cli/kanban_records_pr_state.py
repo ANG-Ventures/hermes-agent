@@ -1,0 +1,422 @@
+"""D1 A4. Card holds travel with the card; PR-only state belongs to default."""
+from __future__ import annotations
+
+import json
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+from hermes_cli import kanban_records as rec
+from hermes_cli.kanban_records_prs import _key
+
+
+@dataclass(frozen=True)
+class Hold:
+    id: int
+    repo: Optional[str]
+    number: Optional[int]
+    task_id: Optional[str]
+    blocks: str
+    cause: str
+    reason: str
+    set_by: str
+    set_proof: str
+    set_at: int
+    reads: Optional[str]
+    lifted_at: Optional[int]
+    lifted_by: Optional[str]
+    lifted_head: Optional[str]
+    lift_reason: Optional[str]
+    held_head: Optional[str]
+    board: str
+
+
+@dataclass(frozen=True)
+class Change:
+    repo: str
+    number: int
+    head_sha: str
+    base_ref: str
+    merge_base: str
+    change_id: str
+    patch_id: Optional[str]
+    proof: str
+    from_head: Optional[str]
+    computed_at: int
+    board: str
+
+
+@dataclass(frozen=True)
+class PrLink:
+    id: int
+    repo: str
+    number: int
+    kind: str
+    to_repo: str
+    to_number: int
+    to_head: Optional[str]
+    set_by: str
+    proof: str
+    created_at: int
+    ended_at: Optional[int]
+    board: str
+
+
+def _matches(a, b):
+    a, b = (str(s or '').strip().lower() for s in (a, b))
+    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+
+
+def active_holds(repo, number, head, *, carried_from=None, approval_kind):
+    """Join card ownership on the same board and snapshot. A carry affects stamps only."""
+    from hermes_cli import kanban_db as kb, kanban_sign_grants as grants
+
+    key = _key(repo, number)
+    result = []
+    with rec._reading('pr_holds'):
+        for slug, path in rec._layout():
+            with kb.connect_closing(path, readonly=True) as c:
+                if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pr_holds'").fetchone():
+                    if c.execute('SELECT 1 FROM tasks LIMIT 1').fetchone():
+                        raise rec.RecordsAbsent(f'{path}: no pr_holds')
+                    continue
+                rows = c.execute('''SELECT h.* FROM pr_holds h WHERE
+                    (h.repo=? AND h.number=? AND (h.task_id IS NOT NULL OR ?)) OR
+                    (h.repo IS NULL AND h.task_id IN (SELECT task_id FROM card_prs
+                     WHERE repo=? AND number=? AND ended_at IS NULL)) ORDER BY h.id''',
+                                 (*key, slug == kb.DEFAULT_BOARD, *key))
+                for row in rows:
+                    h = Hold(**dict(row), board=slug)
+                    if h.blocks == 'derived' and approval_kind not in ('derived', 'pipeline', 'owner', 'verifier'):
+                        continue
+                    heads = (head, carried_from) if h.held_head else (head,)
+                    if h.held_head and not any(_matches(h.held_head, x) for x in heads):
+                        continue
+                    if h.lifted_at is not None and (h.lifted_head is None or any(_matches(h.lifted_head, x) for x in heads)):
+                        # A grant release ceases to permit when the grant is revoked or expires.
+                        grant = grants.parse_granted_author(h.lifted_by)
+                        if not grant or any(r['stored_author'] == h.lifted_by for r in
+                                            grants.operator_rows_with_live_grants(c, h.task_id)):
+                            continue
+                    result.append(h)
+    return result
+
+
+def _default_rows(cls, table, tail, args):
+    from hermes_cli import kanban_db as kb
+
+    with rec._reading(table):
+        path = kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD)
+        with kb.connect_closing(path, readonly=True) as c:
+            if not c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
+                raise rec.RecordsAbsent(f'{path}: no {table}')
+            return [cls(**dict(row), board=kb.DEFAULT_BOARD) for row in
+                    c.execute(f'SELECT * FROM {table} WHERE repo=? AND number=? {tail}', args)]
+
+
+def change_of(repo, number, head):
+    rows = _default_rows(Change, 'pr_changes', 'AND head_sha=?', (*_key(repo, number), head.lower()))
+    return rows[0] if rows else None
+
+
+def links(repo, number, *, kind=None):
+    return _default_rows(PrLink, 'pr_links', 'AND ended_at IS NULL AND (? IS NULL OR kind=?) ORDER BY id',
+                         (*_key(repo, number), kind, kind))
+
+
+# --- comment path --------------------------------------------------------------------------------
+
+_MARKER = re.compile(r'^(merge-hold|lands-after|stacked-on):[ \t]*(\S.*)$', re.I)
+_DERIVED = ('main-red-fastlane/', 'pipeline/', 'derived/', 'themis/', 'verifier/')
+
+
+def _can_release(record):
+    """The identity in a stamp can only *reduce* the signer's authority (land_on_approve.operator_hold)."""
+    from hermes_cli import kanban_db as kb
+
+    who = str(record.get('by') or record.get('reviewer') or '').strip().lower()
+    if who.startswith(_DERIVED) or who.endswith('/owner') or record.get('operator_kind') == 'machine':
+        return False
+    if who in ('aegis/operator', 'agora/operator'):
+        try:
+            (kb.kanban_home() / 'state/peer-operator.disabled').lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return False
+    if who == 'boomerang/operator':
+        try:
+            names = json.loads((kb.kanban_home() / 'config/operator-approvers.json').read_text()).get('approvers')
+            return isinstance(names, list) and who in names
+        except (OSError, ValueError, AttributeError):
+            return False
+    return True
+
+
+def _holds(c, tid, body, by, proof, grant_id):
+    from hermes_cli import kanban_sign_grants as grants
+    from hermes_cli.kanban_records_reviews import _pr, _verdict
+
+    now = int(time.time())
+    posted, _ = rec.coverage_lines(body)
+    if proof == 'operator' and not any(p.record.get('operator_kind') == 'machine' for p in posted):
+        for value in _markers(body, 'merge-hold'):
+            c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lift_reason=? WHERE task_id=?
+                         AND repo IS NULL AND blocks='derived' AND lifted_at IS NULL''', (now, by, value, tid))
+            if value.lower() != 'release':
+                c.execute('''INSERT INTO pr_holds(task_id,blocks,cause,reason,set_by,set_proof,set_at)
+                             VALUES (?,'derived','operator',?,?,?,?)''', (tid, value, by, proof, now))
+    for line in posted:
+        record = line.record
+        if not line.prose or _verdict(record) != 'approve' or not (record.get('hold') or record.get('release')):
+            continue
+        repo, n = _pr(record)
+        head = str(record.get('head_sha') or '').lower().strip()
+        if not repo or not re.fullmatch('[a-f0-9]{7,40}', head):
+            continue
+        if record.get('hold'):
+            c.execute('''INSERT INTO pr_holds(task_id,repo,number,held_head,blocks,cause,reason,set_by,set_proof,set_at)
+                         VALUES (?,?,?,?,'all','operator',?,?,?,?)''',
+                      (tid, repo, n, head, str(record.get('reason') or 'approval hold'), by, proof, now))
+        elif proof in ('operator', 'grant') and _can_release(record):
+            # grant_id has been validated under the comment write lock. Keep its identity for read-time revocation.
+            lifted_by = grants.granted_author(by, grant_id) if grant_id else by
+            c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lifted_head=?, lift_reason='approval release'
+                         WHERE repo=? AND number=? AND task_id=? AND held_head IS NOT NULL''',
+                      (now, lifted_by, head, repo, n, tid))
+
+
+def _markers(body, *names):
+    lines = body.splitlines()
+    prose = rec._prose(lines)
+    for i, line in enumerate(lines):
+        m = _MARKER.fullmatch(line)
+        if i in prose and m and m[1].lower() in names:
+            yield m[2].strip()
+
+
+def _pr_key(text):
+    from hermes_cli.kanban_pr_gate import _QUALIFIED_RE, _URL_RE
+
+    m = _QUALIFIED_RE.fullmatch(text) or _URL_RE.fullmatch(text)
+    if not m or int(m[2]) < 1:
+        raise ValueError('expected OWNER/REPO#N or a PR URL')
+    return _key(m[1], m[2])
+
+
+def _link(c, source, target, by, proof):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import _main_db_file
+
+    if source == target:
+        raise ValueError('a PR cannot land after itself')
+    # Keep the edge in the comment transaction even on a named board. Never create a missing default DB.
+    path = kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD).resolve()
+    db = 'main'
+    if _main_db_file(c) != str(path):
+        db = 'records_default'
+        attached = {name: file for _, name, file in c.execute('PRAGMA database_list')}
+        if db not in attached:
+            kb._assert_live_board_write_allowed(path)
+            c.execute('ATTACH DATABASE ? AS records_default', (path.as_uri() + '?mode=rw',))
+        elif attached[db] != str(path):
+            raise ValueError('wrong default board attached')
+    return c.execute(f'''INSERT INTO {db}.pr_links(repo,number,kind,to_repo,to_number,set_by,proof,created_at)
+                         VALUES (?,?,'lands_after',?,?,?,?,?) ON CONFLICT DO NOTHING''',
+                     (*source, *target, by, proof, int(time.time()))).rowcount
+
+
+def _comment_links(c, tid, body, by, proof):
+    if proof != 'operator' and (proof != 'worker_run' or rec.own_run(c, tid) is None):
+        return
+    sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
+                                            'AND ended_at IS NULL', (tid,))]
+    for value in _markers(body, 'lands-after', 'stacked-on'):
+        parts = value.split()
+        try:
+            if len(parts) == 2:
+                source, target = map(_pr_key, parts)
+                if proof != 'operator' and source not in sources:
+                    continue
+            elif len(parts) == 1 and len(sources) == 1:
+                source = sources[0]
+                target = _pr_key(source[0] + value if value.startswith('#') else value)
+            else:
+                continue
+        except ValueError:   # not a declaration
+            continue
+        if source != target:
+            _link(c, source, target, by, proof)
+
+
+def record_comment(c, tid, author, body, *, run_id, grant_id=None):
+    def signer():
+        return rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
+
+    if re.search('merge-hold:|review_coverage:', body, re.I):
+        rec.write(c, 'holds', lambda: _holds(c, tid, body, author, signer(), grant_id))
+    if re.search('lands-after:|stacked-on:', body, re.I):
+        rec.write(c, 'links', lambda: _comment_links(c, tid, body, author, signer()))
+
+# --- PR-only verbs -------------------------------------------------------------------------------
+
+_CAUSES = ('operator', 'operator_read', 'worker_draft', 'label')
+_PROOFS = ('first', 'merge_only', 'retarget', 'same_change', 'generated', 'prose_split', 'new')
+
+
+def _sha(value):
+    if not isinstance(value, str) or not re.fullmatch('[0-9a-fA-F]{40}', value):
+        raise ValueError('expected a 40-hex SHA')
+    return value.lower()
+
+
+def _text(value):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('expected nonempty text')
+    return value.strip()
+
+
+def _set(c, key, row, proof, *, importing=False):
+    cause = row.get('cause', 'operator')
+    reads = row.get('reads')
+    if cause not in _CAUSES or (reads is not None and (not isinstance(reads, list) or
+                                                      not all(isinstance(x, str) for x in reads))):
+        raise ValueError('invalid cause or reads (expected a list of filenames)')
+    at, lifted = row.get('set_at'), row.get('lifted_at')
+    if type(at) is not int or at < 0 or (lifted is not None and (type(lifted) is not int or lifted < at)):
+        raise ValueError('expected integer set_at and optional lifted_at')
+    head, by = row.get('lifted_head'), row.get('lifted_by')
+    if lifted is not None:
+        head, by = _sha(head), _text(by)
+    elif head is not None or by is not None:
+        raise ValueError('a batch lift needs lifted_at, lifted_head, lifted_by')
+    fields = (*key, cause, _text(row.get('reason')), _text(row.get('set_by')), at,
+              json.dumps(reads) if reads is not None else None)
+    if importing and c.execute('''SELECT 1 FROM pr_holds WHERE repo=? AND number=? AND task_id IS NULL
+                                  AND cause=? AND reason=? AND set_by=? AND set_at=? AND reads IS ?''', fields).fetchone():
+        return 0   # replay must not reopen a hold lifted since the import
+    return c.execute("""INSERT INTO pr_holds(repo,number,cause,reason,set_by,set_at,reads,blocks,set_proof,
+                        lifted_at,lifted_by,lifted_head,lift_reason) VALUES (?,?,?,?,?,?,?,'all',?,?,?,?,?)""",
+                     (*fields, proof, lifted, by, head, row.get('lift_reason'))).rowcount
+
+
+def _set_many(c, args, who, proof):
+    if args.batch is None:
+        if not args.pr or not args.reason:
+            raise ValueError('hold set requires PR and --reason, or --batch FILE')
+        return _set(c, _pr_key(args.pr), dict(reason=args.reason, set_by=args.set_by or who,
+                    set_at=int(time.time()), cause=args.cause, reads=args.reads), proof)
+    if proof != 'operator' or args.pr:
+        raise ValueError('hold set --batch is operator only and takes no PR argument')
+    rows = json.loads(Path(args.batch).read_text(encoding='utf-8'))
+    if not isinstance(rows, list):
+        raise ValueError('batch must be a JSON array')
+    count = 0
+    for row in rows:
+        if not isinstance(row, dict) or type(row.get('number')) is not int or row.get('task_id') is not None:
+            raise ValueError('expected a PR-only batch row with an integer number')
+        key = _pr_key(f"{row.get('repo')}#{row['number']}")
+        count += _set(c, key, row, proof, importing=True)
+    return count
+
+
+def _lift(c, args, who, proof):
+    if proof != 'operator':  # delegates sign a scoped release through add_comment, never a bare PR verb
+        raise ValueError('only an operator may lift a PR hold')
+    key, head = _pr_key(args.pr), _sha(args.head)
+    # Only one closed group retains a head. Re-lifting that group after a push moves its head.
+    where = 'repo=? AND number=? AND task_id IS NULL'
+    if args.cause:
+        where += ' AND cause IN (' + ','.join('?' * len(args.cause)) + ')'
+        key += tuple(args.cause)
+    if c.execute(f'SELECT 1 FROM pr_holds WHERE {where} AND lifted_at IS NULL', key).fetchone():
+        c.execute(f'UPDATE pr_holds SET lifted_head=NULL WHERE {where} AND lifted_head IS NOT NULL', key)
+        where += ' AND lifted_at IS NULL'
+    else:
+        where += ' AND lifted_head IS NOT NULL'
+    return c.execute(f'UPDATE pr_holds SET lifted_at=?, lifted_by=?, lifted_head=?, lift_reason=? WHERE {where}',
+                     (int(time.time()), who, head, args.reason, *key)).rowcount
+
+
+def _change(c, args, who, proof):
+    repo, n = _pr_key(args.pr)
+    head, base = _sha(args.head), _sha(args.merge_base)
+    prefix, _, first = args.change_id.partition(':')
+    if prefix.lower() != f'{repo}#{n}' or not _sha(first):
+        raise ValueError('expected change_id OWNER/REPO#N:SHA for this PR')
+    previous = _sha(args.from_head) if args.from_head is not None else None
+    if (args.proof in ('first', 'new')) != (previous is None):
+        raise ValueError('only a carried change needs --from-head')
+    patch = _sha(args.patch_id) if args.patch_id is not None else None
+    return c.execute('''INSERT INTO pr_changes(repo,number,head_sha,base_ref,merge_base,change_id,patch_id,proof,
+                        from_head,computed_at) VALUES (?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(repo,number,head_sha) DO NOTHING''',
+                     (repo, n, head, _text(args.base_ref), base, args.change_id, patch, args.proof, previous,
+                      int(time.time()))).rowcount
+
+
+def _lands_after(c, args, who, proof):
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_records_prs import implementer_card
+
+    source = _pr_key(args.pr)
+    if proof != 'operator':
+        card = implementer_card(*source)
+        if not card or proof != 'worker_run':
+            raise ValueError('expected the implementing run or an operator')
+        with kb.connect_closing(board=card.board, readonly=True) as board:
+            if rec.own_run(board, card.task_id) is None:
+                raise ValueError('not the implementing run')
+    return _link(c, source, _pr_key(args.target), who, proof)
+
+
+def _default_board(args):
+    if getattr(args, 'board', None) not in (None, 'default'):
+        return 1, 'PR records belong to the default board'
+    args.board = 'default'
+    return None
+
+
+def _run(args):
+    from hermes_cli import kanban_db as kb
+
+    who, proof = rec.caller_proof()
+    with kb.connect_closing(board=kb.DEFAULT_BOARD) as c, kb.write_txn(c):
+        count = args.write_rows(c, args, who, proof)
+    print(f'records.{args.records_switch}: {count} row(s) written')
+    return 0
+
+
+def setup_parser(sub):
+    def verb(parent, name, switch, fn):
+        p = parent.add_parser(name)
+        p.set_defaults(records_switch=switch, records_off_rc=1, records_prepare=_default_board,
+                       records_run=_run, write_rows=fn)
+        return p
+
+    hold = sub.add_parser('hold').add_subparsers(dest='hold_action', required=True)
+    p = verb(hold, 'set', 'holds', _set_many)
+    p.add_argument('pr', nargs='?')
+    p.add_argument('--batch', help='JSON array of PR hold rows, operator only')
+    p.add_argument('--cause', choices=_CAUSES, default='operator')
+    p.add_argument('--reason')
+    p.add_argument('--set-by', help='Ledger or label attribution, never proof')
+    p.add_argument('--read', dest='reads', action='append')
+    p = verb(hold, 'lift', 'holds', _lift)
+    p.add_argument('pr')
+    p.add_argument('--cause', action='append', choices=_CAUSES)
+    p.add_argument('--head', required=True)
+    p.add_argument('--reason')
+    p = verb(sub, 'change-set', 'changes', _change)
+    p.add_argument('pr')
+    for field in ('head', 'base-ref', 'merge-base', 'change-id'):
+        p.add_argument('--' + field, required=True)
+    p.add_argument('--proof', required=True, choices=_PROOFS)
+    p.add_argument('--from-head')
+    p.add_argument('--patch-id')
+    p = verb(sub, 'lands-after', 'links', _lands_after)
+    p.add_argument('pr')
+    p.add_argument('target')
