@@ -942,7 +942,9 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             logger.warning("%s: could not open the mark batch: %s", log_prefix, e)
             return None
 
-    async def _mark_running_sessions_resume_pending(self, log_prefix: str, *, interrupted: bool = False) -> list:
+    async def _mark_running_sessions_resume_pending(
+        self, log_prefix: str, *, interrupted: bool = False, hedge_only: bool = False,
+    ) -> list:
         """Mark every non-pending running session resume_pending; returns the keys marked.
 
         Fork: routes through ``_mark_resume_pending_for_shutdown`` (off-loop) so the reason is the
@@ -968,13 +970,20 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         if not _todo:
             return marked
         _t0 = time.monotonic()
+        if interrupted and (resumed := set(_todo).intersection(getattr(self, "_resumed_this_boot", ()))):
+            with _log_suppressed(logging.DEBUG, "Drain progress accounting failed: %s"):
+                from gateway.stuck_loop_counts import credit_interrupted_progress
+                await credit_interrupted_progress(self, draining=resumed)
+        mark_options = {"hedge_only": True} if hedge_only else {}
         _store = await self._open_resume_mark_batch(log_prefix)
         _alerts: list[str] = []
         try:
             for _sk in _todo:
                 with _log_suppressed(logging.DEBUG, "%s failed for %s: %s", log_prefix, _sk):
                     if callable(_mark_fork):
-                        _marked, _reason, _alert = await asyncio.to_thread(_mark_fork, _sk, interrupted=interrupted)
+                        _marked, _reason, _alert = await asyncio.to_thread(
+                            _mark_fork, _sk, interrupted=interrupted, **mark_options,
+                        )
                         if _marked:
                             marked.append(_sk)
                         if _alert and callable(_notify_suspended):
@@ -1750,7 +1759,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         self._replay_marked_during_stop = set()
         # Pre-mark resume_pending BEFORE the drain so a mid-drain SIGKILL still leaves a durable marker.
         _pre_drain_keys = await GatewayRunner._mark_running_sessions_resume_pending(
-            self, "pre-drain mark_resume_pending"
+            self, "pre-drain mark_resume_pending", hedge_only=True,
         )
         ctx.pre_drain_keys = list(_pre_drain_keys)
         # Fork (#838 close-out): THE ONE DEADLINE. The watchdog was armed at the TOP of stop() with an

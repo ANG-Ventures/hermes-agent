@@ -261,3 +261,31 @@ def test_a_board_that_needs_init_work_still_takes_the_init_lock(kanban_home, mon
     assert entries == [str(db_path)]
     with contextlib.closing(kbc.connect()) as conn:
         assert kbc._initialization_is_current(conn)
+
+
+@pytest.mark.parametrize("when", ["before connect", "at the init lock"])
+def test_a_forced_migration_runs_when_another_thread_opens_the_board_first(kanban_home, monkeypatch, when):
+    """That open puts the path back in the process cache after ``init_db`` cleared it."""
+    db_path = _migrated_board()
+    with contextlib.closing(kbc.connect()) as conn:
+        tid = kb.create_task(conn, title="carries a legacy event")
+        conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES (?, 'spawn_auto_blocked', 1)", (tid,))
+    _forget_process_state(db_path)
+    name = "connect" if when == "before connect" else "_cross_process_init_lock"
+    real_connect, real_step = kbc.connect, getattr(kbc, name)
+    raced: list[bool] = []
+
+    def _after_another_open(path):
+        other = threading.Thread(target=lambda: real_connect(db_path).close())
+        other.start()
+        other.join(timeout=30)
+        raced.append(str(db_path.resolve()) in kbc._INITIALIZED_PATHS)
+        return real_step(path)
+
+    with monkeypatch.context() as m:
+        m.setattr(kbc, name, _after_another_open)
+        kb.init_db()
+    assert raced == [True]
+    with contextlib.closing(kbc.connect()) as conn:
+        kinds = {r["kind"] for r in conn.execute("SELECT kind FROM task_events WHERE task_id = ?", (tid,))}
+    assert "gave_up" in kinds and "spawn_auto_blocked" not in kinds
