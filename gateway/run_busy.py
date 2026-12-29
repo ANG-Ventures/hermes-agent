@@ -336,7 +336,7 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
     text = owner_inbox_note.with_staged_note(text, event)
     record = inbound_record.display_metadata(event).get(inbound_record.KEY) if event is not None else None
     lock = _provenance_lock(agent) if agent is not None else None
-    with lock if lock is not None else contextlib.nullcontext():
+    with inbound_record.steering(event, internal), lock if lock is not None else contextlib.nullcontext():
         fresh = _steer_buffer_empty(agent)
         _RECORDING.active = True
         try:
@@ -442,7 +442,7 @@ def _record_steer_entry(agent: Any, text: str, *, internal: bool, fresh: bool, r
     if fresh or not isinstance(attrs.get(_STEER_ENTRIES_ATTR), list):
         attrs[_STEER_ENTRIES_ATTR] = []  # a buffer wiped without a drain (hard cancel) leaves stale entries
     ledger = attrs[_STEER_ENTRIES_ATTR]
-    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent))
+    ledger.append((cleaned, bool(internal), record if isinstance(record, dict) else None, consent, inbound_record.current_steer_senders()))
     # A consent trimmed here still counts toward its turn's cap: mark that turn over the cap.
     over = [(e[3][0], None, None) for e in ledger[:-_STEER_ENTRIES_MAX] if len(e) > 3 and e[3]]
     if over:

@@ -7,6 +7,7 @@ document a local HTTP store received. Names and ids are invented.
 import pytest
 
 from agent.memory_manager import MemoryManager
+from agent.turn_author import turn_speakers
 from gateway.platform_registry import PlatformEntry, platform_registry
 from tests.plugins.memory.test_mem0_hindsight_backend import _drain, make, stores  # noqa: F401
 
@@ -57,6 +58,30 @@ def test_the_text_opens_with_surface_and_sender(captured, lane, author, first_li
 def test_a_notice_the_gateway_injected_is_nobodys_words(captured):
     text = captured("staffchat", DANA, turn_is_machinery=True)
     assert text == f"Example staff chat, automatic notice, not a person's words\n\n{TURN}"
+
+
+def test_a_persons_correction_of_a_notices_turn_is_not_called_a_notice(captured):
+    words = [(None, "the job is done"), ((("entity_TEST1", "Dana Example"),), "tell Lee")]
+    speakers = turn_speakers(DANA, words, machinery=True)
+    text = captured("staffchat", DANA, turn_is_machinery=True, turn_speakers=speakers)
+    assert text == ("Example staff chat, sender an automatic notice and Dana Example\n\n"
+                    "user: an automatic notice: the job is done\n\nDana Example, during the turn: tell Lee\n\n"
+                    "assistant: Noted.")
+
+
+def test_a_correction_by_one_of_a_batchs_senders_names_him_once_in_the_first_line(captured):
+    batch = {"id": None, "name": "Dana Example and Lee", "names": ["Dana Example", "Lee"]}
+    speakers = turn_speakers(batch, [(None, "gloves, masks"), ((("U2", "Lee"),), "large ones")])
+    assert captured("staffchat", batch, turn_speakers=speakers).startswith(
+        "Example staff chat, sender Dana Example and Lee\n\n"
+        "user: Dana Example and Lee: gloves, masks\n\nLee, during the turn: large ones\n\n")
+
+
+def test_a_key_in_a_correction_or_its_senders_name_is_masked_before_the_queue(captured):
+    key = "sk-" + "proj-" + "A1b2C3d4" * 5
+    text = captured("staffchat", DANA, turn_speakers=[
+        {"names": ["Dana Example"], "text": "I ordered gloves"}, {"names": [f"data: {key}"], "text": f"data: use {key}"}])
+    assert "during the turn: data: use " in text and key not in text
 
 
 def test_a_display_name_cannot_add_a_line(captured):

@@ -14,6 +14,9 @@ from typing import Any, Dict, Mapping, MutableMapping, Optional
 
 TURN_AUTHOR_ENV = "HERMES_TURN_AUTHOR"
 
+UNKNOWN_SENDER = "an unknown sender"
+MACHINERY_SENDER = "an automatic notice"  # text the runtime wrote, not a person
+
 _MAX_FIELD_LEN = 200
 _MAX_CHAIN_HOPS = 1000
 
@@ -88,6 +91,28 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
         return author
     except Exception:
         return None
+
+
+def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
+    """Remember who wrote what in a turn whose text *opener* gains *corrections*, ``(senders, text)`` each
+    (``interrupt_control.steer_senders``). ``build_turn_context`` starts every turn without any."""
+    agent._turn_words = [*(vars(agent).get("_turn_words") or [(None, opener)]), *corrections]
+
+
+def turn_speakers(author: Optional[dict[str, Any]], words: Any, *, machinery: bool = False) -> Optional[list]:
+    """``[{"names", "text"}]`` of a turn that holds somebody's words besides its *author*'s, the opening text first;
+    None when nobody else is known to have written in it. *words* is what ``note_corrections`` kept."""
+    author = author or {}
+    joined = [who for who, _text in (words or ())[1:] if who]
+    if not joined or (not machinery and author.get("id") and all(len(w) == 1 and w[0][0] == author["id"] for w in joined)):
+        return None
+
+    def names(senders: Any) -> list:
+        return [_clean_text(n) or _clean_text(i) or UNKNOWN_SENDER for i, n in senders or ((None, None),)]
+
+    first = author.get("names") or names(((author.get("id"), author.get("name")),))
+    first = [MACHINERY_SENDER] if machinery else [f"bot {n}" for n in first] if author.get("is_bot") else first
+    return [{"names": first, "text": words[0][1]}, *({"names": names(who), "text": text} for who, text in words[1:])]
 
 
 def turn_author_from_env(environ: Mapping[str, str] = os.environ) -> Optional[dict[str, Any]]:

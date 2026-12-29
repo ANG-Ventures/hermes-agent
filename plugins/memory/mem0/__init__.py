@@ -2747,7 +2747,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
-                  turn_is_machinery: bool = False) -> None:
+                  turn_is_machinery: bool = False, turn_speakers: Optional[List[Dict[str, Any]]] = None) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2767,7 +2767,7 @@ class Mem0MemoryProvider(MemoryProvider):
         #   - if the USER side alone exceeds the cap -> skip (true poison prompt, can't succeed), else
         #   - keep the turn but TRUNCATE the assistant side to the remaining budget, preserving the
         #     user fact while staying under the provider's malformed-payload ceiling.
-        user_content = user_content or ""
+        user_content = attribution.spoken(turn_speakers) if self._attribute_lane and turn_speakers else user_content or ""
         assistant_content = assistant_content or ""
         if len(user_content) > _CAPTURE_MAX_TURN_CHARS:
             logger.debug("mem0 sync_turn: user content exceeds capture size cap (%d chars) — skipped",
@@ -2791,7 +2791,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 provenance = None
             attributed = {}
             if self._attribute_lane:
-                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery)
+                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery, speakers=turn_speakers)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",

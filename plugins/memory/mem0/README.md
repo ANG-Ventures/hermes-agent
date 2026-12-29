@@ -135,8 +135,23 @@ The surface is the platform's label. The sender is the display name the platform
 merged from several people's messages names them all. Examples:
 `Telegram, sender Dana`, `Slack, sender U0123`, `Slack, bot Relay`, `Local session at the machine, the owner`,
 `Telegram, sender not known`. A turn the gateway started itself (a finished process, a scheduled wake) reads
-`Telegram, automatic notice, not a person's words`. Read when a provider is built (a new session). Turns stored before keep
-their text, and `memory_conclude` saves get no such line.
+`Telegram, automatic notice, not a person's words`.
+
+In a shared chat somebody else may write while a turn runs. What happens then depends on `display.busy_input_mode`:
+
+- `queue`: that message becomes its own turn, under its sender's name.
+- `steer`: a message the running turn did not read becomes the next turn, under its own sender's name. One the turn did
+  read is in no document (with the setting on or off).
+- `interrupt` (the default): the message corrects the running turn, and one document holds both. The first line names
+  everyone, and each message stands behind its sender's name: `user: Dana: I ordered gloves`, then
+  `Lee, during the turn: please order masks`. A correction by the turn's own sender adds no names.
+
+Before hermes-agent had this (t_cca42d0c, 2026-12-29) only `queue` was safe in a shared chat: `steer` and `interrupt`
+stored the second person's words under the first one's name. A gateway still on an older build needs `queue`. Text
+steered in from a Desktop or API client of the same chat carries no sender, so it is still stored as the turn's.
+
+The setting is read when a provider is built (a new session). Turns stored before keep their text, and `memory_conclude`
+saves get no such line.
 
 **What a background review may save.** Three `mem0.json` keys, read when a provider is built. All leave today's behaviour
 when absent, and none touches a foreground save or a replayed fact.

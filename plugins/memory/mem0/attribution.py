@@ -30,14 +30,26 @@ def _surface(lane: str) -> str:
     return entry.label if entry else lane.replace("_", " ").capitalize()
 
 
-def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = False) -> str:
+def _one_line(text: Any) -> str:
+    """A display name is the sender's own text: on one line it cannot pass for a turn line."""
+    return " ".join(str(text or "").split())
+
+
+def spoken(speakers: list[dict[str, Any]]) -> str:
+    """The user side of a turn several people wrote in, each message behind its sender's name."""
+    first, *joined = ((_one_line(" and ".join(s["names"])), s["text"]) for s in speakers)
+    return "\n\n".join([f"{first[0]}: {first[1]}", *(f"{name}, during the turn: {text}" for name, text in joined)])
+
+
+def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = False,
+           speakers: Optional[list[dict[str, Any]]] = None) -> str:
     """``Telegram, sender Remi``. ``author`` is who wrote THIS turn, never who opened the session: a shared
     session has several senders. An unknown one is said to be unknown."""
     author = author or {}
-    # A display name is the sender's own text: on one line it cannot pass for a turn line.
-    name, sender_id = (" ".join(str(v or "").split())
-                       for v in (" and ".join(author.get("names") or ()) or author.get("name"), author.get("id")))
-    if machinery:
+    name, sender_id = map(_one_line, (" and ".join(author.get("names") or ()) or author.get("name"), author.get("id")))
+    if speakers:
+        who = f"sender {' and '.join(dict.fromkeys(_one_line(name) for s in speakers for name in s['names']))}"
+    elif machinery:
         who = "automatic notice, not a person's words"
     elif author.get("is_bot"):
         who = f"bot {name or sender_id}"

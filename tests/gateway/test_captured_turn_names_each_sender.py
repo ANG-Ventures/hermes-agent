@@ -1,0 +1,164 @@
+"""mem0.json ``attribute_turns`` in a shared chat: the document of a turn names whoever wrote each message in it.
+
+A real gateway turn (GatewayRunner, AIAgent, MemoryManager, the mem0 provider with its queue and a local HTTP
+store); only the model call is faked. Dana opens the turn, somebody writes while it runs. Names and ids are invented.
+"""
+
+import asyncio
+import importlib
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from agent.memory_manager import MemoryManager
+from gateway.config import Platform
+from gateway.platforms.base import MessageEvent, MessageType
+from gateway.session import SessionSource
+from gateway.session_context import scoped_turn_actor
+from tests.gateway.test_queued_followup_turn_clock_and_leftover_steer import _Adapter, _make_runner
+from tests.plugins.memory.test_mem0_hindsight_backend import _drain, make, stores  # noqa: F401
+
+KEY = "agent:main:telegram:group:-1001:17585"
+ORIGIN_END = "Do not guess a reply destination when these fields are insufficient.\n\n"
+
+
+def _event(user_id, name, text, message_id):
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="-1001", chat_type="group", thread_id="17585",
+                           user_id=user_id, user_name=name)
+    return MessageEvent(text=text, message_type=MessageType.TEXT, source=source, message_id=message_id)
+
+
+def _reply(text):
+    message = SimpleNamespace(role="assistant", content=text, tool_calls=None, refusal=None, reasoning=None,
+                              reasoning_content=None, reasoning_details=None)
+    return SimpleNamespace(choices=[SimpleNamespace(index=0, message=message, finish_reason="stop")], usage=None,
+                           model="m", id="r")
+
+
+@pytest.fixture
+def documents(monkeypatch, tmp_path, request):
+    """``await documents(mode, *others)``: the stored texts, oldest first, when *others* write into Dana's turn."""
+    import run_agent
+    real_agent = run_agent.AIAgent
+    (_, store, _), new_provider = request.getfixturevalue("stores"), request.getfixturevalue("make")
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "off")
+    monkeypatch.setattr("agent.title_generator.maybe_auto_title", lambda *a, **k: None)
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {
+        "api_key": "fake", "base_url": "http://127.0.0.1:1/v1", "provider": "openai-compat"})
+
+    async def run(mode, *others, attribute=True, rounds=1):
+        provider = new_provider("hindsight", attribute_turns=attribute)
+        provider.initialize("s", platform="telegram", user_id="U1", user_name="Dana Example")
+        manager = MemoryManager()
+        manager.add_provider(provider)
+        loop, runner, calls = asyncio.get_running_loop(), _make_runner(_Adapter()), []
+
+        class Agent(real_agent):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **{**kw, "skip_memory": True, "quiet_mode": True, "skip_context_files": True,
+                                        "enabled_toolsets": []})
+                self._memory_manager = manager
+
+            def _interruptible_api_call(self, *_a, **_k):
+                calls.append(1)
+                if len(calls) <= rounds and others:
+                    self._model_request_active.set()
+                    runner._session_state(KEY).turn.agent = self
+                    for event in others:
+                        out = asyncio.run_coroutine_threadsafe(
+                            runner._resolve_busy_steer_or_redirect(event, KEY, mode, self), loop).result(20)
+                        assert out.steered if mode == "steer" else out.redirected
+                    if mode == "interrupt":
+                        raise InterruptedError("Agent interrupted during API call")
+                return _reply(f"Noted {len(calls)}.")
+
+            _interruptible_streaming_api_call = _interruptible_api_call
+
+        monkeypatch.setattr(run_agent, "AIAgent", Agent)
+        dana = _event("U1", "Dana Example", "I ordered gloves", "m1")
+        turn = runner._session_state(KEY).turn
+        turn.event, turn.started_ts = dana, time.time()
+        with scoped_turn_actor(dana, turn):
+            await runner._run_agent(message="I ordered gloves", context_prompt="", history=[], source=dana.source,
+                                    session_id="s", session_key=KEY)
+        assert manager.flush_pending(timeout=10)
+        _drain(provider._get_capture_pipeline())
+        return sorted((d["content"] for d in store.docs.values()), key=lambda text: "Noted 1." not in text)
+    return run
+
+
+def _parts(document):
+    """``(first line, what the user side says without the gateway's origin notes)``."""
+    first, _, rest = document.partition("\n\n")
+    user = rest.partition("\n\nassistant: ")[0]
+    while "Gateway message origin" in user:
+        before, _, after = user.partition("Gateway message origin")
+        user = before + after.partition(ORIGIN_END)[2]
+    return first, user
+
+
+LEE = ("U2", "Lee", "please order masks", "m2")
+NAMELESS = ("U2", None, "please order masks", "m2")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender, line", [(LEE, "Telegram, sender Lee"), (NAMELESS, "Telegram, sender U2")])
+async def test_an_unread_steer_runs_as_its_own_senders_turn(documents, sender, line):
+    opener, steered = await documents("steer", _event(*sender))
+    assert _parts(opener) == ("Telegram, sender Dana Example", "user: I ordered gloves")
+    first, user = _parts(steered)
+    assert first == line and user.endswith("please order masks")
+
+
+@pytest.mark.asyncio
+async def test_unread_steers_of_two_people_name_both(documents):
+    _, steered = await documents("steer", _event(*LEE), _event("U3", "Kim", "and gowns", "m3"))
+    assert _parts(steered)[0] == "Telegram, sender Lee and Kim"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sender, name", [(LEE, "Lee"), (NAMELESS, "U2")])
+async def test_a_correction_by_somebody_else_stands_beside_its_senders_name(documents, sender, name):
+    [document] = await documents("interrupt", _event(*sender))
+    first, user = _parts(document)
+    assert first == f"Telegram, sender Dana Example and {name}"
+    opener, correction = user.split("\n\n")
+    assert opener == "user: Dana Example: I ordered gloves"
+    assert correction.startswith(f"{name}, during the turn: ") and correction.endswith("please order masks")
+
+
+@pytest.mark.asyncio
+async def test_two_corrections_in_one_go_keep_their_own_names(documents):
+    [document] = await documents("interrupt", _event(*LEE), _event("U1", "Dana Example", "large ones", "m3"))
+    first, user = _parts(document)
+    assert first == "Telegram, sender Dana Example and Lee"
+    opener, lee, dana = user.split("\n\n")
+    assert opener == "user: Dana Example: I ordered gloves"
+    assert lee.startswith("Lee, during the turn: ") and lee.endswith("please order masks")
+    assert dana.startswith("Dana Example, during the turn: ") and dana.endswith("large ones")
+
+
+@pytest.mark.asyncio
+async def test_the_openers_own_correction_changes_nothing(documents):
+    [document] = await documents("interrupt", _event("U1", "Dana Example", "large ones", "m2"))
+    first, user = _parts(document)
+    assert first == "Telegram, sender Dana Example"
+    assert user.startswith("user: I ordered gloves\n\nUser correction during the turn: ")
+
+
+@pytest.mark.asyncio
+async def test_off_leaves_a_corrected_turn_as_it_was(documents):
+    [document] = await documents("interrupt", _event(*LEE), attribute=False)
+    assert document.startswith("user: I ordered gloves\n\nUser correction during the turn: Gateway message origin")
+    assert "Dana Example" not in document
+
+
+@pytest.mark.asyncio
+async def test_a_correction_the_turn_had_no_retry_left_for_runs_as_its_senders_turn(documents):
+    """Every request is corrected until the turn's restart limit: the last correction is handed back unread."""
+    *_, handed_back = await documents("interrupt", _event(*LEE), rounds=4)
+    first, user = _parts(handed_back)
+    assert first == "Telegram, sender Lee" and user.endswith("please order masks")
