@@ -76,6 +76,7 @@ from hermes_cli import kanban_review_schema as _review_schema
 from hermes_cli import kanban_attachment_files as _files
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli import kanban_event_status as _kes
+from hermes_cli import kanban_db_waits as _kwaits
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
 from hermes_cli import kanban_actors as _actors, record_switch
@@ -9901,16 +9902,18 @@ def _append_event(
                 "UPDATE task_events SET run_id=?,payload=?,actor_profile=?,actor_session_id=? WHERE id=?",
                 (run_id, _json_or_null(payload), actor_profile, actor_session_id, provisional[0]),
             )
+            _kwaits.on_event(conn, task_id, kind, payload, event_id=provisional[0], run_id=run_id, landing=_status_after)
             _journal_append(conn, task_id, kind, payload, run_id=run_id, ts=min(time.time(), provisional[2] + 0.999))
             return
     now = time.time()
-    conn.execute(
+    event = conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at, "
         "actor_profile, actor_session_id, boottime, boot_id) "
         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (task_id, run_id, kind, _json_or_null(payload), int(now), actor_profile, actor_session_id,
          boot[0] if boot else None, boot[1] if boot else None),
     )
+    _kwaits.on_event(conn, task_id, kind, payload, event_id=event.lastrowid, run_id=run_id, landing=_status_after)
     # Append-only mutation journal (card t_357330bf), stamped with the row's second. This is the single choke
     # point every lifecycle mutation already flows through, so journaling here
     # covers every event kind -- including ones added later -- without touching
@@ -10388,7 +10391,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status IN ('todo', 'blocked')")
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
-    if not due:
+    repairs = _kwaits.pending_repairs(conn)
+    if not due and not repairs:
         return 0
     promoted = 0
     with _krec.journal_at_commit(conn), write_txn(conn):
@@ -10406,6 +10410,8 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                 {"status": resume_status} if resume_status != "ready" else None,
             )
             promoted += 1
+        if repairs:
+            _kwaits.on_tick(conn, repairs)
     return promoted
 
 

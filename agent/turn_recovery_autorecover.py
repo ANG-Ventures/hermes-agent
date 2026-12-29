@@ -39,6 +39,7 @@ from urllib.parse import urlsplit
 from agent import retry_utils
 from agent.error_classifier import TRANSIENT_REASONS
 from agent.turn_interrupt_exit import is_interrupt_requested
+from utils import is_unrouted_base_url
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -328,6 +329,8 @@ def auto_recover_after_exhaustion(
     when the wait completed (caller zeroes ``retry_count`` and re-enters the retry loop),
     ``{"action": "break"}`` when a steering correction arrived mid-wait, ``{"action": "return",
     "result": …}`` when the user interrupted, and ``None`` when the ladder does not apply or is spent."""
+    if is_unrouted_base_url(agent.base_url):
+        return None  # the lane has no address: waiting does not give this agent one
     from agent import provider_outage_budget as budget
     from agent.turn_interrupt_exit import interruptible_backoff_sleep
 
