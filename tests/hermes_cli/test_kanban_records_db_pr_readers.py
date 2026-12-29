@@ -83,3 +83,65 @@ def test_no_empty_on_read_failure(board):
         boards.switch(home, prs=mode)
         with pytest.raises(records.RecordsUnreadable):
             dispatch.timed_out_handback_pr(c, tid, 1)
+
+
+def test_row_only_requeue_consumed_once(board):
+    c, tid, _ = board
+    c.execute("UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, current_run_id=NULL")
+    c.commit()
+    resolver = SimpleNamespace(resolve=lambda *_: 'OPEN')
+    assert dispatch.check_respawn_guard(c, tid, pr_state_resolver=resolver) == 'active_pr'
+    assert kb.requeue_task(c, tid, actor='operator', reason='resume this PR') == (True, None)
+    assert dispatch.check_respawn_guard(c, tid, pr_state_resolver=resolver) is None
+    kb._append_event(c, tid, 'spawned', {})
+    assert dispatch.check_respawn_guard(c, tid, pr_state_resolver=resolver) == 'active_pr'
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+def test_failed_lookup_still_walks(board, monkeypatch, mode):
+    c, tid, home = board
+    boards.switch(home, prs=mode)
+
+    def get(path):
+        if path.endswith('/22'):
+            raise RuntimeError('404')
+        return [{'number': 33, 'head': {'ref': f'wt/{tid}', 'sha': 'pushed'}}]
+
+    monkeypatch.setattr(dispatch, '_gh_json', get)
+    monkeypatch.setattr(dispatch, '_pushed_during_run', lambda *_: True)
+    assert dispatch.timed_out_handback_pr(c, tid, 123)['pr'] == f'{REPO}#33'
+
+
+def test_walk_does_not_revive_reassigned_pr(board, monkeypatch):
+    c, tid, _ = board
+    c.execute("UPDATE card_prs SET ended_at=created_at, end_reason='reassigned'")
+    c.commit()
+    pulls = [{'number': n, 'head': {'ref': f'wt/{tid}', 'sha': 'pushed'}} for n in (22, 33)]
+    monkeypatch.setattr(dispatch, '_gh_json', lambda _: pulls)
+    monkeypatch.setattr(dispatch, '_pushed_during_run', lambda *_: True)
+    assert dispatch.timed_out_handback_pr(c, tid, 123)['pr'] == f'{REPO}#33'
+
+
+def test_timeout_bookkeeping_before_raise(board, monkeypatch):
+    from tests.hermes_cli.test_kanban_timeout_handback import _running, _sig
+
+    c, _, _ = board
+    monkeypatch.setattr(kb, '_pid_alive', lambda pid: False)
+    tids = [_running(c, limit=60, started_ago=120)[0] for _ in range(2)]
+
+    def unreadable(*args):
+        raise records.RecordsUnreadable('offline')
+
+    with pytest.raises(records.RecordsUnreadable):
+        dispatch.enforce_max_runtime(c, signal_fn=_sig, handback_fn=unreadable)
+    for tid in tids:
+        assert kb.list_runs(c, tid)[0].outcome == 'timed_out'
+
+
+def test_shadow_compares_identity_not_spelling(board, caplog):
+    c, tid, home = board
+    boards.switch(home, prs='shadow')
+    urls = [f'https://github.com/{REPO.upper()}/pull/22']
+    c.execute('UPDATE task_runs SET metadata=?', (json.dumps({'auto_routed_open_prs': urls}),))
+    assert kb._routed_own_prs(c, tid) == urls
+    assert 'field=survivor' not in caplog.text

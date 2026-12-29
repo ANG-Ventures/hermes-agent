@@ -379,12 +379,13 @@ def check_respawn_guard(
                 owned[(link.repo, link.number)] = f"https://github.com/{link.repo}/pull/{link.number}"
     pr_urls: list[str] = []
     newest_pr_comment_at = 0
+    owned_comment_id = 0
     assignee_row = conn.execute(
         "SELECT assignee FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     assignee = str(assignee_row["assignee"] or "") if assignee_row else ""
     for commented_at, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                       cols=", body, author", unreadable=now):  # duplicate-PR risk: fail closed
+                                       cols=", body, author, id", unreadable=now):  # duplicate-PR risk: fail closed
         body = _kb._lossy_text(c["body"]) or ""
         found = [match.group(0) for match in _RESPAWN_GUARD_PR_URL_RE.finditer(body)]
         if mode == "on":
@@ -393,6 +394,7 @@ def check_respawn_guard(
             found = [url for url in found if (key := _kb._parse_github_pr_url(url))
                      and (key[0].lower(), key[1]) in owned]
         if found:
+            owned_comment_id = max(owned_comment_id, c["id"])
             pr_urls.extend(found)
             # Only the assignee's own PR comment (or the kernel's completion
             # routing comment, author ``kanban``) can supersede a handoff: the
@@ -412,7 +414,11 @@ def check_respawn_guard(
             legacy.add(f"https://github.com/{key[0].lower()}/pull/{key[1]}" if key else "unparseable")
         op.compare_prs(task_id, "respawn_candidates", sorted(legacy), sorted(owned.values()))
     if pr_urls:
-        if _kb._unused_operator_intent_after_pr(conn, task_id):
+        if mode == "on":
+            resume = _kb._unused_operator_intent_after_pr(conn, task_id, (owned_comment_id, newest_pr_comment_at))
+        else:
+            resume = _kb._unused_operator_intent_after_pr(conn, task_id)
+        if resume:
             return finish(None)
         # A handoff AFTER the assignee's newest PR comment (operator reassign
         # to a different profile, reviewer changes_requested, a ``sendback``
@@ -438,7 +444,7 @@ def check_respawn_guard(
                 continue
             # Another card's PR mentioned here is not this card's work.
             row_owned = (repo.lower(), number) in owned
-            other = not row_owned if mode == "on" else _kb._pr_belongs_to_other_card(repo, number, task_id)
+            other = mode != "on" and _kb._pr_belongs_to_other_card(repo, number, task_id)
             if mode == "shadow":
                 op.compare_prs(task_id, "respawn_other", other, not row_owned)
             if other:

@@ -1602,7 +1602,7 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
         return None
 
     @functools.cache
-    def walk():
+    def walk(excluded=frozenset()):
         if not repo:
             return None
         try:
@@ -1610,6 +1610,8 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
                 pulls = _gh_json(f"repos/{repo}/pulls?state=open&per_page=100"
                                  f"&sort=updated&direction=desc&page={page}") or []
                 for pr in pulls:
+                    if pr.get("number") in excluded:
+                        continue
                     if op.branch_names_card((pr.get("head") or {}).get("ref"), task_id):
                         if answer := proven(repo, pr):
                             return answer
@@ -1620,14 +1622,23 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
         return None
 
     def rows():
-        for link in prs.prs_for_card(task_id):
-            if link.role != prs.IMPLEMENTS:
+        links = prs.prs_for_card(task_id, open_only=False)
+        for link in links:
+            if link.role != prs.IMPLEMENTS or link.ended_at is not None:
                 continue
             base = repo if repo and repo.lower() == link.repo else link.repo
-            pr = _gh_json(f"repos/{base}/pulls/{link.number}")
-            if pr["state"] == "open" and (answer := proven(base, pr)):
-                return answer
-        return walk()
+            try:
+                pr = _gh_json(f"repos/{base}/pulls/{link.number}")
+                if pr["state"] == "open" and (answer := proven(base, pr)):
+                    return answer
+            except Exception as exc:
+                _kb._log.warning("handback probe for %s %s#%s failed: %s", task_id, base, link.number, exc)
+        # Discover missing links, never reverse a correction via the branch name.
+        known = {link.number for link in links if repo and link.repo == repo.lower()}
+        active = {link.number for link in links if repo and link.repo == repo.lower()
+                  and link.role == prs.IMPLEMENTS and link.ended_at is None}
+        excluded = frozenset(known - active)
+        return walk(excluded) if excluded else walk()
 
     return op.read_prs(task_id, "timeout", walk, rows)
 
@@ -1849,6 +1860,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
     # Phase 2: every overdue worker is already dead (Prism 61fefd32c672). The network-bound
     # handback lookups (up to 30 s per gh call) run here, so they can no longer push a later
     # overdue worker past its hard limit.
+    read_error = None
     for row, termination, elapsed, limit in terminated:
         pid = int(row["worker_pid"])
         tid = row["id"]
@@ -1861,8 +1873,10 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
             try:
                 handback = handback_fn(conn, tid, int(row["active_started_at"]))
-            except _krec.RecordsUnreadable:
-                raise
+            except _krec.RecordsUnreadable as exc:
+                # Finish accounting for all killed workers before surfacing the failed read.
+                read_error = exc
+                error = f"{error}; handback records unreadable: {exc}"
             except Exception as exc:
                 _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
                 handback = None
@@ -1898,7 +1912,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                     outcome="timed_out", status="timed_out",
                     summary=(f"timed-out handback: PR {handback['pr']} @{handback['sha'][:10]}"
                              if handback else None),
-                    error=f"elapsed {int(elapsed)}s > limit {int(row['max_runtime_seconds'])}s",
+                    error=error,
                     metadata=payload,
                 )
                 _kb._append_event(
@@ -1922,6 +1936,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 end_run=False,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
             )
+    if read_error is not None:
+        raise read_error
     return timed_out
 
 # A running task with no heartbeat for this long is inactive regardless of
