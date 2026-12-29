@@ -1833,7 +1833,7 @@ def _deployment(tree, sha, prefetched, deploy_fn):
     try:
         return bool(deploy_fn(tree, sha))
     except Exception:
-        _log.debug("kanban PR-gate: deploy probe failed", exc_info=True)
+        logging.getLogger(__name__).exception("kanban PR-gate: deploy probe failed")
         return False
 
 
