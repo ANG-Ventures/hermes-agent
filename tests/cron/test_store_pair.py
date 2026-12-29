@@ -1403,8 +1403,19 @@ def test_restore_and_import_repair_a_damaged_database(home, tmp_path, monkeypatc
     assert cj.get_job(jid)["repeat"]["completed"] == 4
 
 
+def _damage_table(db, name):
+    """Break the first page of one table or index only."""
+    con = sqlite3.connect(db)
+    page, = con.execute("SELECT rootpage FROM sqlite_master WHERE name=?", (name,)).fetchone()
+    size, = con.execute("PRAGMA page_size").fetchone()
+    con.close()
+    _damage(db, slice((page - 1) * size, page * size))
+
+
+@pytest.mark.parametrize("removed_first", [False, True])
+@pytest.mark.parametrize("table", ["job_runtime", "job_local", "pending_runtime"])
 @pytest.mark.parametrize("with_db", [True, False])
-def test_a_repairing_restore_keeps_the_removals_it_can_read(home, tmp_path, monkeypatch, with_db):
+def test_a_repairing_restore_keeps_the_removals_it_can_read(home, tmp_path, monkeypatch, with_db, table, removed_first):
     from cron import jobs as cj
     from cron import store_pair
 
@@ -1418,14 +1429,74 @@ def test_a_repairing_restore_keeps_the_removals_it_can_read(home, tmp_path, monk
         (tmp_path / "snap/jobs.json").write_text(json.dumps({"jobs": cj.load_jobs()}))
         (tmp_path / "snap/runtime_state.db").unlink()
     cj.remove_job(gone)
-    db = home / "cron/runtime_state.db"
-    con = sqlite3.connect(db)
-    page, size = (con.execute(q).fetchone()[0] for q in (
-        "SELECT rootpage FROM sqlite_master WHERE name='job_runtime'", "PRAGMA page_size"))
-    con.close()
-    _damage(db, slice((page - 1) * size, page * size))
+    _damage_table(home / "cron/runtime_state.db", table)
+    if removed_first:
+        store_pair.remove(home)
+        assert cj.load_jobs() == []
     store_pair.restore(tmp_path / "snap", home)
     assert {j["id"] for j in cj.load_jobs()} == {stays}
+
+
+def test_a_repair_without_a_saved_database_keeps_the_rows_it_can_read(home, tmp_path, monkeypatch):
+    """The snapshot could not copy the database, so the live rows are the only run history there is."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    jid = _job(cj, "a", 1)
+    cj.maybe_flush_runtime_mirror(force=True)
+    store_pair.capture_definitions(home, tmp_path / "snap")
+    cj.mark_job_run(jid, True)
+    _damage_table(home / "cron/runtime_state.db", "idx_occ_open")
+    (home / "cron/jobs.runtime.json").unlink()
+    store_pair.restore(tmp_path / "snap", home, db_failed=True)
+    assert cj.get_job(jid)["repeat"]["completed"] == 2
+    cj.mark_job_run(jid, True)
+    assert cj.get_job(jid)["repeat"]["completed"] == 3
+
+
+@pytest.mark.parametrize("with_db", [True, False])
+def test_a_repair_that_cannot_publish_keeps_the_definitions_it_can_read(home, tmp_path, monkeypatch, with_db):
+    """With records only, a job made since the backup is defined in the damaged database and nowhere else."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    monkeypatch.setenv("HERMES_CRON_DEFINITIONS_ONLY", "1")
+    monkeypatch.setenv("HERMES_CRON_OVERRIDES", "only")
+    _job(cj, "old", 1)
+    store_pair.capture(home, tmp_path / "snap")
+    if not with_db:
+        (tmp_path / "snap/runtime_state.db").unlink()
+    _job(cj, "new", 1)
+    _damage_table(home / "cron/runtime_state.db", "job_runtime")
+
+    def refuse(*_a):
+        raise PermissionError("read-only")
+
+    with monkeypatch.context() as m:
+        m.setattr(store_pair, "_publish_jobs", refuse)
+        with pytest.raises(PermissionError):
+            store_pair.restore(tmp_path / "snap", home)
+    assert {j["name"] for j in cj.load_jobs()} == {"old", "new"}
+
+
+@pytest.mark.parametrize("live_damaged", [True, False])
+def test_restore_refuses_an_empty_database_file(home, tmp_path, live_damaged):
+    from cron import jobs as cj
+    from cron import store_pair
+
+    _job(cj, "a", 2)
+    store_pair.capture(home, tmp_path / "snap")
+    (tmp_path / "snap/runtime_state.db").write_bytes(b"")
+    if live_damaged:
+        _damage(home / "cron/runtime_state.db", "pages")
+    before = (home / "cron/runtime_state.db").read_bytes()
+    with pytest.raises(store_pair.PairRefused):
+        store_pair.restore(tmp_path / "snap", home)
+    if live_damaged:
+        assert (home / "cron/runtime_state.db").read_bytes() == before
+    else:
+        assert [j["repeat"]["completed"] for j in cj.load_jobs()] == [2]
 
 
 @pytest.mark.parametrize("how", ["pages", "cut", "garbage"])

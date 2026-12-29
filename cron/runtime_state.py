@@ -1257,10 +1257,11 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
 
 # What a restore swaps with jobs.json beside the runtime rows.
 _RESTORED_TABLES = ("job_override", "job_local", "job_retired", "occurrences")
+RESTORABLE_TABLES = ("job_runtime", *_RESTORED_TABLES)
 
 
 def restorable_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
-    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in ("job_runtime", *_RESTORED_TABLES)}
+    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in RESTORABLE_TABLES}
 
 
 def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
@@ -1268,6 +1269,15 @@ def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
         conn.execute(f"DELETE FROM {table}")
         for row in rows:
             conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+
+
+def put_salvaged_rows(conn: sqlite3.Connection, found: Dict[str, List[tuple]]) -> None:
+    """Fill a new database with what a damaged one still gave (caller owns the transaction). No mirror
+    bookkeeping comes along: the mirror on disk is another database's, so a load adopts what is missing here."""
+    _put_rows(conn, found)
+    if any(found.get(table) for table in _RECORD_TABLES):
+        conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
+    mark_due(conn)
 
 
 def stage_restored_rows(conn: sqlite3.Connection, gen: str, shown: Dict[str, List[tuple]]) -> None:
