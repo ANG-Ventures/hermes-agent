@@ -19,7 +19,6 @@ from agent.replay_cleanup import strip_stale_dangerous_confirmations
 from gateway import early_tool_line
 from gateway.config import Platform
 from gateway.media_repair import repair_explicit_computer_use_media_paths
-from gateway.platforms._shared import thread_archived
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.platforms.helpers import typing_metadata_for_turn
 from gateway.turn_context import TurnContext
@@ -704,8 +703,6 @@ class GatewayTurnProgressMixin:
         # (``raw_response["undelivered_chunks"]``): only that tail is retried, ahead of newer lines.
         owed_tail: Any = None
         owed_tail_failures: int = 0
-        # An edit found the thread archived: no more progress this turn. A new bubble would reopen the thread.
-        thread_archived: bool = False
 
     def _fresh_progress_lines(self, st) -> list:
         return [st.wake_head] if st.wake_head and st.can_edit else []
@@ -866,7 +863,7 @@ class GatewayTurnProgressMixin:
         if st._edit_accepts_metadata:
             kwargs["metadata"] = ctx._progress_metadata
         result = await st.adapter.edit_message(**kwargs)
-        st.thread_archived = st.thread_archived or thread_archived(result)
+        ctx.status_thread_closed(result)
         return result
 
     @staticmethod
@@ -897,9 +894,9 @@ class GatewayTurnProgressMixin:
         return groups + ([current] if current else [])
 
     async def _send_progress_text(self, st, text: str):
-        if getattr(st, "thread_archived", False):  # the task-card state has no such field
-            return SendResult(success=False, error="thread archived")
         ctx = self._ctx
+        if ctx.status_thread_closed():
+            return SendResult(success=False, error="thread archived")
         result = await st.adapter.send(
             chat_id=ctx.source.chat_id, content=text, reply_to=ctx._progress_reply_to, metadata=ctx._progress_metadata,
         )

@@ -30,7 +30,6 @@ from gateway.fabric_turn import run_off_host
 from gateway.goal_chain import droppable_goal_turn, mark_goal_chain, shed_goal_prompt
 from gateway.platform_registry import registered_trait
 from gateway.platforms.base_asks import reply_reached_turn
-from gateway.platforms._shared import thread_archived
 from gateway.platforms.base import BasePlatformAdapter, ProcessingOutcome, describe_proxy_error, safe_proxy_url_for_log
 from gateway.platforms.event import MessageEvent, MessageType, abandon_processing, closing_turn
 from gateway.run_turn_followup_ack import _cancel_abandoned_tasks, _close_superseded_followup, _followup_cancel_outcome, _run_followup_processing_hook
@@ -2549,7 +2548,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 if not (_notify_res and getattr(_notify_res, "success", False)):
                     # The edit above awaited; a drain/restart notice may have gone out meanwhile, and
                     # a fresh "Working" bubble after it reads as a contradiction (#10990) or reopens an archived thread.
-                    if thread_archived(_notify_res) or not self._should_emit_long_running_notification(
+                    if turn_ctx.status_thread_closed(_notify_res) or not self._should_emit_long_running_notification(
                         session_key, agent_holder[0], _executor_task_holder[0]
                     ):
                         break

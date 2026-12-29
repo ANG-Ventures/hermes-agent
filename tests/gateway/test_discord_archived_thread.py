@@ -95,3 +95,47 @@ def test_the_progress_bubble_does_not_reopen_an_archived_thread(monkeypatch):
 
     asyncio.run(paint())
     assert len(adapter.edits) == 1 and adapter.sent == []
+
+
+@pytest.mark.parametrize("first", ["progress", "heartbeat"])
+def test_the_two_status_workers_share_the_archived_thread(monkeypatch, first):
+    """The first refused edit stops both: a line the other one posts would reopen the thread before the final reply."""
+    from tests.gateway.test_wake_progress_header import _bare_runner
+
+    class _Archived(ProgressCaptureAdapter):
+        async def edit_message(self, chat_id, message_id, content):
+            self.edits.append(content)
+            return SendResult(success=False, error=ARCHIVED, raw_response={"thread_archived": True})
+
+    adapter, agent = _Archived(Platform.DISCORD), _long_call_agent(5)
+    tr, st, _ = _turn(monkeypatch, _Registry(adapter), agent)
+    ctx = tr._ctx
+    ctx.session_key = "sess"
+    monkeypatch.setenv("HERMES_AGENT_NOTIFY_INTERVAL", "0.01")
+    runner = _bare_runner()
+    runner._delivery_adapter_for = lambda _source: adapter
+    runner._agent_activity_summary = staticmethod(lambda _agent: {})
+    runner._running_agents["sess"] = agent
+    disp = MagicMock()
+    disp._display_surface_mode.return_value = "on"
+    disp._generic_status_phrase.return_value = "working"
+
+    async def progress():
+        tr._progress_absorb(st, "one")
+        await tr._progress_send_or_edit(st, "one")
+
+    async def heartbeat():
+        await asyncio.wait_for(runner._run_agent_notify_long_running(disp, ctx, [None]), 5)
+
+    async def turn():
+        if first == "progress":
+            await progress()
+            await heartbeat()
+            return
+        await heartbeat()          # posts its line, then its first edit is refused
+        st.progress_msg_id = None  # the next progress line would open a new bubble
+        await progress()
+
+    asyncio.run(turn())
+    assert len(adapter.edits) == 1
+    assert len(adapter.sent) == (0 if first == "progress" else 1)
