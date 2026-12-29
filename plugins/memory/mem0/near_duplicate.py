@@ -8,12 +8,17 @@ from typing import Any, Mapping
 
 DEFAULT_THRESHOLD = 0.95
 _WORD = re.compile(r"[^\s,;:|()\[\]{}<>\"'`=]+")
+# An IPv6 or MAC address, whole: cut at its colons, one with the same groups in another order looks the same.
+_ADDRESS = re.compile(r"(?<![\w:])(?:(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}"
+                      r"|(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*)?)(?!\w)", re.I)
 
 
 def specifics(text: str) -> set[str]:
-    """What names one thing: each word with a digit or an @, and each absolute path. Case and a minus sign count."""
-    words = (w.lstrip("*~#+").rstrip(".!?*") for w in _WORD.findall(text))
-    return {w for w in words if "@" in w or w.startswith("/") or any(c.isdigit() for c in w)}
+    """What names one thing: each word with a digit or an @, each absolute path and each IPv6 or MAC address. Case (not of an
+    address) and a minus sign count."""
+    addresses = {a.lower() for a in _ADDRESS.findall(text) if len(a) > 2}   # a bare :: is punctuation
+    words = (w.lstrip("*~#+").rstrip(".!?*") for w in _WORD.findall(_ADDRESS.sub(" ", text)))
+    return addresses | {w for w in words if "@" in w or w.startswith("/") or any(c.isdigit() for c in w)}
 
 
 def threshold(config: Mapping[str, Any]) -> float:

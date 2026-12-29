@@ -250,12 +250,25 @@ def test_a_near_duplicate_with_a_new_number_or_identifier(mem0_home, tmp_path, m
     ("CI runners support A100.", "CI runners support A100 and H100."),
     ("The relay reads /srv/Relay-v2/config.", "The relay reads /srv/Relay-v2/config and /srv/relay-v2/config."),
     ("The meter is calibrated at 5 dB.", "The meter is calibrated at 5 dB and -5 dB."),
+    # The same groups in another order are another address.
+    ("The relay is at 2001:db8::1:2.", "The relay is at 2001:db8::1:2 and 2001:db8::2:1."),
+    ("The relay is at [2001:db8:0:0:1:0:0:2]:443.", "The relay is at [2001:db8:0:0:1:0:0:2]:443 and [2001:db8:0:0:2:0:0:1]:443."),
+    ("The plug is aa:bb:cc:dd:ee:01.", "The plug is aa:bb:cc:dd:ee:01 or aa:bb:cc:ee:dd:01."),
 ])
 def test_what_names_one_thing_is_compared_whole(stored, more):
     from plugins.memory.mem0.near_duplicate import is_repeat
     assert not is_repeat(more, stored, 1.0, {}, keep_new_specifics=True)
     assert is_repeat(stored, more, 1.0, {}, keep_new_specifics=True)
     assert is_repeat(f"**{stored[:-1]}**, (still).", stored, 1.0, {}, keep_new_specifics=True)
+
+
+@pytest.mark.parametrize("stored, again", [
+    ("The relay 2001:DB8::1/64 started at 13:10:21 on ci-box:8443.", "At 13:10:21 the relay 2001:db8::1/64 started on ci-box:8443."),
+    ("The std::vector note :: port 8443.", "Port 8443, the std::vector note."),
+])
+def test_an_address_in_other_letters_and_other_colons_are_no_new_specific(stored, again):
+    from plugins.memory.mem0.near_duplicate import is_repeat
+    assert is_repeat(again, stored, 1.0, {}, keep_new_specifics=True)
 
 
 DATED_STATUS = [
