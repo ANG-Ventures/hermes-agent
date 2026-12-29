@@ -95,7 +95,7 @@ def _parse(line: str) -> tuple[str, str, str] | None:
     from hermes_cli.kanban_db import MODEL_FORCE_COMMENT_PREFIX, _is_ruling_answer
     from hermes_cli.model_policy import FLAGSHIP_OVERRIDE_COMMENT_PREFIX
 
-    if line == "OPERATOR OVERRIDE: round cap":
+    if re.match(r"OPERATOR OVERRIDE: round cap\b", line):
         return "round_cap", "card", "lifted"
     if _OVERRIDE.match(line) or _is_ruling_answer(line):
         return "ruling", "card", "answered"
@@ -112,18 +112,21 @@ def _parse(line: str) -> tuple[str, str, str] | None:
 
 def _lines(body: str) -> list[tuple[str, str, str, str]]:
     lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    lines[0] = _unwrap(lines[0])
+    prose = [_unwrap(line) for line in lines]
     # Use CommonMark block boundaries, not the landing gate's stop-at-first-container rule.
     excluded = set()
     if any(marker in body for marker in ("```", "~~~", ">")):
         from markdown_it import MarkdownIt
 
-        for token in MarkdownIt().disable("inline").parse("\n".join(lines)):
+        # A wrapped bare fence can open a block, but inside one it is literal text,
+        # never a closer. An info string makes that distinction for CommonMark.
+        markdown = [line + " example" if line != raw and re.fullmatch(r" {0,3}(?:`{3,}|~{3,})[ \t]*", line)
+                    else line for raw, line in zip(lines, prose)]
+        for token in MarkdownIt().disable("inline").parse("\n".join(markdown)):
             if token.type in ("fence", "code_block", "blockquote_open") and token.map:
                 excluded.update(range(*token.map))
     found = []
-    for i, raw in enumerate(lines):
-        line = raw if i == 0 else _unwrap(raw)
+    for i, line in enumerate(prose):
         if i in excluded or line.expandtabs(4).startswith("    "):
             continue
         if parsed := _parse(line.strip()):
@@ -137,6 +140,8 @@ def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | 
         found = _lines(body)
         prefix = "Edited in Linear: "
         edit = body[len(prefix):] if body.startswith(prefix) else None
+        if body.startswith("Withdrawn in Linear: comment "):
+            edit = ""
         if not found and edit is None:
             return None
         # Human send-backs link to the review run too. Only independent operator proof can supersede that link.
@@ -153,17 +158,19 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
         return
 
     def source_lines():
-        # note_changes maps edits as <remote id>:<sequence>:<digest>. A pasted annotation isn't an edit.
-        if comment.edit is not None and conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='linear_in_comments'").fetchone():
+        # Only the importer's external map can identify a revision, not a pasted annotation.
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='linear_in_comments'").fetchone():
             row = conn.execute("SELECT comment_id FROM linear_in_comments WHERE task_id=? AND local_id=? AND external=1",
                                (task_id, comment_id)).fetchone()
-            if row and re.fullmatch(r"[^:]+:[0-9]+:[0-9a-f]{32}", row[0]):
-                return _lines(comment.edit)
-        return comment.lines
+            if row and (match := re.fullmatch(r"([^:]+):[0-9]+:([0-9a-f]{32}|withdrawn)", row[0])):
+                return ([] if match[2] == "withdrawn" else _lines(comment.edit)), match[1]
+        return comment.lines, None
 
-    lines = rec.prepare("decisions", source_lines) if comment.edit is not None else comment.lines
-    if not lines:
+    source = rec.prepare("decisions", source_lines) if comment.edit is not None else (comment.lines, None)
+    if source is None:
+        return
+    lines, remote = source
+    if not lines and not remote:
         return
 
     def subject_at_write() -> str:
@@ -181,6 +188,13 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
         return
 
     def write() -> None:
+        if remote:
+            # The thread keeps the audit notes. Project only the current remote text,
+            # including when an edit removes every marker or the comment was deleted.
+            conn.execute("DELETE FROM decisions WHERE task_id=? AND comment_id IN ("
+                         "SELECT local_id FROM linear_in_comments WHERE task_id=? AND external=1 AND local_id < ? "
+                         "AND (comment_id=? OR instr(comment_id, ? || ':')=1))",
+                         (task_id, task_id, comment_id, remote, remote))
         for kind, subject, value, reason in lines:
             citation = _DISCORD.search(reason)
             conn.execute("INSERT INTO decisions (task_id, kind, subject, value, reason, by_actor, proof, source_msg, "

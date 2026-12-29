@@ -47,6 +47,10 @@ def test_only_prose_at_line_start(conn):
     (f"- Example:\n  ```\n  sample\n```\n{CAP}\n```", 0),
     (f"> ```text\n> example\n> ```\n\n{CAP}", 1),
     (f"Edited in Linear: {CAP}", 0),
+    (f"Intro\nchanges requested (review): ```\n{CAP}\n```", 0),
+    (f"Intro\nchanges requested (review): ~~~\nchanges requested (review): ~~~\n{CAP}\n~~~\n{CAP}", 1),
+    (f"{CAP} — approved for this round", 1),
+    (f"{CAP}s", 0),
     (f"```text\nexample\n  ```\n{CAP}", 1),
     (f"   ~~~~\n  ~~~\n{CAP}\n ~~~~~\n{CAP}", 1),
     (f"changes requested (operator send-back, apollo: retry (CI)): ```text\n{CAP}\n```", 0),
@@ -153,6 +157,28 @@ def test_linear_edit(tmp_path, monkeypatch, all_assignees_spawnable):
     assert board.sync()["exit"] == 0
     assert board.notes()[-1][1] == "Edited in Linear: " + CAP
     assert board.rows("SELECT kind, value FROM decisions") == [("round_cap", "lifted")]
+
+
+@pytest.mark.parametrize("delete", [False, True])
+def test_linear_removal(tmp_path, monkeypatch, all_assignees_spawnable, delete):
+    from tests.hermes_cli.test_kanban_linear_person_edits import Board, CID
+
+    board = Board(tmp_path, monkeypatch)
+    with (kb.kanban_home() / "config.yaml").open("a") as config:
+        config.write("\nrecords:\n  decisions: shadow\n")
+    board.fake.person_comment(board.iid, CID, CAP)
+    assert board.sync()["exit"] == 0
+    board.fake.person_comment(board.iid, "8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4", CAP)
+    assert board.sync()["exit"] == 0
+    other = board.rows("SELECT MAX(comment_id) FROM decisions")[0][0]
+    board.fake.person_comment_edit(CID, CAP + "\nungraded-run: job")
+    assert board.sync()["exit"] == 0
+    if delete:
+        board.fake.person_comment_delete(CID)
+    else:
+        board.fake.person_comment_edit(CID, "pending")
+    assert board.sync()["exit"] == 0
+    assert board.rows("SELECT comment_id FROM decisions") == [(other,)]
 
 
 def test_linear_rebuild(home, monkeypatch):
