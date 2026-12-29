@@ -412,7 +412,14 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if kind == 'blocked' and data.get('auto'):
             _, kind, data, _, _ = _current(conn, task_id, None)
         specs = _specs(kind, data, row[1], at)
-        close_waits(conn, task_id, scope='park', state='withdrawn')
+        carried = set(data.get('carried_wait_ids', ())) if kind == 'schedule_wake_set' else set()
+        if carried:
+            parked = open_waits(conn, task_id, scope='park')
+            retained = {(w.kind, w.target, w.due_at) for w in parked if w.id in carried}
+            specs = [spec for spec in specs if spec not in retained]
+            close_waits(conn, task_id, state='withdrawn', ids=[w.id for w in parked if w.id not in carried])
+        else:
+            close_waits(conn, task_id, scope='park', state='withdrawn')
         _open(conn, task_id, specs, data, event_id, run_id, 'declared' if data.get('waits') else 'event')
 
 
@@ -458,9 +465,13 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     settled = set()
     for wid, name, origin, opened, state, target, due, writer, closer, release_by, opener in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
+        # A reschedule changes the deadline, not the origin of retained predicates.
+        carried = kind == 'schedule_wake_set' and wid in data.get('carried_wait_ids', ())
+        if carried:
+            stale = False
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
-            if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
+            if closer != 'wait_reconcile' and not stale and (carried or origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
                 if closer == 'pr_gate' and state == 'satisfied':
                     settled.add((name, target, due))

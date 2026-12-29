@@ -5804,6 +5804,19 @@ def needs_input_page_candidates(
             channel = target[0] if target else None
         else:
             channel = origin_discord_channel(row["body"])
+            if sid and not _origin_line(row["body"]):
+                # Typed creates keep the body verbatim. Use the birth channel only
+                # while the card still belongs to that session, never pager ambient state.
+                from hermes_cli import record_switch
+                if record_switch.mode('attrs') == 'on' or record_switch.mode('placement') == 'on':
+                    birth = conn.execute(
+                        "SELECT payload FROM task_events WHERE task_id=? AND kind='created' ORDER BY id LIMIT 1",
+                        (row["id"],),
+                    ).fetchone()
+                    if birth:
+                        data = _json_dict(birth[0])
+                        if data.get('origin_session') == sid:
+                            channel = data.get('origin_channel')
         if priority < int(min_priority) and channel is None:
             continue
         if not needs_input_page_enabled(conn, row["id"]):
@@ -7396,6 +7409,9 @@ def create_task(
                         "model_override": model_override,
                         "provider_override": provider_override,
                         "minted_by": _minted_by(create_origin),
+                        **({"origin_channel": origin_discord_channel(
+                            inherited_origin or format_origin_line(session_id, created_by=created_by)),
+                            "origin_session": session_id} if typed_attrs else {}),
                         **({"brain": brain} if brain else {}),
                         "boomerang_wake": bool(boomerang_wake),
                         "boomerang_wake_source": boomerang_source,
@@ -19513,6 +19529,7 @@ def set_schedule_wake(
             for w in _kwaits.open_waits(conn, task_id, scope='park'):
                 if w.source == 'declared' and w.kind != 'time':
                     declared.setdefault('waits', []).append((w.kind, w.target))
+                    declared.setdefault('carried_wait_ids', []).append(w.id)
         _append_event(
             conn, task_id, "schedule_wake_set",
             {"actor": actor, "reason": reason, "wake_at": int(wake_at), **declared},

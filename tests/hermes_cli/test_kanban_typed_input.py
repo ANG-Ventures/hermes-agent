@@ -259,3 +259,27 @@ def test_parent_rows(board):
     parent = kb.create_task(c, title="parent", typed_attrs=kb.card_flags({"requires": "docker"}))
     child = kb.create_task(c, title="child", parents=[parent])
     assert "docker" in [a.value for a in attrs.read_attrs(c, child, "requires")]
+
+
+def test_reschedule_identity(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="reschedule")
+    at = int(time.time()) + 3600
+    cli("schedule", tid, "--at", str(at))
+    wid = cli("waits", "open", tid, "ruling:q", "--on", "apollo").strip()
+    cli("schedule", tid, "--at", str(at + 60))
+    assert [(str(w.id), w.on_actor) for w in waits.open_waits(c, tid) if w.kind == 'ruling'] == [(wid, 'apollo')]
+    waits.reconcile(c, [tid])
+    assert [(str(w.id), w.on_actor) for w in waits.open_waits(c, tid) if w.kind == 'ruling'] == [(wid, 'apollo')]
+    cli("waits", "close", wid, "--reason", "answered")
+    waits.reconcile(c, [tid])
+    assert not waits.open_waits(c, tid)
+
+
+def test_discord_page(board, monkeypatch):
+    _, c = board
+    monkeypatch.setattr(kb, "format_origin_line", lambda *a, **k: "origin: discord (123456789012345678) · session test")
+    for title, fields in [("ordinary", {}), ("typed", {"requires": "docker"})]:
+        tid = kb.create_task(c, title=title, session_id="test", typed_attrs=kb.card_flags(fields))
+        assert kb.block_task(c, tid, kind="needs_input", reason="question")
+        assert tid in [item["task_id"] for item in kb.needs_input_page_candidates(c, min_priority=1)]
