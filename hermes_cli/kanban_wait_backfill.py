@@ -24,7 +24,7 @@ def main(argv=None):
         for card in cards:
             print(card)
         label = 'repaired' if args.apply else 'need repair'
-        print(f'{len(cards)} parked cards {label}')
+        print(f'{len(cards)} cards {label}')
         return int(args.check and bool(cards))
 
 

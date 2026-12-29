@@ -21,6 +21,7 @@ from gateway.delivery import prime_revived_egress
 from gateway.run_loop_acceptance import LOOP_TICK_METADATA, claim_of_identity, loop_tick_id
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_busy import chat_queue_in_process
+from gateway.session_identity import replace_source
 from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -1013,8 +1014,8 @@ class GatewayGoalsMixin:
     def _loop_route_source(self, route: dict, profile: Optional[str]) -> tuple[Any, Optional[str]]:
         """``(source, session_key)`` a gateway-owned loop's route resolves to (source None: unroutable)."""
         fields = {"platform": route.get("platform", ""), "chat_id": route.get("chat_id", ""),
-                  **{k: route.get(k, "") for k in ("chat_type", "thread_id", "user_id", "user_name")}}
-        source = self._build_process_event_source({"session_key": "", **fields})
+                  **{k: route.get(k, "") for k in ("chat_type", "thread_id", "user_id", "user_name", "scope_id")}}
+        source = self._build_process_event_source({"session_key": "", "key_probe": True, **fields})
         if source is None:
             return None, None
         if profile and not getattr(source, "profile", None):
@@ -1026,6 +1027,9 @@ class GatewayGoalsMixin:
             # The chat's persisted origin when the route has one, re-pinned by ``_restored_source``
             # like every other revival path, rather than the route snapshot alone.
             source = self._build_process_event_source({"session_key": session_key, **fields}) or source
+            if fields["scope_id"] and not source.scope_id:
+                # An origin saved without its scope is never replaced by later messages; the route has it.
+                source = replace_source(source, scope_id=fields["scope_id"])
         return source, session_key
 
     def _orphaned_loop_source(self, sid: str, profile: Optional[str]) -> tuple[Any, Optional[str]]:
