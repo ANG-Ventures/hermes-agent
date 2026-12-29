@@ -22,6 +22,8 @@ import time
 import uuid
 from typing import Any, Iterable, Optional
 
+from gateway.wake_kind import DIGEST
+
 logger = logging.getLogger(__name__)
 
 FINAL_STATUSES = frozenset({"done", "archived"})
@@ -454,7 +456,8 @@ def filter_event(event: Any, *, now: Optional[float] = None, stage: str = "deque
             # Prism b2bc0ac2d618: a dropped boomerang turn is the only full copy of the child's read (the card
             # comments carry the capped summary). Kept here, not on the card (child text stays out of comments).
             **({"dropped_text": card.get("text")} if drop and card.get("delegation_id") else {}),
-            **({"merged": True} if merged else {})})
+            # A digest's text never equals its cards' text (gateway.wake_digest): that is no merged message.
+            **({"digest": True} if getattr(event, "wake_kind", None) == DIGEST else {"merged": True} if merged else {})})
     return not merged and not live
 
 
