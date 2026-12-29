@@ -97,7 +97,7 @@ def test_a_fast_write_logs_nothing(board, caplog):
 
 def _detail(caplog):
     [message] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("kanban.db slow write")]
-    return dict(re.findall(r"(\w+)=('[^']*'|\S+)", message))
+    return dict(re.findall(r"(\w+)=('[^']*'|\"[^\"]*\"|\S+)", message))
 
 
 def test_a_hold_says_which_board_and_where_the_time_went(board, caplog):
@@ -108,6 +108,19 @@ def test_a_hold_says_which_board_and_where_the_time_went(board, caplog):
     found = _detail(caplog)
     assert found["board"] == "default" and float(found["code_s"]) >= 1.1 > float(found["statements_s"])
     assert found["after"] == "'UPDATE tasks SET priority = 1'" and float(found["longest_pause_s"]) >= 1.1
+
+
+def test_a_hold_names_its_longest_statement_and_the_cpu_it_got(board, caplog):
+    conn, _ = board
+    conn.create_function("wait", 1, lambda s: threading.Event().wait(s))      # health: allow HX013 -- how long the statement takes is the behaviour under test
+    with kbc.write_txn(conn):
+        conn.execute("SELECT wait(0.1)")
+        conn.execute("SELECT wait(1.1), 'the slow one'")
+        conn.execute("SELECT 1")
+    found = _detail(caplog)
+    assert "wait(1.1)" in found["sql"] and 1100 <= int(found["longest_statement_ms"]) <= float(found["hold_s"]) * 1000 + 50
+    assert int(found["statements_n"]) >= 3
+    assert float(found["cpu_s"]) < 1        # it waited, it did not compute
 
 
 def test_a_slow_journal_append_is_named(board, caplog, monkeypatch):

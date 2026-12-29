@@ -34,6 +34,7 @@ ALLOWED = {
     "bind_route_entry": "remembers the key of the bound route, so a credential refresh keeps it",
     "try_activate_fallback": "remembers the key of the bound route, so a credential refresh keeps it",
     "_refresh_explicit_route_key": "re-reads a rotated key_env for the endpoint already in use",
+    "answered_402_this_turn": "compares the key with the refused route's; nothing is sent",
     "check_entry_live": "redacts the key from the printed verdict",
 }
 

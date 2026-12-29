@@ -11,6 +11,7 @@ from typing import Any, Dict, Literal, Optional
 
 from agent.lane_facts import lane_of
 from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata, strip_codex_context_variant_suffix
+from agent.proxy_bypass import is_loopback_host
 from agent.reasoning_effort import GPT62_MODEL_IDS
 from utils import base_url_host_matches, base_url_hostname, base_url_origin
 
@@ -158,40 +159,39 @@ def is_notional_xai_provider(provider_name: Optional[str]) -> bool:
 
 
 # A delegated subagent dispatched at an explicit ``delegation.base_url`` records
-# its provider as the custom-provider POOL KEY (``custom:<name>``) when the
-# endpoint is a REGISTERED ``custom_providers`` entry — see
-# ``_resolve_delegation_credentials`` in tools/delegate_tool.py. ``<name>`` IS
-# the registry name of the backend the lane fronts, so a lane registered against
-# a notional relay (e.g. ``custom:claude-apr``, ``custom:claude-apx-7``) is the
-# same notional backend wearing a lane label. Without this, those turns hit the
-# ``{"custom", "local"}`` branch below and price as billing_mode="unknown" —
-# exactly the Week-30 audit gap (14 Opus turns, $166.70 notional, unpriced).
-#
-# DRY: this resolves the lane name and re-asks the EXISTING predicates. It does
-# NOT re-list any provider, so a new notional lane (a new -apx-N, a new bridge)
-# is covered automatically the moment its predicate covers the bare name.
-# A lane that does NOT resolve notional (custom:together.ai, custom:my-local)
-# is left untouched and keeps its current unknown/custom routing.
-def _resolve_notional_custom_lane(provider_name: str) -> Optional[str]:
+# its provider as ``custom:<name>`` when the endpoint is a registered entry (see
+# ``_resolve_delegation_credentials``), and ``<name>`` is the backend it fronts.
+# Unresolved, a ``custom:claude-apr`` turn was unpriced (Week-30 audit: 14 Opus
+# turns, $166.70 notional). The predicates decide, so a new lane needs no entry here.
+def _resolve_notional_custom_lane(provider_name: str, base_url: Optional[str] = None) -> Optional[str]:
     """Return the bare backend name for a notional ``custom:<name>`` lane.
 
-    ``None`` when the provider is not a custom lane, or when the lane's
-    registered name is not a known notional backend (leave it alone).
+    ``None`` when the provider is not a custom lane, when ``<name>`` is no known
+    notional backend, or when ``base_url`` is neither on this machine (a bridge we
+    run) nor the lane's own vendor: that endpoint bills its own tariff. No URL
+    recorded proves nothing against the name.
     """
-    if not provider_name.startswith("custom:"):
+    lane = provider_name.split(":", 1)[1].strip().lower() if provider_name.startswith("custom:") else ""
+    domains: tuple[str, ...] = ()  # a proxy lane (cpa) has no vendor of its own
+    if is_notional_anthropic_provider(lane):
+        domains = ("anthropic.com",)
+    elif is_notional_xai_provider(lane):
+        domains = ("x.ai",)
+    elif lane in NOTIONAL_OPENROUTER_PROVIDERS:
+        domains = ("chatgpt.com", "openai.com")
+    elif lane in NOTIONAL_MOONSHOT_PROVIDERS:
+        domains = ("kimi.com", "moonshot.ai", "moonshot.cn")
+    elif lane not in NOTIONAL_PROXY_PROVIDERS:
         return None
-    lane = provider_name.split(":", 1)[1].strip().lower()
-    if not lane:
-        return None
-    if (
-        is_notional_anthropic_provider(lane)
-        or is_notional_xai_provider(lane)
-        or lane in NOTIONAL_OPENROUTER_PROVIDERS
-        or lane in NOTIONAL_MOONSHOT_PROVIDERS
-        or lane in NOTIONAL_PROXY_PROVIDERS
-    ):
+    if not base_url or is_loopback_host(base_url_hostname(base_url)):
         return lane
-    return None
+    return lane if any(base_url_host_matches(base_url, domain) for domain in domains) else None
+
+
+def lane_name_on_foreign_host(name: str, base_url: Optional[str]) -> bool:
+    """A custom entry's key (bare or ``custom:<key>``) that is a notional lane's name, on a host that is not the lane's."""
+    lane = f"custom:{name.strip().lower().removeprefix('custom:')}"
+    return bool(_resolve_notional_custom_lane(lane)) and not _resolve_notional_custom_lane(lane, base_url)
 
 
 # Notional pricing for ChatGPT-subscription Codex providers (openai-codex).
@@ -2903,7 +2903,7 @@ def resolve_billing_route(
     # branch below applies to it unchanged. Purely an alias step — a lane that is
     # not notional (custom:together.ai, custom:my-local-server) is left as-is and
     # still falls through to the {"custom", "local"} branch at the bottom.
-    _notional_lane = _resolve_notional_custom_lane(provider_name)
+    _notional_lane = _resolve_notional_custom_lane(provider_name, url)
     if _notional_lane:
         provider_name = _notional_lane
 
@@ -3660,7 +3660,7 @@ def is_known_model(
     # A proxy-lane turn (cpa + aliases) re-routed to its vendor's snapshot lane
     # carries the PROXY's endpoint URL, not a catalog's: keep the snapshot check.
     _prov = (provider or "").strip().lower()
-    _via_proxy = (_resolve_notional_custom_lane(_prov) or _prov) in NOTIONAL_PROXY_PROVIDERS
+    _via_proxy = (_resolve_notional_custom_lane(_prov, base_url) or _prov) in NOTIONAL_PROXY_PROVIDERS
     if route.provider == "openrouter" or (route.base_url and not _via_proxy):
         return True
     # The registry row (config/model-meta.json) prices the id on the record path ahead of the

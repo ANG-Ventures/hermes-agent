@@ -47,7 +47,8 @@ from hermes_constants import (
 from utils import atomic_replace, fast_safe_load, file_cache_version, file_signature, mkstemp_beside
 from hermes_cli.config_set_scalars import _SCALAR_WORDS, _coerce_float, _coerce_int, _legacy_boolean_word, _quoted_bool
 from hermes_cli.config_issues import ConfigIssue, _issue
-from hermes_cli.config_env_refs import _env_ref_lookup, env_snapshot_current, one_override_scope_per_read, process_env_key
+from hermes_cli.config_env_refs import (
+    _env_ref_lookup, env_snapshot_current, one_override_scope_per_read, process_env_key, report_unset_ref)
 from hermes_cli.config_credential_values import (
     _check_non_ascii_credential, normalize_env_value_for_write, refuse_redacted_config_credentials)
 from hermes_cli.config_backend import (
@@ -1403,9 +1404,7 @@ def _env_expand_match(m: re.Match) -> str:
         # load_hermes_dotenv(); the env-ref snapshot re-expands once the environment changes
         # (#58514). A genuinely-missing var still warns once the .env has been loaded.
         if not _dotenv_pending():
-            logger.warning(
-                "Config ref %r: %s is not set (check ~/.hermes/.env); "
-                "keeping the literal placeholder", raw, name)
+            report_unset_ref(logger, raw, name)
     return raw
 
 
