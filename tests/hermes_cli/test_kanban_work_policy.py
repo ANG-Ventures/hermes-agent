@@ -36,6 +36,17 @@ def legacy_quote(conn, tid):
                  ("Why did this unit stop?\n" + card_body("deleg_x", "deleg_x:g0:1", Path("/h")), tid))
 
 
+def legacy_cut(conn):
+    """Ordinary cards that quote the record of their own key, but not whole: no unit runner can read them."""
+    whole = card_body("deleg_x", "nightly", Path("/h"))
+    cuts = {"t_cut_quote": whole[:whole.index("deleg_x")], "t_cut_end": whole[:-1],
+            "t_cut_home": whole[:whole.index(', "profile_home"')] + "}"}
+    for tid, line in cuts.items():
+        legacy_insert(conn, tid)
+        conn.execute("UPDATE tasks SET body=?, idempotency_key='nightly' WHERE id=?", (f"Why?\n{line}\nEnd", tid))
+    return dict.fromkeys(cuts)
+
+
 def kinds(board):
     with kb.connect_closing(board=board) as conn:
         return dict(conn.execute("SELECT id, card_kind FROM tasks").fetchall())
@@ -59,6 +70,7 @@ def test_archive_not_migrated(home, source, name, identity):
         conn.execute("DROP TRIGGER IF EXISTS trg_tasks_unit_insert")
         legacy_insert(conn, "t_plain")
         legacy_quote(conn, "t_quote")
+        cut = legacy_cut(conn)
         legacy_unit(conn, "t_unit")
     if not identity:
         as_before_identity(board)
@@ -73,7 +85,8 @@ def test_archive_not_migrated(home, source, name, identity):
         kb.board_dir(BOARD).rename(kb.board_dir("saved"))
     kb._INITIALIZED_PATHS.clear()
     kanban_transfer.import_board(archive, slug=name)
-    assert kinds(name) == {"t_plain": "card", "t_quote": "card", "t_unit": "delegation_unit"}
+    assert kinds(name) == {"t_plain": "card", "t_quote": "card", "t_unit": "delegation_unit",
+                           **dict.fromkeys(cut, "card")}
 
 
 def test_rename_before_upgrade_backfills_units_only(home):
@@ -84,11 +97,12 @@ def test_rename_before_upgrade_backfills_units_only(home):
     db = sqlite3.connect(kb.kanban_db_path(board="moved"))  # old code: no migration on open
     legacy_insert(db, "t_plain")
     legacy_quote(db, "t_quote")
+    cut = legacy_cut(db)
     db.commit()
     db.close()
     kb._INITIALIZED_PATHS.clear()
     kb.init_db(board="moved")
-    want = {"t_unit": "delegation_unit", "t_plain": None, "t_quote": None}
+    want = {"t_unit": "delegation_unit", "t_plain": None, "t_quote": None, **cut}
     assert kinds("moved") == want
     with kb.connect_closing(board="moved") as conn:  # old code goes on writing after the upgrade
         legacy_unit(conn, "t_unit2")

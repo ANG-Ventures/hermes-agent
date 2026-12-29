@@ -63,12 +63,18 @@ def creation_kind(conn: sqlite3.Connection, delegation_unit: bool, board: Option
 
 
 def unit_evidence(row: str = "") -> str:
-    """SQL, true for a row that delegate_task's launcher wrote: a line of the body starts with the JSON of
+    """SQL, true for a row that delegate_task's launcher wrote: one line of the body is the whole JSON record of
     ``tools.async_delegation_kanban.card_body`` (what the unit runner reads its record by) and names the
-    attempt that is the row's own idempotency key. A card that only quotes a unit's body has another key.
+    attempt that is the row's own idempotency key. A card that only quotes a unit's body has another key, and
+    a record cut short is no record. SQL, because older code runs it too, through the insert trigger.
     ``row``: a prefix, ``NEW.`` in a trigger."""
-    return (f"instr(char(10) || {row}body, char(10) || '{{\"attempt_id\": \"' || {row}idempotency_key || "
-            "'\", \"delegation_id\": \"') > 0")
+    start = (f"instr(char(10) || {row}body, char(10) || '{{\"attempt_id\": \"' || {row}idempotency_key || "
+             "'\", \"delegation_id\": \"')")
+    rest = f"substr({row}body, {start})"
+    line = f"substr({rest}, 1, instr({rest} || char(10), char(10)) - 1)"
+    return (f"CASE WHEN {start} > 0 AND json_valid({line}) THEN json_extract({line}, '$.attempt_id') = "
+            f"{row}idempotency_key AND json_extract({line}, '$.delegation_id') > '' "
+            f"AND ifnull(json_extract({line}, '$.profile_home'), '') > '' ELSE 0 END")
 
 
 @dataclass(frozen=True)
