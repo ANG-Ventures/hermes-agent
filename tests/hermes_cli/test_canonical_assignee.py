@@ -70,6 +70,10 @@ def test_unproven(board, caplog):
     rec.switch(home, actors='shadow')
     assert kb._ruled_since_block(c, tid)
     assert 'actors' in caplog.text and tid in caplog.text
+    c.execute('ALTER TABLE task_comments RENAME COLUMN actor_proof TO missing_proof')
+    assert kb._ruled_since_block(c, tid)
+    rec.switch(home, actors='on')
+    assert not kb._ruled_since_block(c, tid)
     rec.switch(home, actors='off')
     assert kb._ruled_since_block(c, tid)
 
@@ -84,5 +88,6 @@ def test_proof_cannot_expand_legacy_authority(board, author):
     assert kb.AUTOMATED_CREATOR_HUMAN_NAMES == {'', 'user', 'operator', 'apollo', 'aegis'}
     c.execute("UPDATE task_comments SET actor_id='agora' WHERE task_id=?", (tid,))
     assert not kb._ruled_since_block(c, tid)
+    c.execute("UPDATE task_comments SET actor_id='apollo' WHERE task_id=?", (tid,))
     (home / 'config/actors.json').unlink()
     assert not kb._ruled_since_block(c, tid)

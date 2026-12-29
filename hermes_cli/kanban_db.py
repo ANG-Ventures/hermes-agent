@@ -5719,6 +5719,7 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
 def _has_ruling(conn, task_id, n, *, typed):
     from .kanban_worker_policy import RULING_AUTHORS
 
+    registry = _actors.load(kanban_home() / "config" / "actors.json") if typed else None
     columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     for r in conn.execute(
         f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
@@ -5735,7 +5736,6 @@ def _has_ruling(conn, task_id, n, *, typed):
             return True
         # A missing registry may describe a claim via FALLBACK, but cannot
         # authorize it. Check the stamp still agrees with the author.
-        registry = _actors.load(kanban_home() / "config" / "actors.json")
         actor = registry.by_label.get(author.lower())
         if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
                 and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
@@ -9797,7 +9797,7 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
 
 
 def _task_actor_id(label):
-    return _actors.resolve(label).id or None if label else None
+    return _actors.resolve(label).id or None
 
 
 def _stamp_task_actors(conn, task_id, kind, profile):
