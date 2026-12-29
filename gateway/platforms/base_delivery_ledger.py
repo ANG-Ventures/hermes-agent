@@ -7,12 +7,20 @@ methods so a subclass (the local session adapter) can opt out of ledgering.
 """
 import asyncio
 import logging
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional
 
 from gateway.obligation_resend import chat_key, older_replies_first
 from hermes_cli.observability.shared_metrics_gateway import stop_reply_clock
 
 logger = logging.getLogger("gateway.platforms.base")
+USER_STOP = "stopped by the user"  # the cancel message of ``BasePlatformAdapter.cancel_session_processing``
+
+
+def reply_still_sending(adapter: Any, session_key: str) -> bool:
+    """True when a finished run's reply is still on its way: its session task lives, and is not the caller."""
+    sender = getattr(adapter, "_session_tasks", {}).get(session_key)
+    return sender is not None and not sender.done() and sender is not asyncio.current_task()
 
 
 async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_content: str,
@@ -27,7 +35,15 @@ async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_conten
     obligation_id = await adapter._record_delivery_obligation(
         event, session_key, text_content, delivery_adapter, is_ephemeral_response,
         routing_metadata=send_metadata)
-    result = await send(delivery_adapter, obligation_id, send_metadata)
+    try:
+        result = await send(delivery_adapter, obligation_id, send_metadata)
+    except asyncio.CancelledError as cut:
+        # /stop and /new: nothing is owed any more, or the next boot would send the reply the user stopped. Any
+        # other cancel leaves the row for that boot.
+        if obligation_id is not None and USER_STOP in cut.args:
+            await adapter._finalize_delivery_obligation(
+                obligation_id, SimpleNamespace(success=True), event, delivery_adapter)
+        raise
     if obligation_id is not None:
         await adapter._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
     return result, delivery_adapter
