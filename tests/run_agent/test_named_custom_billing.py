@@ -77,6 +77,7 @@ def _rows(home):
 
 
 SPARK = {"spark-ds41f": {"base_url": URL, "api_key": "k-spark-1234"}}
+OTHER_ADDRESS = {"another address": "http://10.0.0.9:8010/v1", "the address without /v1": URL.removesuffix("/v1")}
 
 
 @pytest.mark.parametrize("requested", ["spark-ds41f", "custom:spark-ds41f", "Spark DS"])
@@ -98,7 +99,7 @@ def test_a_named_entry_without_a_price_keeps_its_name_and_an_unknown_cost(home):
     assert turn == ("my-box", None, "my-box") and calls == ["my-box"]
 
 
-@pytest.mark.parametrize("case", ["bare block on the entry's URL", "alias URL", "another address", "openrouter", "openai"])
+@pytest.mark.parametrize("case", ["bare block on the entry's URL", "alias URL", *OTHER_ADDRESS, "openrouter", "openai"])
 def test_a_route_no_entry_name_proves_stays_custom(home, case):
     """The first two dial the entry's URL without naming it: a URL is never evidence."""
     if case == "bare block on the entry's URL":
@@ -107,9 +108,9 @@ def test_a_route_no_entry_name_proves_stays_custom(home, case):
     elif case == "alias URL":
         _configure(home, SPARK)
         agent = _agent("custom", explicit_base_url=URL)
-    elif case == "another address":
+    elif case in OTHER_ADDRESS:
         _configure(home, SPARK)
-        agent = _agent("spark-ds41f", explicit_base_url="http://10.0.0.9:8010/v1")
+        agent = _agent("spark-ds41f", explicit_base_url=OTHER_ADDRESS[case])
     else:
         _configure(home, {case: {"base_url": URL, "api_key": "k-spark-1234"}})
         agent = _agent(f"custom:{case}")
@@ -118,16 +119,18 @@ def test_a_route_no_entry_name_proves_stays_custom(home, case):
     assert turn == ("custom", None, "custom") and calls == ["custom"]
 
 
-def test_a_namespaced_model_keeps_the_price_its_endpoint_lists(home, monkeypatch):
-    """The endpoint's /models names ``acct/private-v7``; as bare ``custom`` the turn was priced from it."""
+@pytest.mark.parametrize("key", ["team-box", "commandcode-chat"])
+def test_a_namespaced_model_keeps_the_price_its_endpoint_lists(home, monkeypatch, key):
+    """The endpoint's /models names ``acct/private-v7``; as bare ``custom`` the turn was priced from it.
+    ``commandcode-chat`` is also an alias of a built-in, which never shadows an entry."""
     listed = {"acct/private-v7": {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}
     monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
-    _configure(home, {"team-box": {"base_url": URL, "api_key": "k-box-1234"}})
-    agent = _agent("team-box", model="acct/private-v7")
+    _configure(home, {key: {"base_url": URL, "api_key": "k-box-1234"}})
+    agent = _agent(f"custom:{key}", model="acct/private-v7")
     agent.run_conversation("hello")
     assert agent.session_estimated_cost_usd == pytest.approx(WANT)
     (turn,), calls = _rows(home)
-    assert turn == ("team-box", pytest.approx(WANT), "team-box") and calls == ["team-box"]
+    assert turn == (key, pytest.approx(WANT), key) and calls == [key]
 
 
 def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):

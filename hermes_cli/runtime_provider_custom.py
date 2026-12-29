@@ -478,9 +478,13 @@ def codex_model_provider_id(requested_provider: str) -> Optional[str]:
     return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1] or None
 
 
-def _dialled_address(url: Any) -> str:
-    """An entry's address without its ``/v1``: the runtime drops or adds that suffix to fit the API mode."""
-    return _route_key(url).removesuffix("/v1")
+def _dials_entry(requested: str, entry: dict[str, Any], base_url: Any) -> bool:
+    """True when ``base_url`` is the entry's own address. Only on an OpenCode route does the runtime drop or
+    add ``/v1`` to fit the API mode; anywhere else ``/tenant`` and ``/tenant/v1`` are two addresses."""
+    own, dialled = _route_key(_entry_url(entry)), _route_key(base_url)
+    if _opencode_family_for_custom(requested, dialled) is not None:
+        return own.removesuffix("/v1") == dialled.removesuffix("/v1")
+    return own == dialled
 
 
 def dispatched_entry_key(requested_provider: Any, base_url: Any) -> Optional[str]:
@@ -496,7 +500,7 @@ def dispatched_entry_key(requested_provider: Any, base_url: Any) -> Optional[str
         return None
     rp = _rp()
     entry = rp._get_named_custom_provider(requested, config=rp._FROZEN_RUNTIME_CONFIG.get(), resolve_credentials=False)
-    if not entry or _dialled_address(_entry_url(entry)) != _dialled_address(base_url):
+    if not entry or not _dials_entry(requested, entry, base_url):
         return None
     key = custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1]
     vendors = {*_SNAPSHOT_PROVIDER_ALIASES, *_GOOGLE_PROVIDER_NAMES, *_XAI_PROVIDER_NAMES}

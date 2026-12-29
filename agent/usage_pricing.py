@@ -2863,10 +2863,11 @@ def cache_stats_line(canonical_usage: Any, prompt_tokens: Any) -> Optional[str]:
 
 
 def _is_named_endpoint(provider_name: str) -> bool:
-    """A provider name no built-in has: the key of a configured custom entry. Reads no config."""
+    """A provider name that is no built-in's id: the key of a configured custom entry. A built-in's alias
+    (``solar``) counts as one, as at dispatch: only the id shadows an entry. Reads no config."""
     from hermes_cli.auth import PROVIDER_REGISTRY
 
-    return bool(provider_name) and provider_name not in PROVIDER_REGISTRY
+    return bool(provider_name) and getattr(PROVIDER_REGISTRY.get(provider_name), "id", None) != provider_name
 
 
 def resolve_billing_route(
