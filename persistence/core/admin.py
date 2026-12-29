@@ -15,7 +15,7 @@ from .errors import PermanentStoreError, PersistenceError, SessionFileRefused
 
 __all__ = [
     "BROWSE_RECONCILE_BUDGET_S", "BROWSE_RECONCILE_PURPOSE", "PHYSICAL_ADMIN", "WRITE_PROBE_SKIPPED", "AdminLockHandle", "AdminUnsupported", "HealthCheckUnavailable", "MoveProgress", "MoveSourceUnreadable", "ProfileRepairAdmin", "RepairGuard", "SESSION_ID_BLOCK",
-    "SessionFileFetch", "SessionFileMove", "SessionFileRecord", "SessionFileRelease", "SessionCopyDelta", "SessionCopyWhole", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
+    "SessionFileFetch", "SessionFileMove", "SessionFileRecord", "SessionFileRelease", "SessionCopyDelta", "SessionCopyWhole", "SessionFilesAside", "SessionCopyMarks", "SessionCopyReader", "SessionCopyWentBack", "SessionRecoveryError", "SessionRecoverySafetyError", "SessionRecoverySourceError",
     "StoreAdmin",
 ]
 
@@ -144,6 +144,14 @@ class SessionCopyWhole:
 
     sessions: tuple[str, ...]
     rows: int
+
+
+@dataclass(frozen=True, slots=True)
+class SessionFilesAside:
+    """What ``StoreAdmin.set_session_files_aside`` did: where each file it moved now is (``moved``), and for each session whose file is still at its place the session and why (``left``)."""
+
+    moved: tuple[Path, ...]
+    left: tuple[tuple[str, str], ...]
 
 
 # Puts the file of the session named first at the path named second, which is not there yet, and says whether it did: False when the session has no file at its place. ``StoreAdmin.make_whole`` calls it once for each session a copy names.
@@ -410,6 +418,18 @@ class StoreAdmin(Protocol):
 
     def make_whole(self, fetch: "SessionFileFetch | Path") -> SessionCopyWhole:
         """Fold into this file, a COPY of a store with no live store behind it in a folder of its own, every session it says is in a file of its own, so that it holds every message and names no file: what a backup, a snapshot or an import does with a copy before it keeps it or puts it into a home. The copy's own registry says which sessions (``sessions.file_state``), never a directory listing or a config file. ``fetch`` puts each named file beside the copy (``SessionFileFetch``); a folder (a home, a snapshot) stands for copying the file from its place under it with the backup API, which only reads it. Every named file is fetched before the first is folded, and what was fetched is taken away again. A copy that names none is only read, in one statement, and nothing is left beside it: one with no ``sessions.file_state`` column or no ``sessions`` table, and a file no schema can be read from. ``CopyNotWhole`` when the copy cannot be made whole, and then it must not be kept: ``session_id`` and ``reason`` say why, and ``retry`` that the home went on between the two copies (the file is not at its place, or is another heat's or an older one), so a fresh copy of the store may do. Once the registry column is seen, a registry that cannot be read is that error too (``registry``), never "names none"."""
+        ...
+
+    def sessions_named_in_files(self, *, live: bool = False) -> list[str]:
+        """The sessions this file says are in files of their own, in one statement on a read-only connection: what an import, a snapshot restore or the update guard asks a copy it is about to put into a home, and with ``live`` the store it is about to replace. Nothing is left beside a copy; beside a live store the ``-wal`` and ``-shm`` of the read stay, as any reader's do (another process may hold them by then). None for a file with no ``sessions.file_state`` column or no ``sessions`` table and for one no schema can be read from. ``CopyNotWhole`` (``registry``) for every other failure: a caller holding a COPY does not publish it; a caller asking the store it is about to replace takes the error for "names none"."""
+        ...
+
+    def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
+        """Move the file of each of ``session_ids`` from its place beside this store into ``sessions/.trash`` as ``*.replaced``, which nothing deletes on its own: what an import, a snapshot restore and the update guard do, after they replaced this store, with the files the store they replaced had named. The caller holds the home's maintenance reservation. No row changes, a session with no file at its place is passed over, and one whose file cannot be moved (it is in use, there is no trash) is left where it is and named with the reason."""
+        ...
+
+    def is_session_file(self) -> bool:
+        """Whether this file is a session's own file by the file's own word (it holds the record a heat writes, for the session it is named after), wherever it lies. A read."""
         ...
 
 

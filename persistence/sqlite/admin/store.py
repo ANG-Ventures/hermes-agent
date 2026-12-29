@@ -3,12 +3,14 @@ restore, and the path-targeted verify, recovery and ledger probes."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
-from persistence.core.admin import SessionCopyWhole, SessionFileFetch
+from persistence.core.admin import SessionCopyWhole, SessionFileFetch, SessionFilesAside
+from persistence.core.errors import SessionFileRefused
 
 from .._backend import translated
-from . import session_whole
+from . import session_move, session_whole
 from ._backup import BackupAdmin
 from ._doctor import DoctorAdmin
 from ._maintenance import MaintenanceAdmin
@@ -24,3 +26,21 @@ class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
         with translated():
             return session_whole.make_whole_file(
                 self.db_path, session_whole.fetch_from(fetch) if isinstance(fetch, Path) else fetch)
+
+    def sessions_named_in_files(self, *, live: bool = False) -> list[str]:
+        with translated():
+            return session_whole.named_in(self.db_path, live=live)
+
+    def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
+        moved, left = [], []
+        for session_id in session_ids:
+            try:
+                kept = session_move.set_aside(self.db_path.parent, session_id)
+            except (SessionFileRefused, OSError) as exc:
+                left.append((session_id, str(exc)))
+            else:
+                moved.extend(() if kept is None else (kept,))
+        return SessionFilesAside(tuple(moved), tuple(left))
+
+    def is_session_file(self) -> bool:
+        return session_move.record_of(self.db_path) is not None

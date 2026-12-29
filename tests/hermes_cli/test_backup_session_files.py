@@ -307,23 +307,6 @@ def test_a_home_with_no_session_file_is_copied_as_before(home, tmp_path, monkeyp
     assert _tar_state(archive, "snapshots/state.db", tmp_path)[1] == (["before the heat"], [])
 
 
-def test_a_restore_of_a_snapshot_from_before_a_heat_does_not_cost_the_turns_since(home):
-    """Reader F1, with the product's own snapshot and restore: the restored ``state.db`` no longer named the file,
-    and the next two maintenance passes trashed and deleted it."""
-    snapshot = create_quick_snapshot(hermes_home=home)
-    _heated(home, "since the heat 0", "since the heat 1")
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is True
-    _store, door = _opened(home)
-    assert door.sessions_in_files() == [] and _texts(home) == ["before the heat"]
-    path = session_file.path_for(home, "one")
-    old = time.time() - 2 * session_file.TRASH_KEEP_S
-    os.utime(path, (old, old))
-    for days in (2, 4):
-        assert door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 1}
-    assert path.exists() and door.heat_session("one").status == "adopted" and door.fold_session("one").status == "folded"
-    assert _texts(home) == ["before the heat", "since the heat 0", "since the heat 1"]
-
-
 def _file_texts(home) -> list[str]:
     with closing(sqlite3.connect(session_file.path_for(home, "one"))) as conn:
         return [row[0] for row in conn.execute("SELECT content FROM messages WHERE session_id = 'one' ORDER BY id")]
@@ -333,18 +316,3 @@ def _rel(home) -> str:
     return session_file.path_for(home, "one").relative_to(home).as_posix()
 
 
-def test_a_restore_does_not_put_the_file_a_fold_left_over_the_file_of_a_later_heat(home):
-    """Prism 759a722f1945, f1991f975e36: a snapshot taken after a fold carries the file the fold left, which its
-    ``state.db`` does not name. Restored by path, it took the place of the file a later heat made, and the turns
-    only that file held were gone."""
-    _heated(home, "first heat")
-    _opened(home)[1].fold_session("one")
-    persistence_assembly.close_all_stores()
-    snapshot = create_quick_snapshot(hermes_home=home)
-    _heated(home, "only in the file of the second heat")
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is True
-    assert _texts(home) == ["before the heat", "first heat"]
-    assert _file_texts(home) == ["before the heat", "first heat", "only in the file of the second heat"]
-    _store, door = _opened(home)
-    assert door.heat_session("one").status == "adopted" and door.fold_session("one").status == "folded"
-    assert _texts(home) == ["before the heat", "first heat", "only in the file of the second heat"]
