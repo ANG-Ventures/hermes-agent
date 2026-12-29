@@ -52,6 +52,7 @@ of cards an earlier sync had left with nothing to send (unless they ran out in a
 A copy that was enrolled before and rolled back is enrolled again: the fake first gets what the earlier enrolment left in
 Linear, made from the copy's id map (``linear_rehearse_earlier.py`` says what is made up). With ``reenrol_continues: true``
 every one of those issues has to follow its card; without it a card closed since fails the rehearsal, and is named.
+A copy that lacks something Linear holds (``could not be made``) fails at once: the fake would hold less than Linear does.
 ``--synthetic N`` needs no copy: it makes HOME, with 120 made-up active cards (``--cards M``: M of them), N comments on the first, a refused title
 on the second, a refused comment on the fourth, and 2,000 closed cards. Its board has ``comment_parts: true``, so the
 comments past the cap of an issue must be in Linear too, in further parts. ``--enrolled-before`` gives that board an
@@ -498,6 +499,13 @@ def step(board: str, what: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {board}: {what}", file=sys.stderr, flush=True)
 
 
+def not_confirmed(out: str) -> str:
+    """Why a sync has no confirmed checkpoint, in its own words (ids and codes, no card text); '' when it has one."""
+    if "checkpoint: confirmed" in out:
+        return ""
+    return next((line[12:312] for line in out.splitlines() if line.startswith("checkpoint: ")), "no checkpoint line")
+
+
 def said(text: str) -> str:
     """The verb's own refusal line (``kanban: ...``): ids, counts and codes, no card text."""
     return next((line[:300] for line in text.splitlines() if line.startswith("kanban: ")), "")
@@ -794,7 +802,9 @@ def quiet_sync_faults(rc: int, out: str, before: dict, after: dict) -> list:
                sorted({card for card, _ in refused.values()} - {card for _, card, _, _ in said_of})]
     if rc != (3 if refused else 0):
         faults.append(f"exit {rc}")
-    return faults + ["no confirmed checkpoint"] * ("checkpoint: confirmed" not in out)
+    if why := not_confirmed(out):
+        faults.append("no confirmed checkpoint" + f": {why}" * ("checkpoint: " in out))
+    return faults
 
 
 def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, every: float = 0,
@@ -859,6 +869,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         report["syncs"].append({
             "exit": rc, "seconds": time.perf_counter() - start, "fake_seconds": fake.seconds - busy,
             "requests": len(fake.http) - requests, "confirmed": "checkpoint: confirmed" in out, "paced": paced,
+            "not_confirmed": not_confirmed(out),
             "ended_by_claim": claims is not None and "checkpoint: pending: a send " in out,
             "quota_paused": quota,
             # a request the pacer held back was not sent: that outcome is known
@@ -1017,7 +1028,8 @@ def lines_of(r: dict) -> list:
         lines.append(f"sync {n}: exit={s['exit']} seconds={s['seconds']:.1f} (fake provider {s['fake_seconds']:.1f}) "
                      f"requests={s['requests']} checkpoint={checkpoint}"
                      + (" comments paced" if s["paced"] else "") + (" quota paused" if s["quota_paused"] else "")
-                     + (f" send_uncertain: {_ids(s['uncertain'])}" if s["uncertain"] else ""))
+                     + (f" send_uncertain: {_ids(s['uncertain'])}" if s["uncertain"] else "")
+                     + (f" ({s['not_confirmed']})" if s.get("not_confirmed") and not s["ended_by_claim"] else ""))
     if paused := [n for n, s in enumerate(r["syncs"], 1) if s["quota_paused"]]:
         lines.append(f"request quota: {len(paused)} sync(s) paused for it; "
                      + (f"drained in {paused[-1] + 1} syncs" if paused[-1] < len(r["syncs"]) else
@@ -1154,6 +1166,8 @@ def main(argv: list | None = None) -> int:
                 step(board, "what the earlier enrolment left in Linear")
                 try:
                     left[board] = earlier.seed(board, fake, home, Path(tmp).resolve(), verb, at_home)
+                    if gone := left[board]["not_made"]:   # what follows would rehearse against less than Linear holds
+                        raise earlier.NotRepeated(f"{len(gone)} record(s) of the earlier enrolment could not be made: {_ids(gone)}")
                 except earlier.NotRepeated as exc:
                     failed[board] = {"board": board, "syncs": [], "error": str(exc)}
                 # health: allow BLE001 -- the report names its type and place and fails; its message could quote a card

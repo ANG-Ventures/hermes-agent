@@ -73,7 +73,7 @@ def test_loads_with_no_qmd_key(monkeypatch, tmp_path, caplog):
     assert _qmd_records(caplog) == []
     assert not [a for a in vars(p) if "qmd" in a]
     _stub_client(p, [{"memory": "fact one"}])
-    assert _prefetch(p, "where did we decide the local dns split") == "## Mem0 Memory\n- fact one"
+    assert _prefetch(p, "where did we decide the local dns split") == "## Fleet Memory\n- fact one"
     reply = json.loads(p.handle_tool_call("memory_search", {"query": "local dns split"}))
     assert "docs" not in reply
 
@@ -91,7 +91,7 @@ def test_stale_qmd_keys_ignored_with_one_log_line(monkeypatch, tmp_path, caplog)
     # Ignored: no qmd state, no document leg, recall output unchanged.
     assert not [a for a in vars(p) if "qmd" in a]
     _stub_client(p, [{"memory": "fact one"}])
-    assert _prefetch(p, "where did we decide the local dns split") == "## Mem0 Memory\n- fact one"
+    assert _prefetch(p, "where did we decide the local dns split") == "## Fleet Memory\n- fact one"
     reply = json.loads(p.handle_tool_call("memory_search", {"query": "local dns split"}))
     assert "docs" not in reply
 
@@ -110,7 +110,7 @@ def test_gbrain_leg_still_runs_next_to_stale_qmd_key(monkeypatch, tmp_path):
     assert p._gbrain_prefetch_enabled and p._gbrain_search_enabled
     _stub_client(p, [{"memory": "fact one", "score": 0.9}])
     out = _prefetch(p, "where did we decide the local dns split")
-    assert out.startswith("## Mem0 Memory\n- fact one\n\n## Local Docs (gbrain)")
+    assert out.startswith("## Fleet Memory\n- fact one\n\n## Local Docs (gbrain)")
     assert "ai/dora-doorbell/dora-ai-doorbell" in out
     reply = json.loads(p.handle_tool_call("memory_search", {"query": "local dns split"}))
     assert reply["docs"][0]["docid"] == "gbrain:4214"

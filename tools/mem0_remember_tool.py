@@ -113,7 +113,7 @@ def mem0_remember_tool(fact: str, supersedes: str = "") -> str:
     try:
         provider = _get_provider()
     except Exception as e:
-        return tool_error(f"mem0 unavailable: {e}")
+        return tool_error(f"memory store unavailable: {e}")
     return json.dumps(provider.remember(fact.strip(), supersedes=(supersedes or "").strip()), ensure_ascii=False)
 
 
