@@ -1229,7 +1229,6 @@ platform:
     prompt:
       truncated_marker: "... [truncado]"
       clarify_title: "O Hermes precisa da sua resposta"
-      clarify_hint_buttons: "Escolha uma opção abaixo ou clique em ✏️ Outro para digitar uma resposta personalizada."
       clarify_hint_text: "Responda neste canal com a sua resposta."
       default_hint: " (padrão: {default})"
       update_title: "A atualização precisa da sua resposta"
@@ -1238,6 +1237,8 @@ platform:
       affirm: "Sim"
       negate: "Não"
       other: "✏️ Outro (digitar resposta)"
+      clarify_skip: "Pular"
+      clarify_skipped: "Pulada por {user}"
       clarify_already_answered: "Este prompt já foi respondido~"
       clarify_not_delivered: "A sua resposta não foi entregue. Toque novamente daqui a pouco."
       answered_by: "Respondido por {user}: {choice}"

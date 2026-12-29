@@ -1229,7 +1229,6 @@ platform:
     prompt:
       truncated_marker: "... [已截断]"
       clarify_title: "Hermes 需要你的输入"
-      clarify_hint_buttons: "从下方选择一项，或点击 ✏️ 其他 输入自定义回答。"
       clarify_hint_text: "请在此频道回复你的答案。"
       default_hint: " （默认：{default}）"
       update_title: "更新需要你的输入"
@@ -1238,6 +1237,8 @@ platform:
       affirm: "是"
       negate: "否"
       other: "✏️ 其他（输入回答）"
+      clarify_skip: "跳过"
+      clarify_skipped: "{user} 已跳过"
       clarify_already_answered: "这个提示已经回答过了~"
       clarify_not_delivered: "你的回答没有送达。请稍后再点一次。"
       answered_by: "{user} 已回答：{choice}"

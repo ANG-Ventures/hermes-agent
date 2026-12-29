@@ -1229,7 +1229,6 @@ platform:
     prompt:
       truncated_marker: "... [afgekap]"
       clarify_title: "Hermes het jou insette nodig"
-      clarify_hint_buttons: "Kies een hieronder, of klik ✏️ Ander om 'n eie antwoord te tik."
       clarify_hint_text: "Antwoord in hierdie kanaal met jou antwoord."
       default_hint: " (verstek: {default})"
       update_title: "Opdatering het jou insette nodig"
@@ -1238,6 +1237,8 @@ platform:
       affirm: "Ja"
       negate: "Nee"
       other: "✏️ Ander (tik antwoord)"
+      clarify_skip: "Slaan oor"
+      clarify_skipped: "Oorgeslaan deur {user}"
       clarify_already_answered: "Hierdie prompt is reeds beantwoord~"
       clarify_not_delivered: "Jou antwoord is nie afgelewer nie. Tik oor 'n oomblik weer."
       answered_by: "Beantwoord deur {user}: {choice}"

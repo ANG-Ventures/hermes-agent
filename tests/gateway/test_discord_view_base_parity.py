@@ -108,7 +108,7 @@ async def test_answered_view_is_released(monkeypatch, tmp_path, name, call):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("name", ["exec", "slash", "update", "clarify"])
+@pytest.mark.parametrize("name", ["exec", "slash", "update"])
 async def test_on_timeout_disables_and_greys_embed(name):
     view = _views()[name]
     embed = SimpleNamespace(color=None, set_footer=lambda *, text: setattr(embed, "footer", text))
@@ -124,6 +124,18 @@ async def test_on_timeout_disables_and_greys_embed(name):
     msg.edit.assert_awaited_once_with(embed=embed, view=None if name == "exec" else view)
     if name == "exec":
         assert view.is_finished()
+
+
+@pytest.mark.asyncio
+async def test_clarify_timeout_disables_and_says_so_in_the_text():
+    """The clarify card has no embed to stamp."""
+    view = _views()["clarify"]
+    view._message = SimpleNamespace(edit=AsyncMock())
+    await view.on_timeout()
+    assert view.resolved is True
+    assert all(child.disabled for child in view.children)
+    edit = view._message.edit.await_args.kwargs
+    assert edit["view"] is view and "expired" in edit["content"]
 
 
 @pytest.mark.asyncio

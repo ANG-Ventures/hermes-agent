@@ -1229,7 +1229,6 @@ platform:
     prompt:
       truncated_marker: "... [скорочено]"
       clarify_title: "Hermes потребує вашої відповіді"
-      clarify_hint_buttons: "Виберіть варіант нижче або натисніть ✏️ Інше, щоб ввести власну відповідь."
       clarify_hint_text: "Надішліть відповідь у цьому каналі."
       default_hint: " (за замовчуванням: {default})"
       update_title: "Оновлення потребує вашої відповіді"
@@ -1238,6 +1237,8 @@ platform:
       affirm: "Так"
       negate: "Ні"
       other: "✏️ Інше (ввести відповідь)"
+      clarify_skip: "Пропустити"
+      clarify_skipped: "Пропустив {user}"
       clarify_already_answered: "На цей запит вже відповіли~"
       clarify_not_delivered: "Вашу відповідь не доставлено. Натисніть ще раз трохи згодом."
       answered_by: "Відповів {user}: {choice}"

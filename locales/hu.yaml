@@ -1246,7 +1246,6 @@ platform:
     prompt:
       truncated_marker: "... [csonkolva]"
       clarify_title: "A Hermes a válaszodra vár"
-      clarify_hint_buttons: "Válassz lentről, vagy kattints az ✏️ Egyéb gombra saját válaszhoz."
       clarify_hint_text: "Válaszolj ebben a csatornában."
       default_hint: " (alapértelmezett: {default})"
       update_title: "A frissítés a válaszodra vár"
@@ -1255,6 +1254,8 @@ platform:
       affirm: "Igen"
       negate: "Nem"
       other: "✏️ Egyéb (válasz beírása)"
+      clarify_skip: "Kihagyás"
+      clarify_skipped: "{user} kihagyta"
       clarify_already_answered: "Erre a kérdésre már érkezett válasz~"
       clarify_not_delivered: "A válaszod nem lett kézbesítve. Koppints újra egy pillanat múlva."
       answered_by: "{user} válasza: {choice}"

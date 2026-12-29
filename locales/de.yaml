@@ -1229,7 +1229,6 @@ platform:
     prompt:
       truncated_marker: "... [gekürzt]"
       clarify_title: "Hermes benötigt Ihre Eingabe"
-      clarify_hint_buttons: "Wählen Sie unten eine Option oder klicken Sie auf ✏️ Sonstiges, um eine eigene Antwort einzugeben."
       clarify_hint_text: "Antworten Sie in diesem Kanal mit Ihrer Antwort."
       default_hint: " (Standard: {default})"
       update_title: "Update benötigt Ihre Eingabe"
@@ -1238,6 +1237,8 @@ platform:
       affirm: "Ja"
       negate: "Nein"
       other: "✏️ Sonstiges (Antwort eingeben)"
+      clarify_skip: "Überspringen"
+      clarify_skipped: "Übersprungen von {user}"
       clarify_already_answered: "Diese Abfrage wurde bereits beantwortet~"
       clarify_not_delivered: "Deine Antwort wurde nicht zugestellt. Tippe gleich noch einmal."
       answered_by: "Beantwortet von {user}: {choice}"

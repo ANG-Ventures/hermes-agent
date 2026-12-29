@@ -1276,7 +1276,6 @@ platform:
     prompt:
       truncated_marker: "... [truncated]"
       clarify_title: "Hermes needs your input"
-      clarify_hint_buttons: "Pick one below, or click ✏️ Other to type a custom answer."
       clarify_hint_text: "Reply in this channel with your answer."
       default_hint: " (default: {default})"
       update_title: "Update Needs Your Input"
@@ -1285,6 +1284,8 @@ platform:
       affirm: "Yes"
       negate: "No"
       other: "✏️ Other (type answer)"
+      clarify_skip: "Skip"
+      clarify_skipped: "Skipped by {user}"
       clarify_already_answered: "This prompt has already been answered~"
       clarify_not_delivered: "Your answer was not delivered. Tap again in a moment."
       answered_by: "Answered by {user}: {choice}"

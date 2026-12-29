@@ -1229,7 +1229,6 @@ platform:
     prompt:
       truncated_marker: "... [troncato]"
       clarify_title: "Hermes ha bisogno del tuo contributo"
-      clarify_hint_buttons: "Scegli un'opzione qui sotto oppure clicca ✏️ Altro per digitare una risposta personalizzata."
       clarify_hint_text: "Rispondi in questo canale con la tua risposta."
       default_hint: " (predefinito: {default})"
       update_title: "L'aggiornamento richiede il tuo intervento"
@@ -1238,6 +1237,8 @@ platform:
       affirm: "Sì"
       negate: "No"
       other: "✏️ Altro (digita la risposta)"
+      clarify_skip: "Salta"
+      clarify_skipped: "Saltata da {user}"
       clarify_already_answered: "A questa richiesta è già stata data risposta~"
       clarify_not_delivered: "La tua risposta non è stata consegnata. Tocca di nuovo tra un momento."
       answered_by: "Risposta di {user}: {choice}"

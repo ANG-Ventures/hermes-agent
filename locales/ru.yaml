@@ -1229,7 +1229,6 @@ platform:
     prompt:
       truncated_marker: "... [обрезано]"
       clarify_title: "Hermes нужен ваш ответ"
-      clarify_hint_buttons: "Выберите вариант ниже или нажмите ✏️ Другое, чтобы ввести свой ответ."
       clarify_hint_text: "Ответьте в этом канале."
       default_hint: " (по умолчанию: {default})"
       update_title: "Обновлению нужен ваш ответ"
@@ -1238,6 +1237,8 @@ platform:
       affirm: "Да"
       negate: "Нет"
       other: "✏️ Другое (ввести ответ)"
+      clarify_skip: "Пропустить"
+      clarify_skipped: "Пропустил {user}"
       clarify_already_answered: "На этот вопрос уже ответили~"
       clarify_not_delivered: "Ваш ответ не доставлен. Нажмите ещё раз чуть позже."
       answered_by: "Ответил {user}: {choice}"
