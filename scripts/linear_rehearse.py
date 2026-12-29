@@ -27,8 +27,8 @@ most), and the report says how many that took. Each board starts with a full quo
 ``--write-every S`` changes the board while it syncs, one write every S seconds (comments, titles, statuses, assignees,
 new cards and links), until every card has the comments it will get. One more comment is written in each sync between its
 last send and its checkpoint, however fast the sync is. The checkpoint has to confirm all the same
-(``checkpoint_as_of: true``; a sync that paused for the quota may write none), and the rebuild from it has to name each
-card that had a change Linear did not have yet.
+(``checkpoint_as_of: true``; a sync that paused for the quota may write none, nor one that a claim sent beside), and the
+rebuild from it has to name each card that had a change Linear did not have yet.
 A last sync with no writes has to send everything but the refused texts and what waits behind a refused card.
 
 ``--claim-every S`` (with ``--write-every``) is the gateway beside those syncs: a claim every S seconds, from 4 threads in
@@ -741,6 +741,7 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         report["syncs"].append({
             "exit": rc, "seconds": time.perf_counter() - start, "fake_seconds": fake.seconds - busy,
             "requests": len(fake.http) - requests, "confirmed": "checkpoint: confirmed" in out, "paced": paced,
+            "ended_by_claim": claims is not None and "checkpoint: pending: a send " in out,
             "quota_paused": quota,
             "uncertain": sorted(re.findall(r"^pending (\S+): send_uncertain", out, re.M))})
         fake.skipped += 60
@@ -830,7 +831,9 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         report["checks"] |= {
             "every sync confirmed the checkpoint while the board was written": (
                 # a poll that the quota cut short certifies nothing; the last sync is no such one, or the readback check fails
-                not writers.failed and all(s["confirmed"] or s["quota_paused"] for s in report["syncs"])),
+                # a claim that sends while the board is read ends that checkpoint; the last sync runs without claims
+                not writers.failed and report["syncs"][-1]["confirmed"]
+                and all(s["confirmed"] or s["quota_paused"] or s["ended_by_claim"] for s in report["syncs"])),
             "the rebuild names each card with a change not in Linear": by_then <= named <= ever,
             "one quiet sync sends the rest": not quiet}
     if claims:
@@ -860,8 +863,9 @@ def lines_of(r: dict) -> list:
     """The board's report as text."""
     lines = [f"== {r['board']}"]
     for n, s in enumerate(r["syncs"], 1):
+        checkpoint = "confirmed" if s["confirmed"] else "ended by a claim" if s["ended_by_claim"] else "not confirmed"
         lines.append(f"sync {n}: exit={s['exit']} seconds={s['seconds']:.1f} (fake provider {s['fake_seconds']:.1f}) "
-                     f"requests={s['requests']} checkpoint={'confirmed' if s['confirmed'] else 'not confirmed'}"
+                     f"requests={s['requests']} checkpoint={checkpoint}"
                      + (" comments paced" if s["paced"] else "") + (" quota paused" if s["quota_paused"] else "")
                      + (f" send_uncertain: {_ids(s['uncertain'])}" if s["uncertain"] else ""))
     if paused := [n for n, s in enumerate(r["syncs"], 1) if s["quota_paused"]]:

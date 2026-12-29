@@ -5,7 +5,7 @@ import sys
 import time
 
 from hermes_cli import kanban_db as kb, kanban_linear_intake as kli, kanban_linear_out as lo, kanban_linear_quota as lq
-from hermes_cli.kanban_linear_checkpoint import TEXTS
+from hermes_cli.kanban_linear_checkpoint import AS_OF, TEXTS
 
 
 def utc(at: int) -> str:
@@ -38,15 +38,20 @@ def as_of_note(as_of) -> str:
             + (f" ({', '.join(names[:20])}{', ...' if len(names) > 20 else ''})" if names else ""))
 
 
-def ended_note(witness) -> str:
-    """For the checkpoint line, when another flush began to send while the board was read for it."""
-    return " (ended by a send since: pending until the next sync)" if witness["state"] == "pending" else ""
-
-
 def withheld_texts_note(texts) -> str:
     """`` withheld_texts=N (code=n, ...)`` for a checkpoint line; '' when Linear holds every text."""
     return (f" withheld_texts={len(texts['texts'])} ("
             + ", ".join(f"{code}={n}" for code, n in sorted(texts["codes"].items())) + ")") if texts else ""
+
+
+def published(witness, confirmed: str = "") -> str:
+    """The line for what ``publish`` returned. ``confirmed`` only when a rebuild can use it: a send or an unenrol while
+    the board was read left none (t_40ee483b), and then the only detail is what this sync withheld by design."""
+    texts = withheld_texts_note(witness.get(TEXTS))
+    if witness["state"] != "clean":
+        return f"checkpoint: pending: a send or an unenrol ended it while the board was read; the next sync writes it{texts}"
+    return confirmed or (f"checkpoint: confirmed generation={witness['generation']}{as_of_note(witness.get(AS_OF))}{texts}"
+                         "; projected records only")
 
 
 def secret_texts_note(decisions: dict) -> str:

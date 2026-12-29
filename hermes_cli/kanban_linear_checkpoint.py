@@ -1210,8 +1210,9 @@ def _publish_as_of(conn, board, settings, enrollment, tr, at):
     """:func:`publish` for a board with :data:`AS_OF`. It takes one snapshot between two flushes, under the board sync
     lock, and reads the whole board from it without that lock, the write lock or the witness lock: that takes seconds on a
     big board, and the claims wait for the sync lock (t_40ee483b). A flush that began to send since has ended the witness
-    (:func:`_end`), as it does one that is there already: this one is then returned as pending and not written. With no
-    ``at`` (no poll dates what Linear holds) nothing is certified and a clean witness stands."""
+    (:func:`_end`), as it does one that is there already: this one is then not written, and returned with the state of
+    the one that is there. A clean one that another publish wrote since stands, also when this read fails. With no ``at``
+    (no poll dates what Linear holds) nothing is certified and a clean witness stands."""
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
     from hermes_cli.kanban_linear_rebuild import unconfirmed
 
@@ -1233,7 +1234,7 @@ def _publish_as_of(conn, board, settings, enrollment, tr, at):
         except CheckpointError:
             with _lock(path):
                 last = read(path)
-                if last["state"] != "retired":   # unenrolled since: that stays
+                if last["serial"] == obj["serial"]:   # ended, unenrolled or published anew since: that stays
                     _end(path, last)
             raise
     finally:
@@ -1242,7 +1243,7 @@ def _publish_as_of(conn, board, settings, enrollment, tr, at):
     with _lock(path):
         last = read(path)
         if last["serial"] != obj["serial"]:
-            return {**new, "state": "pending"}
+            return last if last["state"] == "clean" else {**new, "state": last["state"]}
         return _changed(path, new, "clean")
 
 
@@ -1256,8 +1257,9 @@ def _certify(path, conn, tr, obj, excluded, refused):
 
 
 def publish(conn, board, settings, enrollment, tr, at=None):
-    """The clean witness, now or already published for this generation. ``at``: for :data:`AS_OF`, when the last
-    successful poll began, or a time before it."""
+    """The clean witness, now or already published for this generation; for :data:`AS_OF` one that is not ``clean`` was not
+    written (:func:`_publish_as_of`). ``at``: for :data:`AS_OF`, when the last successful poll began, or a time before
+    it."""
     from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 
     if settings.get(AS_OF):

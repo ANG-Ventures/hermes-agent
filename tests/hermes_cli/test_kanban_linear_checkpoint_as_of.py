@@ -403,7 +403,7 @@ def test_reenrolled_board_and_attribution_upgrade_still_certify(fake, tmp_path, 
     assert rebuilt["exit"] == 0 and "removed_pairs=1" in rebuilt["stdout"], rebuilt
 
 
-def _during_read(monkeypatch, act):
+def _during_read(monkeypatch, act, *flags):
     """A ``linear-sync`` with ``act`` once, while it reads the board for the checkpoint."""
     monkeypatch.setattr(lo, "FLUSH_BUDGET_SECONDS", 5.0)
     real = cp._certify_as_of
@@ -413,9 +413,7 @@ def _during_read(monkeypatch, act):
         act()
         return real(*args)
     monkeypatch.setattr(cp, "_certify_as_of", once)
-    step = cli("linear-sync")
-    assert "checkpoint: confirmed" in step["stdout"], step
-    return step
+    return cli("linear-sync", *flags)
 
 
 @pytest.mark.requires_wal   # without WAL a reader stops every writer, the claim's too
@@ -432,10 +430,10 @@ def test_a_claim_sends_while_the_board_is_read_for_the_checkpoint(fake, tmp_path
         _do(kb.add_comment, A, "lane-a", "written before the claim")
         claimed.append(cli("claim", A))
     step = _during_read(monkeypatch, claim)
-    assert claimed[0]["exit"] == 0, claimed
-    assert "pending until the next sync" in step["stdout"] and _witness()["state"] == "pending", step
+    assert claimed[0]["exit"] == step["exit"] == 0 and _witness()["state"] == "pending", (claimed, step)
+    assert "checkpoint: pending: a send " in step["stdout"] and "checkpoint: confirmed" not in step["stdout"], step
     done = cli("linear-sync")
-    assert done["exit"] == 0 and "pending until" not in done["stdout"] and _witness()["state"] == "clean", done
+    assert done["exit"] == 0 and "checkpoint: confirmed" in done["stdout"] and _witness()["state"] == "clean", done
     rebuilt, (a,), _ = _cold(tmp_path, monkeypatch, A)
     assert rebuilt["exit"] == 0 and [c["body"] for c in a["comments"]] == ["alpha comment", "written before the claim"]
 
@@ -444,8 +442,34 @@ def test_a_claim_sends_while_the_board_is_read_for_the_checkpoint(fake, tmp_path
 def test_a_claim_with_nothing_to_send_leaves_the_checkpoint_that_is_being_read(fake, tmp_path, monkeypatch):
     claimed = []
     step = _during_read(monkeypatch, lambda: claimed.append(cli("claim", A)))
-    assert claimed[0]["exit"] == 0 and "pending until" not in step["stdout"] and _witness()["state"] == "clean", (claimed, step)
+    assert claimed[0]["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], (claimed, step)
+    assert _witness()["state"] == "clean"
     assert _cold(tmp_path, monkeypatch)[0]["exit"] == 0
+
+
+@pytest.mark.requires_wal
+def test_an_attribution_upgrade_confirms_no_checkpoint_that_a_claim_ended(fake, monkeypatch):
+    def claim():
+        _do(kb.add_comment, A, "lane-a", "written before the claim")
+        assert cli("claim", A)["exit"] == 0
+    step = _during_read(monkeypatch, claim, "--attribution-upgrade")
+    assert "checkpoint: pending: a send " in step["stdout"] and "checkpoint: confirmed" not in step["stdout"], step
+    assert _witness()["state"] == "pending"
+
+
+@pytest.mark.requires_wal
+@pytest.mark.parametrize("fails", [True, False])
+def test_a_checkpoint_that_another_sync_wrote_during_the_read_stands(fake, monkeypatch, fails):
+    newer = []
+
+    def sync():
+        assert "checkpoint: confirmed" in cli("linear-sync")["stdout"]
+        newer.append(_witness())
+        if fails:
+            raise cp.CheckpointError("synthetic refusal")
+    step = _during_read(monkeypatch, sync)
+    assert ("checkpoint: unavailable: synthetic" if fails else "checkpoint: confirmed") in step["stdout"], step
+    assert _witness() == newer[0] and newer[0]["state"] == "clean"
 
 
 @pytest.mark.requires_wal

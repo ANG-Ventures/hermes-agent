@@ -5971,7 +5971,7 @@ def _linear_attribution_upgrade(conn, board: str, enr: dict, capture, tr, checkp
         print("checkpoint: pending: an attribution write is uncertain; re-run --attribution-upgrade")
     elif checkpoint_on:
         try:
-            print(f"checkpoint: confirmed{say.ended_note(checkpoint.publish(conn, board, enr, capture, tr, polled))}")
+            print(say.published(checkpoint.publish(conn, board, enr, capture, tr, polled), "checkpoint: confirmed"))
         except (checkpoint.CheckpointError, OSError, sqlite3.Error) as exc:
             counts["refused"] += 1
             print(f"checkpoint: pending: {exc}")
@@ -6112,9 +6112,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if checkpoint_on and (refused or polled is not None and (
             enr.get(checkpoint.AS_OF) or held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
         try:
-            witness = checkpoint.publish(conn, board, enr, capture, tr, polled)
-            print(f"checkpoint: confirmed generation={witness['generation']}{say.as_of_note(witness.get(checkpoint.AS_OF))}"
-                  f"{say.withheld_texts_note(witness.get(checkpoint.TEXTS))}{say.ended_note(witness)}; projected records only")
+            print(say.published(checkpoint.publish(conn, board, enr, capture, tr, polled)))
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     sys.stdout.write(history.report(conn, tr, enr, capture, dry_run=dry_run) + quota_lines)   # last: display only
