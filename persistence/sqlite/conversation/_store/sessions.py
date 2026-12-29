@@ -21,6 +21,7 @@ from persistence.sqlite._schema_ddl import (
     _RESET_CHILD_SQL, _RESET_END_REASONS, _legacy_reset_child_sql, _non_continuation_child_sql, _sql_json_extract,
 )
 from persistence.conversation.search import SenderScope
+from persistence.sqlite.conversation._store.activity_stamps import ActivityStamp, activity_stamps
 from persistence.sqlite.conversation._store.sql_common import (
     sender_scope_sql, _LISTABLE_CHILD_SQL, _RECOVERABLE_END_REASONS, _RECOVERABLE_END_REASONS_SQL, _SUBAGENT_CHILD_CLAUSE,
     _not_pinned_sql, _sql_preview_raw, QUEUED_PROMPT_METADATA_KEY, _sql_in_window, _sql_session_last_active,
@@ -672,25 +673,23 @@ def touch_session_activity(
     provenance: Optional[ActivityProvenance | str] = None,
 ) -> None:
     """Stamp durable mid-turn activity (observation-only; rate-limited by the caller) so surfaces see
-    activity before any message row lands. Never moves ``last_activity_at`` backwards.
+    activity before any message row lands. Never moves ``last_activity_at`` backwards. Returns at once when
+    another thread is writing stamps (it writes this one too); a refused write keeps its stamps for the next.
 
-    Called (rate-limited) from ``AIAgent._touch_activity`` so gateway/CLI surfaces and stall consumers
-    observe API/tool/compaction activity even when no new message row has been written yet (#72016 /
-    #72039).
+    Called from ``AIAgent._touch_activity`` for gateway/CLI surfaces and stall consumers (#72016 / #72039).
     """
     if not session_id:
         return
     when = float(ts if ts is not None else time.time())
-    holder._write_sql(
-        "UPDATE sessions SET last_activity_at = ?, "
-        "last_activity_description = ?, last_activity_provenance = ? "
-        "WHERE id = ? AND (last_activity_at IS NULL OR last_activity_at < ?)",
-        (
-            when, bound_activity_description(description),
-            normalize_activity_provenance(provenance).value, session_id, when,
-        ),
-        patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
-    )
+    stamps = activity_stamps(holder)
+    stamps.put(session_id, ActivityStamp(
+        when, bound_activity_description(description), normalize_activity_provenance(provenance).value))
+    while stamps.claim():
+        try:
+            holder._execute_write(stamps.write, patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
+            stamps.settle()
+        finally:
+            stamps.release()
 
 
 def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
@@ -706,6 +705,7 @@ def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
     """
     if not session_id:
         return
+    unwritten = activity_stamps(holder).discard(session_id)  # its write may commit after the read below
     try:
         row = holder._read_one(
             "SELECT last_activity_description, last_activity_provenance FROM sessions WHERE id = ?",
@@ -713,7 +713,7 @@ def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
         )
     except sqlite3.Error:
         row = None
-    if row is not None and not row[0] and (not row[1] or row[1] == ActivityProvenance.UNKNOWN.value):
+    if not unwritten and row is not None and not row[0] and (not row[1] or row[1] == ActivityProvenance.UNKNOWN.value):
         return
     holder._write_sql(
         "UPDATE sessions SET last_activity_description = ?, last_activity_provenance = ? WHERE id = ?",

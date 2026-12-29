@@ -409,6 +409,30 @@ def _prune(now):
     _holder()._execute_write(lambda conn: _prune_unlocked(conn, now))
 
 
+def test_recording_a_reply_at_the_row_cap_reads_no_ledger_rows_under_the_write_lock():
+    """t_eca3f175: every reply re-read the full table inside its transaction, and each row fetched hands the GIL
+    over: 0.1 s of work held the state.db write lock for 3 s on a busy gateway."""
+    now = time.time()
+    for i in range(OBLIGATION_MAX_ROWS):
+        _insert(f"de-{i:03d}", "delivered", created_at=now - 1000 + i)
+    conn, fetched = _holder()._conn, []
+    plain = conn.row_factory
+
+    def counting(cursor, row):
+        fetched.append(row)
+        return plain(cursor, row) if plain else row
+
+    conn.row_factory = counting
+    try:
+        _record("ob-new")
+    finally:
+        conn.row_factory = plain
+
+    assert len(fetched) < 25  # the table step's column list and one row of counts, never the 500 rows
+    assert _row("de-000") is None and _row("de-001") and _row("ob-new")
+    assert sum(_states().values()) == OBLIGATION_MAX_ROWS
+
+
 class TestUndeliveredBound:
     """t_c536210e: 328 abandoned + 80 failed rows (replies to deleted Discord channels) left room for
     only 92 delivered rows under the shared 500-row cap. Non-delivered rows get their own bound."""
