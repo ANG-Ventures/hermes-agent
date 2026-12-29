@@ -8,6 +8,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_identity, kanban_journal, kanban_ruling_citation, kanban_swarm, model_policy
 
 
@@ -263,3 +264,80 @@ def test_an_operator_token_replaced_while_the_write_waits_proves_nothing(conn, g
     with pytest.raises(model_policy.FlagshipAssigneeRefused):
         write(conn, card)
     assert written() == before
+
+
+@pytest.fixture
+def statements(conn):
+    """The statements that ran on ``conn``: ``locked()`` gives those between BEGIN IMMEDIATE and COMMIT."""
+    seen = []
+    conn.set_trace_callback(seen.append)
+
+    def locked():
+        inside, held = [], False
+        for sql in seen:
+            held = sql == "BEGIN IMMEDIATE" or (held and sql != "COMMIT")
+            inside += [sql] if held else []
+        return inside
+    yield SimpleNamespace(locked=locked, clear=seen.clear)
+    conn.set_trace_callback(None)
+
+
+def _waiting_child(conn):
+    parent, child = (kb.create_task(conn, title=t, assignee="alpha") for t in ("parent", "child"))
+    kb.link_tasks(conn, parent, child)
+    return parent, child
+
+
+def test_cards_that_stay_are_read_without_the_lock(conn, statements):
+    """In a busy gateway each statement waits for the GIL; 1,400 of them held the lock for 9 s (t_11adcb4c)."""
+    parent, child = _waiting_child(conn)
+    held = kb.create_task(conn, title="held", assignee="alpha", initial_status="blocked")
+    statements.clear()
+    assert kb.recompute_ready(conn) == 0
+    assert statements.locked() == []
+    conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (parent,))
+    statements.clear()
+    assert kb.recompute_ready(conn) == 1
+    assert kb.get_task(conn, child).status == "ready"
+    assert not any(held in sql for sql in statements.locked())      # only the card that moves is read again
+
+
+def test_a_card_whose_parent_reopens_while_its_promotion_waits_for_the_lock_stays(conn, monkeypatch):
+    parent, child = _waiting_child(conn)
+    conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (parent,))
+
+    def reopen():
+        with kbc.connect_closing() as other:
+            other.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (parent,))
+    _while_it_waits(monkeypatch, reopen)
+    assert kb.recompute_ready(conn) == 0
+    assert kb.get_task(conn, child).status == "todo"
+
+
+def test_a_subscription_with_nothing_new_is_asked_without_the_lock(conn, statements):
+    card = kb.create_task(conn, title="card", assignee="alpha")
+    sub = dict(task_id=card, platform="discord", chat_id="1")
+    kbn.add_notify_sub(conn, **sub)
+    statements.clear()
+    cursor, same, events = kbn.claim_unseen_events_for_sub(conn, **sub, kinds=["news"])
+    assert (cursor, events, statements.locked()) == (same, [], [])
+    kb._append_event(conn, card, "news")
+    old, new, events = kbn.claim_unseen_events_for_sub(conn, **sub, kinds=(kind for kind in ["news"]))
+    assert old == cursor < new and [e.kind for e in events] == ["news"]
+    assert statements.locked()
+    assert kbn.claim_unseen_events_for_sub(conn, **sub, kinds=["news"]) == (new, new, [])
+
+
+def test_two_claimants_that_both_saw_the_news_get_it_once(conn, monkeypatch):
+    card = kb.create_task(conn, title="card", assignee="alpha")
+    sub = dict(task_id=card, platform="discord", chat_id="1")
+    kbn.add_notify_sub(conn, **sub)
+    kb._append_event(conn, card, "news")
+    first = []
+
+    def other_gateway():
+        with kbc.connect_closing() as other:
+            first.extend(kbn.claim_unseen_events_for_sub(other, **sub, kinds=["news"])[2])
+    _while_it_waits(monkeypatch, other_gateway)
+    assert kbn.claim_unseen_events_for_sub(conn, **sub, kinds=["news"])[2] == []
+    assert [e.kind for e in first] == ["news"]

@@ -1,0 +1,226 @@
+"""D2 card declarations. Only the eleven names below belong to this projection.
+
+In particular, started_by may also have source=body. Never retire it here.
+"""
+from __future__ import annotations
+
+import re
+import sqlite3
+import time
+from dataclasses import dataclass
+from typing import Iterable, Optional
+
+from hermes_cli import kanban_records as records, record_switch
+
+NAMES = ("repo", "work_kind", "scope_path", "no_pr", "keep_alive", "publish_ok", "factory_fallback",
+         "capability_gap", "requires", "host", "reach")
+SOURCES = ("flag", "body", "inherited", "skill", "reroute", "operator", "backfill")
+STRENGTHS = ("hard", "soft")
+
+
+@dataclass(frozen=True)
+class Attr:
+    name: str
+    value: str
+    strength: str
+    source: str
+    reason: Optional[str]
+    set_by: Optional[str]
+    set_at: int
+
+
+@dataclass(frozen=True)
+class Requirements:
+    hard: tuple[str, ...]
+    soft: tuple[str, ...]
+    host: Optional[str]
+    reach: tuple[str, ...]
+    none_declared: bool
+
+
+class AttrRefused(ValueError):
+    """Unknown name, source or strength, or an empty value. Nothing was written."""
+
+
+_KINDS = {"code", "fix_round", "review", "measure", "operator", "host", "multi_repo", "research", "other"}
+_NO_PR = re.compile(r"^[ \t]*no[- _]pr(?:[ \t]*:[ \t]*(.*?))?[ \t\r]*$", re.I | re.M)
+_HOST = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
+def _reason(value):
+    return value
+
+
+_VALIDATORS = {
+    "repo": re.compile(r"[a-z0-9_-][a-z0-9_.-]*/[a-z0-9_.-]+").fullmatch,
+    "work_kind": _KINDS.__contains__,
+    "scope_path": lambda v: not v.startswith(("/", "~")) and ".." not in v.split("/"),
+    "no_pr": _reason, "keep_alive": _reason, "publish_ok": _reason,
+    "factory_fallback": _reason, "capability_gap": _reason,
+    "requires": re.compile(r"[a-z0-9][a-z0-9._-]*").fullmatch,
+    "host": _HOST.fullmatch, "reach": _HOST.fullmatch,
+}
+
+
+def _check(name: str, value: str) -> str:
+    if name not in NAMES or not isinstance(value, str):
+        raise AttrRefused(f"invalid card attribute {name!r}")
+    value = value.strip()
+    if name in ("repo", "host", "reach", "requires", "work_kind"):
+        value = value.lower()
+    if name == "work_kind":
+        value = value.replace("-", "_")
+    if not value or len(value.splitlines()) != 1 or "\0" in value or not _VALIDATORS[name](value):
+        raise AttrRefused(f"invalid value for {name}")
+    return value
+
+
+def _declarations(text, aliases, pin):
+    from hermes_cli import kanban_db as kb, kanban_worker_pool as pool, kanban_host_capabilities as caps
+    from hermes_cli import kanban_publish_line as publish, kanban_resources, kanban_studio_gap
+
+    # Preserve unresolved repo tokens and unknown capability words: the existing
+    # parsers deliberately return them to prevent a false subset match.
+    for repo in sorted(kb.body_repos(text)):
+        yield "repo", repo
+    paths, source = kb.card_declared_scope(text)
+    if source == "any":
+        yield "scope_path", "any"
+    elif source == "heading":
+        for path in paths:
+            yield "scope_path", path
+    for m in publish._KIND_LINE.finditer(text):
+        for token in m[1].split(","):
+            kind = token.strip().lower().replace("-", "_")
+            if kind in _KINDS:
+                yield "work_kind", kind
+    for m in kb._FACTORY_FALLBACK_RE.finditer(text):
+        if len(m[1].strip()) >= kb.FACTORY_FALLBACK_MIN_CHARS:
+            yield "factory_fallback", m[1].strip()
+    if m := publish._PUBLISH_OK.search(text):
+        yield "publish_ok", text[m.end():].partition("\n")[0].strip() or "publish-ok"
+    if m := _NO_PR.search(text):
+        yield "no_pr", (m[1] or "").strip() or "no-pr"
+    if m := kanban_studio_gap._GAP_LINE.search(text):
+        yield "capability_gap", m[1].strip()
+    if reason := kanban_resources.keep_alive_reason(text):
+        yield "keep_alive", reason
+    if pin:
+        yield "host", pin
+    for word in caps.declared_words(text):
+        yield "requires", word
+    for host in pool.declared_reach(text, aliases):
+        yield "reach", host
+
+
+def attrs_from_body(body: Optional[str], *, aliases: Iterable[str] = (),
+                    pin: Optional[str] = None) -> tuple[Attr, ...]:
+    """Pure; supply the pool vocabulary to filter reach exactly as placement does."""
+    from hermes_cli import kanban_worker_pool as pool
+
+    return tuple(Attr(k, v, "hard", "body", None, None, 0)
+                 for k, v in dict.fromkeys(_declarations(body or "", aliases, pin or pool.card_pin(body))))
+
+
+def board_attrs(body):
+    from hermes_cli import kanban_db as kb, kanban_worker_pool as pool
+
+    if not (pool.PIN_LINE_RE.search(body or "") or pool.REACH_LINE_RE.search(body or "")):
+        return attrs_from_body(body)
+    fleet = kb.kanban_home() / "fleet"
+    cfg = pool.read_pool(fleet, kanban_cfg=kb._board_home_kanban_cfg())
+    # No-plan placement still knows registry pins when pool validation fails.
+    hosts = cfg.hosts or pool.known_host_ids(fleet)
+    aliases = cfg.pin_aliases or pool.pin_aliases(fleet)
+    pin, ignored = pool.resolve_pin(body, hosts, aliases)
+    return attrs_from_body(body, aliases=(*cfg.reach_aliases, *cfg.hosts), pin=pin or ignored)
+
+
+def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Attr, ...]:
+    names = names or NAMES
+    if not set(names) <= set(NAMES):
+        raise AttrRefused("unknown card attribute")
+    with records._reading("task_attrs"):
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_attrs'").fetchone():
+            raise records.RecordsAbsent("no table task_attrs")
+        rows = conn.execute("SELECT name,value,strength,source,reason,set_by,set_at FROM task_attrs "
+                            f"WHERE task_id=? AND removed_at IS NULL AND name IN ({','.join('?' * len(names))}) "
+                            "ORDER BY id", (task_id, *names))
+        return tuple(Attr(*row) for row in rows)
+
+
+def requirements(conn: sqlite3.Connection, task_id: str) -> Requirements:
+    rows = read_attrs(conn, task_id, "requires", "host", "reach")
+    need = [a for a in rows if a.name == "requires" and a.value != "none"]
+    hosts = [a.value for a in rows if a.name == "host" and a.source != "body"] or [
+        a.value for a in rows if a.name == "host"]
+    return Requirements(
+        hard=tuple(a.value for a in need if a.strength == "hard"),
+        soft=tuple(a.value for a in need if a.strength == "soft"),
+        host=hosts[-1] if hosts else None,
+        reach=tuple(a.value for a in rows if a.name == "reach"),
+        none_declared=any(a.name == "requires" and a.value == "none" for a in rows))
+
+
+def set_attr(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,
+             strength: str = "hard", reason: Optional[str] = None) -> None:
+    value = _check(name, value)
+    if source not in SOURCES or strength not in STRENGTHS:
+        raise AttrRefused(f"unknown source {source!r} or strength {strength!r}")
+    # A fresh id, even for A -> B -> A in the same second. Keep history.
+    from hermes_cli import kanban_db as kb
+
+    with kb.write_txn(conn, allow_nested=True):
+        if source == "body" and any(row.value == value and row.source != "body"
+                                    for row in read_attrs(conn, task_id, name)):
+            return
+        remove_attr(conn, task_id, name, value)
+        _insert(conn, task_id, name, value, strength, source, reason)
+
+
+def _insert(conn, task_id, name, value, strength, source, reason):
+    conn.execute("INSERT INTO task_attrs(task_id,name,value,strength,source,reason,set_at) VALUES(?,?,?,?,?,?,?)",
+                 (task_id, name, value, strength, source, reason, int(time.time())))
+
+
+def remove_attr(conn: sqlite3.Connection, task_id: str, name: str, value: Optional[str] = None) -> int:
+    if name not in NAMES:
+        raise AttrRefused("unknown card attribute")
+    sql = "UPDATE task_attrs SET removed_at=? WHERE task_id=? AND name=? AND removed_at IS NULL"
+    args = (int(time.time()), task_id, name)
+    if value is not None:
+        sql += " AND value=?"
+        args += (_check(name, value),)
+    return conn.execute(sql, args).rowcount
+
+
+def projection(conn, task_id, body):
+    rows = read_attrs(conn, task_id)
+    owned = {(r.name, r.value) for r in rows if r.source != "body"}
+    actual = [(r.name, r.value, r.strength) for r in rows if r.source == "body"]
+    wanted = [(r.name, r.value, r.strength) for r in board_attrs(body) if (r.name, r.value) not in owned]
+    return actual, wanted
+
+
+def replace_body(conn, task_id, wanted):
+    conn.execute("UPDATE task_attrs SET removed_at=? WHERE task_id=? AND source='body' AND removed_at IS NULL "
+                 f"AND name IN ({','.join('?' * len(NAMES))})", (int(time.time()), task_id, *NAMES))
+    for name, value, strength in wanted:
+        _insert(conn, task_id, name, value, strength, "body", None)
+
+
+def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str]) -> None:
+    mode = record_switch.mode("attrs")
+    if mode == "off":
+        return
+    from hermes_cli import kanban_db as kb
+
+    try:
+        with kb.write_txn(conn, allow_nested=True):  # savepoint inside the body writer
+            actual, wanted = projection(conn, task_id, body)
+            if actual != wanted:
+                replace_body(conn, task_id, wanted)
+    except Exception as exc:
+        if mode == "on" or not conn.in_transaction:  # SQLite may have aborted the outer write
+            raise
+        records.failed("attrs", exc)
