@@ -3685,7 +3685,9 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
         return True
     if not fb_provider or not fb_model:
         return True
-    from agent.fallback_cooldown import _is_entitlement_rejected
+    from agent.fallback_cooldown import _is_entitlement_rejected, answered_402_this_turn
+    if answered_402_this_turn(agent, fb, fb_provider, fb_model):
+        return True
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
         logger.info("Fallback skip: %s/%s was rejected as unentitled for this account", fb_provider, fb_model)
         return True
@@ -3737,8 +3739,6 @@ def _update_fallback_context_compressor(agent) -> None:
     if getattr(agent, "_compression_feasibility_checked", False) is True:
         from agent.conversation_compression_feasibility import revalidate_compression_feasibility
         revalidate_compression_feasibility(agent)
-
-
 
 
 def _rescope_fallback_extra_body(agent, old_model: str, old_provider: str, old_base_url: str) -> None:
