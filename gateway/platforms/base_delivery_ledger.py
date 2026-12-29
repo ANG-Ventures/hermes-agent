@@ -7,15 +7,20 @@ methods so a subclass (the local session adapter) can opt out of ledgering.
 """
 import asyncio
 import logging
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional
 
+from gateway.obligation_resend import chat_key, older_replies_first
 from hermes_cli.observability.shared_metrics_gateway import stop_reply_clock
 
 logger = logging.getLogger("gateway.platforms.base")
+USER_STOP = "stopped by the user"  # the cancel message of ``BasePlatformAdapter.cancel_session_processing``
 
-# The cancel message of a /stop or /new that ends a reply's sender. Any other cancel (a restart, a replaced
-# adapter) leaves the reply owed.
-STOPPED = "stopped by the user"
+
+def reply_still_sending(adapter: Any, session_key: str) -> bool:
+    """True when a finished run's reply is still on its way: its session task lives, and is not the caller."""
+    sender = getattr(adapter, "_session_tasks", {}).get(session_key)
+    return sender is not None and not sender.done() and sender is not asyncio.current_task()
 
 
 async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_content: str,
@@ -33,23 +38,15 @@ async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_conten
     try:
         result = await send(delivery_adapter, obligation_id, send_metadata)
     except asyncio.CancelledError as cut:
-        if obligation_id is not None and STOPPED in cut.args:
-            await _withdraw(obligation_id)
+        # /stop and /new: nothing is owed any more, or the next boot would send the reply the user stopped. Any
+        # other cancel leaves the row for that boot.
+        if obligation_id is not None and USER_STOP in cut.args:
+            await adapter._finalize_delivery_obligation(
+                obligation_id, SimpleNamespace(success=True), event, delivery_adapter)
         raise
     if obligation_id is not None:
         await adapter._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
     return result, delivery_adapter
-
-
-async def _withdraw(obligation_id: str) -> None:
-    """The user stopped this reply while it was being sent: no later boot may send it. The row takes the settled
-    state (``delivered``: nothing is owed), since ``abandoned`` counts as a delivery fault (``report_failed_day``)."""
-    try:
-        from gateway.delivery_ledger import mark_delivered
-        await asyncio.to_thread(mark_delivered, obligation_id)
-        logger.info("obligation %s: stopped by the user while it was being sent, no longer owed", obligation_id)
-    except Exception:
-        logger.debug("delivery ledger update failed", exc_info=True)
 
 
 async def clear_turn_marker(adapter: Any, event: Any) -> None:
@@ -74,6 +71,10 @@ async def send_ledgered_final(adapter: Any, event: Any, session_key: str, text_c
                     len(text_content), event.source.chat_id)
         if obligation_id is not None:
             await clear_turn_marker(adapter, event)  # the ledger now owns the crash recovery
+            source = event.source
+            await older_replies_first(adapter.gateway_runner, chat_key(
+                source.platform, getattr(delivery_adapter, "_owner_profile", None), source.chat_id,
+                getattr(source, "thread_id", None)), obligation_id)
         result = await delivery_adapter._send_with_retry(
             chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)

@@ -101,6 +101,23 @@ class TestAllProfileSnapshots:
         )
         assert "sparks" in result and "work" not in result
 
+    def test_a_sibling_set_to_session_files_outside_a_lab_is_named_aloud(self, profiles, monkeypatch, caplog):
+        """The sixth reader of #2001, F3: such a profile got no pre-update snapshot (the open of the staged copy
+        of its store is refused) and the refusal was logged at DEBUG only. A default sibling is as before."""
+        import persistence_assembly
+
+        monkeypatch.delenv("HERMES_SESSION_FILES_LAB", raising=False)
+        for name in ("work", "sparks"):
+            with persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=profiles[name])) as store:
+                store.ready()
+        persistence_assembly.close_all_stores()
+        (profiles["work"] / "config.yaml").write_text("persistence: {provider: sqlite-sessions}\n", encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="hermes_cli.backup"):
+            result = backup.create_pre_update_snapshots_all_profiles(invoking_home=profiles["default"], keep=1)
+        assert set(result) == {"sparks"}
+        said = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(said) == 1 and "profile work " in said[0] and "HERMES_SESSION_FILES_LAB" in said[0]
+
 
 def _update(home, monkeypatch):
     from hermes_cli.update_cmd import _run_pre_update_backup

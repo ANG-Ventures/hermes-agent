@@ -270,6 +270,7 @@ async def test_a_command_ends_the_held_reply_before_the_next_turn(monkeypatch, d
     await _answered(chat, *(['one'] if held == 'two' else []), 'four')
     await async_wait_until(lambda: not chat.adapter._background_tasks, what='every sender to end')
     assert 'reply to ' + held not in chat.adapter.sent
+    assert set(_ledger_states()) == {'delivered'}, 'the next boot would send the reply the user stopped'
 
 
 @pytest.mark.asyncio
