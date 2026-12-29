@@ -9,7 +9,7 @@ import pytest
 
 
 @pytest.fixture
-def live_run(monkeypatch, tmp_path):
+def live_run(monkeypatch, tmp_path, kanban_worker):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -292,7 +292,7 @@ def test_handback_keeps_operator_comment_outside_the_first_context(live_run, sce
 
 @pytest.mark.parametrize("chatter", [31, 0])
 @pytest.mark.parametrize("verb", ["complete", "request_review"])
-def test_clipped_pre_claim_note_does_not_hold_a_rendered_post_claim_ask(monkeypatch, tmp_path, chatter, verb):
+def test_clipped_pre_claim_note_does_not_hold_a_rendered_post_claim_ask(monkeypatch, tmp_path, chatter, verb, kanban_worker):
     """#967 P2 449846845b0c: show clips the pre-claim operator note out behind dispatcher chatter;
     the post-claim ask it renders intact is credited, so the handback proceeds first time."""
     home = tmp_path / ".hermes"

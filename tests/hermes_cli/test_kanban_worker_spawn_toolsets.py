@@ -259,7 +259,7 @@ def test_worker_toolsets_come_from_the_assignee_profile_not_the_parent_config(tm
     assert json.loads(policy.kanban_json)["profile"] == "elias"
 
 
-def test_resolve_worker_cli_toolsets_uses_profile_home_not_parent_config(monkeypatch, tmp_path):
+def test_resolve_worker_cli_toolsets_uses_profile_home_not_parent_config(monkeypatch, tmp_path, worker_pid):
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "elias"
     profile.mkdir(parents=True)

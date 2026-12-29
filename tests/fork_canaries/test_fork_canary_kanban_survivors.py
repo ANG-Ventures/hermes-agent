@@ -30,7 +30,7 @@ def home(tmp_path, monkeypatch):
     root.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(root))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_OWNER_PID"):
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         monkeypatch.delenv(var, raising=False)
     kb.init_db()
     return root
@@ -45,7 +45,7 @@ def _cli(*argv) -> int:
 
 # Red if: _cmd_complete stops handling SupersededContentError as a refusal of THIS card: the operator gets a
 # bare "kanban: ..." error, not which card was not completed.
-def test_complete_refuses_a_superseder_that_lacks_the_prs_content(home, monkeypatch, capsys):
+def test_complete_refuses_a_superseder_that_lacks_the_prs_content(home, monkeypatch, capsys, kanban_worker):
     monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)  # the sha oracle is consulted only outside pytest
     monkeypatch.setattr(op, "_default_query", lambda: (lambda repo, n: {"state": "CLOSED"}))
     monkeypatch.setattr(op, "sha_on_default", lambda repo, sha: True)

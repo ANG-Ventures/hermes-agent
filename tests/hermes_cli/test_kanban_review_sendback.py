@@ -668,6 +668,7 @@ def test_cli_what_the_send_back_asked_for_reaches_the_event(
 @pytest.mark.parametrize("field", ["merge_main", "answer_ok"])
 @pytest.mark.parametrize("asked", [True, False])
 def test_tool_flag_reaches_the_event(
+    kanban_worker,
     board: Path, monkeypatch: pytest.MonkeyPatch, field, asked,
 ) -> None:
     """t_2c01c948: a reviewer run sending back through the tool can set either flag."""

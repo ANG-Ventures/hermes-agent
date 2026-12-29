@@ -1732,6 +1732,30 @@ def user_alias_table(cfg: Any, reserved: Any = ()) -> dict[str, tuple[str, Any]]
     return table
 
 
+def blank_key_aliases(cfg: Any, reserved: Any = ()) -> frozenset[str]:
+    """Names in the loaded (expanded) *cfg* whose alias ``api_key`` is blank only since expansion: the config as
+    written (user file and managed layer) has one. A row that says ``api_key: ""`` itself declares none. Each name
+    is judged by the row that won in *cfg*: as written, another row of that name can win."""
+    from hermes_cli.config_store import ConfigLayer, ConfigStore
+    from hermes_cli.managed_scope import apply_managed_overlay
+
+    def rows(config: Any, section: str) -> dict[Any, Any]:
+        model = config.get("model")
+        found = config.get(section) if section == "model_aliases" else isinstance(model, dict) and model.get("aliases")
+        return found if isinstance(found, dict) else {}
+
+    def blank(row: dict[str, Any]) -> bool:
+        return not str(row["api_key"] or "").strip()
+    suspects = {name: (section, next(key for key, value in rows(cfg, section).items() if value is row))
+                for name, (section, row) in user_alias_table(cfg, reserved).items()
+                if isinstance(row, dict) and "api_key" in row and blank(row)}
+    if not suspects:
+        return frozenset()
+    raw = apply_managed_overlay(ConfigStore.active().read(ConfigLayer.RAW, readonly=True), expand=False)
+    written = {name: rows(raw, section).get(key) for name, (section, key) in suspects.items()}
+    return frozenset(name for name, row in written.items() if isinstance(row, dict) and "api_key" in row and not blank(row))
+
+
 def named_alias_needs_custom_route(target: str, base_url: str, credential: dict[str, str]) -> bool:
     """Keep a matching named route: bare ``custom`` may itself name an unrelated entry."""
     from hermes_cli.config import read_user_config_raw

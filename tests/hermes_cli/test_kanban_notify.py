@@ -762,7 +762,7 @@ async def test_gateway_autosubscribe_roundtrips_user_id_alt_for_session_key(
     assert "open-id" not in replayed_key
 
 @pytest.mark.asyncio
-async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_path, monkeypatch):
+async def test_notifier_artifact_delivery_skips_missing_files(kanban_home, tmp_path, monkeypatch, kanban_worker):
     """Missing artifact paths are silently skipped — they may have been
     referenced by name only. The notifier must not crash and must still
     deliver any artifacts that do exist."""

@@ -20,7 +20,7 @@ def _reset_session_id_contextvar():
 
 
 @pytest.fixture
-def pool_worker(monkeypatch, tmp_path):
+def pool_worker(monkeypatch, tmp_path, kanban_worker):
     """A dispatcher-owned worker whose terminal runs on a pool host over ssh."""
     home = tmp_path / ".hermes"
     home.mkdir()

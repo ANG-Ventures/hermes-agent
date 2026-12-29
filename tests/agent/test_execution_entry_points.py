@@ -182,14 +182,14 @@ def _state(start: str, *, mark: str = "REPORT ", **card: str) -> str:
 
 
 @pytest.mark.parametrize("start", _UNSTAMPED)
-def test_a_process_given_a_card_without_an_owner_stamp_owns_it(clean, start):
-    assert _state(start, HERMES_KANBAN_TASK="t_1") == 'REPORT ["dispatched_worker", true, "t_1", null]'
+def test_a_process_given_a_card_without_an_owner_stamp_does_not_own_it(clean, start):
+    assert _state(start, HERMES_KANBAN_TASK="t_1") == 'REPORT ["nested", false, "t_1", null]'
 
 
 @pytest.mark.parametrize("start", [pytest.param(_ACP, id="hermes-acp"), pytest.param(_BATCH, id="batch-runner")])
 @pytest.mark.parametrize(("owner", "expected"), [
     (dc.KANBAN_OWNER_PID_PENDING, '["dispatched_worker", true, "t_1", 7]'),
-    ("", '["dispatched_worker", true, "t_1", 7]'), ("1", '["nested", false, "t_1", 7]')])
+    ("", '["nested", false, "t_1", 7]'), ("1", '["nested", false, "t_1", 7]')])
 def test_a_process_below_a_card_says_which(clean, start, owner, expected):
     """Started by a worker's shell (*owner* is another pid), or as the first process of a grant."""
     assert _state(start, **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == f"REPORT {expected}"
@@ -199,7 +199,7 @@ def test_a_process_below_a_card_says_which(clean, start, owner, expected):
     "spawn", *(pytest.param(how, marks=pytest.mark.platforms("posix")) for how in ("fork", "forkserver"))])
 @pytest.mark.parametrize("owner", [dc.KANBAN_OWNER_PID_PENDING, "1", ""])
 def test_the_processes_of_a_batch_run_are_below_the_card_and_never_own_it(clean, owner, method):
-    """The agents run in the pool. A grant with no owner stamp counts for whoever reads it: only the batch run may.
+    """The agents run in the pool. No pool process may claim the batch worker’s card.
     The last two are the predicates, which read the variables while ``records.executions`` is off, as it is here."""
     start = f"import multiprocessing; multiprocessing.set_start_method({method!r})\n{_BATCH}"
     assert _state(start, mark="POOL ", **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == \
@@ -536,7 +536,7 @@ def test_both_answers_agree_in_every_case(clean, caplog, task, owner, marker, pl
     assert "record_mismatch" not in caplog.text
 
 
-def test_shadow_logs_a_difference_once_per_caller_and_keeps_the_old_answer(clean, caplog):
+def test_shadow_logs_a_difference_once_per_caller_and_keeps_the_old_answer(clean, caplog, worker_pid):
     clean.setenv("HERMES_KANBAN_TASK", "t_1")  # and no entry point ran
     _switch("shadow")
     with caplog.at_level(logging.WARNING, logger=dc.__name__):
@@ -675,7 +675,7 @@ def test_a_process_reads_the_switch_once_per_profile(clean, tmp_path):
     assert read == ["executions"] * 2
 
 
-def test_the_switch_is_the_active_profiles_and_no_board_record(clean, tmp_path):
+def test_the_switch_is_the_active_profiles_and_no_board_record(clean, tmp_path, worker_pid):
     from hermes_cli import record_switch
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -692,7 +692,7 @@ def test_the_switch_is_the_active_profiles_and_no_board_record(clean, tmp_path):
         reset_hermes_home_override(token)
 
 
-def test_a_process_that_may_not_read_the_profiles_config_does_not(clean):
+def test_a_process_that_may_not_read_the_profiles_config_does_not(clean, worker_pid):
     from agent import safe_worker_policy as policy
 
     clean.setenv("HERMES_KANBAN_TASK", "t_1")

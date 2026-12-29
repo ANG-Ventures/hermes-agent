@@ -9,7 +9,7 @@ import pytest
 
 
 @pytest.fixture
-def worker_board(monkeypatch, tmp_path):
+def worker_board(monkeypatch, tmp_path, kanban_worker):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

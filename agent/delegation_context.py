@@ -279,11 +279,7 @@ def owns_kanban_worker_authority() -> bool:
     a script or cron ``hermes kanban create`` is an operator, not a worker
     (t_39f5f042; failing open there skipped the boomerang home default).
 
-    With a task var but no marker it fails OPEN so pre-existing surfaces keep
-    working: a hand-driven ``HERMES_KANBAN_TASK=... hermes chat``, an older
-    dispatcher that predates the stamp, and every test that sets only the task
-    var. Once the stamp IS present it is authoritative, which is what makes a
-    dispatcher-spawned worker's children fail closed.
+    Hand-started workers must opt in with ``hermes chat --kanban-worker``.
     """
     return _answer(_env_grant_is_ours, lambda: any(e.owns_card for e in execution.lineage()))
 
@@ -293,7 +289,7 @@ def _env_grant_is_ours() -> bool:
         return False
     owner = (os.environ.get(KANBAN_OWNER_PID_ENV) or "").strip()
     if not owner:
-        return True
+        return False
     if owner == KANBAN_OWNER_PID_PENDING:
         # The grant was issued but never claimed by a booting CLI. Treat it as
         # unowned rather than as everyone's: an unclaimed grant must not become

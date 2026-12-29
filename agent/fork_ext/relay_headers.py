@@ -871,10 +871,9 @@ def naming_route(provider, requested_provider=None, base_url=None, *, api_key=No
     An unnamed route takes ``requested_provider``'s name. When that is a lane and ``base_url`` is known, only a route
     with the lane's address or its key takes it: an unnamed fallback at another vendor still carries the lane's name."""
     name = _own_name(provider)
-    if not name and (name := _own_name(requested_provider)) and base_url and (lane := _named_route(requested_provider)[0]):
-        from agent.fork_ext.lane_settings import stores_key_of
-        if _asked_lane(base_url, requested_provider, False, api_key) is None and not stores_key_of(lane, api_key):
-            name = ""   # its address may still make it a lane's
+    if not name and (name := _own_name(requested_provider)) and base_url and _named_route(requested_provider)[0] \
+            and _asked_lane(base_url, requested_provider, False, api_key) is None:
+        name = ""   # its address may still make it a lane's
     token = _route_name.set((name, _relay_origin(base_url) if base_url else ""))
     try:
         yield
@@ -903,8 +902,10 @@ def _asked_lane(base_url, requested_provider, just_resolved, api_key) -> Optiona
     if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
         return lane
     if lane and api_key:
-        from agent.fork_ext.lane_settings import holds_key_of
-        if holds_key_of(lane, requested_provider, api_key):
+        from agent.fork_ext.lane_settings import holds_key_of, stores_key_of
+        # The pool is a file. At a lane's address on this machine the address answers, so a healthy turn never reads it.
+        at_a_relay = _is_loopback_literal(urlsplit(origin).hostname) and _lane_at(origin)
+        if holds_key_of(lane, requested_provider, api_key) or (not at_a_relay and stores_key_of(lane, api_key)):
             return lane
     return None
 

@@ -120,9 +120,8 @@ _CI_SLEEP = 'sleep 240; gh api "repos/ANG-Ventures/hermes-home/actions/runs/123/
 
 
 @pytest.fixture
-def worker(monkeypatch, cli_turn, tmp_path):
+def worker(monkeypatch, cli_turn, tmp_path, kanban_worker):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_12345678")
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     monkeypatch.delenv("HERMES_REAL_HOME", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     (tmp_path / ".hermes").mkdir()

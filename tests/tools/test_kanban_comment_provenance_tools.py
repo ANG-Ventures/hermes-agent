@@ -38,7 +38,7 @@ def _reset_session_id_contextvar():
 
 
 @pytest.fixture
-def worker_env(monkeypatch, tmp_path):
+def worker_env(monkeypatch, tmp_path, kanban_worker):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -48,7 +48,7 @@ def worker_env(monkeypatch, tmp_path):
     # operator gateway's own process tree), not by the env name (t_3b9dbdb1).
     from hermes_cli import kanban_identity as _ki
     monkeypatch.setattr(_ki, "_runs_under_operator_gateway", lambda name: True)
-    for var in [k for k in os.environ if k.startswith("HERMES_KANBAN")]:
+    for var in [k for k in os.environ if k.startswith("HERMES_KANBAN") and k != "HERMES_KANBAN_OWNER_PID"]:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
 

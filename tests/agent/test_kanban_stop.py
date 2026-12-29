@@ -22,10 +22,9 @@ pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a w
 
 
 @pytest.fixture
-def clear_kanban_env(monkeypatch):
+def clear_kanban_env(monkeypatch, kanban_worker):
     for var in (
         "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_STOP_NUDGE",
-        "HERMES_KANBAN_OWNER_PID",
     ):
         monkeypatch.delenv(var, raising=False)
     return monkeypatch
@@ -71,11 +70,11 @@ def test_unclaimed_pending_grant_is_not_nudged(clear_kanban_env):
     assert build_kanban_stop_nudge(messages=[]) is None
 
 
-def test_missing_owner_stamp_fails_open(clear_kanban_env):
-    """Back-compat: no stamp at all (hand-driven / pre-stamp dispatcher) still nudges."""
+def test_missing_owner_stamp_fails_closed(clear_kanban_env):
+    clear_kanban_env.delenv("HERMES_KANBAN_OWNER_PID")
     clear_kanban_env.setenv("HERMES_KANBAN_TASK", "t_8acd8da3")
-    assert kanban_stop_nudge_enabled() is True
-    assert build_kanban_stop_nudge(messages=[]) is not None
+    assert kanban_stop_nudge_enabled() is False
+    assert build_kanban_stop_nudge(messages=[]) is None
 
 
 def test_nudge_gate_agrees_with_kanban_tool_gate(clear_kanban_env):

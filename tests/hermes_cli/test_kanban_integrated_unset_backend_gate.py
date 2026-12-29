@@ -302,6 +302,9 @@ def _blob(rev: str, rel: str) -> str | None:
 # Later edits OF a line a slice commit wrote, reviewed one by one: (file, text now, text the commit wrote). The revert
 # runs on the commit's text and the later edit is put back, so both arms carry it.
 LATER_LINE_EDITS = (
+    # D3-18 resolves the owned task through Execution immediately above the routed self_task read.
+    ("tools/kanban_tools.py", 'self_tid = _owned_worker_task_id()',
+     'self_tid = (os.environ.get("HERMES_KANBAN_TASK")\n                    if _is_dispatcher_owned_worker() else None)'),
     # upstream e51a2ebe5cd + 1ef24e4c870 redact a new card's title and body; which store call receives them is unchanged
     ("tools/kanban_tools.py", 'title=_redact(str(title).strip()), body=_redact_opt(args.get("body")),',
      'title=str(title).strip(), body=args.get("body"),'),

@@ -749,7 +749,7 @@ _MAY_NAME_IT = {
     "hermes_cli/kanban_coordinator.py": ("drops it, then enters again as the caller", {"_as_caller"}),
     "hermes_cli/kanban_db.py": (_LATER + "; and " + _OTHER, {
         "_caller_holds_grant_for", "_caller_inside_task_worker", "_env_names_run", "_minted_by",
-        "_resolve_birth_session", "check_home_session", "classify_create_origin", "sweep_terminal_workspace_orphans"}),
+        "_resolve_birth_session", "classify_create_origin", "sweep_terminal_workspace_orphans"}),
     "hermes_cli/kanban_db_dispatch.py": (_STARTS, {"_default_spawn"}),
     "hermes_cli/kanban_identity.py": (_OTHER, {"resolve_comment_provenance", "resolve_kanban_worker_chat_identity"}),
     "hermes_cli/kanban_loop_stub.py": (_BOOT + "; and " + _STARTS, {"<module>", "Stub.__init__", "loop_env"}),

@@ -102,7 +102,7 @@ def test_real_no_env_cli_create(board, home_args):
         assert out["wake_route"] == {"level": "boomerang wake", "waker": "discord:chat-home"}
 
 
-def test_worker_child_create_gets_default(board, monkeypatch):
+def test_worker_child_create_gets_default(board, monkeypatch, kanban_worker):
     from agent.delegation_context import is_dispatcher_owned_worker_context
     from tools import kanban_tools as kt
 

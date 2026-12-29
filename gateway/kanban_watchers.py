@@ -2043,13 +2043,13 @@ class GatewayKanbanWatchersMixin:
             )
             from gateway.job_wake_read import job_result_meta
             from gateway.kanban_wake_freshness import obligation_wake
-            text, wake_metadata = obligation_wake(text)
+            from gateway.wake_kind import control_wake_identity
+            _wake_kind, _wake_detail = control_wake_identity(params, text)
+            text, wake_metadata = obligation_wake(text, detail=_wake_detail, board=params.get("board"))
             wake_metadata = {**(wake_metadata or {}), **job_result_meta(params, text)}
             # An external caller (a script/cron watcher) names itself: ``wake_name`` (else its
             # text's own bracket tag), optional ``wake_kind`` from the vocabulary (default
             # ``watcher``), ``wake_sub`` and ``card_id`` (t_17ba87a6).
-            from gateway.wake_kind import control_wake_identity
-            _wake_kind, _wake_detail = control_wake_identity(params, text)
             diverted = await deliver_wake(adapter, text=text, source=source, wake_kind=_wake_kind,
                                           metadata={**(wake_metadata or {}), **_wake_detail})
         except Exception as exc:
@@ -2210,7 +2210,8 @@ class GatewayKanbanWatchersMixin:
         self._kanban_lifecycle_digest = lifecycle_digest
         from gateway import kanban_home_route as _hr
         from gateway import kanban_notify_suppress as _ns
-        from gateway import kanban_notifier_settle as _settle
+        from gateway import kanban_notifier_settle as _settle, kanban_alerts_home as _alh
+        from gateway import kanban_owner_wake as _owner
         from gateway import kanban_wake_defer as _defer
         from gateway import kanban_wake_queue as _wake_queue
 
@@ -2242,6 +2243,7 @@ class GatewayKanbanWatchersMixin:
             await _wake_queue.reconcile_tick(self)
             try:
                 deliveries, _waiting = _waiting, []
+                await asyncio.to_thread(_defer.prepare, self)
                 _gc_due = time.monotonic() >= _gc_next_at
                 _gc_retention_days = 30
                 if _gc_due:
@@ -2432,24 +2434,16 @@ class GatewayKanbanWatchersMixin:
                     _alerts_ids: set = set()
                     _alerts_own_ids: set = set()
                     if wake_agent and sub["platform"] != "api_server":
-                        from gateway import kanban_alerts_home as _alh
-
                         _alerts_home_sid = getattr(task, "session_id", None) if task else None
                         _alerts_entry = await asyncio.to_thread(
                             _alh.live_alerts_home, getattr(self, "session_store", None),
                             _alerts_home_sid, _hr.read_session_row,
+                            **({"board": board_slug, "task_id": sub["task_id"]}
+                               if recorded and platform_str == "discord" else {}),
                         )
                         if _alerts_entry is not None:
-                            _alerts_ids = {
-                                ev.id for ev in d["events"]
-                                if ev.kind in _NOTIFIER_WAKE_KINDS and ev.id not in (d.get("auto") or {})
-                            }
-                            _alerts_own_ids = _alh.own_event_ids(
-                                d, _alerts_ids, _alh.own_session_ids(_alerts_entry, _alerts_home_sid))
-                            # Prism P2 07f3aaae5246: self-echo was judged against the subscriber;
-                            # the recipient is the home, so only the home's own events stay echoes.
-                            for _eid in (_alerts_ids & set(d.get("self_event_ids") or ())) - _alerts_own_ids:
-                                (d.get("suppressed") or {}).pop(_eid, None)
+                            _alerts_ids, _alerts_own_ids = _alh.redirect_ids(
+                                d, _alerts_entry, _alerts_home_sid, _NOTIFIER_WAKE_KINDS)
                     # Worker handoff carried into the synthetic wake turn below
                     # (#70752): without it the woken creator only sees
                     # "Task X completed" and re-decomposes work that already
@@ -3069,11 +3063,7 @@ class GatewayKanbanWatchersMixin:
                                     _fresh.log_dropped(sub["task_id"], _k, _ev_ts.get(_k),
                                                        "notifier", _now_status)
                                     _wake_kinds.discard(_k)
-                        if d.get("held"):
-                            handled = {i for i, why in d["suppressed"].items() if why == "boomerang-claimed"}
-                            await finish_wakes(d, "handled", handled)
-                            live_ids = {i for i, kind in _wake_evs.items() if kind in _wake_kinds}
-                            await finish_wakes(d, "dropped", d["held"].keys() - live_ids)
+                        await _defer.settle_filtered(d, _wake_evs, _wake_kinds, recorded, wake_downgrade, _defer_pending)
                         if wake_agent and (_self_ids or _suppressed_ids) and not _wake_kinds:
                             logger.info(
                                 "kanban notifier: wake skipped for %s on %s/%s: %s",
@@ -3087,22 +3077,7 @@ class GatewayKanbanWatchersMixin:
                         _synth = ""
                         _red_ids: list = []
 
-                        def _mark_red_carried() -> None:
-                            # t_b1d26df7: only after a DELIVERED wake; the owner-wake
-                            # then drops its separate red_handback turn for these ids.
-                            if _red_ids:
-                                from gateway import kanban_owner_wake as _owner_wake_mod
 
-                                _owner_wake_mod.mark_carried(
-                                    self, board_slug, sub["task_id"], _red_ids,
-                                    sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"),
-                                    who=(sub.get("user_id"), sub.get("user_id_alt")),
-                                    profile=sub.get("notifier_profile"),
-                                )
-                                # S5: this (card, PR, head, red-set) has now woken its owner.
-                                _seen = _owner_wake_mod.runner_state(self).red_seen
-                                for _rid in _red_ids:
-                                    _ns.note_red_seen(_seen, (d.get("red_keys") or {}).get(_rid) or (), time.time())
                         if _wake_kinds:
                             if _is_push_adapter:
                                 _session_key = getattr(task, "session_id", None) or ""
@@ -3230,7 +3205,7 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _defer.record(
                                     self, board=board_slug, sub=sub,
-                                    wake_refs=[[wid, gen + 1, attempt] for wid, gen, attempt in d.get("held", {}).values()],
+                                    wake_refs=list(d.get("held", {}).values()),
                                     sub_profile=sub_profile or None,
                                     cursor=int(d["cursor"]), kinds=_wake_kinds,
                                     text=_synth, reason=str(wake_downgrade),
@@ -3257,7 +3232,7 @@ class GatewayKanbanWatchersMixin:
                                 await finish_wakes(d, "retry")
                                 await _settle.put_back(self, d)
                                 continue
-                            await finish_wakes(d, "deferred", reason=str(wake_downgrade))
+                            d.get("held", {}).clear()  # record committed the generations
                             _wake_kinds = set()
 
                         async def _failed_wake(label, exc):
@@ -3292,7 +3267,7 @@ class GatewayKanbanWatchersMixin:
                                         profile=_served_profile,
                                         wake_kind="kanban",
                                     )
-                                _mark_red_carried()
+                                _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
                                 logger.info(
                                     "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                     sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
@@ -3320,6 +3295,8 @@ class GatewayKanbanWatchersMixin:
                                     title=(task.title if task else "") or "", kinds=_wake_kinds,
                                     event_ts=max((ev.created_at for ev in d["events"]), default=None),
                                     carried_ids=_red_ids,
+                                    claimed_key=plan.get("key") if recorded else None,
+                                    events=[(i, kind) for i, kind in _wake_evs.items() if kind in _wake_kinds],
                                 )
                                 if plan and plan.get("key") != _alerts_entry.session_key:
                                     if plan["mode"] == "shadow":
@@ -3380,7 +3357,7 @@ class GatewayKanbanWatchersMixin:
                                     diagnostic_event(ev) for ev in d["events"] if ev.kind in _wake_kinds
                                 ) else "result",
                             )
-                            _mark_red_carried()
+                            _owner.mark_red_carried(self, board_slug, sub, _red_ids, recorded, d)
                             logger.info(
                                 "kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
                                 sub["task_id"], platform_str, sub["chat_id"], sub_profile or "default", _wake_kinds,
@@ -3399,6 +3376,12 @@ class GatewayKanbanWatchersMixin:
                             try:
                                 await _push_wake()
                                 sub_fail_counts.pop(sub_key, None)
+                            except _alh.HomeLeased:
+                                from hermes_cli import kanban_wakes
+                                await asyncio.to_thread(kanban_wakes.gateway_op, "release", board_slug,
+                                                        refs=list(d["held"].values()), unattempted=True)
+                                await _settle.put_back(self, d)
+                                continue
                             except Exception as _wk_err:
                                 # Put back so the next tick retries it: the event is NOT lost.
                                 await _failed_wake("wake-only delivery failed", _wk_err)

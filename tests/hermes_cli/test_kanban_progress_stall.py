@@ -28,7 +28,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 
-pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
 
 
 @pytest.fixture
@@ -422,6 +422,8 @@ def test_first_auto_heartbeat_is_not_dropped_on_a_freshly_booted_host(tmp_path):
         "_real = time.monotonic; _boot = _real() - 5.0\n"
         "time.monotonic = lambda: _real() - _boot\n"
         "os.environ['HERMES_KANBAN_TASK'] = 't_fresh'\n"
+        "os.environ['HERMES_KANBAN_OWNER_PID'] = str(os.getpid())\n"
+        "from agent.execution import enter_process_from_env; enter_process_from_env()\n"
         "from tools import kanban_tools as kt\n"
         "calls = []\n"
         # The board open is now the ``_board`` context manager (upstream); same seam.

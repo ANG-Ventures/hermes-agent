@@ -462,6 +462,19 @@ register_seeded_version_info(_SEEDED_VERSION_INFO)
 install_importorskip_stub_guard()
 
 
+@pytest.fixture
+def worker_pid(monkeypatch):
+    """Model the owner, not a process that merely inherited the card variables."""
+    from agent.delegation_context import KANBAN_OWNER_PID_ENV
+
+    monkeypatch.setenv(KANBAN_OWNER_PID_ENV, str(os.getpid()))
+
+
+@pytest.fixture
+def kanban_worker(worker_pid, execution_from_env):
+    """Re-enter the stamped worker when a test sets its card or run."""
+
+
 @pytest.hookimpl(hookwrapper=True, trylast=True)
 def pytest_runtest_teardown(item, nextitem):
     yield

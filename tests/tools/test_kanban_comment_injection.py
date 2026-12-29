@@ -35,7 +35,7 @@ class FakeAgent:
 
 
 @pytest.fixture
-def worker_home(tmp_path, monkeypatch):
+def worker_home(tmp_path, monkeypatch, kanban_worker):
     home = tmp_path / "hermes_home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
