@@ -20,8 +20,8 @@ class ModelRef(NamedTuple):
 
 _ID_SUFFIX = re.compile(r"(?:-20\d{6}|\([a-z]+\)|\[1m\])$")
 _CLAUDE_LANE = re.compile(r"(?:hermes-)?claude-[a-z0-9-]+")
-_OTHER_LANES = frozenset(("cpa", "gemini-bridge", "openai-codex", "openai-elr", "openrouter", "redpill", "refuseless",
-                          "spark-glm53", "xai-oauth", "yunwu"))
+_OTHER_LANES = frozenset(("chutes", "cpa", "gemini-bridge", "openai-codex", "openai-elr", "openrouter", "redpill",
+                          "refuseless", "spark-ds41f", "spark-glm53", "xai-oauth", "yunwu"))
 _WINDOW = "900k"
 # Ids served today whose name carries no digit; any other name without one stays "unknown". gemini-bridge serves
 # the first, claude-duet the rest.
