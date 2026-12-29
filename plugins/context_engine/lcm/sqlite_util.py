@@ -229,6 +229,22 @@ def _hold_ledger(raw: sqlite3.Connection) -> _HoldLedger | None:
         return None
 
 
+def _side_checkpointer(raw: sqlite3.Connection):
+    """state.db's side checkpointer for *raw*'s file, or None: switched off, not a file, or LCM running outside Hermes."""
+    from .config import side_checkpoint_enabled
+
+    if not side_checkpoint_enabled():
+        return None
+    try:
+        from persistence_assembly import side_checkpointer
+
+        path = raw.execute("PRAGMA database_list").fetchone()[2]
+        return side_checkpointer(path) if path else None
+    except Exception:  # health: allow BLE001 -- SQLite's own checkpoints stay on then: never the reason a store does not open
+        logger.warning("LCM side checkpoints unavailable; checkpoints stay inside commits", exc_info=True)
+        return None
+
+
 @contextmanager
 def _no_half_open_transaction(raw: sqlite3.Connection) -> Iterator[None]:
     """Undo the BEGIN that Python issued for a write statement that then failed; runs under the guard lock.
@@ -262,13 +278,33 @@ class GuardedConnection:
     The lock is a leaf: nothing acquires another lock while holding it.
     """
 
-    __slots__ = ("_raw", "_guard_lock", "_closed", "_ledger")
+    __slots__ = ("_raw", "_guard_lock", "_closed", "_ledger", "_side", "_changes_seen")
 
     def __init__(self, raw: sqlite3.Connection) -> None:
         object.__setattr__(self, "_ledger", _hold_ledger(raw))
         object.__setattr__(self, "_raw", raw)
         object.__setattr__(self, "_guard_lock", threading.RLock())
         object.__setattr__(self, "_closed", False)
+        object.__setattr__(self, "_side", None)
+        object.__setattr__(self, "_changes_seen", 0)
+
+    def move_checkpoints_aside(self) -> None:
+        """With ``lcm.side_checkpoint`` on, checkpoint on a side thread after this connection's commits, not inside
+        them. Call it after ``PRAGMA wal_autocheckpoint``, which it overrides."""
+        with self._guard_lock:
+            raw = self._live()
+            if self._side is None:
+                object.__setattr__(self, "_side", _side_checkpointer(raw))
+            if self._side is not None:
+                raw.execute("PRAGMA wal_autocheckpoint=0")
+
+    def _side_to_tell(self, raw: sqlite3.Connection):
+        """The side checkpointer when rows have been committed since the last call; runs under the guard lock. The
+        caller tells it after letting go of that lock, because starting a thread can take long under load."""
+        if self._side is None or raw.in_transaction or raw.total_changes == self._changes_seen:
+            return None
+        object.__setattr__(self, "_changes_seen", raw.total_changes)
+        return self._side
 
     def _live(self) -> sqlite3.Connection:
         if self._closed:
@@ -296,7 +332,10 @@ class GuardedConnection:
                 # Any read that runs loads the schema anew; the failed statement has changed nothing.
                 raw.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
                 result = self._run(raw, name, args, kwargs)
-            return GuardedCursor(result, self) if isinstance(result, sqlite3.Cursor) else result
+            side = self._side_to_tell(raw)
+        if side is not None:
+            side.wrote()
+        return GuardedCursor(result, self) if isinstance(result, sqlite3.Cursor) else result
 
     def __getattr__(self, name: str):
         if name in GuardedConnection.__slots__:  # half-built instance: never recurse
@@ -319,9 +358,11 @@ class GuardedConnection:
     def __exit__(self, *exc):
         with self._guard_lock:
             raw = self._live()
-            if self._ledger is None:
-                return raw.__exit__(*exc)
-            return self._ledger.run_exit(raw, exc)
+            result = raw.__exit__(*exc) if self._ledger is None else self._ledger.run_exit(raw, exc)
+            side = self._side_to_tell(raw)
+        if side is not None:
+            side.wrote()
+        return result
 
     def backup(self, target, *args, **kwargs):
         if isinstance(target, GuardedConnection):
@@ -343,6 +384,8 @@ class GuardedConnection:
             finally:
                 if self._ledger is not None:
                     self._ledger.ended()  # closing rolls an open transaction back
+                if self._side is not None:
+                    self._side.release()
 
 
 class GuardedCursor:
@@ -377,6 +420,10 @@ class GuardedCursor:
             return next(self._raw)
 
 
-def guard_connection(raw: sqlite3.Connection) -> GuardedConnection:
-    """Wrap a long-lived shared connection; see :class:`GuardedConnection`."""
-    return GuardedConnection(raw)
+def guard_connection(raw: sqlite3.Connection, *, checkpoints_aside: bool = False) -> GuardedConnection:
+    """Wrap a long-lived shared connection; see :class:`GuardedConnection`. *checkpoints_aside*: for a connection that
+    ``configure_connection`` saw before it was wrapped."""
+    guarded = GuardedConnection(raw)
+    if checkpoints_aside:
+        guarded.move_checkpoints_aside()
+    return guarded

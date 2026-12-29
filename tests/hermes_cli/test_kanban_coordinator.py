@@ -457,6 +457,22 @@ def test_a_forwarded_call_keeps_the_callers_input_identity_and_limits(hosts, mon
                                        (other,)).fetchone()[0])["from"] == "a"
 
 
+@pytest.mark.parametrize("option", [["--coverage", "-"], ["--coverage", "@-"], ["--json", "-"], ["--json", "@-"],
+                                    ["--coverage=-"]], ids=" ".join)
+def test_piped_coverage_reaches_the_boards_home(hosts, option):
+    """Every spelling ``kanban_verb_input.resolve_json`` reads stdin for, as with the board here."""
+    a, _ = hosts("a"), hosts("b")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="on b", assignee="alpha")
+    call = ("request-changes", task, "--body", "fix it", "--finding", "one", "--lens", "all=done", "--why", *option)
+    here = _cli(*call, stdin='{"batch_id": "piped"}')
+    hosts("a")
+    away = _cli(*call, stdin='{"batch_id": "piped"}')
+    assert '"batch_id": "piped"' in here.stdout, here.stdout + here.stderr
+    assert (away.returncode, away.stdout) == (here.returncode, here.stdout), away.stderr
+
+
 def test_the_boards_home_switches_off_another_computers_harness_sessions(hosts, monkeypatch):
     """``kanban.external_sessions`` is the board owner's: the asking computer's default does not reach past it."""
     import tools.kanban_tools
@@ -659,6 +675,41 @@ def test_a_slash_that_names_a_file_here_is_not_sent_to_the_boards_home(hosts, tm
     with kbc.connect_closing() as conn:
         assert [t.title for t in kb.list_tasks(conn)] == ["lives on b"] and "typed on a" not in (kb.get_task(conn, task).body or "")
         assert kb.list_attachments(conn, task) == []
+
+
+@pytest.mark.parametrize("pointer, why", [
+    (kco.Pointer(kco.MOVING, "b-host", "b", REMOTE_CMD, 1), "is moving to b-host; try again in a minute"),
+    (kco.Pointer(kco.AWAY, "b-host", "", REMOTE_CMD, 1), "this computer has no route to it")])
+def test_a_slash_that_names_a_file_names_no_terminal_command_that_is_refused_too(hosts, tmp_path, pointer, why):
+    a, task = _board_on_b_stale_copy_on_a(hosts)
+    note = tmp_path / "note.md"
+    note.write_text("typed on a")
+    hosts("a")
+    kco.write_pointer(a, pointer)
+    answer = kco.run_slash(f"attach {task} {note}")
+    assert why in answer and "In a terminal" not in answer, answer
+    typed = _cli("attach", task, str(note))                 # the terminal is refused for the same reason
+    assert typed.returncode != 0 and why in typed.stderr, typed.stderr
+
+
+def test_the_terminal_command_named_for_a_coverage_file_is_accepted_as_named(hosts, tmp_path):
+    from hermes_cli.kanban_review_schema import coverage_example
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    with kbc.connect_closing() as conn:
+        run = kb.claim_task(conn, task)
+        assert kb.request_review(conn, task, summary="ready", reviewer="human", expected_run_id=run.current_run_id)
+    record = tmp_path / "coverage.json"
+    record.write_text(json.dumps({**coverage_example(), "head_sha": "1ee13c3d39"}))
+    hosts("a")
+    argv = ["request-changes", task, "fix it", "--coverage", f"@{record}", "--operator", "apollo: read it"]
+    answer = kco.run_slash(shlex.join(argv))
+    assert "`hermes kanban request-changes ...` carries the file" in answer, answer
+    sent = _cli(*argv)                                      # no --finding or --lens beside the file
+    assert sent.returncode == 0, sent.stderr
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        stored = [c.body for c in kb.list_comments(conn, task) if c.body.startswith("review_coverage:")]
+    assert [json.loads(body.split(":", 1)[1])["items"] for body in stored] == [coverage_example()["items"]]
 
 
 def test_only_the_argument_that_names_the_file_is_replaced():

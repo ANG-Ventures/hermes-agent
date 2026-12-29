@@ -25,6 +25,7 @@ from agent.prepared_compaction import hand_over
 from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_remaining, parse_mute_duration, save_mutes, set_chat_mute
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
+from gateway.platforms.base_delivery_ledger import reply_still_sending
 from gateway.platforms.event import MessageEvent
 from gateway.run_runtime import note_running_stop
 from gateway.session import AsyncSessionStore, SessionSource, build_session_key, is_single_principal_session
@@ -962,14 +963,13 @@ class GatewaySlashCommandsMixin(
         idle_targets = [target for target in pre_idle_targets if target.session_key in {session_key, run_key}]
         await self._await_stop_durable_targets(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             self._schedule_stop_durable_targets(idle_targets))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-        if revoked:  # a pending slash confirmation of this chat was cancelled: something did stop
+        # revoked: a pending slash confirmation of this chat was cancelled
+        if revoked or reply_still_sending(self._delivery_adapter_for(source), session_key):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             return EphemeralReply(t("gateway.stop.stopped") + _queue_suffix())
 
-        # No running agent anywhere for this scope. A platform status
-        # indicator can still be stuck — e.g. Slack's persistent
-        # assistant.threads.setStatus survives a gateway restart or a turn
-        # that died without a final send (#32295). Best-effort clear so
-        # /stop always dismisses a phantom "is thinking...".
+        # No running agent for this scope. A status indicator can still be stuck: Slack's persistent
+        # assistant.threads.setStatus survives a restart or a turn that died without a final send
+        # (#32295). Best-effort clear, so /stop always dismisses a phantom "is thinking...".
         adapter = getattr(self, "adapters", {}).get(source.platform)
         try:
             if adapter and hasattr(adapter, "_stop_typing_with_metadata"):

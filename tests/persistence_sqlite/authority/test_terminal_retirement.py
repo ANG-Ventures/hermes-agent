@@ -1,10 +1,11 @@
-"""Deletion removes history but retains exact, scoped terminal evidence."""
+"""Deletion removes everything that was said but retains exact, scoped terminal evidence."""
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 from gateway.session_results import retain_result, admission_result
 from persistence.authority.vocabulary import admission_fingerprint
+from persistence.conversation.sessions import SESSION_TEXT_PREFIXES
 from persistence.core.errors import AuthorityRefusal
 from persistence.sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, get_session_admission, recover_session_inputs, settle_session_input,
@@ -15,6 +16,7 @@ from persistence.sqlite.authority._runtime_retirement import delete_in_transacti
 from persistence.sqlite.conversation._store.messages import append_message, get_messages
 from persistence.sqlite.conversation._store.retirement import RETIRED_PREFIX, retire_terminal_receipts
 from persistence.sqlite.conversation._store.sessions import create_session, delete_session, get_session
+from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX
 from persistence.sqlite.conversation._store.usage import update_token_counts
 from persistence.sqlite.workers._executions import register_worker_execution
 from persistence.sqlite.workers._receipt import mutate_worker_execution
@@ -64,9 +66,7 @@ def test_used_history_retirement_is_atomic_and_exact(backend, store):
     replay, _ = admit_session_input(holder, epoch=epoch, **args)
     assert replay['admission_id'] == row['admission_id'] and replay['status'] == 'terminal'
     assert replay['payload'] == {}, 'input history must not be archived in the identity tombstone'
-    # Settlement stores this turn's suffix, flagged so no reader re-derives a boundary from it.
-    assert admission_result(store, row['admission_id']) == {
-        'result': {**result['result'], '_messages_are_turn_suffix': True}, 'usage': result['usage']}
+    assert admission_result(store, row['admission_id']) is None, 'the reply outlived the delete'
     assert worker_result['count'] == 1
     for change in ({'payload': {'text': 'changed'}}, {'principal_id': 'foreign'}, {'request_id': 'fresh'}):
         with pytest.raises(AuthorityRefusal):
@@ -153,9 +153,9 @@ def test_deletion_tombstone_keeps_only_the_closing_worker_result(store):
     assert 'SECRET_HISTORY_LINE' not in tombstones
 
 
-def test_deleting_a_session_drops_transcript_copies_from_its_terminal_results(store):
-    """Result blobs carry the cumulative ``messages`` of every turn; deletion keeps each
-    exact retry's outcome and usage but no copy of the deleted history."""
+def test_deleting_a_session_drops_its_terminal_results(store):
+    """A result holds what was said, its reply above all; deletion keeps only the terminal
+    admission, so an exact retry is still recognised."""
     holder = store.holder()
     create_session(holder, 'gone', 'api_server')
     epoch = begin_runtime_epoch(holder, instance_id='owner')
@@ -175,15 +175,11 @@ def test_deleting_a_session_drops_transcript_copies_from_its_terminal_results(st
             {'role': 'assistant', 'content': f'a{turn}'}]
     delete_session(holder, 'gone', media_root=MEDIA_ROOT)
     with holder._read_ctx() as c:
-        blobs = ''.join(v for (v,) in c.execute("SELECT value FROM state_meta WHERE key LIKE 'gateway.admission.result.v1.%'"))
-    assert 'SECRET_HISTORY' not in blobs, 'deleted history survives in terminal result blobs'
+        assert not c.execute("SELECT key FROM state_meta WHERE key LIKE 'gateway.admission.result.v1.%'").fetchall()
     replay, _ = admit_session_input(holder, epoch=epoch, principal_id='api', session_id='gone', request_id='r2',
                                     payload={'text': 'SECRET_HISTORY q2'})
     assert replay['admission_id'] == rows[2]['admission_id'] and replay['status'] == 'terminal'
-    assert admission_result(store, replay['admission_id']) == {'result': {
-        'final_response': 'a2', 'messages': [], 'completed': True, 'api_calls': 1, 'input_tokens': 5,
-        '_messages_are_turn_suffix': True},
-        'usage': {'input_tokens': 5, 'output_tokens': 2}}
+    assert admission_result(store, replay['admission_id']) is None
 
 
 @pytest.mark.parametrize('stray', [
@@ -298,30 +294,90 @@ def test_mutation_receipts_naming_a_deleted_physical_target_drop_its_text(store,
     assert _mutate(holder, epoch=epoch, **rename)['title'] is None
 
 
-def test_retirement_drops_the_turn_user_row_copy(store):
-    """The settled user row as the model saw it is a transcript copy: deletion strips it."""
+def _chat(store, epoch, sid):
+    """A settled chat with a goal, a loop and a heartbeat; every text in it holds ``SECRET``. Its admission id."""
     holder = store.holder()
-    create_session(holder, 'gone', 'api_server')
-    epoch = begin_runtime_epoch(holder, instance_id='owner')
-    admit_session_input(holder, epoch=epoch, principal_id='api', session_id='gone', request_id='r1',
-                        payload={'text': 'secret ask'})
-    row = claim_session_input(holder, epoch=epoch, session_id='gone')
-    user = {'role': 'user', 'content': 'secret ask', 'api_content': 'memory: secret ask'}
+    create_session(holder, sid, 'cli')
+    admit_session_input(holder, epoch=epoch, principal_id='api', session_id=sid, request_id='r',
+                        payload={'text': 'SECRET ask'})
+    row = claim_session_input(holder, epoch=epoch, session_id=sid)
+    append_message(holder, sid, 'user', 'SECRET ask')
+    append_message(holder, sid, 'assistant', 'SECRET reply')
     retain_result(store, epoch=epoch, row=row, result={'result': {
-        'final_response': 'reply', 'current_turn_user_idx': 0,
-        'messages': [user, {'role': 'assistant', 'content': 'reply'}]}})
-    assert admission_result(store, row['admission_id'])['result']['_turn_user_row'] == user
-    snap = get_session(holder, 'gone')
-    _mutate(holder, epoch=epoch, principal_id='human', session_id='gone', request_id='del',
-            operation='delete', payload={}, expected_revision=snap['runtime_revision'],
-            expected_generation=snap['runtime_generation'])
-    retired = admission_result(store, row['admission_id'])['result']
-    assert retired['final_response'] == 'reply' and '_turn_user_row' not in retired
+        'final_response': 'SECRET reply', 'last_reasoning': 'SECRET why', 'error': 'SECRET error',
+        'current_turn_user_idx': 0, 'messages': [{'role': 'user', 'content': 'SECRET ask', 'api_content': 'memory: SECRET ask'},
+                                                 {'role': 'assistant', 'content': 'SECRET reply'}]}})
+    for prefix in SESSION_TEXT_PREFIXES:
+        store.state_meta.set(prefix + sid, '{"status": "active", "goal": "SECRET goal", "prompt": "SECRET prompt"}')
+    return row['admission_id']
 
 
-def test_tombstones_past_the_retry_horizon_are_reclaimed_by_the_prune_pass(store, monkeypatch):
-    """Deletion tombstones keep byte-exact retry replies for the 7-day horizon, then the maintenance
-    prune pass reclaims every row they hold but the deletion fence itself (B2-06)."""
+def _secrets(store):
+    """The ``state_meta`` keys whose value holds a chat's text."""
+    with store.holder()._read_ctx() as c:
+        return {key for key, value in c.execute('SELECT key, value FROM state_meta') if 'SECRET' in value}
+
+
+def _text_keys(sid, admission_id):
+    return {RESULT_PREFIX + admission_id, *(prefix + sid for prefix in SESSION_TEXT_PREFIXES)}
+
+
+@pytest.mark.parametrize('path', ['canonical', 'delete', 'delete_many', 'prune'])
+def test_no_state_meta_value_holds_a_deleted_chats_text(store, path):
+    holder = store.holder()
+    epoch = begin_runtime_epoch(holder, instance_id='owner')
+    gone, kept = _chat(store, epoch, 'gone'), _chat(store, epoch, 'kept')
+    assert _secrets(store) == _text_keys('gone', gone) | _text_keys('kept', kept)
+    if path == 'canonical':
+        snap = get_session(holder, 'gone')
+        _mutate(holder, epoch=epoch, principal_id='human', session_id='gone', request_id='del',
+                operation='delete', payload={}, expected_revision=snap['runtime_revision'],
+                expected_generation=snap['runtime_generation'])
+    elif path == 'prune':
+        holder._execute_write(lambda c: c.execute("UPDATE sessions SET ended_at=1 WHERE id='gone'"))
+        assert store.maintenance.prune_sessions(older_than_days=None, media_root=MEDIA_ROOT).count == 1
+    elif path == 'delete_many':
+        store.sessions.delete_many(['gone'], media_root=MEDIA_ROOT)
+    else:
+        assert store.sessions.delete('gone', media_root=MEDIA_ROOT) == ('gone',)
+    assert get_session(holder, 'gone') is None
+    assert _secrets(store) == _text_keys('kept', kept), 'the deleted chat can still be read in state_meta'
+
+
+def test_the_text_an_earlier_releases_delete_left_goes_at_once(store):
+    """Deletes used to keep the result, goal, loop and heartbeat. The next pass drops them however young the delete is,
+    and leaves a live chat and an id recreated beside its marker alone."""
+    holder = store.holder()
+    epoch = begin_runtime_epoch(holder, instance_id='owner')
+    gone, kept = _chat(store, epoch, 'gone'), _chat(store, epoch, 'kept')
+    left = {key: store.state_meta.get(key) for key in _text_keys('gone', gone)}
+    store.sessions.delete('gone', media_root=MEDIA_ROOT)
+    for key, value in left.items():
+        store.state_meta.set(key, value)
+    store.state_meta.set(RETIRED_PREFIX + 'kept', '{"retired_at": 1}')
+    assert store.maintenance.expire_retired_receipts() == len(left)
+    assert _secrets(store) == _text_keys('kept', kept)
+    assert store.maintenance.expire_retired_receipts() == 0
+
+
+def test_text_of_a_chat_deleted_without_a_marker_goes_once_it_is_old(store):
+    """Deletes older than the marker, and sweeps whose marker was reclaimed, left the text with nothing that names the
+    delete. A chat whose goal was set before its first turn wrote the session row looks the same, but is young."""
+    import json
+    import time
+    old, now = time.time() - 8 * 86400, time.time()
+    create_session(store.holder(), 'live', 'cli')
+    for prefix in SESSION_TEXT_PREFIXES:
+        for sid, created, last in (('gone', old, old), ('live', old, old), ('new', now, 0.0), ('used', old, now)):
+            store.state_meta.set(prefix + sid, json.dumps({'goal': 'SECRET', 'created_at': created, 'last_turn_at': last}))
+    assert store.maintenance.expire_retired_receipts() == len(SESSION_TEXT_PREFIXES)
+    assert _secrets(store) == {prefix + sid for prefix in SESSION_TEXT_PREFIXES for sid in ('live', 'new', 'used')}
+
+
+@pytest.mark.parametrize('prune', [True, False], ids=['prune', 'auto-prune-off'])
+def test_tombstones_past_the_retry_horizon_are_reclaimed(store, monkeypatch, prune):
+    """Deletion tombstones recognise an exact retry for the 7-day horizon, then the maintenance pass reclaims
+    every row they hold but the deletion fence itself (B2-06), also on a store that is never pruned."""
     import time
     now = time.time()
     holder = store.holder()
@@ -345,17 +401,18 @@ def test_tombstones_past_the_retry_horizon_are_reclaimed_by_the_prune_pass(store
     young, young_id = settle_and_delete('young', now - 6 * 86400)
 
     def rows_naming(sid, admission_id):
-        from persistence.sqlite.conversation._store.terminal import ADMISSION_PREFIX, RESULT_PREFIX, identity_key
-        keys = (ADMISSION_PREFIX + admission_id, RESULT_PREFIX + admission_id,
-                identity_key('api', sid, 'r'), RETIRED_PREFIX + sid)
+        from persistence.sqlite.conversation._store.terminal import ADMISSION_PREFIX, identity_key
+        keys = (ADMISSION_PREFIX + admission_id, identity_key('api', sid, 'r'), RETIRED_PREFIX + sid)
         return [k for k in keys if store.state_meta.get(k) is not None]
-    assert len(rows_naming('old', old_id)) == 4
-    store.maintenance.prune_sessions(older_than_days=90, media_root=MEDIA_ROOT)
-    assert len(rows_naming('young', young_id)) == 4
+    assert len(rows_naming('old', old_id)) == 3
+    if prune:
+        store.maintenance.prune_sessions(older_than_days=90, media_root=MEDIA_ROOT)
+    else:
+        store.maintenance.expire_retired_receipts()
+    assert len(rows_naming('young', young_id)) == 3
     assert rows_naming('old', old_id) == [RETIRED_PREFIX + 'old'], \
         'tombstones past the horizon were not reclaimed (the deletion fence stays)'
     with pytest.raises(AuthorityRefusal, match='not_found'):
         admit_session_input(holder, epoch=epoch, **old)
     replay, _ = admit_session_input(holder, epoch=epoch, **young)
     assert replay['admission_id'] == young_id and replay['status'] == 'terminal'
-    assert admission_result(store, young_id)['result']['final_response'] == 'reply young'

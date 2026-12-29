@@ -837,6 +837,7 @@ if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
 from gateway.config import Platform, PlatformConfig
 from gateway import ask_store, inbound_record, inbox_log
 from gateway.inbound_reply_context import defuse_pasted_origin
+from gateway.obligation_resend import TEARDOWN
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception as _consume_detached_handler_exception, defer_turn_cleanup,
@@ -846,7 +847,7 @@ from gateway.platforms.base_asks import AsksMixin
 from gateway.platforms.base_owner_intake import OwnerIntakeMixin
 from gateway.platforms.base_post_delivery import run_post_delivery_callback, turn_run_generation
 from gateway.platforms.base_delivery_ledger import (
-    clear_turn_marker, finalize_final_obligation, ledger_attempted, record_final_obligation, send_ledgered_final)
+    USER_STOP, clear_turn_marker, finalize_final_obligation, ledger_attempted, record_final_obligation, send_ledgered_final)
 from gateway.platforms.base_exec_approval import (
     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
     ea_reason_label_text, ea_smart_deny_line_text, exec_approval_cmd_budget, format_approval_deadline_line,
@@ -4455,9 +4456,9 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             ttl = 0
         return response.text, int(ttl or 0)
 
-    async def _dispatch_inline_reply(self, event: MessageEvent, *, log_cmd: Optional[str] = None) -> None:
-        """Call the handler and send its reply inline, with retry, threading and
-        ephemeral deletion — no session lifecycle (active-session bypass paths)."""
+    async def _dispatch_inline_reply(self, event: MessageEvent, *, log_cmd: Optional[str] = None,
+                                     before_reply: Optional[Callable[[], Awaitable[None]]] = None) -> None:
+        """Call the handler, run ``before_reply``, send the reply inline (no session lifecycle: bypass paths)."""
         handler = self._message_handler
         if handler is None:
             raise RuntimeError("Message handler unavailable")
@@ -4471,12 +4472,12 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                 event._inline_after_reply = after_reply
         try:
             response = await handler(event)
-            if log_cmd is not None:
-                text, _ = self._unwrap_ephemeral(response)
-                if text:
-                    logger.info("[%s] Sending command '/%s' response (%d chars) to %s%s", self.name, log_cmd,
-                                len(text), event.source.chat_id,
-                                " (via deferred interaction)" if getattr(event, "suppress_public_echo", False) else "")
+            if before_reply is not None:
+                await before_reply()
+            if log_cmd is not None and (text := self._unwrap_ephemeral(response)[0]):
+                logger.info("[%s] Sending command '/%s' response (%d chars) to %s%s", self.name, log_cmd,
+                            len(text), event.source.chat_id,
+                            " (via deferred interaction)" if getattr(event, "suppress_public_echo", False) else "")
             await self._deliver_inline_command_reply(event, response, thread_meta=thread_meta)
         finally:
             # Runs even when the send failed: the hook owns resources (the /model switch lock).
@@ -4873,7 +4874,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         if task is not None and not task.done():
             logger.debug("[%s] Cancelling active processing for session %s", self.name, session_key)
             self._expected_cancelled_tasks.add(task)
-            task.cancel()
+            task.cancel(USER_STOP)
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
             except asyncio.CancelledError:
@@ -5703,8 +5704,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             self._requeue_counts.pop(session_key, None)
 
     async def cancel_background_tasks(self) -> None:
-        """Cancel in-flight background tasks (shutdown/replacement); 5s bound each,
-        stragglers are untracked and left to unwind."""
+        """Cancel in-flight background tasks (shutdown/replacement); 5s bound each, stragglers unwind untracked."""
         # Re-drain (max 5 rounds): a message arriving mid-gather spawns a task clear() would
         # untrack.
         for _ in range(5):
@@ -5713,7 +5713,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                 break
             for task in tasks:
                 self._expected_cancelled_tasks.add(task)
-                task.cancel()
+                task.cancel(TEARDOWN)
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*(asyncio.shield(t) for t in tasks), return_exceptions=True),

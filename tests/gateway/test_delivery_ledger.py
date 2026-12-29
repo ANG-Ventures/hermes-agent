@@ -24,6 +24,7 @@ from persistence.authority.undelivered import OBLIGATION_MAX_UNDELIVERED_ROWS
 from persistence.sqlite.gateway._delivery_ledger import _prune_unlocked
 from persistence_assembly import profile_scope
 from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.resends import redeliver_failed
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
@@ -409,6 +410,30 @@ def _prune(now):
     _holder()._execute_write(lambda conn: _prune_unlocked(conn, now))
 
 
+def test_recording_a_reply_at_the_row_cap_reads_no_ledger_rows_under_the_write_lock():
+    """t_eca3f175: every reply re-read the full table inside its transaction, and each row fetched hands the GIL
+    over: 0.1 s of work held the state.db write lock for 3 s on a busy gateway."""
+    now = time.time()
+    for i in range(OBLIGATION_MAX_ROWS):
+        _insert(f"de-{i:03d}", "delivered", created_at=now - 1000 + i)
+    conn, fetched = _holder()._conn, []
+    plain = conn.row_factory
+
+    def counting(cursor, row):
+        fetched.append(row)
+        return plain(cursor, row) if plain else row
+
+    conn.row_factory = counting
+    try:
+        _record("ob-new")
+    finally:
+        conn.row_factory = plain
+
+    assert len(fetched) < 25  # the table step's column list and one row of counts, never the 500 rows
+    assert _row("de-000") is None and _row("de-001") and _row("ob-new")
+    assert sum(_states().values()) == OBLIGATION_MAX_ROWS
+
+
 class TestUndeliveredBound:
     """t_c536210e: 328 abandoned + 80 failed rows (replies to deleted Discord channels) left room for
     only 92 delivered rows under the shared 500-row cap. Non-delivered rows get their own bound."""
@@ -761,10 +786,15 @@ class TestGatewayRedeliverySweep:
         _orphan("ob-1")
         if earlier_boot == "killed_inside_send":
             # The platform accepts the plain resend, then the boot dies before mark_delivered.
-            first = MagicMock()
-            first.send = AsyncMock(side_effect=asyncio.CancelledError)
-            with pytest.raises(asyncio.CancelledError):
-                await self._runner(first)._redeliver_pending_obligations()
+            first, accepted = MagicMock(), asyncio.Event()
+
+            async def never_answers(**_kwargs):
+                accepted.set()
+                await asyncio.Event().wait()
+            first.send = AsyncMock(side_effect=never_answers)
+            killed = asyncio.create_task(self._runner(first)._redeliver_pending_obligations())
+            await accepted.wait()
+            killed.cancel()
             assert first.send.call_args.kwargs["content"] == "the final answer"
         else:
             _execute("UPDATE delivery_obligations SET attempts=1 WHERE obligation_id='ob-1'")
@@ -905,7 +935,7 @@ class TestGatewayRedeliverySweep:
             await async_wait_until(lambda: transport._ws is None, timeout=5, what="dormant socket")
             _record(routing_metadata={"scope_id": "workspace", "user_id": "sender"})
             dl.mark_failed("ob-1", "send_path_degraded")
-            assert await runner._redeliver_failed_obligations_for_platform(Platform.SLACK) == 0
+            assert await redeliver_failed(runner, Platform.SLACK) == 0
             assert not outbound and _row("ob-1")["attempts"] == 0
             assert _row("ob-1")["last_error"] == "relay transport not connected"
 
@@ -935,7 +965,7 @@ class TestGatewayRedeliverySweep:
         adapter = self._adapter()
         runner = self._runner(adapter)
 
-        n = await runner._redeliver_failed_obligations_for_platform(Platform.SLACK)
+        n = await redeliver_failed(runner, Platform.SLACK)
 
         assert n == 1
         runner._async_session_store.clear_resume_pending.assert_awaited_once_with(
@@ -964,8 +994,8 @@ class TestGatewayRedeliverySweep:
             "reviewer": {Platform.SLACK: reviewer_adapter}
         }
 
-        n = await runner._redeliver_failed_obligations_for_platform(
-            Platform.SLACK, profile="reviewer"
+        n = await redeliver_failed(
+            runner, Platform.SLACK, profile="reviewer"
         )
 
         assert n == 1
@@ -980,7 +1010,7 @@ class TestGatewayRedeliverySweep:
         dl.mark_failed("ob-1", "send_path_degraded")
         runner = self._runner()
 
-        n = await runner._redeliver_failed_obligations_for_platform(Platform.SLACK)
+        n = await redeliver_failed(runner, Platform.SLACK)
 
         assert n == 0
         assert _row("ob-1")["state"] == "failed"
@@ -999,7 +1029,7 @@ class TestGatewayRedeliverySweep:
             "session store unavailable"
         )
 
-        n = await runner._redeliver_failed_obligations_for_platform(Platform.SLACK)
+        n = await redeliver_failed(runner, Platform.SLACK)
 
         assert n == 0
         adapter.send.assert_not_awaited()

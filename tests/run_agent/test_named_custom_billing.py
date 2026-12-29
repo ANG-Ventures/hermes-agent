@@ -133,6 +133,48 @@ def test_a_namespaced_model_keeps_the_price_its_endpoint_lists(home, monkeypatch
     assert turn == (key, pytest.approx(WANT), key) and calls == [key]
 
 
+KIMI = "moonshotai/Kimi-K2.7-Code"
+KIMI_WANT = (1000 * 0.95 + 100 * 4.00) / 1e6
+CHUTES = {"chutes": {"base_url": "https://llm.chutes.ai/v1", "api_key": "k-chu-1234"}}
+
+
+@pytest.mark.parametrize("listed, cost", [({}, KIMI_WANT), ({KIMI: {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}, WANT)])
+@pytest.mark.parametrize("provider", ["custom", "chutes", "custom:chutes"])
+def test_a_vendor_named_model_takes_the_vendors_rate_when_its_endpoint_lists_none(home, monkeypatch, provider, listed, cost):
+    """``provider``: as a session starts on the entry, as ``/model`` switches to it, as a delegated child runs."""
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
+    _configure(home, CHUTES)
+    agent = _agent("chutes", model=KIMI)
+    agent.provider = provider
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(cost)
+    (turn,), _calls = _rows(home)
+    assert turn[1] == pytest.approx(cost)
+
+
+@pytest.mark.parametrize("model, provider, url, priced", [
+    (KIMI, "chutes", CHUTES["chutes"]["base_url"], True),
+    ("acct/kimi-k2.7-code", "chutes", CHUTES["chutes"]["base_url"], False),
+    (KIMI, "custom", CHUTES["chutes"]["base_url"], False),
+    (KIMI, "my-box", "http://127.0.0.1:8010/v1", False),
+])
+def test_only_the_vendors_own_prefix_on_a_remote_named_entry_takes_its_rate(home, model, provider, url, priced):
+    from agent.usage_pricing import get_pricing_entry
+
+    assert (get_pricing_entry(model, provider, url) is not None) is priced
+
+
+def test_a_reprice_leaves_a_turn_its_localhost_entry_could_not_price(home):
+    """The stored row names the entry, not its address, so nothing proves the vendor served it."""
+    from plugins.blackbox.commands import _handle_reprice
+
+    _configure(home, {"my-box": {"base_url": "http://127.0.0.1:8010/v1", "api_key": "k-box-1234"}})
+    _agent("my-box", model=KIMI).run_conversation("hello")
+    assert _rows(home)[0] == [("my-box", None, "my-box")]
+    _handle_reprice(["--apply"])
+    assert _rows(home)[0] == [("my-box", None, "my-box")]
+
+
 def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):
     """An OpenCode-family entry on an Anthropic-wire model dials its address without ``/v1``."""
     from agent.dispatch_route import recorded_provider
@@ -188,6 +230,102 @@ def test_a_vendor_price_name_counts_only_on_the_vendors_host(home, monkeypatch, 
     assert agent.session_estimated_cost_usd == pytest.approx(cost)
     (turn,), calls = _rows(home)
     assert turn == (name, pytest.approx(cost), name) and calls == [name]
+
+
+# The pool names (claude-apr, claude-bpr, ...) are not here: require_loopback_lane refuses them off this machine.
+RESERVED_LANES = ("claude-api-proxy", "claude-bridge", "claude-apx-7", "cpa", "kimi-code", "kimi-cpa", "cliproxyapi")
+OWN_TARIFF = {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}
+
+
+@pytest.mark.parametrize("model", ["acct/private-v7", "acct/claude-opus-4-8"])
+@pytest.mark.parametrize("key", RESERVED_LANES)
+def test_an_entry_named_like_a_subscription_lane_on_another_host_is_priced_by_its_endpoint(home, monkeypatch, key, model):
+    """t_aff3ea6c: the lane name brought Anthropic's rate, or no price, over the one the endpoint lists."""
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {model: OWN_TARIFF})
+    _configure(home, {key: {"base_url": URL, "api_key": "k-box-1234"}})
+    agent = _agent(f"custom:{key}", model=model)
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(WANT)
+    (turn,), calls = _rows(home)
+    assert turn == ("custom", pytest.approx(WANT), "custom") and calls == ["custom"]
+
+
+def test_an_entry_named_like_a_lane_on_loopback_is_that_lane(home, monkeypatch):
+    """The bridge we run on this machine keeps its name and Anthropic's rates, whatever its /models lists."""
+    model = "claude-opus-4-8"
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {model: OWN_TARIFF})
+    _configure(home, {"claude-bridge": {"base_url": "http://127.0.0.1:18811/v1", "api_key": "k-box-1234"}})
+    agent = _agent("custom:claude-bridge", model=model)
+    agent.run_conversation("hello")
+    (turn,), calls = _rows(home)
+    assert turn[0] == "claude-bridge" and calls == ["claude-bridge"]
+    assert turn[1] == pytest.approx((1000 * 5 + 100 * 25) / 1e6)
+
+
+@pytest.mark.parametrize("lane, model, vendor, url, honoured", [
+    ("claude-bridge", "claude-opus-4-8", "anthropic", None, True),
+    ("claude-bridge", "claude-opus-4-8", "anthropic", "http://localhost:18811/v1", True),
+    ("claude-bridge", "claude-opus-4-8", "anthropic", "http://[::1]:18811/v1", True),
+    ("claude-bridge", "claude-opus-4-8", "anthropic", "https://api.anthropic.com/v1", True),
+    ("claude-bridge", "claude-opus-4-8", "anthropic", "https://api.anthropic.com.evil.example/v1", False),
+    ("claude-bridge", "claude-opus-4-8", "anthropic", "https://127.0.0.1.evil.example/v1", False),
+    ("claude-bridge", "claude-opus-4-8", "anthropic", "https://api.kimi.com/coding/v1", False),
+    ("kimi-code", "kimi-k3", "moonshotai", "https://api.kimi.com/coding/v1", True),
+    ("kimi-code", "kimi-k3", "moonshotai", URL, False),
+    ("cpa", "grok-4.5", "xai", "http://127.0.0.1:8317/v1", True),
+    ("cpa", "grok-4.5", "xai", URL, False),
+])
+def test_a_delegated_lane_name_is_honoured_only_on_its_vendors_host_or_loopback(lane, model, vendor, url, honoured):
+    """A delegated child records ``custom:<key>``; the dispatch lookup never sees it."""
+    from agent.usage_pricing import resolve_billing_route
+
+    route = resolve_billing_route(model, f"custom:{lane}", url)
+    assert route.provider == (vendor if honoured else f"custom:{lane}")
+
+
+def _delegated_agent(model):
+    """The child a ``delegation.base_url`` on URL gives: its provider is the entry's credential-pool key."""
+    from agent.subagents.config import _resolve_delegation_credentials
+    from run_agent import AIAgent
+
+    creds = _resolve_delegation_credentials({"base_url": URL, "api_key": "k-box-1234", "model": model}, None)
+    with patch("tools.schemas.get_tool_definitions", return_value=[]), patch("run_agent.OpenAI"):
+        agent = AIAgent(
+            quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s", platform="cli",
+            requested_provider=creds["provider"], **{k: creds[k] for k in ("model", "provider", "api_key", "base_url", "api_mode")})
+    agent.client = MagicMock()
+    agent.client.chat.completions.create.side_effect = lambda *a, **k: _response()
+    return agent
+
+
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("key", ["claude-bridge", "cpa"])
+@pytest.mark.parametrize("section", ["providers", "custom_providers"])
+def test_a_child_delegated_to_a_lane_named_entry_elsewhere_is_never_booked_at_the_lanes_rate(home, monkeypatch, section, key, listed):
+    """Prism 98c807b2cf73, 9023bf9f69fe: a ``providers:`` child runs as the bare key, a legacy one as ``custom:<key>``;
+    the stored name carries no URL, so ``/cost reprice`` must not find a lane in it."""
+    from plugins.blackbox.commands import handle_cost
+
+    model = "acct/claude-opus-4-8"
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata",
+                        lambda *_a, **_k: {model: OWN_TARIFF} if listed else {})
+    entry = {"base_url": URL, "api_key": "k-box-1234"}
+    _configure(home, **({"providers": {key: entry}} if section == "providers" else {"custom_providers": [{"name": key, **entry}]}))
+    agent = _delegated_agent(model)
+    assert agent.provider == (key if section == "providers" else f"custom:{key}")  # dispatch is unchanged
+    agent.run_conversation("hello")
+    want = ("custom", pytest.approx(WANT) if listed else None, "custom")
+    assert _rows(home) == ([want], ["custom"])
+    assert "APPLIED" in handle_cost("reprice --apply")
+    assert _rows(home)[0] == [want]
+
+
+def test_a_provider_plugin_named_like_a_lane_keeps_its_name_on_any_host(home, monkeypatch):
+    from agent.dispatch_route import recorded_provider
+
+    monkeypatch.setattr("agent.usage_pricing._is_named_endpoint", lambda name: name != "claude-bridge")
+    agent = SimpleNamespace(provider="claude-bridge", requested_provider="claude-bridge", base_url=URL, api_mode="", model="m")
+    assert recorded_provider(agent) == "claude-bridge"
 
 
 def test_a_route_returned_to_after_a_switch_keeps_its_name(home):
@@ -303,3 +441,105 @@ def test_a_held_stream_receipt_is_priced_on_the_entry_it_was_dispatched_on(home)
     agent.provider = agent.requested_provider = "openrouter"  # the live route moved on
     StreamingWaitMonitor._book_owned_receipts(call)
     assert agent.session_estimated_cost_usd == pytest.approx(WANT)
+
+
+OTHER = {"other": {"base_url": "http://10.0.0.8:8010/v1", "api_key": "k-other-1234"}}
+
+
+def _use(agent, name, model=MODEL, slot=""):
+    """What a reroute, a fallback and its restore do to the live route."""
+    entry = {**SPARK, **OTHER}[name]
+    agent.requested_provider, agent.base_url, agent.model, agent._model_slot = name, entry["base_url"], model, slot
+
+
+def _turn_row(home):
+    import sqlite3
+
+    with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
+        (row,) = conn.execute("SELECT provider, model, model_slot, lane_family FROM turns").fetchall()
+    return row
+
+
+def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(home, monkeypatch):
+    """Prism 3931f89e7f03: execution middleware reroutes the one call and restores the route after it."""
+    _configure(home, {**SPARK, **OTHER})
+    agent = _agent("spark-ds41f")
+    agent._model_slot = "spark"
+
+    def _reroute(api_kwargs, dispatch, **_k):
+        _use(agent, "other", "other-model", "rung")
+        try:
+            return dispatch({**api_kwargs, "model": "other-model"})
+        finally:
+            _use(agent, "spark-ds41f", slot="spark")
+
+    monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", _reroute)
+    agent.run_conversation("hello")
+    assert _turn_row(home) == ("other", "other-model", "rung", "other")
+    assert _rows(home)[1] == ["other"]
+
+
+@pytest.mark.parametrize("sent, slot", [("other-model", ""), ("wire/" + MODEL, "spark")])
+def test_a_model_only_middleware_put_in_the_request_does_not_carry_the_slot(home, monkeypatch, sent, slot):
+    """Prism c1f1a9c42c72: the agent stays on its slot, the request does not. A wire form the agent itself
+    built (row 2) is still the slot's model."""
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    agent._model_slot = "spark"
+    if slot:
+        build = agent._build_api_kwargs
+        monkeypatch.setattr(agent, "_build_api_kwargs", lambda *a, **k: {**build(*a, **k), "model": sent})
+    else:
+        monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware",
+                            lambda kwargs, dispatch, **_k: dispatch({**kwargs, "model": sent}))
+    agent.run_conversation("hello")
+    assert _turn_row(home)[1:3] == (sent, slot)
+
+
+@pytest.mark.parametrize("ending", ["fails", "abandoned", "signaled"])
+def test_a_route_that_answered_nothing_does_not_name_the_turn(home, ending):
+    """The stored shape: a fallback answers, then errors; the session is put back on its primary, which
+    never answers before the turn ends."""
+    import cli as cli_mod
+    from agent.turn_finalizer import emit_abandoned_session_ends
+
+    _configure(home, {**SPARK, **OTHER})
+    agent = _agent("other", model="other-model")
+    seen = []
+
+    def _create(*_a, **_k):
+        if not seen:
+            seen.append("answered")
+            return _response(tool=True)
+        _use(agent, "spark-ds41f", slot="spark")
+        if ending != "fails" and len(seen) == 1:
+            if ending == "abandoned":
+                emit_abandoned_session_ends([agent], "shutdown")
+            else:  # SIGTERM to a kanban worker
+                cli_mod._emit_interrupted_session_end(SimpleNamespace(agent=agent), reason="signal_15")
+            seen.append(_turn_row(home))
+        agent._interrupt_requested = True
+        raise RuntimeError("primary is down")
+
+    agent.client.chat.completions.create.side_effect = _create
+    agent.run_conversation("hello")
+    want = ("other", "other-model", "", "other")
+    assert _turn_row(home) == want
+    assert seen[1:] == ([] if ending == "fails" else [want])
+
+
+def test_a_turn_answered_on_two_routes_names_the_last_and_stays_mixed(home):
+    _configure(home, {**SPARK, **OTHER})
+    agent = _agent("spark-ds41f")
+    replies = iter([True, False])
+
+    def _create(*_a, **_k):
+        tool = next(replies)
+        # Between the calls: on to the other route. After the last one: back to the first.
+        _use(agent, "other" if tool else "spark-ds41f")
+        return _response(tool=tool)
+
+    agent.client.chat.completions.create.side_effect = _create
+    agent.run_conversation("hello")
+    assert _turn_row(home) == ("other", MODEL, "", "mixed")
+    assert sorted(_rows(home)[1]) == ["other", "spark-ds41f"]

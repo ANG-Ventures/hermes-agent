@@ -1192,8 +1192,17 @@ def claim_unseen_events_for_sub(
 
     ``inside`` is called with the events about to be claimed, in the claim's transaction: what it reads of the board
     is the board as the claim found it (no writer is between the two), and when it raises nothing is claimed.
+
+    With nothing new the write lock is not taken: the notifier asks this for every subscription every few seconds.
+    ``take_over`` and ``wake`` can have something to write without a new event, so they always take it.
     """
     key = _sub_key(task_id, platform, chat_id, thread_id)
+    kinds = list(kinds) if kinds else None
+    if take_over is None and not wake:
+        cursor, news = unseen_events_for_sub(conn, task_id=task_id, platform=platform, chat_id=chat_id,
+                                             thread_id=thread_id, kinds=kinds)
+        if not news:
+            return cursor, cursor, []
     with _kb.write_txn(conn):
         row = conn.execute("SELECT last_event_id, open_claim FROM kanban_notify_subs " + _SUB_KEY_WHERE, key).fetchone()
         if row is None:

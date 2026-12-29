@@ -83,6 +83,30 @@ def test_shell_runner_keeps_only_the_no_fsync_preload(tmp_path, name, kept):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("empty", [False, True])
+def test_shell_runner_turns_fsync_off_outside_ci_when_the_library_is_installed(tmp_path, empty):
+    # An agent's local loop has no LD_PRELOAD, so it synced every throwaway database (t_1fef1853). Set but empty is the
+    # way to ask for real fsyncs.
+    library = Path(f"/usr/lib/{os.uname().machine}-linux-gnu/libeatmydata.so")
+    expected = str(library) if library.is_file() and not empty else None
+    case = tmp_path / "test_runner_default_preload.py"
+    case.write_text(
+        "import os\n"
+        "def test_preload():\n"
+        f"    assert os.environ.get('LD_PRELOAD') == {expected!r}\n",
+        encoding="utf-8",
+    )
+    env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+    env.update({"HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0", **({"LD_PRELOAD": ""} if empty else {})})
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=180, env=env,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.platforms("posix")
 def test_shell_runner_forwards_the_upgrade_suite_ref_knobs(tmp_path):
     """tests/e2e/core/upgrade reads its start, install and object-store refs inside the runner's

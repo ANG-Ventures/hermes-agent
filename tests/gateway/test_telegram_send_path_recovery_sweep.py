@@ -8,7 +8,9 @@ from gateway.config import PlatformConfig
 from plugins.platforms.telegram import telegram_send_path_recovery as recovery
 from plugins.platforms.telegram.adapter import TelegramAdapter
 from tests.fixtures.storage_holder import raw_holder
+from tests.gateway.fixtures.resends import redeliver_failed
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
+from tests.waiting import async_wait_until
 
 
 class _Runner:
@@ -145,7 +147,12 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
                                  content=f"answer {oid}", adapter_profile="work")
         ledger.mark_failed(oid, "send_path_degraded")
 
-    loop = asyncio.get_running_loop()
+    def _states():
+        with raw_holder(storage_handle(ledger._scope().profile_dir))._read_ctx() as conn:
+            return [conn.execute("SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)).fetchone()[0]
+                    for oid in ("ob-1", "ob-2", "ob-3")]
+
+    loop, resumed = asyncio.get_running_loop(), asyncio.Event()
     stop_point, stopped, sent = asyncio.Event(), threading.Event(), []
     real_sweep = ledger.sweep_failed_for_runtime
 
@@ -160,7 +167,7 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
     async def _clear(_session_key, **_kw):
         if stop_during == "resume_clear" and not stopped.is_set():
             stop_point.set()
-            await asyncio.Event().wait()
+            await resumed.wait()
 
     async def _send(*, chat_id, content, metadata=None):
         if stop_during == "send" and not stopped.is_set():
@@ -171,24 +178,26 @@ async def test_stopping_a_profile_mid_recovery_leaves_no_reply_stranded(tmp_path
 
     runner = object.__new__(GatewayRunner)
     runner.adapters = {}
-    runner._profile_adapters = {"work": {Platform.TELEGRAM: SimpleNamespace(send=_send)}}
+    bot = SimpleNamespace(send=_send)
+    runner._profile_adapters = {"work": {Platform.TELEGRAM: bot}}
     runner.session_store = None
     runner._async_session_store = MagicMock(_store=None, clear_resume_pending=_clear)
     runner._arm_flood_timers_for_waiting_rows = AsyncMock()
 
     adapter, generation = _degraded_adapter(runner)
+    bot._background_tasks = adapter._background_tasks  # one adapter: the stub is only its send
     assert adapter._record_polling_progress(generation)
     await asyncio.wait_for(stop_point.wait(), timeout=5)
-    stop = asyncio.ensure_future(adapter.cancel_background_tasks())  # what stopping the profile does
+    del runner._profile_adapters["work"][Platform.TELEGRAM]  # what stopping the profile does
+    stop = asyncio.ensure_future(adapter.cancel_background_tasks())
     await asyncio.sleep(0)
     stopped.set()
+    resumed.set()
     await stop
+    await async_wait_until(lambda: set(_states()) == {"failed"}, what="every claim given back")
     assert sent == []
 
     # The profile starts again and its next sweep runs.
-    assert await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM, profile="work") == 3
-    with raw_holder(storage_handle(ledger._scope().profile_dir))._read_ctx() as conn:
-        states = {oid: conn.execute(
-            "SELECT state FROM delivery_obligations WHERE obligation_id=?", (oid,)).fetchone()[0]
-            for oid in ("ob-1", "ob-2", "ob-3")}
-    assert states == {"ob-1": "delivered", "ob-2": "delivered", "ob-3": "delivered"}
+    runner._profile_adapters["work"][Platform.TELEGRAM] = bot
+    assert await redeliver_failed(runner, Platform.TELEGRAM, profile="work") == 3
+    assert _states() == ["delivered"] * 3

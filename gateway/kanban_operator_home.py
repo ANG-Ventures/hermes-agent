@@ -17,11 +17,15 @@ import asyncio
 import logging
 from typing import Any, Iterable, Optional
 
+from gateway.platforms.base import classify_send_error
+
 logger = logging.getLogger(__name__)
 
 OFF = ("state", "kanban-operator-home-events-off")
 LINE_KEY = "|line"   # suffix of a WakeState.pending key: a held line never waits for, or delays, the card's turn
 LINE_MAX = 600
+RETRY_FIRST_S, RETRY_MAX_S = 30.0, 600.0   # the wait after a card's second failed try, doubled up to the max
+_PERMANENT = frozenset({"forbidden", "not_found"})   # SEND_ERROR_KINDS no later try of the same bot and chat mends
 
 
 def routes(home_sid: Any) -> bool:
@@ -75,15 +79,19 @@ def render(card: dict, item: dict) -> str:
     return text if len(text) <= LINE_MAX else text[:LINE_MAX - 1] + "…"
 
 
-async def post_lines(runner: Any, card: dict, current: dict) -> list[dict]:
+async def post_lines(runner: Any, card: dict, current: dict, now: float) -> list[dict]:
     """Send each held event of ``card`` as one line; the events still owed (their send failed) are returned. What the
-    subscribed session did itself is no news to its chat."""
+    subscribed session did itself is no news to its chat. A chat that refuses the bot, or is gone, is owed nothing; any
+    other failed send is tried again on the next tick, then after a growing wait (``card["line_retry"]``)."""
     from gateway import kanban_home_route as _hr
     from gateway.kanban_owner_wake import subscription_entry
 
+    tries, not_before = card.get("line_retry") or (0, 0.0)
+    if now < not_before:
+        return card["items"]
     target = await asyncio.to_thread(_target, runner, current.get("subs"))
     if target is None:
-        logger.info("kanban operator-home: no subscribed chat for %s; %d event(s) not posted",
+        logger.info("kanban operator-home: no subscribed chat of %s is served here; %d event(s) not posted",
                     card["task_id"], len(card["items"]))
         return []
     adapter, sub = target
@@ -92,21 +100,41 @@ async def post_lines(runner: Any, card: dict, current: dict) -> list[dict]:
     metadata = dict(sub.get("delivery_metadata") or {})
     if sub.get("thread_id"):
         metadata.setdefault("thread_id", sub["thread_id"])
+    news = [i for i in card["items"] if not (own and i.get("actor_sid") == own)]
     owed = []
-    for item in card["items"]:
-        if own and item.get("actor_sid") == own:
-            continue
+    for n, item in enumerate(news):
         try:
             res = await adapter.send(sub["chat_id"], _hr.format_for_platform(sub["platform"], render(card, item)),
                                      metadata=metadata)
-            why = _hr.send_failed(res)
+            why, kind = _failure(res)
         except Exception as exc:  # health: allow BLE001 -- one chat's failed send costs this line's try only
-            why = f"{type(exc).__name__}: {exc}"
-        if why:
+            why, kind = f"{type(exc).__name__}: {exc}", classify_send_error(exc)
+        if not why:
+            logger.info("kanban operator-home: posted %s line for %s to %s/%s", item.get("trigger"),
+                        card["task_id"], sub["platform"], sub["chat_id"])
+        elif kind in _PERMANENT:
+            logger.warning("kanban operator-home: %s/%s refuses the lines of %s (%s); %d event(s) dropped",
+                           sub["platform"], sub["chat_id"], card["task_id"], why, len(owed) + len(news) - n)
+            owed = []
+            break
+        else:
             logger.warning("kanban operator-home: line for %s (event %s) not sent (%s); held for retry",
                            card["task_id"], item.get("event_id"), why)
             owed.append(item)
-        else:
-            logger.info("kanban operator-home: posted %s line for %s to %s/%s", item.get("trigger"),
-                        card["task_id"], sub["platform"], sub["chat_id"])
+    if owed:
+        wait = min(RETRY_FIRST_S * 2 ** (tries - 1), RETRY_MAX_S) if tries else 0.0
+        card["line_retry"] = (tries + 1, now + wait)
+    else:
+        card.pop("line_retry", None)
     return owed
+
+
+def _failure(res: Any) -> tuple[Optional[str], Optional[str]]:
+    """What a send result says went wrong, and its ``SEND_ERROR_KINDS`` kind; ``(None, None)`` when it was sent."""
+    from gateway import kanban_home_route as _hr
+
+    failed = _hr.send_failed(res)
+    if not failed:
+        return None, None
+    error = str(getattr(res, "error", None) or "")
+    return error or failed, getattr(res, "error_kind", None) or classify_send_error(None, error)

@@ -194,12 +194,21 @@ def ready_relay(runner: Any, platform: Any, profile: Optional[str]) -> Any:
     return relay if relay is not None and relay_platform_ready(relay, platform) else None
 
 
+def _default_is_elsewhere(runner: Any, owner_profile: Optional[str]) -> bool:
+    """Whether ``owner_profile`` is the default profile and this gateway runs another one. ``_adapters_for_profile``
+    reads the name ``default`` as "the primary bot", which on a ``hermes -p <name>`` gateway is <name>'s: it would
+    answer for a subscription the default profile's own gateway delivers (t_1ca9d727)."""
+    if owner_profile != "default" or "default" in (getattr(runner, "_profile_adapters", None) or {}):
+        return False
+    return (getattr(runner, "_primary_profile_name", None) or runner._active_profile_name() or "default") != "default"
+
+
 def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profile: Optional[str]) -> Any:
     """Resolve a durable route without turning a missing secondary bot into primary authority."""
     adapter = runner._authorization_adapter(platform, owner_profile) or ready_relay(runner, platform, owner_profile)
     config = getattr(runner, "config", None)
     if not getattr(config, "multiplex_profiles", False):
-        return adapter
+        return None if _default_is_elsewhere(runner, owner_profile) else adapter
     # The primary's relay is the primary bot too: what it borrows it to passes the route gate below.
     primary = runner.adapters.get(platform) or ready_relay(runner, platform, None)
     if adapter is not None and adapter is not primary:

@@ -24,10 +24,11 @@ from typing import Any, Callable, Dict, Optional
 from agent.i18n import t
 from agent.interrupt_control import deliver_for_gateway_stop
 from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
+from gateway.obligation_resend import close_resends
 from gateway.restart import (
     DEFAULT_GATEWAY_BUSY_DRAIN_TIMEOUT, DEFAULT_GATEWAY_BUSY_DRAIN_TURNS,
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE, LAUNCHD_WATCHDOG_DUMP_MARGIN_S,
-    effective_stop_drain_timeout, effective_stop_watchdog_delay, resolve_cron_drain_budget,
+    effective_stop_drain_timeout, effective_stop_watchdog_delay, planned_stop_end_s, resolve_cron_drain_budget,
     resolve_armed_shutdown_watchdog_delay, resolve_elapsed_adjusted_drain,
     resolve_max_actionable_teardown_reserve_s, resolve_stop_drain_deadline_s,
 )
@@ -40,9 +41,7 @@ from gateway.run_shutdown_home_notice import (
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.run_shutdown_tool_sweep import GatewayToolSweepMixin
-from gateway.shutdown_watchdog import (
-    arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay,
-)
+from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -1771,12 +1770,14 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                     elapsed_s=_drain_elapsed_at_fit,
                 )
             )
+        if (_plan := getattr(self, "_armed_shutdown_deadline_s", None)) is not None:
+            _plan = planned_stop_end_s(self, float(_plan))  # both fits below leave the spare before the watchdog
         _stop_deadline_s = resolve_stop_drain_deadline_s(
             effective_stop_drain_timeout(self),
             getattr(self, "_launchd_exit_timeout_s", None),
             signal_driven=getattr(self, "_stop_requested_by_signal", False),
             last_teardown_s=getattr(self, "_last_shutdown_teardown_s", None),
-            armed_deadline_s=getattr(self, "_armed_shutdown_deadline_s", None),
+            armed_deadline_s=_plan,
         )
         timeout = _run_seam("resolve_elapsed_adjusted_drain", resolve_elapsed_adjusted_drain)(
             timeout,
@@ -1784,7 +1785,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             signal_driven=getattr(self, "_stop_requested_by_signal", False),
             elapsed_s=_drain_elapsed_at_fit,
             last_teardown_s=getattr(self, "_last_shutdown_teardown_s", None),
-            armed_deadline_s=getattr(self, "_armed_shutdown_deadline_s", None),
+            armed_deadline_s=_plan,
         )
         _cron_at_start = self._active_cron_job_count()
         _api_at_start = self._active_api_run_count()
@@ -1964,13 +1965,11 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
 
     def _adapter_teardown_deadline(self, ctx: GatewayShutdownMixin._StopContext) -> Optional[float]:
         """``time.monotonic()`` by which adapter teardown must end: the armed watchdog deadline (absolute
-        from the start of stop()) minus the reserve the later phases need. None before stop() started."""
+        from the start of stop()), less the planned spare and the later phases' reserve. None before stop()."""
         if ctx.started_at is None:
             return None
-        armed = getattr(self, "_armed_shutdown_deadline_s", None)
-        if armed is None:
-            armed = _armed_watchdog_delay(self)
-        return ctx.started_at + float(armed) - _POST_ADAPTER_TEARDOWN_RESERVE_S
+        armed = getattr(self, "_armed_shutdown_deadline_s", None) or _armed_watchdog_delay(self)
+        return ctx.started_at + planned_stop_end_s(self, float(armed)) - _POST_ADAPTER_TEARDOWN_RESERVE_S
 
     async def _stop_finalize_agents_and_adapters(self, ctx: GatewayShutdownMixin._StopContext) -> None:
         """Detached restart launch, agent finalization, idle-cache cleanup, adapter teardown."""
@@ -1978,9 +1977,10 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             with _log_suppressed(logging.ERROR, "Failed to launch detached gateway restart: %s"):
                 await self._launch_detached_restart_command()
         _deadline = GatewayShutdownMixin._adapter_teardown_deadline(self, ctx)
-        if _deadline is not None:
-            from gateway.run_exit_backstop import transcripts_may_run_until
-            transcripts_may_run_until(_deadline + _POST_ADAPTER_TEARDOWN_RESERVE_S)
+        if ctx.started_at is not None:  # the watchdog's own deadline: a stop that raises later has no other bound
+            from gateway.run_exit_backstop import shutdown_writes_may_run_until
+            shutdown_writes_may_run_until(
+                ctx.started_at + float(getattr(self, "_armed_shutdown_deadline_s", None) or _armed_watchdog_delay(self)))
         _done = await self._finalize_shutdown_agents(ctx.active_agents, deadline=_deadline)
         logger.info("Shutdown phase: %s of %d agent(s) finalized at +%.2fs", _done, len(ctx.active_agents), ctx.elapsed())
         # Idle cached agents too: their MemoryProviders may never have seen on_session_end().
@@ -1997,6 +1997,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                     context="shutdown idle-cache", session_key=_key)
                 for _key, _entry in _idle_agents])
             logger.info("Shutdown phase: %s of %d idle agent(s) cleaned up at +%.2fs", _done, len(_idle_agents), ctx.elapsed())
+        await close_resends(self)  # joined while the adapters can still unwind an open send
         # Settle completion flush tasks while adapters are alive so every watcher gets a retryable result.
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
@@ -2119,10 +2120,9 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         # #101064. The wait is bounded and clamped to what is left of the shutdown watchdog leash (minus the
         # reserve for the close itself), so a stuck worker can never cost us the post-close cleanup window
         # (#82161).
-        # Fork: the leash is the deadline ACTUALLY armed. The launchd one (50 s) is far below drain + grace.
         _leash = resolve_shutdown_watchdog_delay(timeout)
         if (_armed := getattr(self, "_armed_shutdown_deadline_s", None)) is not None:
-            _leash = min(_leash, float(_armed))
+            _leash = min(_leash, planned_stop_end_s(self, float(_armed)))  # launchd: far below drain + grace
         _exec_quiesce_budget = max(0.0, min(_EXECUTOR_QUIESCE_TIMEOUT, _leash - ctx.elapsed() - _POST_QUIESCE_RESERVE_S))
         _exec_live = GatewayRunner._shutdown_executor(self, drain_timeout=_exec_quiesce_budget)
         if _exec_live:
@@ -2431,9 +2431,9 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                 if ctx.timed_out:
                     await GatewayRunner._stop_interrupt_remaining_work(self, ctx)
                 from gateway.run_runtime import settle_gateway_runtime  # within what the leash has left
-                # Fork: the leash is the deadline ACTUALLY armed (THE ONE DEADLINE), not a re-derived variant.
+                # Fork: the leash comes from the deadline ACTUALLY armed (THE ONE DEADLINE), not a re-derived variant.
                 _armed = getattr(self, "_armed_shutdown_deadline_s", None)
-                _leash = float(_armed) if _armed is not None else _armed_watchdog_delay(self)
+                _leash = planned_stop_end_s(self, float(_armed) if _armed is not None else _armed_watchdog_delay(self))
                 await settle_gateway_runtime(self, _leash - ctx.elapsed(), GatewayRunner._shutdown_interrupt_reason(self))
                 await GatewayRunner._stop_finalize_agents_and_adapters(self, ctx)
                 await GatewayRunner._stop_release_runtime_state(self, ctx)

@@ -11,6 +11,7 @@ from typing import Any, Dict, Literal, Optional
 
 from agent.lane_facts import lane_of
 from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata, strip_codex_context_variant_suffix
+from agent.proxy_bypass import is_loopback_host
 from agent.reasoning_effort import GPT62_MODEL_IDS
 from utils import base_url_host_matches, base_url_hostname, base_url_origin
 
@@ -158,40 +159,39 @@ def is_notional_xai_provider(provider_name: Optional[str]) -> bool:
 
 
 # A delegated subagent dispatched at an explicit ``delegation.base_url`` records
-# its provider as the custom-provider POOL KEY (``custom:<name>``) when the
-# endpoint is a REGISTERED ``custom_providers`` entry — see
-# ``_resolve_delegation_credentials`` in tools/delegate_tool.py. ``<name>`` IS
-# the registry name of the backend the lane fronts, so a lane registered against
-# a notional relay (e.g. ``custom:claude-apr``, ``custom:claude-apx-7``) is the
-# same notional backend wearing a lane label. Without this, those turns hit the
-# ``{"custom", "local"}`` branch below and price as billing_mode="unknown" —
-# exactly the Week-30 audit gap (14 Opus turns, $166.70 notional, unpriced).
-#
-# DRY: this resolves the lane name and re-asks the EXISTING predicates. It does
-# NOT re-list any provider, so a new notional lane (a new -apx-N, a new bridge)
-# is covered automatically the moment its predicate covers the bare name.
-# A lane that does NOT resolve notional (custom:together.ai, custom:my-local)
-# is left untouched and keeps its current unknown/custom routing.
-def _resolve_notional_custom_lane(provider_name: str) -> Optional[str]:
+# its provider as ``custom:<name>`` when the endpoint is a registered entry (see
+# ``_resolve_delegation_credentials``), and ``<name>`` is the backend it fronts.
+# Unresolved, a ``custom:claude-apr`` turn was unpriced (Week-30 audit: 14 Opus
+# turns, $166.70 notional). The predicates decide, so a new lane needs no entry here.
+def _resolve_notional_custom_lane(provider_name: str, base_url: Optional[str] = None) -> Optional[str]:
     """Return the bare backend name for a notional ``custom:<name>`` lane.
 
-    ``None`` when the provider is not a custom lane, or when the lane's
-    registered name is not a known notional backend (leave it alone).
+    ``None`` when the provider is not a custom lane, when ``<name>`` is no known
+    notional backend, or when ``base_url`` is neither on this machine (a bridge we
+    run) nor the lane's own vendor: that endpoint bills its own tariff. No URL
+    recorded proves nothing against the name.
     """
-    if not provider_name.startswith("custom:"):
+    lane = provider_name.split(":", 1)[1].strip().lower() if provider_name.startswith("custom:") else ""
+    domains: tuple[str, ...] = ()  # a proxy lane (cpa) has no vendor of its own
+    if is_notional_anthropic_provider(lane):
+        domains = ("anthropic.com",)
+    elif is_notional_xai_provider(lane):
+        domains = ("x.ai",)
+    elif lane in NOTIONAL_OPENROUTER_PROVIDERS:
+        domains = ("chatgpt.com", "openai.com")
+    elif lane in NOTIONAL_MOONSHOT_PROVIDERS:
+        domains = ("kimi.com", "moonshot.ai", "moonshot.cn")
+    elif lane not in NOTIONAL_PROXY_PROVIDERS:
         return None
-    lane = provider_name.split(":", 1)[1].strip().lower()
-    if not lane:
-        return None
-    if (
-        is_notional_anthropic_provider(lane)
-        or is_notional_xai_provider(lane)
-        or lane in NOTIONAL_OPENROUTER_PROVIDERS
-        or lane in NOTIONAL_MOONSHOT_PROVIDERS
-        or lane in NOTIONAL_PROXY_PROVIDERS
-    ):
+    if not base_url or is_loopback_host(base_url_hostname(base_url)):
         return lane
-    return None
+    return lane if any(base_url_host_matches(base_url, domain) for domain in domains) else None
+
+
+def lane_name_on_foreign_host(name: str, base_url: Optional[str]) -> bool:
+    """A custom entry's key (bare or ``custom:<key>``) that is a notional lane's name, on a host that is not the lane's."""
+    lane = f"custom:{name.strip().lower().removeprefix('custom:')}"
+    return bool(_resolve_notional_custom_lane(lane)) and not _resolve_notional_custom_lane(lane, base_url)
 
 
 # Notional pricing for ChatGPT-subscription Codex providers (openai-codex).
@@ -2861,7 +2861,6 @@ def cache_stats_line(canonical_usage: Any, prompt_tokens: Any) -> Optional[str]:
     )
 
 
-
 def _is_named_endpoint(provider_name: str) -> bool:
     """A provider name that is no built-in's id: the key of a configured custom entry. A built-in's alias
     (``solar``) counts as one, as at dispatch: only the id shadows an entry. Reads no config."""
@@ -2903,7 +2902,7 @@ def resolve_billing_route(
     # branch below applies to it unchanged. Purely an alias step — a lane that is
     # not notional (custom:together.ai, custom:my-local-server) is left as-is and
     # still falls through to the {"custom", "local"} branch at the bottom.
-    _notional_lane = _resolve_notional_custom_lane(provider_name)
+    _notional_lane = _resolve_notional_custom_lane(provider_name, url)
     if _notional_lane:
         provider_name = _notional_lane
 
@@ -3516,6 +3515,19 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     )
 
 
+def _vendor_named_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
+    """The vendor's rate for a ``vendor/model`` id (``moonshotai/Kimi-K2.7-Code``) on a remote named custom endpoint
+    that lists no price. ``acct/claude-...`` names no vendor; a route with no address (a reprice) may be localhost."""
+    from hermes_cli.model_normalize import detect_vendor
+
+    prefix, _, bare = route.model.partition("/")
+    local = route.provider in {"custom", "local"} or base_url_hostname(route.base_url) in ("", "localhost", "127.0.0.1")
+    if route.billing_mode != "unknown" or local or not bare or "/" in bare or detect_vendor(bare) != prefix.lower():
+        return None
+    bare_route = replace(route, model=bare)
+    return _registry_pricing_entry(bare_route) or _lookup_official_docs_pricing(bare_route)
+
+
 def get_pricing_entry(
     model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None,
     api_key: Optional[str] = None, at: Optional[datetime] = None,
@@ -3544,18 +3556,8 @@ def _resolve_pricing_entry(
     if route.provider == "openrouter":
         if registry_entry is not None:
             return _external_pricing_entry(route) or registry_entry
-        # Notional relays (openai-codex, provider: openrouter routes) and any
-        # model absent from the curated snapshot price from the configured
-        # external catalog — models.dev by default, OpenRouter as fallback
-        # (config.yaml `pricing.external_source`). See _external_pricing_entry.
-        #
-        # Curated snapshot FIRST for the OpenAI family: a freshly-launched
-        # model (gpt-6-astra, 2026-09-04) reached the fleet's codex lane the
-        # same day and was priced in _OFFICIAL_DOCS_PRICING in the same PR —
-        # but models.dev/OpenRouter lagged, so every astra turn resolved to
-        # source="none"/$0 while a correct entry sat unused. The docstring
-        # above (external is consulted only AFTER the snapshot misses) is the
-        # contract; this makes the notional route honor it.
+        # Curated snapshot before the external catalog (_external_pricing_entry): catalogs lag a launch, and
+        # gpt-6-astra (2026-09-04) booked $0 on every turn while its snapshot row sat unused.
         snapshot = _OFFICIAL_DOCS_PRICING.get(("openrouter", route.model.lower()))
         if snapshot is not None:
             return snapshot
@@ -3584,7 +3586,7 @@ def _resolve_pricing_entry(
                 source_url=f"{route.base_url.rstrip('/')}/models", pricing_version="openai-compatible-models-api")
         if entry:
             return entry
-    return _trusted_models_dev_pricing_entry(route)
+    return _trusted_models_dev_pricing_entry(route) or _vendor_named_pricing_entry(route)
 
 
 # Usage-field candidate paths per API shape: (input/prompt total, output, cache
@@ -3660,13 +3662,11 @@ def is_known_model(
     # A proxy-lane turn (cpa + aliases) re-routed to its vendor's snapshot lane
     # carries the PROXY's endpoint URL, not a catalog's: keep the snapshot check.
     _prov = (provider or "").strip().lower()
-    _via_proxy = (_resolve_notional_custom_lane(_prov) or _prov) in NOTIONAL_PROXY_PROVIDERS
+    _via_proxy = (_resolve_notional_custom_lane(_prov, base_url) or _prov) in NOTIONAL_PROXY_PROVIDERS
     if route.provider == "openrouter" or (route.base_url and not _via_proxy):
         return True
-    # The registry row (config/model-meta.json) prices the id on the record path ahead of the
-    # snapshot (_resolve_pricing_entry), so it is a rate here too: a local file read, no network,
-    # probed only on routes that would otherwise be decided by the snapshot (every return above is True).
-    # Without it a registry-priced id (glm-5.3-cyber) read as unpriced to the fleet-variant gate.
+    # The registry row (config/model-meta.json) prices the id on the record path ahead of the snapshot, so it is
+    # a rate here too (a local read, no network): without it glm-5.3-cyber read as unpriced to the fleet-variant gate.
     try:
         if _registry_pricing_entry(route) is not None:
             return True

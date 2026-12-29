@@ -139,6 +139,7 @@ async def test_cancelled_loop_wakeup_gives_back_the_tick(env, monkeypatch):
     runner._build_process_event_source = lambda evt: SimpleNamespace(
         platform=Platform.DISCORD, chat_id=evt["chat_id"], chat_type=evt["chat_type"],
         thread_id=evt["thread_id"] or None, user_id=evt["user_id"], user_name=evt["user_name"], profile=None,
+        scope_id=None,
     )
     runner._session_key_for_source = lambda source: "agent:main:discord:channel:chat-loop"
     runner._stop_latched = lambda key: False
