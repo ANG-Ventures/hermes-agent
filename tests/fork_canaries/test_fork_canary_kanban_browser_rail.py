@@ -30,11 +30,11 @@ WRONG_BROWSER = "ws://127.0.0.1:1/devtools/browser/the-dispatcher-hosts-own-brow
 
 
 @pytest.fixture(autouse=True)
-def worker(monkeypatch):
+def worker(monkeypatch, kanban_worker):
     monkeypatch.setattr(rail, "_emitted", {})
     monkeypatch.setattr(rail, "_probe_ok", {})
     monkeypatch.setattr(kwh, "BOOT_PLACED_HOST", None)
-    for name in (kwh.PLACEMENT_ENV, "KANBAN_PLACEMENT_CAPS", "HERMES_KANBAN_OWNER_PID"):
+    for name in (kwh.PLACEMENT_ENV, "KANBAN_PLACEMENT_CAPS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_ca9a4716")
 

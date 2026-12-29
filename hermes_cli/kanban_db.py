@@ -5188,13 +5188,14 @@ def check_home_session(
     # Execution lane: a dispatched worker always owns the card it was spawned
     # for. The assignee match lives below, on :func:`_actor_profiles` (session
     # owner over env profile), not on the raw env profile (FleetReview #1074).
-    if (os.environ.get("HERMES_KANBAN_TASK") or "").strip() == task_id:
+    from agent.delegation_context import owned_kanban_task
+    worker_tid = owned_kanban_task()
+    if worker_tid and worker_tid == task_id:
         return None
     # ...and the cards it fanned out: item 1 stamps a worker's children with
     # the HUMAN home, so without this the guard refuses a worker on its own
     # fan-out (link/assign/promote/archive...). Unrelated cards that merely
     # share that home stay foreign.
-    worker_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
     if worker_tid and _worker_owns_card(
         conn, task_id, worker_tid, actor.session_ids
     ):
@@ -13925,6 +13926,12 @@ def edit_task(
 #: (:func:`_gen_task_id` -> ``t_`` + 8 hex chars). Used to recover the owner
 #: of a directory whose row never stored an explicit ``workspace_path``.
 _TASK_DIR_NAME_RE = re.compile(r"^t_[0-9a-f]{4,}$")
+
+
+def board_identity_matches(conn: sqlite3.Connection, board_id: str) -> bool:
+    """Check the worker's board identity on the handle the tool will use."""
+    row = conn.execute("SELECT board_id FROM board_identity WHERE singleton = 1").fetchone()
+    return bool(row and row[0] == board_id)
 
 
 def _conn_is_board(conn: sqlite3.Connection, board: str) -> bool:

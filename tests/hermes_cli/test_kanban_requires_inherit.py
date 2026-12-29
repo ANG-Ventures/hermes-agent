@@ -182,7 +182,7 @@ def test_unreadable_map_inherits_everything_as_before(board):
     assert {"studio-state", "docker"} <= set(khc.declared_words(_body(child)))
 
 
-def test_failfast_reroute_writes_a_reasoned_line(board, monkeypatch):
+def test_failfast_reroute_writes_a_reasoned_line(board, monkeypatch, kanban_worker):
     with kbc.connect_closing() as conn:
         tid = kb.create_task(conn, title="drain", assignee="peer", body="host: ace-ai\ndrain the queue")
         assert kb.claim_task(conn, tid) is not None

@@ -240,7 +240,9 @@ def tool(name: str, args: dict, env: dict) -> dict:
     from tools.registry import registry
     import tools.kanban_tools  # noqa: F401  (registers the tools)
 
-    with _env(env):
+    from agent import execution
+
+    with _env(env), execution.enter(execution.from_process_env()):
         raw = registry.dispatch(name, args)
     got = json.loads(raw) if isinstance(raw, str) else raw
     if not isinstance(got, dict) or got.get("error"):

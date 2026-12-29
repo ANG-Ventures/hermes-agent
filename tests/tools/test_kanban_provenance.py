@@ -8,7 +8,7 @@ from tests.fixtures.storage_seed import seed_session
 
 
 @pytest.mark.parametrize("linked,explicit", [(False, None), (True, None), (False, "override")])
-def test_worker_create_keeps_durable_origin(tmp_path, monkeypatch, linked, explicit):
+def test_worker_create_keeps_durable_origin(tmp_path, monkeypatch, linked, explicit, kanban_worker):
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_db_notify as kn
     from agent.subagents import background as async_delegation
     from tools import kanban_tools as kt

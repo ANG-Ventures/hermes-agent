@@ -1462,6 +1462,14 @@ _CHAT_PASSTHROUGH = (
 
 def cmd_chat(args):
     """Run interactive chat CLI."""
+    if getattr(args, "kanban_worker", False):
+        from agent import delegation_context as dc, execution
+        if (not execution.from_process_env().task_id or os.environ.get(dc.KANBAN_OWNER_PID_ENV)
+                or os.environ.get(dc.DELEGATED_CHILD_ENV_MARKER) or dc.is_delegated_child_context()
+                or execution.current().kind != "nested"):
+            sys.exit("--kanban-worker requires an unstamped HERMES_KANBAN_TASK outside a delegation")
+        os.environ[dc.KANBAN_OWNER_PID_ENV] = str(os.getpid())
+        execution.enter_process_from_env()
     _rewrite_retired_cli_model(args)  # fork: before the transport branch, so every launch path gets it
     from hermes_cli.stream_json import stream_json_requested
     # stream-json and the --safe-mode / --ignore-user-config bypass keep the transport client; the

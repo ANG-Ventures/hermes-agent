@@ -52,6 +52,8 @@ from hermes_cli import kanban_loop_remote as r
 link = r.Spool(sys.argv[1])
 start = link.read_start()
 os.environ.update(start["env"], HERMES_KANBAN_OWNER_PID=str(os.getpid()), HERMES_KANBAN_DB=r.NO_BOARD)
+from agent.execution import enter_process_from_env
+enter_process_from_env()
 link.watch(on_close=lambda: None)
 seen = {"env": sorted(os.environ)}
 def save():
@@ -95,7 +97,7 @@ def _profile(root, name="alpha", config=None, env="RIG_KEY=sk-rig-0123456789abcd
 
 
 @pytest.fixture
-def card(home, monkeypatch, tmp_path):
+def card(home, monkeypatch, tmp_path, execution_from_env):
     """A claimed card, with this process as its worker: what the dispatcher hands the stub."""
     monkeypatch.setattr(stub_mod, "runtime_commit", lambda: COMMIT)
     _profile(home)
@@ -423,7 +425,7 @@ def studio(card, tmp_path, monkeypatch):
                "RIG_ATTACH": attach_argv(loop, tmp_path)[2],
                "TERMINAL_ENV": "ssh", "TERMINAL_SSH_HOST": "pool-1.test", "TERMINAL_SSH_USER": "worker",
                "HOME": str(tmp_path), "PYTHONDONTWRITEBYTECODE": "1"}
-        env.pop("HERMES_KANBAN_OWNER_PID")
+        env["HERMES_KANBAN_OWNER_PID"] = "pending"
         log = tmp_path / "stub.log"
         with open(log, "wb") as sink:
             python = stub_mod.stub_argv([])[:2]
