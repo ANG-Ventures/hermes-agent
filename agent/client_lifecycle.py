@@ -10,7 +10,7 @@ import time
 from contextlib import suppress
 from typing import Any, Optional
 
-from agent.entry_key_note import is_entry_key, is_stored_key, note_entry_key, stored_env_key
+from agent.entry_key_note import credential_source, is_entry_key, is_stored_key, note_entry_key, stored_env_key
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static, lazy_attr as _lazy_attr
 from agent.route_snapshot import route_lock, route_mutation
 from hermes_cli.auth_constants import _decode_jwt_claims
@@ -896,8 +896,9 @@ class ClientLifecycleMixin:
             # edit may swap it out (#142362).
             return False
         prev = getattr(self, "_env_creds_seen", None)
-        if is_entry_key(self.api_key) and (prev is None or prev[1] != self.api_key):
-            return False  # a fallback entry's own key, which .env did not hold at the last look: an edit is not about it
+        if api_key != self.api_key and (prev is None or prev[1] != self.api_key) and self._on_entry_key(self.api_key):
+            # A fallback entry's own key, which .env holds neither now nor at the last look: an edit is not about it.
+            return False
         current_base = (self.base_url or "").strip().rstrip("/")
         unchanged = base_url == current_base and api_key == self.api_key
         if prev is None:
@@ -910,6 +911,13 @@ class ClientLifecycleMixin:
             return current_base == default_base and not unchanged and not pool_rotated
         # Adopt only while the session still runs on the registry default or the previously-seen env value.
         return (base_url, api_key) != prev and current_base in {default_base, prev[0]} and not unchanged
+
+    def _requested_provider_name(self) -> str:
+        return getattr(self, "requested_provider", "") or ""
+
+    def _on_entry_key(self, key: Any) -> bool:
+        """Whether ``key`` is a fallback entry's own on this agent's route."""
+        return is_entry_key(key, self.provider, self._requested_provider_name())
 
     @route_mutation
     def _try_refresh_env_client_credentials(self) -> bool:
@@ -1051,7 +1059,7 @@ class ClientLifecycleMixin:
             # which answers with ANTHROPIC_API_KEY or another login. Only a 401 renews it, and only through
             # the credential that issued it.
             return after_401 and self._adopt_launch_key_refresh(launch_key, refresh_anthropic_token_for_failed_key)
-        if is_entry_key(current_key):
+        if self._on_entry_key(current_key):
             # A fallback entry's own key: same owner rule. The resolver below is not asked, because it renews an
             # expired Claude Code login, which this agent does not use. Whether the key is also the stored one is
             # settled once per key, by a read that cannot renew anything.
@@ -1096,7 +1104,7 @@ class ClientLifecycleMixin:
         if launch_key == getattr(self, "_launch_api_key", None):
             self._launch_api_key = new_token  # the session keeps owning the renewed token
         else:
-            note_entry_key(new_token, "anthropic")  # so does the entry
+            note_entry_key(new_token, credential_source(self.provider, self._requested_provider_name()))  # so does the entry
         return True
 
     def _refresh_explicit_route_key(self, explicit_key: str) -> bool:

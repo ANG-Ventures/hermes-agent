@@ -13,14 +13,38 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# (profile home, sha256 of the key); never the key, never persisted. Its size is the number of distinct entry keys this
-# process has resolved, and ``set.add`` / ``set.discard`` are atomic, so it needs no lock.
-_ENTRY_KEYS: set[tuple[str, str]] = set()
+# (profile home, credential source, sha256 of the key); never the key, never persisted. Its size is the number of distinct entry keys this
+# process has resolved per source, and ``set.add`` / ``set.discard`` are atomic, so it needs no lock.
+_ENTRY_KEYS: set[tuple[str, str, str]] = set()
 
 
-def _key_id(key: str) -> tuple[str, str]:
+def _key_id(key: str, source: str) -> tuple[str, str, str]:
     from hermes_constants import hermes_home_key
-    return hermes_home_key(), hashlib.sha256(key.encode()).hexdigest()
+    return hermes_home_key(), source, hashlib.sha256(key.encode()).hexdigest()
+
+
+def credential_source(provider: str, requested_provider: str = "") -> str:
+    """Whose stored credential a route uses: ``custom:<name>`` for a ``providers:`` entry, else the canonical provider.
+
+    The same answer for a fallback entry's ``provider`` and for an agent on that entry, which holds either the entry's
+    spelling or ``custom`` plus ``requested_provider``. As the router does: a provider with its own branch (OpenRouter)
+    never reads ``providers:``; for the others an entry there, under the raw or canonical name, wins.
+    """
+    from agent import auxiliary_client as aux
+    from hermes_cli.providers import custom_provider_slug
+    from hermes_cli.runtime_provider import _get_named_custom_provider
+
+    raw = str((requested_provider if provider == "custom" else "") or provider or "").strip().lower()
+    name = aux._normalize_aux_provider(raw)
+    if name in aux._EXPLICIT_PROVIDER_BRANCHES:
+        return name
+    try:
+        entry = _get_named_custom_provider(raw, resolve_credentials=False) or _get_named_custom_provider(
+            name, resolve_credentials=False)
+    except Exception:  # health: allow BLE001 -- an unreadable config names no entry, as for the router
+        logger.debug("providers: entry for %s could not be read", raw, exc_info=True)
+        return name
+    return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")) if entry else name
 
 
 def stored_env_key(provider: str, requested_provider: str = "") -> str:
@@ -56,24 +80,26 @@ def stored_anthropic_key() -> str:
     ) or ""
 
 
-def is_stored_key(key: str, provider: str, custom_name: str = "") -> bool:
-    """Whether ``key`` is what ``provider``'s refresh reads now."""
+def is_stored_key(key: str, source: str) -> bool:
+    """Whether ``key`` is what the refresh of ``source`` (:func:`credential_source`) reads now."""
     try:
-        if custom_name:
-            return key == stored_env_key("custom", custom_name)
-        return key == (stored_anthropic_key() if provider == "anthropic" else stored_env_key(provider))
+        if source.startswith("custom:"):
+            return key == stored_env_key("custom", source)
+        return key == (stored_anthropic_key() if source == "anthropic" else stored_env_key(source))
     except Exception:  # health: allow BLE001 -- an unreadable store must not cost the route its working key
-        logger.debug("stored key for %s could not be read", provider, exc_info=True)
+        logger.debug("stored key for %s could not be read", source, exc_info=True)
         return False
 
 
-def note_entry_key(key: Any, provider: str, custom_name: str = "") -> None:
-    """Remember ``key`` as an entry's own, unless it is also what ``provider``'s refresh reads now: one value that is
-    both keeps following Settings edits and login rotation. ``custom_name``: the ``providers:`` entry it belongs to."""
+def note_entry_key(key: Any, source: str) -> None:
+    """Remember ``key`` as an entry's own on ``source``, unless it is also what that source's refresh reads now: one
+    value that is both keeps following Settings edits and login rotation. Notes of other sources are not touched."""
     if isinstance(key, str) and key:  # a callable is a main runtime's token provider
-        (_ENTRY_KEYS.discard if is_stored_key(key, provider, custom_name) else _ENTRY_KEYS.add)(_key_id(key))
+        (_ENTRY_KEYS.discard if is_stored_key(key, source) else _ENTRY_KEYS.add)(_key_id(key, source))
 
 
-def is_entry_key(key: Any) -> bool:
-    """Whether ``key`` is an entry's own, so a refresh from the stored credentials must not replace it."""
-    return isinstance(key, str) and bool(key) and _key_id(key) in _ENTRY_KEYS
+def is_entry_key(key: Any, provider: str, requested_provider: str = "") -> bool:
+    """Whether ``key`` is an entry's own on this route's source, so a refresh from the stored credentials must not
+    replace it."""
+    return bool(_ENTRY_KEYS) and isinstance(key, str) and bool(key) and (
+        _key_id(key, credential_source(provider, requested_provider)) in _ENTRY_KEYS)

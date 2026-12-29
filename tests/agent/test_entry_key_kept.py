@@ -28,7 +28,10 @@ ENTRIES = {
     "anthropic": ({"provider": "anthropic", "model": "claude-sonnet-4-6"}, "ANTHROPIC_API_KEY"),
     "openrouter": ({"provider": "openrouter", "model": "some/model"}, "OPENROUTER_API_KEY"),
     "named": ({"provider": "longcat", "model": "lc"}, "LONGCAT_API_KEY"),
+    "named-prefixed": ({"provider": "custom:LongCat", "model": "lc"}, "LONGCAT_API_KEY"),
+    "named-by-url": ({"provider": "custom", "model": "lc", "base_url": "https://longcat.example/v1"}, "LONGCAT_API_KEY"),
 }
+SHARED = "sk-ant-oat01-made-up-shared"  # one value held by two credential sources
 NAMED = {"longcat": {"base_url": "https://longcat.example/v1", "key_env": "LONGCAT_API_KEY", "models": {"lc": {}}}}
 
 
@@ -156,7 +159,7 @@ def test_a_login_an_entry_names_follows_its_rotation(wire, monkeypatch, tmp_path
     _login(tmp_path, ROTATED)
     if first_turn_before_rotation:
         pair_entry_key(entry, "fallback entry")  # the entry still holds the old token, which is now only its own
-        assert is_entry_key(LOGIN)
+        assert is_entry_key(LOGIN, "anthropic")
     assert _turns(agent, wire) == [{ROTATED}] * 2
 
 
@@ -175,8 +178,47 @@ def test_the_main_models_key_is_never_noted(wire, monkeypatch, name, main_key):
         for task in ("title_generation", "web_extract"):
             aux.call_llm(task=task, messages=base.MESSAGES, main_runtime=runtime)
     assert [key for url, key, _probe in wire if not url.startswith(PRIMARY_URL)] == [main_key] * 6
-    assert not is_entry_key(main_key)
-    assert not is_entry_key(STORED)
+    assert not entry_key_note._ENTRY_KEYS & {entry_key_note._key_id(key, entry["provider"]) for key in (main_key, STORED)}
+
+
+@pytest.mark.parametrize("name, var, stored, key", [
+    ("anthropic", "ANTHROPIC_TOKEN", LOGIN, SHARED), ("deepseek", "DEEPSEEK_API_KEY", STORED, BACKUP)])
+@pytest.mark.parametrize("other, other_var", [("named", "LONGCAT_API_KEY"), ("kimi", "KIMI_API_KEY")])
+def test_another_source_storing_the_same_value_does_not_end_the_ownership(
+        wire, monkeypatch, name, var, stored, key, other, other_var):
+    """For the other source the value is its stored key, so it is not noted there; the first entry still owns it."""
+    monkeypatch.setenv(var, stored)
+    monkeypatch.setenv(other_var, key)
+    agent = _pre_agent({**ENTRIES[name][0], "api_key": key})
+    pair_entry_key({**ENTRIES[other][0], "key_env": other_var}, "fallback entry")
+    assert _turns(agent, wire) == [{key}] * 2
+
+
+@pytest.mark.parametrize("source_provider, requested", [("deepseek", "deepseek"), ("custom", "longcat")])
+def test_an_agent_on_a_stored_key_an_entry_once_owned_follows_settings(wire, monkeypatch, source_provider, requested):
+    """The note outlives the entry's route; a new agent runs on the value because it was saved as the stored key."""
+    entry, var = ENTRIES["named" if source_provider == "custom" else "deepseek"]
+    url = NAMED["longcat"]["base_url"] if source_provider == "custom" else "https://api.deepseek.com/v1"
+    _configure(providers=NAMED)
+    monkeypatch.setenv(var, STORED)
+    pair_entry_key({**entry, "api_key": BACKUP}, "fallback entry")
+    assert is_entry_key(BACKUP, source_provider, requested)
+    monkeypatch.setenv(var, BACKUP)
+    agent = _agent(provider=source_provider, requested_provider=requested, model=entry["model"], base_url=url, api_key=BACKUP)
+    assert _turns(agent, wire, 1) == [{BACKUP}]
+    monkeypatch.setenv(var, EDITED)
+    assert _turns(agent, wire) == [{EDITED}] * 2
+
+
+def test_an_agent_on_a_stored_key_an_entry_once_owned_follows_a_base_url_saved_before_its_first_turn(wire, monkeypatch):
+    entry, var = ENTRIES["deepseek"]
+    _configure()
+    pair_entry_key({**entry, "api_key": BACKUP}, "fallback entry")
+    monkeypatch.setenv(var, BACKUP)
+    agent = _agent(provider="deepseek", model=entry["model"], base_url="https://api.deepseek.com/v1", api_key=BACKUP)
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://edited.example/v1")
+    assert _turns(agent, wire, 1) == [{BACKUP}]
+    assert [url for url, *_ in wire] == ["https://edited.example/v1/chat/completions"]
 
 
 def test_a_detached_delegation_worker_keeps_an_entrys_key(wire, monkeypatch):
