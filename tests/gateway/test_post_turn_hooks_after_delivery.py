@@ -151,14 +151,16 @@ async def test_stop_during_the_final_send_runs_no_hooks(monkeypatch, tmp_path):
             await asyncio.Event().wait()  # the final send hangs until /stop cancels it
         return await real_send(chat_id, content, reply_to=reply_to, metadata=metadata)
 
-    async def no_reply(*_a, **_kw):
-        return None
+    async def no_reply(*_a, before_reply, **_kw):
+        await before_reply()
 
     rig.adapter.send = send
     rig.adapter._dispatch_inline_reply = no_reply
     await rig.adapter.handle_message(_msg("first"))
     await asyncio.wait_for(held.wait(), 5)
+    turn = rig.adapter._session_tasks[KEY]
     await rig.adapter._dispatch_active_session_command(_msg("/stop"), KEY, "stop")
+    assert turn.done(), "the stopped turn is still running"
     await asyncio.sleep(0.2)
     assert log == [], "post-turn hooks ran after /stop"
 
@@ -262,8 +264,8 @@ async def test_stop_mid_judge_keeps_a_queued_follow_up(monkeypatch, tmp_path):
     await _wait_for(lambda: log, "judge start")
     assert [c.split("\n\n")[0] for c in rig.calls] == ["first"]
 
-    async def no_reply(*_a, **_kw):
-        return None
+    async def no_reply(*_a, before_reply, **_kw):
+        await before_reply()
 
     rig.adapter._dispatch_inline_reply = no_reply
     await rig.adapter._dispatch_active_session_command(_msg("/stop"), KEY, "stop")
