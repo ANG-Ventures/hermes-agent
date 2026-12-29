@@ -247,3 +247,23 @@ def test_a_backup_without_routines_leaves_an_empty_store_that_works(homes, monke
     assert _jobs(dst) == {}
     cron_jobs.create_job("Check.", "every 1h", name="New")
     assert set(_jobs(dst)) == {"New"}
+
+
+def test_a_backup_without_routines_removes_a_store_with_a_damaged_database(homes, monkeypatch):
+    from cron import jobs as cron_jobs
+    from cron import runtime_state
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    cron_jobs.mark_job_run(cron_jobs.create_job("Check.", "every 1h", name="Old")["id"], True)
+    runtime_state.release_anchor(dst / "cron")
+    database = dst / "cron/runtime_state.db"
+    image = database.read_bytes()
+    database.write_bytes(image[:4096] + b"\xff" * (len(image) - 4096))
+
+    _import(monkeypatch, dst, archive, keep_host=True)
+
+    assert _jobs(dst) == {}
+    cron_jobs.create_job("Check.", "every 1h", name="New")
+    assert set(_jobs(dst)) == {"New"}

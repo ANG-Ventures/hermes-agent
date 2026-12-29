@@ -89,11 +89,14 @@ def holds(conn: sqlite3.Connection, tasks: Iterable[Any]) -> dict[str, Hold]:
         found = lo.linear_settings(conn)
         if found is None:
             return {}
-        if not person.refusal(conn, found[1]):
+        if not (why := person.refusal(conn, found[1])):
             reader = _Reader(conn)
             return {t.id: held for t in tasks if (held := reader.hold(t.id, t.status))}
         whole = Hold(person.CLAIM_UNPROVEN, "It is not proven that this board never had masked texts in Linear, so no card "
                                             "on it can be claimed; linear-sync proves it or says why not.")
+        if why.startswith(person.NATIVE):
+            whole = Hold(f"linear_{person.NATIVE}", "This board has person_edits on and a card of an issue that a person "
+                         "created in Linear, so no card on it can be claimed until the operator removes person_edits.")
     except lo.LinearOutRefused as exc:
         whole = Hold(exc.code, "This board file is enrolled for Linear but needs repair, so no card on it can be claimed "
                                "until the operator repairs it.")
