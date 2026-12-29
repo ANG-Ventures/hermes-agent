@@ -129,6 +129,16 @@ def _reject_whitespace(req: _Request) -> Optional[dict[str, Any]]:
     return None
 
 
+def _reject_unlisted_prose(req: _Request, verdict: dict[str, Any]) -> dict[str, Any]:
+    """A spaced name passes ``_reject_whitespace`` on a local base_url because the server there may list one. When it
+    does not, a provider with a catalog of its own (a relay lane on 127.0.0.1) must not take the name on trust: a chat
+    message sent as ``/model <text>`` became the session's model. Self-hosted and ``custom`` endpoints still may."""
+    if (verdict["accepted"] and not verdict["recognized"] and any(ch.isspace() for ch in req.requested)
+            and not (_is_self_hosted_provider(req.normalized) or _is_self_hosted_provider(req.provider))):
+        return _reject("Model names cannot contain spaces.")
+    return verdict
+
+
 _SELF_HOSTED_PROVIDERS = frozenset({
     "lmstudio", "ollama", "local", "vllm", "llamacpp", "llama.cpp", "llama-cpp",
 })
@@ -909,5 +919,5 @@ def validate_requested_model(
             if gate(req):
                 verdict = branch(req)
                 if verdict is not None:
-                    return verdict
+                    return _reject_unlisted_prose(req, verdict)
     raise AssertionError("unreachable: _validate_catalog_fallback always decides")

@@ -17,6 +17,10 @@
     {"text": "gemini-bridge/orchestrator-argon", "provider": null, "expect": {"lane": "gemini-bridge", "kind": "id", "name": "orchestrator-argon", "window": null}},
     {"text": "Orchestrator-Argon", "provider": "gemini-bridge", "expect": {"lane": "gemini-bridge", "kind": "id", "name": "orchestrator-argon", "window": null}},
     {"text": "gemini-bridge/orchestrator-xenon", "provider": null, "expect": {"lane": "gemini-bridge", "kind": "unknown", "name": "orchestrator-xenon", "window": null}},
+    {"text": "claude-duet/fable-t", "provider": null, "expect": {"lane": "claude-duet", "kind": "id", "name": "fable-t", "window": null}},
+    {"text": "Opus-T", "provider": "claude-duet", "expect": {"lane": "claude-duet", "kind": "id", "name": "opus-t", "window": null}},
+    {"text": "sonnet-t", "provider": null, "expect": {"lane": null, "kind": "id", "name": "sonnet-t", "window": null}},
+    {"text": "claude-duet/fable-x", "provider": null, "expect": {"lane": "claude-duet", "kind": "unknown", "name": "fable-x", "window": null}},
     {"text": "openai-codex/gpt-6.2-sol", "provider": null, "expect": {"lane": "openai-codex", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
     {"text": "openai-elr/gpt-6.2-sol", "provider": null, "expect": {"lane": "openai-elr", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
     {"text": "xai-oauth/gpt-6.2-sol", "provider": null, "expect": {"lane": "xai-oauth", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
@@ -149,6 +153,8 @@
     {"slots": {"sol": "gpt-6.2-sol"}, "a": ["cpa/sol", null], "b": ["cpa/gpt-6.2-sol", null], "expect": true},
     {"slots": {"gemini-pro": "google/gemini-4-argon"}, "a": ["openrouter/gemini-pro", null], "b": ["openrouter/google/gemini-4-argon", null], "expect": true},
     {"slots": {"gemini-pro": "google/gemini-4-argon"}, "a": ["openrouter/gemini-pro", null], "b": ["openrouter/gemini-4-argon", null], "expect": false},
-    {"slots": {"argon": "orchestrator-argon"}, "a": ["gemini-bridge/argon", null], "b": ["gemini-bridge/orchestrator-argon", null], "expect": true}
+    {"slots": {"argon": "orchestrator-argon"}, "a": ["gemini-bridge/argon", null], "b": ["gemini-bridge/orchestrator-argon", null], "expect": true},
+    {"slots": {"fable": "claude-fable-5-2"}, "a": ["claude-duet/fable-t", null], "b": ["fable-t", "claude-duet"], "expect": true},
+    {"slots": {"fable": "claude-fable-5-2"}, "a": ["claude-duet/fable-t", null], "b": ["claude-duet/fable", null], "expect": false}
   ]
 }
