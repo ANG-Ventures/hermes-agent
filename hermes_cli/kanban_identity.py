@@ -312,9 +312,10 @@ _ASKED = threading.local()   # ``answers``: what this thread's open :func:`ask_o
 
 @contextlib.contextmanager
 def ask_once() -> Iterator[None]:
-    """Until it closes, :func:`worker_ancestor_profile` and :func:`operator_label_proven` look once per question on this
-    thread and then repeat the answer. Put it around a board write that asks before its lock and again under it: each
-    look opens every board, and in a busy gateway a create held the lock for 39 s of them (t_837b4158)."""
+    """Until it closes, :func:`worker_ancestor_profile` and :func:`_runs_under_operator_gateway` look once per question
+    on this thread and then repeat the answer. Put it around a board write that asks before its lock and again under it:
+    each look opens every board, and in a busy gateway a create held the lock for 39 s of them (t_837b4158). The operator
+    token is one small file and is read every time: one replaced while the write waits proves nothing any more."""
     if getattr(_ASKED, "answers", None) is not None:
         yield       # inside another one: its answers hold
         return
@@ -432,6 +433,7 @@ def _operator_gateway_pids(name: str) -> frozenset[int]:
     return frozenset(pids)
 
 
+@_asked_once
 def _runs_under_operator_gateway(name: str) -> bool:
     """True when this process IS, or descends from, the live gateway of
     operator profile ``name`` with no dispatched worker in between.
@@ -494,7 +496,6 @@ def routing_profile_identity(name: str) -> str:
     return worker_ancestor_profile() or name
 
 
-@_asked_once
 def operator_label_proven(name: str) -> bool:
     """The caller may PERSIST operator label ``name`` as itself: it presents the
     operator token, or it runs under that operator profile's live gateway with

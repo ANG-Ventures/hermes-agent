@@ -224,3 +224,28 @@ def test_a_swarm_looks_up_who_asks_before_the_lock(conn, gateway):
     with pytest.raises(model_policy.FlagshipAssigneeRefused):
         _swarm(conn)
     assert conn.execute("SELECT count(*) FROM tasks").fetchone()[0] == 4
+
+
+def _create(conn, _card):
+    return kb.create_task(conn, title="new", assignee="alpha", flagship_override_reason="why",
+                          flagship_override_author="default")
+
+
+@pytest.mark.parametrize("write", [_create, _assign, _set_model, _set_models, lambda conn, _card: _swarm(conn)])
+def test_an_operator_token_replaced_while_the_write_waits_proves_nothing(conn, gateway, monkeypatch, write):
+    gateway.pids.clear()
+    kb.operator_token_path().parent.mkdir(parents=True, exist_ok=True)
+    kb.operator_token_path().write_text("old")
+    monkeypatch.setenv(kb.OPERATOR_TOKEN_ENV, "old")
+    card = kb.create_task(conn, title="card", assignee="alpha")
+    assert write(conn, card)        # with the token it is allowed
+    card = kb.create_task(conn, title="second", assignee="alpha")
+
+    def written():
+        return [[tuple(row) for row in conn.execute(f"SELECT * FROM {table}")]
+                for table in ("tasks", "task_events", "task_comments")], _lines(conn)
+    before = written()
+    _while_it_waits(monkeypatch, lambda: kb.operator_token_path().write_text("new"))
+    with pytest.raises(model_policy.FlagshipAssigneeRefused):
+        write(conn, card)
+    assert written() == before
