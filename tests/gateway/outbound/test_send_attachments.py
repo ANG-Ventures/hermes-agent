@@ -21,10 +21,10 @@ def folder(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("text", [
-    "NAS /mnt/MEDIA:92% full", "MEDIA:92% full", "MEDIA: /mnt/media 92% full", "check MEDIA:OK", "MEDIA: the new chart is up",
+    "NAS /mnt/MEDIA:92% full", "disk MEDIA:92% full", "check MEDIA:OK", "the MEDIA: tag is documented",
     "Social Media: see https://example.com/a.png", "use MEDIA:<path> to attach", "no tag, ./chart.png",
     "write `MEDIA:./nope.png` in the text", "write `MEDIA:./chart.png` in the text", "```\nMEDIA:chart.png\n```",
-    'MEDIA: "Dune" is playing', "MEDIA: https://example.com is down", "check MEDIA:OK; see `report.pdf`", "> MEDIA:./chart.png", '{"out": "MEDIA:./chart.png"}',
+    'now on MEDIA: "Dune" is playing', "check MEDIA:OK; see `report.pdf`", "> MEDIA:./chart.png", '{"out": "MEDIA:./chart.png"}',
 ])
 def test_text_that_names_no_attachment_is_left_alone(folder, text):
     assert bind_relative_media_tags(text, str(folder)) == text
@@ -47,7 +47,8 @@ def test_a_relative_tag_becomes_a_deliverable_absolute_one(folder, tag, name):
 
 @pytest.mark.parametrize("tag", ["MEDIA:https://example.com/a.png", "MEDIA:/nowhere/run.log", "MEDIA:gone.pdf",
                                  "MEDIA:my gone file.pdf", 'MEDIA: "my gone file.pdf"',
-                                 "MEDIA: https://example.com/download", 'MEDIA: "https://example.com/download"'])
+                                 "MEDIA: https://example.com is down", "MEDIA: my gone file.pdf", "MEDIA: gone.pdf for details",
+                                 "MEDIA: my folder/gone file", "MEDIA: /mnt/media 92% full", "MEDIA: https://example.com/download", 'MEDIA: "https://example.com/download"'])
 def test_a_tag_left_in_the_text_is_reported(tag):
     assert len(unsent_media_tags(f"see {tag}")) == 1
 
@@ -78,6 +79,36 @@ def test_a_file_whose_name_ends_in_a_bracket_is_refused_not_dropped(folder):
     result, send = _tool_send("telegram:123", message, require_media=True)
     assert "Build checklist [final" in result["error"]
     send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("message, looked_for", [
+    ("MEDIA: my gone file.pdf", "my gone file.pdf"), ("Your report\n  MEDIA: my gone file.pdf\nBye", "my gone file.pdf"),
+    ("MEDIA: my gone file", "my gone file"), ("MEDIA:'my gone file'", "my gone file"), ("MEDIA:<path>", "<path>"),
+    ("[[as_document]] MEDIA: my gone file", "my gone file"), ("MEDIA:", ""), ("MEDIA: chart", "chart"),
+    ("Your report MEDIA: my gone file.pdf", "my gone file.pdf"), ("MEDIA:./chart.png MEDIA: my gone file.pdf", "my gone file.pdf"),
+    ("Your report MEDIA: my folder/gone file", "my folder/gone file"),
+    ("MEDIA: gone \"new\" plan", "gone \"new\" plan"),
+])
+def test_a_missing_file_is_refused_with_the_quoted_form(folder, monkeypatch, message, looked_for):
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", message, require_media=True)
+    send.assert_not_awaited()
+    path = f"{folder}/{looked_for}"
+    assert f"cannot attach {path} (" in result["error"]
+    assert f"MEDIA:{chr(39) + path + chr(39) if chr(34) in path else chr(34) + path + chr(34)}" in result["error"]
+
+
+@pytest.mark.parametrize("path", ["my notes.pdf", "'my notes.pdf'", "{folder}/build output.log", "~/build output.log"])
+def test_a_line_that_begins_with_the_tag_attaches_the_exact_file_and_keeps_the_caption(folder, monkeypatch, path):
+    for name in ("build", "build output.log"):
+        (folder / name).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    monkeypatch.setenv("HOME", str(folder))
+    path = path.format(folder=folder)
+    result, send = _tool_send("telegram:123", f"Your report\nMEDIA: {path}\nBye", require_media=True)
+    assert result["success"] is True
+    assert [sent for sent, _ in send.await_args.kwargs["media_files"]] == [str((folder / path.strip("'").rsplit("/")[-1]).resolve())]
+    assert send.await_args.args[3].split() == ["Your", "report", "Bye"]
 
 
 def _tool_send(target, message, *, send_result=None, **args):
