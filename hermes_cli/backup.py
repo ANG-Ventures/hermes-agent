@@ -54,7 +54,7 @@ from hermes_cli.backup_restore import (
     _get_config_path_value,
     _import_db_member,
     _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
-    restore_session_files, session_files_restorable,
+    restore_session_files, session_files_restorable, snapshot_failure_level,
     _print_replaced_data_warnings,
     _restore_auth_json,
     _restore_snapshot_entry,
@@ -2511,7 +2511,7 @@ def create_pre_update_snapshots_all_profiles(
             if snap_id:
                 results[name] = snap_id
         except Exception as exc:
-            logger.debug("Pre-update snapshot for profile %s failed: %s", name, exc)
+            logger.log(snapshot_failure_level(exc), "Pre-update snapshot for profile %s failed: %s", name, exc)
     return results
 
 

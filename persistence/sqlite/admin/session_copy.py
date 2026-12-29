@@ -166,11 +166,14 @@ def _drop_triggers(conn: sqlite3.Connection) -> None:
         conn.execute('DROP TRIGGER "{}"'.format(name.replace('"', '""')))
 
 
+TABLE_NAMES = tuple(f"session_copy_{table}" for table in ("format", "clock", "rows", "sessions", "marks"))
+
+
 def drop(conn: sqlite3.Connection) -> None:
     """Take out what ``prepare`` put in."""
     _drop_triggers(conn)
-    for table in ("format", "clock", "rows", "sessions", "marks"):
-        conn.execute(f"DROP TABLE IF EXISTS session_copy_{table}")
+    for table in TABLE_NAMES:
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def prepare(conn: sqlite3.Connection) -> bool:
