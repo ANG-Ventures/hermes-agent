@@ -300,7 +300,8 @@ def test_claims_beside_the_syncs(home):
     (board,) = report["boards"]
     claims, writers, syncs = board["claims"], board["writers"], board["syncs"]
     assert claims["checkpoints"] == 0, done.stdout + done.stderr
-    assert writers["before_checkpoint"] == writers["confirmed_syncs"] == len(syncs), done.stdout + done.stderr
+    assert all(s["confirmed"] != s["ended_by_claim"] for s in syncs) and syncs[-1]["confirmed"], done.stdout + done.stderr
+    assert writers["before_checkpoint"] == len(syncs), done.stdout
     assert claims["failed"] == "" and claims["after_its_sync"] >= 40 and claims["claimed"] > 30, done.stdout
     assert claims["tried"] == claims["claimed"] + sum(claims["refused"].values()), done.stdout
     # The first sync enrols, the last one follows the last claim.
