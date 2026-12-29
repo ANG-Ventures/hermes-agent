@@ -70,11 +70,9 @@ def pair_entry_key(entry: dict[str, Any], label: str) -> Optional[dict[str, Any]
     return _pair(entry, aux._fallback_entry_api_key(entry), label)
 
 
-class _NoEndpointKey(str):
-    """Stands in for a task block's key that must not be sent; ``resolve_provider_client`` builds no client for it."""
-
-
-NO_ENDPOINT_KEY = _NoEndpointKey("no-endpoint-known-for-this-key")
+# Stands in for a task block's key that must not be sent: no client is built for it. A string on purpose. The key
+# normalizer reads any other object as "no key", so a path that missed it would send the stored key instead.
+NO_ENDPOINT_KEY = "no-endpoint-known-for-this-key"
 
 
 def pair_task_key(task: Optional[str], provider: str, model: Optional[str], base_url: Optional[str],
@@ -86,9 +84,9 @@ def pair_task_key(task: Optional[str], provider: str, model: Optional[str], base
     row; pairing one of those here would send a relay's key to the provider's public address. ``vision`` is left
     alone: its resolver drops a key that has no URL.
     """
-    if not key or base_url or task == "vision":
+    if not key or task == "vision":
         return base_url, key
-    route = pair_entry_key({"provider": provider, "model": model, "api_key": key}, f"auxiliary.{task}")
+    route = pair_entry_key({"provider": provider, "model": model, "base_url": base_url, "api_key": key}, f"auxiliary.{task}")
     return (None, NO_ENDPOINT_KEY) if route is None else (route.get("base_url"), route["api_key"])
 
 

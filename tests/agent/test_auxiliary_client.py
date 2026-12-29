@@ -12,7 +12,7 @@ import pytest
 
 from agent.auxiliary_client import (
     _NOUS_MODEL,
-    CodexAuxiliaryClient,
+    CodexAuxiliaryClient, FailureScope,
     get_text_auxiliary_client,
     get_available_vision_backends,
     resolve_vision_provider_client,
@@ -1877,7 +1877,7 @@ class TestAuxiliaryFallbackLayering:
         mock_chain.assert_called_once_with(
             "compression",
             "ollama-cloud",
-            reason="provider unavailable",
+            reason="provider unavailable", failure_scope=FailureScope.NO_CLIENT,
             main_runtime={},
         )
 

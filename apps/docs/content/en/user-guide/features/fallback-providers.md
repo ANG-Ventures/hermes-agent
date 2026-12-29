@@ -149,7 +149,7 @@ fallback_providers:
     base_url: https://api.z.ai/api/coding/paas/v4   # the endpoint this key works on
 ```
 
-This covers `fallback_providers`, every `auxiliary.<task>.fallback_chain`, and an `auxiliary.<task>` block with its own key. When such a block is skipped, the task uses its `fallback_chain`, where entries on the same provider are passed over too; without a usable entry it fails with an error that names the fix. The `auxiliary.curator` and `auxiliary.background_review` reviews run on the main model instead. `auxiliary.vision` is not covered: set `base_url` with its key.
+This covers `fallback_providers`, every `auxiliary.<task>.fallback_chain`, and an `auxiliary.<task>` block with its own key. When such a block is skipped, the task uses its `fallback_chain`, where entries on the same provider, also under another of its names (`glm` is `zai`), are passed over too; without a usable entry it fails with an error that names the fix. The `auxiliary.curator` and `auxiliary.background_review` reviews run on the main model instead. `auxiliary.vision` is not covered: set `base_url` with its key.
 
 ### When Fallback Triggers
 

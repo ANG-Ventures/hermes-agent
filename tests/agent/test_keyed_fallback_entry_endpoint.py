@@ -13,6 +13,7 @@ import pytest
 import yaml
 
 from agent import auxiliary_client as aux
+from agent.auxiliary_chain_entry import NO_ENDPOINT_KEY
 from hermes_constants import get_hermes_home
 
 PRIMARY_URL = "https://primary.example/v1"
@@ -59,13 +60,15 @@ def _answer(request, body):
 @pytest.fixture
 def wire(monkeypatch):
     """Every request that left, as ``(url, key, is_probe)``. The primary answers 503; each Z.AI key works on
-    one endpoint only."""
-    sent = []
+    one endpoint only. No request may carry the text that stands in for a skipped block's key."""
+    sent, stand_ins = [], []
 
     def respond(request):
         body = json.loads(request.content or b"{}") if request.method == "POST" else {}
         key = request.headers.get("x-api-key") or request.headers.get("authorization", "").removeprefix("Bearer ")
         url = str(request.url)
+        if any(NO_ENDPOINT_KEY in value for value in request.headers.values()):
+            stand_ins.append(url)
         probe = body.get("messages") == [{"role": "user", "content": "ping"}]
         if "messages" not in body:
             return httpx.Response(404, json={}, request=request)
@@ -94,6 +97,7 @@ def wire(monkeypatch):
     CONFIG_OVERRIDE.clear()
     yield sent
     aux._client_cache.clear()
+    assert stand_ins == []
 
 
 CONFIG_OVERRIDE: dict = {}  # a case's own ``model`` section
@@ -459,9 +463,61 @@ def test_a_skipped_block_without_a_chain_sends_nothing_and_names_the_fix(wire, m
 
 @both_wires
 def test_a_skipped_block_goes_straight_to_its_chain(wire, monkeypatch, wants_async):
-    _skipped_block(monkeypatch, {"provider": "deepseek", "model": "deepseek-chat", "api_key": "KEY-CHAIN"})
+    _skipped_block(monkeypatch, DEEPSEEK_ENTRY)
     _call(wants_async)
     assert [(url.startswith("https://api.deepseek.com/"), key) for url, key, _probe in wire] == [(True, "KEY-CHAIN")]
+
+
+DEEPSEEK_ENTRY = {"provider": "deepseek", "model": "deepseek-chat", "api_key": "KEY-CHAIN"}
+
+
+@pytest.mark.parametrize("path", ["sync", "async", "startup-check"])
+def test_a_skipped_block_is_not_probed_on_a_cold_cache(wire, monkeypatch, path):
+    """The block names the variable the Z.AI pool is seeded from, and no endpoint was detected yet: loading that pool
+    would probe Z.AI with the very key the block must not send."""
+    monkeypatch.setenv("GLM_API_KEY", BACKUP)
+    _configure(auxiliary={TASK: {**ZAI_BLOCK, "key_env": "GLM_API_KEY", "fallback_chain": [DEEPSEEK_ENTRY]}})
+    if path == "startup-check":
+        assert aux.get_text_auxiliary_client(TASK) == (None, None)
+        assert wire == []
+        return
+    _call(path == "async")
+    assert [(url.startswith("https://api.deepseek.com/"), key) for url, key, _probe in wire] == [(True, "KEY-CHAIN")], wire
+
+
+@both_wires
+@pytest.mark.parametrize("unset", ["base_url", "api_key"])
+def test_a_null_in_the_block_is_unset(wire, monkeypatch, unset, wants_async):
+    """``base_url: null`` is how the guide writes "no URL"."""
+    monkeypatch.setenv("KIMI_API_KEY", MOONSHOT_KEY)
+    key = {"base_url": KIMI_CODE_KEY, "api_key": None}[unset]
+    _configure(auxiliary={TASK: {"provider": "kimi-coding", "model": "k3", "api_key": key, "base_url": None}})
+    _call(wants_async)
+    own = {"base_url": (KIMI_CODE, KIMI_CODE_KEY), "api_key": (MOONSHOT, MOONSHOT_KEY)}[unset]
+    assert [(url.startswith(own[0] + "/"), sent) for url, sent, _probe in wire] == [(True, own[1])], wire
+
+
+@pytest.mark.parametrize("block, entry, providers, passed_over", [
+    ("glm", "zai", {}, True),
+    ("zai", "glm", {}, True),
+    ("zai", "glm", {"glm": {"base_url": POOL_PROXY, "api_key": RELAY_KEY}}, False),
+    ("zai", "ollama", {}, False),
+], ids=["alias-block", "alias-entry", "providers-entry-named-like-the-alias", "local-server"])
+def test_a_skipped_block_passes_over_its_provider_under_any_name(wire, monkeypatch, block, entry, providers, passed_over):
+    _skipped_block(monkeypatch, {"provider": entry, "model": "glm-5", "base_url": POOL_PROXY, "api_key": RELAY_KEY},
+                   DEEPSEEK_ENTRY)
+    config = yaml.safe_load((get_hermes_home() / "config.yaml").read_text(encoding="utf-8"))
+    config["auxiliary"][TASK]["provider"] = block
+    _configure(auxiliary=config["auxiliary"], providers=providers)
+    _call(False)
+    assert [key for _url, key, _probe in wire] == ["KEY-CHAIN" if passed_over else RELAY_KEY], wire
+
+
+@pytest.mark.parametrize("failed, entry, same", [("ollama", "vllm", False), ("codex", "openai-codex", True)])
+def test_two_local_servers_are_not_one_unavailable_provider(failed, entry, same):
+    from agent.backend_identity import FailureScope
+    skip = aux._failed_backend_skip(failed, None, failure_scope=FailureScope.NO_CLIENT)
+    assert skip(entry, "m") is same
 
 
 @both_wires

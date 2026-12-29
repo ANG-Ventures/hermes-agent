@@ -30,6 +30,8 @@ class FailureScope(Enum):
     CREDENTIAL = "credential"
     #: DNS / connection-refused / unreachable host: evidence against the endpoint.
     ENDPOINT = "endpoint"
+    #: No client could be built for the provider: evidence against it under each of its names.
+    NO_CLIENT = "no_client"
 
 
 def _norm(value: Optional[str]) -> str:
@@ -88,6 +90,20 @@ def same_credential_surface(a: BackendIdentity, b: BackendIdentity) -> bool:
     return bool(a.base_url and a.base_url == b.base_url)
 
 
+def _built_in_name(provider: str) -> str:
+    """The built-in provider an alias stands for (``glm`` is ``zai``). A ``providers:`` entry keeps its own name, and
+    so do the local-server names, which all resolve to ``custom`` but are different servers."""
+    from agent.auxiliary_client import _named_custom_provider_present, _normalize_aux_provider
+
+    name = _normalize_aux_provider(provider)
+    return provider if name == "custom" or _named_custom_provider_present(provider) else name
+
+
+def same_provider(a: BackendIdentity, b: BackendIdentity) -> bool:
+    """Do two labels name one provider?"""
+    return bool(a.provider and b.provider) and _built_in_name(a.provider) == _built_in_name(b.provider)
+
+
 def same_endpoint(a: BackendIdentity, b: BackendIdentity) -> bool:
     """Do two identities sit behind the endpoint that just went unreachable?
     An unknown base_url inherits the provider default, so a shared label implies the same endpoint."""
@@ -120,7 +136,7 @@ def same_deployment(a: BackendIdentity, b: BackendIdentity) -> bool:
 
 _SCOPE_PREDICATES = {
     FailureScope.CREDENTIAL: same_credential_surface, FailureScope.ENDPOINT: same_endpoint,
-    FailureScope.MODEL: same_deployment,
+    FailureScope.MODEL: same_deployment, FailureScope.NO_CLIENT: same_provider,
 }
 
 
