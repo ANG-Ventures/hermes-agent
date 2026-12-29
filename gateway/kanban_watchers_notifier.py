@@ -23,6 +23,7 @@ from typing import Any, Callable, Optional
 
 from agent.i18n import t
 
+from gateway import kanban_operator_home as _oph
 from gateway.kanban_home_link import unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
@@ -794,6 +795,8 @@ class _WakeNoise:
         self.suppressed, self.home_echo = suppressed, home_echo
         self.s5 = _actionable_only(sub, platform, cfg)
         self.s5_home = self.s5 and ask["sub_is_home"]
+        # t_f4e8ecde: a card homed to the operator has no session the hold's later hand-off wakes; none is withheld.
+        self.operator_home = _oph.routes(ask["home_sid"])
         self.noise: dict = {}
         self.home_noise: set = set()      # noise ids set by the home-echo rule
         self.red_state: dict = {}
@@ -805,7 +808,7 @@ class _WakeNoise:
         home_sid = self.ask["home_sid"]
         # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the operator
         # wakes it later.
-        if ev.kind == "review_requested" and self.kb.is_review_hold_assignee((ev.payload or {}).get("reviewer")):
+        if ev.kind == "review_requested" and not self.operator_home and self.kb.is_review_hold_assignee((ev.payload or {}).get("reviewer")):
             return "review-hold"
         # t_fa08b93d: an operator-homed card has no home chat; the operator's own transition is still an echo.
         if (self.s5_home and _ns.is_own_echo(ev, home_sid, True)) or (
@@ -836,7 +839,7 @@ class _WakeNoise:
             return
         self.red_state[ev.id] = verdict["state"]
         self.red_keys[ev.id] = verdict["keys"]
-        why_red = _ns.red_handback_noise(verdict["keys"], self.ask["red_seen"]) if self.s5 else None
+        why_red = _ns.red_handback_noise(verdict["keys"], self.ask["red_seen"]) if self.s5 and not self.operator_home else None
         if why_red:
             self.noise[ev.id] = why_red
 

@@ -30,6 +30,9 @@ default/aegis), these events enqueue one handoff turn into it:
 (g) ``home_moved`` to a session other than the one that moved it, whatever the card's status (t_acf9069c):
     one wake per move, deduped on the event id.
 
+A card homed to ``operator:<name>`` has no home session: its handbacks are turns in the subscribed session and its
+other events lines in that chat (``kanban_operator_home``, t_f4e8ecde).
+
 Not on: heartbeats, a review handback whose PR is green or pending (the merge
 pass owns it), a ``completed`` with no gated children (the digest covers it),
 or an event the owning session made itself.
@@ -66,6 +69,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
+from gateway import kanban_operator_home as _oph
 from gateway import kanban_wake_freshness as _fresh
 from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
 
@@ -105,6 +109,7 @@ TRIGGER_PRECONDITION = "blocked_precondition"
 TRIGGER_STUCK = "stuck"
 TRIGGER_LAST_BLOCKER = "last_blocker_done"
 TRIGGER_RED_HANDBACK = "red_handback"
+TRIGGER_HANDBACK = "handback"  # t_f4e8ecde: any handback of an operator-homed card, on the hold lane too
 TRIGGER_WOKE_NONSPAWNABLE = "woke_nonspawnable"
 TRIGGER_REVIEW_DEADMAN = "review_deadman"
 # t_6a70430e: a card-owned MECHANICAL wake (hermes-home scripts/lib/card_mechanical_wake.py: a detached job's
@@ -462,6 +467,9 @@ def describe(item: dict) -> str:
                 "(3) Someone outside the fleet owes the next move: park it again and name who and what")
     elif trig == TRIGGER_RED_HANDBACK:
         out = f"handed back for review but the PR cannot land ({item.get('pr_state')})"
+    elif trig == TRIGGER_HANDBACK:
+        out = "handed back for review"
+        return out + (f'. Handback: "{reason}"' if reason else "")
     elif trig == TRIGGER_REVIEW_DEADMAN:
         out = (f"waiting {item.get('waiting_min') or '?'}m in review on you with no owner comment (review deadman "
                "tier 1): land it, request changes, or comment why it waits")
@@ -1117,16 +1125,16 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
 def _queue_row(state: WakeState, slug: str, r: Any, item: Optional[dict], now: float) -> int:
     """Hold one classified event for its card's owner. Returns events queued (0 or 1). Raises, with nothing held,
     when what it would hold cannot be written as JSON: one BLOB in there and no state is saved."""
-    if item is not None and item.get("trigger") == TRIGGER_HOME_MOVED and (
-            f"{slug}|{item['event_id']}" in state.moves_woken
-            or any(i.get("event_id") == item["event_id"]
-                   for i in (state.pending.get(f"{slug}|{r['task_id']}") or {}).get("items") or [])):
-        item = None   # a replayed move: one wake per home_moved event
     if item is None:
         return 0
-    item["queued_at"] = now
     rkey = routed_recipient(item)
-    key = f"{slug}|{r['task_id']}" + (f"|to:{rkey}" if rkey else "")
+    line = not rkey and _oph.is_line(item["kind"]) and _oph.routes(r["home_sid"])
+    key = f"{slug}|{r['task_id']}" + (f"|to:{rkey}" if rkey else _oph.LINE_KEY if line else "")
+    if item.get("trigger") == TRIGGER_HOME_MOVED and (
+            f"{slug}|{item['event_id']}" in state.moves_woken
+            or any(i.get("event_id") == item["event_id"] for i in (state.pending.get(key) or {}).get("items") or [])):
+        return 0   # a replayed move: one wake per home_moved event
+    item["queued_at"] = now
     card = state.pending.get(key) or {
         "board": slug, "task_id": r["task_id"], "home_sid": "", "title": r["title"] or "", "items": [],
     }
@@ -1185,6 +1193,22 @@ def routed_recipient(item: dict) -> str:
     if p.get("recipient_route") not in ("alerts-home", "fallback"):
         return ""
     return str(p.get("recipient_session_key") or "").strip()
+
+
+def _classify_handback(kb: Any, conn: Any, r: Any, item: dict, pr_health: Optional[PrHealthFn],
+                       memo: dict) -> Optional[dict]:
+    payload = item["payload"] or {}
+    if _oph.is_handback(item["actor_profile"], r["home_sid"]):
+        return {**item, "trigger": TRIGGER_HANDBACK, "reason": _clip(payload.get("summary"), 400)}
+    # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
+    # operator writes a fresh review_requested that wakes as usual.
+    if kb.is_review_hold_assignee(payload.get("reviewer")):
+        return None
+    verdict = handback_pr_verdict(kb, conn, {"id": r["task_id"], "result": r["result"]}, payload,
+                                  r["run_id"], pr_health, memo)
+    if not verdict["state"]:
+        return None
+    return {**item, "trigger": TRIGGER_RED_HANDBACK, "pr_state": verdict["state"], "red_keys": verdict["keys"]}
 
 
 def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
@@ -1247,16 +1271,7 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
         if r["assignee"] == "human:apollo":
             item.update(idle_todo=bool((payload or {}).get("idle_todo")), **park_facts(conn, r["task_id"], r["id"]))
     elif kind == "review_requested":
-        # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
-        # operator writes a fresh review_requested that wakes as usual.
-        if kb.is_review_hold_assignee((payload or {}).get("reviewer")):
-            return None
-        verdict = handback_pr_verdict(kb, conn, {"id": r["task_id"], "result": r["result"]}, payload,
-                                      r["run_id"], pr_health, memo)
-        if not verdict["state"]:
-            return None
-        item.update(trigger=TRIGGER_RED_HANDBACK, pr_state=verdict["state"],
-                    red_keys=verdict["keys"])
+        return _classify_handback(kb, conn, r, item, pr_health, memo)
     elif kind == "review_deadman":
         # t_1e0ffee4: the review deadman's tier-1 page as an event (hermes-home kanban-review-deadman.py)
         item.update(trigger=TRIGGER_REVIEW_DEADMAN, waiting_min=(payload or {}).get("waiting_min"))
@@ -1418,9 +1433,10 @@ def subscription_entry(runner: Any, sub: dict) -> Any:
 
 def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
                        read_row: Callable[[str], Optional[dict]]):
-    """:func:`resolve_owner`, and for a needs_input block of an ``operator:<name>`` card the live session of the
-    chat that is subscribed to be woken (t_9d1c4129). Such a card has no session of its own, so when the contention
-    gate sent the subscription's wake as a notify, the block reached nobody (t_b8cc2b1e, 2026-12-28 11:37, 2 h 20).
+    """:func:`resolve_owner`, and for a needs_input block or a handback (t_f4e8ecde) of an ``operator:<name>`` card the
+    live session of the chat that is subscribed to be woken (t_9d1c4129). Such a card has no session of its own, so
+    when the contention gate sent the subscription's wake as a notify, the block reached nobody (t_b8cc2b1e,
+    2026-12-28 11:37, 2 h 20).
     A human-owned card is left out: the notifier defers that wake itself (``kanban_wake_defer``)."""
     from types import SimpleNamespace
 
@@ -1435,15 +1451,15 @@ def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
     if entry is not None or not kb.is_operator_home(card["home_sid"]) \
             or _defer.human_owner(SimpleNamespace(assignee=current.get("assignee")), ()):
         return entry
-    asks = [i for i in card["items"] if i.get("trigger") == TRIGGER_NEEDS_INPUT]
+    asks = [i for i in card["items"] if i.get("trigger") in (TRIGGER_NEEDS_INPUT, TRIGGER_HANDBACK)]
     if not asks:
         return None
     subs = [s for s in current.get("subs") or [] if s.get("delivery_mode") in ("notify+wake", "wake")]
-    for sub in sorted(subs, key=lambda s: int(s.get("created_at") or 0), reverse=True):   # the newest first
+    for sub in _oph.newest_first(subs):
         entry = subscription_entry(runner, sub)
         if entry is not None:
-            # As before, no turn for the card's other events: the notifier posts a line for its TERMINAL_KINDS,
-            # the rest (a comment, a changed home) end here.
+            # No turn for the card's other events: the notifier posts a line for its TERMINAL_KINDS, and the rest
+            # (a comment, a changed home) are lines of kanban_operator_home.
             card["items"] = asks
             return entry
     return None
@@ -1455,6 +1471,13 @@ def is_chat_origin(entry: Any) -> bool:
         return False
     plat = str(getattr(getattr(origin, "platform", None), "value", getattr(origin, "platform", "")))
     return plat.lower() not in _NON_CHAT_PLATFORMS
+
+
+def sub_wake_kinds(task: Any) -> frozenset:
+    """:data:`SUB_WAKE_KINDS`, and on an operator-homed card every handback: the owner-wake gives each one a turn too."""
+    from hermes_cli.kanban_db import is_operator_home
+
+    return SUB_WAKE_KINDS | {"review_requested"} if is_operator_home(getattr(task, "session_id", None)) else SUB_WAKE_KINDS
 
 
 def _log_needs_input_cut(key: str, before: list[dict], after: list[dict], why: str) -> None:
@@ -1708,6 +1731,19 @@ def _expire_held(state, key, now):
         state.pending.pop(key, None)
 
 
+async def _posted_as_lines(runner, state, key, card, current, now):
+    """Whether these are the lines of an operator-homed card. Not any more, once the card has a session for its home
+    or the switch is off: then they take the owner path. A line whose send failed stays in ``card``."""
+    if not key.endswith(_oph.LINE_KEY) or current.get("home_conversation_id") or not _oph.routes(card["home_sid"]):
+        return False
+    owed = await _oph.post_lines(runner, card, current)
+    for i in card["items"]:
+        if i["trigger"] == TRIGGER_HOME_MOVED and i not in owed:
+            state.moves_woken[f"{card['board']}|{i['event_id']}"] = now
+    card["items"] = owed
+    return True
+
+
 async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_on, finish):
     import asyncio
     from gateway import kanban_boomerang_wake as _ah
@@ -1814,14 +1850,13 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if current is None or wake_off(current.get("body")):
             state.pending.pop(key, None)  # card gone, or opted out while held
             continue
-        live = _live_items(card, current, now)
-        if not live:
-            state.pending.pop(key, None)
-            continue
-        card["items"] = live
+        card["items"] = _live_items(card, current, now)
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
         card["title"] = current.get("title") or card.get("title") or ""
+        if not card["items"] or await _posted_as_lines(runner, state, key, card, current, now):
+            _expire_held(state, key, now)
+            continue
         try:
             entry = await asyncio.to_thread(resolve_card_owner, kb, runner, card, current, _hr.read_session_row)
             cid = None if card.get("recipient") else current.get("home_conversation_id")

@@ -32,6 +32,7 @@ OWNER_WAKE_TRIGGER_EVENTS = {
     ow.TRIGGER_LAST_BLOCKER: [("completed", {"summary": "done"})],
     ow.TRIGGER_RED_HANDBACK: [("review_requested", {"own_repo": True, "pr_state": "red"}),
                               ("review_requested", {"own_repo": True, "pr_state": "dirty"})],
+    ow.TRIGGER_HANDBACK: [("review_requested", {"reviewer": "_review-hold", "summary": "PR ready"})],
     ow.TRIGGER_WOKE_NONSPAWNABLE: [("skipped_nonspawnable", {"assignee": "apollo"})],
     ow.TRIGGER_REVIEW_DEADMAN: [("review_deadman", {"waiting_min": 25})],
     ow.TRIGGER_MECHANICAL_WAKE: [("mechanical_wake", {"source": "detached-run", "text": "rc=1"})],
@@ -98,7 +99,7 @@ def test_every_owner_wake_reason_is_dispositioned(trigger):
         verdict = wake_disposition(kind, payload, PLAIN, retries=0)
         if kind != "blocked" and trigger in (ow.TRIGGER_NEEDS_INPUT, ow.TRIGGER_PRECONDITION, ow.TRIGGER_WOKE_NONSPAWNABLE,
                                             ow.TRIGGER_PARKED_HANDBACK, ow.TRIGGER_FOREIGN_COMMENT, ow.TRIGGER_HOME_MOVED,
-                                            ow.TRIGGER_TRIAGE):
+                                            ow.TRIGGER_TRIAGE, ow.TRIGGER_HANDBACK):
             assert verdict == SURFACE, (trigger, kind)
         elif trigger == ow.TRIGGER_RED_HANDBACK and payload["pr_state"] == "red":
             assert verdict == NONE, (trigger, kind)   # t_88864f95: an unconflicted red takes no fork
