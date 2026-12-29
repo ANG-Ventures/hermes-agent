@@ -49,7 +49,7 @@ def _nobody_to_ask(runner, session_key: str) -> str | None:
     if runner is None or not session_key or session_key not in runner._running_agents:
         return "this is not a running gateway chat turn"
     if (context._is_single_query_approval_context() or gate._unattended_platform_without_approver()
-            or gate._gateway_notify_cb(session_key) is None or not context.approver_attached()):
+            or gate._gateway_notify_cb(session_key) is None or not context.approver_attached()):  # approval-gate-ok: channel lookup, asks nobody
         return "nobody who can approve is connected to this session"
     return None
 
@@ -125,7 +125,7 @@ def gateway_restart_tool(reason: str) -> str:
     coordinator = runner._get_deferred_restart_coordinator()
     if pending := coordinator.pending_for_session(session_key):
         return _filed(pending, "already filed")
-    verdict = request_elicitation_consent(
+    verdict = request_elicitation_consent(  # approval-gate-ok: a restart needs the owner's yes, also with approvals off
         f"Restart the gateway: {reason}",
         f"Only {who} can approve. Restarts the Hermes gateway after this turn ends; every chat on this gateway is "
         "affected. This approval covers one restart.",
