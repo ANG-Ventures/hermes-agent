@@ -264,7 +264,8 @@ def _load_hermes_config_yaml(text: str | None = None) -> dict[str, Any]:
     return root
 
 
-_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "lock_hold_ledger", "replay_identity"}
+_SUPPORTED_LCM_CONFIG_YAML_KEYS = {"context_threshold", "fresh_tail_shrink_over_threshold", "lock_hold_ledger", "replay_identity",
+                                   "side_checkpoint"}
 
 
 def _ignored_lcm_config_yaml_keys(cfg: dict[str, Any] | None = None) -> list[str]:
@@ -390,6 +391,12 @@ def _hermes_lcm_value(key: str):
 def lock_hold_ledger_enabled() -> bool:
     """``lcm.lock_hold_ledger`` (default on): record holds of the lcm.db write lock of 2 s or more."""
     return not _config_bool_disabled(_hermes_lcm_value("lock_hold_ledger"))
+
+
+def side_checkpoint_enabled() -> bool:
+    """``lcm.side_checkpoint`` (default off): WAL checkpoints of lcm.db on a side thread, not inside a commit."""
+    raw = _hermes_lcm_value("side_checkpoint")
+    return raw is True or str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _hermes_lcm_int(key: str, default: int) -> int:

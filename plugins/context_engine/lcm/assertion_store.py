@@ -251,7 +251,7 @@ class AssertionStore:
             refuse_schema_version_too_new(conn)
             configure_connection(conn)
         conn.row_factory = sqlite3.Row
-        return guard_connection(conn)
+        return guard_connection(conn, checkpoints_aside=not self.read_only)
 
     def _init_db(self) -> None:
         if self.read_only:

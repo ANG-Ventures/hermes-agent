@@ -51,7 +51,7 @@ from .fts_rebuild import (
     rebuild_was_interrupted,
     rebuild_was_started,
 )
-from .sqlite_util import guard_connection
+from .sqlite_util import GuardedConnection, guard_connection
 
 logger = logging.getLogger(__name__)
 
@@ -109,12 +109,10 @@ def configure_connection(conn: sqlite3.Connection) -> None:
                           write transaction commit.  WAL + FULL is the only
                           combination SQLite guarantees survives power loss
                           without data loss (NORMAL may lose the WAL index).
-    - wal_autocheckpoint=500 : after 500 WAL pages (~2 MB) SQLite will try
-                               an automatic passive checkpoint.  This is a
-                               best-effort hint — it is silently skipped when
-                               another connection holds a read transaction.
-                               Under checkpoint starvation WAL can grow well
-                               beyond this trigger.
+    - wal_autocheckpoint=500 : after 500 WAL pages (~2 MB) the COMMIT that crosses the mark also runs a passive
+                               checkpoint, best effort: skipped while another connection holds a read transaction,
+                               so WAL can grow well beyond it. ``lcm.side_checkpoint: true`` sets 0 and leaves the
+                               work to state.db's side checkpointer (``GuardedConnection.move_checkpoints_aside``).
     - journal_size_limit=67108864 (64 MiB) : limits the WAL file size after
                                              a successful checkpoint or reset.
                                              It does NOT force a checkpoint
@@ -141,6 +139,8 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA wal_autocheckpoint=500")
     conn.execute("PRAGMA journal_size_limit=67108864")
     conn.execute("PRAGMA mmap_size=268435456")
+    if isinstance(conn, GuardedConnection):
+        conn.move_checkpoints_aside()
 
 
 def _execute_wal_conversion_with_lock_retry(

@@ -54,6 +54,10 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     Tests: tests/context_engine/test_lcm_api_content_sidecar.py, tests/agent/test_tool_row_sidecar_hygiene.py.
   - lcm.db write-lock hold ledger (t_1792b8ac, 2026-12-26): sqlite_util.py `_HoldLedger`, hooked into `GuardedConnection`;
     db_bootstrap.py wraps its background connections in `guard_connection`. Switch `lcm.lock_hold_ledger` (default on). Canary: tests/context_engine/test_lcm_lock_hold_ledger.py.
+  - WAL checkpoints on a side thread (t_adaefd15, 2026-12-29): switch `lcm.side_checkpoint`, default off. db_bootstrap.py
+    `configure_connection`, assertion_store.py and trajectory_store.py call sqlite_util.py
+    `GuardedConnection.move_checkpoints_aside`, which sets wal_autocheckpoint=0 and reports commits to state.db's
+    checkpointer (`persistence_assembly.side_checkpointer`). Canary: tests/context_engine/test_lcm_side_checkpoint.py.
   - FTS deep check on a private copy (t_18e89bb6, 2026-12-27): fts_integrity.py (fork-only) holds
     `check_external_content_fts_integrity`; fts_index.py (fork-only) holds helpers moved out of db_bootstrap.py unchanged.
     Upstream runs the check as an INSERT on the live, shared connection: it holds the write lock throughout and its
