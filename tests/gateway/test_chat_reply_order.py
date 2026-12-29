@@ -1,0 +1,320 @@
+"""Replies of one chat reach the platform in the order their turns finished, on both chat queues.
+
+Real GatewayRunner, SessionAuthority, drain, delivery ledger and SQLite; the agent turn and the platform are
+stand-ins. A send is held by an event. Nothing here passes by running one thing at a time: while a send is
+held, a second chat gets a whole turn and its reply (``_another_chat_is_answered``), which is also the
+time in which a follower that is free to run would run.
+"""
+import asyncio
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from gateway.config import GatewayConfig, Platform
+from gateway.platforms.base import SendResult
+from gateway.platforms.event import MessageEvent
+from tests.gateway.test_shared_busy_receive_loop import Adapter, _statuses
+from tests.waiting import async_wait_until
+
+
+class HeldAdapter(Adapter):
+    """``hold(text)`` keeps the send of *text* open until ``release(text)``. ``one_at_a_time``: a chat's
+    sends share a lock, as Telegram's do."""
+
+    def __init__(self, one_at_a_time=False):
+        super().__init__()
+        self.gates, self.entered, self.failures, self.locks = {}, {}, {}, {}
+        self.one_at_a_time = one_at_a_time
+        self.unwinding = None  # a gate the cancelled send waits on before it ends
+
+    def hold(self, text):
+        self.gates[text], self.entered[text] = asyncio.Event(), asyncio.Event()
+
+    def release(self, text):
+        self.gates[text].set()
+
+    async def send(self, chat_id, content, reply_to=None, metadata=None):
+        lock = self.locks.setdefault(chat_id, asyncio.Lock()) if self.one_at_a_time else asyncio.Lock()
+        async with lock:
+            if self.failures.get(content):
+                return self.failures[content].pop(0)()
+            if content in self.gates:
+                self.entered[content].set()
+                try:
+                    await self.gates[content].wait()
+                except asyncio.CancelledError:
+                    if self.unwinding is not None:
+                        await self.unwinding.wait()
+                    raise
+            return await super().send(chat_id, content, reply_to, metadata)
+
+    @property
+    def replies(self):
+        return [text.removeprefix('reply to ') for text in self.sent if text.startswith('reply to ')]
+
+
+@pytest.fixture(params=['durable', 'in-process'])
+def queue(request):
+    if request.param == 'durable':
+        request.getfixturevalue('durable_chat_queue')
+    return request.param
+
+
+async def _chat(monkeypatch, *, mark=True, adapter=None):
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_results import execution_result
+
+    monkeypatch.setenv('TELEGRAM_ALLOWED_USERS', 'fixture-user')
+    runner = GatewayRunner(GatewayConfig())
+    monkeypatch.setattr(runner, '_read_user_config', lambda: {'approvals': {'destructive_slash_confirm': False}})
+    adapter = adapter or HeldAdapter()
+    adapter.gateway_runner = runner  # as GatewayRunner._create_adapter binds every adapter
+    runner.adapters = {Platform.TELEGRAM: adapter}
+    authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
+    runner._wire_adapter_handlers(adapter)
+    turns, ran = {}, []
+
+    async def turn(event, source, quick_key, run_generation):
+        if mark:
+            await runner._mark_durable_active_turn(event, quick_key)
+        ran.append(event.text)
+        if event.text in turns:
+            await turns[event.text].wait()
+        if (captured := execution_result.get()) is not None:  # None on the in-process queue
+            captured['result'] = {'final_response': 'reply to ' + event.text, 'messages': []}
+        return 'reply to ' + event.text
+    monkeypatch.setattr(runner, '_handle_message_with_agent', turn)
+
+    async def say(text, chat='chat-a'):
+        source = adapter.build_source(chat_id=chat, chat_type='dm', user_id='fixture-user')
+        await asyncio.wait_for(
+            adapter.handle_message(MessageEvent(text=text, source=source, message_id=f'{chat}-{text}')), 15)
+    return SimpleNamespace(runner=runner, authority=authority, adapter=adapter, turns=turns, ran=ran, say=say)
+
+
+async def _sending(chat, held, texts=('one', 'two')):
+    """*texts* arrive while the first turn runs; returns once the reply to *held* is being sent, and held."""
+    chat.turns[texts[0]] = asyncio.Event()
+    chat.adapter.hold('reply to ' + held)
+    await chat.say(texts[0])
+    await async_wait_until(lambda: chat.ran == [texts[0]], what='the first turn')
+    for text in texts[1:]:
+        await chat.say(text)
+    chat.turns[texts[0]].set()
+    await asyncio.wait_for(chat.adapter.entered['reply to ' + held].wait(), 15)
+
+
+async def _another_chat_is_answered(chat, text='elsewhere'):
+    await chat.say(text, chat='chat-b')
+    await async_wait_until(lambda: text in chat.adapter.replies, what='the second chat, not held by the first')
+
+
+async def _answered(chat, *texts):
+    """Exactly these replies of chat A, in this order."""
+    def of_a():
+        return [text for text in chat.adapter.replies if not text.startswith('elsewhere')]
+    await async_wait_until(lambda: len(of_a()) >= len(texts), what=f'{texts}, got {of_a()}', timeout=20)
+    assert of_a() == list(texts)
+
+
+def _ledger_states():
+    from hermes_constants import get_hermes_home
+    states = []
+    for path in get_hermes_home().rglob('*.db'):
+        with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as db:
+            if db.execute("select 1 from sqlite_master where name = 'delivery_obligations'").fetchone():
+                states += [row[0] for row in db.execute('select state from delivery_obligations order by rowid')]
+    return states
+
+
+@pytest.fixture
+def later(monkeypatch):
+    """``later(seconds)`` moves the loop's clock: every timer due by then fires now."""
+    loop_offset = [0.0]
+
+    def move(seconds):
+        loop = asyncio.get_running_loop()
+        if not loop_offset[0]:
+            real = loop.time
+            monkeypatch.setattr(loop, 'time', lambda: real() + loop_offset[0], raising=False)
+        loop_offset[0] += seconds
+    return move
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mark', [True, False], ids=['crash-marker', 'no-crash-marker'])
+async def test_a_held_first_reply_is_not_overtaken(monkeypatch, queue, mark):
+    chat = await _chat(monkeypatch, mark=mark)
+    await _sending(chat, 'one')
+    await _another_chat_is_answered(chat)
+    assert chat.ran == ['one', 'elsewhere'], 'the next turn started before the reply was out'
+    chat.adapter.release('reply to one')
+    await _answered(chat, 'one', 'two')
+
+
+@pytest.mark.asyncio
+async def test_a_reply_held_for_minutes_is_not_overtaken(monkeypatch, queue, later):
+    """There is no time limit after which the next turn goes ahead."""
+    chat = await _chat(monkeypatch)
+    chat.turns['two'] = asyncio.Event()
+    chat.adapter.hold('reply to two')
+    await _sending(chat, 'one')
+    chat.adapter.release('reply to one')
+    await async_wait_until(lambda: 'two' in chat.ran, what='the second turn')
+    await chat.say('three')
+    chat.turns['two'].set()
+    await asyncio.wait_for(chat.adapter.entered['reply to two'].wait(), 15)
+    for n in range(3):
+        later(100)
+        await _another_chat_is_answered(chat, f'elsewhere {n}')
+    assert 'three' not in chat.ran
+    chat.adapter.release('reply to two')
+    await _answered(chat, 'one', 'two', 'three')
+
+
+@pytest.mark.asyncio
+async def test_a_reply_that_is_retried_is_not_overtaken(monkeypatch, queue):
+    chat = await _chat(monkeypatch)
+    chat.adapter.failures['reply to one'] = [
+        lambda: SendResult(success=False, error='ConnectError: network', retryable=True)]
+    chat.turns['one'] = asyncio.Event()
+    await chat.say('one')
+    await async_wait_until(lambda: chat.ran == ['one'], what='the first turn')
+    await chat.say('two')
+    chat.turns['one'].set()
+    await _answered(chat, 'one', 'two')
+
+
+@pytest.mark.asyncio
+async def test_a_send_that_raises_frees_the_next_turn_once(monkeypatch, queue):
+    def down():
+        raise RuntimeError('platform down')
+    chat = await _chat(monkeypatch)
+    chat.adapter.failures['reply to one'] = [down] * 9
+    chat.turns['one'] = asyncio.Event()
+    await chat.say('one')
+    await async_wait_until(lambda: chat.ran == ['one'], what='the first turn')
+    await chat.say('two')
+    chat.turns['one'].set()
+    await _answered(chat, 'two')
+    assert chat.ran == ['one', 'two']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('during', ['the send', 'the turn'])
+async def test_a_cancelled_sender_frees_the_next_turn_once(monkeypatch, durable_chat_queue, during):
+    chat = await _chat(monkeypatch)
+    if during == 'the send':
+        await _sending(chat, 'one')
+        await _another_chat_is_answered(chat)
+        assert 'two' not in chat.ran
+    else:
+        chat.turns['one'] = asyncio.Event()
+        await chat.say('one')
+        await async_wait_until(lambda: chat.ran == ['one'], what='the first turn')
+        await chat.say('two')
+    [sender] = [task for key, task in chat.adapter._session_tasks.items() if 'chat-a' in key]
+    sender.cancel()
+    await asyncio.wait({sender})
+    chat.turns['one'].set()
+    await _answered(chat, 'two')
+    assert [text for text in chat.ran if text != 'elsewhere'] == ['one', 'two']
+
+
+@pytest.mark.asyncio
+async def test_a_kill_during_the_send_finds_one_owner_for_each_message(monkeypatch, durable_chat_queue):
+    """The crash marker goes before the send (the ledger row owns the reply, so no boot sends it twice for
+    the marker) and the next message is still ``queued``, not a started turn boot calls lost."""
+    chat = await _chat(monkeypatch)
+    await _sending(chat, 'one')
+    await _another_chat_is_answered(chat)
+    [entry] = [entry for key, entry in chat.runner.session_store._entries.items() if 'chat-a' in key]
+    assert entry.active_turn_token is None
+    assert _statuses(chat.authority) == {'one': 'terminal', 'two': 'queued', 'elsewhere': 'terminal'}
+    assert _ledger_states()[0] == 'attempting'
+    chat.adapter.release('reply to one')
+    await _answered(chat, 'one', 'two')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('command', ['/stop', '/new'])
+@pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
+async def test_a_command_ends_the_held_reply_before_the_next_turn(monkeypatch, durable_chat_queue, command, held):
+    """The old reply never arrives after the new one: the command cancels its sender, and the next turn
+    waits until that sender has ended, not until the command returned."""
+    chat = await _chat(monkeypatch)
+    await _sending(chat, held)
+    chat.adapter.unwinding = asyncio.Event()
+    commanded = asyncio.create_task(chat.say(command))
+    try:
+        if held == 'two':  # the first reply's own task is awaited by the adapter's command path
+            await commanded
+            await async_wait_until(lambda: any(not text.startswith('reply to') for text in chat.adapter.sent),
+                                   what='the reply to the command')
+            await chat.say('four')
+            await _another_chat_is_answered(chat)
+            assert 'four' not in chat.ran, 'a turn started while the cancelled sender could still send'
+    finally:
+        chat.adapter.unwinding.set()
+    await commanded
+    if held == 'one':
+        await chat.say('four')
+    chat.adapter.release('reply to ' + held)
+    await _answered(chat, *(['one'] if held == 'two' else []), 'four')
+    await async_wait_until(lambda: not chat.adapter._background_tasks, what='every sender to end')
+    assert 'reply to ' + held not in chat.adapter.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
+async def test_stop_is_acknowledged_while_a_reply_holds_the_chats_send_lock(monkeypatch, durable_chat_queue, held):
+    chat = await _chat(monkeypatch, adapter=HeldAdapter(one_at_a_time=True))
+    await _sending(chat, held)
+    await chat.say('/stop')
+    await async_wait_until(lambda: any('stop' in text.lower() for text in chat.adapter.sent), what='the /stop reply')
+    assert 'reply to ' + held not in chat.adapter.sent
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('flag', ['_draining', 'retiring', '_external_drain_active'])
+async def test_no_turn_starts_behind_a_held_reply_when_the_gateway_drains(monkeypatch, durable_chat_queue, flag):
+    chat = await _chat(monkeypatch)
+    await _sending(chat, 'one')
+    [live] = chat.authority.sessions.values()
+    owner = chat.authority if flag == 'retiring' else chat.runner
+    monkeypatch.setattr(owner, flag, True, raising=False)
+    if flag != '_external_drain_active':  # that one ends no wait
+        await async_wait_until(lambda: live.task.done(), what='the drain to exit without a claim')
+    assert _statuses(chat.authority) == {'one': 'terminal', 'two': 'queued'}
+    monkeypatch.setattr(owner, flag, False, raising=False)
+    # A restart that reopens: the next message starts another drain, which waits for the same reply.
+    await chat.say('three')
+    await _another_chat_is_answered(chat)
+    assert chat.ran == ['one', 'elsewhere']
+    chat.adapter.release('reply to one')
+    await _answered(chat, 'one', 'two', 'three')
+
+
+@pytest.mark.asyncio
+async def test_a_reply_handed_over_during_a_drain_still_holds_the_reopened_queue(monkeypatch, durable_chat_queue):
+    from gateway.restart_when_idle import _reopen_after_restart
+    chat = await _chat(monkeypatch)
+    chat.turns['one'] = asyncio.Event()
+    chat.adapter.hold('reply to one')
+    await chat.say('one')
+    await async_wait_until(lambda: chat.ran == ['one'], what='the first turn')
+    await chat.say('two')
+    chat.runner._draining = True
+    chat.turns['one'].set()
+    await asyncio.wait_for(chat.adapter.entered['reply to one'].wait(), 15)
+    [live] = chat.authority.sessions.values()
+    await async_wait_until(lambda: live.task.done(), what='the drain to exit without a claim')
+    assert _statuses(chat.authority)['two'] == 'queued'
+    _reopen_after_restart(chat.runner, 'test')
+    await chat.say('three')
+    await _another_chat_is_answered(chat)
+    assert chat.ran == ['one', 'elsewhere']
+    chat.adapter.release('reply to one')
+    await _answered(chat, 'one', 'two', 'three')

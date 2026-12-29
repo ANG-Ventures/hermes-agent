@@ -44,8 +44,6 @@ from storage_errors import is_disk_full_error
 
 # Capped backoff for a claim refused by transient storage (writer lock, full disk).
 _CLAIM_RETRY_MIN_S, _CLAIM_RETRY_MAX_S = 0.25, 5.0
-# Longest a settled turn's adapter may hold its adopted crash marker before the follower is claimed.
-_MARKER_RELEASE_WAIT_S = 60.0
 # True in the admitting task once ``admit_native``'s shielded ledger write began: a caller cancelled
 # after that may still see the row commit, so it must not release the media the write commits.
 native_write_started = ContextVar('native_write_started', default=False)
@@ -1742,12 +1740,13 @@ class SessionAuthority:
         return True
 
     async def _claim_with_retry(self, ref, live):
-        """The drain's next ``(row, first)``, waiting out transient storage and a classic turn on the
-        route; None when the drain must exit (paused, held by a Stop, or stopping with committed rows
-        left queued)."""
+        """The drain's next ``(row, first)``, waiting out the chat's previous reply, transient storage and a
+        classic turn on the route; None when the drain must exit (paused, held by a Stop, or stopping with
+        committed rows left queued)."""
+        from gateway.session_ingress import previous_reply_out
         backoff, conflicted, refusing, rechecked = 0.0, None, None, False
         disk_backoff, disk_full_warned = 0.0, False
-        while True:
+        while await previous_reply_out(self, ref, live):
             # The refusal handling's own reads and writes share the claim's storage retry, which finishes
             # that exact refusal first: once its cancellation commits, the claim no longer sees the row.
             try:
@@ -1929,21 +1928,19 @@ class SessionAuthority:
                 logging.getLogger(__name__).exception('Deferred auto-reset of %s failed', route)
 
     async def _resolve_settled_waiter(self, admission_id, response):
-        """Hand the settled reply to its waiter. The adapter sending it adopted the turn's crash marker
-        and releases it once the reply is ledgered (seconds with auto-TTS); a follower claimed before
-        that replaces the one-slot marker, so a kill in between would lose the persisted reply: the
-        drain waits for that release (bounded; never while draining or retiring)."""
+        """Hand the settled reply to its waiter. The adapter sending it adopted the turn's crash marker and
+        releases it once the reply is ledgered; a follower claimed before that replaces the one-slot marker,
+        so a kill in between would lose the persisted reply, and one claimed before the send ends can be
+        answered first: the drain claims nothing more of this chat until the reply is out."""
+        from gateway.session_ingress import owe_reply
         adopter = getattr(self, 'marker_adopters', {}).get(admission_id)
-        released = None
-        if adopter is not None and getattr(adopter, '_gateway_active_turn_token', None):
-            released = adopter._gateway_marker_released = asyncio.Event()
         waiter = self.waiters.pop(admission_id, None)
         if waiter is None or waiter.done():
             return
         waiter.set_result(response)
-        if released is not None and not (self.runner._draining or self.retiring):
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(released.wait(), _MARKER_RELEASE_WAIT_S)
+        # An input merged into another's turn has neither: nothing is sent for it.
+        if adopter is not None and (response or getattr(adopter, '_gateway_active_turn_token', None)):
+            owe_reply(self, adopter)
 
 
 async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):

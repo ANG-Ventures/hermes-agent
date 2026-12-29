@@ -53,6 +53,7 @@ async def _busy_owner(monkeypatch, turns):
     monkeypatch.setattr(finite, 'execute_finite_admission', produce)
     runner = GatewayRunner(GatewayConfig())
     adapter = Adapter()
+    adapter.gateway_runner = runner  # as GatewayRunner._create_adapter binds every adapter
     runner.adapters = {Platform.TELEGRAM: adapter}
     authority = await initialize_session_authority(runner, profile_id='default', instance_id='busy-owner')
     runner._wire_adapter_handlers(adapter)
@@ -83,7 +84,18 @@ async def test_busy_follow_up_returns_after_commit_and_is_answered_once(monkeypa
     async def second():
         await second_gate.wait()
         return 'SECOND_REPLY'
-    authority, adapter, source = await _busy_owner(monkeypatch, {'one': first, 'two': second})
+
+    async def elsewhere():
+        return 'OTHER_CHAT_REPLY'
+    authority, adapter, source = await _busy_owner(monkeypatch, {'one': first, 'two': second, 'three': elsewhere})
+    sending, acknowledged, send = asyncio.Event(), asyncio.Event(), adapter.send
+
+    async def slow_first(chat_id, content, reply_to=None, metadata=None):
+        if content == 'FIRST_REPLY':
+            sending.set()
+            await acknowledged.wait()
+        return await send(chat_id, content, reply_to, metadata)
+    monkeypatch.setattr(adapter, 'send', slow_first)
     await adapter.handle_message(MessageEvent(text='one', source=source, message_id='m1'))
     await _wait_for(lambda: _statuses(authority).get('one') == 'started')
     # The receive loop hands over the follow-up while the first turn is still running.
@@ -94,11 +106,18 @@ async def test_busy_follow_up_returns_after_commit_and_is_answered_once(monkeypa
     assert _statuses(authority) == {'one': 'started', 'two': 'queued'}
     assert adapter.sent == []
     first_gate.set()
-    await _wait_for(lambda: _statuses(authority).get('two') == 'started')
     second_gate.set()
+    await asyncio.wait_for(sending.wait(), 5)
+    # The first reply is on its way and nothing else holds the second turn. Another chat gets a whole
+    # turn and its reply meanwhile, so the order below is not the fixture running one thing at a time.
+    other = adapter.build_source(chat_id='other-chat', chat_type='dm', user_id='fixture-user')
+    await adapter.handle_message(MessageEvent(text='three', source=other, message_id='m3'))
+    await _wait_for(lambda: adapter.sent == ['OTHER_CHAT_REPLY'])
+    assert _statuses(authority) == {'one': 'terminal', 'two': 'queued', 'three': 'terminal'}
+    acknowledged.set()
     await _wait_for(lambda: 'SECOND_REPLY' in adapter.sent and not adapter._background_tasks)
-    assert adapter.sent == ['FIRST_REPLY', 'SECOND_REPLY']
-    assert _statuses(authority) == {'one': 'terminal', 'two': 'terminal'}
+    assert adapter.sent == ['OTHER_CHAT_REPLY', 'FIRST_REPLY', 'SECOND_REPLY']
+    assert _statuses(authority) == {'one': 'terminal', 'two': 'terminal', 'three': 'terminal'}
 
 
 @pytest.mark.asyncio

@@ -30,7 +30,7 @@ from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_
 from gateway.drain_notice import drain_notice
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
-from gateway import inbox_log, owner_inbox_note
+from gateway import inbox_log, owner_inbox_note, session_ingress
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
 from gateway.run_inbound_reaped import evict_if_reaped, evict_reaped_agent_off_loop, reaped_session_id
 from gateway.run_inbound_hooks import GatewayInboundHooksMixin
@@ -734,10 +734,10 @@ class GatewayInboundMixin(
 
     async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> None:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
-        cancelled the adapter task that ran it and dropped its pending slot. Cancels the still-queued
-        ``messaging:*`` rows and their goal reminders first (other automation, LOCAL/API input
-        and ``unknown`` rows are untouched; settled silently, no pause notice), then interrupts the
-        claimed generation: a turn still constructing its agent latches the Stop for adopt_agent."""
+        cancelled the adapter task that ran it and dropped its pending slot. First cancels the still-queued
+        ``messaging:*`` rows and their goal reminders (other automation, LOCAL/API input and ``unknown`` rows are
+        untouched; settled silently, no pause notice), then interrupts the claimed generation (one still building
+        its agent latches the Stop for adopt_agent), last cancels the sender of a reply still on its way out."""
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         sid = authority.logical_owner(self.session_store.peek_session_id(_quick_key)) if authority else None
@@ -745,6 +745,7 @@ class GatewayInboundMixin(
             if authority is not None:
                 # The chat's first input, and a command's turn, not committed yet never commit.
                 authority.fence_route(_quick_key, arrival)
+                session_ingress.cancel_owed_reply(authority, _quick_key)
             return
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_persistence import authority_persistence
@@ -759,12 +760,10 @@ class GatewayInboundMixin(
         # promised the queued followers stay saved, so a /new from the chat leaves them queued.
         paused = any(row.status == 'unknown' for row in rows)
         if not paused:
-            # Input (and a command's turn) that arrived before this and is not committed yet never
-            # commits after it; one that committed before the fence is in the second listing and
-            # cancelled below. A paused FIFO keeps both, like its queued followers.
+            # Input (and a command's turn) that arrived before this and is not committed yet never commits; one
+            # committed before the fence is in the second listing, cancelled below. A paused FIFO keeps both.
             authority.fence_route(_quick_key, arrival)
-            # Snapshot between ordered writes: every listed relay row must have published
-            # its read order before we decide whether this command cancels it.
+            # Between ordered writes: a listed relay row has published the read order that decides its cancel.
             if (ordered := getattr(authority, '_ordered_writes', None)) is None:
                 ordered = authority._ordered_writes = asyncio.Lock()
             async with ordered:
@@ -783,6 +782,7 @@ class GatewayInboundMixin(
             # Settled meanwhile (stale_generation): there is no claimed turn left to stop.
             with suppress(AuthorityRefusal):
                 await authority.interrupt(actor, ref, handle.execution_generation, cause=cause)
+        session_ingress.cancel_owed_reply(authority, _quick_key)
 
     def _hm_in_telegram_grace(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """A Telegram text or voice follow-up inside the post-start grace window (it waits, never interrupts).
