@@ -1087,8 +1087,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
                             else _classify_row(kb, conn, r, pr_health, memo, each is None))
-                    if item is not None:    # what _queue_row holds of it: one BLOB in there and no state is saved
-                        json.dumps([item, r["task_id"], r["home_sid"], r["title"]])
+                    queued += _queue_row(state, slug, r, item, now)
                 except Exception as exc:
                     if passed:  # that row only: named, passed, and read again
                         late.failed(state, slug, int(r["id"]), exc)
@@ -1101,9 +1100,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                         break
                     logger.warning("kanban owner-wake: event %s on %s failed %d times (%s); "
                                    "skipping it", r["id"], slug, n, exc)
-                    item = None
                 state.row_failures.pop(fkey, None)
-                queued += _queue_row(state, slug, r, item, now)
                 state.cursors[slug] = max(state.cursors[slug], int(r["id"]))
             # A busy board drains over several ticks, LIMIT rows at a time.
         except Exception as exc:  # health: allow BLE001 -- a board whose scan fails costs that board only
@@ -1118,7 +1115,8 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
 
 
 def _queue_row(state: WakeState, slug: str, r: Any, item: Optional[dict], now: float) -> int:
-    """Hold one classified event for its card's owner. Returns events queued (0 or 1)."""
+    """Hold one classified event for its card's owner. Returns events queued (0 or 1). Raises, with nothing held,
+    when what it would hold cannot be written as JSON: one BLOB in there and no state is saved."""
     if item is not None and item.get("trigger") == TRIGGER_HOME_MOVED and (
             f"{slug}|{item['event_id']}" in state.moves_woken
             or any(i.get("event_id") == item["event_id"]
@@ -1129,15 +1127,16 @@ def _queue_row(state: WakeState, slug: str, r: Any, item: Optional[dict], now: f
     item["queued_at"] = now
     rkey = routed_recipient(item)
     key = f"{slug}|{r['task_id']}" + (f"|to:{rkey}" if rkey else "")
-    card = state.pending.setdefault(key, {
-        "board": slug, "task_id": r["task_id"], "home_sid": rkey or r["home_sid"] or "",
-        "title": r["title"] or "", "items": [],
-    })
+    card = state.pending.get(key) or {
+        "board": slug, "task_id": r["task_id"], "home_sid": "", "title": r["title"] or "", "items": [],
+    }
+    home_sid = rkey or r["home_sid"] or card.get("home_sid") or ""
+    json.dumps([item, card["task_id"], home_sid, card["title"]])
+    card["home_sid"] = home_sid
     if rkey:
         card["recipient"] = rkey  # t_3151f3fd: woken in place of the home, never re-homed
-    else:
-        card["home_sid"] = r["home_sid"] or card.get("home_sid") or ""
     card["items"].append(item)
+    state.pending[key] = card
     return 1
 
 

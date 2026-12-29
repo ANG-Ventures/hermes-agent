@@ -1030,6 +1030,23 @@ def test_a_wake_that_cannot_be_saved_costs_that_wake_only(env, blob_in):
         assert ow.WakeState(state.path).cursors == {"default": kb.max_event_id(conn)}   # and the state is saved
 
 
+def test_a_blob_the_held_wake_does_not_keep_costs_nothing(env):
+    """The queue's own defaults and routing come first: an empty BLOB title is held as "", a routed wake's home
+    is its recipient."""
+    rcpt = _recipient_session(env)
+    empty, routed = _card(env, title="empty"), _card(env, title="routed")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET title = X'' WHERE id = ?", (empty,))
+        conn.execute("UPDATE tasks SET session_id = X'FF41' WHERE id = ?", (routed,))
+    _event(empty, "blocked", {"kind": "needs_input", "reason": "ruling?"})
+    _event(routed, "review_deadman", {"by": "kanban-review-deadman", "waiting_min": 25, "episode": 1, "cycle": 0,
+                                      "recipient_route": "fallback", "recipient_session_key": rcpt.session_key})
+    state = _held_state(env, 0)
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=state)) == 2 and state.row_failures == {}
+    assert [e.metadata["gateway_session_key"] for e in env["adapter"].handled] == [
+        env["owner"].session_key, rcpt.session_key]
+
+
 def test_p1_rehomed_while_held_does_not_wake_old_owner(env):
     tid = _card(env)
     _event(tid, "blocked", {"kind": "needs_input", "reason": "first"})
