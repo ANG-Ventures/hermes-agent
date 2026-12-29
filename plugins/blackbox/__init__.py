@@ -984,9 +984,15 @@ def _on_session_end(
             except Exception:
                 pass
             return None
+        if turn_usage is None and interrupted and not kwargs.get("turn_id"):
+            # An exit that cut no turn short (a session closed between turns): a row here would be an
+            # empty turn under a new id, and the chat's last turn.
+            with _lock:
+                _sessions.pop(session_id or "", None)
+            return None
         from plugins.blackbox import store
 
-        if turn_usage is None and interrupted and kwargs.get("turn_id"):
+        if turn_usage is None and interrupted:
             # A turn the process is abandoning (SIGTERM'd kanban worker,
             # Ctrl-C) never folded its accumulator, but every billed call is
             # already in turn_api_calls: price the row from the ledger rather

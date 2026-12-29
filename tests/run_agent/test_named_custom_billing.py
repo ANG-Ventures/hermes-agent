@@ -547,12 +547,14 @@ def test_a_held_stream_receipt_is_priced_on_the_entry_it_was_dispatched_on(home)
 
 
 OTHER = {"other": {"base_url": "http://10.0.0.8:8010/v1", "api_key": "k-other-1234"}}
+EFFORT = {"spark-ds41f": "low", "other": "high"}
 
 
 def _use(agent, name, model=MODEL, slot=""):
     """What a reroute, a fallback and its restore do to the live route."""
     entry = {**SPARK, **OTHER}[name]
     agent.requested_provider, agent.base_url, agent.model, agent._model_slot = name, entry["base_url"], model, slot
+    agent.reasoning_config = {"enabled": True, "effort": EFFORT[name]}
 
 
 def _turn_row(home):
@@ -561,6 +563,14 @@ def _turn_row(home):
     with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
         (row,) = conn.execute("SELECT provider, model, model_slot, lane_family FROM turns").fetchall()
     return row
+
+
+def _turn_effort(home):
+    import sqlite3
+
+    with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
+        ((effort,),) = conn.execute("SELECT reasoning_effort FROM turns").fetchall()
+    return effort
 
 
 def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(home, monkeypatch):
@@ -579,6 +589,7 @@ def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(
     monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", _reroute)
     agent.run_conversation("hello")
     assert _turn_row(home) == ("other", "other-model", "rung", "other")
+    assert _turn_effort(home) == EFFORT["other"]
     assert _rows(home)[1] == ["other"]
 
 
@@ -608,6 +619,7 @@ def test_a_route_that_answered_nothing_does_not_name_the_turn(home, ending):
 
     _configure(home, {**SPARK, **OTHER})
     agent = _agent("other", model="other-model")
+    _use(agent, "other", "other-model")
     seen = []
 
     def _create(*_a, **_k):
@@ -620,14 +632,14 @@ def test_a_route_that_answered_nothing_does_not_name_the_turn(home, ending):
                 emit_abandoned_session_ends([agent], "shutdown")
             else:  # SIGTERM to a kanban worker
                 cli_mod._emit_interrupted_session_end(SimpleNamespace(agent=agent), reason="signal_15")
-            seen.append(_turn_row(home))
+            seen.append((*_turn_row(home), _turn_effort(home)))
         agent._interrupt_requested = True
         raise RuntimeError("primary is down")
 
     agent.client.chat.completions.create.side_effect = _create
     agent.run_conversation("hello")
-    want = ("other", "other-model", "", "other")
-    assert _turn_row(home) == want
+    want = ("other", "other-model", "", "other", EFFORT["other"])
+    assert (*_turn_row(home), _turn_effort(home)) == want
     assert seen[1:] == ([] if ending == "fails" else [want])
 
 

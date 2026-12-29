@@ -198,17 +198,20 @@ def _oneshot_agent_and_session(cli):
     return agent, getattr(agent, "session_id", None) or getattr(cli, "session_id", None)
 
 
-def _invoke_interrupted_session_end(agent, session_id, reason: str, *, model=None, **extra) -> None:
-    """Best-effort ``on_session_end`` hook for a turn cut short (never raises)."""
+def _invoke_interrupted_session_end(agent, session_id, reason: str, *, only_open: bool = False, **extra) -> None:
+    """Best-effort ``on_session_end`` hook for a turn cut short (never raises). ``only_open``: not when the
+    turn has fired its own already."""
     with suppress(Exception):
+        from agent.turn_finalizer import open_turn
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
-        _invoke_hook(
-            "on_session_end", session_id=session_id, completed=False, interrupted=True,
-            model=model or getattr(agent, "model", None), platform=getattr(agent, "platform", None) or "cli",
-            # Without these Blackbox books a killed kanban worker's turn under no card (t_85db6ad8).
-            chat_id=getattr(agent, "_chat_id", None) or "", chat_name=getattr(agent, "_chat_name", None) or "",
-            reason=reason, **extra,
-        )
+        with open_turn(agent) as turn:
+            if turn is None and only_open:
+                return
+            _invoke_hook("on_session_end", **{
+                "session_id": session_id, "completed": False, "interrupted": True,
+                "model": getattr(agent, "model", None), "platform": getattr(agent, "platform", None) or "cli",
+                "reason": reason, **(turn or {}), **extra,
+            })
 
 
 def _emit_interrupted_session_end(
@@ -220,8 +223,6 @@ def _emit_interrupted_session_end(
     (``signal_15``); blackbox stores it on the turn row so a killed worker's
     turn is distinguishable from a user interrupt.
     """
-    from agent.dispatch_route import recorded_provider, turn_route
-    from agent.turn_finalizer import published_turn_calls
     from cli import _invoke_interrupted_session_end, _oneshot_agent_and_session
     agent, session_id = _oneshot_agent_and_session(cli)
     if agent is None:
@@ -233,47 +234,13 @@ def _emit_interrupted_session_end(
     # The gateway owns the lifecycle now; a gateway turn fires on_session_end itself when interrupted.
     if session_id in _cli()._handed_off_session_ids or _gateway_owns_session_end(agent):
         return
-    turn_id = getattr(agent, "_current_turn_id", "") or ""
     if session_id:
         with suppress(Exception):
             cli.session_id = session_id
 
-    # The turn finalizer marks the turn it already emitted for (under the
-    # per-agent emit lock) and _current_turn_id is never cleared, so a
-    # signal/Ctrl-C that lands AFTER the turn finished -- or while the worker
-    # thread is unwinding through its finalizer during the grace window --
-    # must not upsert an interrupted row over the real completed one (Prism
-    # P1 x2, #1504). Check the marker and emit under that same lock; if the
-    # lock is busy for longer than the signal path can afford, the real emit
-    # is in progress and this one stands down.
-    lock = None
-    try:
-        from agent.turn_finalizer import _session_end_lock
-        lock = _session_end_lock(agent)
-        if not lock.acquire(timeout=2.0):
-            return
-    except Exception:
-        lock = None
-    try:
-        if turn_id and getattr(agent, "_session_end_emitted_turn_id", None) == turn_id:
-            return
-        # This row replaces the provisional one, so it names the same route. Copy: the loop may be appending.
-        route = turn_route(agent, list(published_turn_calls(agent, turn_id)))
-        _invoke_interrupted_session_end(
-            agent, session_id, reason,
-            task_id=getattr(agent, "_current_task_id", "") or "",
-            turn_id=turn_id,
-            api_request_id=getattr(agent, "_current_api_request_id", "") or "",
-            model=route["model"],
-            provider=route["provider"],
-            billing_provider=recorded_provider(agent, route),
-            model_slot=route.get("model_slot", ""),
-            terminal_error=terminal_error,
-        )
-    finally:
-        if lock is not None:
-            with suppress(Exception):
-                lock.release()
+    # A signal/Ctrl-C can land after the turn finished, or while the worker thread is unwinding through its
+    # finalizer: that turn has its own row.
+    _invoke_interrupted_session_end(agent, session_id, reason, only_open=True, terminal_error=terminal_error)
 
 
 def _notify_single_query_session_finalize(cli, *, reason: str = "shutdown") -> None:

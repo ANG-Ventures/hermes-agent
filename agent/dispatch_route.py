@@ -66,15 +66,66 @@ def turn_route(agent: Any, turn_calls: list[dict[str, Any]]) -> dict[str, str]:
     return next((call["route"] for call in reversed(turn_calls) if call.get("route")), None) or live_route(agent)
 
 
+def live_reasoning_effort(agent: Any) -> Optional[str]:
+    """Resolved reasoning-effort label of the agent's CURRENT route; None when unknown.
+
+    The same value the runtime footer prints: ``reasoning_label``
+    over the LIVE ``agent.reasoning_config`` (session ``/reasoning`` override,
+    per-model override and fallback-entry effort already folded in), never the
+    config default re-read from disk. ``none`` when reasoning is disabled.
+
+    Two cases do not trust that config:
+
+    - reasoning recovery rewrote the request for the session
+      (``_reasoning_disable_rejected``: the route refused the OFF and the floor
+      effort was sent; ``_reasoning_effort_rejected``: the route refused the
+      level and the fields were omitted). The requested config is then not
+      what ran: record what went on the wire (``_wire_reasoning_config``) --
+      the floor, or None (unknown) when the effort was omitted and the route
+      applied its own default.
+    - the agent carries no config at all (unset ``agent.reasoning_effort``):
+      the provider default ``unset_reasoning_default`` resolves is the truth,
+      re-derived here rather than read from ``_wire_reasoning_config``: the
+      one-shot ``_ephemeral_reasoning_off`` continuation rewrites the last
+      request's wire config to a disable for a single follow-up call, which
+      is not the effort the turn ran at.
+    """
+    from hermes_constants import reasoning_label
+
+    recovered = bool(
+        getattr(agent, "_reasoning_disable_rejected", False)
+        or getattr(agent, "_reasoning_effort_rejected", False)
+    )
+    if recovered:
+        return reasoning_label(getattr(agent, "_wire_reasoning_config", None)) or None
+    cfg = getattr(agent, "reasoning_config", None)
+    if cfg is None:
+        from agent.reasoning_params import unset_reasoning_default
+        cfg = unset_reasoning_default(agent)
+    label = reasoning_label(cfg) or None
+    if (isinstance(cfg, dict) and cfg.get("enabled") is False
+            and getattr(agent, "api_mode", None) == "anthropic_messages"):
+        # Opus/Sonnet 5.6 refuse a disable; the adapter sends off as adaptive at
+        # ``low``. Record that, the saved preference stays ``none`` (t_87a1d18a).
+        from agent.anthropic_adapter import off_reasoning_wire_effort
+        label = off_reasoning_wire_effort(str(getattr(agent, "model", "") or "")) or label
+    return label
+
+
 def sent_route(agent: Any, request: Any, built: tuple[Any, Any]) -> dict[str, str]:
-    """The live route with the model ``request`` carries. ``built`` is (live model, request model) before any
-    middleware: the wire form of the live model keeps the slot; a model middleware put in has none."""
+    """The live route with the model ``request`` carries and the effort it runs at. ``built`` is (live model,
+    request model) before any middleware: the wire form of the live model keeps the slot; a model middleware
+    put in has none."""
     route = live_route(agent)
     sent = request.get("model") if isinstance(request, dict) else None
     if isinstance(sent, str) and sent:
         if sent != route["model"] and (route["model"], sent) != built:
             route["model_slot"] = ""
         route["model"] = sent
+    try:
+        route["reasoning_effort"] = live_reasoning_effort(agent) or ""
+    except Exception:  # health: allow BLE001 -- a label for the ledger never stops a request
+        logger.debug("reasoning effort of the dispatched route not read", exc_info=True)
     return route
 
 
