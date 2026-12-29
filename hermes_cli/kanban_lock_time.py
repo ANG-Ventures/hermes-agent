@@ -37,13 +37,13 @@ def journal_board(conn: sqlite3.Connection, known: Optional[list] = None):
     opened = getattr(conn, "_hermes_open_identity", None)
     if known:
         board, file = known[0]
-        if kbc._kb._path_identity(file) == opened:
+        if kbc._kb._path_identity(file or Path(raw_db_pin()).expanduser()) == opened:
             return board
         known.clear()
     board = kbc._kb._journal_board_slug(conn)
     if isinstance(board, str) and opened is not None:
-        known.append((board, Path(raw_db_pin()).expanduser() if board == PINNED_SLUG
-                      else kbc._kb._board_db_path_ignoring_pin(board)))
+        # The pin's own board is whatever file the pin names now, so its path is not kept.
+        known.append((board, None if board == PINNED_SLUG else kbc._kb._board_db_path_ignoring_pin(board)))
     return board
 
 

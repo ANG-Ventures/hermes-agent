@@ -169,6 +169,20 @@ def test_a_board_re_pointed_while_the_write_waits_gets_none_of_its_lines(conn, m
     assert list(kanban_journal.read_entries("other")) == before
 
 
+def test_a_write_that_waits_while_the_pin_moves_leaves_no_line_for_the_new_file(conn, tmp_path, monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — the sandbox ignores the pin
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "a.db"))
+    with kbc.connect_closing() as pinned:
+        card = kb.create_task(pinned, title="card", assignee="alpha")
+        before = list(kanban_journal.read_entries(kb.PINNED_SLUG))
+        assert before
+        (tmp_path / "b.db").write_bytes(b"another board")
+        _while_it_waits(monkeypatch, lambda: monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "b.db")))
+        kb.add_comment(pinned, card, "alpha", "only on a")
+        assert [c.body for c in kb.list_comments(pinned, card)] == ["only on a"]
+    assert list(kanban_journal.read_entries(kb.PINNED_SLUG)) == before
+
+
 @pytest.fixture
 def gateway(conn, monkeypatch):
     """This process is the operator's gateway. ``looks``: was the lock free at each look through every board?"""
