@@ -1,4 +1,4 @@
-"""Real daemon delete/restart: history disappears, exact authorized retries survive."""
+"""Real daemon delete/restart: history and answers disappear, exact authorized retries never run again."""
 import asyncio
 from http.server import ThreadingHTTPServer
 import json
@@ -43,11 +43,13 @@ def test_used_api_and_native_delete_restart_exact_retry(tmp_path):
     identity = {'X-Hermes-Session-Id': 'used-api', 'Idempotency-Key': 'once'}
     receipts = {}
 
-    async def api_request():
+    async def api_request(status=200):
         async with aiohttp.ClientSession(headers=headers) as client:
             async with client.post(url + '/chat/completions', json=body, headers=identity) as response:
                 result = await response.json()
-                assert response.status == 200, result
+                assert response.status == status, result
+                if status != 200:
+                    return result['error']['code']
                 return result['choices'][0]['message']['content'], result['usage']
 
     async def native_turn(desc):
@@ -122,7 +124,7 @@ def test_used_api_and_native_delete_restart_exact_retry(tmp_path):
                     login = client.delete(path, params=params, headers={'Authorization': 'Bearer foreign-dashboard-owner'})
                     # The dashboard login is the machine owner: its exact retry replays the receipt.
                     assert login.status_code == 200 and login.json() == receipt, login.text
-            assert asyncio.run(api_request()) == first
+            assert asyncio.run(api_request(status=409)) == 'session_deleted'
             asyncio.run(stale_native(desc, native_sid))
             with sqlite3.connect(home / 'state.db') as db:
                 for sid in receipts:
@@ -132,6 +134,6 @@ def test_used_api_and_native_delete_restart_exact_retry(tmp_path):
                 assert not db.execute('PRAGMA foreign_key_check').fetchall()
             assert len(peer.requests) == before
         print(json.dumps({'dispatch_hook_composed': True, 'restart_ordinary': True,
-                          'deleted_ids': list(receipts), 'exact_api_reply': first, 'inference_count': before}))
+                          'deleted_ids': list(receipts), 'first_api_reply': first, 'inference_count': before}))
     finally:
         peer.release.set(); peer.shutdown(); peer.server_close()
