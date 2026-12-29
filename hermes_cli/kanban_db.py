@@ -80,6 +80,7 @@ from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
 from hermes_cli import kanban_card_state as _landing, record_switch
 from hermes_cli import kanban_records as _krec
+from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
@@ -9370,6 +9371,7 @@ def _add_comment_txn(
                 (task_id, author.strip(), body.strip(), run_id, session_ref, now),
             )
         _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
+        _krstate.record_comment(conn, task_id, signer, body, run_id=run_id, grant_id=grant_id)
         _krv.record_comment(conn, task_id, said, cur.lastrowid)
         receipt = None
         if grant_id is None and not _is_delegated_child():
@@ -9718,6 +9720,7 @@ def _insert_comment(
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
     _krp.record_comment(conn, task_id, body, run_id=run_id)
+    _krstate.record_comment(conn, task_id, author, body, run_id=run_id)
     _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
 
 
@@ -16737,6 +16740,7 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
+            _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _append_event(
                 conn, task_id, "commented",
@@ -17942,6 +17946,7 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
+            _krstate.record_comment(conn, task_id, actor, reason, run_id=_run_id)
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
             _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _append_event(
