@@ -3175,7 +3175,10 @@ class GatewayKanbanWatchersMixin:
                             from gateway import kanban_owner_wake as _ow_kinds
                             _red_ids = _red_ids + [
                                 ev.id for ev in d["events"]
-                                if ev.kind in _ow_kinds.SUB_WAKE_KINDS and ev.kind in _wake_kinds
+                                if ev.kind in _wake_kinds and (
+                                    ev.kind in _ow_kinds.SUB_WAKE_KINDS
+                                    # t_f4e8ecde: such a card's every handback is an owner-wake turn too
+                                    or (ev.kind == "review_requested" and task and _kb.is_operator_home(task.session_id)))
                             ]
                             _synth += "\n\n" + t(
                                 "gateway.kanban.wake.guidance"
