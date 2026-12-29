@@ -50,25 +50,27 @@ def late_result_nudge():
 
 
 class _Senders(threading.local):
-    now: Optional[tuple] = None
+    now: tuple = (None, ())
 
 
 _SENDERS = _Senders()
 
 
 @contextlib.contextmanager
-def steer_senders(senders: Optional[tuple]):
+def steer_senders(senders: Optional[tuple], words: tuple = ()):
     """Who wrote the text a ``steer()``/``redirect()`` on this thread inside the block hands over (``turn_author.UNKNOWN``
-    has the shape), None when the surface does not say. For memory attribution only. A context, not a keyword, for the
+    has the shape), None when the surface does not say. *words*: ``(senders, text)`` of each message, for a text that
+    joins several. For memory attribution only. A context, not a keyword, for the
     reason ``late_result_nudge`` is one."""
-    prev, _SENDERS.now = _SENDERS.now, senders
+    prev, _SENDERS.now = _SENDERS.now, (senders, words)
     try:
         yield
     finally:
         _SENDERS.now = prev
 
 
-def current_steer_senders() -> Optional[tuple]:
+def current_steer_senders() -> tuple:
+    """``steer_senders``'s two arguments, the last fields of a ``SteerPart``."""
     return _SENDERS.now
 
 
@@ -312,11 +314,12 @@ def _ic_slot(agent, lock_attr: str, slot: str):
 class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
     surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed;
-    ``senders`` is who wrote it (``steer_senders``)."""
+    ``senders`` is who wrote it, ``words`` its messages when it joins several (``steer_senders``)."""
     ticket: Any
     text: str
     voice: Optional[str] = None
     senders: Optional[tuple] = None
+    words: tuple = ()
 
 
 def _steer_parts(agent) -> list:
@@ -854,7 +857,7 @@ class InterruptControlMixin:
                 logger.info("steer_refused reason=turn_closed session=%s len=%d",
                             getattr(self, "session_id", None), len(cleaned))
                 return False  # the turn has returned; the surface queues it as the next turn
-            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, current_steer_senders())])
+            _set_steer_parts(self, _steer_parts(self) + [SteerPart(ticket, cleaned, voice, *current_steer_senders())])
             # The turn no longer ran on its own (first-task-done detection reads this off the result).
             # Under the lock: the turn's end closes steering with it, then reads the stamp.
             _note_input_joined(self)
@@ -928,7 +931,7 @@ class InterruptControlMixin:
             # Until the next iteration takes this correction, Stop may still erase the draft.
             # Leave its admission withdrawable even if the redirect is cleared without a drain.
             earlier = vars(self).get("_pending_redirect_parts") or ([SteerPart(None, existing)] if existing else [])
-            self._pending_redirect_parts = [*earlier, SteerPart(ticket, cleaned, voice, current_steer_senders())]
+            self._pending_redirect_parts = [*earlier, SteerPart(ticket, cleaned, voice, *current_steer_senders())]
             self._pending_redirect = _redirect_text(self._pending_redirect_parts)
             if ticket is not None:
                 with _ic_lock(self, "_pending_steer_lock"):

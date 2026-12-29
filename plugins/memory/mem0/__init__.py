@@ -868,7 +868,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_overfetch = _TEMPORAL_DEFAULT_OVERFETCH
         self._capture = "auto"
         self._capture_provenance = False
-        self._attribute_lane = None
+        self._attribute_lane, self._attribute_shared = None, False
         self._session_id = ""
         self._prefetch_result = ""
         self._prefetch_docs = ""
@@ -1617,8 +1617,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
         # attribute_turns (default OFF): a captured turn's text starts with its surface and sender.
-        self._attribute_lane = (attribution.lane_of(kwargs)
-                                if self._truthy(self._config.get("attribute_turns", False)) else None)
+        self._attribute_lane = attribution.lane_of(kwargs) if self._truthy(self._config.get("attribute_turns", False)) else None
+        self._attribute_shared = str(kwargs.get("chat_type") or "dm") != "dm"
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -2767,8 +2767,7 @@ class Mem0MemoryProvider(MemoryProvider):
         #   - if the USER side alone exceeds the cap -> skip (true poison prompt, can't succeed), else
         #   - keep the turn but TRUNCATE the assistant side to the remaining budget, preserving the
         #     user fact while staying under the provider's malformed-payload ceiling.
-        user_content = attribution.user_side(self._attribute_lane, user_content or "", turn_speakers, assistant_content or "", _CAPTURE_MAX_TURN_CHARS)
-        assistant_content = assistant_content or ""
+        user_content, assistant_content = user_content or "", assistant_content or ""
         if len(user_content) > _CAPTURE_MAX_TURN_CHARS:
             logger.debug("mem0 sync_turn: user content exceeds capture size cap (%d chars) — skipped",
                          len(user_content))
@@ -2790,7 +2789,8 @@ class Mem0MemoryProvider(MemoryProvider):
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
             attributed = {}
-            if self._attribute_lane:
+            if self._attribute_lane:   # after the size cap: names and "> " never cost a turn its place or its reply
+                user_content = attribution.user_side(user_content, turn_speakers, shared=self._attribute_shared)
                 attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery, speakers=turn_speakers)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,

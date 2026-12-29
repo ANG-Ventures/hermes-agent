@@ -136,8 +136,16 @@ merged from several people's messages names them all. Examples:
 `Telegram, sender Dana`, `Slack, sender U0123`, `Slack, bot Relay`, `Local session at the machine, the owner`,
 `Telegram, sender not known`. A turn the gateway started itself (a finished process, a scheduled wake) reads
 `Telegram, automatic notice, not a person's words`. In a merged turn a bot is `bot Relay` behind the people:
-`Telegram, sender Dana and bot Relay`. The line says who wrote in the turn, not who wrote which part of a merged text:
-the messages stand one after another without names.
+`Telegram, sender Dana and bot Relay`. A name is shown as its owner chose it: somebody called `Lee and Dana` reads as two
+people.
+
+In a shared chat (anything but a DM) the text of each message is a block: every line of it starts with `> `, so nothing a
+person writes can read as a name, as the first line or as somebody else's message. One person's turn is
+`user: > I ordered gloves`. When several wrote, each message stands behind its writer's name: `user: Dana: > I ordered
+gloves`, then `Lee: > please order masks`. Messages the queue merged into one turn (`queue_release_mode: merged`, a photo
+burst) are the exception: they are one block behind all the names, and who wrote which part is not recorded. A DM has one
+person: his text is stored as he wrote it, without names or `> `. Neither the names nor the `> ` count toward the
+16,000-character limit of a captured turn.
 
 In a shared chat somebody else may write while a turn runs. What happens then depends on `display.busy_input_mode`:
 
@@ -146,22 +154,22 @@ In a shared chat somebody else may write while a turn runs. What happens then de
   did read is in no document**, with the setting on or off.
 - `interrupt` (the default): it depends on what the turn is doing when the message comes.
   - The model is answering: the message corrects the running turn, and one document holds both. The first line names
-    everyone, and each message stands behind its sender's name: `user: Dana: I ordered gloves`, then
-    `Lee, during the turn: please order masks`. A correction by the turn's own sender adds no names.
-    Two accounts with one display name get their ids behind it (`Sam (U1)`). When the names push the turn over the
-    16,000-character limit, or cut a reply that fits without them, only the first line names the senders.
+    everyone, and the correction says when it came: `Lee, during the turn: > please order masks`. A correction by the
+    turn's own sender adds no names. Two accounts with one display name get their ids behind it (`Sam (U1)`).
   - A tool is running: the message is handed over as in `steer`. **Once the turn has read it, it is in no document.**
   - The turn runs in the Codex app-server: the message goes to Codex directly and is in no document.
 
-Where messages stand behind names, every further line of a message starts with `> `, so nobody can write a line that
-reads as somebody else's. A turn without such names whose text holds a line of that form (`..., during the turn:` or
-`user:`) has `> ` before every line.
+Text that a Desktop or API client writes into a running turn carries no sender. In a shared chat it is `an unknown
+sender`'s (a turn of nothing else: `sender not known`); in a DM it counts as the one person's.
 
-Text from a Desktop or API client carries no sender. In a shared chat it is `an unknown sender`'s (a turn of nothing
-else: `sender not known`), never the opener's; in a DM it counts as the one person's.
+**Still stored under the wrong name**, in a shared chat:
 
-Before hermes-agent had this (t_cca42d0c, 2026-12-29) only `queue` was safe in a shared chat: `steer` and `interrupt`
-stored the second person's words under the first one's name. A gateway still on an older build needs `queue`.
+- A message the running turn did not read (`steer`, or `interrupt` while a tool runs), when the gateway is shutting down for
+  a restart. It is saved for the next start without its sender, and its turn is stored as the opener's.
+- Text sent from the Desktop while no turn is running in the chat. It is stored as the opener's.
+
+Before hermes-agent had this (t_cca42d0c, 2026-12-29) `steer` and `interrupt` always stored the second person's words
+under the first one's name in a shared chat. A gateway still on an older build needs `queue`.
 
 The setting is read when a provider is built (a new session). Turns stored before keep their text, and `memory_conclude`
 saves get no such line.

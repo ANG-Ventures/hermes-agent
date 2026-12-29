@@ -102,6 +102,7 @@ def mark_merged(target: Any, *others: Any) -> None:
             who = {getattr(e, "user_id", None) or getattr(getattr(e, "source", None), "user_id", None) for e in (target, *others)}
             typed = len(who) == 1 and None not in who and all(p and not any(s[1] for s in p) for p in parts)
             target._said = tuple(s for p in parts for s in p or ()) if typed else ()
+        target._parts = None   # its text is no longer the joined steers
         target._senders = tuple(dict.fromkeys(s for e in (target, *others) for s in _senders(e)))
     except Exception:
         pass
@@ -135,20 +136,28 @@ def steering(event: Any, internal: bool) -> Any:
     return steer_senders(NOTICE if internal else _senders(event) if event is not None else None)
 
 
-def drained_senders(attrs: dict, text: str) -> Any:
-    """``joint_senders`` of the steers in *text*, the agent's last steer drain: read off the drained parts, never by
+def drained_words(attrs: dict, text: str) -> Any:
+    """``(senders, text)`` of each message in *text*, the agent's last steer drain: read off the drained parts, never by
     matching words, which two people may share. None for a drain that kept no parts (a stand-in agent)."""
     drained, parts = attrs.get("_steer_last_drain") or (None, None)
-    return joint_senders(part.senders for part in parts) if parts and drained == text else None
+    return tuple(w for part in parts for w in part.words or ((part.senders, part.text),)) if parts and drained == text else None
 
 
-def leftover_senders(meta: Any, source: Any) -> Any:
-    """``MessageEvent._senders`` of the turn an unread steer becomes; None = *source*'s own user, for notices alone and in
-    a DM, where there is one person. In a shared chat words nobody recorded a sender for are an unknown sender's."""
-    senders = getattr(meta, "senders", None) or UNKNOWN
+def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
+    """The ``MessageEvent`` fields that say who wrote the turn an unread steer becomes. None of them (it is *source*'s own
+    user's) for notices alone and in a DM, where there is one person. In a shared chat words nobody recorded a sender for
+    are an unknown sender's."""
     if source.chat_type == "dm":
-        senders = tuple(s for s in senders if any(s))
-    return None if senders in ((), NOTICE) else senders
+        return {}
+    words = getattr(meta, "words", None) or ()
+    senders = joint_senders(who for who, _text in words) or UNKNOWN
+    return {} if senders == NOTICE else {"_senders": senders, "_parts": words}
+
+
+def turn_parts() -> Any:
+    """``MessageEvent._parts`` of the turn this context runs."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    return getattr(_SESSION_TURN_EVENT.get(), "_parts", None)
 
 
 def turn_author(api: Any, source: Any) -> tuple:
@@ -268,11 +277,10 @@ def _words(recorded: Any) -> tuple:
 class SteerMetadata(dict):
     """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words per message)`` of each steer in the text
     that the gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
-    gateway. ``senders``: ``drained_senders`` of the text. Attributes,
-    so they are never persisted."""
+    gateway. ``words``: ``drained_words`` of the text. Attributes, so they are never persisted."""
 
     said: Any = None
-    senders: Any = None
+    words: Any = None
 
 
 def leftover_said(meta: Any, source: Any) -> Any:
@@ -288,7 +296,7 @@ def followup_words(event: Any, meta: Any, source: Any) -> tuple:
     return sender_words(event) if event is not None else _words(leftover_said(meta, source))
 
 
-def steer_display_metadata(drained_text: Any, entries: Any, senders: Any = None) -> dict:
+def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only
     when it is exactly one entry, that entry is the whole drained text and it has a record; a row built from
@@ -297,7 +305,7 @@ def steer_display_metadata(drained_text: Any, entries: Any, senders: Any = None)
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
-    out.senders = senders
+    out.words = words
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out

@@ -212,7 +212,7 @@ def _render_wake_digest(state: dict) -> str:
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
 # turn's context (Prism e08366573530). Every drain of the buffer MOVES those entries into
-# ``_STEER_DRAINED_ATTR`` as a ``(drained_text, entries, senders)`` snapshot, so a leftover is classified from the
+# ``_STEER_DRAINED_ATTR`` as a ``(drained_text, entries, words)`` snapshot, so a leftover is classified from the
 # entries it was built from, never from the live buffer, which a later steer may already have refilled
 # (Prism 83626dd6bc5a, 96e62751d3d9, t_506536db r5). One per-agent lock serialises steer+record against
 # the drain, so no entry can land on the wrong side of a drain.
@@ -266,7 +266,7 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                 if text:
                     entries = _attrs.pop(_STEER_ENTRIES_ATTR, None) or []
                     drained = _attrs.setdefault(_STEER_DRAINED_ATTR, [])
-                    drained.append((text, entries, inbound_record.drained_senders(_attrs, text)))
+                    drained.append((text, entries, inbound_record.drained_words(_attrs, text)))
                     del drained[:-_STEER_ENTRIES_MAX]
                     row = getattr(agent, "_turn_user_row", None)
                     if row is not None:
@@ -390,9 +390,9 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
     with lock:
-        for drained_text, entries, senders in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
+        for drained_text, entries, words in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
-                return inbound_record.steer_display_metadata(drained_text, entries, senders)
+                return inbound_record.steer_display_metadata(drained_text, entries, words)
     return inbound_record.steer_display_metadata(text, ())
 
 
@@ -471,7 +471,7 @@ def leftover_steer_is_internal(agent: Any, leftover: Optional[str]) -> bool:
     remainder = (leftover or "").strip()
     if not remainder or not drained:
         return False
-    text, entries, _senders = drained[-1]
+    text, entries, _words = drained[-1]
     if (text or "").strip() != remainder or not entries or not all(entry[1] for entry in entries):
         return False
     for entry_text, *_ in entries:

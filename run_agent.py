@@ -1105,8 +1105,9 @@ class AIAgent(
         # t_0171c33b: card numbers never reach a memory provider, its capture queue or the prefetch search.
         try:
             from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep, mask_card_numbers_speakers
-            # Who wrote what, once somebody else's correction joined the turn.
-            speakers = turn_speakers(turn_author, getattr(self, "_turn_words", None), machinery=machinery,
+            # Who wrote what, when several people of a shared chat wrote in the turn.
+            speakers = turn_speakers(turn_author, user_text, getattr(self, "_turn_words", None),
+                                     parts=getattr(self, "_turn_parts", None), machinery=machinery,
                                      shared=(getattr(self, "_chat_type", None) or "dm") != "dm")
             if card_knob("mask_card_numbers_memory_capture"):
                 user_text, response_text = mask_card_numbers(user_text), mask_card_numbers(response_text)

@@ -41,40 +41,23 @@ def _joined(names: Iterable[str]) -> str:
     return " and ".join(sorted(dict.fromkeys(map(_one_line, names)), key=lambda name: name.startswith("bot ")))
 
 
-# What only ``spoken`` may write: the start of its first line, and the label of the others.
-_SPEAKER_LINE = re.compile(r"^\s*user\s*[:\uff1a]|,\s*during the turn\s*[:\uff1a]", re.IGNORECASE)
+def _block(text: str) -> str:
+    """*text* with "> " before every line: whatever it says, no line of it can pass for a label."""
+    return "\n".join(f"> {line}" for line in text.splitlines())
 
 
-def _fenced(text: str) -> str:
-    """*text* with "> " before every line but the first, which stands behind a label: no line of it can pass for a label."""
-    return "\n> ".join(text.splitlines())
+def _label(speaker: dict[str, Any]) -> str:
+    """No ``>`` and no colon that ends a word: a name cannot open its own block and go on as somebody's words."""
+    names = re.sub(r"[:\uff1a](?=\s|$)|>", "", _joined(speaker["names"]))
+    return f"{names}, during the turn" if speaker.get("during") else names
 
 
-def _label(names: list[str]) -> str:
-    """No colon that ends a word: a name cannot close its own label and go on as somebody's words. Ids keep theirs."""
-    return re.sub(r"[:\uff1a](?=\s|$)", "", _joined(names))
-
-
-def spoken(speakers: list[dict[str, Any]]) -> str:
-    """The user side of a turn several people wrote in, each message behind its sender's name."""
-    first, *joined = ((_label(s["names"]), _fenced(s["text"])) for s in speakers)
-    return "\n\n".join([f"{first[0]}: {first[1]}", *(f"{name}, during the turn: {text}" for name, text in joined)])
-
-
-def user_side(lane: Optional[str], text: str, speakers: Optional[list[dict[str, Any]]], reply: str,
-              cap: int) -> str:
-    """*text*, or ``spoken`` of the turn's *speakers*. The names never cost a turn its place or its *reply*: when they
-    push the turn over *cap*, or cut a reply that fits behind *text*, it keeps *text*, and its ``header`` still names
-    everybody. A reply too long either way is only cut a little sooner. A *text* kept as it is but holding a line that
-    reads as one of ``spoken``'s is fenced whole, whatever that costs: it is no speaker's line."""
-    if not lane:
-        return text
+def user_side(text: str, speakers: Optional[list[dict[str, Any]]], *, shared: bool) -> str:
+    """The user side as it is stored. In a *shared* chat every message is a block, behind its writer's name when several
+    wrote (*speakers*). Elsewhere there is one person, and it is *text*."""
     if speakers:
-        named = spoken(speakers)
-        cut_anyway = len(text) + len(reply) > cap
-        if len(named) < cap if cut_anyway else len(named) + len(reply) <= cap:
-            return named
-    return f"> {_fenced(text)}" if any(map(_SPEAKER_LINE.search, text.splitlines())) else text
+        return "\n\n".join(f"{_label(s)}: {_block(s['text'])}" for s in speakers)
+    return _block(text) if shared else text
 
 
 def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = False,

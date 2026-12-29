@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import unicodedata
 from typing import Any, Dict, Mapping, MutableMapping, Optional
@@ -20,6 +21,8 @@ MACHINERY_SENDER = "an automatic notice"  # text the runtime wrote, not a person
 UNKNOWN = ((None, None),)
 NOTICE = ((None, MACHINERY_SENDER),)
 _BOT = "bot "
+# Between the messages of a joined text: steers, or corrections handed back together (``_redirect_text``).
+_PART_GAP = r"\n(?:\n\[Additional user correction\]\n)?"
 
 _MAX_FIELD_LEN = 200
 _MAX_CHAIN_HOPS = 1000
@@ -129,20 +132,30 @@ def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
     agent._turn_words = [*(vars(agent).get("_turn_words") or [(None, opener)]), *corrections]
 
 
-def turn_speakers(author: Optional[dict[str, Any]], words: Any, *, machinery: bool = False,
-                  shared: bool = False) -> Optional[list]:
-    """``[{"names", "text"}]`` of a turn that holds somebody's words besides its *author*'s, the opening text first;
-    None when nobody else wrote in it. *words* is what ``note_corrections`` kept. A correction without a recorded
-    sender (a Desktop or API client) is an unknown sender's in a *shared* chat; elsewhere there is one person."""
-    author = author or {}
-    joined = [who or UNKNOWN for who, _text in (words or ())[1:] if who or shared]
-    if not joined or (not machinery and author.get("id") and all(len(w) == 1 and w[0][0] == author["id"] for w in joined)):
-        return None
+def _messages(parts: Any, text: str) -> list:
+    """*parts*, ``(senders, text)`` of each message, when *text* is those messages joined and nothing else; else []."""
+    joined = _PART_GAP.join(re.escape(said) for _who, said in parts or ())
+    return list(parts) if joined and re.fullmatch(joined, text.strip()) else []
 
+
+def turn_speakers(author: Optional[dict[str, Any]], text: str, words: Any, *, parts: Any = (), machinery: bool = False,
+                  shared: bool = False) -> Optional[list]:
+    """``[{"names", "text", "during"}]`` of a *shared* chat's turn that several wrote in, one per message; None for any
+    other turn. *words* is what ``note_corrections`` kept (``during`` the turn), *parts* the messages its opening *text*
+    was joined from; unknown ones make one record with all their names. Words without a recorded sender (a Desktop or
+    API client) are an unknown sender's."""
+    if not shared:
+        return None
+    author = author or {}
+    (_none, opening), *corrections = words or [(None, text)]
     batch = author.get("senders") or [(None, name) for name in author.get("names") or ()]
     opener = NOTICE if machinery else batch or ((author.get("id"), author.get("name"), author.get("is_bot")),)
-    names = sender_names([opener, *(who or UNKNOWN for who, _text in words[1:])])
-    return [{"names": who, "text": text} for who, (_senders, text) in zip(names, words)]
+    said = _messages(parts, opening) or [(opener, opening)]
+    groups = [who or UNKNOWN for who, _text in (*said, *corrections)]
+    if len(groups) == 1 or len({s[0] or tuple(s[:2]) for group in groups for s in group}) == 1:
+        return None
+    return [{"names": names, "text": message, "during": n >= len(said)}
+            for n, (names, (_who, message)) in enumerate(zip(sender_names(groups), (*said, *corrections)))]
 
 
 def turn_author_from_env(environ: Mapping[str, str] = os.environ) -> Optional[dict[str, Any]]:

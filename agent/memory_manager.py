@@ -621,8 +621,8 @@ class MemoryManager:
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
         open after the user saw the response. The single worker also serializes writes (turn N before N+1).
         ``turn_author``, ``turn_user_at`` (when this turn's user message arrived), ``turn_is_machinery`` (the
-        runtime wrote the user side, not ``turn_author``) and ``turn_speakers`` (``{"names", "text"}`` of each message
-        in the user side, when others than ``turn_author`` wrote in it) reach only providers whose ``sync_turn``
+        runtime wrote the user side, not ``turn_author``) and ``turn_speakers`` (``agent.turn_author.turn_speakers``:
+        each message of a user side that several people of a shared chat wrote) reach only providers whose ``sync_turn``
         accepts them.
 
         Everything forwarded is provider egress: turn strings, the author's name and id AND the ``messages`` transcript slice

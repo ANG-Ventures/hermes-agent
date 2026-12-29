@@ -518,7 +518,7 @@ def mask_card_numbers_speakers(speakers: List[dict]) -> List[dict]:
     out, at = [], 0
     for s in speakers:
         end = at + len(s["text"])
-        out.append({"names": mask_card_numbers_deep(s["names"]), "text": whole[at:end]})
+        out.append({**s, "names": mask_card_numbers_deep(s["names"]), "text": whole[at:end]})
         at = end + len(sep)
     return out
 
