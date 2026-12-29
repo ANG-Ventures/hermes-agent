@@ -3258,6 +3258,11 @@ def _assert_live_board_tree_write_allowed(path: Path) -> None:
                 return
 
 
+# The turn-end guard reads through here: another thread's raw copy of the board holds it up no longer than
+# sqlite3's own default lock timeout, then the open raises "database is locked".
+_READER_OFFLINE_WAIT_SECONDS = 5.0
+
+
 def connect_readonly(
     db_path: Optional[Path] = None,
     *,
@@ -3291,7 +3296,8 @@ def _open_board_reader(path: Path, *, worker: bool) -> sqlite3.Connection:
             f"for the '{DEFAULT_BOARD}' board)."
         )
     from hermes_cli.sqlite_safe_read import connect_tracked
-    conn = connect_tracked(path.resolve().as_uri() + "?mode=ro", tracking_path=path, uri=True)
+    conn = connect_tracked(path.resolve().as_uri() + "?mode=ro", tracking_path=path, uri=True,
+                           offline_wait=_READER_OFFLINE_WAIT_SECONDS)
     try:
         assert_is_board_db(path, conn)
         if worker:

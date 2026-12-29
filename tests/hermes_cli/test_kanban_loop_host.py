@@ -1246,7 +1246,7 @@ def _mains_default_spawn():
     return scope["_default_spawn"]
 
 
-def _capture(spawn, monkeypatch, tmp_path, body, placed=True):
+def _capture(spawn, monkeypatch, tmp_path, body, placed=True, **how):
     got = {}
 
     class FakeProc:
@@ -1264,7 +1264,7 @@ def _capture(spawn, monkeypatch, tmp_path, body, placed=True):
     with kb.connect_closing() as conn:
         task = kb.get_task(conn, os.environ["HERMES_KANBAN_TASK"])
     task.body = body
-    spawn(task, str(tmp_path), placement=host if placed else None)
+    spawn(task, str(tmp_path), placement=host if placed else None, **how)
     return got
 
 
@@ -1287,6 +1287,22 @@ def test_switch_on_starts_the_stub_with_the_same_loop_arguments(card, monkeypatc
     assert on[at + 1:] == off[off.index("-p"):]
     # An unplaced card has no host to loop on: today's worker.
     assert "hermes_cli.kanban_loop_stub" not in _capture(_REAL_SPAWN, monkeypatch, tmp_path, body, placed=False)["cmd"]
+
+
+@pytest.mark.parametrize("lane", ["host_loop", "foreign_lane"])
+def test_a_board_handle_starts_the_same_worker_as_the_board_name(card, monkeypatch, tmp_path, lane):
+    from hermes_cli import kanban_native_worker
+    from hermes_cli.kanban_board_ref import resolve
+    _table(kb.kanban_home(), "pool-1")
+    how = {"host_loop": True}
+    if lane == "foreign_lane":
+        how = {}
+        monkeypatch.setattr(kanban_native_worker, "worker_command", lambda home: ["lane", "{task_id}"])
+    got = [_capture(_REAL_SPAWN, monkeypatch, tmp_path, "do it", board=board, **how)
+           for board in ("default", resolve("default"))]
+    module = {"host_loop": "hermes_cli.kanban_loop_stub", "foreign_lane": "hermes_cli.kanban_native_worker"}[lane]
+    assert module in got[0]["cmd"] and got[0]["kw"]["env"]["HERMES_KANBAN_BOARD_ID"] == resolve("default").board_id
+    assert got[0] == got[1]
 
 
 def test_the_stub_is_never_deprioritised(card, monkeypatch, tmp_path):

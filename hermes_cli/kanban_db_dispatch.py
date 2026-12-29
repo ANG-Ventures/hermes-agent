@@ -4494,7 +4494,7 @@ def _launch_claimed(
         from hermes_cli.kanban_evidence_bundle import maybe_attach
         maybe_attach(conn, claimed, host=host, board=board)
     from hermes_cli.kanban_priority_door import spawn as _priority_spawn
-    if spawn is _default_spawn and "board" in spawn_kwargs:
+    if spawn is _REAL_SPAWN and "board" in spawn_kwargs:
         spawn_kwargs["board"] = _refs.for_launch(conn, board)
     pid = _priority_spawn(conn, claimed, workspace, host=host, spawn=spawn,
                           spawn_kwargs=spawn_kwargs, state=state, reservation_id=reservation_id)
@@ -9323,7 +9323,7 @@ def _dispatch_once_locked(
                         raise
                 else:
                     if "board" in sig.parameters:
-                        kwargs['board'] = _refs.for_launch(conn, board) if _spawn is _default_spawn else board
+                        kwargs['board'] = _refs.for_launch(conn, board) if _spawn is _REAL_SPAWN else board
                 # Execution errors may follow process creation; never retry a spawn.
                 return _spawn(task, path, **kwargs)
             # The review start is a start like any other (round 5, Prism 7851057bf109): one door authorization,
@@ -10526,6 +10526,10 @@ def _default_spawn(
         _kb._worker_processes[proc.pid] = proc
     _kb._register_worker_identity(proc.pid, task.id, task.current_run_id, spawned_at, spawned_boot)
     return proc.pid
+
+
+# Only this function takes a BoardRef; whatever else stands in as ``_default_spawn`` gets the board's name.
+_REAL_SPAWN = _default_spawn
 
 
 # ---------------------------------------------------------------------------
