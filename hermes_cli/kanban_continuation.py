@@ -104,6 +104,7 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None, *, requirements=N
         req = requirements if requirements is not None else placement_requirements(conn, row=row)
     except RecordsUnreadable:
         return "attrs_unreadable"
+    body = getattr(row, "original", row)["body"]
     reason = None
     target = next((h for h in pool.pool_hosts if h.name.lower() == host.lower()), None)
     if target is None:
@@ -113,7 +114,13 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None, *, requirements=N
     elif caps is not None:
         from hermes_cli import kanban_host_capabilities as khc
         skills = kb._json_or(row["skills"]) or []
-        requirements, _none = khc.derive(row["body"], skills, caps.cmap, requirements=req)
+        # Typed derive skips prose. Until mint rejects undeclared SSH access,
+        # retain the hard access check even on a routing-only placement view.
+        if req is not None and caps.cmap.ssh_root:
+            from dataclasses import replace
+            access_caps = tuple(cap for _, cap in khc.ssh_root_hits(body, caps.cmap))
+            req = replace(req, hard=req.hard + access_caps)
+        requirements, _none = khc.derive(body, skills, caps.cmap, requirements=req)
         # Hard requirements must hold on origin even when ordinary routing
         # only warns about capabilities.
         missing = [r.cap for r in requirements if r.strength == "hard"
@@ -133,11 +140,12 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None, *, requirements=N
         from hermes_cli import kanban_worker_pool as kwp
         from hermes_cli import kanban_host_capabilities as khc
         # A served ssh-root (t_79c2259b) was checked above as a hard capability on ``host``.
-        if req is None:
-            access = kwp.access_bound_for(row["body"], pool, served=khc.served_ssh_root(caps))
-        else:
+        access = kwp.access_bound_for(body, pool, served=khc.served_ssh_root(caps))
+        if req is not None:
             from hermes_cli.kanban_placement_reasons import ACCESS_CONTROL_PLANE_READ
-            access = ACCESS_CONTROL_PLANE_READ if ACCESS_CONTROL_PLANE_READ in req.hard else None
+            # Preserve SSH hits; only the control-plane declaration moves to rows.
+            if access in (None, ACCESS_CONTROL_PLANE_READ):
+                access = ACCESS_CONTROL_PLANE_READ if ACCESS_CONTROL_PLANE_READ in req.hard else None
         if access is not None:
             reason = f"access {access} is Studio-only; state is on {host}"
     if reason is None:

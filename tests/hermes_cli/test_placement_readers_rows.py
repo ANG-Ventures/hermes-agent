@@ -74,6 +74,26 @@ def test_origin(subject):
     assert "cannot verify" in origin(conn, row, None)
 
 
+@pytest.mark.parametrize("mapped", [False, True])
+def test_continued_review_preserves_ssh_access_check(subject, mapped):
+    from dataclasses import replace
+    from hermes_cli import kanban_db_dispatch as dispatch
+    conn, row, caps = subject
+    attrs.remove_attr(conn, row["id"], "requires")
+    row.update(origin_host="ci-a", body="requires: control-plane-read\nssh ci-b sudo status")
+    cfg = SimpleNamespace(pool_hosts=[SimpleNamespace(name="ci-a", profiles=("alpha",))],
+                          hosts=("ci-a", "ci-b"))
+    if mapped:
+        caps = replace(caps, cmap=replace(caps.cmap, ssh_root={"ci-b": "studio-host"}))
+    for candidate in (row, dispatch._PlacementRow(row, attrs.requirements(conn, row["id"]))):
+        route, why = cont.origin_route(conn, candidate, cfg, config={"placement": {"continuation": "enforce"}},
+                                       states={("ci-a", row["workspace_path"]): "nonempty"}, caps=caps, dry_run=True)
+        assert route == "wait"
+        assert ("needs studio-host" if mapped else "access ssh-root:ci-b") in why
+    row["body"] = "requires: control-plane-read"
+    assert cont.origin_hard_refusal(conn, row, cfg, "ci-a", caps) is None
+
+
 def test_port(subject):
     conn, row, caps = subject
     assert port.hard_missing(row, caps, "ci-a", conn=conn) == ["studio-host"]
