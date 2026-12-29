@@ -228,73 +228,15 @@ class Limits:
     ram_settle: tuple = ()             # t_e25aa78b: ((base job class, seconds), ...), the RAM cutoff per class: how much
                                        # newer than a start the sample must be to show that start's RAM (config/
                                        # fleet-hosts.json ram_settle_s, measured). () = DEFAULT_SETTLE_S for every class
-    swap_return: bool = False          # t_3ba7e819: charge swap_return_check(sample) on the mem_gb axis, once per verdict
-                                       # (config/fleet-hosts.json hosts.<id>.mem_swap_return). False = the rule before
-
-
-# t_3ba7e819: the sampler rounds swap_return_gb UP to 0.1 GiB and swap_total_gb / swap_used_gb to the nearest 0.1 GiB
-# (swap_used_gb = round(round(SwapTotal) - round(SwapFree))). A reading from ONE /proc/meminfo read therefore satisfies
-# swap_return_gb <= swap_total_gb + 0.15 and <= swap_used_gb + 0.25; anything above that is not one consistent read.
-SWAP_SLACK_TOTAL_GB = 0.15
-SWAP_SLACK_USED_GB = 0.25
-
-
-def swap_return_check(sample: Mapping):
-    """t_3ba7e819: (GiB, "") of swapped-out pages that can come back into RAM, or (None, why) when the sample does not
-    carry a valid, consistent reading. Read from the SAME /proc/meminfo observation as the sample's mem_available_gb
-    (host-pressure.py swap_return_gb = SwapTotal - SwapFree - SwapCached, rounded up; MemAvailable does not count
-    swapped-out pages, and a swap-cached page is already resident, so it is not charged on top of the RAM it holds).
-
-    Only an explicit swap_return_gb counts. There is NO fallback to swap_used_gb (an older sampler rounds SwapTotal
-    and SwapFree separately to 0.1 GiB, so it can read under the return: 16.0 total, 0.06 free, 0 cached reads 15.9
-    for 15.94) and none to swap_total_gb == 0 (the sampler emits an explicit 0 for a host with no swap). Refused:
-      absent          no swap_return_gb (an older sampler, a probe without swap fields, a None)
-      malformed       not a finite non-negative number (a bool, a string, NaN, a negative)
-      inconsistent    no valid swap_total_gb beside it, or the return exceeds what the same read's swap_total_gb /
-                      swap_used_gb allows after rounding (SWAP_SLACK_*), or a present swap_used_gb is malformed
-    swap_total_gb / swap_used_gb stay raw telemetry for display; they never stand in for the return."""
-    if sample.get("swap_return_gb") is None:
-        return None, "unmeasured:swap_return_gb (absent)"
-    v = sample["swap_return_gb"]
-    if not (_num(v) and v >= 0):
-        return None, f"unmeasured:swap_return_gb (malformed {v!r})"
-    tot, used = sample.get("swap_total_gb"), sample.get("swap_used_gb")
-    if not (_num(tot) and tot >= 0):
-        return None, f"unmeasured:swap_return_gb (inconsistent: swap_total_gb {tot!r})"
-    if v > float(tot) + SWAP_SLACK_TOTAL_GB:
-        return None, f"unmeasured:swap_return_gb (inconsistent: {v:g} > swap_total_gb {tot:g})"
-    if used is not None:
-        if not (_num(used) and used >= 0):
-            return None, f"unmeasured:swap_return_gb (inconsistent: swap_used_gb {used!r})"
-        if v > float(used) + SWAP_SLACK_USED_GB:
-            return None, f"unmeasured:swap_return_gb (inconsistent: {v:g} > swap_used_gb {used:g})"
-    return float(v), ""
-
-
-def swap_return_of(sample: Mapping) -> Optional[float]:
-    """swap_return_check's GiB, None when it refuses (display / callers that only need the number)."""
-    return swap_return_check(sample)[0]
 
 
 def _mem_free(sample: Mapping, limits: "Limits", held_gb: float, need_gb: float):
-    """(mem_gb free, None) or (None, (axis, reason)): MemAvailable - mem_reserve_gb - [the swap term] - held - need.
-    t_3ba7e819: the swap term (limits.swap_return) is charged ONCE per verdict, never per lease. It is not netted
-    against the reserve or any lease (a commitment's or a CI growth row's unresident balance may include swapped pages
-    of its own owner, but no producer publishes which): unproven overlap is charged twice, which only over-holds, by
-    at most the smaller of the two. Switched off, the sample's swap fields are never read and the expression is the
-    rule before, term for term and in the same order: float subtraction is not associative, so held and need are two
-    charges, never one sum (Prism c056508e25d5: 1.7 - 0 - 0.6 - 1.1 == 0.0 but 1.7 - 0 - (0.6 + 1.1) < 0).
-    Switched on, the swap term sits right after the reserve: avail - reserve - swap - held - need."""
-    if not limits.swap_return:
-        if not _num(sample.get("mem_available_gb")):
-            return None, ("mem_available_gb", "unmeasured:mem_available_gb")
-        return float(sample["mem_available_gb"]) - limits.mem_reserve_gb - held_gb - need_gb, None
-    swap, why = swap_return_check(sample)
-    if swap is None:
-        return None, ("swap_return_gb", why)
+    """(mem_gb free, None) or (None, (axis, reason)): MemAvailable - mem_reserve_gb - held - need, in that order: float
+    subtraction is not associative, so held and need are two charges, never one sum (Prism c056508e25d5:
+    1.7 - 0 - 0.6 - 1.1 == 0.0 but 1.7 - 0 - (0.6 + 1.1) < 0)."""
     if not _num(sample.get("mem_available_gb")):
         return None, ("mem_available_gb", "unmeasured:mem_available_gb")
-    return float(sample["mem_available_gb"]) - limits.mem_reserve_gb - swap - held_gb - need_gb, None
+    return float(sample["mem_available_gb"]) - limits.mem_reserve_gb - held_gb - need_gb, None
 
 
 def _slow_memory_line(sample: Mapping, limits: "Limits", free: Mapping[str, float]) -> dict:
@@ -535,7 +477,7 @@ def admit(sample: Mapping, need: Estimate, leases: Iterable[Lease] = (), *, host
     def missing(axis):
         unmeasured.append((axis, f"unmeasured:{axis}"))
 
-    # memory: available - residents' reserve - swap that can return (t_3ba7e819, when switched on) - live leases - job
+    # memory: available - residents' reserve - live leases - this job
     mem, gap = _mem_free(sample, limits, held.ram_gb, need.ram_gb)
     if gap:
         unmeasured.append(gap)
