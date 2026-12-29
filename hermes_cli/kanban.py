@@ -4759,7 +4759,7 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
 
 def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[str],
                              operator: Optional[str]) -> Optional[int]:
-    """Fold ``--json`` / ``--finding`` / ``--lens`` into ``args.coverage`` (the built record), or
+    """Fold ``--json`` / ``--coverage @PATH`` / ``--finding`` / ``--lens`` into ``args.coverage`` (the built record), or
     refuse / answer ``--why``. ``None`` = continue with the send-back."""
     json_cov, json_error = _json_alias(args, "coverage")
     findings = list(getattr(args, "finding", None) or [])
@@ -4768,7 +4768,7 @@ def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[s
     if not reason:
         problems.append("reason: missing (positional text, --body or --body-file)")
     built = None
-    if not problems and (findings or lens_specs or json_cov is not None):
+    if not problems and (findings or lens_specs or json_cov is not None or (args.coverage or "").startswith("@")):
         legacy = None
         if args.coverage is not None:
             legacy, legacy_error = kvi.resolve_json(args.coverage, "--coverage")
