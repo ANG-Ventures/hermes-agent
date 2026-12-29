@@ -54,6 +54,7 @@
     "paths": [
       "gateway/wake_kind.py",
       "gateway/wake.py",
+      "gateway/wake_*.py",
       "gateway/response_filters.py",
       "gateway/platforms/event.py",
       "gateway/run_goals.py",

@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Optional
 from agent.i18n import t
 from agent.interrupt_control import deliver_for_gateway_stop
 from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
+from gateway.obligation_resend import close_resends
 from gateway.restart import (
     DEFAULT_GATEWAY_BUSY_DRAIN_TIMEOUT, DEFAULT_GATEWAY_BUSY_DRAIN_TURNS,
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_SERVICE_RESTART_EXIT_CODE, LAUNCHD_WATCHDOG_DUMP_MARGIN_S,
@@ -40,9 +41,7 @@ from gateway.run_shutdown_home_notice import (
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.run_shutdown_tool_sweep import GatewayToolSweepMixin
-from gateway.shutdown_watchdog import (
-    arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay,
-)
+from gateway.shutdown_watchdog import arm_shutdown_watchdog, disarm_after_teardown, resolve_shutdown_watchdog_delay
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
@@ -1997,6 +1996,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                     context="shutdown idle-cache", session_key=_key)
                 for _key, _entry in _idle_agents])
             logger.info("Shutdown phase: %s of %d idle agent(s) cleaned up at +%.2fs", _done, len(_idle_agents), ctx.elapsed())
+        await close_resends(self)  # joined while the adapters can still unwind an open send
         # Settle completion flush tasks while adapters are alive so every watcher gets a retryable result.
         cancel_completion_batches = getattr(self, "_cancel_process_completion_batch_tasks", None)
         if cancel_completion_batches is not None:
