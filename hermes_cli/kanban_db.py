@@ -79,7 +79,8 @@ from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_db_waits as _kwaits
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
-from hermes_cli import kanban_actors as _actors, record_switch
+from hermes_cli import kanban_card_state as _landing, record_switch
+from hermes_cli import kanban_actors as _actors
 from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_decisions as _krd
 from hermes_cli import kanban_records_pr_state as _krstate
@@ -284,7 +285,7 @@ VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 #                        whose PR is still open (a reviewer-held draft) keeps
 #                        the gate (t_ab2499c5). Only a parent that closes with
 #                        NO recorded PR releases it on close. The release
-#                        rewrites the edge to ``derived-from``
+#                        keeps the kind with records.landing on, else rewrites to ``derived-from``
 #                        (kanban_after_merge.py). Use it for a child that is
 #                        itself part of the parent's close condition (Prism
 #                        residue, an acceptance drill after merge), where a
@@ -300,7 +301,7 @@ VALID_WORKSPACE_KINDS = {"scratch", "worktree", "dir"}
 # stops gating when the dispatcher releases it, so every gate reads one list.
 GATING_LINK_KINDS = (LINK_KIND_BLOCKS, LINK_KIND_AFTER_MERGE)
 # A gating edge is OPEN while its parent is not terminal, and an ``after-merge``
-# edge stays open until the release rewrites it, even past a done parent
+# edge stays open until released, even past a done parent
 # (t_ab2499c5). Every "are the parents satisfied" read uses this, aliased l/p.
 _EDGE_OPEN_SQL = f"(p.status NOT IN ('done', 'archived') OR l.kind = '{LINK_KIND_AFTER_MERGE}')"
 
@@ -3175,7 +3176,7 @@ def _assert_live_board_write_allowed(path: Path) -> None:
     roots = _production_kanban_roots()
     spellings, pinned = (_path_spellings(Path(p)) for p in (path, os.environ.get("HERMES_KANBAN_DB", "").strip() or path))
     # A board symlinked off the root is only recognisable by the pin's spelling of the same file; resolve() keeps case.
-    same_file = pinned[0] == spellings[0] or (_path_identity(path) or ()) == _path_identity(pinned[0])
+    same_file = pinned[0] == spellings[0] or _same_path(path, pinned[0])
     targets = spellings + (pinned if same_file else ())
     hit = next(((t, r) for t in targets for r in roots if _is_production_board_db(t, r)), None)
     if hit is None:
@@ -3267,7 +3268,7 @@ def _assert_live_board_tree_write_allowed(path: Path) -> None:
 def connect_readonly(
     db_path: Optional[Path] = None,
     *,
-    board: Optional[str] = None,
+    board: Optional[str] = None, offline_wait: float | None = None,
 ) -> sqlite3.Connection:
     """Open an existing kanban board read-only, failing LOUD on non-boards.
 
@@ -3281,13 +3282,13 @@ def connect_readonly(
       :class:`KanbanDbNotABoardError` — this is the zero-byte fail-open
       the function exists to close.
 
-    Never creates a file, never writes schema, never migrates.
+    Never creates a file, never writes schema, never migrates. ``offline_wait``: see ``connect_tracked``.
     """
     path = db_path if db_path is not None else kanban_db_path(board=board)
-    return _open_board_reader(path, worker=True)
+    return _open_board_reader(path, worker=True, offline_wait=offline_wait)
 
 
-def _open_board_reader(path: Path, *, worker: bool) -> sqlite3.Connection:
+def _open_board_reader(path: Path, *, worker: bool, offline_wait: float | None = None) -> sqlite3.Connection:
     from hermes_cli.kanban_board_ref import check_pin
 
     if not path.exists():
@@ -3297,7 +3298,7 @@ def _open_board_reader(path: Path, *, worker: bool) -> sqlite3.Connection:
             f"for the '{DEFAULT_BOARD}' board)."
         )
     from hermes_cli.sqlite_safe_read import connect_tracked
-    conn = connect_tracked(path.resolve().as_uri() + "?mode=ro", tracking_path=path, uri=True)
+    conn = connect_tracked(path.resolve().as_uri() + "?mode=ro", tracking_path=path, uri=True, offline_wait=offline_wait)
     try:
         assert_is_board_db(path, conn)
         if worker:
@@ -5813,7 +5814,7 @@ def needs_input_page_candidates(
             "SELECT id, title, body, priority, status, block_kind, session_id FROM tasks t "
             "WHERE status IN ('todo', 'blocked') AND block_kind = 'dependency' "
             "AND EXISTS (SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-            "            WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?) "
+            f"            WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
             "            AND p.status = 'blocked') ORDER BY id",
             (DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
         ))
@@ -5855,7 +5856,7 @@ def needs_input_page_candidates(
                 (r["id"], _latest_block_reason(conn, r["id"]))
                 for r in conn.execute(
                     "SELECT p.id AS id FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-                    "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+                    f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
                     "AND p.status = 'blocked' ORDER BY p.id",
                     (row["id"], DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
                 )
@@ -8917,6 +8918,7 @@ def link_tasks(
     *,
     kind: Optional[str] = None,
     expected_child_run_id: Optional[int] = None,
+    _linear_overlay: bool = False,
 ) -> bool:
     """Link ``parent_id -> child_id``. Returns True when the link gated a
     ``ready`` child back to ``todo`` (the new parent is not yet terminal), so
@@ -8958,14 +8960,23 @@ def link_tasks(
         if kind == LINK_KIND_BLOCKS:
             from hermes_cli import kanban_after_merge as _am
             _am.refuse_close_condition_deadlock(conn, parent_id, child_id)
+        # A temporary Linear block masks a released edge. Keep its receipt dormant
+        # under blocks; a board relink/unlink still invalidates it. Undo clears it.
+        restoring = _linear_overlay and kind == LINK_KIND_AFTER_MERGE
+        if restoring and (record_switch.mode("landing") != "on" or not conn.execute(
+                "SELECT 1 FROM task_link_releases WHERE parent_id=? AND child_id=? AND released_why NOT LIKE 'shadow:%'",
+                (parent_id, child_id)).fetchone()):
+            kind = LINK_KIND_DERIVED_FROM
         bring_back_parents(conn, [parent_id], kind)
+        if not _linear_overlay:
+            _forget_release(conn, parent_id, child_id)
         conn.execute("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?) ON CONFLICT(parent_id, "
                      "child_id) DO UPDATE SET kind = excluded.kind", (parent_id, child_id, kind))
         # Only a blocking edge demotes a ready child. A derived-from edge is
         # provenance: the child stays dispatchable. If child was ready but parent
         # is not yet terminal, demote child to todo (archived counts as terminal,
         # matching _parents_satisfied/recompute_ready).
-        if kind in GATING_LINK_KINDS and _task_status(conn, parent_id) not in ("done", "archived"):
+        if not restoring and kind in GATING_LINK_KINDS and _task_status(conn, parent_id) not in ("done", "archived"):
             cur = conn.execute(
                 "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
                 (child_id,),
@@ -8984,7 +8995,7 @@ def link_tasks(
         )
         _inherit_notify_subs(conn, child_id, (parent_id,))
 
-    if kind not in GATING_LINK_KINDS:
+    if restoring or kind not in GATING_LINK_KINDS:
         # Converting a blocking edge to provenance can release a child that
         # was parked in ``todo`` solely because of it. Matches the contract of
         # ``unlink_tasks``: don't make the operator wait for a dispatcher tick.
@@ -9020,6 +9031,7 @@ def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
         )
         removed = cur.rowcount > 0
         if removed:
+            _forget_release(conn, parent_id, child_id)
             _append_event(conn, child_id, "unlinked", {"parent": parent_id, "child": child_id})
     if removed:
         # Re-gate the child now (as complete_task/unblock_task do) instead of
@@ -10210,9 +10222,45 @@ def _latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str
     return "explicit"
 
 
+def _landing_on(conn, *, refresh=False) -> bool:
+    # Read batches start at connection open or recompute_ready. A write_txn
+    # has its own clock: never reuse a pre-lock decision for the locked recheck.
+    batch = getattr(conn, "txn_clock", None) if conn is not None and conn.in_transaction else conn
+    cached = getattr(batch, "_landing_on", None)
+    if not refresh and cached is not None:
+        return cached
+    enabled = record_switch.mode("landing") == "on"
+    if hasattr(batch, "__dict__"):
+        batch._landing_on = enabled
+    return enabled
+
+
+def unreleased_sql(conn=None) -> str:
+    """Additional gate predicate for task_links AS l. Keep raw links for provenance and placement."""
+    if not _landing_on(conn):
+        return ""
+    return (" AND (l.kind IS NOT 'after-merge' OR NOT EXISTS (SELECT 1 FROM task_link_releases r "
+            "WHERE r.parent_id=l.parent_id AND r.child_id=l.child_id AND r.released_why NOT LIKE 'shadow:%'))")
+
+
+def gating_parents(conn, child_id):
+    return [r[0] for r in conn.execute(
+        f"SELECT l.parent_id FROM task_links l WHERE l.child_id=? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}"
+        " ORDER BY l.parent_id", (child_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS))]
+
+
+def _forget_release(conn, parent_id, child_id):
+    # A replacement link is a fresh prerequisite, even between the same cards.
+    _krec.write(conn, "landing", lambda: conn.execute(
+        "DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id)))
+
+
 def _had_after_merge_release(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when an ``after-merge`` edge into ``task_id`` was released (and so
-    rewritten to ``derived-from``): the dependency was real and is satisfied."""
+    """True when an ``after-merge`` edge into ``task_id`` was released: the dependency was real and is satisfied."""
+    if _landing_on(conn) and conn.execute(
+            "SELECT 1 FROM task_link_releases WHERE child_id=? AND released_why NOT LIKE 'shadow:%' LIMIT 1", (task_id,)).fetchone():
+        return True
+    # Releases before rollout have only an event.
     return conn.execute(
         "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'after_merge_released' LIMIT 1",
         (task_id,),
@@ -10266,11 +10314,11 @@ def find_parent_satisfied_sticky_blocks(conn: sqlite3.Connection) -> list[str]:
         "WHERE t.status = 'blocked' "
         "AND EXISTS ("
         "  SELECT 1 FROM task_links l WHERE l.child_id = t.id "
-        "  AND COALESCE(l.kind, ?) IN (?, ?)"
+        f"  AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}"
         ") "
         "AND NOT EXISTS ("
         "  SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-        "  WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?) "
+        f"  WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
         f"  AND {_EDGE_OPEN_SQL}"
         ") ORDER BY t.id",
         (DEFAULT_LINK_KIND, *GATING_LINK_KINDS, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -10307,7 +10355,7 @@ def find_stranded_by_triage(
         "JOIN tasks c ON c.id = l.child_id "
         "JOIN tasks p ON p.id = l.parent_id "
         "WHERE c.status = 'todo' AND p.status IN ('triage', 'blocked') "
-        "AND COALESCE(l.kind, ?) IN (?, ?) "
+        f"AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
         "ORDER BY l.child_id, l.parent_id",
         (DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
@@ -10369,7 +10417,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
     parents = conn.execute(
         "SELECT t.status, l.kind FROM tasks t "
         "JOIN task_links l ON l.parent_id = t.id "
-        "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?)",
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
     if cur_status == "blocked" and _has_sticky_block(conn, task_id):
@@ -10379,7 +10427,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
         if _latest_block_source(conn, task_id) != "initial_status" or not (
                 parents or _had_after_merge_release(conn, task_id)):
             return None
-    # A still-present after-merge edge is open even past a done parent.
+    # An unreleased after-merge edge is open even past a done parent.
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
         return None
     resume_status = _resume_status_from_events(conn, task_id)
@@ -10422,7 +10470,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     if failure_limit is None:
         failure_limit = _kbd.DEFAULT_FAILURE_LIMIT
     from hermes_cli import kanban_after_merge as _am
-    _am.release_prless_closed_parents(conn)
+    _am.release_prless_closed_parents(conn)  # starts the tick’s landing read batch
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status IN ('todo', 'blocked')")
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
@@ -10462,7 +10510,7 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
         f"AND {_EDGE_OPEN_SQL} LIMIT 1",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchone() is None
@@ -10476,7 +10524,7 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
     rows = conn.execute(
         "SELECT p.id, p.status FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
-        f"WHERE l.child_id = ? AND {_EDGE_OPEN_SQL} "
+        f"WHERE l.child_id = ? AND {_EDGE_OPEN_SQL}{unreleased_sql(conn)} "
         "ORDER BY p.id", (task_id,),
     ).fetchall()
     return [(row["id"], row["status"]) for row in rows]
@@ -13550,6 +13598,8 @@ def complete_task(
         # Permanent pointer on the tasks row; the run/comment rows it reads are pruned later.
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)
+        close = metadata.get("close_kind", "completed") if isinstance(metadata, dict) else "completed"
+        _landing.record_close(conn, task_id, run_outcome if run_outcome != "completed" else close or "completed")
         _append_event(conn, task_id, "completed", completed_payload, run_id=run_id)
         approved = (prior_status == "review" or review_claimed) and not superseded_by and not external
         _krv.record_end(conn, task_id, _krv.APPROVED if approved else _krv.WITHDRAWN, "completed")
@@ -15317,7 +15367,7 @@ def block_task(
                     "SELECT c.id AS id FROM task_links l "
                     "JOIN tasks c ON c.id = l.child_id "
                     "WHERE l.parent_id = ? "
-                    "AND COALESCE(l.kind, ?) IN (?, ?) "
+                    f"AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
                     "AND c.status NOT IN ('done', 'archived') "
                     "ORDER BY c.id",
                     (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -17347,6 +17397,7 @@ def reopen_task(
             " WHERE id = ? AND status = 'done'", (to_status, review_assignee, task_id))
         if upd.rowcount != 1:
             return False, f"task {task_id} changed state concurrently; retry"
+        _landing.record_close(conn, task_id, None)
         if dead_scratch is not None:
             conn.execute(
                 "UPDATE tasks SET workspace_path = NULL WHERE id = ? AND workspace_path = ?",
@@ -17394,7 +17445,7 @@ def reopen_task(
         children = conn.execute(
             "SELECT t.id, t.status, t.current_run_id, t.claim_lock FROM tasks t "
             "JOIN task_links l ON l.child_id = t.id "
-            "WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?)",
+            f"WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
             (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
         ).fetchall()
         for child in children:
@@ -17478,7 +17529,7 @@ def promote_task(
     parents = conn.execute(
         "SELECT t.id, t.status, l.kind FROM tasks t "
         "JOIN task_links l ON l.parent_id = t.id "
-        "WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?)",
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
     unsatisfied = [p["id"] for p in parents
@@ -17829,6 +17880,8 @@ def invalidate_descendants_for_parent_reopen(
                     summary=f"ancestor {task_id} reopened",
                 )
             bring_back(conn, [row["id"]])
+            if previous_status == "done":
+                _landing.record_close(conn, row["id"], None)
             # consecutive_failures = 0: deliberate operator reset — see
             # docstring for why this diverges from reopen_review_task.
             conn.execute(
@@ -18055,6 +18108,8 @@ def triage_resolve_task(
         )
         if cur.rowcount != 1:
             return False, f"task {task_id} status changed during resolve"
+        if to in ("done", "archived"):
+            _landing.record_close(conn, task_id, "completed" if to == "done" else "abandoned")
         if actor and actor.strip():
             # Inline INSERT: we're already inside this function's write_txn and
             # ``add_comment`` would open a nested BEGIN IMMEDIATE.
@@ -18157,7 +18212,7 @@ def _waiting_children(conn: sqlite3.Connection, task_id: str) -> list[sqlite3.Ro
     return conn.execute(
         "SELECT c.id, c.status, c.title, COALESCE(l.kind, ?) AS kind FROM task_links l "
         "JOIN tasks c ON c.id = l.child_id JOIN tasks p ON p.id = l.parent_id "
-        "WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?) "
+        f"WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
         "AND p.status NOT IN ('done', 'archived') "
         "AND c.status NOT IN ('done', 'archived') ORDER BY c.id",
         (DEFAULT_LINK_KIND, task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -18191,9 +18246,10 @@ def _reparent_children(conn: sqlite3.Connection, task_id: str, new_parent: str) 
             raise WaitingChildrenError(f"--reparent: {cid} is already running and cannot wait on {new_parent}")
         override = _check_child_home(conn, cid)
         existing = dict(parent_links(conn, cid)).get(new_parent)
-        if existing in GATING_LINK_KINDS:
+        if new_parent in gating_parents(conn, cid):
             kind = existing
         conn.execute("DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (task_id, cid))
+        _forget_release(conn, new_parent, cid)
         if cid == new_parent or _would_cycle(conn, new_parent, cid):
             raise WaitingChildrenError(f"--reparent {new_parent}: {cid} would wait on itself (a cycle)")
         if kind == LINK_KIND_BLOCKS:
@@ -18214,12 +18270,28 @@ def _refuse_if_waiting(conn: sqlite3.Connection, task_id: str) -> None:
     if not held:
         return
     names = "; ".join(f"{c['id']} [{c['status']}] {c['title']}" for c in held)
-    open_parents = [pid for pid, kind in parent_links(conn, task_id)
-                    if kind in GATING_LINK_KINDS and get_task(conn, pid).status not in ("done", "archived")]
+    open_parents = [pid for pid in gating_parents(conn, task_id)
+                    if get_task(conn, pid).status not in ("done", "archived")]
     hint = f"--reparent {open_parents[0]}" if open_parents else "--reparent <open card>"
     raise WaitingChildrenError(
         f"{len(held)} card(s) wait on it and would stop waiting: {names}. "
         f"Use {hint} to make them wait on that card instead, or --release-children to let them go")
+
+
+def _historical_close(conn, task_id):
+    # Only the latest completion counts, not an earlier cycle before a reopen.
+    event = conn.execute(
+        "SELECT kind,payload FROM task_events WHERE task_id=? AND kind IN "
+        "('completed','triage_resolved','reopened','descendant_invalidated') ORDER BY id DESC LIMIT 1",
+        (task_id,)).fetchone()
+    if event:
+        payload = _json_dict(event["payload"]) if event["kind"] == "completed" else {}
+        if payload.get("superseded_by"):
+            return "superseded"
+        return "external" if payload.get("external") else "completed"
+    run = conn.execute("SELECT outcome FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                       (task_id,)).fetchone()
+    return run[0] if run and run[0] in ("superseded", "external") else "completed"
 
 
 @_home_session_guarded("archive")
@@ -18254,7 +18326,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
         elif not release_children:
             _refuse_if_waiting(conn, task_id)
         prior = conn.execute(
-            "SELECT worker_pid, claim_lock, current_run_id, worker_started_at FROM tasks WHERE id = ?",
+            "SELECT status, worker_pid, claim_lock, current_run_id, worker_started_at FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         live_pid = int(prior["worker_pid"]) if prior is not None and prior["worker_pid"] else None
@@ -18279,6 +18351,9 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
         )
         from hermes_cli import kanban_artifact_pointer as _kap
         _kap.stamp(conn, task_id)   # t_328f78fc: survives retention of the rows it reads
+        if record_switch.mode("landing") != "off":
+            kind = _historical_close(conn, task_id) if prior["status"] == "done" else "abandoned"
+            _landing.record_close(conn, task_id, kind, archive=True)
         _append_event(conn, task_id, "archived", None, run_id=run_id)
         _krv.record_end(conn, task_id, _krv.WITHDRAWN, "archived")
     # Stop the worker before its workspace is reaped below. Same identity-checked
