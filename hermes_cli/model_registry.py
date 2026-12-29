@@ -605,7 +605,7 @@ def _ignore_pricing(model: Optional[str], reason: str) -> None:
 #: (a context-window key), so a row under it is never read and its price has a row of its own (hermes-home
 #: ``scripts/subs_data/pricing.py`` SPARK_SERVED_ALIASES). Bare ``custom`` names no endpoint, so it is not a key: the
 #: cost of such a turn stays unknown rather than be ours for another endpoint. A vendor-prefixed id on these two routes
-#: is priced too: ``resolve_billing_route`` drops the prefix on a named route (not at a loopback URL) first.
+#: is priced too: ``resolve_billing_route`` keeps a named endpoint's id whole, so ``registry_pricing`` drops the prefix.
 _SERVED_NAME_PRICE_ROWS = {
     (lane, "deepseek-v4.1-flash"): "deepseek-v4.1-flash-peak"
     for lane in ("spark-ds41f", "custom:spark-ds41f")
@@ -622,7 +622,8 @@ def registry_pricing(model: Optional[str], provider: Optional[str] = None) -> Op
     line: never base rates without the tier the row names. Omitted optional rates and ``tiers: []`` are valid.
     ``provider`` lets a served name be priced from another id's row (``_SERVED_NAME_PRICE_ROWS``).
     """
-    model = _SERVED_NAME_PRICE_ROWS.get((provider or "", (model or "").lower()), model)
+    lane, served = provider or "", (model or "").lower()
+    model = _SERVED_NAME_PRICE_ROWS.get((lane, served)) or _SERVED_NAME_PRICE_ROWS.get((lane, served.split("/")[-1]), model)
     row = _meta_row(model)
     if not row or "pricing" not in row:
         return None

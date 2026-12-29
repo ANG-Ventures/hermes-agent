@@ -41,6 +41,7 @@ def test_served_name_takes_the_registry_rows_price(home, provider):
     ("opencode-go", SERVED),                 # another vendor's lane bills its own tariff
     ("custom", SERVED),                      # names no endpoint: any server can use this model name
     ("custom", f"deepseek/{SERVED}"),
+    ("team-box", f"deepseek/{SERVED}"),      # another named endpoint keeps its own id
     ("spark-ds41f", "deepseek-v4-flash"),    # not the served name
 ])
 def test_other_routes_and_names_do_not_take_it(home, provider, model):
