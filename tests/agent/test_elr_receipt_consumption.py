@@ -320,7 +320,7 @@ def test_streams_served_and_interrupted_after_commit(bb, lane, monkeypatch):
     ("gemini-elr", "openai-credit:persona-a"), ("claude-elr", "openai-credit:persona-a"),
     ("claude-elr", "sub-vps-3"),                 # a bare pool sub key is no credit seat
     ("openai-elr", "openai-credit:"), ("openai-elr", "openai-credit:Persona-A"), ("openai-elr", "persona-a"),
-    ("gemini-elr", "gemini-credit:a b"), ("gemini-elr", "none"),
+    ("gemini-elr", "gemini-credit:a b"), ("openai-elr", "none,openai-credit:persona-a"),
 ])
 def test_wrong_role_or_malformed_seat_is_null_and_counted(bb, lane, seat):
     relay = _Relay(ROLE[lane])
@@ -330,6 +330,20 @@ def test_wrong_role_or_malformed_seat_is_null_and_counted(bb, lane, seat):
     (row,) = bb()
     assert (row[2], row[3], row[5]) == (None, "wire", json.loads(relay.log[-1])["route_id"])
     assert agent._api_call_recording_failures == 1
+
+
+@pytest.mark.parametrize("lane", list(ELR))
+def test_refusal_before_dispatch_says_none_and_is_no_recording_failure(bb, lane, caplog):
+    """``x-pool-served-by: none`` = the relay sent no attempt (claude-pool #974, #1088): no seat, no fault."""
+    relay = _Relay(ROLE[lane])
+    refused = relay.answer([("no_dispatch", 503, "credit_lane_unavailable")])
+    agent = _agent(lane)
+    _call(agent, _client(ELR[lane], [refused], mutate=lambda h: {**h, "x-pool-served-by": "none"}))
+    rows = bb()
+    _reconcile(relay, rows, seat_on_row=lambda _f: False)
+    assert [(r[2], r[3], r[4]) for r in rows] == [(None, "wire", 503)]
+    assert getattr(agent, "_api_call_recording_failures", 0) == 0
+    assert "x-pool-served-by" not in caplog.text
 
 
 @pytest.mark.parametrize("lane,base_url", [

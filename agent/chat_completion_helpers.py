@@ -391,8 +391,8 @@ def _route_identity(
     if present:
         # t_9cf2cc83: a credit relay's seat only in its own role's grammar on its own lane.
         if receipt_class == RECEIPT_CREDIT:
-            if credit_seat_ok(provider, served_by):
-                return served_by, "wire"
+            if served_by == "none" or credit_seat_ok(provider, served_by):   # "none": no attempt was made, no seat
+                return (None if served_by == "none" else served_by), "wire"
             if agent is not None:
                 _note_api_call_recording_failure(agent)
             logger.warning("invalid or wrong-role credit x-pool-served-by; recording NULL identity")
