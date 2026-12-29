@@ -115,6 +115,17 @@ def with_reply_pointer(event: Any, source: Any, message_text: str) -> str:
     return f"{pointer}\n\n{message_text}"
 
 
+def defuse_pasted_origin(event: Any) -> None:
+    """Defuse a steer's origin envelope in what a person just sent, or restart backfill counts the message it names
+    as delivered. Done at intake: from here on every envelope is the gateway's own (a leftover steer, merged or
+    not). So is one in a follow-up replayed from the restart spool, whose text passed intake before it was saved."""
+    if getattr(event, "_hermes_restart_followup_path", None):
+        return
+    for name in ("text", "channel_context"):
+        if isinstance(value := getattr(event, name, None), str):
+            setattr(event, name, defuse_steer_origin(value))
+
+
 def steer_body(event: Any, source: Any, text: str) -> str:
     """The words of a mid-turn steer, as they go under its origin envelope: behind the reply pointer, and through
     the inbound card mask, which only turn-opening messages pass otherwise (agent/turn_context.py). An origin

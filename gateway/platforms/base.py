@@ -836,6 +836,7 @@ if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.append(_checkout_root)  # append, never prepend: never shadow same-named installed packages
 from gateway.config import Platform, PlatformConfig
 from gateway import ask_store, inbound_record, inbox_log
+from gateway.inbound_reply_context import defuse_pasted_origin
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception as _consume_detached_handler_exception, defer_turn_cleanup,
@@ -4919,15 +4920,13 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         await dispatch_active_session_command(self, event, session_key, cmd)
 
     async def handle_message(self, event: MessageEvent) -> None:
-        """Process an incoming message; returns quickly by spawning a background
-        task so new messages (and interrupts) can arrive while an agent runs.
+        """Process an incoming message; returns quickly by spawning a background task so new messages
+        (and interrupts) can arrive while an agent runs.
 
-        Once a message handler is configured, the acceptance contract is: a
-        normal return means ownership was transferred (dispatched, queued behind
-        a session, or handled as a command). An exception means ownership was
-        not transferred and the caller may retry. Overrides must preserve this
-        boundary: after accepting an event, report later failures through the
-        spawned task/log rather than raising here.
+        Once a message handler is configured, the acceptance contract is: a normal return means ownership
+        was transferred (dispatched, queued behind a session, or handled as a command). An exception means
+        ownership was not transferred and the caller may retry. Overrides must preserve this boundary:
+        after accepting an event, report later failures through the spawned task/log rather than raising here.
         """
         event._gateway_accepted = False
         if not self._message_handler:
@@ -4940,6 +4939,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                              "discarded.", self.name)
             return
 
+        defuse_pasted_origin(event)
         if event.allow_gateway_control:
             coerce_plaintext_gateway_command(event)
         # Identity FIRST: every key below (routing check, guard lookup, batch lane) derives from it.
