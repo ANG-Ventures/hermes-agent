@@ -72,6 +72,17 @@ def each() -> Iterator[BoardRef]:
             _log.warning('kanban: board sweep skips %s: %s', slug, exc)
 
 
+def for_launch(conn: sqlite3.Connection, board: str | None) -> BoardRef | str | None:
+    """Keep the claim's identity even if the file changes before the worker opens it."""
+    from hermes_cli import kanban_db as kb
+
+    board_id = identity(conn)
+    if not board_id:
+        return board
+    slug = kb._normalize_board_slug(board) or kb.get_current_board()
+    return BoardRef(board_id, slug, kb.kanban_db_path(board=board), kb.board_state_dir(slug))
+
+
 def pin_worker(env: dict[str, str], path: Path, claimed_id: str | None) -> None:
     from hermes_cli.kanban_db_connect import board_id_at
     from hermes_cli.kanban_db import kanban_home

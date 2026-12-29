@@ -132,6 +132,19 @@ def spawned(home, monkeypatch):
     return owner, captured
 
 
+def test_launch_keeps_claim_identity_if_pin_points_elsewhere(home, monkeypatch):
+    from hermes_cli import kanban_board_ref as refs
+
+    kb.create_board('other')
+    claimed = refs.resolve('default')
+    other = refs.resolve('other')
+    with kb.connect_closing(claimed) as conn:
+        monkeypatch.setenv('HERMES_KANBAN_DB', str(other.db_path))
+        ref = refs.for_launch(conn, None)
+    assert ref.board_id == claimed.board_id
+    assert ref.db_path == other.db_path
+
+
 def test_spawn(spawned):
     owner, captured = spawned
     assert captured.get('HERMES_KANBAN_BOARD_SWITCH_HOME') == str(owner)
