@@ -165,7 +165,7 @@ def _fleet_refs(conn: sqlite3.Connection, parent_id: str) -> Optional[list]:
     from hermes_cli import kanban_open_pr as _open_pr
 
     refs = kb._card_recorded_pr_refs(conn, parent_id)
-    if record_switch.mode("landing") == "on":
+    if kb._landing_on(conn):
         try:
             rows = landing.implementing(conn, parent_id)
         except records.RecordsUnreadable:
@@ -292,10 +292,11 @@ def release_merged_edges(
     set changed meanwhile."""
     from hermes_cli import kanban_db as kb
 
+    kb._landing_on(conn, refresh=True)
     edges = conn.execute(
         "SELECT l.parent_id, l.child_id FROM task_links l "
         "JOIN tasks c ON c.id = l.child_id "
-        f"WHERE l.kind = ?{kb.unreleased_sql()} "
+        f"WHERE l.kind = ?{kb.unreleased_sql(conn)} "
         "AND c.status NOT IN ('done', 'archived') ORDER BY l.parent_id, l.child_id",
         (kb.LINK_KIND_AFTER_MERGE,),
     ).fetchall()
@@ -377,13 +378,14 @@ def release_prless_closed_parents(conn: sqlite3.Connection) -> list[tuple[str, s
     No GitHub I/O; opens its own write txn only when something is released."""
     from hermes_cli import kanban_db as kb
 
+    kb._landing_on(conn, refresh=True)
     # Start from the few open children, not the ~32k closed parents (56 -> 0.2 ms per tick,
     # t_f6296902). CROSS JOIN pins that order; the IN list is the complement of done/archived.
     open_statuses = sorted(kb.VALID_STATUSES - {"done", "archived"})
     edges = conn.execute(
         "SELECT l.parent_id, l.child_id FROM tasks c "
         "CROSS JOIN task_links l ON l.child_id = c.id JOIN tasks p ON p.id = l.parent_id "
-        f"WHERE c.status IN ({', '.join('?' * len(open_statuses))}) AND l.kind = ?{kb.unreleased_sql()} "
+        f"WHERE c.status IN ({', '.join('?' * len(open_statuses))}) AND l.kind = ?{kb.unreleased_sql(conn)} "
         "AND p.status IN ('done', 'archived') ORDER BY l.parent_id, l.child_id",
         (*open_statuses, kb.LINK_KIND_AFTER_MERGE),
     ).fetchall()

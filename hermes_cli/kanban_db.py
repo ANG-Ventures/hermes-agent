@@ -79,6 +79,7 @@ from hermes_cli import kanban_event_status as _kes
 from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
 from hermes_cli import kanban_card_state as _landing, record_switch
+from hermes_cli import kanban_actors as _actors
 from hermes_cli import kanban_records as _krec
 from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
@@ -3170,15 +3171,15 @@ def _assert_live_board_write_allowed(path: Path) -> None:
     A deliberate operator pin to a board outside every production root — the
     documented ``HERMES_KANBAN_DB`` use — is untouched.
     """
-    live_root: Optional[Path] = None
     roots = _production_kanban_roots()
-    for target in _path_spellings(path):
-        live_root = next((r for r in roots if _is_production_board_db(target, r)), None)
-        if live_root is not None:
-            break
-    if live_root is None:
+    spellings, pinned = (_path_spellings(Path(p)) for p in (path, os.environ.get("HERMES_KANBAN_DB", "").strip() or path))
+    # A board symlinked off the root is only recognisable by the pin's spelling of the same file; resolve() keeps case.
+    same_file = pinned[0] == spellings[0] or (_path_identity(path) or ()) == _path_identity(pinned[0])
+    targets = spellings + (pinned if same_file else ())
+    hit = next(((t, r) for t in targets for r in roots if _is_production_board_db(t, r)), None)
+    if hit is None:
         return  # not a live board — nothing this guard is about.
-    _refuse_live_kanban_write(target, live_root, "open the live board read-write")
+    _refuse_live_kanban_write(*hit, "open the live board read-write")
 
 
 def _refuse_live_kanban_write(target: Path, live_root: Path, action: str) -> None:
@@ -5769,7 +5770,7 @@ def needs_input_page_candidates(
             "SELECT id, title, body, priority, status, block_kind, session_id FROM tasks t "
             "WHERE status IN ('todo', 'blocked') AND block_kind = 'dependency' "
             "AND EXISTS (SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-            f"            WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
+            f"            WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
             "            AND p.status = 'blocked') ORDER BY id",
             (DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
         ))
@@ -5811,7 +5812,7 @@ def needs_input_page_candidates(
                 (r["id"], _latest_block_reason(conn, r["id"]))
                 for r in conn.execute(
                     "SELECT p.id AS id FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-                    f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
+                    f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
                     "AND p.status = 'blocked' ORDER BY p.id",
                     (row["id"], DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
                 )
@@ -6906,7 +6907,6 @@ def create_task(
     if skills is not None:
         skills_list = _normalize_skills(skills)
 
-
     pr_owner_forced: Optional[dict] = None
     # Idempotency check — return the existing task instead of creating a
     # duplicate. Done BEFORE entering write_txn to keep the fast path fast
@@ -7288,7 +7288,6 @@ def create_task(
                         "project_id": project_id,
                         "creator_task_id": creator_task_id,
                         "skills": list(skills_list) if skills_list else None,
-
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
@@ -9192,6 +9191,7 @@ def add_comment(
     if_latest_release: Optional[int] = None,
     _kernel_approve: bool = False,
     grant_id: Optional[str] = None,
+    unproven_author: bool = False,
 ) -> int:
     """Append a comment, recording who wrote it and from which run/session.
 
@@ -9249,7 +9249,7 @@ def add_comment(
         with delegated_child_write(conn):
             return _add_comment_txn(
                 conn, task_id, author, body, run_id, session_ref, now,
-                claimed_author, if_latest_release,
+                claimed_author, if_latest_release, unproven_author=unproven_author,
             )
     if os.environ.get("HERMES_CRON_JOB_ID"):
         # A scheduled script's first comment can race the scheduler recording its child (Prism dc3374f870f1): wait
@@ -9259,7 +9259,7 @@ def add_comment(
         await_cron_comment_receipt()
     return _add_comment_txn(
         conn, task_id, author, body, run_id, session_ref, now, claimed_author,
-        if_latest_release,
+        if_latest_release, unproven_author=unproven_author,
     )
 
 
@@ -9330,6 +9330,7 @@ def _add_comment_txn(
     claimed_author: Optional[str] = None,
     if_latest_release: Optional[int] = None,
     grant_id: Optional[str] = None,
+    unproven_author: bool = False,
 ) -> int:
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
@@ -9385,6 +9386,10 @@ def _add_comment_txn(
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
                 conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
+        _actors.stamp_comment(conn, cur.lastrowid, author=author.strip(), run_id=run_id,
+                              task_id=task_id, session_ref=session_ref,
+                              proof="none" if unproven_author else None,
+                              grant_id=grant_id, cron_job=receipt[0] if receipt else None)
         _append_event(
             conn,
             task_id,
@@ -9727,6 +9732,7 @@ def _insert_comment(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
+    _actors.stamp_comment(conn, cur.lastrowid, author=author, run_id=run_id)
     _krp.record_comment(conn, task_id, body, run_id=run_id)
     _krstate.record_comment(conn, task_id, author, body, run_id=run_id)
     _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
@@ -10089,9 +10095,26 @@ def _latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str
     return "explicit"
 
 
-def unreleased_sql() -> str:
+def _landing_mode(conn, *, refresh=False) -> str:
+    # Read batches start at connection open or recompute_ready. A write_txn
+    # has its own clock: never reuse a pre-lock decision for the locked recheck.
+    batch = getattr(conn, "txn_clock", None) if conn is not None and conn.in_transaction else conn
+    cached = getattr(batch, "_landing_mode", None)
+    if not refresh and cached is not None:
+        return cached
+    mode = record_switch.mode("landing")
+    if hasattr(batch, "__dict__"):
+        batch._landing_mode = mode
+    return mode
+
+
+def _landing_on(conn, *, refresh=False) -> bool:
+    return _landing_mode(conn, refresh=refresh) == "on"
+
+
+def unreleased_sql(conn=None) -> str:
     """Additional gate predicate for task_links AS l. Keep raw links for provenance and placement."""
-    if record_switch.mode("landing") != "on":
+    if not _landing_on(conn):
         return ""
     return (" AND (l.kind IS NOT 'after-merge' OR NOT EXISTS (SELECT 1 FROM task_link_releases r "
             "WHERE r.parent_id=l.parent_id AND r.child_id=l.child_id AND r.released_why NOT LIKE 'shadow:%'))")
@@ -10099,7 +10122,7 @@ def unreleased_sql() -> str:
 
 def gating_parents(conn, child_id):
     return [r[0] for r in conn.execute(
-        f"SELECT l.parent_id FROM task_links l WHERE l.child_id=? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}"
+        f"SELECT l.parent_id FROM task_links l WHERE l.child_id=? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}"
         " ORDER BY l.parent_id", (child_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS))]
 
 
@@ -10109,15 +10132,25 @@ def _forget_release(conn, parent_id, child_id):
         "DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id)))
 
 
-def _had_after_merge_release(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when an ``after-merge`` edge into ``task_id`` was released: the dependency was real and is satisfied."""
-    released = _krec.prepare("landing", lambda: conn.execute(
-        "SELECT 1 FROM task_links l JOIN task_link_releases r USING(parent_id,child_id) "
-        "WHERE l.child_id=? AND l.kind='after-merge' AND r.released_why NOT LIKE 'shadow:%' LIMIT 1",
-        (task_id,),
-    ).fetchone() is not None)
-    if released is not None and record_switch.mode("landing") == "on":
-        return released
+def _creation_dependency_released(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Only an extant after-merge link with a real release can lift a creation hold."""
+    mode = _landing_mode(conn)
+    if mode != "off":
+        try:
+            released = conn.execute(
+                "SELECT 1 FROM task_links l JOIN task_link_releases r USING(parent_id,child_id) "
+                "WHERE l.child_id=? AND l.kind='after-merge' AND r.released_why NOT LIKE 'shadow:%' LIMIT 1",
+                (task_id,),
+            ).fetchone() is not None
+        except sqlite3.Error as exc:
+            if mode == "on":
+                raise
+            _krec.failed("landing", exc)
+            released = None
+        if mode == "on":
+            return released
+    else:
+        released = None
     legacy = conn.execute(
         "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'after_merge_released' LIMIT 1",
         (task_id,),
@@ -10174,11 +10207,11 @@ def find_parent_satisfied_sticky_blocks(conn: sqlite3.Connection) -> list[str]:
         "WHERE t.status = 'blocked' "
         "AND EXISTS ("
         "  SELECT 1 FROM task_links l WHERE l.child_id = t.id "
-        f"  AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}"
+        f"  AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}"
         ") "
         "AND NOT EXISTS ("
         "  SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
-        f"  WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
+        f"  WHERE l.child_id = t.id AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
         f"  AND {_EDGE_OPEN_SQL}"
         ") ORDER BY t.id",
         (DEFAULT_LINK_KIND, *GATING_LINK_KINDS, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -10215,7 +10248,7 @@ def find_stranded_by_triage(
         "JOIN tasks c ON c.id = l.child_id "
         "JOIN tasks p ON p.id = l.parent_id "
         "WHERE c.status = 'todo' AND p.status IN ('triage', 'blocked') "
-        f"AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
+        f"AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
         "ORDER BY l.child_id, l.parent_id",
         (DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
@@ -10277,7 +10310,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
     parents = conn.execute(
         "SELECT t.status, l.kind FROM tasks t "
         "JOIN task_links l ON l.parent_id = t.id "
-        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}",
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
     if cur_status == "blocked" and _has_sticky_block(conn, task_id):
@@ -10285,7 +10318,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
         # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
         # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
         if _latest_block_source(conn, task_id) != "initial_status" or not (
-                parents or _had_after_merge_release(conn, task_id)):
+                parents or _creation_dependency_released(conn, task_id)):
             return None
     # An unreleased after-merge edge is open even past a done parent.
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
@@ -10330,7 +10363,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     if failure_limit is None:
         failure_limit = _kbd.DEFAULT_FAILURE_LIMIT
     from hermes_cli import kanban_after_merge as _am
-    _am.release_prless_closed_parents(conn)
+    _am.release_prless_closed_parents(conn)  # starts the tick’s landing read batch
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status IN ('todo', 'blocked')")
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
@@ -10367,7 +10400,7 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
-        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
         f"AND {_EDGE_OPEN_SQL} LIMIT 1",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchone() is None
@@ -10381,7 +10414,7 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
     rows = conn.execute(
         "SELECT p.id, p.status FROM task_links l "
         "JOIN tasks p ON p.id = l.parent_id "
-        f"WHERE l.child_id = ? AND {_EDGE_OPEN_SQL}{unreleased_sql()} "
+        f"WHERE l.child_id = ? AND {_EDGE_OPEN_SQL}{unreleased_sql(conn)} "
         "ORDER BY p.id", (task_id,),
     ).fetchall()
     return [(row["id"], row["status"]) for row in rows]
@@ -15239,7 +15272,7 @@ def block_task(
                     "SELECT c.id AS id FROM task_links l "
                     "JOIN tasks c ON c.id = l.child_id "
                     "WHERE l.parent_id = ? "
-                    f"AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
+                    f"AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
                     "AND c.status NOT IN ('done', 'archived') "
                     "ORDER BY c.id",
                     (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -16757,6 +16790,7 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
+            _actors.stamp_comment(conn, comment_cur.lastrowid, author=comment_author, run_id=int(current_run_id))
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _append_event(
@@ -17291,7 +17325,7 @@ def reopen_task(
         children = conn.execute(
             "SELECT t.id, t.status, t.current_run_id, t.claim_lock FROM tasks t "
             "JOIN task_links l ON l.child_id = t.id "
-            f"WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}",
+            f"WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
             (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
         ).fetchall()
         for child in children:
@@ -17375,7 +17409,7 @@ def promote_task(
     parents = conn.execute(
         "SELECT t.id, t.status, l.kind FROM tasks t "
         "JOIN task_links l ON l.parent_id = t.id "
-        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()}",
+        f"WHERE l.child_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}",
         (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
     ).fetchall()
     unsatisfied = [p["id"] for p in parents
@@ -17687,7 +17721,6 @@ def invalidate_descendants_for_parent_reopen(
     invalidated: list[dict[str, Any]] = []
     terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
     with write_txn(conn, allow_nested=True):
-        _landing.record_close(conn, task_id, None)
         rows = conn.execute(
             """
             WITH RECURSIVE descendants(id) AS (
@@ -17968,6 +18001,7 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
+            _actors.stamp_comment(conn, cur.lastrowid, author=actor.strip(), run_id=_run_id)
             _krstate.record_comment(conn, task_id, actor, reason, run_id=_run_id)
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
             _krv.record_comment(conn, task_id, said, cur.lastrowid)
@@ -18056,7 +18090,7 @@ def _waiting_children(conn: sqlite3.Connection, task_id: str) -> list[sqlite3.Ro
     return conn.execute(
         "SELECT c.id, c.status, c.title, COALESCE(l.kind, ?) AS kind FROM task_links l "
         "JOIN tasks c ON c.id = l.child_id JOIN tasks p ON p.id = l.parent_id "
-        f"WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql()} "
+        f"WHERE l.parent_id = ? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)} "
         "AND p.status NOT IN ('done', 'archived') "
         "AND c.status NOT IN ('done', 'archived') ORDER BY c.id",
         (DEFAULT_LINK_KIND, task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS),
@@ -22997,12 +23031,13 @@ def _insert_dispatcher_comment(
     body: str,
 ) -> None:
     now = int(time.time())
-    conn.execute(
+    cur = conn.execute(
         "INSERT INTO task_comments "
         "(task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, 'kanban-dispatcher', ?, NULL, NULL, ?)",
         (task_id, body, now),
     )
+    _actors.stamp_comment(conn, cur.lastrowid, author="kanban-dispatcher", proof="none")
     _append_event(
         conn,
         task_id,

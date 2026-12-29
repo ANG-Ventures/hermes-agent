@@ -36,6 +36,12 @@ from .db_bootstrap import (
     inspect_lcm_schema_health,
     load_integrity_failed,
 )
+from .expansion_answer import (
+    DEFAULT_MAX_TOKENS as EXPANSION_DEFAULT_MAX_TOKENS,
+    ExpansionAnswer,
+    ExpansionSynthesisError,
+    read_expansion_answer,
+)
 from .extraction import sanitize_pre_compaction_content
 from .ingest_protection import (
     externalized_payload_stats,
@@ -1800,12 +1806,6 @@ def _context_content_token_count(blocks: list[dict[str, Any]]) -> int:
     return total
 
 
-class _ExpansionSynthesisError(RuntimeError):
-    """Raised when lcm_expand_query's aux-LLM synthesis returns an error-shaped
-    or malformed response (no usable choices). Caught at the call site and turned
-    into a degraded payload, never propagated as an opaque TypeError."""
-
-
 def _synthesize_expansion_answer(
     *,
     prompt: str,
@@ -1813,7 +1813,7 @@ def _synthesize_expansion_answer(
     model: str,
     max_tokens: int,
     timeout: float,
-) -> str:
+) -> ExpansionAnswer:
     from agent.auxiliary_client import call_llm
 
     system_prompt = (
@@ -1837,30 +1837,7 @@ def _synthesize_expansion_answer(
         "timeout": timeout,
     }
     apply_lcm_model_route(call_kwargs, model)
-    response = call_llm(**call_kwargs)
-    # call_llm can return an error-shaped or partial object under load/concurrency
-    # (e.g. the aux-LLM lane colliding with the foreground gateway's own calls):
-    # `.choices` may be missing, empty, or a non-subscriptable sentinel. Guard the
-    # access so a malformed response degrades cleanly instead of raising an opaque
-    # "'type' object is not subscriptable" that crashes the whole expand call.
-    choices = getattr(response, "choices", None)
-    first = None
-    if choices is not None:
-        try:
-            first = choices[0]
-        except (TypeError, IndexError, KeyError):
-            first = None
-    if first is None:
-        raise _ExpansionSynthesisError(
-            "expansion synthesis returned no choices "
-            f"(response type={type(response).__name__})"
-        )
-    message = getattr(first, "message", None)
-    content = getattr(message, "content", None)
-    if not isinstance(content, str):
-        content = str(content) if content else ""
-    from .escalation import _strip_reasoning_blocks
-    return _strip_reasoning_blocks(content).strip()
+    return read_expansion_answer(call_llm(**call_kwargs))
 
 
 def _parse_load_session_roles(value: Any) -> tuple[list[str], str | None]:
@@ -5804,7 +5781,7 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
         except (TypeError, ValueError):
             return None, f"{name} must be an integer"
 
-    max_tokens, max_tokens_error = _parse_int_arg("max_tokens", 2000)
+    max_tokens, max_tokens_error = _parse_int_arg("max_tokens", EXPANSION_DEFAULT_MAX_TOKENS)
     if max_tokens_error:
         return json.dumps({"error": max_tokens_error})
     max_tokens = max(1, max_tokens)
@@ -5988,7 +5965,7 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
     ]
     node_ids = [node.node_id for node in selected_nodes]
 
-    def _degraded_payload(reason: str, *, include_timeout: bool = False) -> str:
+    def _degraded_payload(reason: str, **extra: Any) -> str:
         payload: Dict[str, Any] = {
             "prompt": prompt,
             "query": query,
@@ -6002,9 +5979,8 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
             "node_ids": node_ids,
             "matches": matches,
             "raw_matches": raw_matches,
+            **extra,
         }
-        if include_timeout:
-            payload["timeout_seconds"] = timeout
         return json.dumps(payload)
 
     model = engine._config.expansion_model or engine._config.summary_model or ""
@@ -6021,9 +5997,9 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
         logger.warning("LCM expand_query synthesis timed out after %.3fs", timeout)
         return _degraded_payload(
             f"lcm_expand_query synthesis timed out after {timeout:.3g}s",
-            include_timeout=True,
+            timeout_seconds=timeout,
         )
-    except _ExpansionSynthesisError as exc:
+    except ExpansionSynthesisError as exc:
         # Malformed/error-shaped aux-LLM response (e.g. concurrency collision with
         # the foreground gateway). Degrade gracefully instead of crashing the
         # whole expand call with an opaque TypeError. The caller still gets the
@@ -6031,16 +6007,16 @@ def lcm_expand_query(args: Dict[str, Any], **kwargs) -> str:
         logger.warning("LCM expand_query synthesis failed: %s", exc)
         return _degraded_payload(f"lcm_expand_query synthesis unavailable: {exc}")
 
-    answer = str(answer).strip() if answer is not None else ""
-    if not answer:
+    if not answer.text:
         logger.warning("LCM expand_query synthesis returned an empty answer")
-        return _degraded_payload("lcm_expand_query synthesis returned an empty answer")
+        return _degraded_payload("lcm_expand_query synthesis returned an empty answer", **answer.notice(max_tokens))
 
     return json.dumps(
         {
             "prompt": prompt,
             "query": query,
-            "answer": answer,
+            "answer": answer.text,
+            **answer.notice(max_tokens),
             "model": model,
             "max_tokens": max_tokens,
             "context_max_tokens": context_max_tokens,

@@ -54,7 +54,7 @@ def test_factory_reads_attributes_before_insert(board, monkeypatch):
         kb.check_factory_first("implement", "Repo: org/project")
 
 
-def test_release_survives_pruning_but_not_unlink(board):
+def test_release_survives_pruning(board):
     parent = _parent_with_pr(board)
     child = kb.create_task(board, title="check", assignee="builder", initial_status="blocked",
                            parents=[parent], parents_kind="after-merge")
