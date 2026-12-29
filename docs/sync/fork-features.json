@@ -9347,12 +9347,13 @@
     "proposed_canary": "tests/hermes_cli/test_chat_oneshot_sigterm_blackbox.py (RED-proven t_b687e9bd: all three kill cases fail on main 9e8a08f408f)"
   },
   {
-    "feature": "mem0_remember's duplicate check embeds through the fleet embeddings door (caller `dedup`) when OPENAI_ELR_BASE_URL and OPENAI_ELR_KEY are set, with no direct retry when the door fails",
+    "feature": "mem0_remember's duplicate check embeds through the fleet embeddings door (caller `dedup`) when OPENAI_ELR_BASE_URL and a door key (OPENAI_DOOR_KEY_DEDUP, else OPENAI_ELR_KEY) are set, with no direct retry when the door fails",
     "tests": [
       "tests/fork_canaries/test_fork_canary_mem0_dedup_door.py"
     ],
     "paths": [
-      "plugins/memory/mem0/__init__.py"
+      "plugins/memory/mem0/__init__.py",
+      "plugins/memory/mem0/dedup_embed.py"
     ],
     "why": "2026-12-25: this was the last embedding caller on the shared OPENAI_API_KEY (about 0.3M tokens in 14 h), so the key could not be retired and free grant credit went unused. A merge that restores the hard-coded api.openai.com URL, or adds a direct fallback on the door's 503, brings the spend back with no error. Card t_aca4c736.",
     "lifecycle": "fork-permanent",
@@ -9456,5 +9457,26 @@
       "kanban"
     ],
     "proposed_canary": "tests/tools/test_kanban_external_session.py"
+  },
+  {
+    "feature": "Agent voice (OpenAI tts, streaming tts and stt) sends the OpenAI door OPENAI_DOOR_KEY_VOICE when its base_url is the door's /c/voice address on this machine, before tts/stt.openai.api_key",
+    "tests": [
+      "tests/fork_canaries/test_fork_canary_openai_door_voice_key.py"
+    ],
+    "paths": [
+      "tools/tool_backend_helpers.py",
+      "speech/synthesis/openai_compatible.py",
+      "speech/synthesis/streaming.py",
+      "speech/transcription/cloud.py"
+    ],
+    "why": "Every profile's tts/stt.openai.api_key is the agents' chat key, so the door could not tell voice from chat. Upstream owns these files; a merge that drops the helper or one of its call sites puts voice back on the chat key with no error. Card t_9d9a28c2.",
+    "lifecycle": "fork-permanent",
+    "upstream_ref": null,
+    "absorbed_date": null,
+    "surfaces": [
+      "gateway",
+      "cli"
+    ],
+    "proposed_canary": "tests/fork_canaries/test_fork_canary_openai_door_voice_key.py"
   }
 ]

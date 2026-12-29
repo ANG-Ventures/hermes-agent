@@ -1,4 +1,6 @@
 """The keyed forget, restore and delete tools say what the store said and what can be done next, and no state that it did not name."""
+import json
+import time
 import uuid
 
 import pytest
@@ -7,7 +9,7 @@ from plugins.memory.mem0 import _BREAKER_THRESHOLD, hindsight_backend
 from tests.plugins.memory import test_mem0_hindsight_atomic_batch as atomic_batch_tests
 from tests.plugins.memory import test_mem0_hindsight_atomic_delete as atomic_delete_tests
 from tests.plugins.memory import test_mem0_hindsight_backend as backend
-from tests.plugins.memory.test_mem0_hindsight_atomic_batch import LINKED, writes
+from tests.plugins.memory.test_mem0_hindsight_atomic_batch import LINKED, SELECT, writes
 from tests.plugins.memory.test_mem0_hindsight_atomic_delete import BUSY, DELETE, FORGET, RETIRE, ROUTE
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _ledger
 
@@ -73,6 +75,18 @@ def test_a_list_is_not_stopped_by_a_restore_that_is_switched_off(curated, monkey
     out = _call(p, FORGET, restore=True, memory_ids=["old-0", "old-1", "new"])
     assert [(r["id"], r["outcome"]) for r in out["results"]] == [(i, "restore_off") for i in ("old-0", "old-1", "new")]
     assert out["error"] == OFF and out["restored"] == 0 and p._velocity_count("forget") == 0
+
+
+def test_a_restore_switched_off_halfway_keeps_the_earlier_success(curated, monkeypatch):
+    p, hs, _ = curated
+    assert _call(p, FORGET, memory_ids=["old-0", "old-1"])["forgotten"] == 2
+    handle = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda m, path, b, q: (404, {"detail": "Not Found"})
+                        if path == RETIRE and b["document_id"] != "old-0" else handle(m, path, b, q))
+    out = _call(p, FORGET, restore=True, memory_ids=["old-0", "old-1", "new"])
+    assert out["restored"] == 1 and hs.live("old-0") and not hs.live("old-1")
+    assert [(r["outcome"], r.get("error")) for r in out["results"]] == [("restored", None), ("restore_off", OFF), ("restore_off", OFF)]
+    assert "nothing was restored" not in out["error"] and "2 of 3" in out["error"] and "switched off" in out["error"]
 
 
 # ---- 3. what a forget gives, a restore takes
@@ -178,6 +192,50 @@ def test_a_fact_that_got_a_new_id_during_the_wait_is_searched_again(agent, store
     assert _call(agent, DELETE, memory_id=store.mid)["error"] == "not applied: memory not found; search again for its id now"
 
 
+@pytest.mark.parametrize("answers", ["cleared", "hangs"])
+def test_a_recheck_leaves_the_time_that_the_change_needs(agent, clock, monkeypatch, answers):
+    """It starts just before the last moment for one and is slow: it is hung up on, and that is no outage."""
+    now, limits = atomic_delete_tests.atomic_delete.time.monotonic, []
+    start = now()
+
+    def send(method, path, *, body, deadline, **kw):
+        assert body["action"] == "inspect"
+        limits.append(deadline - start)
+        if len(limits) == 4:   # asked at 15 s
+            took = 7 if answers == "cleared" else 60
+            if now() + took > deadline:
+                clock(deadline - now())
+                raise TimeoutError
+            clock(took)
+            return {**atomic_delete_tests.Store().snapshot, "queued": 0}
+        return {**atomic_delete_tests.Store().snapshot, "queued": 1}
+
+    monkeypatch.setattr(agent._get_client(), "_request", send)
+    assert _call(agent, DELETE, memory_id="turn") == {"error": WRITING}
+    assert limits == pytest.approx([30, 18, 18, 18]) and agent._consecutive_failures == 0
+
+
+@pytest.mark.parametrize("state", ["failed", "cancelled"])
+@pytest.mark.parametrize("tool,options,verb", [(DELETE, {}, "erase"), (FORGET, {}, "hide"), (FORGET, {"restore": True}, "")])
+def test_a_save_that_failed_is_said_at_once(agent, store, clock, tool, options, verb, state):
+    """Seen by the inspection, or by the change itself. With another save still being written too: that one's end changes nothing."""
+    store.snapshot.update(queued=2, open_saves={"processing": 1, state: 1})
+    error = _call(agent, tool, memory_id="turn", **options)["error"]
+    assert error.startswith("not applied: ") and state in error and "operator" in error and "being written" not in error
+    assert store.verbs() == ["inspect"]
+    if verb:
+        store.snapshot.update(queued=0, open_saves={})
+        store.replies[verb] = 409, {**BUSY[1], "open_saves": {state: 1}}
+        assert _call(agent, tool, memory_id="turn")["error"] == error and store.verbs() == ["inspect"] * 2 + [verb]
+    assert agent._consecutive_failures == 0
+
+
+@pytest.mark.parametrize("saves", [{"pending": 1}, {"processing": 1, "failed": 0}, None, "failed", ["failed"]])
+def test_a_save_not_said_to_have_failed_is_waited_for(agent, store, clock, saves):
+    store.snapshot.update(queued=1, open_saves=saves)
+    assert _call(agent, DELETE, memory_id="turn")["error"] == WRITING and len(store.actions) == 4
+
+
 # ---- 5. a memory that another transaction holds
 
 
@@ -225,6 +283,33 @@ def test_an_unanswered_change_still_leaves_time_to_read_its_receipt(agent, monke
 
     monkeypatch.setattr(agent._get_client(), "_request", send)
     assert _call(agent, DELETE, memory_id="turn")["deleted"] == 1 and sent["waited"] >= 10
+
+
+# ---- a document that lost a fact
+
+
+@pytest.mark.parametrize("how", ["id", "ids", "filter"])
+def test_a_deleted_fact_says_that_its_document_takes_no_more_text(curated, monkeypatch, how):
+    p, hs, facts = curated
+    handle, closes = hs.handle, True
+
+    def closed(method, path, body, params):
+        code, answer = handle(method, path, body, params)
+        if closes and body.get("action") == "erase" and body["id"].startswith("fact:") and code == 200:
+            answer["document_closed"] = True
+        return code, answer
+
+    monkeypatch.setattr(hs, "handle", closed)
+    args = {"id": {"memory_id": facts["old-0"]}, "ids": {"memory_ids": [facts["old-0"]]}, "filter": {"filter": "of old-0"}}[how]
+    if how == "filter":
+        args["confirm_token"] = _call(p, DELETE, **args)["confirm_token"]
+    out = _call(p, DELETE, **args)
+    row = out["results"][0]
+    assert out["deleted"] == 1 and "old-0" in row["note"] and "takes no new text" in row["note"] and "memory_delete" in row["note"]
+    assert (row if how != "id" else out)["receipt"] == list(hs.receipts.values())[-1]
+    assert "note" not in _call(p, DELETE, memory_id="new")["results"][0]   # a whole document: its id is free
+    closes = False   # a store that does not say it
+    assert "note" not in _call(p, DELETE, memory_id=facts["old-1"])["results"][0]
 
 
 # ---- refusals that said too little
@@ -303,3 +388,38 @@ def test_a_reason_that_was_changed_is_in_the_reply(batch, given, stored, how):
     p, hs, _ = batch
     out = _call(p, FORGET, **({"memory_id": "new"} if how == "id" else {"memory_ids": ["new"]}), **({"reason": given} if given else {}))
     assert out["forgotten"] == 1 and out.get("reason") == stored and writes(hs)[-1]["reason"] == (stored or given)
+
+
+@pytest.mark.parametrize("answer", [[], {}, ["hard"], 7, None])
+def test_a_409_whose_reason_is_no_text_is_a_plain_refusal(agent, store, answer):
+    store.replies["erase"] = 409, {"reason": answer}
+    assert _call(agent, DELETE, memory_id="turn")["error"] == "not applied: store refused the request (HTTP 409)"
+
+
+@pytest.mark.parametrize("tool,args,path", [(DELETE, {"filter": "of old"}, SELECT), (FORGET, {"filter": "of old"}, SELECT),
+                                            (DELETE, {"memory_id": "new", "delete_linked": True}, LINKED)])
+@pytest.mark.parametrize("refusal,said", [(FROZEN, "the store is read-only now"), ((401, {}), "refused this profile's access (HTTP 401)"),
+                                          ((403, {}), "refused this profile's access (HTTP 403)")])
+def test_a_refused_lookup_says_what_a_refused_change_says(batch, monkeypatch, tool, args, path, refusal, said):
+    p, hs, _ = batch
+    handle = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda m, at, b, q: refusal if at == path else handle(m, at, b, q))
+    for _ in range(_BREAKER_THRESHOLD + 1):
+        error = _call(p, tool, **args)["error"]
+        assert error.startswith("not applied: ") and said in error and "operator" in error
+    assert not writes(hs) and p._consecutive_failures == 0
+
+
+@pytest.mark.parametrize("path,args", [(SELECT, {"filter": "of old"}), (LINKED, {"memory_id": "new", "delete_linked": True})])
+def test_a_lookup_that_failed_for_another_reason_still_counts_as_an_outage(batch, monkeypatch, path, args):
+    p, hs, _ = batch
+    handle = hs.handle
+    monkeypatch.setattr(hs, "handle", lambda m, at, b, q: (503, {"detail": "not answered: X"}) if at == path else handle(m, at, b, q))
+    assert _call(p, DELETE, **args)["error"] == "not applied: cannot read or confirm the target set" and p._consecutive_failures == 1
+
+
+@pytest.mark.parametrize("ts", ["NaN", float("nan")])
+def test_a_ledger_row_without_a_time_takes_no_hourly_slot(agent, ts):
+    row = {"op": "forget", "agent_id": agent._agent_id, "outcome": "sent", "rows": 1}
+    agent._ledger_path().write_text("".join(json.dumps({**row, "ts": at}) + "\n" for at in (ts, time.time())))
+    assert agent._velocity_count("forget") == 1

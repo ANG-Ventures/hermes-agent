@@ -176,6 +176,40 @@ def test_a_line_tag_sends_the_odd_name_that_exists_not_its_neighbour(folder, mon
     assert [sent for sent, _ in send.await_args.kwargs["media_files"]] == [str((folder / name).resolve())]
 
 
+@pytest.mark.parametrize("mark", ['"', "'", "`"])
+def test_a_line_tag_never_sends_the_neighbour_of_a_name_with_every_quote(folder, monkeypatch, mark):
+    name = "a\"b'c`d.pdf"
+    for file in (name + mark, name):
+        (folder / file).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", f"MEDIA: {name}{mark}", require_media=True)
+    send.assert_not_awaited()
+    assert f"Nothing was sent: cannot attach {folder}/{name}{mark} (the quotes" in result["error"]
+
+
+@pytest.mark.parametrize("other_line_first", [False, True])
+def test_another_tag_does_not_vouch_for_a_line_that_reads_as_the_wrong_file(folder, monkeypatch, other_line_first):
+    odd = "report.pdf \"Bob's draft\" `v2`"
+    for file in ("report.pdf", "intended.pdf"):
+        (folder / file).write_bytes(b"x")
+    (folder / odd).symlink_to(folder / "intended.pdf")
+    monkeypatch.chdir(folder)
+    lines = [f"MEDIA: {odd}", "MEDIA: intended.pdf"]
+    result, send = _tool_send("telegram:123", "\n".join(reversed(lines) if other_line_first else lines), require_media=True)
+    send.assert_not_awaited()
+    assert f"Nothing was sent: cannot attach {folder}/{odd} (the quotes" in result["error"]
+
+
+@pytest.mark.parametrize("folder_as_written", ["", "./", "{folder}/./"])
+@pytest.mark.parametrize("name", ["Makefile", "a'\"`"])
+def test_a_line_tag_attaches_a_file_without_extension_however_its_folder_is_written(folder, monkeypatch, name, folder_as_written):
+    (folder / name).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", f"MEDIA: {folder_as_written.format(folder=folder)}{name}", require_media=True)
+    assert result["success"] is True
+    assert [sent for sent, _ in send.await_args.kwargs["media_files"]] == [str((folder / name).resolve())]
+
+
 @pytest.mark.parametrize("message, sent, text", [
     ('MEDIA: "chart.png" for you', ["chart.png"], "for you"), ("MEDIA: my notes.pdf.", ["my notes.pdf"], ""),
     ("MEDIA: my notes.pdf。", ["my notes.pdf"], "。"),

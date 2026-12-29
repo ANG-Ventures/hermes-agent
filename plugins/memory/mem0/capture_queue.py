@@ -208,7 +208,7 @@ def count_attempts(path: Any, op: str, agent_id: str) -> tuple[int, int]:
                 rows, outcome = rec.get("rows", 1), rec.get("outcome")
                 if type(rows) is not int or rows < 0:
                     raise ValueError("invalid ledger count")
-                if rec.get("budget", rec.get("op")) != op or rec.get("agent_id") != agent_id or float(rec.get("ts", 0)) < cutoff:
+                if rec.get("budget", rec.get("op")) != op or rec.get("agent_id") != agent_id or not float(rec.get("ts", 0)) >= cutoff:   # NaN: no
                     continue
                 if outcome == "restore_off":
                     n -= attempts.pop(rec["attempt"], 0)

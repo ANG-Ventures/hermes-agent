@@ -86,6 +86,8 @@ _STATIC_PROVIDER_ENV_BLOCKLIST = DEPLOYMENT_STAMP_ENV | frozenset({
     # (``runtime_provider``) and the custom endpoint's fallback key (``auth_declared_providers``).
     "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_HUB_TOKEN", "HUGGINGFACE_TOKEN",
     "AZURE_ANTHROPIC_KEY", "CUSTOM_API_KEY",
+    # The OpenAI door's caller keys of the memory duplicate check and of voice.
+    "OPENAI_DOOR_KEY_DEDUP", "OPENAI_DOOR_KEY_VOICE",
     # Keys of the ByteRover/RetainDB providers (now Hermes Labs plugins): a profile's .env still loads
     # them, and no OPTIONAL_ENV_VARS row declares them any more.
     "BRV_API_KEY", "RETAINDB_API_KEY", "RETAINDB_BASE_URL",

@@ -2541,6 +2541,7 @@ _SNAPSHOT_PROVIDER_ALIASES = {
 # AI Studio and Vertex host the same Gemini models (the Vertex "google/" vendor
 # prefix is stripped with the rest of the path).
 _GOOGLE_PROVIDER_NAMES = {"google", "gemini", "vertex", "google-gemini", "google-ai-studio", "google-vertex", "vertex-ai"}
+_XAI_PROVIDER_NAMES = {"xai", "xai-api", "x-ai"}
 
 # Discriminator key a provider sets alongside a null output count to say "this
 # turn's output was never measured" rather than "it was measured at 0". This is
@@ -2861,6 +2862,14 @@ def cache_stats_line(canonical_usage: Any, prompt_tokens: Any) -> Optional[str]:
 
 
 
+def _is_named_endpoint(provider_name: str) -> bool:
+    """A provider name that is no built-in's id: the key of a configured custom entry. A built-in's alias
+    (``solar``) counts as one, as at dispatch: only the id shadows an entry. Reads no config."""
+    from hermes_cli.auth import PROVIDER_REGISTRY
+
+    return bool(provider_name) and getattr(PROVIDER_REGISTRY.get(provider_name), "id", None) != provider_name
+
+
 def resolve_billing_route(
     model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None
 ) -> BillingRoute:
@@ -2978,16 +2987,17 @@ def resolve_billing_route(
             snapshot_provider = "fireworks"
         # Metered direct xAI API (api.x.ai, XAI_API_KEY). Bills real dollars; prices
         # from the same official-docs Grok snapshot as the notional xai-oauth relay.
-        elif provider_name in {"xai", "xai-api", "x-ai"} or host("api.x.ai"):
+        elif provider_name in _XAI_PROVIDER_NAMES or host("api.x.ai"):
             snapshot_provider = "xai"
-        # Refuseless (t_93bc04af): by provider name or recorded base-URL host, nothing else.
-        elif provider_name in {"refuseless", "custom:refuseless"} or host("api.refuseless.com"):
+        # Refuseless (t_93bc04af): by base-URL host; by name only when no URL was recorded (Prism db59d3c313ac).
+        elif host("api.refuseless.com") or (not url and provider_name in {"refuseless", "custom:refuseless"}):
             snapshot_provider = "refuseless"
     if snapshot_provider:
         if snapshot_provider == "openai" and (not url or host("api.openai.com")):
             bare = strip_codex_context_variant_suffix(bare)
         return BillingRoute(provider=snapshot_provider, model=bare, base_url=url, billing_mode="official_docs_snapshot")
-    if provider_name in {"custom", "local"} or (base and base_url_hostname(base) in ("localhost", "127.0.0.1")):
+    # A named custom endpoint serves its own ids: ``tenant/model`` is the id its tariff lists (Prism eb353e094b06).
+    if provider_name in {"custom", "local"} or _is_named_endpoint(provider_name) or (base and base_url_hostname(base) in ("localhost", "127.0.0.1")):
         return BillingRoute(provider=provider_name or "custom", model=model, base_url=url, billing_mode="unknown")
     return BillingRoute(provider=provider_name or "unknown", model=bare if model else "", base_url=url, billing_mode="unknown")
 
@@ -3070,16 +3080,6 @@ _ANTIGRAVITY_GEMINI_ALIASES = {
 _GEMINI_BRIDGE_SLUG_ALIASES = {
     "orchestrator-argon": "gemini-4-argon",
 }
-
-
-def billing_provider_with_requested(provider: Optional[str], requested_provider: Optional[str]) -> Optional[str]:
-    """A ``providers.gemini-bridge`` config dispatches as runtime provider ``custom`` and keeps the
-    name only as ``requested_provider`` (``gemini-bridge``, or ``custom:gemini-bridge`` as model setup
-    saves it); price that route as ``gemini-bridge``. Only those exact
-    requested names on a ``custom`` dispatch, never base_url, so other custom endpoints are untouched."""
-    if (provider or "").strip().lower() == "custom" and (requested_provider or "").strip().lower() in ("gemini-bridge", "custom:gemini-bridge"):
-        return "gemini-bridge"
-    return provider
 
 
 def _strip_gemini_effort_suffix(name: str) -> Optional[str]:

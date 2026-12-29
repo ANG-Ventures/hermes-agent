@@ -36,6 +36,7 @@ def lane(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "direct-key")
     monkeypatch.delenv("OPENAI_ELR_BASE_URL", raising=False)
     monkeypatch.delenv("OPENAI_ELR_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_DOOR_KEY_DEDUP", raising=False)
 
     store.embeds, store.status = [], 200
     real_urlopen = urllib.request.urlopen
@@ -86,6 +87,20 @@ def test_duplicate_check_goes_through_the_door(lane, monkeypatch, base):
     assert _remember(STORED)["verdict"] == "stored"
     assert _remember(SIMILAR)["verdict"] == "deduped_similar"  # the door's vectors decided it
     assert lane.embeds == [(DOOR, "Bearer door-key", {"model": "text-embedding-3-small", "input": [SIMILAR, STORED]})]
+
+
+@pytest.mark.parametrize("own, sent", [("dedup-key", "dedup-key"), ("", "door-key"), ("  ", "door-key")])
+def test_the_duplicate_check_has_a_door_key_of_its_own(lane, monkeypatch, caplog, own, sent):
+    # t_9d9a28c2. RED if the check sends the agents' chat key while OPENAI_DOOR_KEY_DEDUP is set.
+    _wire_door(monkeypatch)
+    monkeypatch.setenv("OPENAI_DOOR_KEY_DEDUP", own)
+    lane.status = 503  # the path that logs
+    with caplog.at_level(logging.DEBUG):
+        assert _remember(STORED)["verdict"] == "stored"
+        assert _remember(SIMILAR)["verdict"] == "stored"
+    assert [(url, auth) for url, auth, _ in lane.embeds] == [(DOOR, f"Bearer {sent}")]
+    assert "embeddings door failed" in caplog.text
+    assert "dedup-key" not in caplog.text and "door-key" not in caplog.text
 
 
 def test_a_door_failure_is_logged_once_and_never_retried_direct(lane, monkeypatch, caplog):

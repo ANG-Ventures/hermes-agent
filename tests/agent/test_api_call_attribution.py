@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import chat_completion_helpers as cch
+from agent.dispatch_route import live_route
 
 
 def _agent(turn_id: str, provider: str = "claude-apr", *, subagent: bool = False):
@@ -611,7 +612,7 @@ def test_call_outliving_its_dispatch_keeps_its_own_route(recorded, monkeypatch):
     503 (``x-pool-served-by: sub-vps-24``) was then recorded as provider=cpa.
     A physical call is ledgered on the route it was dispatched on."""
     agent = _agent("turn-orphan", "claude-btpr")
-    agent._inflight_request_route = cch._dispatch_route_snapshot(agent, cch._live_route(agent))
+    agent._inflight_request_route = cch._dispatch_route_snapshot(agent, live_route(agent))
     relay_503 = SimpleNamespace(
         status_code=503,
         headers={"x-pool-served-by": "sub-vps-24", "x-pool-route-id": "route-503"},
@@ -624,7 +625,7 @@ def test_call_outliving_its_dispatch_keeps_its_own_route(recorded, monkeypatch):
     def _slow_btpr_call(agent_, api_kwargs):
         # The loop failed over to cpa while this request was in flight.
         agent_.provider, agent_.model = "cpa", "gpt-6.1-sol"
-        agent_._inflight_request_route = cch._dispatch_route_snapshot(agent_, cch._live_route(agent_))
+        agent_._inflight_request_route = cch._dispatch_route_snapshot(agent_, live_route(agent_))
         raise Relay503("upstream unreachable on every box")
 
     for name in ("stamp_call_id", "stamp_correlation_headers", "stamp_bridge_lane"):

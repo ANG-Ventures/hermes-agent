@@ -1,7 +1,7 @@
 """Cloud STT providers.
 
 OpenAI-SDK-shaped backends (groq, openai, deepinfra), Mistral Voxtral, REST multipart
-backends (xAI, ElevenLabs), Gemini Transcribe (Interactions API, inline audio), and OpenAI audio credential resolution (config > keyless
+backends (xAI, ElevenLabs), Gemini Transcribe (Interactions API, inline audio), and OpenAI audio credential resolution (the OpenAI door's voice key > config > keyless
 local server > env > managed Nous gateway). Facade-owned state and helpers
 (``_HAS_OPENAI``, ``_resolve_provider_key``, ``_resolve_stt_language``, ``_load_stt_config``)
 are read lazily from ``speech.transcription.transcriber``.
@@ -29,6 +29,7 @@ from speech.transcription.settings import (
     XAI_STT_BASE_URL,
     _error_result, _get_stt_section, _lazy_ensure_quietly, _log_prompt_unsupported, _ok_result,
     normalize_xai_stt_model, stt_provider_label)
+from tools.tool_backend_helpers import openai_door_voice_key
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("speech.transcription.transcriber")
@@ -496,11 +497,11 @@ def _is_local_or_private_url(url: str) -> bool:
 
 
 def _direct_openai_credentials(cfg_api_key: str, cfg_base_url: str) -> Optional[tuple[str, str]]:
-    """Direct-credential ladder: config key > keyless local base_url (placeholder key so the SDK
-    constructs a client) > env key; None if none apply."""
+    """Direct-credential ladder: the OpenAI door's voice key (door base_url only) > config key >
+    keyless local base_url (placeholder key so the SDK constructs a client) > env key; None if none apply."""
     from tools.tool_backend_helpers import resolve_openai_audio_api_key
     cfg_base_url = (cfg_base_url or "").strip()  # whitespace-only -> default OPENAI_BASE_URL
-    if cfg_api_key:
+    if cfg_api_key := openai_door_voice_key(cfg_base_url) or cfg_api_key:
         return cfg_api_key, (cfg_base_url or OPENAI_BASE_URL)
     # A local OpenAI-compatible server needs no key — send a placeholder so the SDK doesn't refuse to
     # construct a client (#25193, credit @nnnet).

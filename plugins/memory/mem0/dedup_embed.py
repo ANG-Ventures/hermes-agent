@@ -15,14 +15,16 @@ def dedup_embed(config, texts):
 
     Returns a list of vectors aligned to ``texts``, or None on any failure (the
     caller fails-open to WRITE). Posts to the fleet embeddings door when the profile sets
-    both OPENAI_ELR_BASE_URL and OPENAI_ELR_KEY, else to api.openai.com. A door failure is
+    OPENAI_ELR_BASE_URL and a door key, else to api.openai.com. The door key is OPENAI_DOOR_KEY_DEDUP,
+    this check's own, else OPENAI_ELR_KEY, the agents' chat key. A door failure is
     never retried direct: that would move the spend back onto the shared OpenAI key.
     """
     import urllib.request as _u
     # Profile-scoped (multiplex: never the launch profile's key); no key -> caller's fallback.
     try:
         door = (get_secret("OPENAI_ELR_BASE_URL", "") or "").strip().rstrip("/").removesuffix("/v1")
-        door_key = (get_secret("OPENAI_ELR_KEY", "") or "").strip()
+        door_key = ((get_secret("OPENAI_DOOR_KEY_DEDUP", "") or "").strip()
+                    or (get_secret("OPENAI_ELR_KEY", "") or "").strip())
         key = get_secret("OPENAI_API_KEY", "") or ""
     except UnscopedSecretError:
         door = door_key = key = ""
