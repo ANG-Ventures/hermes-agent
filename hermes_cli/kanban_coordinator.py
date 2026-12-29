@@ -97,6 +97,7 @@ FORWARDED_VERBS = frozenset({
 LOCAL_VERBS = frozenset({"clone", "base-check"})     # git on this computer; they read no board
 CARRIED_MAX = 25 * 1024 * 1024                      # one --body-file or attached file sent with a forwarded call
 AT_PATH_FLAGS = {"--json": "json_input", "--coverage": "coverage"}     # flag -> argparse dest; the value may be @PATH
+STDIN_TOKENS = ("-", "@-")                          # the values of those flags that kanban_verb_input reads stdin for
 # rsync rules under kanban/boards, each anchored to a board's own directory: an attachment may have any name.
 _BOARD_DIRS = ("/*", "/_archived/*")
 # The boards' own files: not the databases (copied by backup), the attachments, or what is this computer's own.
@@ -913,8 +914,9 @@ def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
 
 
 def _piped_stdin(args: argparse.Namespace) -> str:
-    """The caller's stdin to its end, base64, when an option says ``-``; no other call reads it."""
-    if "-" not in (getattr(args, "body_file", None), getattr(args, "json_input", None)):
+    """The caller's stdin to its end, base64, when an option names it (``-``, ``@-``); no other call reads it."""
+    if getattr(args, "body_file", None) != "-" and not any(
+            getattr(args, dest, None) in STDIN_TOKENS for dest in AT_PATH_FLAGS.values()):
         return ""
     return base64.b64encode(sys.stdin.buffer.read()).decode()
 
@@ -928,7 +930,8 @@ def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool,
 def _named_files(args: argparse.Namespace) -> dict:
     """``{option: token}`` for the files of this computer a verb names: ``--body-file``, ``--json @PATH``,
     ``request-changes --coverage @PATH`` and ``attach``'s path (option ``""``)."""
-    at_path = {flag: value if (value := str(getattr(args, dest, None) or "")).startswith("@") else None
+    at_path = {flag: value if (value := str(getattr(args, dest, None) or "")).startswith("@")
+               and value not in STDIN_TOKENS else None
                for flag, dest in AT_PATH_FLAGS.items()}
     named = {"--body-file": getattr(args, "body_file", None), **at_path,
              "": getattr(args, "path", None) if args.kanban_action == "attach" else None}
@@ -1111,16 +1114,17 @@ def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin
         text, made = slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
                                         chat_admin_key=chat_admin_key)
         return text, made
+    # First: what is refused for the board's sake is refused in a terminal too, so no terminal command is named.
+    from hermes_cli.kanban_read import READ_ACTIONS
+    refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
+    if refusal:
+        return f"kanban: {refusal}", None
     # Only the text goes: a path in it would be opened on the board's home, where it is another file or none.
     files = _named_files(kanban._slash_parser()[0].parse_args(kanban._slash_tokens(rest)))
     if files:
         return (f"kanban: {action}: {', '.join(files.values())} is a file of this computer and /kanban sends only "
                 f"its text to the board's home ({pointer.home}), so nothing was sent. In a terminal here, "
                 f"`hermes kanban {action} ...` carries the file."), None
-    from hermes_cli.kanban_read import READ_ACTIONS
-    refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
-    if refusal:
-        return f"kanban: {refusal}", None
     from hermes_cli.kanban_slash_surface import WEB_CHAT, slash_surface
     surface = slash_surface()               # read where the chat is: the home's own process has no surface
     if chat_admin is None and surface == WEB_CHAT:

@@ -17,6 +17,7 @@ from gateway.relay.transport import RelayTransport
 from gateway.relay.ws_transport import WebSocketRelayTransport
 from gateway.session import SessionSource
 from persistence_assembly import profile_scope
+from tests.gateway.fixtures.resends import redeliver_failed
 from tests.gateway.fixtures.storage_handles import close_storage_handles
 from tests.gateway.relay.stub_connector import StubConnector
 from tests.gateway.relay.test_relay_adapter import make_desc
@@ -28,6 +29,7 @@ from tests.gateway.test_delivery_ledger import (
     _record,
     _row,
 )
+from tests.waiting import async_wait_until
 
 
 ROUTING = {"scope_id": "workspace", "user_id": "second-user", "profile": "worker"}
@@ -150,8 +152,8 @@ async def test_a_streamed_final_saved_without_a_send_replays_with_its_routing():
 
     replacement, connector = relay()
     runner = replay_runner(replacement)
-    assert await runner._redeliver_failed_obligations_for_platform(
-        Platform.SLACK, relay_adapter=replacement
+    assert await redeliver_failed(
+        runner, Platform.SLACK, relay_adapter=replacement
     ) == 1
     assert _row(oid)["state"] == "delivered"
     assert len(connector.sent) == 1
@@ -169,7 +171,7 @@ async def test_unrouted_legacy_rows_defer_without_spending_attempts(routing):
     assert await runner._redeliver_pending_obligations() == 0
     for _ in range(dl.MAX_ATTEMPTS + 1):
         assert (
-            await runner._redeliver_failed_obligations_for_platform(Platform.SLACK) == 0
+            await redeliver_failed(runner, Platform.SLACK) == 0
         )
     assert _row("ob-1")["attempts"] == 0
     assert _row("ob-1")["state"] == "failed"
@@ -310,13 +312,40 @@ async def test_an_offline_relay_cannot_abandon_a_reply_it_never_sent(monkeypatch
 
     # More local refusals than the whole budget: the reply must still be owed, not abandoned.
     for _ in range(dl.MAX_ATTEMPTS + 1):
-        assert await runner._redeliver_failed_obligations_for_platform(Platform.SLACK, relay_adapter=adapter) == 0
+        assert await redeliver_failed(runner, Platform.SLACK, relay_adapter=adapter) == 0
     owed = _row("ob-1")
     assert (owed["state"], owed["attempts"]) == ("failed", 0)
 
     transport._ws = FakeSocket(transport, {"success": True, "message_id": "m1"})
-    assert await runner._redeliver_failed_obligations_for_platform(Platform.SLACK, relay_adapter=adapter) == 1
+    assert await redeliver_failed(runner, Platform.SLACK, relay_adapter=adapter) == 1
     assert _row("ob-1")["state"] == "delivered"
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_relay_sends_what_its_predecessor_had_queued():
+    """Its own sweep ran while those rows were claimed, so no later pass would find them."""
+    first, _ = relay()
+    second, connector = relay()
+    blocked = asyncio.Event()
+
+    async def never_answers(*_args, **_kwargs):
+        blocked.set()
+        await asyncio.Event().wait()
+    first.send_for_platform = never_answers
+    for oid in ("one", "two"):  # one chat, so the second waits for the first
+        _record(oid, routing_metadata=ROUTING)
+        dl.mark_failed(oid, "send_path_degraded")
+    runner = replay_runner(first)
+    await runner._redeliver_failed_obligations_for_platform(Platform.SLACK, relay_adapter=first)
+    await blocked.wait()
+    runner.adapters = {Platform.RELAY: second}
+    assert await runner._redeliver_failed_obligations_for_platform(Platform.SLACK, relay_adapter=second) == 0
+
+    await first.cancel_background_tasks()
+
+    await async_wait_until(lambda: _row("two")["state"] == "delivered")
+    assert _row("one")["state"] == "delivered"
+    assert len(connector.sent) == 2
 
 
 @pytest.mark.asyncio

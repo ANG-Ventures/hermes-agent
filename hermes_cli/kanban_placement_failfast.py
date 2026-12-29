@@ -177,6 +177,7 @@ def reroute_or_park(conn, task_id: str, run_id: int, message: str, *,
                     "UPDATE tasks SET status = ?, body = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL WHERE id = ? AND current_run_id = ?",
                     (back_to, body, task_id, int(run_id)))
+                kb.sync_body(conn, task_id, body)
                 kb._end_run(conn, task_id, outcome=REROUTE_OUTCOME, status=REROUTE_OUTCOME,
                             summary=message.split("\n", 1)[0])
                 kb._append_event(conn, task_id, REROUTE_EVENT,

@@ -16,7 +16,7 @@ D1_TABLES = {
                  "answers_wait_id comment_id grant_id run_id created_at",
     "close_conditions": "task_id kind detail state evidence set_by proof set_at settled_by settled_at comment_id",
     "pr_holds": "id repo number task_id blocks cause reason set_by set_proof set_at reads lifted_at lifted_by "
-                "lifted_head lift_reason",
+                "lifted_head lift_reason held_head",
     "pr_changes": "repo number head_sha base_ref merge_base change_id patch_id proof from_head computed_at",
     "pr_links": "id repo number kind to_repo to_number to_head set_by proof created_at ended_at",
 }

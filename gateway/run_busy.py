@@ -165,8 +165,7 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             out.append(digest)
         if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
             for card, line in e._wake_digest["cards"].items():
-                mine = digest._wake_digest["cards"].setdefault(card, {"text": line["text"], "kinds": []})
-                mine["kinds"].extend(line["kinds"])
+                wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
             digest._wake_digest["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:

@@ -383,6 +383,9 @@ Semantics are honest at-least-once:
   way after a growing backoff (30 s, then 2 min); the last budgeted attempt is left for the
   next gateway start, so an outage that outlasts the timer never strands the reply. A
   permanently unreachable chat (blocked bot, deleted group) is not retried.
+- Each chat (or topic) resends on its own, oldest reply first, at most 2 chats at a time per bot. A
+  blocked resend does not hold other chats. A new reply that is not streamed waits for the older ones
+  of its chat; a chat that is still blocked after 2 minutes is retried later and no longer waited for.
 - Redelivery is bounded: 3 attempts, 24-hour freshness, then the row is
   abandoned. Delivered rows are pruned after 7 days.
 
@@ -459,7 +462,8 @@ ask. Asks that do not block never text or call. The same rules apply: any activi
 nothing for an ask that is being timed when a gateway on the host reconnects or another gateway restarts. Only the
 gateway of the default profile does this. When it restarts itself, the 15 minutes of each open blocking ask start again
 once it listens, unless that ask was already texted, or was cancelled by any activity from him or a text or call by hand
-since the filing, the daily limit or the `OFF` file. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
+since the filing, the daily limit or the `OFF` file. An ask that a call read out
+before its text gets only the text. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
 about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
 
 ### Session continuity

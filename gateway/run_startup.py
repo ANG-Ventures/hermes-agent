@@ -16,19 +16,15 @@ import signal
 import time
 from contextlib import nullcontext, suppress
 from contextvars import copy_context
-from functools import partial
 from pathlib import Path
 from agent.i18n import t
 from gateway import owner_reach
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
-from gateway.inbound_reply_context import record_replayed_cron, recording_cron_delivery
+from gateway.obligation_resend import chat_resends
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
-from gateway.relay.obligation_replay import (
-    record_delivered, relay_fronted_platforms, relay_obligation_adapter, relay_refused_before_sending,
-    resolve_obligation_adapter, send_relay_obligation,
-)
+from gateway.relay.obligation_replay import relay_fronted_platforms, relay_obligation_adapter
 from gateway.session import SessionSource, build_session_key
 from gateway.restart import (
     DEFAULT_GATEWAY_CRON_DRAIN_TIMEOUT, GATEWAY_FATAL_CONFIG_EXIT_CODE,
@@ -530,6 +526,8 @@ class GatewayStartupMixin:
         """
         from gateway.run import _startup_restore_drain_timeout_secs
         claimed = await self._claim_pending_obligations()
+        # Before the inbound gate can open, so that a new reply waits for its chat's older ones.
+        self._queue_claimed_obligations(claimed)
 
         async def _boot_sends() -> None:
             await self._send_restart_notification()
@@ -681,63 +679,24 @@ class GatewayStartupMixin:
         for row in await asyncio.to_thread(pending_retries):
             self._schedule_flood_redelivery(row["platform"], profile=row["profile"])
 
-    async def _redeliver_claimed_obligations(self, claimed: list, *, relay_adapter=None) -> int:
+    async def _arm_flood_timers_quiet(self) -> None:
+        with _log_suppressed(logging.DEBUG, "arming flood redelivery timers failed", exc_info=True):
+            await self._arm_flood_timers_for_waiting_rows()
+
+    def _queue_claimed_obligations(self, claimed: list) -> list:
+        """Queue boot's claimed rows in their chats (idempotent). An adopted row is not due: its timer sends it."""
+        return chat_resends(self).add([row for row in claimed if not row.get("adopted")])
+
+    async def _redeliver_claimed_obligations(self, claimed: list) -> int:
         """Redeliver final responses for claimed rows (network half of the split): runs inside the
         bounded boot-send task, so a flood-limited send can be abandoned by the restore gate without
         reopening the turn-replay window. Returns the redelivered count."""
-        # No early return on an empty claim: the boot sweep may have ADOPTED flood-refused rows that are
-        # not due yet, and those still need their timer armed below.
-        try:
-            from gateway.delivery_ledger import RECOVERED_MARKER, mark_failed
-        except Exception:
-            logger.debug("delivery ledger import failed", exc_info=True)
-            return 0
-        redelivered = 0
-        for row in claimed:
-            if row.get("adopted"):
-                # Adopted at boot inside its flood wait: its resume flag is cleared with the others, and
-                # the timer armed below sends it once the platform's deadline has passed.
-                continue
-            adapter = await resolve_obligation_adapter(self, row, relay_adapter=relay_adapter)
-            if adapter is None:
-                continue
-            content = row["content"]
-            if row.get("needs_marker"):
-                content = row.get("marker", RECOVERED_MARKER) + content
-            metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
-            try:
-                relay = getattr(adapter, "platform", None) is Platform.RELAY and row["platform"] != "relay"
-                send = (send_relay_obligation(self, adapter, row, content, metadata) if relay else
-                        adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata))
-                if (row.get("session_key") or "").startswith("cron:"):
-                    send = recording_cron_delivery(send, partial(record_replayed_cron, row))
-                result = await send
-                if relay and result is None:
-                    continue  # deferred before sending; the claim's attempt was refunded
-            except Exception as send_err:
-                logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], send_err)
-                result = None
-            with _log_suppressed(logging.DEBUG, "delivery ledger update failed", exc_info=True):
-                error = str(getattr(result, "error", "") or "send failed")
-                if result is not None and getattr(result, "success", False):
-                    await record_delivered(row["obligation_id"])
-                    redelivered += 1
-                    logger.info(
-                        "Redelivered recovered final response to %s:%s (obligation %s, attempt %d)",
-                        row["platform"], row["chat_id"], row["obligation_id"], row["attempts"],
-                    )
-                elif relay_refused_before_sending(adapter, row, result):
-                    await self._release_runtime_claim_quiet(
-                        row["obligation_id"], "failed to refund unsent relay obligation %s", error=error)
-                else:
-                    await asyncio.to_thread(mark_failed, row["obligation_id"], error,
-                                            error_kind=getattr(result, "error_kind", None),
-                                            retry_after=getattr(result, "retry_after", None))
-        # Whatever is still waiting on a flood penalty or a retry backoff (adopted at boot, skipped as not
-        # yet due, refused again just now) gets a timer, so no rejected reply waits for the next restart.
-        with _log_suppressed(logging.DEBUG, "arming flood redelivery timers failed", exc_info=True):
-            await self._arm_flood_timers_for_waiting_rows()
-        return redelivered
+        queued = self._queue_claimed_obligations(claimed)
+        # Armed for an empty queue too: the boot sweep may have ADOPTED flood-refused rows that are not due yet.
+        await self._arm_flood_timers_quiet()
+        for bot in {owed.key[:2] for owed in queued}:
+            chat_resends(self).fill(bot)
+        return sum([await owed.settled for owed in queued])
 
     async def _redeliver_pending_obligations(self) -> int:
         """Claim + redeliver in one call. Stable shape for tests/external callers; the startup path
@@ -749,7 +708,11 @@ class GatewayStartupMixin:
     ) -> int:
         """Replay one adapter identity's transient failures after reconnect: the startup sweep cannot
         claim live-owner rows, so ``send_path_degraded`` responses would otherwise stay failed until
-        the next restart. Best-effort; reuses the startup redelivery contract."""
+        the next restart. Best-effort. Returns how many replies it queued; it does not wait for their sends."""
+        return await chat_resends(self).run_pass((platform.value, profile or "default"), lambda: (
+            self._queue_failed_obligations(platform, profile, relay_adapter)))
+
+    async def _queue_failed_obligations(self, platform: Platform, profile: Optional[str], relay_adapter) -> int:
         claim, owned = None, []
         try:
             try:
@@ -777,17 +740,21 @@ class GatewayStartupMixin:
                         row["obligation_id"], "failed to release runtime delivery claim %s",
                         error=row.get("last_error") or "send_path_degraded",
                     )
-            return await self._redeliver_claimed_obligations(sendable, relay_adapter=relay_adapter)
         except asyncio.CancelledError:
-            # Cancelled while owning claims (profile stop, adapter replacement): later sweeps only claim
-            # 'failed', so release every claim still 'attempting' (the guard skips sent and released
-            # rows) in one thread hop that a second cancel cannot cut short.
+            # The gateway stops while this pass owns claims: later sweeps only claim 'failed', so release
+            # every claim still 'attempting' (the guard skips released rows) in one thread hop that a
+            # second cancel cannot cut short.
             from gateway.delivery_ledger import release_runtime_claim
             with suppress(Exception):
                 owned = await claim if claim is not None else []
             await asyncio.to_thread(lambda: [release_runtime_claim(
                 row["obligation_id"], row.get("last_error") or "send_path_degraded") for row in owned])
             raise
+        resends = chat_resends(self)
+        resends.add(sendable)
+        resends.fill((platform.value, profile or "default"))
+        await self._arm_flood_timers_quiet()  # rows this pass skipped as not yet due
+        return len(sendable)
 
     def _resume_pending_candidates(self, platform=None) -> Optional[list]:
         from gateway.run_restored_delivery import resume_pending_candidates

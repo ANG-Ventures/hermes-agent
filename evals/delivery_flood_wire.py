@@ -138,6 +138,7 @@ async def scenario(wire, mode):
                                  chat_id='403', thread_id='77', content='PERMANENT')
             dl.mark_failed('permanent', 'Forbidden: bot was blocked by the user')
             await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM)
+            await asyncio.gather(*runner._chat_resends.lines.values())
         else:
             # Real child owns the failed row and exits; no patched liveness predicate.
             proc = await asyncio.to_thread(subprocess.run,
@@ -155,6 +156,7 @@ async def scenario(wire, mode):
         # Explicit repeated sweeps cannot resend a confirmed delivery.
         await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM)
         await runner._redeliver_failed_obligations_for_platform(Platform.TELEGRAM)
+        await asyncio.gather(*runner._chat_resends.lines.values())  # a pass returns before its sends
         final = rows()
         entry = await runner.async_session_store.get_or_create_session(
             __import__('gateway.session', fromlist=['SessionSource']).SessionSource(

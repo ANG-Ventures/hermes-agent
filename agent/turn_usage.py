@@ -632,6 +632,7 @@ def _append_turn_call(
                 "context_input_tokens": usage.input_tokens,
                 "context_cache_read_tokens": usage.cache_read_tokens,
                 "context_cache_write_tokens": usage.cache_write_tokens,
+                "route": dict(route),  # what the turn row is recorded under (``turn_route``)
             } if accepted else {"accepted": False}),
             **tier,
             "latency_s": api_duration,

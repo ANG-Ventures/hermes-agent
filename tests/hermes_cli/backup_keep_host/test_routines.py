@@ -215,3 +215,35 @@ def test_moving_a_transferred_routine_over_runs_each_occurrence_once(homes, monk
 
     assert _fired(witness) == 1
     assert datetime.fromisoformat(resumed["next_run_at"]) > datetime.now(UTC)
+
+
+@pytest.mark.parametrize("retired", [False, True])
+@pytest.mark.parametrize("mirror_first", [False, True])
+def test_a_backup_without_routines_leaves_an_empty_store_that_works(homes, monkeypatch, retired, mirror_first):
+    """The prune lists ``jobs.json`` and ``jobs.runtime.json``; removing the store takes both."""
+    from cron import jobs as cron_jobs
+    from hermes_cli.backup_keep_host import policy
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    settings = {"HERMES_CRON_DEFINITIONS_ONLY": "1", "HERMES_CRON_OVERRIDES": "only"}
+    with (dst / ".env").open("a") as env:
+        env.writelines(f"{key}={value}\n" for key, value in settings.items())
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    old, gone = (cron_jobs.create_job("Check.", "every 1h", name=name)["id"] for name in ("Old", "Gone"))
+    if retired:
+        cron_jobs.remove_job(gone)
+    cron_jobs.mark_job_run(old, True)
+    cron_jobs.maybe_flush_runtime_mirror(force=True)
+    assert (dst / "cron/jobs.runtime.json").exists()
+    walk = policy._iter_backup_files
+    monkeypatch.setattr(policy, "_iter_backup_files",
+                        lambda *a: sorted(walk(*a), key=lambda item: item[1].as_posix(), reverse=mirror_first))
+
+    _import(monkeypatch, dst, archive, keep_host=True)
+
+    assert _jobs(dst) == {}
+    cron_jobs.create_job("Check.", "every 1h", name="New")
+    assert set(_jobs(dst)) == {"New"}

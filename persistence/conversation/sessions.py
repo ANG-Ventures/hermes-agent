@@ -46,6 +46,7 @@ __all__ = [
     "RETAG_SOURCE_TO",
     "RUNTIME_LOCK_KEY",
     "SESSION_ROW_COLUMNS",
+    "SESSION_TEXT_PREFIXES",
     "SKILL_SCAFFOLD_PREFIX",
     "YOLO_KEY",
     "ArchiveChange",
@@ -150,6 +151,10 @@ RETAG_GATE_PREFIX = "kanban_worker_source_retagged:"
 #: State-meta key prefix of a chat's provider-outage records (``agent/provider_outage_budget.py``): prefix, session id,
 #: ``:``, then a colon-free route digest. A session delete drops the chat's records.
 PROVIDER_OUTAGE_PREFIX = "provider_outage:"
+
+#: State-meta key prefixes, before the session id, of what the user wrote for one chat: its ``/goal``, its ``/loop`` and
+#: the ``/heartbeat`` older builds stored. A session delete drops them.
+SESSION_TEXT_PREFIXES = ("goal:", "loop:", "heartbeat:")
 RETAG_SOURCE_FROM = "cli"
 RETAG_SOURCE_TO = "kanban"
 

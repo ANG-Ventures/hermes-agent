@@ -1396,6 +1396,97 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
     return 0
 
 
+def _chat_label(chat):
+    if not chat or not chat.chat_id or not chat.platform:
+        return None
+    topic = f"/{chat.thread_id}" if chat.thread_id and chat.thread_id != chat.chat_id else ""
+    return f"{chat.platform}:{chat.chat_id}{topic}"
+
+
+def _find_session_label(sid, deadline):
+    from gateway.kanban_home_route import home_from_row
+    from hermes_cli.profiles import get_profile_dir, list_profile_names
+    from hermes_constants import get_hermes_home, profile_layout_root
+    from persistence.core.errors import STORE_FAILURES
+    from persistence_assembly import open_persistence_reader
+
+    # Profile management maps nested drill homes back to the native installation.
+    # Never search that installation for a scratch board's sessions.
+    active = get_hermes_home()
+    if profile_layout_root(active).resolve() != get_profile_dir("default").resolve():
+        homes = (active,)
+    else:
+        homes = map(get_profile_dir, list_profile_names())
+    for home in homes:
+        if time.monotonic() >= deadline:
+            break
+        if not (home / "state.db").is_file():
+            continue
+        try:
+            with open_persistence_reader(home, record_init_error=False) as store:
+                record = store.sessions.get(sid)
+                if record is not None:
+                    return _chat_label(home_from_row(sid, record.as_session_row()).target)
+        except (OSError, ValueError, *STORE_FAILURES):
+            continue  # A missing label must not prevent reading the board.
+    return None
+
+
+def _session_label(sid):
+    # A single slow reader can exceed the whole budget. Don't wait for it on CLI exit.
+    from threading import Thread
+
+    deadline = time.monotonic() + 2.0
+    label = None
+
+    def lookup():
+        nonlocal label
+        label = _find_session_label(sid, deadline)
+
+    worker = Thread(target=contextvars.copy_context().run, args=(lookup,), daemon=True)
+    worker.start()
+    worker.join(max(0, deadline - time.monotonic()))
+    return label
+
+
+def _conversation_labels(cids):
+    from hermes_cli import conversations
+
+    labels = {}
+    try:
+        if len(cids) > 1:
+            labels = {c.conversation_id: _chat_label(c) for c in conversations.live() if c.conversation_id in cids}
+        # Single-card lookup, or ids that may have merged into another conversation.
+        for cid in cids - labels.keys():
+            labels[cid] = _chat_label(conversations.get(cid))
+    except conversations.ConversationStoreUnavailable:
+        pass
+    return labels
+
+
+def _card_homes(homes, *, detail=None):
+    chats = _conversation_labels({h["home_conversation_id"] for h in homes.values() if h["home_conversation_id"]})
+    for home in homes.values():
+        home["home_chat"] = chats.get(home["home_conversation_id"])
+    # Only show may search profiles, and never override a recorded conversation.
+    if detail is not None:
+        home = homes[detail.id]
+        sid = detail.session_id
+        if (not home["home_conversation_id"] and home["home_kind"] in (None, "conversation")
+                and sid and not kb.is_unhomed(sid) and not kb.is_operator_home(sid)):
+            home["home_chat"] = _session_label(sid)
+    return homes
+
+
+def _home_suffix(task, home):
+    label = home["home_chat"]
+    creator = home["creator_session_id"]
+    suffix = f"  [home: {label}]" if label else ""
+    if creator and creator != task.session_id:
+        suffix += f"  [creator: {creator}]"
+    return suffix
+
+
 def _cmd_list(args: argparse.Namespace) -> int:
     assignee = args.assignee
     if args.mine and not assignee:
@@ -1463,8 +1554,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
         except Exception:
             refusals = {}
         held = klh.holds(conn, tasks)
+        homes = _card_homes(kb.card_home_fields(conn, tasks))
         origins = _krs.card_origins(conn) if getattr(args, "json", False) else {}
-    if _json_out(args, [{**_task_to_dict(t), **klh.field(held.get(t.id)),
+    if _json_out(args, [{**_task_to_dict(t), **homes[t.id], **klh.field(held.get(t.id)),
                          **({"card_origin": origins[t.id]} if t.id in origins else {})} for t in tasks]):
         return 0
     # Passive discoverability: only multi-board users see which board this is.
@@ -1492,13 +1584,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
         caller = _caller_session_id()
     if not caller:
         for t in tasks:
-            print(_fmt_task_line(t, refusals.get(t.id), held.get(t.id)))
+            print(_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) + _home_suffix(t, homes[t.id]))
         if other_boards:
             # --home spans every board (the cross-board index the
             # kanban-home-cards block reads, C5 #32), so its hint is true.
             print(other_boards)
         return 0
-    print(_format_session_grouped(tasks, kb.home_ids(caller), refusals, held))
+    print(_format_session_grouped(tasks, kb.home_ids(caller), homes, refusals, held))
     return 0
 
 
@@ -1579,7 +1671,7 @@ def _cmd_home_lint(args: argparse.Namespace) -> int:
     return 1 if ids else 0
 
 
-def _format_session_grouped(tasks, home: frozenset[str], refusals=None, held=None) -> str:
+def _format_session_grouped(tasks, home: frozenset[str], homes, refusals=None, held=None) -> str:
     """Session-first listing: this session's cards in full, every other
     session's cards collapsed to one ``id · status · title`` line each.
 
@@ -1590,7 +1682,8 @@ def _format_session_grouped(tasks, home: frozenset[str], refusals=None, held=Non
     others = [t for t in tasks if not (t.session_id and t.session_id in home)]
     lines = [f"THIS SESSION ({len(mine)})"]
     refusals, held = refusals or {}, held or {}
-    lines += [_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) for t in mine] or ["  (none)"]
+    lines += [_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) + _home_suffix(t, homes[t.id])
+              for t in mine] or ["  (none)"]
     lines.append("")
     lines.append(
         f"OTHER SESSIONS ({len(others)}) -- not yours: comment, don't act "
@@ -1601,7 +1694,7 @@ def _format_session_grouped(tasks, home: frozenset[str], refusals=None, held=Non
         if refusals.get(t.id) and t.status in _REFUSAL_VISIBLE_STATUSES:
             tag += f" [{_fmt_refusal(refusals[t.id])}]"
         tag += f" [HELD {held[t.id]}]" if t.id in held else ""
-        lines.append(f"  {t.id} \u00b7 {t.status} \u00b7 {t.title}{tag}")
+        lines.append(f"  {t.id} \u00b7 {t.status} \u00b7 {t.title}{tag}" + _home_suffix(t, homes[t.id]))
     return "\n".join(lines)
 
 
@@ -1758,6 +1851,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         except kb.sqlite3.Error:  # older/minimal board schema
             placement = None
         level = kbn.card_level(task.boomerang_wake, kbn.list_notify_subs(conn, task.id))
+        home = _card_homes(kb.card_home_fields(conn, [task]), detail=task)[task.id]
         card_origin = _krs.card_origin(conn, task.id)
         try:
             from hermes_cli import kanban_pr_owner as kpo
@@ -1772,7 +1866,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
 
     if want_json:
         _print_json({
-            "task": _task_to_dict(task),
+            "task": {**_task_to_dict(task), **home},
             "home": _home_label(task.session_id, unhomed=task.unhomed),
             "level": level,
             "card_origin": card_origin,
@@ -1821,6 +1915,10 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     field("started", _ksb.show_line(card_origin))
     field("session", task.session_id or (kb.UNHOMED_SESSION if task.unhomed else "-"))
     field("home", _home_label(task.session_id, unhomed=task.unhomed))
+    if home["home_chat"]:
+        field("chat", home["home_chat"])
+    if home["creator_session_id"] and home["creator_session_id"] != task.session_id:
+        field("creator", home["creator_session_id"])
     if task.tenant:
         field("tenant", task.tenant)
     field("workspace", f"{task.workspace_kind}" + (f" @ {task.workspace_path}" if task.workspace_path else ""))
@@ -4661,7 +4759,7 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
 
 def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[str],
                              operator: Optional[str]) -> Optional[int]:
-    """Fold ``--json`` / ``--finding`` / ``--lens`` into ``args.coverage`` (the built record), or
+    """Fold ``--json`` / ``--coverage @PATH`` / ``--finding`` / ``--lens`` into ``args.coverage`` (the built record), or
     refuse / answer ``--why``. ``None`` = continue with the send-back."""
     json_cov, json_error = _json_alias(args, "coverage")
     findings = list(getattr(args, "finding", None) or [])
@@ -4670,7 +4768,7 @@ def _resolve_change_coverage(args, tid: str, reason: str, text_error: Optional[s
     if not reason:
         problems.append("reason: missing (positional text, --body or --body-file)")
     built = None
-    if not problems and (findings or lens_specs or json_cov is not None):
+    if not problems and (findings or lens_specs or json_cov is not None or (args.coverage or "").startswith("@")):
         legacy = None
         if args.coverage is not None:
             legacy, legacy_error = kvi.resolve_json(args.coverage, "--coverage")
