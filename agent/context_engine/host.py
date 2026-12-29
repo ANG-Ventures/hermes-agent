@@ -136,6 +136,7 @@ def bind_engine_host(agent: _Agent, build_stock: Callable[[_Agent], ContextEngin
         return
     from hermes_cli.plugin_host import is_hosted_object
     from tools.central_grep import with_other_computers
+    from tools.session_search_tool import recall_filter
 
     agent_ref = weakref.ref(agent)
 
@@ -148,10 +149,15 @@ def bind_engine_host(agent: _Agent, build_stock: Callable[[_Agent], ContextEngin
     def build() -> ContextEngine:
         return build_stock(live())
 
+    def session_filter() -> Callable[[str], bool] | None:
+        owner = live()
+        return recall_filter(getattr(owner, "persistence", None), getattr(owner, "session_id", None))
+
     try:
         remote = is_hosted_object(engine)
         host = EngineHost(lambda: read_owner(live()), None if remote else build,
-                          _stock_operations(build) if remote else None, None if remote else with_other_computers)
+                          _stock_operations(build) if remote else None, None if remote else with_other_computers,
+                          None if remote else session_filter)
         agent._context_engine_host = host
         engine.bind_host(host)
     except Exception:

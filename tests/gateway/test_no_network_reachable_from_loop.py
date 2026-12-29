@@ -300,13 +300,13 @@ def test_reresolve_calls_switch_model_with_the_probe_off():
     The reachability walk is name-based and cannot see a kwarg, so the
     contract is pinned at the call site.
     """
-    src = (_repo_root() / "gateway" / "run.py").read_text(encoding="utf-8")
+    src = (_repo_root() / "gateway" / "run_agent_cache.py").read_text(encoding="utf-8")
     calls = _reresolve_switch_model_calls(src)
     assert calls, "_reresolve_model_override_credentials no longer calls switch_model"
     bad = [c.lineno for c in calls if not _passes_probe_off(c)]
     assert not bad, (
         "_reresolve_model_override_credentials calls switch_model without "
-        f"probe_catalog=False at gateway/run.py:{bad} -- that is the 2026-09-24 "
+        f"probe_catalog=False at gateway/run_agent_cache.py:{bad} -- that is the 2026-09-24 "
         "sync GET /v1/models on the event loop."
     )
 

@@ -723,6 +723,24 @@ def _build(builder, **overrides):
         return builder(agent)
 
 
+@pytest.mark.parametrize("skills, compact, loadable", [
+    ({"agents": [("hermes-agent", "Use Hermes."), ("other", "x")]}, None, True),
+    ({"agents": [("hermes-agent", "Use Hermes."), ("other", "x")]}, frozenset({"*"}), True),  # every subagent
+    ({"hermes-agent": [("hermes-agent", "Use Hermes.")]}, frozenset({"*"}), True),
+    ({"agents": [("hermes-agent-skill-authoring", "x"), ("other", "see hermes-agent")]}, frozenset({"*"}), False),
+])
+def test_help_text_points_at_the_skill_whenever_the_index_lists_it(skills, compact, loadable):
+    """The compact index has no ``name: description`` row, so subagents were told to point the user at the docs."""
+    from agent import prompt_builder as pb
+
+    index = pb._render_skills_index(skills, compact, None)
+    with patch("agent.system_prompt._skills_prompt", return_value=index):
+        stable = _build(build_system_prompt_parts, platform="subagent")["stable"]
+        with_view = _stable_prompt(_make_agent(valid_tool_names=["skill_view"], platform="subagent"))
+    assert pb.HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS in stable  # no skill_view tool: nothing to load it with
+    assert (pb.HERMES_AGENT_HELP_GUIDANCE in with_view) is loadable
+
+
 class TestSkillsInVolatileBand:
     """The skills index is runtime-mutable, so it lives in the volatile band,
     not the stable band, to keep the cached stable prefix reusable when a

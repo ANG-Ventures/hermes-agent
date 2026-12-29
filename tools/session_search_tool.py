@@ -36,6 +36,7 @@ from tools.unit_recall import OWN_LINEAGE_ONLY, REFUSAL, is_own_history
 from gateway.session_context import get_session_env
 from hermes_cli.config import cfg_get
 from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
+from utils import is_truthy_value
 
 # Hidden from browsing/searching — integrations (HERMES_SESSION_SOURCE=tool), delegate
 # subagent runs, kanban workers are not the user's history.
@@ -432,7 +433,7 @@ def _recall_operators(raw: Any) -> set[str]:
     return {str(item).strip() for item in items if str(item).strip()}
 
 
-_UNREADABLE_CONFIG_RECALL = {"group_sessions": {"recall_scope": "sender"}}
+_UNREADABLE_CONFIG_RECALL = {"group_sessions": {"recall_scope": "sender", "memory_capture": False}}
 
 
 def _recall_config() -> dict:
@@ -440,13 +441,19 @@ def _recall_config() -> dict:
 
     An absent ``config.yaml`` is an empty user layer (``shared``). An unreadable or unparseable one
     must not silently drop an established ``recall_scope: sender``: it reads as ``sender`` with no
-    operators, which still leaves CLI, Desktop, cron and DM callers unlimited.
+    operators, which still leaves CLI, Desktop, cron and DM callers unlimited. Nor an established
+    ``memory_capture: false``: group turns then stay out of the memory provider.
     """
     try:
         return ConfigStore.active().read(ConfigLayer.EFFECTIVE, on_error=OnReadError.RAISE, backup=False)
     except Exception:
         logging.warning("session_search: config.yaml unreadable; scoping group recall to the sender", exc_info=True)
         return _UNREADABLE_CONFIG_RECALL
+
+
+def group_memory_capture() -> bool:
+    """``group_sessions.memory_capture`` (default true): may a turn of a group chat reach the memory provider."""
+    return is_truthy_value(cfg_get(_recall_config(), "group_sessions", "memory_capture"), default=True)
 
 
 def _sender_recall_enabled(config: dict) -> bool:
@@ -499,6 +506,18 @@ def _in_scope(persistence, scope: Optional[SenderScope], session_id: Optional[st
     if meta is None and session_id:
         meta = _get_session_meta(persistence, session_id)
     return meta is not None and scope.admits(meta.source, meta.user_id, meta.chat_id, meta.chat_type)
+
+
+def recall_filter(persistence, current_session_id: str | None) -> Optional[Callable[[str], bool]]:
+    """Which sessions this caller may recall, by id, or None for all: the scope of :func:`session_search` for a
+    context engine that searches a transcript store of its own (``EngineHost.recall_filter``)."""
+    config = _recall_config()
+    if not _sender_recall_enabled(config):
+        return None
+    if persistence is None:  # nothing to judge the caller or a session by; ``session_search`` refuses here
+        return lambda session_id: False
+    scope = _sender_recall_scope(config, persistence, current_session_id)
+    return None if scope is None else lambda session_id: _in_scope(persistence, scope, session_id)
 
 
 def _title_match_result(persistence, query: str, current_lineage_root: Optional[str],

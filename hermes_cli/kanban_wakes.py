@@ -144,11 +144,12 @@ def gateway_op(action, board=None, **args):
         from hermes_cli import kanban_db_notify
         with db.connect_closing(board=board, readonly=True) as conn:
             task_id = args["task_id"]
-            row = conn.execute("SELECT session_id, body, title, status, home_conversation_id "
+            row = conn.execute("SELECT session_id, body, title, status, assignee, home_conversation_id "
                                "FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            if row and kanban_db_notify.homes_mode() == "on":
-                return {**dict(row), **kanban_db_notify.inherited_home(conn, task_id)}
-            return dict(row) if row else None
+            if row is None:
+                return None
+            home = kanban_db_notify.inherited_home(conn, task_id) if kanban_db_notify.homes_mode() == "on" else {}
+            return {**dict(row), "subs": kanban_db_notify.list_notify_subs(conn, task_id), **home}
     with kb.pin_first_board_resolution(), db.connect_closing(board=board or None) as conn, kb.write_txn(conn):
         if action == "evaluate":
             return pending.evaluate(conn, args["row"])

@@ -107,6 +107,38 @@ def test_backup_key_does_not_follow_a_pool_credential_to_its_proxy(wire, monkeyp
     assert sent == [*before, (own, "KEY-B", "backup-model")]
 
 
+MOONSHOT_KEY, KIMI_CODE_KEY = "sk-made-up-moonshot", "sk-kimi-made-up-code"
+KIMI_CODE = "https://api.kimi.com/coding"
+
+
+@pytest.mark.parametrize("provider, key_var, stored, backup, own", [
+    pytest.param("kimi-coding", "KIMI_API_KEY", MOONSHOT_KEY, KIMI_CODE_KEY, KIMI_CODE, id="kimi-code-backup"),
+    pytest.param("kimi-coding", "KIMI_API_KEY", KIMI_CODE_KEY, MOONSHOT_KEY, "https://api.moonshot.ai/v1",
+                 id="moonshot-backup"),
+    pytest.param("moonshot", "KIMI_API_KEY", MOONSHOT_KEY, KIMI_CODE_KEY, KIMI_CODE, id="alias"),
+    pytest.param("kimi-coding-cn", "KIMI_CN_API_KEY", KIMI_CODE_KEY, MOONSHOT_KEY, "https://api.moonshot.cn/v1",
+                 id="moonshot-cn-backup"),
+])
+@pytest.mark.parametrize("path, before", PATHS)
+def test_backup_key_picks_its_own_endpoint_by_prefix(wire, monkeypatch, path, before, provider, key_var, stored, backup, own):
+    """The stored key's prefix chose the endpoint and only the key was swapped (Prism 27be7c9f182f)."""
+    for var in ("KIMI_BASE_URL", "KIMI_CODING_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv(key_var, stored)
+    sent = wire({"provider": provider, "model": "k3", "api_key": backup})
+    path()
+    assert sent == [*before, (own, backup, "k3")]
+
+
+@pytest.mark.parametrize("path, before", PATHS)
+def test_configured_kimi_url_still_outranks_the_key_prefix(wire, monkeypatch, path, before):
+    monkeypatch.setenv("KIMI_API_KEY", MOONSHOT_KEY)
+    monkeypatch.setenv("KIMI_BASE_URL", "https://kimi-gateway.example/v1")
+    sent = wire({"provider": "kimi-coding", "model": "k3", "api_key": KIMI_CODE_KEY})
+    path()
+    assert sent == [*before, ("https://kimi-gateway.example/v1", KIMI_CODE_KEY, "k3")]
+
+
 @pytest.mark.parametrize("name", ["claude", "anthropic"])
 @pytest.mark.parametrize("path, before", PATHS)
 def test_key_for_a_named_relay_goes_to_the_relay(wire, path, before, name):

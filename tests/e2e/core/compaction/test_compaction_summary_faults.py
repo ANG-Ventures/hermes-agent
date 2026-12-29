@@ -52,3 +52,13 @@ def test_http500_with_abort_on_failure_never_commits(make_scenario, tmp_path, se
     drive(sc, seed, tmp_path / "work")
     assert sc.summary_calls
     assert sc.committed_compactions() == 0
+
+
+@pytest.mark.parametrize("seed", SEEDS[:1])
+def test_lcm_engine_never_sends_a_truncated_summary(make_scenario, tmp_path, seed):
+    """The LCM engine has its own summarizer path; it stored the cut-off text as a whole summary (t_beec42bd)."""
+    sc = make_scenario("truncated", extra="context:\n  engine: lcm\n")
+    drive(sc, seed, tmp_path / "work")
+    assert sc.summary_calls
+    assert not any(TRUNCATED_TEXT in str(m.get("content"))
+                   for rec in sc.turns for body in rec.main_requests for m in body["messages"])

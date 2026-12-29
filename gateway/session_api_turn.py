@@ -29,7 +29,7 @@ _TOOL_SINKS = {'tool_start_callback', 'tool_complete_callback'}
 _SETTING_KEYS = ('ephemeral_system_prompt', 'requested_model', 'requested_provider',
                  'model_options', 'route', 'session_model', 'confirmed_runtime_lock',
                  'requested_runtime', 'route_source', 'room_dispatch', 'room_execution_policy',
-                 'session_history_delivery')
+                 'session_history_delivery', 'gateway_session_key')
 _OWNER_SCOPE_RE = re.compile(r'[0-9a-f]{64}')
 
 
@@ -164,6 +164,8 @@ def admit_api_steps(adapter, **kwargs):
     sid = authority.logical_owner(sid)
     authority._require_admission_open()
     settings = {key: kwargs.get(key) for key in _SETTING_KEYS}
+    if not settings['gateway_session_key']:
+        del settings['gateway_session_key']  # keeps the payload, an exact retry's identity, as it was
     # Route credentials remain in the server's configuration, never admission JSON.
     route = settings.get('route')
     if route and route.get('api_key'):
@@ -653,6 +655,9 @@ def api_runtime_locked():
 
 
 def prepare_api_runtime(model, runtime_kwargs):
+    """The route this API turn runs on. A request that names a chat's key (``X-Hermes-Session-Key``) runs that
+    chat's ``/model`` choice, ahead of its own ``model``/``provider``: the documented precedence, and what the
+    route-conflict and audio checks at the door already judge. A choice that cannot run raises."""
     current = api_execution.get()
     if current is None:
         return model, runtime_kwargs
@@ -665,7 +670,7 @@ def prepare_api_runtime(model, runtime_kwargs):
         requested_model=options.get('requested_model'), requested_provider=options.get('requested_provider'),
         route=route, session_model=options.get('session_model'),
         confirmed_runtime_lock=bool(options.get('confirmed_runtime_lock')),
-        gateway_session_key=None, session_id=None)
+        gateway_session_key=options.get('gateway_session_key'), session_id=None)
     if options.get('confirmed_runtime_lock'):
         # The lock's provider as the catalog resolved it (a named ``providers:`` entry -> ``custom``):
         # the settled turn is checked against this, not the request's alias (#148601).

@@ -34,6 +34,7 @@ from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
 from agent.hook_output_spill import get_spill_config, spill_if_oversized
 from tools.registry import tool_error
+from tools.session_search_tool import group_memory_capture
 
 logger = logging.getLogger(__name__)
 
@@ -284,6 +285,7 @@ class MemoryManager:
         # turn writes and recall must not reach the user's memory. "primary" until initialized, so the legacy
         # construction path keeps writing.
         self._agent_context = "primary"
+        self._chat_type = ""  # of the chat this agent answers in; "" outside a messaging chat
         self._history: SessionHistory | None = None
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
@@ -311,6 +313,13 @@ class MemoryManager:
         checkpoint gate armed them, forks ran with no provider at all. ``initialize``, ``on_session_switch``
         and ``on_pre_compress`` (the checkpoint) are not gated."""
         return self._agent_context == "subagent"
+
+    def _group_chat_kept_out(self) -> bool:
+        """``group_sessions.memory_capture: false``: what is said in a group, channel or thread is not handed to a
+        provider to keep. Asked at every hand-off, so an edit of the config reaches running chats. Recall is not
+        gated, nor is a save the agent makes with a memory tool. The config is the bound profile's: a caller may name
+        that profile by its secret scope alone (``caller_scope``), with the process's own home still active."""
+        return self._chat_type not in ("", "dm") and not in_owner_home(self._bound_scope, group_memory_capture)()
 
     def _tool_call_keywords(self, provider: MemoryProvider) -> Optional[frozenset[str]]:
         """The keywords ``provider.handle_tool_call`` declares; None when it takes any (``**kwargs``, or
@@ -615,7 +624,7 @@ class MemoryManager:
             return
         providers = list(self._providers)
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
-        if not clean_user_content or not self._owner_allows("sync_turn"):
+        if not clean_user_content or not self._owner_allows("sync_turn") or self._group_chat_kept_out():
             return
         redacted_messages = None  # never the raw transcript
         if messages is not None and any(self._may_take_messages(p) for p in providers):
@@ -851,7 +860,7 @@ class MemoryManager:
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
         if (self._fork_turn_hooks_suppressed() or not self._cron_retention.admits_session_end(messages)
-                or not self._owner_allows("on_session_end")):
+                or not self._owner_allows("on_session_end") or self._group_chat_kept_out()):
             return
         redacted = _redact_messages_for_egress(messages or []) or []
         self._each_provider("on_session_end failed", lambda p: p.on_session_end(redacted), level=logging.WARNING,
@@ -933,6 +942,8 @@ class MemoryManager:
         if not self._owner_allows("on_pre_compress"):
             if require_checkpoint:  # the caller keeps the uncompressed transcript
                 raise RuntimeError("Memory pre-compress checkpoint refused; see `hermes logs errors`")
+            return ""
+        if not require_checkpoint and self._group_chat_kept_out():
             return ""
         parts = []
         checkpoint_succeeded = False
@@ -1070,7 +1081,7 @@ class MemoryManager:
                 logger.debug("notify_memory_tool_write failed for op %s: %s", action, e)
 
     def on_delegation(self, task: str, result: str, *, child_session_id: str = "", **kwargs) -> None:
-        if self._fork_turn_hooks_suppressed() or not self._owner_allows("on_delegation"):
+        if self._fork_turn_hooks_suppressed() or not self._owner_allows("on_delegation") or self._group_chat_kept_out():
             return
         task, result = _redact_for_provider(task, result)
         self._each_provider(
@@ -1173,6 +1184,7 @@ class MemoryManager:
         _context = kwargs.get("agent_context")
         self._agent_context = _context if isinstance(_context, str) and _context.strip() else "primary"
         self._cron_retention = CronRunRetention(self._agent_context)
+        self._chat_type = str(kwargs.get("chat_type") or "")
         # One instance, one profile: never rebind an instance another profile's manager bound (#140058).
         for provider in [p for p in self._providers if p.name != "builtin"]:
             if not claim_instance(provider, kwargs["hermes_home"], manager=self):

@@ -30,6 +30,7 @@ from agent.prompt_builder import (
 from agent import prompt_builder as _pb, skills_refresh
 from agent.prompt_trim import SKILLS_POINTER, agent_prompt_trim
 from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
+from agent.skills_index_delta import index_entries
 from agent.skill_utils import can_read_skills, skill_roots_identity
 from tools.toolsets import _select_tool_names
 from hermes_constants import get_default_hermes_root, get_hermes_home
@@ -876,8 +877,9 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     except Exception:
         pass
     # Skill-pointer variant requires BOTH skill_view AND the hermes-agent skill
-    # in the rendered index (pure string check — inherits the index's stability).
-    if "skill_view" in (agent.valid_tool_names or set()) and "- hermes-agent:" in skills_prompt:
+    # in the rendered index (a pure read of its text — inherits the index's stability). Parsed, not matched:
+    # a compact index lists the skill by name only, with no ``name: description`` row.
+    if "skill_view" in (agent.valid_tool_names or set()) and "hermes-agent" in index_entries(skills_prompt):
         stable_parts[_help_guidance_slot] = HERMES_AGENT_HELP_GUIDANCE
     stable_parts.extend(_alibaba_identity_part(agent))
     # Pinned skills are per-agent constants (resolved once), so they live in the stable prefix.

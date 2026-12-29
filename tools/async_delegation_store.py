@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from agent.subagents.live_log import settle_unfinished
-from agent.subagents.redaction import redact_child_result, unwrap_parent_copies
+from agent.subagents.redaction import redact_child_result, stored_error, unwrap_parent_copies
 from agent.subagents.runner_output import (
     _MISSING,
     _envelope_safe,
@@ -80,7 +80,7 @@ def _stamp_cancel_attribution(
         if isinstance(record.get("cancel_attribution"), dict):
             return
         attribution: dict[str, Any] = {
-            "reason": str(reason or "unspecified"),
+            "reason": stored_error(str(reason or "unspecified")),
             "caller": str(caller or "unknown"),
             "via": str(via),
             "cancelled_at": now,
@@ -1476,7 +1476,7 @@ def _append_terminal_once(
             # Same guarded value the envelope carries. Both copies are
             # mandatory and whole-record checksummed, so an unencodable error
             # here aborts the terminal write and loses the completed job.
-            "error": payload.get("error"),
+            "error": stored_error(payload.get("error")),
         }
         # canonical_terminal requires terminal.result to be a dict; storing a
         # JSON-native non-dict (["ok"], "done", 3) makes it reject the record
@@ -1852,7 +1852,7 @@ def _fail_recovery_record(
 ) -> None:
     record["state"] = "failed"
     record["updated_at"] = now
-    record["terminal"] = {"status": "error", "error": _envelope_safe(error),
+    record["terminal"] = {"status": "error", "error": _envelope_safe(stored_error(error)),
                           "completed_at": now}
     settle_unfinished(str(record.get("delegation_id")), "error", error, home)
     # A checksum-valid record can carry a truthy NON-DICT route; `or {}` only
