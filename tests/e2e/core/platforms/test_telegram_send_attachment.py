@@ -52,6 +52,8 @@ def _send(rig, *argv):
     (["Your report MEDIA:/nowhere/missing.pdf"], "missing.pdf"),
     (["Your report MEDIA:/nowhere/run.log"], "run.log"),
     (["Your report MEDIA: https://example.com/download"], "example.com/download"),
+    (["MEDIA: my gone file.pdf"], 'MEDIA:"'),
+    (["Your report MEDIA: my gone file.pdf"], "my gone file.pdf"),
     (["Both MEDIA:./report.pdf MEDIA:./missing.pdf"], "missing.pdf"),
 ])
 def test_an_attachment_that_cannot_be_sent_fails_and_sends_nothing(rig, argv, named) -> None:
@@ -67,13 +69,19 @@ def test_a_relative_tag_in_backticks_is_sent_as_text(rig) -> None:
     assert len(sent) == 1 and sent[0] in ("sendMessage", "sendRichMessage")
 
 
+def test_a_sentence_about_the_tag_is_sent_as_text(rig) -> None:
+    result, sent = _send(rig, "the MEDIA: tag is documented")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(sent) == 1 and sent[0] in ("sendMessage", "sendRichMessage")
+
+
 def test_an_existing_spaced_file_of_any_type_is_attached(rig) -> None:
     result, sent = _send(rig, "Build results MEDIA: build output.log to compare with last.pdf")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "sendDocument" in sent
 
 
-@pytest.mark.parametrize("tag", ["MEDIA:./report.pdf", "MEDIA:report.pdf", 'MEDIA: "my report.pdf"'])
+@pytest.mark.parametrize("tag", ["MEDIA:./report.pdf", "MEDIA:report.pdf", 'MEDIA: "my report.pdf"', "\nMEDIA: my report.pdf"])
 def test_a_relative_path_is_read_from_the_working_directory(rig, tag) -> None:
     result, sent = _send(rig, f"Your report {tag}")
     assert result.returncode == 0, result.stdout + result.stderr

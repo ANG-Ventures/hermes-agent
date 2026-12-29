@@ -7,17 +7,18 @@ the text, because a model's relative path has no known base. A command has one, 
 import os
 import re
 
-from gateway.platforms.base import _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
+from gateway.platforms.base import BasePlatformAdapter, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
 from gateway.platforms.media_tag_names import MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path
 
 # Upper case only, as documented: "media: see a.png" is prose.
 _TAG_RE = re.compile(r"""(?<![\w/])MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
                      r"""(?P<token>(?!MEDIA:)[^\s`"'<{$*](?:(?!MEDIA:)[^\s`"'])*)(?=(?P<rest>[^\n]*))""")
+# A line that begins with the tag, or with a delivery directive and the tag, asks for a file whatever follows.
+_LINE_TAG_RE = re.compile(r"^(?:[^\S\n]|\[\[(?:as_document|audio_as_voice)\]\])*(?P<tag>MEDIA:)[^\S\n]*(?P<path>(?:[^\n]*\S)?)", re.MULTILINE)
 _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
-_DOT_PATH_RE = re.compile(r"\.\.?[/\\]")
 _URL_RE = re.compile(r"\w+://")
-_KNOWN_FILE_RE = re.compile(rf"(?:(?!MEDIA:)[^`\"])+?\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
-_KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
+_PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w))", re.IGNORECASE)
+_KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\.?\w)", re.IGNORECASE)
 _WORD_END_RE = re.compile(rf"\S(?=[\s{MEDIA_CJK_TERMINATORS}]|$)")
 _MAX_PATH_CHARS = 4096
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
@@ -28,6 +29,15 @@ _UNDELIVERED_WARNINGS = (
     "Signal rate-limited", "Discord did not confirm all attachments", "MEDIA attachments were omitted")
 
 
+def _is_file(name: str, base_dir: str) -> bool:
+    return os.path.isfile(os.path.join(base_dir, os.path.expanduser(name) if name.startswith("~/") else name))
+
+
+def _quoted(path: str) -> str:
+    quote = next((mark for mark in "\"'`" if mark not in path), "")
+    return quote + path + quote
+
+
 def _existing_name(match: re.Match, base_dir: str) -> str:
     """The longest text from the tag's path on that names a file on disk, "" when none does. Unquoted, the name may
     have spaces and a caption may follow it, so every place it can end is tried. A name is tried as written before
@@ -36,22 +46,17 @@ def _existing_name(match: re.Match, base_dir: str) -> str:
     ends = [len(line.partition(match["quote"])[0])] if match["quote"] else sorted(
         {end.end() for pattern in (_KNOWN_EXT_RE, _WORD_END_RE) for end in pattern.finditer(line)}, reverse=True)
     names = (name for end in ends for name in media_path_readings(line[:end]))
-    return next((name for name in names if os.path.isfile(os.path.join(base_dir, name))), "")
+    return next((name for name in names if _is_file(name, base_dir)), "")
 
 
 def _names_file(match: re.Match, base_dir: str) -> bool:
     """True when the tag names a file, False for text such as ``/mnt/MEDIA:92% full``."""
     token, line = match["token"], match["token"] + match["rest"]
-    name = normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
-    absolute, has_ext = _ABSOLUTE_RE.match(token) is not None, _ANY_EXT_RE.search(name) is not None
-    if _DOT_PATH_RE.match(token) or _KNOWN_FILE_RE.fullmatch(name):
+    if _PATH_LIKE_RE.match(line):
         return True
-    url = _URL_RE.match(token)
-    if match["gap"]:  # "MEDIA: /mnt/media 92%" and "MEDIA: https://example.com is down" are labels
-        asks = absolute and has_ext or url is not None and not match["rest"].strip(" \t`\"'")
-    else:
-        asks = absolute or has_ext or match["quote"] or url or _KNOWN_FILE_RE.match(line)
-    return bool(asks or _existing_name(match, base_dir))
+    name = normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
+    asks = not match["gap"] and (match["quote"] or _ANY_EXT_RE.search(name))
+    return bool(asks or _ABSOLUTE_RE.match(token) or _existing_name(match, base_dir))
 
 
 def _requested(text: str, base_dir: str) -> list[re.Match]:
@@ -71,16 +76,41 @@ def _requested(text: str, base_dir: str) -> list[re.Match]:
     return [match for match, start in zip(tags, starts) if masked[start] != " "]
 
 
+def _bind_line_tags(message: str, base_dir: str) -> str:
+    """``message`` with the path of every tag that begins a line in quotes, absolute under ``base_dir``: the file it
+    names, else the rest of the line. ``extract_media`` takes any quoted path, so a missing one is reported."""
+    code = _code_spans(message)
+    for line in reversed(list(_LINE_TAG_RE.finditer(message))):
+        if any(start <= line.start("tag") < end for start, end in code):
+            continue
+        raw, tag = line["path"], _TAG_RE.match(message, line.start("tag"))
+        quote = raw[0] if raw[:1] in ("`", '"', "'") else ""
+        name = raw if raw and _is_file(raw, base_dir) else tag and _existing_name(tag, base_dir)
+        if name == raw or not quote:
+            # A sandbox path is not on this host, but the delivery check can map it.
+            if not name and _ABSOLUTE_RE.match(raw) and BasePlatformAdapter.extract_media("MEDIA:" + raw)[0]:
+                continue
+            name = name or raw.partition("MEDIA:")[0].strip()
+            end = line.start("path") + len(name)
+        else:
+            inside = raw[1:].partition(quote)[0]
+            name = name or inside
+            end = min(line.start("path") + len(inside) + 2, line.end())
+        path = name if _ABSOLUTE_RE.match(name) or _URL_RE.match(name) else os.path.join(base_dir, name)
+        message = message[:line.end("tag")] + _quoted(path) + message[end:]
+    return message
+
+
 def bind_relative_media_tags(message: str, base_dir: str) -> str:
     """``message`` with every relative ``MEDIA:`` path made absolute under ``base_dir``, and in quotes when the file
     exists: ``extract_media`` would otherwise guess again where an unquoted name with spaces ends."""
+    message = _bind_line_tags(message, base_dir)
     for match in reversed(_requested(message, base_dir)):
         if not _ABSOLUTE_RE.match(match["token"]) and not _URL_RE.match(match["token"]):
             start = match.start("token")
             name = "" if match["quote"] else _existing_name(match, base_dir)
             path = os.path.join(base_dir, name)
-            quote = next((mark for mark in "\"'`" if name and mark not in path), "")
-            message = message[:start] + quote + path + quote + message[start + len(name):]
+            message = message[:start] + (_quoted(path) if name else path) + message[start + len(name):]
     return message
 
 
@@ -93,7 +123,17 @@ def unsent_media_tags(cleaned: str) -> list[str]:
     """The tags ``extract_media`` left in ``cleaned`` that ask for a file: they would go out as text."""
     if "MEDIA:" not in cleaned:
         return []
-    return [normalize_media_tag_path(match["token"]) for match in _requested(cleaned, os.getcwd())]
+    # Where an unquoted name with spaces ends is not known: name the whole line, unless its first word is a file name.
+    return [normalize_media_tag_path(
+        (match["token"] + match["rest"]).partition(match["quote"])[0] if match["quote"]
+        else match["token"] if _ANY_EXT_RE.search(normalize_media_tag_path(match["token"]))
+        else match["token"] + match["rest"]) for match in _requested(cleaned, os.getcwd())]
+
+
+def _quoted_form(path: str) -> str:
+    """How to write the tag for ``path``, without the caption an unquoted path may have run into."""
+    ends = [match.end() for match in _KNOWN_EXT_RE.finditer(path)]
+    return f"MEDIA:{_quoted(path[:ends[-1]] if ends else path)}"
 
 
 def refusal(platform_name: str, media_files: list, dropped: list[dict], cleaned: str, *,
@@ -103,13 +143,17 @@ def refusal(platform_name: str, media_files: list, dropped: list[dict], cleaned:
         return None
     from gateway.outbound.send import _standalone_send_policy
     problems = [f"{item['path']} ({item['reason']})" for item in dropped]
-    problems += [f"{tag} (not a file that can be attached)" for tag in unsent_media_tags(cleaned)]
+    unsent = unsent_media_tags(cleaned)
+    problems += [f"{tag} (not a file that can be attached)" for tag in unsent]
     policy = _standalone_send_policy(platform_name)
     if media_files and policy is not None and policy.text_direct and not policy.media:
         problems += [f"{os.path.basename(path)} ({platform_name} sends are text only)" for path, _ in media_files]
     if not problems:
         return None
-    return (f"Nothing was sent: cannot attach {'; '.join(problems)}. "
+    missing = [item["path"] for item in dropped if item["reason"].startswith("not found")] + unsent
+    example = next((f"To attach a file, put its exact path in quotes: {_quoted_form(path)}. " for path in missing
+                    if not _URL_RE.match(path)), "")
+    return (f"Nothing was sent: cannot attach {'; '.join(problems)}. {example}"
             "To send a MEDIA: tag as plain text, put it in backticks.")
 
 
