@@ -35,6 +35,7 @@ from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
 from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES, external_lands_on_proxy_token
 from hermes_cli.import_record import protected_destination
+from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported
 from persistence_assembly import open_store_admin
@@ -220,6 +221,10 @@ def _safe_restore_db(src: Path, dst: Path) -> bool:
     source_check = verify_sqlite_integrity(src)
     if not source_check["valid"]:
         logger.error("Refusing SQLite restore from %s: %s", src, source_check["message"])
+        return False
+    if why := restore_refusal(src, dst):
+        print(f"  ⚠ Restore: {dst} was left as it is: {why}")
+        logger.error("Refusing SQLite restore of %s: %s", dst, why)
         return False
     try:
         with exclusive_maintenance([dst.absolute().parent, dst.resolve().parent]):
@@ -1208,7 +1213,15 @@ def _import_db_member_exclusive(
                 f"{', '.join(str(pid) for pid in sorted(holders))}; publishing a new file would "
                 "leave them writing an invisible database. Stop those processes and re-run the import."
             )
-        _extract_member_atomically(zf, member, target, new_file_mode)
+        if target.name != BOARD_NAME:
+            _extract_member_atomically(zf, member, target, new_file_mode)
+            return None
+        with tempfile.TemporaryDirectory(dir=target.parent, prefix=f".{target.name}.") as staging:
+            staged = Path(staging) / target.name   # judged before anyone can open it
+            _extract_member_atomically(zf, member, staged, new_file_mode)
+            if why := restore_refusal(staged, target):
+                raise OSError(why)
+            atomic_replace(staged, target)
         return None
 
     # The database keeps its own mode/ownership: the bytes come from the
@@ -1230,6 +1243,8 @@ def _import_db_member_exclusive(
         if not _safe_restore_db(Path(tmp_name), target):
             from hermes_cli.backup import verify_sqlite_integrity
 
+            if why := restore_refusal(Path(tmp_name), target):
+                raise OSError(why)
             # Re-check only on failure so the user gets the real cause; the
             # detailed integrity message was already logged by _safe_restore_db.
             if not verify_sqlite_integrity(Path(tmp_name))["valid"]:

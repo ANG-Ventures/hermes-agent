@@ -84,6 +84,7 @@ from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import ask_once, audit_author, harness_made, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
+from hermes_cli.kanban_comment_archive import bring_back, bring_back_parents
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
 _log = logging.getLogger(__name__)
 
@@ -7238,12 +7239,10 @@ def create_task(
                     'card_origin': card_origin,
                     'next_eligible_at': int(until) if until is not None else None,
                 })
+                bring_back_parents(conn, parents, parents_kind)
                 for pid in parents:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO task_links "
-                        "(parent_id, child_id, kind) VALUES (?, ?, ?)",
-                        (pid, task_id, parents_kind),
-                    )
+                    conn.execute("INSERT OR IGNORE INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?)",
+                                 (pid, task_id, parents_kind))
                 # mirror into the legacy column (Prism 921e843952a6)
                 write_card_boomerang_wake(conn, task_id, 1 if boomerang_wake else 0)
                 from hermes_cli import kanban_continuation as _kcont_create
@@ -8867,11 +8866,9 @@ def link_tasks(
         if kind == LINK_KIND_BLOCKS:
             from hermes_cli import kanban_after_merge as _am
             _am.refuse_close_condition_deadlock(conn, parent_id, child_id)
-        conn.execute(
-            "INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?) "
-            "ON CONFLICT(parent_id, child_id) DO UPDATE SET kind = excluded.kind",
-            (parent_id, child_id, kind),
-        )
+        bring_back_parents(conn, [parent_id], kind)
+        conn.execute("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?) ON CONFLICT(parent_id, "
+                     "child_id) DO UPDATE SET kind = excluded.kind", (parent_id, child_id, kind))
         # Only a blocking edge demotes a ready child. A derived-from edge is
         # provenance: the child stays dispatchable. If child was ready but parent
         # is not yet terminal, demote child to todo (archived counts as terminal,
@@ -17143,11 +17140,13 @@ def reopen_task(
     with _krec.journal_at_commit(conn), write_txn(conn):
         if _task_status(conn, task_id) != "done":
             return False, f"task {task_id} changed state concurrently; retry"
+        try:
+            bring_back(conn, [task_id])
+        except ValueError as exc:
+            return False, f"not reopened: {exc}"
         candidate_run = conn.execute(
             "SELECT id FROM task_runs WHERE task_id = ? AND outcome IN " + _SUCCESS_RUN_OUTCOMES_SQL + " "
-            "ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC LIMIT 1",
-            (task_id,),
-        ).fetchone()
+            "ORDER BY COALESCE(ended_at, started_at, 0) DESC, id DESC LIMIT 1", (task_id,)).fetchone()
         if to_status == "review":
             from hermes_cli.kanban_review_handoff import record_reopened_candidate
             try:
@@ -17160,9 +17159,7 @@ def reopen_task(
             "   SET status = ?, result = NULL, completed_at = NULL, "
             "       claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, "
             "       current_run_id = NULL, assignee = COALESCE(?, assignee) "
-            " WHERE id = ? AND status = 'done'",
-            (to_status, review_assignee, task_id),
-        )
+            " WHERE id = ? AND status = 'done'", (to_status, review_assignee, task_id))
         if upd.rowcount != 1:
             return False, f"task {task_id} changed state concurrently; retry"
         if dead_scratch is not None:
@@ -17646,6 +17643,7 @@ def invalidate_descendants_for_parent_reopen(
                     conn, row["id"], outcome="reclaimed", status="todo",
                     summary=f"ancestor {task_id} reopened",
                 )
+            bring_back(conn, [row["id"]])
             # consecutive_failures = 0: deliberate operator reset — see
             # docstring for why this diverges from reopen_review_task.
             conn.execute(

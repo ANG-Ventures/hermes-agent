@@ -92,6 +92,7 @@ def test_one_document_the_route_does_not_have_is_not_read_from_its_live_facts(hs
 def test_without_the_route_one_document_is_made_of_its_facts(hs, client, answer):
     hs.profile = answer
     assert client.get("d") == _row("d", "the NAS is at .10 the UPS is a PR3000", k="v")
+    assert [r.get("document_id") for r in _reads(hs, LIST)] == ["d"]
 
 
 @pytest.mark.parametrize("read", [lambda c: c.get_all(), lambda c: c.get("d")], ids=["listing", "one-document"])

@@ -136,7 +136,7 @@ def test_real_watchdog_inherits_once_and_fences_late_primary(routes, stopped):
             result = run_compress_context_with_progress_timeout(
                 worker=worker, messages=original, system_prompt_fallback="original-prompt",
                 idle_timeout_seconds=1, total_ceiling_seconds=10, fence=primary,
-                telemetry_agent=SimpleNamespace(_hard_interrupt_requested=stop),
+                telemetry_agent=SimpleNamespace(context_compressor=None, _hard_interrupt_requested=stop),
                 new_fence=CompressionCommitFence,
             )
     finally:

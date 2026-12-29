@@ -324,7 +324,8 @@ class HindsightClient(_DirectRestMem0Client):
                temporal_window=None, rerank_off=False, keyword_off=False, answer_by=None, shown=None, **kwargs):
         """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
         sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
-        ``rerank_off`` / ``keyword_off`` leave that leg out of this one search.
+        ``rerank_off`` / ``keyword_off`` leave that leg out of this one search; the store's other legs still
+        answer it (its ``skip_legs``; ``use_rerank`` / ``use_keywords`` would give up all of the fleet's own legs).
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
         ``answer_by`` (time.monotonic()): when the caller stops waiting. The store is told, and may then answer
@@ -341,10 +342,8 @@ class HindsightClient(_DirectRestMem0Client):
             body.update(tags=[f"{k}:{wanted[k]}" for k in _FILTER_TAGS if k in wanted], tags_match="all_strict")
         if (n := min(int(top_k or 0), _ROUTE_TOP_K_MAX)) > _ROUTE_TOP_K:
             body.update(top_k=n, max_tokens=_MAX_TOKENS * max(20, n) // 20)
-        if rerank_off:
-            body["use_rerank"] = False
-        if keyword_off:
-            body["use_keywords"] = False
+        if skip := [leg for leg, off in (("rerank", rerank_off), ("keyword", keyword_off)) if off]:
+            body["skip_legs"] = skip
         if reference_date:
             body["query_timestamp"] = str(reference_date)
         if temporal_window is not None:
