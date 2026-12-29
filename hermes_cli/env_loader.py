@@ -32,7 +32,7 @@ from hermes_cli.left_core_migration import profile_env_names
 from pm.environments import remember_inherited_path
 from utils import atomic_replace, mkstemp_beside
 from hermes_cli.config_env_refs import process_env_key, refs_read_from
-from hermes_cli.env_inherit import inherit_patterns, never_inherited, warn_once
+from hermes_cli.env_inherit import inherit_patterns, inheritable, warn_once
 from agent.delegation_context import given_with_the_card
 from hermes_cli.profile_env import global_env_snapshot, is_global_env, is_process_home, load_env_file
 
@@ -974,8 +974,8 @@ def _listed_root_env(home: Path, *, elsewhere: bool | None = None) -> dict[str, 
         warn_once(f"{home}: cannot read {root_env} ({type(exc).__name__}); nothing is inherited for its "
                   f"{len(patterns)} secrets.inherit_env name pattern(s)")
         return {}
-    raw = {name: value for name, value in load_env_file(root_env).items()
-           if any(fnmatchcase(name, pattern) for pattern in patterns) and not never_inherited(name, (root, home))}
+    listed = {name: value for name, value in load_env_file(root_env).items() if any(fnmatchcase(name, p) for p in patterns)}
+    raw = {name: listed[name] for name in inheritable(listed, (root, home))}
     if any("${" in value for value in raw.values()):
         resolved = resolve_home_dotenv_layers(root, include_managed=False, process_home=False)[0]
         raw = {name: resolved.get(name, "") for name in raw}

@@ -44,6 +44,7 @@ from typing import Any, Optional
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
 from gateway.run_shutdown import _log_suppressed
 from hermes_cli.profile_env import invalidate_env_file_cache, load_env_file
+from hermes_scope import push_state
 
 logger = logging.getLogger(__name__)
 
@@ -1312,7 +1313,7 @@ class GatewayPlatformReconcileMixin:
 
     def _secondary_platform_states(self, profile_name: str) -> dict:
         from gateway.config import SHARED_LISTENER_MIRROR_PLATFORMS, Platform
-        from gateway.run import _platform_has_bot_credential, _profile_runtime_scope
+        from gateway.run import _platform_has_bot_credential
         cfg = (getattr(self, "_profile_configs", None) or {}).get(profile_name)
         home = (self._served_profile_homes or {}).get(profile_name)
         live = self._profile_adapters.get(profile_name) or {}
@@ -1320,7 +1321,9 @@ class GatewayPlatformReconcileMixin:
         states = {}
         if cfg is None or home is None:
             return states
-        with _profile_runtime_scope(home, hydrate_secrets=False):
+        # Home only: the credential check reads ``c`` and, for WhatsApp, a file under the home. The owner-reach tick
+        # calls this on the loop; a full profile scope there read every plugin manifest's stat per inherited key.
+        with push_state(home=str(home)):
             for p, c in cfg.platforms.items():
                 states[p.value] = (
                     "connected" if p in live else "retrying" if p in queued else "disabled" if not c.enabled

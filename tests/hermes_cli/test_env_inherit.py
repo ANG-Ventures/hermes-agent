@@ -147,6 +147,29 @@ def test_platform_process_and_launch_only_names_are_never_inherited(root, monkey
     assert "root-secret" not in _load(home, monkeypatch).values()
 
 
+def test_plugin_folders_are_walked_once_per_build_and_a_changed_one_is_seen_at_the_next(root, monkeypatch):
+    from hermes_cli import config
+    names = [f"ACME_{i}_KEY" for i in range(20)]
+    (root / ".env").write_text("".join(f"{name}=v\n" for name in names))
+    home = _profile(root, "a", '["ACME_*"]')
+    walked, walk = [], config._platform_manifest_paths
+    monkeypatch.setattr(config, "_platform_manifest_paths", lambda at, *a: walked.append(at) or walk(at, *a))
+
+    assert set(_scope(home).values) == set(names)
+    first = list(walked)
+    _scope(home)
+    assert walked[len(first):] == [root, home]  # nothing changed: one stamp per home, however many names
+
+    manifest = root / "plugins" / "chat" / "plugin.yaml"  # neither its id nor its prefix matches the names
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text("name: chat\nkind: platform\nrequires_env: [ACME_0_KEY]\n")
+    assert set(_scope(home).values) == set(names[1:])
+    manifest.write_text("name: chat\nkind: platform\nrequires_env: [ACME_0_KEY, ACME_1_KEY]\n")  # edited in place
+    assert set(_scope(home).values) == set(names[2:])
+    manifest.unlink()
+    assert set(_scope(home).values) == set(names)
+
+
 def test_the_root_profile_ignores_the_setting(root, monkeypatch):
     (root / "config.yaml").write_text("secrets:\n  inherit_env: [OPENROUTER_API_KEY]\n")
     assert env_loader.inherited_env(root) == {}

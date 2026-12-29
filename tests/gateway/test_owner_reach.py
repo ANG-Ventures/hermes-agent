@@ -742,6 +742,27 @@ async def test_a_profile_whose_first_config_is_broken_is_unknown(tmp_path, monke
         await _drain_background_tasks(runner)
 
 
+@pytest.mark.asyncio
+async def test_a_tick_walks_no_plugin_folder_on_the_loop(tmp_path, monkeypatch):
+    """Each tick built every secondary profile's secret scope, whose ``inherit_env`` check stats each plugin manifest
+    once per inherited name: on a loaded host the loop stood still until its watchdog killed the gateway."""
+    from tests.gateway.test_multiplex_secondary_connect_parallel import _drain_background_tasks, _make_runner, _mkprofile
+    from hermes_cli import config
+    runner, home = _make_runner(tmp_path, monkeypatch)
+    _mkprofile(home, "alpha", config_yaml="secrets:\n  inherit_env: ['POOL_*']\n")
+    (home / ".env").write_text("".join(f"POOL_{i}_KEY=k{i}\n" for i in range(5)))
+    walks, walk = [], config._platform_manifest_paths
+    try:
+        await runner._start_secondary_profile_adapters()
+        runner._profile_adapters.setdefault("alpha", {})
+        monkeypatch.setattr(config, "_platform_manifest_paths", lambda *a, **k: walks.append(a) or walk(*a, **k))
+        for _tick in range(3):
+            assert owner_reach._intake(runner, IDS)[0] == ""
+        assert walks == []
+    finally:
+        await _drain_background_tasks(runner)
+
+
 def test_a_bot_that_only_a_secondary_profile_runs_counts():
     """The shared config enables Discord; the default profile has no token and skips it."""
     skipped = {"discord": "not_configured"}
