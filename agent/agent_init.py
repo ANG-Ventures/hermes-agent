@@ -215,12 +215,12 @@ def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> b
 def _custom_provider_extra_body_for_agent(
     *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
 ) -> Optional[dict[str, Any]]:
+    """The matching entry's ``extra_body``, by provider key (bare ``custom`` names none), base_url, then model."""
     provider_norm = (provider or "").strip().lower()
-    if provider_norm != "custom" and not provider_norm.startswith("custom:"):
-        return None
-    provider_key_filter = provider_norm.partition(":")[2].strip()
+    # A fallback entry carries the bare ``providers.<name>`` key (``refuseless``), not ``custom:<name>``.
+    provider_key_filter = "" if provider_norm == "custom" else provider_norm.removeprefix("custom:").strip()
     target_url = _normalized_custom_base_url(base_url)
-    if not target_url:
+    if not provider_norm or not target_url:
         return None
 
     fallback: Optional[dict[str, Any]] = None
