@@ -1679,21 +1679,21 @@ def _reason_only_cause(row: Mapping[str, Any]) -> Optional[str]:
 
 # Reasons the classifier sets only from the error itself (the exception type or
 # the response body: ProviderStreamParseError, a decode error, Express's "Cannot
-# POST /..."), never from an HTTP status alone. Their label is a class the
-# evidence confirms, so an unclassified row carries it into the detail and the
-# label keeps it (t_ee4cff33, Prism 7e069e2c6566). A reason missing here costs
-# specificity ("unclassified error" in both), never a claim the detail lacks.
+# POST /..."), never from an HTTP status alone. Their label is a class the evidence confirms, so an
+# unclassified row carries it into the detail and the label keeps it (t_ee4cff33, Prism 7e069e2c6566).
+# A reason missing here costs specificity ("unclassified error" in both), never a claim the detail lacks.
 _EVIDENCE_CONFIRMED_REASONS = frozenset({"endpoint_not_found", "stream_parse", "decode_error"})
 
 
 def _confirmed_reason_cause(row: Mapping[str, Any]) -> Optional[str]:
     """The reason's own label when the classifier read it off the error itself
-    (``_EVIDENCE_CONFIRMED_REASONS``); None otherwise."""
+    (``_EVIDENCE_CONFIRMED_REASONS``), ``out of credits`` for a billing 402; None otherwise."""
     reason = row.get("display_reason") or row.get("reason")
+    if row.get("reason") == "billing" and row.get("http_status") == 402:
+        return CREDITS_CAUSE  # vendors word it freely ("Balance too low for this request")
     if getattr(reason, "value", reason) not in _EVIDENCE_CONFIRMED_REASONS:
         return None
     from agent.chat_completion_helpers import _fallback_reason_label
-
     return _fallback_reason_label(reason)
 
 
