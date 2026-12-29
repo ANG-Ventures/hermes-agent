@@ -126,8 +126,8 @@ class TestAliasEndpoint:
     def test_a_blank_own_key_does_not_switch_the_turn_to_key_env(self, tmp_path, aliases, monkeypatch):
         """``api_key`` wins over ``key_env``, so a blank one stops the turn (Prism 7aee40718738)."""
         monkeypatch.setenv("T1B8F_KEY", "sk-own")
-        monkeypatch.setenv("T1B8F_SECONDARY", "sk-secondary")
-        _config(second={**SECOND, "api_key": "${T1B8F_KEY}", "key_env": "T1B8F_SECONDARY"})
+        monkeypatch.setenv("T1B8F_ALT", "sk-secondary")
+        _config(second={**SECOND, "api_key": "${T1B8F_KEY}", "key_env": "T1B8F_ALT"})
         runner = _boot(tmp_path)
         _pick(runner, "second")
         assert _route(runner) == ("adhoc-model", SECOND["base_url"], "sk-own")
