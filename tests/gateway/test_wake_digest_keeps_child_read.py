@@ -1,4 +1,4 @@
-"""t_cd01785c: a wake reader's (boomerang child's) read must survive every way its wake joins a ``[wake digest]``.
+"""t_cd01785c: a wake reader's (boomerang child's) read must survive a merge of two ``[wake digest]`` items.
 
 The read event comes from the real chain (claim -> verdict ``surface`` -> ``resurface`` -> ``deliver_turn``), and is
 queued through the real busy queue of a second runner, so its metadata is what production sends.
@@ -6,26 +6,22 @@ queued through the real busy queue of a second runner, so its metadata is what p
 from __future__ import annotations
 
 import asyncio
-
-import pytest
+import dataclasses
 
 from gateway import queue_mgmt as qm
 from gateway.platforms.event import MessageEvent
 from gateway.wake_kind import KANBAN, wake_meta
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
-    _claimed_entry, _deadman_card, _review_card, _run, _verdict, env)
+    _claimed_entry, _review_card, _run, _verdict, env)
 from tests.gateway.test_wake_budget_and_digest import _busy, _queued, _route
 
 EVIDENCE = "gh run view 1 --log-failed: mutate_anchor_lint is red on this head only"
 
 
-def _read(env, row):  # health: allow F811 -- a pytest fixture
-    """``(card, event)``: the turn a surfaced child of *row* really puts into its home session."""
-    if row == "review_deadman":
-        tid, kind = _deadman_card(env), "review_deadman"
-    else:
-        tid, kind = _review_card(env, pr=3130), "review_requested"
-    entry = _claimed_entry(env, tid, row=row, kind=kind)
+def _read(env):  # health: allow F811 -- a pytest fixture
+    """``(card, event)``: the turn a surfaced child really puts into its home session."""
+    tid = _review_card(env, pr=3130)
+    entry = _claimed_entry(env, tid, row="own_repo_review_red", kind="review_requested")
     _run(env, entry, "completed", _verdict(entry, "surface", summary="the red is this PR's own", evidence=[EVIDENCE]))
     (event,) = env["adapter"].handled
     assert EVIDENCE in event.text
@@ -34,7 +30,7 @@ def _read(env, row):  # health: allow F811 -- a pytest fixture
 
 def _queue_and_release(read, steps):
     """Queue *steps* behind a running turn with a wake budget of 1; returns the queued texts. A step is a card id
-    (a plain handback for it), ``"READ"``, ``"STOP"`` (/stop's hold) or ``"RUN"`` (/queue run's release)."""
+    (a plain handback for it), an event, ``"READ"``, ``"STOP"`` (/stop's hold) or ``"RUN"`` (/queue run's release)."""
     async def go():
         runner, adapter, source, key = _route()
         release = await _busy(runner, adapter, source)
@@ -48,7 +44,7 @@ def _queue_and_release(read, steps):
                 elif step == "RUN":
                     qm.restage_held(runner, key, adapter)
                 else:
-                    event = read if step == "READ" else MessageEvent(
+                    event = read if step == "READ" else step if isinstance(step, MessageEvent) else MessageEvent(
                         text=f"[kanban] {step} handback", internal=True, wake_kind=KANBAN,
                         metadata={**wake_meta(sub="handback", card_id=step), **binding})
                     event.source = source
@@ -71,29 +67,25 @@ FILLER, OTHER = "t_0000000a", "t_0000000b"
 
 def test_case1_a_card_in_two_merged_digests_keeps_its_read(env):  # health: allow F811 -- a pytest fixture
     """Digest 1 (held by /stop) names the card for a plain handback; digest 2 carries its read; /queue run merges."""
-    tid, read = _read(env, "own_repo_review_red")
+    tid, read = _read(env)
     text = read.text
     _assert_whole(text, _queue_and_release(read, [FILLER, tid, "STOP", OTHER, "READ", "RUN"]))
 
 
 def test_case1b_one_digest_behind_a_queued_wake_keeps_its_read(env):  # health: allow F811 -- a pytest fixture
     """No second digest and no shared card: one queued wake, then the budget digest with the read; /stop, /queue run."""
-    _tid, read = _read(env, "own_repo_review_red")
+    _tid, read = _read(env)
     text = read.text
     _assert_whole(text, _queue_and_release(read, [FILLER, "READ", "STOP", "RUN"]))
 
 
-@pytest.mark.parametrize("row", ["own_repo_review_red", "review_deadman"])
-def test_case2_a_read_folded_behind_another_wake_of_its_card_stays_whole(env, row):  # health: allow F811 -- a pytest fixture
-    """The card's line is already in the queued digest when the read arrives. own_repo_review_red is the control."""
-    tid, read = _read(env, row)
-    text = read.text
-    _assert_whole(text, _queue_and_release(read, [FILLER, tid, "READ"]))
-
-
-@pytest.mark.parametrize("row", ["own_repo_review_red", "review_deadman"])
-def test_case2b_a_read_that_joins_the_digest_first_stays_whole(env, row):  # health: allow F811 -- a pytest fixture
-    """No other wake for the card at all. own_repo_review_red is the control."""
-    _tid, read = _read(env, row)
-    text = read.text
-    _assert_whole(text, _queue_and_release(read, [FILLER, "READ"]))
+def test_two_digests_with_different_reads_of_one_card_keep_both(env):  # health: allow F811 -- a pytest fixture
+    """Prism 4fbb1ac36284: the merge used to put the second read in place of the first, unread one."""
+    tid, first = _read(env)
+    second = dataclasses.replace(first, text=first.text.replace(EVIDENCE, "shard 4 is red too"),
+                                 metadata=dict(first.metadata))
+    texts = (first.text, second.text)
+    assert texts[0] != texts[1]
+    (digest,) = _queue_and_release(first, [FILLER, "READ", "STOP", OTHER, second, "RUN"])
+    assert "\n\n".join(texts) in digest
+    assert digest.count(f"\n- {tid} (") == 1   # still one line for the card

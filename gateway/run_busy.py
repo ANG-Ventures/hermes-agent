@@ -86,7 +86,7 @@ def _wake_notice_kind(event: Any) -> str:
     (handback, boomerang, review, ...), the caller name, or the wake kind."""
     if _is_deadman_wake(event):
         # Prism 8759a3217b36 / c31646a50aae: the tier stays visible wherever the page is folded.
-        return "review deadman FAILSAFE" if wake_digest.is_failsafe(event) else "review deadman"
+        return "review deadman FAILSAFE" if _is_failsafe(event) else "review deadman"
     meta = getattr(event, "metadata", None) or {}
     return str(meta.get("wake_sub") or meta.get("wake_name") or getattr(event, "wake_kind", None) or "wake")
 
@@ -165,15 +165,16 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
             out.append(digest)
         if getattr(e, "_wake_digest", None) is not None:   # a second digest: fold its lines in
             for card, line in e._wake_digest["cards"].items():
-                mine = digest._wake_digest["cards"].setdefault(card, {"text": line["text"], "kinds": []})
-                mine["kinds"].extend(line["kinds"])
-                if line.get("full"):   # the child's read, the only full copy
-                    mine.update(text=line["text"], full=line["full"])
+                wake_digest.merge_card_line(digest._wake_digest["cards"], card, line)
             digest._wake_digest["other"].extend(e._wake_digest["other"])
             digest.text = _render_wake_digest(digest._wake_digest)
         else:
             _add_to_wake_digest(digest, e)
     return out
+
+
+def _is_failsafe(event: Any) -> bool:
+    return "FAILSAFE" in (getattr(event, "text", None) or "")
 
 
 def _keeps_full_text(event: Any) -> bool:
@@ -1542,7 +1543,7 @@ class GatewayBusySessionMixin:
                 continue
             kinds = [*(old_meta.get(WAKE_FOLDED_KINDS) or []), _wake_notice_kind(event if _is_deadman_wake(event) else old)]
             both = _is_deadman_wake(event) and _is_deadman_wake(old)
-            if _is_deadman_wake(event) and (not _is_deadman_wake(old) or (wake_digest.is_failsafe(old) and not wake_digest.is_failsafe(event))):
+            if _is_deadman_wake(event) and (not _is_deadman_wake(old) or (_is_failsafe(old) and not _is_failsafe(event))):
                 # Prism 63b1808fb7c3: a tier-1 page never overwrites an unread FAILSAFE either.
                 self._note_deadman_suppressed(session_key, old, event, card, kinds)
                 return True

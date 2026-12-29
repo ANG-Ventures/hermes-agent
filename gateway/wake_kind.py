@@ -85,10 +85,10 @@ def wake_meta(*, sub: Any = None, name: Any = None, card_id: Any = None) -> dict
 def kanban_wake_sub(kinds: Iterable[Any] = (), triggers: Iterable[Any] = ()) -> str:
     """Sub-kind of a kanban wake from the board event kinds / owner-wake triggers it carries."""
     seen = {str(k) for k in (*kinds, *triggers) if k}
-    if any(k.startswith("boomerang") for k in seen):   # first: a deadman row's child read is a read, not a page
-        return "boomerang"
     if "review_deadman" in seen:
         return "deadman"
+    if any(k.startswith("boomerang") for k in seen):
+        return "boomerang"
     if "review_requested" in seen:
         return "review"
     if seen & {"blocked", "needs_input"}:
