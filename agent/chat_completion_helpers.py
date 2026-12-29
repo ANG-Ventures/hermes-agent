@@ -5616,7 +5616,7 @@ class _StreamingCall(StreamingWaitMonitor):
                     confab_notice_acc["value"] = _notice
             model_name, response_id, upstream_provider = self._chunk_identity(
                 _diag, chunk, model_name, response_id, upstream_provider)
-            _late_receipt = duet_receipt.from_chunk(chunk, self._attempt_duet_headers)
+            _late_receipt = duet_receipt.from_chunk(chunk, self._attempt_duet_headers, self._attempt_pool_headers)
             if _late_receipt:   # t_21b1116c: the head left before the answer's message and spend were known
                 self._attempt_duet_headers = _late_receipt
                 response_id = "chatcmpl-" + _late_receipt.get(duet_receipt.MESSAGE, "")   # its id when not streamed
