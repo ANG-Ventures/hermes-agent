@@ -113,9 +113,9 @@ def _file_stamp(path: Path | str, name: str) -> str:
 
 def _tree_stamp(tree: Path) -> list[str]:
     """Every file the copy of *tree* holds. Wider than ``tree_fingerprint``: a copy outlives the process that made
-    it, so a changed data file has to name another copy too."""
+    it, so a changed data file has to name another copy too. Linked folders are followed, as ``copytree`` does."""
     stamp = []
-    for root, dirs, files in os.walk(tree):
+    for root, dirs, files in os.walk(tree, followlinks=True):
         ignored = snapshot_ignore(root, dirs + files)
         dirs[:] = sorted(d for d in dirs if d not in ignored)
         rel = os.path.relpath(root, tree)
@@ -151,6 +151,7 @@ def _root(folder: Path | None, version: str = "") -> Path:
             return root
         _reclaim(parent)
         staged = Path(tempfile.mkdtemp(prefix=_STAGED_PREFIX, dir=parent))
+        fd = None
         try:
             fd = _hold_file(staged / OWNER_LOCK, create=True)
             (staged / "trees").mkdir()
@@ -161,9 +162,9 @@ def _root(folder: Path | None, version: str = "") -> Path:
             if _publish(staged, root) and fd is not None:
                 _held[root] = fd  # the lock belongs to the file, which the rename moved along
                 return root
-            if fd is not None:
-                os.close(fd)
         finally:
+            if fd is not None and _held.get(root) != fd:
+                os.close(fd)
             shutil.rmtree(staged, ignore_errors=True)
     raise OSError(f"could not hold {root}")
 

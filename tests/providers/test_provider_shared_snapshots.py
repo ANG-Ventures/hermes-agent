@@ -98,6 +98,37 @@ def test_an_update_goes_to_a_new_copy_and_a_running_process_stays_on_the_old_one
     assert _finish(running) == "v1 v1"
 
 
+def test_an_edit_behind_a_linked_folder_goes_to_a_new_copy(home):
+    extras = home / "extras"
+    extras.mkdir()
+    (extras / "feature.py").write_text("VALUE = 1\n")
+    (home / "plugins" / "model-providers" / "demo" / "extras").symlink_to(extras, target_is_directory=True)
+    old = _copy(home)
+    (extras / "feature.py").write_text("VALUE = 22\n")
+
+    new = _copy(home)
+
+    assert (old / "extras" / "feature.py").read_text() == "VALUE = 1\n"
+    assert (new / "extras" / "feature.py").read_text() == "VALUE = 22\n"
+
+
+def test_a_root_that_could_not_be_made_leaves_no_open_lock_file(home, monkeypatch):
+    opened = []
+    real = shared_snapshots._hold_file
+    monkeypatch.setattr(shared_snapshots, "_hold_file", lambda *a, **kw: opened.append(real(*a, **kw)) or opened[-1])
+
+    def fail(*_args):
+        raise OSError("disk full")
+    monkeypatch.setattr(shared_snapshots, "copy_siblings", fail)
+
+    assert _copy(home) is None
+    fds = [fd for fd in opened if fd is not None]
+    assert fds
+    for fd in fds:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
+
 def _copy(home: Path) -> Path | None:
     return shared_snapshots.shared_snapshot(home / "plugins" / "model-providers" / "demo")
 
