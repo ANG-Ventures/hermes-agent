@@ -44,6 +44,8 @@ _SNAPSHOT = re.compile(r"\S*hermes-check-tree-[^/\\\s]+[/\\]tree[/\\]?")
 # ``:27:5`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits inside a name, a
 # rule id or an address (``test_case2.py``, ``E402``, ``10.0.0.5:8080``) say which finding it is and stay.
 _POSITION = re.compile(r"(?<!\d):\d+(?::\d+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")
+# ruff's closing lines: "1 error" against "2 errors", and one that only appears when something is fixable.
+_RUFF_SUMMARY = re.compile(r"Found \d+ errors?\b|\[\*\] \d+ fixable\b|No fixes available \(")
 _NEW_ENOUGH = "import sys; raise SystemExit(sys.version_info < (3, 11))"
 
 
@@ -127,7 +129,8 @@ def failures(report):
 
 def _comparable(lines):
     """Finding lines without what moves when nothing about them changed: the snapshot's path, positions and counts."""
-    return collections.Counter(_POSITION.sub("N", _SNAPSHOT.sub("", line)).strip() for line in lines if line.strip())
+    return collections.Counter(_POSITION.sub("N", _SNAPSHOT.sub("", line)).strip() for line in lines
+                               if line.strip() and not _RUFF_SUMMARY.match(line))
 
 
 def added(head, base):
@@ -142,7 +145,8 @@ def checker(top, sha, tmp):
     os.mkdir(tree)
     # uv installs there, and a worker's push from execute_code has a PATH without it: no ruff, so nothing was judged.
     path = os.pathsep.join([os.environ.get("PATH", os.defpath), os.path.expanduser("~/.local/bin")])
-    env = dict(clean_env(), GIT_DIR=git(top, "rev-parse", "--absolute-git-dir"), PATH=path)
+    # concise: one line per finding. ruff's default also prints the source beside it, which an unrelated edit changes.
+    env = dict(clean_env(), GIT_DIR=git(top, "rev-parse", "--absolute-git-dir"), PATH=path, RUFF_OUTPUT_FORMAT="concise")
     # scripts/check and what it imports; the tree it judges is a snapshot it makes itself.
     subprocess.run(["git", "--work-tree=" + tree, "checkout", sha, "--", "scripts", "hermes_agent"], cwd=tree,
                    env=dict(env, GIT_INDEX_FILE=os.path.join(tmp, "index")), stdin=subprocess.DEVNULL,

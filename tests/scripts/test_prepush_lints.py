@@ -92,6 +92,17 @@ def test_only_positions_and_counts_are_ignored_against_the_merge_base(head, base
     assert mod.added({"guard": [head]}, {"guard": [base]}) == (["guard"] if new else [])
 
 
+def test_an_inherited_ruff_finding_does_not_refuse_when_the_push_changes_the_line_beside_it(repo):
+    """The pushed commit's run reads the changed files, the merge-base's the whole tree: one error against two."""
+    bad = "X = 1\nopen('x')\n"
+    _commit(repo, {"one.py": bad, "two.py": bad})
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    done = _push(repo, _commit(repo, {"one.py": bad.replace("1", "2")}))
+    assert done.returncode == 0 and "red before this push too" in done.stderr and "ruff" in done.stderr, done.stderr
+    done = _push(repo, _commit(repo, {"three.py": bad}))
+    assert done.returncode == 1 and "three.py:2" in done.stderr, done.stderr
+
+
 def test_a_push_nothing_can_judge_goes_on(repo):
     sha = _commit(repo, {"hermes_cli/kanban_new.py": _KEY})
     assert _push(repo, sha, target="refs/heads/main").returncode == 0
