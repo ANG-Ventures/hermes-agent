@@ -201,6 +201,34 @@ def test_linear_rebuild(home, monkeypatch):
             assert rows(a)[1:] == [("waiver", "local", "waived", "machine", None)]
 
 
+@pytest.mark.parametrize("session", [None, "20260926_070000_other", "20260926_070000_operator"])
+def test_operator_sendback_single_override(tmp_path, monkeypatch, session):
+    from hermes_cli import kanban as cli
+    from tests.hermes_cli.test_kanban_review_sendback import _kinds
+
+    rec.isolate(tmp_path, monkeypatch)
+    for key in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_SESSION_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HERMES_PROFILE", "apollo")
+    monkeypatch.setattr(ident, "_runs_under_operator_gateway", lambda name: True)
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="parked review", assignee="builder", session_id=session)
+        assert kb.claim_task(conn, tid)
+        assert kb.request_review(conn, tid, summary="ready", reviewer="human", force=True)
+        assert kb.get_task(conn, tid).session_id == session
+        monkeypatch.setenv("HERMES_SESSION_ID", "20260926_070000_operator")
+        out = cli.run_slash(f'request-changes {tid} "merge main" --operator "apollo: probe"')
+        assert "Requested changes" in out, out
+        events = _kinds(conn, tid)
+        kinds = [kind for kind, _, _ in events]
+        assert kinds[kinds.index("review_requested") + 1:] == [
+            "claimed", "changes_requested", "operator_override", "commented",
+        ]
+        assert kinds.count("operator_override") == 1
+        assert events[-2][1]["coverage_waived"] and events[-2][2] == events[-1][2]
+
+
 def test_human_sendback_failure(home, conn, monkeypatch):
     import shlex
     from tests.hermes_cli.test_kanban_human_review_sendback import SESSION, _claim, _coverage_json, cli

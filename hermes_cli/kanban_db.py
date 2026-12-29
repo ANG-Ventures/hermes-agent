@@ -5376,10 +5376,17 @@ def record_foreign_action(
     # here leaves no takeover/operator_override line in the journal.
     _validate_foreign_action_comments(conn, actor, action, prev_home, task_id)
     if actor.operator:
-        last = conn.execute(
-            "SELECT kind, payload FROM task_events WHERE task_id = ? "
-            "ORDER BY id DESC LIMIT 1", (task_id,),
-        ).fetchone()
+        recent = conn.execute(
+            "SELECT kind, payload, run_id FROM task_events WHERE task_id = ? "
+            "ORDER BY id DESC LIMIT 2", (task_id,),
+        ).fetchall()
+        last = recent[0] if recent else None
+        # A human send-back now commits its mirror after the override. Look
+        # past just that comment, never across runs or unrelated mutations.
+        if (action == "request-changes" and len(recent) == 2
+                and last["kind"] == "commented" and last["run_id"] is not None
+                and last["run_id"] == recent[1]["run_id"]):
+            last = recent[1]
         if last is not None and last["kind"] == "operator_override":
             try:
                 prev = json.loads(last["payload"] or "{}")
