@@ -474,6 +474,7 @@ class EngineHost:
     _local: Callable[[], "ContextEngine"] | None
     _remote: StockOperations | None
     _other_computers: Callable[..., dict[str, Any] | None] | None = None
+    _recall_filter: Callable[[], Callable[[str], bool] | None] | None = None
 
     def owner(self) -> ContextOwner:
         """Return the agent this engine serves now."""
@@ -495,6 +496,14 @@ class EngineHost:
         gives the first so many rows of the same search there. Returns None when the answer stands as it is: the
         profile does not search other computers, or the engine is isolated."""
         return self._other_computers(answer, own_last, own_rows) if self._other_computers is not None else None
+
+    def recall_filter(self) -> Callable[[str], bool] | None:
+        """Say which sessions the person the agent is answering may recall, by session id, or None for all of them
+        (``group_sessions.recall_scope``, as ``session_search`` applies it). Ask on every search, on the turn's thread:
+        the answer is for the current turn. Raises `RuntimeError` in an isolated engine, which cannot ask."""
+        if self._remote is not None:
+            raise RuntimeError("An isolated engine cannot read the recall scope")
+        return self._recall_filter() if self._recall_filter is not None else None
 
 logger = logging.getLogger(__name__)
 

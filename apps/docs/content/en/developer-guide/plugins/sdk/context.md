@@ -118,6 +118,14 @@ Add what the fleet's central copy holds to an `lcm_grep` answer about this compu
 EngineHost.with_other_computers(answer: dict[str, Any], own_last: Callable[[str], float | None], own_rows: Callable[[int], list[dict[str, Any]]]) -> dict[str, Any] | None
 ```
 
+### EngineHost.recall_filter [#engine-host-recall-filter]
+
+Say which sessions the person the agent is answering may recall, by session id, or None for all of them (`group_sessions.recall_scope`, as `session_search` applies it). Ask on every search, on the turn's thread: the answer is for the current turn. Raises `RuntimeError` in an isolated engine, which cannot ask.
+
+```python
+EngineHost.recall_filter() -> Callable[[str], bool] | None
+```
+
 ## MessageView [#message-view]
 
 A read-only copy of one message.

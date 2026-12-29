@@ -159,7 +159,7 @@ from .tokens import (
     count_stored_messages_tokens,
     count_tokens,
 )
-from . import tools as lcm_tools
+from . import recall_scope, tools as lcm_tools
 
 logger = logging.getLogger(__name__)
 
@@ -5170,7 +5170,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         if handler:
             # Rows stored before ingest redaction covered a key shape still hold it raw; mask every tool
             # result on the way out (read path only, stored rows untouched). t_d3fd03ac.
-            result = _redact_lcm_tool_result(handler(args, engine=self))
+            result = _redact_lcm_tool_result(handler(args, engine=recall_scope.recall_reader(self)))
             if name == "lcm_grep" and window_chars > 0:
                 result = _cap_lcm_grep_result(result, int(getattr(self._config, "grep_agent_result_chars", 0) or 0))
             return result
@@ -7754,7 +7754,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     "scope_bias": scope_bias,
                     "include": "all",
                 },
-                engine=self,
+                engine=recall_scope.recall_reader(self),
                 provider_override=provider_override,
             )
             payload = json.loads(raw)

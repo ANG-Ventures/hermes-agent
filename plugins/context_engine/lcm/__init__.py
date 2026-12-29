@@ -174,10 +174,13 @@ def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
     if mode == "off" or not context_engine_enabled:
         return {"context": recall_policy}
     try:
+        from .recall_scope import recall_reader
+
         question = str(payload.get("user_message") or "").strip()
         if not question:
             return {"context": recall_policy}
         question_date = _hook_question_date(payload)
+        active_engine = recall_reader(active_engine)  # the refs below are read from its store, not only searched
 
         if mode == "requirements_v1":
             from .answer_contract import compile_answer_contract
