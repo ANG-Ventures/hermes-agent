@@ -681,15 +681,11 @@ def touch_session_activity(
     if not session_id:
         return
     when = float(ts if ts is not None else time.time())
+    # A lone surrogate cannot be bound, and in the shared statement it would refuse every session's stamp.
+    label = bound_activity_description(description).encode("utf-8", "replace").decode("utf-8")
     stamps = activity_stamps(holder)
-    stamps.put(session_id, ActivityStamp(
-        when, bound_activity_description(description), normalize_activity_provenance(provenance).value))
-    while stamps.claim():
-        try:
-            holder._execute_write(stamps.write, patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
-            stamps.settle()
-        finally:
-            stamps.release()
+    stamps.put(session_id, ActivityStamp(when, label, normalize_activity_provenance(provenance).value))
+    stamps.write_waiting(holder)
 
 
 def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
@@ -705,19 +701,21 @@ def clear_session_activity_labels(holder: StoreHolder, session_id: str) -> None:
     """
     if not session_id:
         return
-    unwritten = activity_stamps(holder).discard(session_id)  # its write may commit after the read below
-    try:
-        row = holder._read_one(
-            "SELECT last_activity_description, last_activity_provenance FROM sessions WHERE id = ?",
-            (session_id,),
-        )
-    except sqlite3.Error:
-        row = None
-    if not unwritten and row is not None and not row[0] and (not row[1] or row[1] == ActivityProvenance.UNKNOWN.value):
-        return
+    unwritten_at = activity_stamps(holder).blank(session_id, ActivityProvenance.UNKNOWN.value)
+    if unwritten_at is None:  # a waiting stamp may commit its labels after any read, so it always needs the write
+        try:
+            row = holder._read_one(
+                "SELECT last_activity_description, last_activity_provenance FROM sessions WHERE id = ?",
+                (session_id,),
+            )
+        except sqlite3.Error:
+            row = None
+        if row is not None and not row[0] and (not row[1] or row[1] == ActivityProvenance.UNKNOWN.value):
+            return
     holder._write_sql(
-        "UPDATE sessions SET last_activity_description = ?, last_activity_provenance = ? WHERE id = ?",
-        ("", ActivityProvenance.UNKNOWN.value, session_id), patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
+        "UPDATE sessions SET last_activity_description = ?, last_activity_provenance = ?, "
+        "last_activity_at = COALESCE(MAX(last_activity_at, ?), last_activity_at, ?) WHERE id = ?",
+        ("", ActivityProvenance.UNKNOWN.value, unwritten_at, unwritten_at, session_id), patience_s=holder._ACTIVITY_WRITE_PATIENCE_S,
     )
 
 

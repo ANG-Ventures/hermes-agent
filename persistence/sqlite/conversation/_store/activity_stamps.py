@@ -6,7 +6,7 @@ and one thread at a time writes every waiting stamp in a single statement."""
 
 import sqlite3
 import threading
-from typing import NamedTuple
+from typing import NamedTuple, Optional
 
 from persistence.sqlite._holder import StoreHolder
 
@@ -32,10 +32,24 @@ class ActivityStamps:
             if waiting is None or waiting.at < stamp.at:
                 self._waiting[session_id] = stamp
 
-    def discard(self, session_id: str) -> bool:
-        """Forget *session_id*'s stamp; True when there was one, which a write in progress may still commit."""
+    def blank(self, session_id: str, unlabelled: str) -> Optional[float]:
+        """Empty the labels of *session_id*'s waiting stamp and return its time, None when there is none. The
+        stamp stays: a write in progress may still commit the old labels, and the next one then clears them."""
         with self._lock:
-            return self._waiting.pop(session_id, None) is not None
+            waiting = self._waiting.get(session_id)
+            if waiting is None:
+                return None
+            self._waiting[session_id] = ActivityStamp(waiting.at, "", unlabelled)
+            return waiting.at
+
+    def write_waiting(self, holder: StoreHolder) -> None:
+        """Write what waits, unless another thread already does."""
+        while self.claim():
+            try:
+                holder._execute_write(self.write, patience_s=holder._ACTIVITY_WRITE_PATIENCE_S)
+                self.settle()
+            finally:
+                self.release()
 
     def claim(self) -> bool:
         """True when stamps wait and the caller is now their one writer (it must ``release()``). False leaves them
@@ -46,8 +60,9 @@ class ActivityStamps:
         self._writer.release()
 
     def write(self, conn: sqlite3.Connection) -> None:
-        """Write every waiting stamp, never moving ``last_activity_at`` backwards. One statement: each step of a
-        statement hands the GIL over, which under load costs far more than the update."""
+        """Write every waiting stamp, never moving ``last_activity_at`` backwards (an equal time still writes: it
+        is a blanked stamp). One statement: each step of a statement hands the GIL over, which under load costs
+        far more than the update."""
         with self._lock:
             self._writing = dict(self._waiting)
         if not self._writing:
@@ -56,7 +71,7 @@ class ActivityStamps:
             f"WITH stamp(id, at, description, provenance) AS (VALUES {', '.join(['(?, ?, ?, ?)'] * len(self._writing))}) "
             "UPDATE sessions SET last_activity_at = stamp.at, last_activity_description = stamp.description, "
             "last_activity_provenance = stamp.provenance FROM stamp "
-            "WHERE sessions.id = stamp.id AND (last_activity_at IS NULL OR last_activity_at < stamp.at)",
+            "WHERE sessions.id = stamp.id AND (last_activity_at IS NULL OR last_activity_at <= stamp.at)",
             [value for session_id, stamp in self._writing.items() for value in (session_id, *stamp)])
 
     def settle(self) -> None:

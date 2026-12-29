@@ -59,18 +59,30 @@ def test_a_refused_stamp_lands_with_the_next_one(db, monkeypatch):
     assert _labels(db)[:2] == ["refused", "next"]
 
 
-def test_a_turn_end_clears_a_stamp_still_waiting_to_be_written(db, monkeypatch):
+def test_a_turn_end_clears_a_waiting_stamp_and_keeps_its_time(db, monkeypatch):
     monkeypatch.setattr(db, "_ACTIVITY_WRITE_PATIENCE_S", 0.05)
+    at = time.time() + 10
+    touch_session_activity(db, SESSIONS[0], at - 5, description="older")
     with db._lock, pytest.raises(WriterMutexTimeout):
-        touch_session_activity(db, SESSIONS[0], time.time() + 10, description="executing tool")
+        touch_session_activity(db, SESSIONS[0], at, description="executing tool")
     clear_session_activity_labels(db, SESSIONS[0])
+    assert get_session(db, SESSIONS[0])["last_activity_at"] == at
+    touch_session_activity(db, SESSIONS[1], at, description="next")
+    assert _labels(db)[:2] == ["", "next"]
+
+
+def test_a_label_sqlite_cannot_store_does_not_refuse_other_stamps(db):
+    touch_session_activity(db, SESSIONS[0], time.time() + 10, description="bad \ud83d")
     touch_session_activity(db, SESSIONS[1], time.time() + 10, description="next")
-    assert not _labels(db)[0]
+    assert _labels(db)[:2] == ["bad ?", "next"]
 
 
-def test_a_turn_end_clears_a_stamp_whose_write_is_under_way(db, monkeypatch):
-    """The labels still read empty while the stamp's write is open: the clear must not skip itself on that read."""
+@pytest.mark.parametrize("clear_is_refused", [False, True])
+def test_a_turn_end_clears_a_stamp_whose_write_is_under_way(db, monkeypatch, clear_is_refused):
+    """The labels still read empty while the stamp's write is open: the clear must not skip itself on that read,
+    and when its own write is refused the stamp's writer clears them."""
     monkeypatch.setattr(db, "_ACTIVITY_WRITE_PATIENCE_S", 30.0)
+    at = time.time() + 10
     stamped, finish = threading.Event(), threading.Event()
     execute_write = db._execute_write
 
@@ -82,14 +94,21 @@ def test_a_turn_end_clears_a_stamp_whose_write_is_under_way(db, monkeypatch):
         return execute_write(held if fn.__name__ == "write" else fn, **kw)
 
     monkeypatch.setattr(db, "_execute_write", slow)
-    writer = threading.Thread(target=touch_session_activity, args=(db, SESSIONS[0], time.time() + 10),
+    writer = threading.Thread(target=touch_session_activity, args=(db, SESSIONS[0], at),
                               kwargs={"description": "executing tool"})
     writer.start()
     assert stamped.wait(10)
-    clear = threading.Thread(target=clear_session_activity_labels, args=(db, SESSIONS[0]))
-    clear.start()
-    wait_until(lambda: SESSIONS[0] not in db._activity_stamps._waiting, timeout=5)
-    finish.set()
+    if clear_is_refused:
+        monkeypatch.setattr(db, "_ACTIVITY_WRITE_PATIENCE_S", 0.05)
+        with pytest.raises(WriterMutexTimeout):
+            clear_session_activity_labels(db, SESSIONS[0])
+        finish.set()
+    else:
+        clear = threading.Thread(target=clear_session_activity_labels, args=(db, SESSIONS[0]))
+        clear.start()
+        wait_until(lambda: not db._activity_stamps._waiting[SESSIONS[0]].description, timeout=5)
+        finish.set()
+        clear.join(10)
     writer.join(10)
-    clear.join(10)
-    assert not _labels(db)[0]
+    row = get_session(db, SESSIONS[0])
+    assert (row["last_activity_description"], row["last_activity_at"]) == ("", at)
