@@ -45,6 +45,7 @@ def test_b32437862a55(board, capsys, old, new):
     conn, modes = board
     text = 'keep this.\n' + (f'host: {old}\n' if old else '') + 'other prose'
     tid = card(conn, text)
+    text = kb.get_task(conn, tid).body
     if new:
         attrs.set_attr(conn, tid, 'host', new, source='reroute')
     else:

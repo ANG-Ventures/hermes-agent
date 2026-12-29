@@ -148,7 +148,34 @@ def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Att
 
 
 def requirements(conn: sqlite3.Connection, task_id: str) -> Requirements:
-    rows = read_attrs(conn, task_id, "requires", "host", "reach")
+    return from_attrs(read_attrs(conn, task_id, "requires", "host", "reach"))
+
+
+def batch_requirements(conn, ids):
+    grouped = {tid: [] for tid in ids}
+    if not grouped:
+        return {}
+    marks = ','.join('?' * len(grouped))
+    for tid, *values in conn.execute(
+        "SELECT task_id,name,value,strength,source,reason,set_by,set_at FROM task_attrs "
+        f"WHERE task_id IN ({marks}) AND removed_at IS NULL AND name IN ('requires','host','reach') "
+        "ORDER BY id", tuple(grouped)
+    ):
+        grouped[tid].append(Attr(*values))
+    return {tid: from_attrs(rows) for tid, rows in grouped.items()}
+
+
+def placement_lines(req: Requirements) -> str:
+    lines = [f"host: {req.host}"] if req.host else []
+    words = req.hard + (("none",) if req.none_declared else ())
+    if words:
+        lines.append("requires: " + ", ".join(words))
+    if req.reach:
+        lines.append("reach: " + ", ".join(req.reach))
+    return "\n".join(lines)
+
+
+def from_attrs(rows) -> Requirements:
     need = [a for a in rows if a.name == "requires" and a.value != "none"]
     hosts = [a.value for a in rows if a.name == "host" and a.source != "body"] or [
         a.value for a in rows if a.name == "host"]
@@ -219,6 +246,6 @@ def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str]) -> No
             if actual != wanted:
                 replace_body(conn, task_id, wanted)
     except Exception as exc:
-        if mode == "on" or not conn.in_transaction:  # SQLite may have aborted the outer write
+        if mode == "on" or record_switch.mode("placement") == "on" or not conn.in_transaction:  # SQLite may have aborted the outer write
             raise
         records.failed("attrs", exc)

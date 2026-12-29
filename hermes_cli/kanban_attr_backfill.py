@@ -24,14 +24,76 @@ def reconcile(conn, *, apply=False, undo=False):
     return len(cards), changed
 
 
+def _rewrite(body, wanted):
+    from hermes_cli import kanban_host_capabilities as caps, kanban_worker_pool as pool
+
+    # A pin may follow a sentence on the same line. Keep that sentence,
+    # including punctuation, and never eat the newline of surrounding prose.
+    kept = []
+    for line in body.splitlines(keepends=True):
+        if caps.REQUIRES_RE.match(line) or pool.REACH_LINE_RE.match(line):
+            continue
+        pin = pool.PIN_LINE_RE.search(line)
+        if pin:
+            start = line.lower().rindex("host:", 0, pin.end())
+            if line[:start].strip():
+                kept.append(line[:start] + line[pin.end():])
+            continue
+        kept.append(line)
+    declarations = attrs.placement_lines(wanted)
+    return (declarations + "\n" if declarations else "") + "".join(kept)
+
+
+def _differences(conn):
+    cards = conn.execute("SELECT id, body FROM tasks WHERE status NOT IN ('done','archived')").fetchall()
+    batch = attrs.batch_requirements(conn, (tid for tid, _ in cards))
+    for tid, body in cards:
+        if attrs.from_attrs(attrs.board_attrs(body)) != batch[tid]:
+            yield tid, body, batch[tid]
+
+
+def _to_body(paths, apply):
+    remaining = 0
+    for path in paths:
+        with closing(kb.connect(path) if apply else kb.connect_readonly(path)) as conn:
+            with kb.write_txn(conn) if apply else conn:
+                if not apply:
+                    conn.execute("BEGIN")
+                changes = list(_differences(conn))
+                for tid, body, wanted in changes:
+                    print(path, tid)
+                    if not apply:
+                        continue
+                    new = _rewrite(body or "", wanted)
+                    # Legacy declarations cannot encode arbitrary soft words. Never
+                    # promote them to hard, or claim rollback succeeded if lossy.
+                    if attrs.from_attrs(attrs.board_attrs(new)) != wanted:
+                        print(tid, "not representable; keep dispatch paused")
+                        continue
+                    conn.execute("UPDATE tasks SET body=? WHERE id=? AND body IS ? "
+                                 "AND status NOT IN ('done','archived')", (new, tid, body))
+                remaining += len(list(_differences(conn))) if apply else len(changes)
+    print(f"different={remaining}")
+    return remaining
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--db", type=Path, default=kb.kanban_db_path(),
+    parser.add_argument("--db", type=Path,
                         help="Board file only. Set HERMES_KANBAN_HOME to its owner's root for fleet and records.attrs.")
     group = parser.add_mutually_exclusive_group()
     for action in ("apply", "undo", "check"):
         group.add_argument("--" + action, action="store_true")
+    parser.add_argument("--to-body", action="store_true", help="Restore placement lines on all live boards or --db")
     args = parser.parse_args(argv)
+    if args.to_body:
+        if args.undo or (args.apply and record_switch.mode("attrs") == "off"):
+            parser.error("restore bodies before disabling attributes; --undo is a separate operation")
+        paths = [args.db] if args.db else [Path(b["db_path"]) for b in kb.list_boards(include_archived=False)]
+        if not paths or not all(p.is_file() for p in paths):
+            parser.error("expected existing boards")
+        return int(bool(_to_body(paths, args.apply)) and (args.apply or args.check))
+    args.db = args.db or kb.kanban_db_path()
     writing = args.apply or args.undo
     if writing and not args.db.is_file():
         parser.error("expected an existing board")

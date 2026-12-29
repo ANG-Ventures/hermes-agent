@@ -26,7 +26,7 @@ from typing import Iterable
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
-from hermes_cli import kanban_board_ref as _refs
+from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, record_switch
 from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
@@ -5240,6 +5240,37 @@ def _tick_routes(result, ready_rows, row_route: dict, row_rules: dict, planned: 
         result.routes.append(entry)
 
 
+class _PlacementRow(dict):
+    """Routing-only view for remaining line-based helpers. Never pass it to ReadyTurns or a writer."""
+    def __init__(self, row, requirements):
+        super().__init__(row)
+        self.requirements = requirements
+        self["body"] = _attrs.placement_lines(requirements)
+
+
+def _placement_inputs(conn, rows):
+    mode = record_switch.mode("placement")
+    if mode == "off":
+        return mode, {}, {}
+    try:
+        batch = _attrs.batch_requirements(conn, (r["id"] for r in rows))
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        _kb._log.warning("kanban placement: attrs_unreadable (%s)", type(exc).__name__)
+        return mode, {}, {r["id"]: ("wait", "attrs_unreadable") for r in rows}
+    return mode, batch, {}
+
+
+def _placement_diff(conn, tid, body, rows):
+    if body == rows:
+        return
+    pair = json.dumps([body, rows], separators=(",", ":"))
+    with _kb.write_txn(conn):
+        if not conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='placement_diff' "
+                            "AND json_extract(payload,'$.pair')=? LIMIT 1", (tid, pair)).fetchone():
+            _kb._append_event(conn, tid, "placement_diff", {"pair": pair})
+            _kb._log.warning("kanban placement_diff %s %s", tid, pair)
+
+
 def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
     """``(limits, skills, targets)`` of a portable row (``kanban_host_limits.card_limits``)."""
     try:
@@ -5248,6 +5279,19 @@ def _host_limits(row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         _skills = []
     _skills = tuple(s for s in _skills if isinstance(s, str))
     _targets = _manifest_targets(_skills, assignee) if _skills else {}
+    req = getattr(row, "requirements", None)
+    if req is not None:
+        from hermes_cli import kanban_worker_pool as pool
+        limits = []
+        reach = pool.reach_allowed_hosts(body=None, skills=_skills, pool=plan.config, targets=_targets,
+                                         requirements=req)
+        if reach is not None:
+            limits.append(_khl.Limit(tuple(reach), _khl._no_route(row["body"], _targets, plan.config)))
+        if cap_only:
+            limits.append(_khl.Limit(tuple(cap_only), _khl._no_capability(row["body"], _skills, caps)))
+        if wt_port is not None:
+            limits.append(_khl.Limit(tuple(wt_port[2]), lambda host: "no mirror of the card's worktree repo"))
+        return limits, _skills, _targets
     return _khl.card_limits(row["body"], _skills, _targets, plan, caps, cap_only, wt_port,
                             prose=_prose_on(plan, caps)), _skills, _targets
 
@@ -5263,7 +5307,7 @@ def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         _job = _kh_job.job_for_row(conn, row, affinity_targets=_targets)
     _only = _khl.allowed(_limits)
     # The card's prose is soft: never applied to a card with a ``host:`` line (the pin decides).
-    if _kwp_take.card_pin(row["body"]) is None:
+    if not isinstance(row, _PlacementRow) and _kwp_take.card_pin(row["body"]) is None:
         _narrowed = _khl.preferred(_only, _khl.preferences(row["body"], _skills, _targets, plan, caps,
                                                            prose=_prose_on(plan, caps)))
         if _narrowed:
@@ -5709,9 +5753,11 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # An attached skill needs a capability the Studio serves (identity-only docker included): its
         # `host: studio` pin is justified, in this check and in portable() alike (Prism f5bbe97bc028).
         studio_reasons = None
+    req = getattr(row, "requirements", None)
     pin, ignored, pin_dropped = _kwp.effective_pin(row["body"], plan.config.hosts or (),
-                                                   getattr(plan.config, "pin_aliases", None), studio_reasons)
-    if pin_dropped:
+                                                   getattr(plan.config, "pin_aliases", None), studio_reasons,
+                                                   requirements=req)
+    if pin_dropped and req is None:
         _kwp.note_dropped_studio_pin(row["id"])
         from hermes_cli.kanban_studio_pin import note_drop
         try:
@@ -5757,7 +5803,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         verdict = _khc.evaluate(
             row["body"], skills, caps,
             pin_host=cap_pin if cap_pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO) else None,
-            any_pin=cap_pin == _kwp.PIN_ANY)
+            any_pin=cap_pin == _kwp.PIN_ANY, requirements=req)
         if studio_on:
             # Rule 4 (t_9965b8d5): a studio-state SNIFFED from body words (kanban.db, ~/.hermes/state/) no longer
             # establishes a Studio placement; an explicit `requires: studio-state` line or a skill does.
@@ -5783,7 +5829,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         requires=verdict.for_portable() if verdict is not None else None,
         body_signals=legacy_body,
         worktree_hosts=wt_hosts, studio_reasons=studio_reasons, prose_advisory=prose_on,
-        access_served=_served_ssh_root(caps),
+        access_served=_served_ssh_root(caps), requirements=req,
     )
     # Only content the remote cannot reproduce binds (t_e7c03f48): a clean, pushed checkout plus logs/patches does
     # not. ``lf_detail`` names the first binding path for the reason; a placed run starts fresh on the pool host
@@ -5945,7 +5991,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # named, never spills. ``portable()`` only reaches these rules when
         # no explicit pin decided the route.
         hit = _kwp.studio_affinity(row["body"], skills, plan.config, manifest=manifest,
-                                   prose_advisory=prose_on)
+                                   prose_advisory=prose_on, requirements=req)
         if affinity_out is not None:
             affinity_out[row["id"]] = {"host": _kwp.STUDIO_HOST, "rule": rule,
                                        "matched_by": hit[1] if hit else rule}
@@ -6395,6 +6441,45 @@ def _caps_into_result(result, caps, caps_out: dict) -> None:
         result.placement_caps.setdefault(tid, {})["body_ignored"] = f"requires_body_ignored:{req.cap}"
 
 
+def _unplanned_routes(conn, ready_rows, unknown):
+    from hermes_cli import kanban_worker_pool as _kwp
+    row_route = {}
+    _known = None
+    _aliases = None
+    for r in ready_rows:
+        if _kwp.card_pin(r["body"]) is None:
+            continue
+        if _known is None:
+            _known = _kwp.known_host_ids(_kb.kanban_home() / "fleet")
+            _aliases = _kwp.pin_aliases(_kb.kanban_home() / "fleet")
+        _pin, _ignored = _kwp.resolve_pin(r["body"], _known, _aliases)
+        if _ignored is not None:
+            _kwp.note_ignored_pin(r["id"], _ignored)
+            if _pin is None and (_known or isinstance(r, _PlacementRow)):
+                # No plan this tick, but a pool is configured: an unknown
+                # pin is refused, never run locally (t_229d6bca).
+                from hermes_cli import kanban_placement_reasons as _pr_np
+                unknown[r["id"]] = _ignored
+                row_route[r["id"]] = ("wait", _pr_np.pin_unknown_host(_ignored))
+        # Not ``elif``: a prose ``Host:`` line above a real pin returns
+        # BOTH, and the pin must still wait (Prism 56085b64).
+        if _pin is not None and _pin not in (_kwp.PIN_ANY, _kwp.PIN_STUDIO):
+            row_route[r["id"]] = ("wait", "pool_unavailable")
+    # A carried card's workspace is on its carry host (Prism fd679a4c5702): with no plan it waits there,
+    # never runs on the Studio's stale copy, whatever the host_preference switch says.
+    for _rid in _kb._kwh.carried_ids(conn, [r["id"] for r in ready_rows]):
+        _r = next(r for r in ready_rows if r["id"] == _rid)
+        if (_r["workspace_kind"] or "scratch") == "scratch" \
+                and _kb._kwh.carried_host(conn, _rid, _r["workspace_path"]):
+            row_route.setdefault(_rid, ("wait", "pool_unavailable"))
+    # Identity-only capabilities (docker) hold with or without a plan:
+    # no plan is the normal admitting band, and an unpinned docker card
+    # must not spawn locally there either (Prism b83b86d68a65 on #1902).
+    for _rid, _why in _identity_only_unplanned(ready_rows).items():
+        row_route.setdefault(_rid, ("wait", _why))
+    return row_route
+
+
 def _identity_only_unplanned(rows) -> dict:
     """``{task_id: "requires_unsatisfied:<cap>"}`` for ready cards with no pool
     plan this tick that need an identity-only capability and carry no
@@ -6418,7 +6503,7 @@ def _identity_only_unplanned(rows) -> dict:
                 skills = tuple(s for s in (json.loads(r["skills"] or "[]") or []) if isinstance(s, str))
             except (TypeError, ValueError):
                 skills = ()
-            v = _khc.evaluate(r["body"], skills, caps,
+            v = _khc.evaluate(r["body"], skills, caps, requirements=getattr(r, "requirements", None),
                               pin_host=pin if pin not in (None, _kwp.PIN_ANY) else None,
                               any_pin=pin == _kwp.PIN_ANY)
             need = sorted(c.cap for c in v.enforced if c.cap in caps.cmap.identity_only
@@ -6456,7 +6541,7 @@ def _capabilities_unplanned(rows, result) -> None:
                 skills = tuple(s for s in (json.loads(r["skills"] or "[]") or []) if isinstance(s, str))
             except (TypeError, ValueError):
                 skills = ()
-            v = _khc.evaluate(r["body"], skills, caps,
+            v = _khc.evaluate(r["body"], skills, caps, requirements=getattr(r, "requirements", None),
                               pin_host=pin if pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO) else None)
             # portable() returns a pin route before the soft rule: only an
             # unpinned card is held by a soft requirement (Prism 9c7ca62a7410).
@@ -7259,6 +7344,11 @@ def _dispatch_once_locked(
     # tick would then see no origin. Every route entry below skips the ids in ``_pause_held``.
     from hermes_cli import kanban_pause_hold as _kph
     _pause_cache: dict = {}
+    _mode, _batch, _unreadable = _placement_inputs(conn, ready_rows)
+    _originals = ready_rows
+    _typed = [_PlacementRow(r, _batch[r["id"]]) for r in ready_rows] if _batch else []
+    if _mode == "on":
+        ready_rows = _typed
     _pause_held = _kph.held_routes(ready_rows, _pause_cache, conn)
     # One route per row (KWLB D-11): with a pool plan, ONE stable sort puts
     # remote pins first, then non-portable cards (first claim on the local
@@ -7316,6 +7406,19 @@ def _dispatch_once_locked(
                                          studio_on=_studio_on, studio_out=_studio_why,
                                          advisory_out=_prose_adv)
                      for r in ready_rows}
+        if _mode == "shadow" and not dry_run and _typed:
+            from copy import copy
+            preview = copy(spillover)
+            preview.continuation_dry_run = True
+            for candidate in _typed:
+                tid = candidate["id"]
+                shadow_caps = {}
+                answer = _route_row(conn, candidate, preview, _eff_default, _native, _linked, _lineage,
+                                    caps=_caps, caps_out=shadow_caps, binds=_binds, held=_pause_held,
+                                    worktree_out={}, board=board, carry_out={}, pause_cache=dict(_pause_cache),
+                                    carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
+                _placement_diff(conn, tid, (row_route[tid], _caps_out.get("only", {}).get(tid)),
+                                (answer, shadow_caps.get("only", {}).get(tid)))
         result.route_ms += (time.monotonic() - _route_t0) * 1000.0
         _kts.add("route/route_rows", (time.monotonic() - _route_t0) * 1000.0)
         result.carry_scan_ms += _carry_budget.spent_s * 1000.0
@@ -7331,39 +7434,11 @@ def _dispatch_once_locked(
         # A pin is only a host the pool files name: with no pool configured
         # a ``host: <word>`` line is prose and the card runs locally.
         from hermes_cli import kanban_worker_pool as _kwp
-        _known = None
-        _aliases = None
-        for r in ready_rows:
-            if _kwp.card_pin(r["body"]) is None:
-                continue
-            if _known is None:
-                _known = _kwp.known_host_ids(_kb.kanban_home() / "fleet")
-                _aliases = _kwp.pin_aliases(_kb.kanban_home() / "fleet")
-            _pin, _ignored = _kwp.resolve_pin(r["body"], _known, _aliases)
-            if _ignored is not None:
-                _kwp.note_ignored_pin(r["id"], _ignored)
-                if _pin is None and _known:
-                    # No plan this tick, but a pool is configured: an unknown
-                    # pin is refused, never run locally (t_229d6bca).
-                    from hermes_cli import kanban_placement_reasons as _pr_np
-                    result.unknown_pins[r["id"]] = _ignored
-                    row_route[r["id"]] = ("wait", _pr_np.pin_unknown_host(_ignored))
-            # Not ``elif``: a prose ``Host:`` line above a real pin returns
-            # BOTH, and the pin must still wait (Prism 56085b64).
-            if _pin is not None and _pin not in (_kwp.PIN_ANY, _kwp.PIN_STUDIO):
-                row_route[r["id"]] = ("wait", "pool_unavailable")
-        # A carried card's workspace is on its carry host (Prism fd679a4c5702): with no plan it waits there,
-        # never runs on the Studio's stale copy, whatever the host_preference switch says.
-        for _rid in _kb._kwh.carried_ids(conn, [r["id"] for r in ready_rows]):
-            _r = next(r for r in ready_rows if r["id"] == _rid)
-            if (_r["workspace_kind"] or "scratch") == "scratch" \
-                    and _kb._kwh.carried_host(conn, _rid, _r["workspace_path"]):
-                row_route.setdefault(_rid, ("wait", "pool_unavailable"))
-        # Identity-only capabilities (docker) hold with or without a plan:
-        # no plan is the normal admitting band, and an unpinned docker card
-        # must not spawn locally there either (Prism b83b86d68a65 on #1902).
-        for _rid, _why in _identity_only_unplanned(ready_rows).items():
-            row_route.setdefault(_rid, ("wait", _why))
+        row_route = _unplanned_routes(conn, ready_rows, result.unknown_pins)
+        if _mode == "shadow" and not dry_run and _typed:
+            other = _unplanned_routes(conn, _typed, {})
+            for tid in _batch:
+                _placement_diff(conn, tid, row_route.get(tid, ("local", None)), other.get(tid, ("local", None)))
         if dry_run:
             from hermes_cli.kanban_host_affinity import studio_affinity_unplanned
             studio_affinity_unplanned(
@@ -7411,6 +7486,12 @@ def _dispatch_once_locked(
                    planned=spillover is not None, entry=entry,
                    pool=spillover.config if spillover is not None else None, caps=_caps)
     # Browser Sandboxes resolution gate (t_42728faf): after every route is known, before any spawn.
+    if _mode == "on":
+        # Browser resources, collision scopes and ReadyTurns must see the real card.
+        originals = {r["id"]: r for r in _originals}
+        ready_rows = [originals[r["id"]] for r in ready_rows]
+        row_route.update(_unreadable)
+        result.placement_waits.update({tid: why for tid, (_, why) in _unreadable.items()})
     _browser_gate(conn, ready_rows, result, row_route, dry_run, default_assignee)
     # Worktree operator pins (t_fbe8a067), the last writer of row_route before the door and the spawn loop, plan or
     # no plan: a pin that leaves out the Studio never spawns there. _route_row already applied it on a planned
@@ -7422,6 +7503,8 @@ def _dispatch_once_locked(
             _rt = row_route.get(r["id"], ("local", None))
             row_route[r["id"]] = _pinned_route(r, _rt, _pins, _worktree_ports.get(r["id"]), _caps_out,
                                                planned=spillover is not None)
+    if _mode == "on" and _unreadable:
+        ready_rows = _originals
     # Publish before pressure-gated spawn budgets can hide hot-host demand.
     from hermes_cli import kanban_priority as _priority
     from hermes_cli import kanban_priority_door as _door
@@ -8195,6 +8278,8 @@ def _dispatch_once_locked(
                                 a for a, n in _per_profile_running.items() if n >= (_cap_for(a) or n + 1)}))
     for row_index, row in enumerate(ready_rows):
         route, route_arg = row_route.get(row["id"], ("local", None))
+        if route == "wait" and route_arg == "attrs_unreadable":
+            continue
         if record_only is not None:
             result.placement_waits[row["id"]] = (
                 record_only if record_only != "wall"
@@ -8422,7 +8507,8 @@ def _dispatch_once_locked(
             _job = None
             _excluded = None
             if route == "portable":
-                _only, _job = _portable_only(conn, row, row_assignee, spillover, _caps, _cap_only,
+                _input = _PlacementRow(row, _batch[row["id"]]) if _mode == "on" else row
+                _only, _job = _portable_only(conn, _input, row_assignee, spillover, _caps, _cap_only,
                                              _worktree_ports.get(row["id"]))
                 if _cap_excl_on and not _forced_remote:
                     # t_ab345afe: the host this card's last run blocked kind=capability on is not a candidate,
