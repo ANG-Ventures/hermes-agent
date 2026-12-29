@@ -819,8 +819,8 @@ def command_snapshot(cmds: dict[str, dict[str, Any]]) -> dict[str, str]:
 def reload_skills() -> dict[str, Any]:
     """Re-scan skill dirs and return a diff of the slash-command map (``added``
     / ``removed`` / ``unchanged`` / ``total`` / ``commands``; descriptions are the
-    full frontmatter field). Does NOT invalidate the skills system-prompt cache:
-    skills are called by name, so ``/reload skills`` costs no cache reset. The
+    full frontmatter field). Open sessions keep their system prompt: skills are
+    called by name, so ``/reload skills`` costs no cache reset. The
     plugin projection is rebuilt too, so a plugin enabled/disabled/installed
     since the last scan shows up without a restart."""
     key = (_resolve_skill_commands_platform(), _resolve_skill_commands_home(), _resolve_skill_commands_project())

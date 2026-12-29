@@ -13,11 +13,13 @@ import pytest
 
 import tools.skill_search as ss
 from agent import prompt_builder as pb, skill_folders, skill_utils, skills_refresh
+from agent.skill_commands import reload_skills
 from agent.skills_index_delta import stage_skills_index_note
 from agent.system_prompt import _skills_prompt
 from agent.turn_context import _merge_skill_hints, consume_skills_index_note
 from tests.tools.test_skill_search import _ORCHARD_Q, _orchard, _set_config, _write_skill, home
 from tests.waiting import wait_until
+from tools import skill_usage
 from hermes_cli.profiles import create_profile, delete_profile
 from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -126,6 +128,25 @@ def test_a_skill_this_process_wrote_is_in_the_next_new_session(skills):
     _write_skill(skills, "devops", "terraform-ops", "Plan infra.")
     pb.clear_skills_system_prompt_cache()  # what every in-process writer calls
     assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+
+
+def test_a_new_session_after_reload_skills_has_the_hand_added_skill(skills):
+    _skills_prompt(_agent())
+    skills_refresh.refresh()
+    _write_skill(skills, "devops", "terraform-ops", "Plan infra.")  # by hand
+    assert "terraform-ops" in [row["name"] for row in reload_skills()["added"]]
+    assert "- terraform-ops: Plan infra." in _skills_prompt(_agent())
+
+
+def test_a_new_session_follows_an_archive_and_a_restore_in_this_process(skills):
+    """The curator moves skill folders inside the gateway."""
+    skill_usage.mark_agent_created("orchard-ledger")
+    assert "- orchard-ledger:" in _skills_prompt(_agent())
+    for move, listed in ((skill_usage.archive_skill, False), (skill_usage.restore_skill, True)):
+        skills_refresh.refresh()
+        ok, message = move("orchard-ledger")
+        assert ok, message
+        assert ("- orchard-ledger:" in _skills_prompt(_agent())) is listed
 
 
 @pytest.mark.parametrize("how", ["hermes", "hermes, same inode", "by hand"])
