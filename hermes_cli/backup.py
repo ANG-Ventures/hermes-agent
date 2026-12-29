@@ -2361,7 +2361,11 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 state_restored = state_restored or rel == "state.db"
             elif rel == "auth.json" or Path(rel).name in ("kanban.db", "kanban-archive.db"):
                 auth_restore_failed = True   # a board or its comment archive that was not put back is an incomplete restore
-        sessions_failed = state_restored and state.set_aside()
+        if state_restored:
+            sessions_failed = state.set_aside()
+        elif sessions_failed := any(map(is_session_file, files)):
+            logger.error("The snapshot's session file(s) were not restored: its state.db was not, and they belong "
+                         "together. The live session files are as they were")
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
     return restored > 0 and not auth_restore_failed and not sessions_failed

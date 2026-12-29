@@ -100,6 +100,20 @@ def test_the_files_of_a_replaced_registry_are_set_aside_with_every_turn_and_the_
     assert door.sessions_in_files() == ["one"]
 
 
+def test_a_file_whose_place_leads_out_of_the_home_is_not_set_aside(lab, tmp_path):
+    """Prism 7e2c89126ea4: a shard folder that is a link leads to another home's file; it is named and left."""
+    home, door = lab
+    door.heat_session("one")
+    persistence_assembly.close_all_stores()
+    shard = session_file.path_for(home, "one").parent
+    shard.rename(tmp_path / "elsewhere")
+    shard.symlink_to(tmp_path / "elsewhere")
+
+    done = _file_admin(home / "state.db").set_session_files_aside(["one"])
+    assert done.moved == () and [session_id for session_id, _why in done.left] == ["one"]
+    assert (tmp_path / "elsewhere" / "one.db").exists()
+
+
 def test_a_file_is_a_sessions_own_by_its_own_word_not_by_its_place(lab):
     home, door = lab
     door.heat_session("one")

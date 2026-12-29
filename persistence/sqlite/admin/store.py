@@ -10,7 +10,7 @@ from persistence.core.admin import SessionCopyWhole, SessionFileFetch, SessionFi
 from persistence.core.errors import SessionFileRefused
 
 from .._backend import translated
-from . import session_move, session_whole
+from . import session_file, session_move, session_whole
 from ._backup import BackupAdmin
 from ._doctor import DoctorAdmin
 from ._maintenance import MaintenanceAdmin
@@ -32,10 +32,13 @@ class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
             return session_whole.named_in(self.db_path, live=live)
 
     def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
-        moved, left = [], []
+        moved, left, home = [], [], self.db_path.parent
         for session_id in session_ids:
             try:
-                kept = session_move.set_aside(self.db_path.parent, session_id)
+                place = session_file.path_for(home, session_id)
+                if place.resolve() != home.resolve() / place.relative_to(home):
+                    raise SessionFileRefused("unknown", f"{place} leads out of the home (a link)")
+                kept = session_move.set_aside(home, session_id)
             except (SessionFileRefused, OSError) as exc:
                 left.append((session_id, str(exc)))
             else:

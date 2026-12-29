@@ -184,6 +184,33 @@ def test_an_import_leaves_out_the_file_a_fold_left_behind_and_says_so(home, tmp_
     assert _texts(kept) == ["before the heat", "first heat", "only in the file of the second heat"]
 
 
+def test_a_keep_host_import_keeps_the_files_it_set_aside(home, tmp_path):
+    """Prism acc1f82d1b06: what the archive lacks is pruned from the home, but never what is in ``sessions/.trash``."""
+    archive = _archive(home, tmp_path, file=False)
+    _heated(home, "only in the live file")
+
+    assert run_import(Namespace(zipfile=str(archive), force=True, keep_host=True)) is None
+    persistence_assembly.close_all_stores()
+    (kept,) = _replaced(home)
+    assert _texts(kept) == ["before the heat", "only in the live file"]
+
+
+def test_an_import_does_not_write_a_file_its_state_db_names_over_the_live_one_when_it_cannot_be_folded(home, tmp_path):
+    """Prism ea1320a6a1bf: a file the archive's ``state.db`` names is that ``state.db``'s to fold, whatever it holds."""
+    _heated(home, "in the file")
+    theirs = tmp_path / "theirs.db"
+    with closing(sqlite3.connect(theirs)) as conn:
+        conn.execute("CREATE TABLE notes (text TEXT)")
+        conn.commit()
+    rel = _place(home).relative_to(home).as_posix()
+    archive = _archive(home, tmp_path, file=False, extra={rel: theirs.read_bytes()})
+    _written(home, "only in the live file")
+    before = (home / "state.db").read_bytes(), _place(home).read_bytes()
+
+    assert _import(archive) == 1
+    assert ((home / "state.db").read_bytes(), _place(home).read_bytes()) == before
+
+
 def test_an_import_into_a_home_with_no_state_db_publishes_a_whole_one(home, tmp_path):
     _heated(home, "in the archive's file")
     archive = _archive(home, tmp_path)
@@ -426,6 +453,35 @@ def test_a_restore_without_state_db_leaves_the_live_session_files(home):
     restore_quick_snapshot(snapshot, hermes_home=home)
     assert _named(home) == ["one"] and _replaced(home) == []
     assert _texts(_place(home)) == ["before the heat", "in the file", "after the snapshot"]
+
+
+def test_a_restore_that_did_not_restore_state_db_fails_when_the_snapshot_lists_session_files(home):
+    """Prism 774d36cb951d: they are one unit with ``state.db``; the restore of the rest is not a success."""
+    _heated(home, "in the file")
+    snapshot = _old_snapshot(home)
+    (home / "state-snapshots" / snapshot / "state.db").unlink()
+    _written(home, "after the snapshot")
+
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    assert _named(home) == ["one"] and _texts(_place(home)) == ["before the heat", "in the file", "after the snapshot"]
+
+
+@pytest.mark.platforms("posix")
+def test_a_restore_folds_no_file_from_outside_the_snapshot(home, capsys):
+    """Prism cbb220ef1006: a shard folder of the snapshot that is a link out of it holds no file of the snapshot."""
+    _heated(home, "in the snapshot's file")
+    snapshot = _old_snapshot(home)
+    shard = home / "state-snapshots" / snapshot / _place(home).parent.relative_to(home)
+    for path in shard.iterdir():
+        path.unlink()
+    shard.rmdir()
+    shard.symlink_to(_place(home).parent)
+    _written(home, "after the snapshot")
+    before = (home / "state.db").read_bytes()
+
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    assert (home / "state.db").read_bytes() == before and "cannot be brought to hold it" in capsys.readouterr().out
+    assert _texts(_place(home)) == ["before the heat", "in the snapshot's file", "after the snapshot"]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only folder")

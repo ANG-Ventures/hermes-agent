@@ -425,7 +425,7 @@ class StoreAdmin(Protocol):
         ...
 
     def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
-        """Move the file of each of ``session_ids`` from its place beside this store into ``sessions/.trash`` as ``*.replaced``, which nothing deletes on its own: what an import, a snapshot restore and the update guard do, after they replaced this store, with the files the store they replaced had named. The caller holds the home's maintenance reservation. No row changes, a session with no file at its place is passed over, and one whose file cannot be moved (it is in use, there is no trash) is left where it is and named with the reason."""
+        """Move the file of each of ``session_ids`` from its place beside this store into ``sessions/.trash`` as ``*.replaced``, which nothing deletes on its own: what an import, a snapshot restore and the update guard do, after they replaced this store, with the files the store they replaced had named. The caller holds the home's maintenance reservation. No row changes, a session with no file at its place is passed over, and one whose file cannot be moved (it is in use, there is no trash, its place is a link out of the home) is left where it is and named with the reason."""
         ...
 
     def is_session_file(self) -> bool:

@@ -707,6 +707,7 @@ class KeepHostImport:
         home = _home_parts(parts)
         return not (parts in _ROOT_HOST_FILES or _is_auth_store(parts) or self.skips(parts)
                     or home[0] in _RUNTIME_ENTRIES or home in _RUNTIME_FILES
+                    or home[:2] == ("sessions", ".trash")  # what an import set aside: the only copy of its turns
                     or parts[-1].endswith(_DB_SUFFIXES) or _import_skipped("/".join(parts)))
 
     def _prune(self) -> int:

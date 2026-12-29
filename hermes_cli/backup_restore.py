@@ -552,11 +552,11 @@ def _copied_leaving_nothing(src: Path, dst: Path) -> bool:
 
 def fetch_from_snapshot(root: Path) -> Callable[[Path], Callable[[str, Path], bool]]:
     """What brings a session file a snapshot's ``state.db`` names out of the snapshot folder ``root``: the file
-    at the same place under it. False for a file the snapshot does not hold."""
+    at the same place under it. False for a file the snapshot does not hold; one a link leads to is not held."""
     def under(staging: Path) -> Callable[[str, Path], bool]:
         def fetch(session_id: str, dest: Path) -> bool:
             src = root / dest.relative_to(staging)
-            if src.is_symlink() or not src.is_file():
+            if src.resolve() != root.resolve() / dest.relative_to(staging) or not src.is_file():
                 return False
             if not _copied_leaving_nothing(src, dest):
                 raise SessionFileRefused("unknown", f"{src} is there and could not be copied; nothing was changed")
@@ -619,19 +619,22 @@ class SessionFileMembers:
         return self._named[state_member]
 
     def left_out(self, member: str, target: Path) -> Optional[str]:
-        """None for a member that is imported as any database: one that is not at a session file's place, or is
-        not a session's own file by the file's own word (read from a copy taken out of the archive). Else why it
-        is not written into the home. Empty for one the archive holds a ``state.db`` of the same home for: that
-        ``state.db`` takes the file in when it names it, and holds the session itself when it does not (the file
-        is then what a fold left behind, and that is said)."""
+        """None for a member that is imported as any database: one that is not at a session file's place, or that
+        the archive's ``state.db`` of the same home does not name and that is not a session's own file by the
+        file's own word (read from a copy taken out of the archive). Else why it is not written into the home.
+        Empty for one the archive holds a ``state.db`` of the same home for: that ``state.db`` takes the file in
+        when it names it, whatever the file holds (one it cannot take in fails that ``state.db``), and holds the
+        session itself when it does not (the file is then what a fold left behind, and that is said)."""
         if not session_file_place(target.relative_to(self.root).parts):
             return None
+        named = self._names(member[:-len("/".join(target.parts[-3:]))] + "state.db")
+        if named and target.stem in named:
+            return ""
         with tempfile.TemporaryDirectory(dir=self.root, prefix=".import-session-") as work:
             taken = Path(work) / target.name
             _member_to(self.zf, member, taken)
             if not _own_word_session_file(taken):
                 return None
-        named = self._names(member[:-len("/".join(target.parts[-3:]))] + "state.db")
         if named is None:
             return ("a session's own file, and the archive holds no state.db of its home; it was not imported, and "
                     "whatever is at its place in the home is as it was")
