@@ -1394,11 +1394,11 @@ def _studio_words() -> frozenset:
     return _STUDIO_PIN_WORDS | ({short} if short else set())
 
 
-def pin_aliases(fleet_dir: Path, *, strict: bool = False) -> Dict[str, str]:
+def pin_aliases(fleet_dir: Path, *, strict: bool = False, first_labels: bool = True) -> Dict[str, str]:
     """``{alias: canonical pin}`` from the registry (t_cb2b888d), the ONE
     alias source. For every host the pool files know (:func:`known_host_ids`)
     and every ``ci-hosts.json`` row: the id, its ``ssh_alias`` and
-    ``host_label``, and the first DNS label of each (``ci.ace`` -> ``ci``);
+    ``host_label``, and (``first_labels``) the first DNS label of each;
     plus every ``aliases`` entry of a ``<root>/config/fleet-hosts.json`` row
     (``mac-studio`` is the Studio, t_229d6bca).
     A row with ``transport: local`` is the Studio (``studio``). A row that is
@@ -1418,7 +1418,7 @@ def pin_aliases(fleet_dir: Path, *, strict: bool = False) -> Dict[str, str]:
     def claim(word, canon):
         if isinstance(word, str) and word.strip():
             w = word.strip().lower()
-            for v in dict.fromkeys((w, w.split(".", 1)[0])):
+            for v in dict.fromkeys((w, w.split(".", 1)[0]) if first_labels else (w,)):
                 if v:
                     claims.setdefault(v, set()).add(canon)
 
