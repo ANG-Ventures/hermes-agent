@@ -51,7 +51,10 @@ def engine(tmp_path, monkeypatch):
     engine = LCMEngine(config=config, hermes_home=str(tmp_path))
     engine.on_session_start("s1", platform="cli", context_length=200_000)
     engine._summarize_leaf_chunk_with_rescue(_messages())  # first-use imports and tokenizer load are not under test
+    engine.test_runs = []
     yield engine
+    # An attempt the host dropped runs on. Left alone it asks the next test's model, so it ends under this test's.
+    assert all(ended.wait(30) for ended in engine.test_runs), "a dropped attempt never ended"
     engine.shutdown()
 
 
@@ -68,6 +71,8 @@ def _compress(engine, messages, monkeypatch, routes=BACKUPS):
 
     def run(fence, target_messages, same_turn_fallback_recovery=False):
         attempts.append(fence)
+        ended = threading.Event()
+        engine.test_runs.append(ended)
         stages = HostStages(fence)
         with aux.aux_progress_hook(fence.touch_progress), compression_deadline_scope(fence), \
                 aux.aux_interrupt_protection(cancel_check=lambda: fence.is_cancelled):
@@ -75,6 +80,7 @@ def _compress(engine, messages, monkeypatch, routes=BACKUPS):
                 result = engine.compress(target_messages, current_tokens=190_000)
             finally:
                 stages.finish("s1")
+                ended.set()
         if not fence.begin_commit():
             return target_messages, "refused"
         fence.finish_commit()
