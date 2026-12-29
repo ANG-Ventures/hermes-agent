@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+from agent.model_slots import served_slot
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,6 +50,13 @@ def recorded_provider(agent: Any, route: Optional[dict] = None) -> str:
     return route.get("billing_provider") or route["provider"]
 
 
+def turn_route(agent: Any, turn_calls: Optional[list[dict[str, Any]]]) -> dict[str, str]:
+    """The route a turn is recorded under: the dispatch snapshot of its last accepted call, never the live
+    route, which a later failed fallback (or a voice turn's end) has already put back on the primary. A
+    turn with no accepted call has only the live route to name (Prism 3931f89e7f03)."""
+    return next((call["route"] for call in reversed(turn_calls or []) if call.get("route")), None) or live_route(agent)
+
+
 def live_route(agent: Any) -> dict[str, str]:
     """Snapshot of the agent's CURRENT route, safe to keep across a call. ``billing_provider`` is there
     only on a named custom entry; ``provider`` stays the dispatch provider."""
@@ -57,4 +66,5 @@ def live_route(agent: Any) -> dict[str, str]:
         "model": str(getattr(agent, "model", "") or ""),
         "base_url": str(getattr(agent, "base_url", "") or ""),
         "api_mode": str(getattr(agent, "api_mode", "") or ""),
+        "model_slot": served_slot(agent),
     }

@@ -23,7 +23,6 @@ from session_rules.recovery import trailing_tool_run_has_receipt
 from session_rules.turns import flatten_message_text
 from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
-from agent.model_slots import served_slot
 from agent.review_signals import build_review_signals, skill_review_due
 from agent.served_model import result_model_fields
 
@@ -1181,11 +1180,12 @@ def emit_session_end(
     # it; invoke_hook wraps each callback in try/except so a strict-signature
     # callback cannot break the loop.
     try:
-        from agent.dispatch_route import recorded_provider
+        from agent.dispatch_route import recorded_provider, turn_route
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
         # Fold the per-turn accumulator into a compact summary. Telemetry must
         # never break the turn, so guard the fold.
         _turn_calls = turn_calls or []
+        _route = turn_route(agent, _turn_calls)
         _turn_usage = None
         _blackbox_compaction = getattr(agent, "_blackbox_compaction", None)
         if not isinstance(_blackbox_compaction, dict):
@@ -1318,11 +1318,11 @@ def emit_session_end(
                     turn_id=turn_id,
                     reason=turn_exit_reason,
                     terminal_error=_terminal_error,
-                    model=agent.model,
-                    model_slot=served_slot(agent),
+                    model=_route["model"],
+                    model_slot=_route.get("model_slot", ""),
                     platform=getattr(agent, "platform", None) or "",
-                    provider=getattr(agent, "provider", None) or "",
-                    billing_provider=recorded_provider(agent),
+                    provider=_route["provider"],
+                    billing_provider=recorded_provider(agent, _route),
                     chat_id=getattr(agent, "_chat_id", None) or "",
                     chat_name=getattr(agent, "_chat_name", None) or "",
                     user_message=original_user_message,
@@ -1347,18 +1347,18 @@ def emit_session_end(
                 interrupted=interrupted,
                 turn_exit_reason=turn_exit_reason,
                 terminal_error=_terminal_error,
-                model=agent.model,
+                model=_route["model"],
                 # The slot of the seat that served the turn (a fallback rung's, '' for a literal id); model is its id.
-                model_slot=served_slot(agent),
+                model_slot=_route.get("model_slot", ""),
                 # fork | none for a delegated subagent (t_8e5ac5a5, t_cbd87e59); None otherwise.
                 inherit_route=getattr(agent, "_inherit_route", None),
                 inherit_route_requested=getattr(agent, "_inherit_route_requested", None),
                 fork_parent=(getattr(agent, "_fork_parent", None)
                              if getattr(agent, "_inherit_route", None) == "fork" else None),
                 platform=getattr(agent, "platform", None) or "",
-                provider=getattr(agent, "provider", None) or "",
+                provider=_route["provider"],
                 # What the turn is billed and recorded under: the named custom entry, else ``provider``.
-                billing_provider=recorded_provider(agent),
+                billing_provider=recorded_provider(agent, _route),
                 chat_id=getattr(agent, "_chat_id", None) or "",
                 chat_name=getattr(agent, "_chat_name", None) or "",
                 user_message=original_user_message,
