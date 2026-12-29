@@ -81,6 +81,7 @@ from hermes_cli import kanban_orphan_scan
 from hermes_cli.kanban_lifecycle_guards import install_session
 from hermes_cli import kanban_actors as _actors, record_switch
 from hermes_cli import kanban_records as _krec
+from hermes_cli import kanban_records_decisions as _krd
 from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
@@ -5382,10 +5383,17 @@ def record_foreign_action(
     # here leaves no takeover/operator_override line in the journal.
     _validate_foreign_action_comments(conn, actor, action, prev_home, task_id)
     if actor.operator:
-        last = conn.execute(
-            "SELECT kind, payload FROM task_events WHERE task_id = ? "
-            "ORDER BY id DESC LIMIT 1", (task_id,),
-        ).fetchone()
+        recent = conn.execute(
+            "SELECT kind, payload, run_id FROM task_events WHERE task_id = ? "
+            "ORDER BY id DESC LIMIT 2", (task_id,),
+        ).fetchall()
+        last = recent[0] if recent else None
+        # A human send-back now commits its mirror after the override. Look
+        # past just that comment, never across runs or unrelated mutations.
+        if (action == "request-changes" and len(recent) == 2
+                and last["kind"] == "commented" and last["run_id"] is not None
+                and last["run_id"] == recent[1]["run_id"]):
+            last = recent[1]
         if last is not None and last["kind"] == "operator_override":
             try:
                 prev = json.loads(last["payload"] or "{}")
@@ -9364,6 +9372,7 @@ def _add_comment_txn(
     # compose comment writes under one outer commit.
     signer = author.strip()
     said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
+    rulings = _krd.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
     with write_txn(conn, allow_nested=True, journals=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
@@ -9410,6 +9419,7 @@ def _add_comment_txn(
         _krp.record_comment(conn, task_id, body, run_id=run_id)  # may refuse: before the journal, which keeps its lines
         _krstate.record_comment(conn, task_id, signer, body, run_id=run_id, grant_id=grant_id)
         _krv.record_comment(conn, task_id, said, cur.lastrowid)
+        _krd.record_comment(conn, task_id, rulings, cur.lastrowid, now)
         receipt = None
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
@@ -16639,6 +16649,7 @@ def request_changes(
     claimer: Optional[str] = None,
     coverage: Optional[str] = None,
     session_ref: Optional[str] = None,
+    human_mirror: Optional[tuple[str, Optional[str]]] = None,
     operator: Optional[str] = None,
     operator_kind: Optional[str] = None, merge_main: bool = False, answer_ok: bool = False, nested: bool = False,
 ) -> tuple[bool, Optional[str]]:
@@ -16828,7 +16839,7 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
-            _actors.stamp_comment(conn, comment_cur.lastrowid, author=comment_author, run_id=int(current_run_id))
+            _actors.stamp_comment(conn, comment_cur.lastrowid, author=comment_author, run_id=int(current_run_id), task_id=task_id, send_back=True, held_run=expected_run_id, session_ref=session_ref)
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _append_event(
@@ -16904,6 +16915,12 @@ def request_changes(
                 },
                 run_id=run_id,
             )
+        if human_mirror is not None:
+            # Bind the human verdict to the run just closed, including a parked
+            # review opened above. A rejected comment rolls back the handoff.
+            body, mirror_session = human_mirror
+            add_comment(conn, task_id, comment_author, body,
+                        run_id=int(current_run_id), session_ref=mirror_session)
         return True, implementer
 
     try:
