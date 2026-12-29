@@ -1257,10 +1257,12 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
 
 # What a restore swaps with jobs.json beside the runtime rows.
 _RESTORED_TABLES = ("job_override", "job_local", "job_retired", "occurrences")
+RESTORABLE_TABLES = ("job_runtime", *_RESTORED_TABLES)
+SALVAGED_TABLES = (*RESTORABLE_TABLES, "pending_runtime")
 
 
 def restorable_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
-    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in ("job_runtime", *_RESTORED_TABLES)}
+    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in RESTORABLE_TABLES}
 
 
 def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
@@ -1268,6 +1270,33 @@ def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
         conn.execute(f"DELETE FROM {table}")
         for row in rows:
             conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+
+
+def put_salvaged_rows(conn: sqlite3.Connection, found: Dict[str, List[tuple]],
+                      file_gen: Optional[str]) -> Dict[str, Exception]:
+    """Fill a new database with what a damaged one still gave and apply its committed generations (caller owns the
+    transaction). Returns the tables that lost something, with why. No mirror bookkeeping comes along: the mirror
+    on disk is another database's, so a load adopts what is missing here."""
+    lost: Dict[str, Exception] = {}
+    for table, rows in found.items():
+        for row in rows:
+            try:
+                conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+            except sqlite3.IntegrityError as exc:  # a damaged row can be read and still break a constraint
+                lost[table] = exc
+    for gen in dict.fromkeys([*published_gens(conn), *([file_gen] if file_gen else [])]):
+        conn.execute("SAVEPOINT salvage")
+        try:
+            apply_pending(conn, gen)
+        except (sqlite3.IntegrityError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            conn.execute("ROLLBACK TO salvage")
+            lost["pending_runtime"] = exc
+        conn.execute("RELEASE salvage")
+    conn.execute("DELETE FROM pending_runtime")
+    if any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in _RECORD_TABLES):
+        conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
+    mark_due(conn)
+    return lost
 
 
 def stage_restored_rows(conn: sqlite3.Connection, gen: str, shown: Dict[str, List[tuple]]) -> None:
