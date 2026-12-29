@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
+from gateway.platforms.base_delivery_ledger import STOPPED
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.run_turn_setup_guard import TURN_MARKER_ATTRS
 from gateway.session_envelope import restore_native
@@ -135,11 +136,28 @@ async def admit_message(authority, event):
 def owe_reply(authority, event):
     """The task waiting on *event* now sends its reply: until it is out no drain claims a turn of that chat
     (``previous_reply_out``). Kept per chat, not per session: /new and a reopened restart start another drain."""
-    route, sender = event._reply_sender
     released = event._gateway_marker_released = asyncio.Event()  # set by the adapter's ``_release_turn_marker``
-    sender.add_done_callback(lambda _task: released.set())
-    _registry(authority, 'replies_owed').setdefault(route, []).append((released, sender, event.source))
+    _owe(authority, *event._reply_sender, event.source, released)
     return released
+
+
+def _owe(authority, route, sender, source, released):
+    owed, reply = _registry(authority, 'replies_owed'), (released, sender, source)
+    owed.setdefault(route, []).append(reply)
+
+    def ended(_task):
+        released.set()
+        if reply in (replies := owed.get(route, [])):
+            replies.remove(reply)
+            if not replies:
+                del owed[route]
+    sender.add_done_callback(ended)
+
+
+def reply_waits_over(authority):
+    """No settlement waits for a reply any longer: the profile retires, or a stop has spent its drain budget
+    (``stop_managed_turns``). The send goes on until its adapter is torn down; the ledger still owes it."""
+    return authority.retiring or getattr(authority, 'drain_budget_spent', False)
 
 
 async def previous_reply_out(authority, ref, live):
@@ -175,7 +193,7 @@ def cancel_owed_reply(authority, route):
             expected = getattr(authority.runner._adapter_for_source(source), '_expected_cancelled_tasks', set())
             expected.add(sender)  # reported as cancelled, not failed
             sender.add_done_callback(expected.discard)
-            sender.cancel()
+            sender.cancel(STOPPED)
 
 
 def _marker_adopters(authority):
@@ -438,6 +456,7 @@ async def _execute_claimed(authority, ref, row):
     # Only an adapter task awaiting a native waiter drains the adapter's pending slot after this turn;
     # a relay or restart-recovered row has none, so nothing may be parked there for it (#137565).
     event._adapter_drains_after = native
+    event._reply_route = route  # the chat its no-waiter reply goes to: a /new moves the session off it meanwhile
     event._admission_raw = raw  # its own owner (or none) for its turn and its no-waiter reply
     if event.internal and 'gateway_session_id' in event.metadata:
         # Main's ownership proof (802fd5782f3): the session the pre-claim check just validated, so the
@@ -691,20 +710,40 @@ async def deliver_settled(authority, admission_id):
         # Settled with nothing (left) to send: its reply streamed, or it had none.
         await close_settled_turn(authority, admission_id)
         return
+    # Its own task, which /stop and /new can cancel (``cancel_owed_reply``) without cancelling this settlement.
+    adapter, event = delivery[:2]
+    send = asyncio.create_task(_send_settled(authority, admission_id, delivery))
+    _owe(authority, event._reply_route, send, event.source, asyncio.Event())
+    adapter._background_tasks.add(send)  # ended with the adapter, as an adapter task's own send is
+    send.add_done_callback(adapter._background_tasks.discard)
+    while not send.done():
+        await asyncio.wait({send}, timeout=1.0)
+        if reply_waits_over(authority):
+            return
+    if not send.cancelled():
+        send.result()
+
+
+async def _send_settled(authority, admission_id, delivery):
     adapter, event, session_key, response, home = delivery
-    delivered = False
+    outcome, owed = ProcessingOutcome.FAILURE, False
     try:
         with await _execution_scope(authority, home), _adapter_turn(adapter, event):
-            delivered = await deliver_response(adapter, event, session_key, response)
+            if await deliver_response(adapter, event, session_key, response):
+                outcome = ProcessingOutcome.SUCCESS
+    except asyncio.CancelledError as cut:
+        outcome, owed = ProcessingOutcome.CANCELLED, STOPPED not in cut.args
+        raise
     except Exception:
         logger.exception('Delivery of settled admission %s failed', admission_id)
     finally:
         # Held until the send returns: an empty map means every settled reply was handed over.
         authority.pending_deliveries.pop(admission_id, None)
-        # The ledgered send already released the marker; an empty or failed send owes no more.
-        await _release_turn_marker(authority, event)
-        await close_producer_turn(
-            authority, admission_id, ProcessingOutcome.SUCCESS if delivered else ProcessingOutcome.FAILURE)
+        # The ledgered send already released the marker; an empty, failed or stopped send owes no more. A reply cut
+        # by a teardown before it was ledgered keeps it, for the next boot.
+        if not owed:
+            await _release_turn_marker(authority, event)
+        await close_producer_turn(authority, admission_id, outcome)
 
 
 async def deliver_response(adapter, event, session_key, response):

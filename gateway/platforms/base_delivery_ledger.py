@@ -13,6 +13,10 @@ from hermes_cli.observability.shared_metrics_gateway import stop_reply_clock
 
 logger = logging.getLogger("gateway.platforms.base")
 
+# The cancel message of a /stop or /new that ends a reply's sender. Any other cancel (a restart, a replaced
+# adapter) leaves the reply owed.
+STOPPED = "stopped by the user"
+
 
 async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_content: str,
                          send: Callable[[Any, Optional[str], dict[str, Any]], Awaitable[Any]], *,
@@ -26,10 +30,26 @@ async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_conten
     obligation_id = await adapter._record_delivery_obligation(
         event, session_key, text_content, delivery_adapter, is_ephemeral_response,
         routing_metadata=send_metadata)
-    result = await send(delivery_adapter, obligation_id, send_metadata)
+    try:
+        result = await send(delivery_adapter, obligation_id, send_metadata)
+    except asyncio.CancelledError as cut:
+        if obligation_id is not None and STOPPED in cut.args:
+            await _withdraw(obligation_id)
+        raise
     if obligation_id is not None:
         await adapter._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
     return result, delivery_adapter
+
+
+async def _withdraw(obligation_id: str) -> None:
+    """The user stopped this reply while it was being sent: no later boot may send it. The row takes the settled
+    state (``delivered``: nothing is owed), since ``abandoned`` counts as a delivery fault (``report_failed_day``)."""
+    try:
+        from gateway.delivery_ledger import mark_delivered
+        await asyncio.to_thread(mark_delivered, obligation_id)
+        logger.info("obligation %s: stopped by the user while it was being sent, no longer owed", obligation_id)
+    except Exception:
+        logger.debug("delivery ledger update failed", exc_info=True)
 
 
 async def clear_turn_marker(adapter: Any, event: Any) -> None:

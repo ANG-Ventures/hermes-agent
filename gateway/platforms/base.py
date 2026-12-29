@@ -846,7 +846,7 @@ from gateway.platforms.base_asks import AsksMixin
 from gateway.platforms.base_owner_intake import OwnerIntakeMixin
 from gateway.platforms.base_post_delivery import run_post_delivery_callback, turn_run_generation
 from gateway.platforms.base_delivery_ledger import (
-    clear_turn_marker, finalize_final_obligation, ledger_attempted, record_final_obligation, send_ledgered_final)
+    STOPPED, clear_turn_marker, finalize_final_obligation, ledger_attempted, record_final_obligation, send_ledgered_final)
 from gateway.platforms.base_exec_approval import (
     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
     ea_reason_label_text, ea_smart_deny_line_text, exec_approval_cmd_budget, format_approval_deadline_line,
@@ -4873,7 +4873,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         if task is not None and not task.done():
             logger.debug("[%s] Cancelling active processing for session %s", self.name, session_key)
             self._expected_cancelled_tasks.add(task)
-            task.cancel()
+            task.cancel(STOPPED)
             try:
                 await asyncio.wait_for(asyncio.shield(task), timeout=5.0)
             except asyncio.CancelledError:

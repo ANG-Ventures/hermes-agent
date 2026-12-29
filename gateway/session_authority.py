@@ -1934,7 +1934,7 @@ class SessionAuthority:
         """Hand the settled reply to its waiter, whose adapter adopted the turn's one-slot crash marker, and wait
         until that reply is out: a follower claimed sooner would replace the marker (a kill then loses the reply)
         or be answered first. Runs in the tracked settlement: a restart counts the send as work, in its budget."""
-        from gateway.session_ingress import owe_reply
+        from gateway.session_ingress import owe_reply, reply_waits_over
         adopter = getattr(self, 'marker_adopters', {}).get(admission_id)
         waiter = self.waiters.pop(admission_id, None)
         if waiter is None or waiter.done():
@@ -1943,9 +1943,11 @@ class SessionAuthority:
         # An input merged into another's turn has neither: nothing is sent for it.
         if adopter is not None and (response or getattr(adopter, '_gateway_active_turn_token', None)):
             released = owe_reply(self, adopter)
-            while not (self.retiring or released.is_set()):
+            while not released.is_set():
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(released.wait(), 1.0)
+                if reply_waits_over(self):
+                    return
 
 
 async def initialize_session_authority(runner, *, profile_id, instance_id, persistence=None, register=True):
