@@ -700,6 +700,8 @@ def _build_record(
     if is_subagent and not bool(cfg.get("record_subagents", True)):
         return None
 
+    # A named custom endpoint dispatches as ``custom``; the row carries its ``providers:`` key.
+    provider = kwargs.get("billing_provider") or provider
     model, model_slot = _resolve_turn_slot(model, provider, kwargs.get("model_slot"))
     # Repair a leaked composite ``<provider>/<model>`` model id that arrived with
     # an empty provider column (Ace's 2026-07-05 phantom "Spend by model" row).
@@ -881,6 +883,7 @@ def _abandoned_record(args: dict[str, Any], cfg: dict[str, Any]) -> TurnRecord |
             "terminal_error": args.get("terminal_error"),
             "reasoning_effort": args.get("reasoning_effort"),
             "model_slot": args.get("model_slot"),
+            "billing_provider": args.get("billing_provider"),
             "provisional": True,
         },
     )

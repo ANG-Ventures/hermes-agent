@@ -1856,6 +1856,7 @@ def _account_unaccepted_billed_call(
     NOT touched: a rejected response is spend, not the conversation's window.
     """
     provider = entry.get("provider") or None
+    billing_provider = entry.get("billing_provider") or None  # the named custom entry it ran on
     model = entry.get("model") or ""
     base_url = entry.get("base_url") or None
     usage = _canonical_usage_from_response(
@@ -1891,6 +1892,7 @@ def _account_unaccepted_billed_call(
             "composition": None,
             # Price at the serving route (Blackbox cost.py reads these).
             "provider": provider or "",
+            **({"billing_provider": billing_provider} if billing_provider else {}),
             "model": model,
             "base_url": base_url or "",
             "accepted": False,
@@ -1898,9 +1900,7 @@ def _account_unaccepted_billed_call(
             **({"duet_receipt": _receipt} if (_receipt := receipt_for_response(
                 entry.get("response"), provider, model)) is not None else {}),
         })
-    cost_result = estimate_usage_cost(
-        model, usage, provider=provider, base_url=base_url
-    )
+    cost_result = estimate_usage_cost(model, usage, provider=billing_provider or provider, base_url=base_url)
     cost_status = _session_cost_status_with_known_spend(
         _moa_session_cost_status(cost_result, [], None),
         session_cost_usd=getattr(agent, "session_estimated_cost_usd", 0.0),

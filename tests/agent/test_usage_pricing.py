@@ -1835,7 +1835,7 @@ def test_gemini_bridge_orchestrator_argon_prices_as_gemini_4_argon():
 
 
 def test_gemini_bridge_requested_provider_prices_orchestrator_argon():
-    from agent.usage_pricing import billing_provider_with_requested as bp
+    from agent.dispatch_route import billing_provider_with_requested as bp
 
     usage = CanonicalUsage(input_tokens=12_345, output_tokens=6_789)
     want = estimate_usage_cost("gemini-4-argon", usage, provider="google").amount_usd
@@ -2429,7 +2429,7 @@ def test_gemini_35_flash_keeps_its_own_rates_before_the_reroute():
 
 def test_billing_provider_accepts_model_setup_spelling():
     # Prism 5def86d32cb5: model setup saves model.provider custom:gemini-bridge.
-    from agent.usage_pricing import billing_provider_with_requested as b
+    from agent.dispatch_route import billing_provider_with_requested as b
     assert b("custom", "gemini-bridge") == "gemini-bridge"
     assert b("custom", "custom:gemini-bridge") == "gemini-bridge"
     assert b("custom", "custom:other") == "custom"

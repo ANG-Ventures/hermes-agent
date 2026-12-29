@@ -1,0 +1,305 @@
+"""A turn on a configured named custom endpoint is billed and recorded under the entry's own key.
+
+A ``providers:`` entry dispatches as runtime provider ``custom``. Every test starts where a real turn
+does: config.yaml -> ``resolve_runtime_provider`` -> ``AIAgent`` -> ``run_conversation`` -> the real
+Blackbox hook and store. The billing name is never passed in (t_494e219f, Prism b9610d28b2ae).
+"""
+import json
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import yaml
+
+from hermes_cli import model_registry
+
+MODEL = "deepseek-v4.1-flash"
+URL = "http://10.0.0.7:8010/v1"
+RATES = {"input": 0.25, "output": 1.5, "cache_read": 0.005}
+WANT = (1000 * 0.25 + 100 * 1.5) / 1e6
+
+
+def _response(tool=False):
+    calls = [SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name="no_such_tool", arguments="{}"))]
+    msg = SimpleNamespace(content=None if tool else "done", tool_calls=calls if tool else None)
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=msg, finish_reason="tool_calls" if tool else "stop")], model=MODEL,
+        usage=SimpleNamespace(prompt_tokens=1000, completion_tokens=100, total_tokens=1100))
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    import plugins.blackbox as blackbox
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {})
+    monkeypatch.setattr("agent.agent_init_ollama.query_ollama_num_ctx", lambda *_a, **_k: None)
+    monkeypatch.setattr("agent.context_compressor.get_model_context_length", lambda *_a, **_k: 256_000)
+    hooks = {"on_session_end": blackbox._on_session_end, "on_turn_abandoned": blackbox._on_turn_abandoned}
+    monkeypatch.setattr("hermes_cli.lifecycle.invoke_hook",
+                        lambda name, **kw: [hooks[name](**kw)] if name in hooks else [])
+    # Bare ``custom`` must not price it for the wrong reason (hermes-agent#2150 drops that alias).
+    monkeypatch.delitem(model_registry._SERVED_NAME_PRICE_ROWS, ("custom", MODEL), raising=False)
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config" / "model-meta.json").write_text(json.dumps(
+        {"_generated": "t", "rendered_from": "x", "models": {"deepseek-v4.1-flash-peak": {"pricing": RATES}}}), encoding="utf-8")
+    return tmp_path
+
+
+def _configure(home, providers=None, model=None, **extra):
+    (home / "config.yaml").write_text(yaml.safe_dump({
+        "blackbox": {"enabled": True, "cost_alert_threshold_usd": 999.0}, "providers": providers or {},
+        "model": model or {}, **extra}), encoding="utf-8")
+
+
+def _agent(requested, model=MODEL, **resolve):
+    from hermes_cli.runtime_provider import resolve_runtime_provider
+    from run_agent import AIAgent
+
+    rt = resolve_runtime_provider(requested=requested, target_model=model, **resolve)
+    assert rt["provider"] == "custom"  # the dispatch provider is what it was: only billing changes
+    with patch("tools.schemas.get_tool_definitions", return_value=[]), patch("run_agent.OpenAI"):
+        agent = AIAgent(
+            model=model, quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s", platform="cli",
+            **{k: rt.get(k) for k in ("api_key", "base_url", "provider", "requested_provider", "api_mode")})
+    agent.client = MagicMock()
+    agent.client.chat.completions.create.side_effect = lambda *a, **k: _response()
+    return agent
+
+
+def _rows(home):
+    import sqlite3
+
+    with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
+        turns = conn.execute("SELECT provider, cost_usd, lane_family FROM turns").fetchall()
+        calls = conn.execute("SELECT DISTINCT provider FROM turn_api_calls").fetchall()
+    return turns, [c[0] for c in calls]
+
+
+SPARK = {"spark-ds41f": {"base_url": URL, "api_key": "k-spark-1234"}}
+OTHER_ADDRESS = {"another address": "http://10.0.0.9:8010/v1", "the address without /v1": URL.removesuffix("/v1")}
+
+
+@pytest.mark.parametrize("requested", ["spark-ds41f", "custom:spark-ds41f", "Spark DS"])
+def test_named_entry_is_billed_and_recorded_under_its_key(home, requested):
+    _configure(home, {"spark-ds41f": {**SPARK["spark-ds41f"], "name": "Spark DS"}})
+    agent = _agent(requested)
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(WANT)
+    assert agent.provider == "custom"
+    (turn,), calls = _rows(home)
+    assert turn == ("spark-ds41f", pytest.approx(WANT), "spark-ds41f")
+    assert calls == ["spark-ds41f"]
+
+
+def test_a_named_entry_without_a_price_keeps_its_name_and_an_unknown_cost(home):
+    _configure(home, {"my-box": {"base_url": URL, "api_key": "k-box-1234"}})
+    _agent("my-box").run_conversation("hello")
+    (turn,), calls = _rows(home)
+    assert turn == ("my-box", None, "my-box") and calls == ["my-box"]
+
+
+@pytest.mark.parametrize("case", ["bare block on the entry's URL", "alias URL", *OTHER_ADDRESS, "openrouter", "openai", "moonshotai"])
+def test_a_route_no_entry_name_proves_stays_custom(home, case):
+    """The first two dial the entry's URL without naming it: a URL is never evidence."""
+    if case == "bare block on the entry's URL":
+        _configure(home, SPARK, {"provider": "custom", "base_url": URL, "api_key": "k-spark-1234", "default": MODEL})
+        agent = _agent("custom")
+    elif case == "alias URL":
+        _configure(home, SPARK)
+        agent = _agent("custom", explicit_base_url=URL)
+    elif case in OTHER_ADDRESS:
+        _configure(home, SPARK)
+        agent = _agent("spark-ds41f", explicit_base_url=OTHER_ADDRESS[case])
+    else:
+        _configure(home, {case: {"base_url": URL, "api_key": "k-spark-1234"}})
+        agent = _agent(f"custom:{case}")
+    agent.run_conversation("hello")
+    (turn,), calls = _rows(home)
+    assert turn == ("custom", None, "custom") and calls == ["custom"]
+
+
+@pytest.mark.parametrize("key", ["team-box", "commandcode-chat"])
+def test_a_namespaced_model_keeps_the_price_its_endpoint_lists(home, monkeypatch, key):
+    """The endpoint's /models names ``acct/private-v7``; as bare ``custom`` the turn was priced from it.
+    ``commandcode-chat`` is also an alias of a built-in, which never shadows an entry."""
+    listed = {"acct/private-v7": {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
+    _configure(home, {key: {"base_url": URL, "api_key": "k-box-1234"}})
+    agent = _agent(f"custom:{key}", model="acct/private-v7")
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(WANT)
+    (turn,), calls = _rows(home)
+    assert turn == (key, pytest.approx(WANT), key) and calls == [key]
+
+
+def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):
+    """An OpenCode-family entry on an Anthropic-wire model dials its address without ``/v1``."""
+    from agent.dispatch_route import recorded_provider
+
+    monkeypatch.setenv("GO_BRIDGE_KEY", "k-go-1234")
+    _configure(home, {"opencode-go-bridge": {"base_url": "https://opencode.ai/zen/go/v1", "key_env": "GO_BRIDGE_KEY"}})
+    agent = _agent("opencode-go-bridge", model="minimax-m2.7")
+    assert not agent.base_url.rstrip("/").endswith("/v1")
+    assert recorded_provider(agent) == "opencode-go-bridge"
+
+
+@pytest.mark.parametrize("own, mode, dialled", [
+    ("https://relay.example/tenant", "chat_completions", "https://relay.example/tenant/v1"),
+    ("https://relay.example/tenant/v1", "anthropic_messages", "https://relay.example/tenant"),
+    ("https://relay.example/tenant", None, "https://relay.example/tenant/v1"),
+])
+def test_an_opencode_named_entry_dialled_where_the_runtime_would_not_send_it_stays_custom(home, own, mode, dialled):
+    """Prism 0251f7e6d073: a fixed ``api_mode`` is never normalized, and off opencode.ai ``/v1`` is never added."""
+    _configure(home, {"opencode-go-bridge": {"base_url": own, "api_key": "k-go-1234", **({"api_mode": mode} if mode else {})}})
+    from agent.dispatch_route import recorded_provider
+
+    agent = _agent("opencode-go-bridge", explicit_base_url=dialled)
+    assert agent.base_url.rstrip("/") == dialled
+    assert recorded_provider(agent) == "custom"
+
+
+def test_a_delegated_lane_named_after_a_vendor_is_priced_on_its_own_host():
+    """A delegated child records ``custom:<key>`` as its provider, with no dispatch lookup."""
+    from agent.usage_pricing import resolve_billing_route
+
+    def vendor(url):
+        return resolve_billing_route("kimi-k3.1-pro-abliterated", "custom:refuseless", url).provider == "refuseless"
+
+    assert (vendor("https://api.refuseless.com/v1"), vendor(None), vendor(URL)) == (True, True, False)
+
+
+REFUSELESS_MODEL = "kimi-k3.1-pro-abliterated"
+REFUSELESS_WANT = (1000 * 1.40 + 100 * 2.80) / 1e6
+
+
+@pytest.mark.parametrize("url, name, cost", [
+    ("http://127.0.0.1:8010/v1", "custom", WANT),
+    ("https://api.refuseless.com.evil.example/v1", "custom", WANT),
+    ("https://api.refuseless.com/v1", "refuseless", REFUSELESS_WANT),
+])
+def test_a_vendor_price_name_counts_only_on_the_vendors_host(home, monkeypatch, url, name, cost):
+    """Prism db59d3c313ac: elsewhere the endpoint's own /models tariff prices the turn, not the vendor's."""
+    listed = {REFUSELESS_MODEL: {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
+    _configure(home, {"refuseless": {"base_url": url, "api_key": "k-ref-1234"}})
+    agent = _agent("custom:refuseless", model=REFUSELESS_MODEL)
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(cost)
+    (turn,), calls = _rows(home)
+    assert turn == (name, pytest.approx(cost), name) and calls == [name]
+
+
+def test_a_route_returned_to_after_a_switch_keeps_its_name(home):
+    from agent.dispatch_route import recorded_provider
+
+    _configure(home, {**SPARK, "other": {"base_url": "http://10.0.0.8:8010/v1", "api_key": "k-other-1234"}})
+    agent = _agent("spark-ds41f")
+    assert recorded_provider(agent) == "spark-ds41f"
+    agent.requested_provider, agent.base_url = "other", "http://10.0.0.8:8010/v1"
+    assert recorded_provider(agent) == "other"
+    _configure(home)  # both entries are gone when the first route comes back
+    agent.requested_provider, agent.base_url = "spark-ds41f", URL
+    assert recorded_provider(agent) == "spark-ds41f"
+
+
+def test_two_entries_on_one_url_are_told_apart_by_the_requested_name(home):
+    _configure(home, {"first": {"base_url": URL, "api_key": "k-first-1234"}, **SPARK})
+    _agent("spark-ds41f").run_conversation("hello")
+    (turn,), calls = _rows(home)
+    assert turn[0] == "spark-ds41f" and calls == ["spark-ds41f"]
+
+
+def test_the_name_is_read_once_per_route_and_an_edit_does_not_rename_it(home):
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    replies = iter([True, False])
+
+    def _create(*_a, **_k):
+        _configure(home)  # the entry is gone while the turn runs
+        return _response(tool=next(replies))
+
+    agent.client.chat.completions.create.side_effect = _create
+    agent.run_conversation("hello")
+    (turn,), calls = _rows(home)
+    assert turn == ("spark-ds41f", pytest.approx(2 * WANT), "spark-ds41f") and calls == ["spark-ds41f"]
+
+
+def test_a_switch_away_mid_call_leaves_the_name_with_the_call_it_served(home):
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    replies = iter([True, False])
+
+    def _create(*_a, **_k):
+        tool = next(replies)
+        agent.provider = agent.requested_provider = "openrouter"
+        return _response(tool=tool)
+
+    agent.client.chat.completions.create.side_effect = _create
+    agent.run_conversation("hello")
+    assert sorted(_rows(home)[1]) == ["openrouter", "spark-ds41f"]
+
+
+def test_a_config_outage_records_the_turn_as_custom_and_never_ends_it(home, monkeypatch):
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+
+    def _down(*_a, **_k):
+        raise ConfigBackendUnavailable("backend down")  # a SystemExit
+
+    monkeypatch.setattr("hermes_cli.runtime_provider_custom.dispatched_entry_key", _down)
+    assert agent.run_conversation("hello")["final_response"] == "done"
+    assert agent.session_total_tokens == 1100
+    (turn,), calls = _rows(home)
+    assert turn == ("custom", None, "custom") and calls == ["custom"]
+
+
+def test_a_billed_reply_the_loop_drops_is_priced_on_the_entry(home):
+    from agent.chat_completion_helpers import _note_billed_response
+    from agent.conversation_loop import _settle_unaccepted_billed_responses
+
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    agent._current_turn_id = "t1"
+    _note_billed_response(agent, _response())
+    calls = []
+    assert _settle_unaccepted_billed_responses(agent, calls, "t1") == 1
+    assert calls[0]["billing_provider"] == "spark-ds41f"
+    assert agent.session_estimated_cost_usd == pytest.approx(WANT)
+
+
+def test_a_turn_abandoned_at_shutdown_is_recorded_under_the_entry(home):
+    from agent.turn_finalizer import emit_abandoned_session_ends
+
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    seen = []
+
+    def _create(*_a, **_k):
+        emit_abandoned_session_ends([agent], "shutdown")
+        seen.extend(_rows(home)[0])
+        return _response()
+
+    agent.client.chat.completions.create.side_effect = _create
+    agent.run_conversation("hello")
+    assert [row[0] for row in seen] == ["spark-ds41f"]
+
+
+def test_a_held_stream_receipt_is_priced_on_the_entry_it_was_dispatched_on(home):
+    import threading
+
+    from agent.chat_completion_stream_monitor import StreamingWaitMonitor
+    from agent.dispatch_route import live_route
+
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    dispatch = live_route(agent)
+    call = SimpleNamespace(
+        agent=agent, api_kwargs={}, _receipt_lock=threading.Lock(), _owned_receipts={1: (_response(), 0.1)},
+        _booked_attempts=set(), _receipt_task="", _dispatch=dispatch,
+        _request_route=tuple(dispatch[k] for k in ("model", "provider", "base_url", "api_mode")))
+    agent.provider = agent.requested_provider = "openrouter"  # the live route moved on
+    StreamingWaitMonitor._book_owned_receipts(call)
+    assert agent.session_estimated_cost_usd == pytest.approx(WANT)
