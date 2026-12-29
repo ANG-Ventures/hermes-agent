@@ -5,6 +5,7 @@ import math
 import time
 import hermes_time
 
+from agent.backend_identity import BackendIdentity, should_skip_candidate
 from agent.error_classifier import FailoverReason
 
 logger = logging.getLogger(__name__)
@@ -148,6 +149,32 @@ def _mark_entitlement_rejected_model(agent, api_error) -> bool:
         f"🚫 This account is not entitled to {model} via {provider}; it will be skipped "
         "until restart. Switch to an entitled model via /model or `hermes model`."
     )
+    return True
+
+
+def note_402(agent, status_code) -> None:
+    """On a 402 (the account behind the live route is out of credit) the rest of this turn's fallback
+    walk passes over the route. Held against the turn id, so the next turn asks again."""
+    if status_code != 402:
+        return
+    turn = getattr(agent, "_current_turn_id", None)
+    noted_turn, routes = vars(agent).get("_refused_402") or (None, ())
+    route = BackendIdentity.build(provider=agent.provider, model=agent.model, base_url=str(agent.base_url or ""))
+    agent._refused_402 = (turn, (*(routes if noted_turn == turn else ()), (route, agent.api_key)))
+
+
+def answered_402_this_turn(agent, fb: dict, fb_provider: str, fb_model: str) -> bool:
+    """True when chain entry ``fb`` is a route ``note_402`` recorded in this turn. An entry that
+    names another key is another account."""
+    turn, routes = vars(agent).get("_refused_402") or (None, ())
+    if not routes or turn != getattr(agent, "_current_turn_id", None):
+        return False
+    from hermes_cli.fallback_config import resolve_entry_api_key
+    entry = BackendIdentity.build(provider=fb_provider, model=fb_model, base_url=fb.get("base_url") or "")
+    entry_key = resolve_entry_api_key(fb)
+    if not any(should_skip_candidate(entry, route) and entry_key in (None, "", key) for route, key in routes):
+        return False
+    logger.warning("Fallback skip: %s/%s answered 402 (out of credit) earlier in this turn", fb_provider, fb_model)
     return True
 
 

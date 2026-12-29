@@ -64,6 +64,7 @@
    "hermes_cli.kanban_db.arm_review_stale_alerts",
    "hermes_cli.kanban_db.backfill_notify_sub_user_ids",
    "hermes_cli.kanban_db.backfill_unhomed",
+   "hermes_cli.kanban_db.card_home_fields",
    "hermes_cli.kanban_db.clear_all_lane_model_overrides",
    "hermes_cli.kanban_db.clear_lane_model_override",
    "hermes_cli.kanban_db.clear_pin_flagship_reason",
@@ -247,6 +248,7 @@
   "hermes_cli.kanban_db.board_identity_matches": "local_policy",
   "hermes_cli.kanban_db.board_stats": "record",
   "hermes_cli.kanban_db.build_worker_context": "record",
+  "hermes_cli.kanban_db.card_home_fields": "local_only",
   "hermes_cli.kanban_db.child_ids": "record",
   "hermes_cli.kanban_db.child_links": "record",
   "hermes_cli.kanban_db.clear_all_lane_model_overrides": "local_only",
@@ -1259,6 +1261,12 @@
      "mode": "positional"
     },
     {
+     "callee": "hermes_cli.kanban_db.card_home_fields",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_db.find_stranded_by_triage",
      "count": 1,
      "kind": "handle",
@@ -1864,6 +1872,12 @@
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
      "count": 8,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.card_home_fields",
+     "count": 1,
      "kind": "handle",
      "mode": "positional"
     },
