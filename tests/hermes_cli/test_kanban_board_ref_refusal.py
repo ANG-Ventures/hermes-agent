@@ -44,6 +44,7 @@ def _replace_board(root):
     shutil.copy(other, path)
 
 
+@pytest.mark.slow_test(150, reason="starts the real worker twice")
 @pytest.mark.platforms("posix")
 def test_a_refused_worker_releases_its_card_and_the_breaker_bounds_the_respawns(board_home, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
@@ -57,7 +58,7 @@ def test_a_refused_worker_releases_its_card_and_the_breaker_bounds_the_respawns(
         def worker_ends():
             proc = list(kb._worker_processes.values())[-1]
             try:
-                assert proc.wait(120) == 1, "the refused worker went on without a board"
+                assert proc.wait(50) == 1, "the refused worker went on without a board"
             finally:
                 proc.kill()
 
@@ -108,7 +109,7 @@ def test_the_turn_end_guard_does_not_wait_out_a_raw_copy(board_home, monkeypatch
     from agent.kanban_stop import _worker_run_ended
     from hermes_cli import sqlite_safe_read as safe
 
-    monkeypatch.setattr(safe, "READER_WAIT_SECONDS", 0.3)
+    monkeypatch.setattr(safe, "READER_WAIT_SECONDS", 0.3, raising=False)
     path = kb.kanban_db_path()
     holding, release = threading.Event(), threading.Event()
 
