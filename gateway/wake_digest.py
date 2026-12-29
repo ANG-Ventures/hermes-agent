@@ -75,3 +75,7 @@ def line_text(event: Any) -> str:
     """The text of *event*'s card line in a digest."""
     meta = getattr(event, "metadata", None) or {}
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
+
+
+def is_failsafe(event: Any) -> bool:
+    return "FAILSAFE" in (getattr(event, "text", None) or "")
