@@ -102,8 +102,11 @@ def rebuild_is_running(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -
 
 def rebuild_was_interrupted(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
     """A rebuild left a new or an old index behind and nobody is working on it."""
-    left = _new_index_is_left(conn, spec) or _retired_tables(conn, spec)
-    return bool(left) and not rebuild_is_running(conn, spec)
+    return rebuild_left_something(conn, spec) and not rebuild_is_running(conn, spec)
+
+
+def rebuild_left_something(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
+    return bool(_new_index_is_left(conn, spec) or _retired_tables(conn, spec))
 
 
 def _new_index_is_left(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> bool:
