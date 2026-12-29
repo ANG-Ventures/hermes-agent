@@ -1,5 +1,5 @@
-"""t_9ff7880c: ``person_edits`` is refused beside masked texts and beside an enrollment profile, and what it does on the boards that
-are left when a send does not show, when two texts are held for two reasons, and when a rule of the board refuses a text.
+"""t_9ff7880c, t_f96b8f73: ``person_edits`` is refused beside masked texts, an enrollment profile and the intake of people's
+issues, and what it does on the boards that are left when a send does not show, when two texts are held for two reasons, and when a rule of the board refuses a text.
 Real verbs against the recorded GraphQL fake; made-up text, no network."""
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from hermes_cli import kanban_linear_out as lo, kanban_linear_person as person, 
 from tests.hermes_cli.linear_fake import PERSON, FakeLinear
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
 from tests.hermes_cli import test_kanban_linear_split_index as split_index
-from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, KEY, OLD, Board, _masks
+from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, KEY, OLD, Board, _masks, lift
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -29,6 +29,8 @@ def b(tmp_path, monkeypatch, all_assignees_spawnable):
 def _native_card(tmp_path, monkeypatch, on=True, first=None):
     """A confirmed card of an issue a person created. ``first`` breaks its first send, which only binds it, returns what
     ends that, and leaves the card at that."""
+    if on:
+        lift(monkeypatch)
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     _native_board(tmp_path, monkeypatch, creators=[PERSON])
@@ -66,11 +68,12 @@ def _rule(monkeypatch, refused, body_rule=False):
         monkeypatch.setattr(citation, "validate_fields", check)
 
 
-# --- the key is refused beside two others -------------------------------------------------------------------------------
+# --- the key is refused beside others -----------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("argv", [("linear-sync",), ("linear-sync", "--dry-run")], ids=["sync", "dry_run"])
 @pytest.mark.parametrize("key,value", [("masked_texts", "true"), ("enrollment_profile", "split"),
-                                       ("enrollment_profile", "large"), ("enrollment_profile", "compact")])
+                                       ("enrollment_profile", "large"), ("enrollment_profile", "compact"),
+                                       ("intake_creators", "[]"), ("intake_scope", "dedicated-team")])
 def test_person_edits_is_refused_beside(tmp_path, monkeypatch, all_assignees_spawnable, key, value, argv):
     monkeypatch.setattr(split_index, "SPLIT", f"        enrollment_profile: {value}\n")   # what the board is enrolled with
     b = Board(tmp_path, monkeypatch, split=key == "enrollment_profile", on=False)
@@ -78,6 +81,9 @@ def test_person_edits_is_refused_beside(tmp_path, monkeypatch, all_assignees_spa
     if key == "masked_texts":
         _masks(b)
         assert b.sync()["exit"] == 0
+    elif key.startswith("intake"):
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text() + f"        {key}: {value}\n")
     b.edit("--title", AGENT)
     b.fake.person_edit(b.iid, title=HUMAN)
     b.switch(True)
@@ -95,6 +101,26 @@ def test_person_edits_is_refused_beside(tmp_path, monkeypatch, all_assignees_spa
 def test_person_edits_is_on_beside_anything_else(more):
     assert settings.person_edits({"person_edits": True, **more})
     assert not settings.person_edits({"person_edits": False, "masked_texts": True, "enrollment_profile": "split"})
+
+
+def test_a_board_with_a_card_of_a_persons_issue_is_refused_until_the_key_is_gone(tmp_path, monkeypatch, all_assignees_spawnable):
+    """t_f96b8f73. Its intake is off again, so its settings alone do not say it."""
+    b = _native_card(tmp_path, monkeypatch, on=False)
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text("".join(line for line in cfg.read_text().splitlines(True) if "intake_" not in line))
+    b.edit("--title", AGENT, "--priority", "10")
+    b.fake.person_edit(b.iid, description="bravo step", priority=1)
+    b.switch(True)
+    was, asked = (b.local, b.issue, b.held), len(b.fake.http)
+    for argv in (("linear-sync",), ("linear-sync", "--dry-run"), ("linear-unenrol", "--name", b.card)):
+        step = b.run(*argv)
+        assert step["exit"] == 2 and f"refused: {person.NATIVE}:{b.card}: " in step["stderr"], step
+    step = b.run("claim", b.card)
+    assert step["exit"] == 1 and f"linear_{person.NATIVE}" in step["stderr"] and b.card in step["stderr"], step
+    assert f"linear_{person.NATIVE}" in b.run("show", b.card)["stdout"]
+    assert (b.local, b.issue, b.held) == was and len(b.fake.http) == asked   # nothing read, sent or imported
+    b.switch(False)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body priority local=10 linear=1"]
 
 
 # --- a send that does not show ------------------------------------------------------------------------------------------
@@ -220,23 +246,6 @@ def test_the_text_only_the_person_can_correct_is_held_once_the_collision_is_rele
 
 # --- a rule of the board refuses a text ---------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("agent", [(), ("--body", "alpha step"), ("--priority", "95")], ids=["clean", "body", "priority"])
-def test_a_priority_beside_a_text_a_rule_refuses_is_not_lost(b, agent):
-    """Prism a1f1943a3708. Taken at once, unless the board changed its own too: then that one goes over it when the hold ends."""
-    _rule(b.monkeypatch, HUMAN)
-    if agent:
-        b.edit(*agent)
-    b.fake.person_edit(b.iid, title=HUMAN, priority=4)
-    for _ in range(3):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and b.local[0] == OLD
-        assert b.issue[2] == 4 and b.local[2] == {("--priority", "95"): 95}.get(agent, 10) and len(b.said()) == 1
-    b.fake.person_edit(b.iid, title="alpha card three")
-    for _ in range(2):
-        assert b.sync()["exit"] == 0 and b.held == []
-    both = agent[:1] == ("--priority",)
-    assert (b.local[2], b.issue[2]) == ((95, 1) if both else (10, 4)) and len(b.events(person.PRIORITY_EVENT)) == both
-
-
 def test_a_priority_a_rule_refuses_as_well_stops_no_sync(b):
     """Whatever the write of the priority alone runs into, the text is held, and the priority is not taken for settled."""
     def never(*args, **kwargs):
@@ -245,7 +254,8 @@ def test_a_priority_a_rule_refuses_as_well_stops_no_sync(b):
     b.fake.person_edit(b.iid, title=HUMAN, priority=4)
     b.monkeypatch.setattr(kb, "edit_task", never)
     for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"] and b.local == (OLD, "alpha note", 75)
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken priority local=75 linear=4"]
+        assert b.local == (OLD, "alpha note", 75)
     b.monkeypatch.setattr(kb, "edit_task", edit)
     for _ in range(2):                                             # the priority by the poll after it
         assert b.sync()["exit"] == 0 and b.held == [] and b.local[0] == HUMAN
@@ -282,15 +292,11 @@ def test_a_person_release_is_not_refused_for_the_boards_own_text(b):
 
 # --- a release settles what its hold names ------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("theirs", [None, 4], ids=["agent_only", "both"])
-def test_a_person_release_of_the_title_leaves_the_agents_priority(b, theirs):
-    """The next flush then sends the priority as any other: over the person's, and the event has both."""
+def test_a_person_release_of_the_title_leaves_a_priority_only_the_agent_changed(b):
     b.edit("--title", AGENT)
     b.fake.person_edit(b.iid, title=HUMAN)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"]
     b.edit("--priority", "95")
-    if theirs:
-        b.fake.person_edit(b.iid, priority=theirs)
     flush, after = lo.flush_cards, []
 
     def look(*args, **kwargs):
@@ -300,8 +306,6 @@ def test_a_person_release_of_the_title_leaves_the_agents_priority(b, theirs):
     assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0 and after == [95]
     assert b.sync()["exit"] == 0 and b.held == [] and b.local[0] == b.issue[0] == HUMAN and b.state == lo.CONFIRMED
     assert (b.local[2], b.issue[2]) == (95, 1)
-    told = [(event["person"], event["agent"]) for event, _ in b.events(person.PRIORITY_EVENT)]
-    assert told == ([(10, 95)] if theirs else [])                     # as the poll would import it
 
 
 @pytest.mark.parametrize("title", [None, HUMAN], ids=["body_only", "and_a_title"])

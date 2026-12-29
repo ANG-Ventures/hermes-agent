@@ -62,7 +62,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_parts as pt
-from hermes_cli import kanban_linear_secret_release as sr
+from hermes_cli import kanban_comment_archive as ca, kanban_linear_secret_release as sr
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 from hermes_cli.kanban_linear_quota import PACED
 
@@ -494,11 +494,10 @@ def stored_index_format(conn: sqlite3.Connection) -> Optional[str]:
 def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = None,
            large: bool = False, compact: bool = False, attribution: bool = False,
            split: bool = False, continues: bool = False) -> cap.Enrollment:
-    """Create the OUT tables, then enroll capture (schema, triggers, snapshot: every card starts pending). ``board``:
-    the slug written in the owner row (default: the board owning the file). A file whose owner row names another
-    board, or another enrollment, is refused. ``compact`` / ``split``: the ci2 / ci3 comment index; the format is stored
-    in the owner-row transaction of a fresh enrollment, and a file whose records (live or retained) are in another
-    format is refused before anything is written. ``continues``: the board's ``reenrol_continues``."""
+    """Create the OUT tables, then enroll capture (every card starts pending). ``board``: the slug in the owner row (default:
+    the board owning the file); a file of another board, or another enrollment, is refused. ``compact`` / ``split``: the
+    ci2 / ci3 comment index, stored with a fresh enrollment; a file whose records (live or retained) are in another format
+    is refused before a write. ``continues``: the board's ``reenrol_continues``; refused while a sent comment is gone."""
     if conn.in_transaction:
         raise cap.CaptureError("enroll needs a connection with no open transaction")
     board = board or _board_of(conn) or ""
@@ -520,10 +519,11 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
             raise LinearOutRefused(REFUSE_FORMAT, f"refused ({REFUSE_FORMAT}): this board's Linear records use the "
                                    f"{stored} comment index, the configuration asks for {index_format(compact, split)}; "
                                    "the format of existing records never changes; nothing changed")
-        too_large = (_size_refusal(conn, large=large, compact=compact, attribution=attribution, split=split,
-                                   continues=continues) if current is None else None)
-        if too_large:
+        if current is None and (too_large := _size_refusal(conn, large=large, compact=compact, attribution=attribution,
+                                                           split=split, continues=continues)):
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
+        if current is None and continues and kept and (gone := ca.enrol_refusal(conn, board)):
+            raise LinearOutRefused(ca.ENROL_MISSING, gone)
         with _txn(conn):
             for sql in _SCHEMA:
                 conn.execute(sql)
@@ -961,13 +961,12 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     """The decision on the pre-read ``remote``, before any send: ``(CONFIRMED, "")`` when Linear holds it already,
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
     text about to be sent is stored first). ``verdict``: of ``kanban_linear_person.judge``, for a ``person_edits`` card."""
-    from hermes_cli import kanban_linear_person as person
     if rev.kind == "card" and remote and remote.get("status_request"):
         reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
         if reason:
             return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
-        person.confirm(conn, rev, remote, verdict is not None)
+        _confirm(conn, rev, remote)
         return CONFIRMED, ""
     if rev.kind == "comment" and conn.execute(
             "SELECT 1 FROM kanban_linear_out_confirmed WHERE kind = 'comment' AND key = ? AND generation < ?",
@@ -983,25 +982,25 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
             found["body"], (rev.payload.get("state") or {}).get("body")) and not agent_released(conn, rev.key):
         _hold(conn, rev, remote, ORIGIN_LINE, comments)   # H1: an unsupported record; nothing is sent over it
         return CONFLICT, ORIGIN_LINE
-    held = person.edits(conn, rev, remote) if verdict is None else verdict.held
+    from hermes_cli import kanban_linear_person as person
+    held = person.edits(conn, rev, remote) if verdict is None else person.held(conn, rev, remote, verdict)
     if held:   # B3: one hold for every field a person changed, both values of priority in the record, nothing sent
-        _hold(conn, rev, remote, _hold_reason(rev, remote, held), comments)
+        _hold(conn, rev, remote, _hold_reason(rev, remote, list(held)), comments)
     if held or verdict and verdict.why:
         return (CONFLICT, "person_edit") if held else (PENDING, verdict.why)
     if _texts(rev.payload) is not None:
         with _txn(conn):  # before the send: a later pre-read of this text is our own write, not a person's
             found = _texts(remote)
             local = rev.payload["state"].get("body")
-            sending = {f: v for f, v in _text_values(_guarded(rev.payload)).items() if not verdict or f not in verdict.left_out}
+            sending = _text_values(_guarded(rev.payload))
             if found is not None and conn.execute(
                     "SELECT 1 FROM kanban_linear_out_text WHERE card = ? AND field IN ('title', 'body') "
                     "AND hash IS NOT NULL", (rev.key,)).fetchone():
                 # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
                 baseline = _text_values(found, local, remote=True)
-                if "initial_priority" in remote or verdict is not None:
-                    # The native record owns the provider's initial bucket; keep the distinct local guard. A
-                    # ``person_edits`` board has judged Linear's, and a send that fails must not make it the baseline.
+                if "initial_priority" in remote:
+                    # The native record owns the provider's initial bucket; keep the distinct local guard.
                     baseline.pop("priority", None)
                 _set_texts(conn, rev.key, baseline, "hash")
             _set_texts(conn, rev.key, sending, "sent_hash")
@@ -1012,7 +1011,6 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
                 raised: bool, comments: Any, transport: Any = None) -> tuple[str, str]:
     """The decision on the read-back ``remote`` of a sent revision (``raised``: the send raised, outcome unknown).
     A card of a ``person_edits`` board is judged by ``kanban_linear_person.after_send``."""
-    from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
     reason = "send_uncertain" if raised else "readback_absent"
     if rev.kind == "card" and remote and remote.get("status_request"):
         if not raised:   # the one write over the person's state went out: a state still off is a new request
@@ -1021,12 +1019,14 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         held = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
         return (CONFLICT, held) if held else (PENDING, reason)
     if _matches(remote, rev.payload, _loose(conn, rev)):
-        person.confirm(conn, rev, remote, getattr(transport, "person_edits", False))
+        _confirm(conn, rev, remote)
         return CONFIRMED, ""
     if rev.kind == "comment" and remote and remote.get("comment_refusal"):
         return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
-    if rev.kind == "card" and remote and getattr(transport, "person_edits", False):
-        return person.after_send(conn, transport, rev, before, remote, raised)
+    from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
+    if rev.kind == "card" and remote and getattr(transport, "person_edits", False) and (
+            judged := person.after_send(conn, transport, rev, before, remote, raised)):
+        return judged
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"
@@ -1519,7 +1519,7 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                     tally[card][3].add(rev.key)
                 continue
             if i not in after:
-                person.landed_unread(conn, transport, rev, before, i in raised or alias_error)
+                person.landed_unread(conn, transport, rev, i in raised or alias_error)
                 stop(card, PENDING, "read_failed")
                 continue
             # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole
@@ -1569,9 +1569,6 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                                   (card,)).fetchone()[0])
         if reason.startswith("status_request ") or first.get("status_request"):
             raise LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
-        from hermes_cli import kanban_linear_person as person
-        if getattr(transport, "person_edits", False):
-            return person.release(conn, transport, card, reason, first, stands)
         live = _guarded(first)
         # B3: the found tuple becomes the confirmed one. Priority is a held field when the hold named it or Linear's
         # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now
@@ -1580,6 +1577,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         prior = first.get("initial_priority", prior)
         held_priority = " priority " in f"{reason} " or (
             prior is not None and prior != _guard("priority", live["priority"]))
+        if getattr(transport, "person_edits", False):
+            from hermes_cli import kanban_linear_person as person
+            return person.release(conn, transport, card, reason, first, stands, held_priority)
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
         before = (cap._state(conn, "card", card) or {}).get("body")

@@ -63,6 +63,10 @@
    "reason": "the SQLite store: read and write helpers of the typed card records",
    "approved": "t_a8509367"
   },
+  "hermes_cli/kanban_records_close.py": {
+   "reason": "the SQLite store: close_conditions",
+   "approved": "t_354525d5"
+  },
   "hermes_cli/kanban_records_decisions.py": {
    "reason": "the SQLite store: decisions and the block event a ruling answers",
    "approved": "t_1798345c"
@@ -285,6 +289,8 @@
   "hermes_cli/kanban_artifact_pointer.py::collect": {"approved": "legacy-baseline", "findings": {"read:task_attachments": 1, "read:task_comments": 1, "read:task_runs": 1, "read:tasks": 1}},
   "hermes_cli/kanban_artifact_pointer.py::main": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "escape:backfill": 1}},
   "hermes_cli/kanban_artifact_pointer.py::stamp": {"approved": "legacy-baseline", "findings": {"read:tasks": 1, "write:tasks": 1}},
+  "hermes_cli/kanban_attr_backfill.py::_differences": {"approved": "t_2bbb9e05: records.placement rollback tool (hermes-agent#2236, D2 P3, card t_07630c00 item 5, merged on the operator's read). It compares body with attribute rows on every board and restores the body with a compare-and-swap UPDATE; edit_task cannot do this, it re-syncs the rows from the body and has no compare-and-swap", "findings": {"read:tasks": 1}},
+  "hermes_cli/kanban_attr_backfill.py::_to_body": {"approved": "t_2bbb9e05: records.placement rollback tool (hermes-agent#2236, D2 P3, card t_07630c00 item 5, merged on the operator's read). It compares body with attribute rows on every board and restores the body with a compare-and-swap UPDATE; edit_task cannot do this, it re-syncs the rows from the body and has no compare-and-swap", "findings": {"connect:connect": 1, "connect:connect_readonly": 1, "escape:_differences": 2, "exec": 3, "write:tasks": 1}},
   "hermes_cli/kanban_attr_backfill.py::main": {"approved": "t_4176010f", "findings": {"connect:connect": 1, "connect:connect_readonly": 1, "escape:reconcile": 2, "exec": 1}},
   "hermes_cli/kanban_attr_backfill.py::reconcile": {"approved": "t_4176010f", "findings": {"read:tasks": 1}},
   "hermes_cli/kanban_board_anchor.py::BoardAnchor.refresh": {"approved": "legacy-baseline", "findings": {"connect:_open_idle": 1}},
@@ -308,6 +314,7 @@
   "hermes_cli/kanban_comment_archive.py::_store": {"approved": "t_9e527912: the runtime's own door for the comments of closed cards Linear does not hold, under the board's write lock; pending the operator's read of its PR", "findings": {"dynamic": 3, "write:task_comments": 5}},
   "hermes_cli/kanban_comment_archive.py::bring_back": {"approved": "t_9e527912: the runtime's own door for the comments of closed cards Linear does not hold, under the board's write lock; pending the operator's read of its PR", "findings": {"connect:_archive": 1, "dynamic": 2, "escape:_held": 1, "read:task_comments": 1, "write:task_comments": 1}},
   "hermes_cli/kanban_comment_archive.py::eligible": {"approved": "t_9e527912: the runtime's own door for the comments of closed cards Linear does not hold, under the board's write lock; pending the operator's read of its PR", "findings": {"dynamic": 2, "read:task_comments": 2, "read:task_links": 1, "read:tasks": 2}},
+  "hermes_cli/kanban_comment_archive.py::enrol_refusal": {"approved": "t_48f28107: read only, before a second Linear enrolment: which mapped comments the board lacks, and whose they are by the archive beside it; pending the operator's read of its PR", "findings": {"connect:_archive": 1, "dynamic": 1, "escape:archived_comments": 1, "read:task_comments": 1, "read:tasks": 1}},
   "hermes_cli/kanban_comment_archive.py::make_whole": {"approved": "t_9e527912: the runtime's own door for the comments of closed cards Linear does not hold, under the board's write lock; pending the operator's read of its PR", "findings": {"connect:connect_tracked": 1, "escape:_has": 1, "escape:bring_back": 1, "escape:moved": 1, "exec": 5}},
   "hermes_cli/kanban_comment_archive.py::marked": {"approved": "t_9e527912: the runtime's own door for the comments of closed cards Linear does not hold, under the board's write lock; pending the operator's read of its PR", "findings": {"connect:connect_tracked": 1, "escape:moved": 1}},
   "hermes_cli/kanban_comment_archive.py::move": {"approved": "t_9e527912: the runtime's own door for the comments of closed cards Linear does not hold, under the board's write lock; pending the operator's read of its PR", "findings": {"connect:_archive": 1, "escape:_move_batch": 1}},

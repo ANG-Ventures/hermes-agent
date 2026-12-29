@@ -29,9 +29,9 @@ HOLD = "On hold: "
 
 
 def lift(monkeypatch):
-    """``person_edits`` is refused beside an enrollment profile and beside masked texts (t_9ff7880c), and on a board that has had
-    masks (t_003374ba). The code for both is still there, and so are its tests: this is what turning them on together again
-    would do."""
+    """``person_edits`` is refused beside an enrollment profile and beside masked texts (t_9ff7880c), on a board that has had
+    masks (t_003374ba), and beside the intake of people's issues (t_f96b8f73). The code for these is still there, and so are
+    its tests: this is what turning them on together again would do."""
     monkeypatch.setattr(settings, "person_edits", lambda entry: settings._switch(entry, settings.PERSON_EDITS_KEY))
     monkeypatch.setattr(person, "refusal", lambda conn, entry: "")
 
@@ -479,21 +479,21 @@ def test_an_inline_send_that_was_not_read_back_is_a_baseline_too(tmp_path, monke
         return reply
     batch = b.fake._ReadBatch
     monkeypatch.setattr(b.fake, "_IssueUpdate", then_down)
-    b.run("edit", b.card, "--title", AGENT, "--priority", "40")
+    b.run("edit", b.card, "--title", AGENT)
     assert b.issue[0] == AGENT and b.state == lo.PENDING
     for name, real in (("_IssueUpdate", update), ("_Issue", read), ("_ReadBatch", batch)):
         monkeypatch.setattr(b.fake, name, real)
-    b.fake.person_edit(b.iid, title=OLD, priority=2)
-    for _ in range(2):                                             # the priority by the poll after it
+    b.fake.person_edit(b.iid, title=OLD)
+    for _ in range(2):
         assert b.sync()["exit"] == 0 and b.held == []
-    assert b.local == (OLD, "alpha note", 70) and b.issue == (OLD, "alpha note", 2)
+    assert b.local == (OLD, "alpha note", 75) and b.issue == (OLD, "alpha note", 2)
 
 
 @pytest.mark.parametrize("read_back", [True, False])
 def test_a_person_who_restores_the_old_values_after_our_write_is_followed(b, read_back):
     """Linear accepted our write, so what it held before is a person's change like any other, also when our read-back
     failed."""
-    b.edit("--title", AGENT, "--body", "alpha step", "--priority", "40")
+    b.edit("--title", AGENT, "--body", "alpha step")
     write, read = b.fake._write_batch, b.fake._ReadBatch
 
     def lost(v):
@@ -502,17 +502,17 @@ def test_a_person_who_restores_the_old_values_after_our_write_is_followed(b, rea
     def then_person(query, v):
         b.monkeypatch.setattr(b.fake, "_write_batch", write)
         reply = write(query, v)
-        assert b.issue == (AGENT, "alpha step", 3)
-        b.fake.person_edit(b.iid, title=OLD, priority=2)
+        assert b.issue == (AGENT, "alpha step", 2)
+        b.fake.person_edit(b.iid, title=OLD)
         if not read_back:
             b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
         return reply
     b.monkeypatch.setattr(b.fake, "_write_batch", then_person)
     assert b.sync()["exit"] == 3 and b.held == []
     b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
-    for _ in range(2):                                             # the priority by the poll after it
+    for _ in range(2):
         assert b.sync()["exit"] == 0 and b.held == []
-    assert b.local == (OLD, "alpha step", 70) and b.issue == (OLD, "alpha step", 2) and b.state == lo.CONFIRMED
+    assert b.local == (OLD, "alpha step", 75) and b.issue == (OLD, "alpha step", 2) and b.state == lo.CONFIRMED
 
 
 @pytest.mark.parametrize("stands,title", [("agent", AGENT), ("person", OLD)])
@@ -539,7 +539,7 @@ def test_a_person_who_undoes_our_write_exactly_is_held_not_overwritten(b, stands
 
 
 def test_a_stale_read_back_loses_neither_text(b):
-    b.edit("--title", AGENT, "--priority", "40")
+    b.edit("--title", AGENT)
     before, write, read = b.fake._node(b.fake.issues[b.iid]), b.fake._write_batch, b.fake._Issue
 
     def then_stale(query, v):
@@ -547,12 +547,12 @@ def test_a_stale_read_back_loses_neither_text(b):
         return write(query, v)
     b.monkeypatch.setattr(b.fake, "_write_batch", then_stale)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] \
-        and b.local == (AGENT, "alpha note", 40)
+        and b.local[:2] == (AGENT, "alpha note")
     b.monkeypatch.setattr(b.fake, "_write_batch", write)
     b.monkeypatch.setattr(b.fake, "_Issue", read)
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
     assert b.sync()["exit"] == 0 and b.held == []
-    assert b.local == (AGENT, "alpha note", 40) and b.issue == (AGENT, "alpha note", 3) and b.state == lo.CONFIRMED
+    assert b.local[:2] == b.issue[:2] == (AGENT, "alpha note") and b.state == lo.CONFIRMED
 
 
 def test_a_persons_edits_are_seen_behind_a_live_panel_of_ours(tmp_path, monkeypatch, all_assignees_spawnable):
@@ -957,6 +957,7 @@ def test_the_claim_door_merges_too(b):
 
 
 def test_an_issue_the_person_created_merges_like_any_other(tmp_path, monkeypatch, all_assignees_spawnable):
+    lift(monkeypatch)
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     _native_board(tmp_path, monkeypatch, creators=[PERSON])
@@ -968,11 +969,11 @@ def test_an_issue_the_person_created_merges_like_any_other(tmp_path, monkeypatch
         card = _candidate(conn)
     b = Board.__new__(Board)
     b.fake, b.card, b.iid, b.start, b.real = fake, card, NATIVE, 0, False
-    b.edit("--title", AGENT, "--priority", "40")
-    fake.person_edit(NATIVE, description="bravo step", priority=1)
+    b.edit("--title", AGENT)
+    fake.person_edit(NATIVE, description="bravo step")
     step = b.sync()
     assert step["exit"] == 0 and b.held == [] and b.said() == [], step
-    assert b.local == (AGENT, "bravo step", 40) and b.issue == (AGENT, "bravo step", 3) and b.state == lo.CONFIRMED
+    assert b.local[:2] == b.issue[:2] == (AGENT, "bravo step") and b.state == lo.CONFIRMED
     b.edit("--title", "alpha card three")
     fake.person_edit(NATIVE, title=HUMAN)
     assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and len(b.said()) == 1
@@ -1003,7 +1004,6 @@ def test_a_priority_only_the_person_changed_stands_and_the_next_poll_takes_it(b,
     assert step["exit"] == 0 and b.held == [] and b.issue == (AGENT, "alpha note", 1), step
     assert b.sync()["exit"] == b.sync()["exit"] == 0            # a claim is itself something to send first
     assert b.local == (AGENT, "alpha note", 90) and b.issue == (AGENT, "alpha note", 1)
-    assert b.events(person.PRIORITY_EVENT) == []                   # the agent had not touched it
 
 
 def test_a_claim_leaves_the_persons_priority_when_the_texts_already_agree(b):
