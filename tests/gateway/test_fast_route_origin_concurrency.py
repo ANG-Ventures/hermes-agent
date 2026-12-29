@@ -147,7 +147,7 @@ def test_two_sessions_on_one_runner_keep_their_own_origin_and_tier(partner, firs
         for th in threads:
             th.start()
         for th in threads:
-            th.join(60)
+            th.join()  # no deadline: a late turn must not build with the stubs gone; the file timeout bounds a hang
     assert not errors, errors
     for who in order:
         wire = seen[who]
