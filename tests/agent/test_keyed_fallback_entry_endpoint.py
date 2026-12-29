@@ -276,12 +276,10 @@ ENDS_WHEN_SKIPPED = {
 
 
 # Rows still wrong. Strict: a fix has to delete its line here.
-STORED_KEY_ON_FIRST_TURN = "t_d48779d2: the first turn swaps the stored key in for the entry's"
 TASK_ROUTE = ("t_20d3f1c5 handback: _resolve_task_provider_model does not pair a task's key; a task it must skip"
               " has no way into its fallback_chain yet")
 VISION_KEY = "t_20d3f1c5 handback: the vision resolver drops a task key that has no base_url and sends the stored key"
 KNOWN_WRONG = {
-    (_agent_init_walk, "anthropic-main-relay"): STORED_KEY_ON_FIRST_TURN,
     **{(path, case): TASK_ROUTE for path in (_task_primary, _task_primary_async) for case in CASES
        if case not in ("deepseek", "openrouter-main-relay")},
     **{(_task_vision, case): VISION_KEY for case in CASES if case != "zai"},
@@ -335,9 +333,8 @@ def test_an_entrys_key_only_reaches_its_own_endpoint(wire, monkeypatch, caplog, 
     assert not error
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=STORED_KEY_ON_FIRST_TURN)
 def test_a_pre_agent_fallback_keeps_the_entrys_key_on_its_first_turn(wire, monkeypatch):
-    """Separate fault: the ``.env`` refresh swaps the stored key in before the first request."""
+    """The ``.env`` refresh must not swap the stored key in before the first request."""
     monkeypatch.setenv("DEEPSEEK_API_KEY", STORED)
     _resolution_time_walk({"provider": "deepseek", "model": "deepseek-chat", "api_key": BACKUP})
     assert {key for _url, key, _probe in wire} == {BACKUP}

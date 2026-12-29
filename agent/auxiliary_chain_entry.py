@@ -5,10 +5,15 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
+from agent.entry_key_note import note_entry_key
+
 logger = logging.getLogger(__name__)
 
 # Providers whose profile picks the endpoint from the key's prefix (``ProviderProfile.runtime_base_url``).
 _ENDPOINT_BY_KEY_PREFIX = frozenset({"kimi-coding", "kimi-coding-cn"})
+
+# Set on a resolved ``{provider: auto}`` entry: its key is the main model's, not the entry's own.
+MAIN_RUNTIME_KEY = "_main_runtime_key"
 
 
 class _NoEndpointForKey(Exception):
@@ -43,8 +48,8 @@ def _pair(entry: dict[str, Any], key: Any, label: str) -> Optional[dict[str, Any
     # As the router does: a provider with its own branch (OpenRouter) never reads ``providers:``; for the
     # others an entry there, under the raw or canonical name, supplies its own URL.
     name = aux._normalize_aux_provider(provider)
-    named = name not in aux._EXPLICIT_PROVIDER_BRANCHES and (
-        aux._named_custom_provider_present(provider) or aux._named_custom_provider_present(name))
+    named = "" if name in aux._EXPLICIT_PROVIDER_BRANCHES else next(
+        (n for n in (provider, name) if aux._named_custom_provider_present(n)), "")
     try:
         # A callable key is a main runtime's token provider, not a key with an endpoint of its own.
         own_url = base_url or (None if named or callable(key) else _provider_own_url(name, key))
@@ -52,6 +57,8 @@ def _pair(entry: dict[str, Any], key: Any, label: str) -> Optional[dict[str, Any
         logger.warning("%s (%s/%s) skipped: it has its own key and no base_url, and no endpoint is known for that "
                        "key. Fix: add base_url to the entry.", label, provider, entry.get("model") or "default")
         return None
+    if not entry.get(MAIN_RUNTIME_KEY):
+        note_entry_key(key, name, named)
     return {**entry, "api_key": key, **({"base_url": own_url} if own_url else {})}
 
 

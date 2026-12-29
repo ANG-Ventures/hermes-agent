@@ -36,7 +36,7 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
-from agent.auxiliary_chain_entry import own_route_entry, pair_entry_key
+from agent.auxiliary_chain_entry import MAIN_RUNTIME_KEY, own_route_entry, pair_entry_key
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
     fast_catalog_provider)
@@ -4775,6 +4775,7 @@ def resolve_auto_chain_entry(
         resolved["base_url"] = route_base_url
     if route_api_key:
         resolved["api_key"] = route_api_key
+        resolved[MAIN_RUNTIME_KEY] = True
     if api_mode:
         resolved["api_mode"] = api_mode
     if named_custom_runtime(route_provider, runtime.get("requested_provider"), route_base_url, route_api_key):

@@ -2,6 +2,7 @@
 
 from unittest.mock import MagicMock, patch
 
+from agent.auxiliary_chain_entry import pair_entry_key
 from agent.route_binding import reinstall_primary_runtime
 from run_agent import AIAgent
 
@@ -45,13 +46,23 @@ def test_without_explicit_key_global_refresh_still_applies():
     assert agent._anthropic_api_key == _OAUTH
 
 
-def test_explicit_oauth_token_still_rotates():
-    old = "sk-ant-oat01-old-explicit"
+def test_an_entrys_oauth_token_is_renewed_only_after_a_401_by_its_own_login():
+    """The stored login never replaces it; the credential that issued it renews it, and the renewed token is kept."""
+    old, renewed = "sk-ant-oat01-made-up-entry", "sk-ant-oat01-made-up-renewed"
+    pair_entry_key({"provider": "anthropic", "model": "claude-opus-4-1", "api_key": old}, "fallback entry")
     agent = _agent(key=old, explicit=old)
     agent._is_anthropic_oauth = True
-    changed, _ = _refresh(agent, _OAUTH)
-    assert changed is True
-    assert agent._anthropic_api_key == _OAUTH
+    agent._launch_api_key = "launch-key"
+    changed, build = _refresh(agent, _OAUTH)
+    assert changed is False
+    build.assert_not_called()
+    with patch("agent.anthropic_credentials.refresh_anthropic_token_for_failed_key", return_value=renewed) as owner, \
+            patch.object(agent, "_build_direct_anthropic_client", return_value=MagicMock()):
+        assert agent._refresh_anthropic_after_401() is True
+    owner.assert_called_once_with(old)
+    assert _refresh(agent, _OAUTH)[0] is False
+    assert agent._anthropic_api_key == agent.api_key == renewed
+    assert agent._launch_api_key == "launch-key"  # the primary's, for when it is restored
 
 
 def test_reinstall_primary_runtime_clears_explicit_key():

@@ -10,6 +10,7 @@ import time
 from contextlib import suppress
 from typing import Any, Optional
 
+from agent.entry_key_note import is_entry_key, is_stored_key, note_entry_key, stored_env_key
 from agent.lazy_forward import forward as _forward, forward_static as _forward_static, lazy_attr as _lazy_attr
 from agent.route_snapshot import route_lock, route_mutation
 from hermes_cli.auth_constants import _decode_jwt_claims
@@ -852,8 +853,7 @@ class ClientLifecycleMixin:
             return None
         pconfig = PROVIDER_REGISTRY.get(self.provider)
         if pconfig and getattr(pconfig, "auth_type", "") == "api_key" and getattr(pconfig, "api_key_env_vars", ()):
-            # First non-empty env var wins (lazy: later vars are not read).
-            api_key = next((k for k in (get_env_prefer_dotenv(v).strip() for v in pconfig.api_key_env_vars) if k), "")
+            api_key = stored_env_key(self.provider)
             if not api_key:
                 return None
             url_var = pconfig.base_url_env_var
@@ -876,8 +876,7 @@ class ClientLifecycleMixin:
             except ImportError:
                 return None
             custom_provider = _get_named_custom_provider(getattr(self, "requested_provider", "") or "")
-            key_env = str((custom_provider or {}).get("key_env") or "").strip()
-            api_key = get_env_prefer_dotenv(key_env).strip() if key_env else ""
+            api_key = stored_env_key("custom", getattr(self, "requested_provider", "") or "")
             if not custom_provider or not api_key:
                 return None
             # Custom providers pin base_url in config, so only key edits are adopted here.
@@ -897,6 +896,8 @@ class ClientLifecycleMixin:
             # edit may swap it out (#142362).
             return False
         prev = getattr(self, "_env_creds_seen", None)
+        if is_entry_key(self.api_key) and (prev is None or prev[1] != self.api_key):
+            return False  # a fallback entry's own key, which .env did not hold at the last look: an edit is not about it
         current_base = (self.base_url or "").strip().rstrip("/")
         unchanged = base_url == current_base and api_key == self.api_key
         if prev is None:
@@ -1023,9 +1024,8 @@ class ClientLifecycleMixin:
             return False
         # A key the route was bound with explicitly (fallback entry api_key/key_env) is the operator's choice:
         # re-resolving globally would swap in the ~/.claude OAuth token and silently undo the fallback, so it
-        # follows only its own source. An explicit OAuth token is still the rotating kind, so it keeps refreshing
-        # below. This applies only while that explicit key is the one in use, so any restore path that moves off
-        # it re-enables refresh.
+        # follows only its own source. An explicit OAuth token goes on to the entry-key rule below. This applies only
+        # while that explicit key is the one in use, so any restore path that moves off it re-enables refresh.
         explicit_key = getattr(self, "_explicit_route_api_key", None)
         if explicit_key and explicit_key == self._anthropic_api_key and not self._anthropic_oauth_flag(explicit_key):
             return self._refresh_explicit_route_key(explicit_key)
@@ -1051,6 +1051,15 @@ class ClientLifecycleMixin:
             # which answers with ANTHROPIC_API_KEY or another login. Only a 401 renews it, and only through
             # the credential that issued it.
             return after_401 and self._adopt_launch_key_refresh(launch_key, refresh_anthropic_token_for_failed_key)
+        if is_entry_key(current_key):
+            # A fallback entry's own key: same owner rule. The resolver below is not asked, because it renews an
+            # expired Claude Code login, which this agent does not use. Whether the key is also the stored one is
+            # settled once per key, by a read that cannot renew anything.
+            origin = self.__dict__.get("_anthropic_key_origin")
+            if not origin or origin[0] != current_key:
+                origin = self._anthropic_key_origin = (current_key, is_stored_key(current_key, "anthropic"))
+            if not origin[1]:
+                return after_401 and self._adopt_launch_key_refresh(current_key, refresh_anthropic_token_for_failed_key)
         # One 401, one resolution: the second step reuses the first step's answer, because the resolver itself
         # refreshes an expired Claude Code login and asking again would spend that grant a second time.
         seen = self.__dict__.pop("_anthropic_401_resolution", None) if after_401 else None
@@ -1071,7 +1080,10 @@ class ClientLifecycleMixin:
             except Exception:
                 logger.debug("Anthropic credential refresh after 401 failed", exc_info=True)
                 return False
-        return self._adopt_anthropic_token(new_token)
+        adopted = self._adopt_anthropic_token(new_token)
+        if new_token and new_token == self._anthropic_api_key:
+            self._anthropic_key_origin = (new_token, True)  # the stored one, also if an entry names it later
+        return adopted
 
     def _adopt_launch_key_refresh(self, launch_key: str, refresh) -> bool:
         try:
@@ -1081,7 +1093,10 @@ class ClientLifecycleMixin:
             return False
         if not self._adopt_anthropic_token(new_token):
             return False
-        self._launch_api_key = new_token  # the session keeps owning the renewed token
+        if launch_key == getattr(self, "_launch_api_key", None):
+            self._launch_api_key = new_token  # the session keeps owning the renewed token
+        else:
+            note_entry_key(new_token, "anthropic")  # so does the entry
         return True
 
     def _refresh_explicit_route_key(self, explicit_key: str) -> bool:

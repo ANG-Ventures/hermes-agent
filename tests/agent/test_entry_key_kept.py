@@ -1,0 +1,195 @@
+"""A credential refresh may replace a key only if the key came from the place that refresh reads (t_d48779d2).
+
+An entry's own key is kept on every path that can put an agent on it; a stored key, also one an entry names, still
+follows Settings edits and login rotation. Same recorder as the endpoint tests: keys are read off the wire.
+"""
+
+import json
+import time
+
+import pytest
+
+from agent import anthropic_credentials, entry_key_note
+from agent import auxiliary_client as aux
+from agent.auxiliary_chain_entry import pair_entry_key
+from agent.entry_key_note import is_entry_key
+from tests.agent import test_keyed_fallback_entry_endpoint as base
+from tests.agent.test_keyed_fallback_entry_endpoint import BACKUP, PRIMARY_URL, STORED, _agent, _configure, wire  # noqa: F401
+from hermes_constants import get_hermes_home
+
+EDITED = "made-up-edited-key-0001"
+LOGIN, ROTATED = "sk-ant-oat01-made-up-login", "sk-ant-oat01-made-up-rotated"
+ENTRIES = {
+    "deepseek": ({"provider": "deepseek", "model": "deepseek-chat"}, "DEEPSEEK_API_KEY"),
+    "zai": ({"provider": "zai", "model": "glm-5", "base_url": base.ZAI_BACKUP_URL}, "GLM_API_KEY"),
+    "kimi": ({"provider": "kimi-coding", "model": "k3"}, "KIMI_API_KEY"),
+    "anthropic": ({"provider": "anthropic", "model": "claude-sonnet-4-6"}, "ANTHROPIC_API_KEY"),
+    "openrouter": ({"provider": "openrouter", "model": "some/model"}, "OPENROUTER_API_KEY"),
+    "named": ({"provider": "longcat", "model": "lc"}, "LONGCAT_API_KEY"),
+}
+NAMED = {"longcat": {"base_url": "https://longcat.example/v1", "key_env": "LONGCAT_API_KEY", "models": {"lc": {}}}}
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process(wire, monkeypatch, tmp_path):  # noqa: F811
+    monkeypatch.setattr(entry_key_note, "_ENTRY_KEYS", set())
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    (get_hermes_home() / "auth.json").write_text(json.dumps({"version": 1}), encoding="utf-8")
+
+
+def _login(tmp_path, token, *, expired=False):
+    path = tmp_path / "claude" / ".credentials.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"claudeAiOauth": {
+        "accessToken": token, "refreshToken": "made-up-refresh",
+        "expiresAt": int(time.time() * 1000) + (-1 if expired else 1) * 3_600_000}}), encoding="utf-8")
+
+
+def _turns(agent, wire, n=2):  # noqa: F811
+    """The keys each of ``n`` turns sent."""
+    sent = []
+    for _ in range(n):
+        start = len(wire)
+        agent.run_conversation("hello", conversation_history=[], task_id="t")
+        sent.append({key for url, key, probe in wire[start:] if not probe and not url.startswith(PRIMARY_URL)})
+    return sent
+
+
+def _from_kwargs(kwargs, **extra):
+    names = ("provider", "requested_provider", "model", "base_url", "api_key", "api_mode", "credential_pool")
+    return _agent(**{k: kwargs[k] for k in names if k in kwargs}, **extra)
+
+
+def _pre_agent(entry):
+    import gateway.run
+    _configure(model={"provider": "minimax", "default": "primary-model"}, fallback_providers=[entry], providers=NAMED)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(gateway.run, "_hermes_home", get_hermes_home())
+        return _from_kwargs(gateway.run._resolve_runtime_agent_kwargs(), fallback_model=[entry])
+
+
+def _agent_start(entry):
+    _configure(fallback_providers=[entry], providers=NAMED)
+    return _agent(provider="minimax", model="primary-model", fallback_model=[entry])
+
+
+def _failed_over(entry):
+    _configure(fallback_providers=[entry], providers=NAMED)
+    agent = _agent(provider="custom", model="chat-model", base_url=PRIMARY_URL, api_key="KEY-MAIN", fallback_model=[entry])
+    assert agent._try_activate_fallback()
+    return agent
+
+
+def _review_fork(entry):
+    from agent.background_review import build_cache_parity_fork
+    return build_cache_parity_fork(_failed_over(entry), max_iterations=2)[0]
+
+
+def _curator(entry):
+    from agent.curator import _resolve_review_provider
+    _configure(auxiliary={"curator": entry}, providers=NAMED)
+    runtime, model, provider, _ = _resolve_review_provider()
+    return _from_kwargs({**runtime, "model": model, "provider": provider})
+
+
+@pytest.mark.parametrize("name", ENTRIES)
+@pytest.mark.parametrize("path", [_pre_agent, _agent_start, _failed_over, _review_fork, _curator])
+def test_an_entrys_own_key_is_kept(wire, monkeypatch, path, name):  # noqa: F811
+    entry, var = ENTRIES[name]
+    monkeypatch.setenv(var, STORED)
+    assert _turns(path({**entry, "api_key": BACKUP}), wire, 1 if path is _review_fork else 2) == [
+        {BACKUP}] * (1 if path is _review_fork else 2)
+
+
+@pytest.mark.parametrize("path", [_pre_agent, _agent_start, _failed_over])
+def test_an_anthropic_entry_key_never_asks_the_resolver_that_renews_the_login(wire, monkeypatch, tmp_path, path):  # noqa: F811
+    """The stored login has expired, so one call of the resolver would spend its refresh token."""
+    _login(tmp_path, LOGIN, expired=True)
+    asked = []
+    agent = path({**ENTRIES["anthropic"][0], "api_key": BACKUP})
+    monkeypatch.setattr(anthropic_credentials, "resolve_anthropic_token", lambda **_kw: asked.append("resolver"))
+    monkeypatch.setattr(anthropic_credentials, "_refresh_oauth_token", lambda *_a, **_kw: asked.append("renewal"))
+    assert _turns(agent, wire, 3) == [{BACKUP}] * 3
+    assert asked == []
+
+
+def test_an_entry_that_names_the_api_key_is_not_moved_to_the_login(wire, monkeypatch, tmp_path):  # noqa: F811
+    """Both are stored, but the refresh reads the login first: the entry chose the other account."""
+    monkeypatch.setenv("ANTHROPIC_TOKEN", LOGIN)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", BACKUP)
+    agent = _failed_over({**ENTRIES["anthropic"][0], "key_env": "ANTHROPIC_API_KEY"})
+    copy = _agent(provider="anthropic", model="claude-sonnet-4-6", base_url="https://api.anthropic.com",
+                  api_key=agent.api_key, api_mode="anthropic_messages")
+    assert _turns(copy, wire) == [{BACKUP}] * 2
+
+
+@pytest.mark.parametrize("first_turn_before_edit", [False, True])
+@pytest.mark.parametrize("name", ["deepseek", "anthropic"])
+def test_a_stored_key_an_entry_names_follows_an_edit(wire, monkeypatch, name, first_turn_before_edit):  # noqa: F811
+    entry, var = ENTRIES[name]
+    entry = {**entry, "key_env": var}
+    monkeypatch.setenv(var, STORED)
+    _configure(fallback_providers=[entry])
+    route = pair_entry_key(entry, "fallback entry")
+    url = route.get("base_url") or "https://api.deepseek.com/v1"
+    agent = _agent(provider=entry["provider"], model=entry["model"], base_url=url, api_key=route["api_key"])
+    if first_turn_before_edit:
+        assert _turns(agent, wire, 1) == [{STORED}]
+    monkeypatch.setenv(var, EDITED)
+    pair_entry_key(entry, "fallback entry")
+    assert _turns(agent, wire) == [{EDITED}] * 2
+
+
+@pytest.mark.parametrize("first_turn_before_rotation", [False, True])
+def test_a_login_an_entry_names_follows_its_rotation(wire, monkeypatch, tmp_path, first_turn_before_rotation):  # noqa: F811
+    _login(tmp_path, LOGIN)
+    entry = {**ENTRIES["anthropic"][0], "api_key": LOGIN}
+    _configure(fallback_providers=[entry])
+    pair_entry_key(entry, "fallback entry")
+    agent = _agent(provider="anthropic", model="claude-sonnet-4-6", base_url="https://api.anthropic.com", api_key=LOGIN)
+    if first_turn_before_rotation:
+        assert _turns(agent, wire, 1) == [{LOGIN}]
+    _login(tmp_path, ROTATED)
+    if first_turn_before_rotation:
+        pair_entry_key(entry, "fallback entry")  # the entry still holds the old token, which is now only its own
+        assert is_entry_key(LOGIN)
+    assert _turns(agent, wire) == [{ROTATED}] * 2
+
+
+@pytest.mark.parametrize("main_key", [STORED, "made-up-pool-or-launch-key"])
+@pytest.mark.parametrize("name", ["deepseek", "anthropic"])
+def test_the_main_models_key_is_never_noted(wire, monkeypatch, name, main_key):  # noqa: F811
+    """Auxiliary tasks on ``auto``, and an ``auto`` chain entry, carry the main model's key through the same functions."""
+    entry, var = ENTRIES[name]
+    monkeypatch.setenv(var, STORED)
+    _configure(model={"provider": entry["provider"], "default": entry["model"]}, auxiliary={
+        "title_generation": {"provider": "auto"},
+        "web_extract": {"provider": "custom", "model": "aux", "base_url": PRIMARY_URL, "api_key": "KEY-AUX",
+                        "fallback_chain": [{"provider": "auto"}]}})
+    runtime = {"provider": entry["provider"], "model": entry["model"], "api_key": main_key}
+    for _ in range(3):
+        for task in ("title_generation", "web_extract"):
+            aux.call_llm(task=task, messages=base.MESSAGES, main_runtime=runtime)
+    assert [key for url, key, _probe in wire if not url.startswith(PRIMARY_URL)] == [main_key] * 6
+    assert not is_entry_key(main_key)
+    assert not is_entry_key(STORED)
+
+
+def test_a_detached_delegation_worker_keeps_an_entrys_key(wire, monkeypatch):  # noqa: F811
+    """The worker is a new process with an empty note. It resolves the recorded chain through ``pair_entry_key``
+    itself, so a child that copies the failed-over parent's key keeps it on turn 2."""
+    from agent.subagents.config import _resolve_child_runtime
+    from tools.delegation_unit_worker import build_parent
+    monkeypatch.setenv("DEEPSEEK_API_KEY", STORED)
+    monkeypatch.setenv("BACKUP_KEY", BACKUP)
+    entry = {**ENTRIES["deepseek"][0], "key_env": "BACKUP_KEY"}
+    _configure(fallback_providers=[entry])
+    parent = build_parent({"execution": {"model": "chat-model", "fallback_chain": [entry], "route": {
+        "requested_provider": "custom", "model": "chat-model"}}})
+    assert not entry_key_note._ENTRY_KEYS
+    assert parent._try_activate_fallback()
+    child = _from_kwargs(_resolve_child_runtime(
+        parent, {}, parent.api_key, model=None, override_provider=None, override_base_url=None, override_api_key=None,
+        override_api_mode=None, override_acp_command=None, override_acp_args=None))
+    assert _turns(child, wire) == [{BACKUP}] * 2
