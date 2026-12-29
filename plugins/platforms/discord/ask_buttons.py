@@ -11,7 +11,8 @@ live ``View`` behind a button. Each ask is one JSON file under ``<HERMES_HOME>/g
 registers one ``on_interaction`` listener that looks the tap up there, so a gateway restart loses
 nothing and nothing expires. A question answered in words is closed, buttons included: when a turn takes
 the owner's reply to its message (``close_replied``), else by the agent (``clarify(close=[...])``). The record itself
-lives in ``gateway/ask_store.py``.
+lives in ``gateway/ask_store.py``, and so does the record of who tapped (``record_tap``), which is written before the
+answer is delivered: an agent acting on the answer at once must find it.
 """
 
 from __future__ import annotations
@@ -212,6 +213,29 @@ async def _tell(interaction, text: str) -> None:
         logger.info("ask notice not shown: %s", exc)
 
 
+async def record_tap(asks_dir: Path, interaction, *, ref: str, ask_id: str, number: int, question: str, choice: str,
+                     choice_index: int, session_key: str) -> None:
+    """Save who tapped. A failed save does not hold the answer back; it only proves nothing afterwards."""
+    tap = ask_store.Tap(
+        platform="discord", ref=ref, ask_id=ask_id, question_number=number, question=question, choice=choice,
+        choice_index=choice_index, tapped_by=str(interaction.user.id), tapped_at=interaction.created_at.timestamp(),
+        interaction_id=str(interaction.id), channel_id=str(interaction.channel_id),
+        message_id=str(interaction.message.id), session_key=session_key)
+    try:
+        await asyncio.to_thread(ask_store.save_tap, asks_dir, tap)
+    except OSError:
+        logger.exception("ask %s: who tapped could not be saved", ask_id)
+        await void_tap(asks_dir, ref)  # an earlier tap's record must not stand for this one
+
+
+async def void_tap(asks_dir: Path, ref: str) -> None:
+    """Take back ``record_tap``: the answer did not reach the session."""
+    try:
+        await asyncio.to_thread(ask_store.void_tap, asks_dir, ref)
+    except OSError:
+        logger.exception("ask %s: the record of an undelivered tap could not be removed", ref)
+
+
 def _paused_notice(source) -> Optional[str]:
     """The notice the runner would refuse this turn with, read in the home it checks the pause in: the
     routed profile's, for the primary bot and for a secondary bot (``_routed_runtime_home``)."""
@@ -227,6 +251,21 @@ def _paused_notice(source) -> Optional[str]:
         return paused_reply()
     finally:
         reset_hermes_home_override(token)
+
+
+def _refusal(adapter, event) -> Optional[str]:
+    """Why the runner would drop this tap, else None. It decides only after the adapter accepted the event, too late
+    to keep the question open, so ask first. A drain or a full gateway refuses only a new turn: behind a running one
+    the tap waits like any message."""
+    notice = _paused_notice(event.source)
+    runner = adapter.gateway_runner
+    if notice is not None or runner is None:
+        return notice
+    key = adapter._event_session_key(event)
+    draining = (runner._draining or runner._external_drain_active) and not runner._is_session_running(key)
+    if runner._mute_drops(event) or draining or runner._active_session_limit_message(key) is not None:
+        return t("platform.discord.prompt.clarify_not_delivered")
+    return None
 
 
 async def handle_interaction(adapter, interaction) -> None:
@@ -263,9 +302,12 @@ async def handle_interaction(adapter, interaction) -> None:
     event.allow_gateway_control = False
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], adapter._event_session_key(event))
-    # While paused the runner refuses a new turn only after the adapter accepted it: ask first.
-    undelivered = _paused_notice(event.source)  # the key above pinned its identity
+    undelivered = _refusal(adapter, event)  # the key above pinned its identity
     if undelivered is None:
+        ref = ask_store.question_ref(record, q)
+        await record_tap(adapter._asks_dir, interaction, ref=ref, ask_id=ask_id, number=q + 1,
+                         question=question["question"], choice=question["choices"][c], choice_index=c,
+                         session_key=record["session_key"])
         try:
             await adapter.handle_message(event)
             delivered = event._gateway_accepted  # False when refused without raising, e.g. a full queue
@@ -273,6 +315,7 @@ async def handle_interaction(adapter, interaction) -> None:
             logger.exception("[%s] ask %s: tap could not be delivered", adapter.name, ask_id)
             delivered = False
         if not delivered:
+            await void_tap(adapter._asks_dir, ref)  # before the question can be tapped again
             undelivered = t("platform.discord.prompt.clarify_not_delivered")
     if undelivered is not None:
         logger.info("[%s] ask %s: question %d reopened, answer not delivered", adapter.name, ask_id, q + 1)
