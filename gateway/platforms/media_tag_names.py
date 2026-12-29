@@ -9,7 +9,10 @@ MEDIA_CJK_TERMINATORS = "（）〈〉《》：，。；！？、\u201c\u201d\u20
 
 _QUOTES = "`\"'"
 _CLOSERS = _QUOTES + ",.;:)}]"
-_WORD_END_RE = re.compile(rf"""[\s`"'{MEDIA_CJK_TERMINATORS}]|MEDIA:""", re.IGNORECASE)
+_AROUND_TAG = _QUOTES + "*_"
+# What may still belong to a name after its match: the rest of the word, then up to 8 more words of the line.
+_WORD = rf"""(?:(?!MEDIA:)[^\s`"'{MEDIA_CJK_TERMINATORS}])"""
+_NAME_GOES_ON_RE = re.compile(rf"({_WORD}*)(?:[^\S\n]+{_WORD}+){{0,8}}", re.IGNORECASE)
 
 
 def written_media_path(raw: str) -> str:
@@ -37,13 +40,23 @@ def media_path_readings(raw: str) -> Iterator[str]:
 
 
 def tagged_name(text: str, match: re.Match[str], ask: Callable[[str, str], Any]) -> tuple[str, int]:
-    """``(path, end offset)`` of the file a tag match names. An unquoted match stops where closing punctuation
-    follows, so a name that goes on is looked for first, longest first: up to the end of the word or to any closing
-    mark in it. Without such a file it is what the pattern matched."""
+    """``(path, end offset)`` of the file a tag match names. An unquoted match stops where closing punctuation or,
+    after a known extension, a space follows. So a name that goes on is looked for first, longest first: up to the
+    end of the word, any closing mark in it, or a closing bracket later in the line (``report.pdf [final]``).
+    Without such a file it is what the pattern matched. Quotes or emphasis around the tag go with it."""
     raw, (start, end) = match.group("path"), match.span("path")
-    word_end = end if raw[0] in _QUOTES else end + len(_WORD_END_RE.split(text[end:], maxsplit=1)[0])
-    for stop in range(word_end, end, -1):
-        if (stop == word_end or text[stop - 1] in _CLOSERS) and ask("exists", text[start:stop]):
-            return text[start:stop], stop
+    tag = match.group()
+    closing = tag[:len(tag) - len(tag.lstrip(_AROUND_TAG))][::-1]
+
+    def past_marks(stop: int) -> int:
+        return stop + len(closing) if text.startswith(closing, stop) else stop
+
+    if raw[0] not in _QUOTES and (rest := _NAME_GOES_ON_RE.match(text, end)):
+        word_end = rest.end(1)
+        for stop in range(rest.end(), end, -1):
+            ends_here = stop == word_end or text[stop - 1] in (_CLOSERS if stop < word_end else ")]}")
+            if ends_here and ask("exists", text[start:stop]):
+                return text[start:stop], past_marks(stop)
     plain = normalize_media_tag_path(raw)
-    return next((name for name in media_path_readings(raw) if name != plain and ask("exists", name)), plain), end
+    name = next((name for name in media_path_readings(raw) if name != plain and ask("exists", name)), plain)
+    return name, past_marks(end)

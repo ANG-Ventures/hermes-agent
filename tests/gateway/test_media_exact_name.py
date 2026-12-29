@@ -22,7 +22,7 @@ def _delivered(text):
 
 
 @pytest.mark.parametrize("namesake", [False, True], ids=["alone", "beside-a-namesake"])
-@pytest.mark.parametrize("name", ["Build checklist [final]", "plan[final]", "run(1)(2)", "report (v1.pdf)", "notes."])
+@pytest.mark.parametrize("name", ["Build checklist [final]", "plan[final]", "run(1)(2)", "report (v1.pdf)", "notes.", "notes.md.]"])
 def test_the_exact_name_is_attached(folder, name, namesake):
     _write(folder, name, *([name[:-1]] if namesake else []))
     exact = str((folder / name).resolve())
@@ -30,16 +30,27 @@ def test_the_exact_name_is_attached(folder, name, namesake):
     for tag in (f"MEDIA:{exact}", f'MEDIA:"{exact}"', f"`MEDIA:{exact}`"):
         paths, cleaned = _delivered(f"see {tag} please")
         assert paths == [exact], tag
-        assert "MEDIA" not in cleaned and str(folder) not in cleaned
+        assert cleaned.split() == ["see", "please"], tag
         assert BasePlatformAdapter.strip_media_directives_for_display(f"see {tag} please").split() == cleaned.split()
 
 
 def test_punctuation_of_the_sentence_is_dropped_one_mark_at_a_time(folder):
     _write(folder, "plan [final]", "plan [final", "chart.png", "Makefile")
     for text, name in (("Ready: MEDIA:{}/plan [final].", "plan [final]"), ("(see MEDIA:{}/chart.png).", "chart.png"),
-                       ("(see MEDIA:{}/Makefile).", "Makefile")):
+                       ("(see MEDIA:{}/Makefile).", "Makefile"), ("(see MEDIA:{}/chart.png.)", "chart.png")):
         assert _delivered(text.format(folder))[0] == [str((folder / name).resolve())]
     assert _delivered(f"(see MEDIA:{folder}/chart.png).")[1] == "(see )."
+
+
+@pytest.mark.parametrize("shorter, name", [
+    ("report.pdf", "report.pdf [final]"), ("report.pdf", "report.pdf copy (2)"),
+    ("report.pdf_old", "report.pdf_old plan [v1.md]")])
+def test_a_shorter_file_does_not_replace_the_exact_spaced_name(folder, shorter, name):
+    _write(folder, shorter)
+    assert _delivered(f"see MEDIA:{folder}/{name} please")[0] == [str((folder / shorter).resolve())]
+    _write(folder, name)
+    paths, cleaned = _delivered(f"see MEDIA:{folder}/{name} please")
+    assert paths == [str((folder / name).resolve())] and cleaned.split() == ["see", "please"]
 
 
 def test_a_refused_file_is_not_replaced_by_its_namesake(folder, monkeypatch):

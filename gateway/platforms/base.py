@@ -1702,12 +1702,11 @@ def _media_tag_matches(masked: str, ask=ask_host):
     # A spaced match can run into prose ending in a known extension. Keep a real full
     # filename first; otherwise stop at a real backup, before the first-space fallback.
     for match in MEDIA_TAG_CLEANUP_RE.finditer(masked):
-        raw = match.group("path")
-        if (end := _BACKUP_END.search(raw)) and not ask("exists", normalize_media_tag_path(raw)):
-            shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + end.end())
-            if shorter and ask("exists", normalize_media_tag_path(shorter.group("path"))):
-                match = shorter
         path, end = tagged_name(masked, match, ask)
+        if (backup := _BACKUP_END.search(match.group("path"))) and not ask("exists", path):
+            shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + backup.end())
+            if shorter and ask("exists", normalize_media_tag_path(shorter.group("path"))):
+                match, (path, end) = shorter, tagged_name(masked, shorter, ask)
         yield match, path, max(end, match.end())
 
 
@@ -1717,7 +1716,7 @@ def _extensionless_media_matches(masked: str, ask=ask_host):
     known = [(m.start(), end) for m, path, end in _media_tag_matches(masked, ask)
              if "MEDIA:" not in m.group("path") and ask("exists", path)]
     for match in MEDIA_EXTENSIONLESS_TAG_RE.finditer(masked):
-        path = normalize_media_tag_path(match.group("path"))
+        path = written_media_path(match.group("path"))
         if path and _path_lacks_deliverable_extension(path) and not any(s <= match.start() < e for s, e in known):
             resolved = _match_extensionless_path(masked, match, ask)
             if resolved is not None:
