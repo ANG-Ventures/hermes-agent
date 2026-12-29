@@ -492,10 +492,10 @@
    "why": "prefilter on PROSE/JSON (no identifier key in the pattern; the literal is a constant marker); every matched row is re-parsed and checked exactly in Python.",
    "where": "hermes_cli/kanban_terminal_pending.py:86 approve_head"
   },
-  "hermes_cli/kanban_worker_policy.py::find_ruled_parent::sql::lower(author) IN::\"SELECT id, author FROM task_comments WHERE task_id = ? AND \"": {
+  "hermes_cli/kanban_worker_policy.py::find_ruled_parent::sql::lower(author) IN::f\"SELECT {fields} FROM task_comments WHERE task_id = ? AND \"": {
    "verdict": "kept",
    "why": "comment authors are display labels, not keys: live boards carry `Apollo` (37 rows on default, 13 on others, 2026-10-12) for the ruling author `apollo`; byte-exact would silently stop honouring those rulings.",
-   "where": "hermes_cli/kanban_worker_policy.py:248 find_ruled_parent"
+   "where": "hermes_cli/kanban_worker_policy.py:285 find_ruled_parent"
   },
   "hermes_cli/kanban_worker_route.py::_is_sibling_pool_same_model::fold::to_provider::if _SIBLING_POOL.get(pinned) != str(to_provider or \"\").strip().lower():": {
    "verdict": "kept",
@@ -701,6 +701,36 @@
    "verdict": "kept",
    "why": "membership in the closed alias set of the managed llama.cpp provider (upstream's typed config value, not a stored id): `LlamaCPP` in config.yaml names the same local server.",
    "where": "hermes_cli/kanban_worker_preflight.py:68 _route_base_url"
+  },
+  "hermes_cli/kanban_mint_scratch.py::rewrite::fold::slug::if mode == \"on\" and any(n != slug.lower() for n in projected):": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive, and the other side is already canonical: kanban_db.body_repos and kanban_db_attrs._check lower-case every projected `repo` value, so folding the push slug makes the compare exact; byte-exact would keep the worktree for any push repo with a capital (ANG-Ventures/hermes-agent). Same fold as the `named` compare below it.",
+   "where": "hermes_cli/kanban_mint_scratch.py:133 rewrite"
+  },
+  "hermes_cli/kanban_publish_line.py::_policy::affix::assignee::research = any(assignee == r or (assignee or \"\").startswith(r + \"-\") for r in RESEARCH_ASSIGNEES)": {
+   "verdict": "kept",
+   "why": "profile-FAMILY check, not a compare of two assignee keys: `athena-<variant>` (athena-opus, athena-kimi) is a model variant of the research profile `athena`. The constant prefix ends in `-`, so `athenaeum` does not match, and the case is not folded; the base name itself is compared with ==.",
+   "where": "hermes_cli/kanban_publish_line.py:37 _policy"
+  },
+  "hermes_cli/kanban_records_pr_state.py::_holds::fold::head_sha::head = str(record.get('head_sha') or '').lower().strip()": {
+   "verdict": "kept",
+   "why": "a hex digest's case is notation, not identity: the reviewer-typed head_sha is lower-cased to its canonical form, must fullmatch [a-f0-9]{7,40}, and is then stored as held_head/lifted_head, which _matches compares lower-cased on both sides.",
+   "where": "hermes_cli/kanban_records_pr_state.py:186 _holds"
+  },
+  "hermes_cli/kanban_records_decisions.py::decisions::fold::repo::filters = dict(repo=repo.lower() if repo else repo, number=number, task_id=task_id, kind=kind, subject=subject)": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive; record tables hold the canonical lower-case 'owner/name' (kanban_records_prs._key), so this folds the caller's argument to that form and the SQL compare is an exact `repo = ?`. No writer fills decisions.repo yet; one that does must store the _key form.",
+   "where": "hermes_cli/kanban_records_decisions.py:37 decisions"
+  },
+  "hermes_cli/kanban_linear_checkpoint.py::retained_before::sql::name GLOB::\"SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'kanban_capture_unenrolled_*_retained'\")]": {
+   "verdict": "kept",
+   "why": "SQLite GLOB is case-sensitive and compares exact bytes (unlike LIKE); the pattern is this module's own table name kanban_capture_unenrolled_<id>_retained with one wildcard for the enrollment id, read from sqlite_master, so no identifier is folded.",
+   "where": "hermes_cli/kanban_linear_checkpoint.py:589 retained_before"
+  },
+  "hermes_cli/kanban_db_waits.py::_text_specs::fold::repo::checks = _deploy_checks([PrRef(repo.lower(), int(number))], reason=prose, body=body)": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive. The folded PrRef only asks _deploy_checks whether the repo has a deploy tree, and deploy_tree_for looks it up in DEPLOY_TREES by the same lower-case key; the wait target itself keeps `ref` as written.",
+   "where": "hermes_cli/kanban_db_waits.py:213 _text_specs"
   }
  }
 }

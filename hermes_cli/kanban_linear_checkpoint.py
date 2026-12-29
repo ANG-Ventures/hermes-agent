@@ -567,18 +567,24 @@ def prepare(conn, board, settings, enrollment):
             conn.execute(f"CREATE TABLE {REMOVALS} (key TEXT PRIMARY KEY, kind TEXT NOT NULL, digest TEXT NOT NULL)")
             if old:
                 conn.executemany(f"INSERT INTO {REMOVALS} VALUES (?, ?, ?)", _proven_removals(conn, old))
-                # Requeue mapped retained comments for actual provider readback, not inherited proof.
-                conn.execute(f"INSERT INTO kanban_capture_retained SELECT r.* "
-                             f"FROM kanban_capture_unenrolled_{old}_retained r "
-                             "JOIN kanban_linear_out_sent s ON s.kind='comment' AND s.key=CAST(r.comment_id AS TEXT) "
-                             "WHERE NOT EXISTS (SELECT 1 FROM kanban_capture_dirty d "
-                             "WHERE d.kind='comment' AND d.key=s.key)")
-                conn.execute("INSERT OR IGNORE INTO kanban_capture_dirty(kind,key,generation) "
-                             "SELECT 'comment',CAST(comment_id AS TEXT),? FROM kanban_capture_retained", (now.revision,))
+            # Requeue mapped retained comments for actual provider readback, not inherited proof.
+            for name in retained_before(conn):
+                cap.linear_take_over_retained(conn, name)
+            conn.execute("INSERT OR IGNORE INTO kanban_capture_dirty(kind,key,generation) "
+                         "SELECT 'comment',CAST(comment_id AS TEXT),? FROM kanban_capture_retained", (now.revision,))
             for sql in TRIGGERS.values():
                 conn.execute(sql)
             guard_parts(conn)
     return True
+
+
+def retained_before(conn):
+    """The tables in which the earlier, rolled-back enrollments kept the comments deleted under them, the newest first.
+    One that had no checkpoint kept them too (t_48f28107)."""
+    names = [name for name, in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name GLOB 'kanban_capture_unenrolled_*_retained'")]
+    at = {name: conn.execute(f'SELECT MAX(enrolled_at) FROM "{name.removesuffix("retained")}meta"').fetchone()[0] for name in names}
+    return sorted(names, key=lambda name: at[name] or 0, reverse=True)
 
 
 def _drop_guard(conn):

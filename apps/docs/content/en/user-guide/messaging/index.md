@@ -419,8 +419,9 @@ gateway:
   a text or call. A gateway that runs no platform with an id is ignored as a whole.
 - iMessages and SMS from him count when the host keeps a text store (`var/text-portal/text.db` under the root home).
   `imessage` then needs his phone number with country code and the e-mail address of his Apple account. Nothing is sent
-  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind. A text can take a minute to
-  reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
+  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind with the Mac's own Messages.
+  Another phone line that is behind stops nothing: the text's ledger line names it under `unread_lines`, and an answer
+  he sent there may be missed. A text can take a minute to reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
   texts on to the Mac.
 - Texts and calls go through `skills-shared/communication/get-ace-attention` under the root home. Without that script
   nothing is sent.

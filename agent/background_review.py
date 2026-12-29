@@ -585,7 +585,7 @@ _MEMORY_REVIEW_PROMPT = (
 )
 
 # Appended to memory-reviewing prompts when memory.background_review_mem0_write is on: durable facts
-# go to mem0, the flat files keep pointers, and their replace/remove are proposals (staged by the
+# go to the fleet memory store, the flat files keep pointers, and their replace/remove are proposals (staged by the
 # unattended delete gate, never applied).
 _MEMORY_REVIEW_MEM0_CLAUSE = (
     "\n\nLong-term memory: a DURABLE fact about the user or their environment (a preference, a "

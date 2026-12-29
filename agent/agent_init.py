@@ -52,6 +52,7 @@ from agent.tool_guardrails import (
 )
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from hermes_cli.route_identity import normalize_route_base_url, provider_bound_base_url
+from hermes_cli.runtime_provider_custom import _shadowed_by_builtin
 from hermes_cli.timeouts import get_provider_request_timeout
 from hermes_constants import get_hermes_home
 from session_rules.session_ids import new_session_id
@@ -215,29 +216,28 @@ def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> b
 def _custom_provider_extra_body_for_agent(
     *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
 ) -> Optional[dict[str, Any]]:
+    """The matching entry's ``extra_body``, by provider key (bare ``custom`` names none), base_url, then model."""
     provider_norm = (provider or "").strip().lower()
-    if provider_norm != "custom" and not provider_norm.startswith("custom:"):
-        return None
-    provider_key_filter = provider_norm.partition(":")[2].strip()
+    # A fallback entry carries the bare ``providers.<name>`` key (``refuseless``), not ``custom:<name>``.
+    provider_key_filter = "" if provider_norm == "custom" else provider_norm.removeprefix("custom:").strip()
     target_url = _normalized_custom_base_url(base_url)
-    if not target_url:
+    if not provider_norm or not target_url:
         return None
 
     fallback: Optional[dict[str, Any]] = None
     for entry in custom_providers or []:
         if not isinstance(entry, dict):
             continue
-        entry_keys = {
-            str(entry.get("provider_key", "") or "").strip().lower(),
-            str(entry.get("name", "") or "").strip().lower(),
-        }
-        if provider_key_filter and provider_key_filter not in entry_keys:
+        entry_key, entry_name = (str(entry.get(k, "") or "").strip().lower() for k in ("provider_key", "name"))
+        if provider_key_filter and provider_key_filter not in (entry_key, entry_name):
             continue
         if _normalized_custom_base_url(entry.get("base_url")) != target_url:
             continue
         extra_body = entry.get("extra_body")
         if not isinstance(extra_body, dict) or not extra_body:
             continue
+        if entry_key != provider_norm and _shadowed_by_builtin(provider_norm):
+            continue  # as in the resolver: a bare built-in name means an entry by its key, never its display name
         if str(entry.get("model", "") or "").strip():
             if _custom_provider_model_matches(model, entry):
                 return dict(extra_body)
@@ -1669,15 +1669,18 @@ def _scope_context_length_to_default_runtime(
     It describes the configured default model; a ``--model`` launch has already replaced
     ``agent.model``, so carrying the default's window into that runtime is stale. Live
     switch/fallback paths already clear it — direct-start stays consistent with them.
+    A default alias without an endpoint stands for its model id, and leaves the window behind
+    when it moves to another provider.
     """
+    from hermes_cli.runtime_provider_custom import default_model_block
+    _model_cfg = default_model_block({**_agent_cfg, "model": _model_cfg})
     _default = _model_cfg.get("default")
     if isinstance(_default, dict):
         from hermes_cli.config import split_model_config_default
         _default, _ = split_model_config_default(_default)
-    _configured_default_model = str(_default or "").strip()
     # A slot default (``sol``) describes whatever id the slot resolves to now.
     from hermes_cli.model_registry import slot_resolve
-    _configured_default_model = str(slot_resolve(_configured_default_model)[0] or "")
+    _configured_default_model = str(slot_resolve(str(_default or "").strip())[0] or "")
     _configured_default_runtime_model = _configured_default_model
     _active_runtime_model = agent.model
     if _configured_default_model:
@@ -1693,11 +1696,8 @@ def _scope_context_length_to_default_runtime(
         _configured_base_url, _active_base_url, str(_model_cfg.get("provider") or "").strip(),
         agent.provider, already_normalized=True,
     )
-    _model_mismatch = bool(
-        _configured_default_runtime_model
-        and _configured_default_runtime_model != _active_runtime_model
-    )
-    if _model_mismatch or _route_mismatch:
+    _model_mismatch = _configured_default_runtime_model not in ("", _active_runtime_model)
+    if _model_mismatch or _route_mismatch or "context_length" not in _model_cfg:
         _ra().logger.debug(
             "Ignoring model.context_length=%s for startup runtime %s at %s "
             "(configured default is %s at %s)",

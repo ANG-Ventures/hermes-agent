@@ -544,6 +544,10 @@ def _summary_refusal_reason(response, max_tokens: int) -> Optional[str]:
     return None
 
 
+def _summary_schema_failed(response) -> bool:
+    return getattr(response.choices[0], "finish_reason", None) == "schema_enforcement_failed"
+
+
 def _summary_cut_off(response) -> bool:
     """True when the reply holds summary text that stopped at the output cap."""
     finish_reason = getattr(response.choices[0], "finish_reason", None)
@@ -576,7 +580,8 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             # outcome=refusal, so it agrees with the outcome=refusal line below.
             "response_validator": lambda r: (
                 "refusal" if _summary_refusal_reason(r, max_tokens)
-                else "truncated" if _summary_cut_off(r) else None
+                else "truncated" if _summary_cut_off(r)
+                else "schema_enforcement_failed" if _summary_schema_failed(r) else None
             ),
         }
         if route:
@@ -594,6 +599,8 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             raise SummaryRefusedError(refusal)
         if _summary_cut_off(response):
             raise SummaryTruncatedError(f"finish_reason=length at max_tokens={output_cap}")
+        if _summary_schema_failed(response):
+            raise RuntimeError("finish_reason=schema_enforcement_failed")  # handled below like any failed call
         content = _summary_content(response)
         sanitized = _sanitize_reasoning_summary(content)
         if content.strip() and not sanitized:
