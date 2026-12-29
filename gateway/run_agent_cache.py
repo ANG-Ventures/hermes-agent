@@ -312,8 +312,8 @@ class GatewayAgentCacheMixin:
         ):
             return None  # the alias or its endpoint is gone, or it means another model or provider now
         row = direct_alias_for(alias) if alias else None
-        if row and (row.api_key or row.key_env or row.key_blank) and not direct_alias_api_key(row):
-            return None  # its own key is gone or blank: switch_model then sends the provider's key, or none
+        if row and (row.key_blank or ((row.api_key or row.key_env) and not direct_alias_api_key(row))):
+            return None  # its own key is gone or blank: another key (``key_env``'s, the provider's) is not used
         return {
             "model": model if alias else getattr(result, "new_model", model),
             "provider": getattr(result, "target_provider", provider),

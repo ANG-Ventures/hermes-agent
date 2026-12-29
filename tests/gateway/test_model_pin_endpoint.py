@@ -123,6 +123,18 @@ class TestAliasEndpoint:
         monkeypatch.setenv("T1B8F_KEY", "sk-new")
         assert _route(runner) == ("adhoc-model", url, "sk-new")
 
+    def test_a_blank_own_key_does_not_switch_the_turn_to_key_env(self, tmp_path, aliases, monkeypatch):
+        """``api_key`` wins over ``key_env``, so a blank one stops the turn (Prism 7aee40718738)."""
+        monkeypatch.setenv("T1B8F_KEY", "sk-own")
+        monkeypatch.setenv("T1B8F_SECONDARY", "sk-secondary")
+        _config(second={**SECOND, "api_key": "${T1B8F_KEY}", "key_env": "T1B8F_SECONDARY"})
+        runner = _boot(tmp_path)
+        _pick(runner, "second")
+        assert _route(runner) == ("adhoc-model", SECOND["base_url"], "sk-own")
+        monkeypatch.setenv("T1B8F_KEY", "")
+        with pytest.raises(gateway_run.SessionRouteUnavailableError, match="currently unavailable.*alias `second`"):
+            _route(runner)
+
     def test_an_alias_whose_key_field_is_written_blank_declares_none(self, tmp_path, aliases):
         _config(second={**SECOND, "base_url": "http://127.0.0.1:9/v1", "api_key": ""})
         runner = _boot(tmp_path)
