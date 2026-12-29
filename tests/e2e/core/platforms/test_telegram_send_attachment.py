@@ -68,7 +68,7 @@ def test_a_relative_tag_in_backticks_is_sent_as_text(rig) -> None:
 
 
 def test_an_existing_spaced_file_of_any_type_is_attached(rig) -> None:
-    result, sent = _send(rig, "Build results MEDIA: build output.log")
+    result, sent = _send(rig, "Build results MEDIA: build output.log to compare with last.pdf")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "sendDocument" in sent
 

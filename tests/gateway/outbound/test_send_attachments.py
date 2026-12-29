@@ -52,17 +52,22 @@ def test_a_tag_left_in_the_text_is_reported(tag):
     assert len(unsent_media_tags(f"see {tag}")) == 1
 
 
-def test_a_spaced_name_with_an_extension_inside_is_not_taken_for_prose(folder):
-    (folder / "my draft.pdf final.pdf").write_bytes(b"x")
-    assert bind_relative_media_tags("see MEDIA: my draft.pdf final.pdf", str(folder)) \
-        == f"see MEDIA: {folder}/my draft.pdf final.pdf"
-
-
-@pytest.mark.parametrize("text", ["see MEDIA: build output.log", "see MEDIA: build output.log for details"])
-def test_an_existing_spaced_file_of_any_type_is_not_sent_as_text(folder, text):
-    (folder / "build output.log").write_bytes(b"x")
-    bound = bind_relative_media_tags(text, str(folder))
-    assert bound == text.replace("build", f"{folder}/build")
+@pytest.mark.parametrize("files, tag, caption", [
+    (["build output.log"], "MEDIA: build output.log", ""),
+    (["build output.log"], "MEDIA:build output.log", ""),
+    (["build output.log"], "MEDIA: build output.log for details", "for details"),
+    (["build output.log"], "MEDIA: build output.log for comparison with report.pdf", "for comparison with report.pdf"),
+    (["build output nightly.log", "build output"], "MEDIA: build output nightly.log", ""),
+    (["my draft.pdf final.pdf", "my draft.pdf"], "MEDIA: my draft.pdf final.pdf", ""),
+    (['the "new" plan.log'], 'MEDIA: the "new" plan.log', ""),
+])
+def test_an_unquoted_spaced_name_attaches_exactly_the_longest_existing_file(folder, files, tag, caption):
+    from gateway.platforms.base import BasePlatformAdapter
+    for name in files:
+        (folder / name).write_bytes(b"x")
+    media, cleaned = BasePlatformAdapter.extract_media(bind_relative_media_tags(f"see {tag}", str(folder)))
+    assert [path for path, _ in BasePlatformAdapter.filter_media_delivery_paths(media)] == [str((folder / files[0]).resolve())]
+    assert cleaned.split() == ["see", *caption.split()]
 
 
 def _tool_send(target, message, *, send_result=None, **args):
