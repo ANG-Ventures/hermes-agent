@@ -18,6 +18,9 @@ What replay restores, and what it deliberately does not:
   the wipe (card t_357330bf); everything else could be reconstructed.
 * **Status / lifecycle events** are replayed into ``task_events`` so the
   audit trail is continuous across the restore seam.
+* **Close conditions** come back from ``close_condition`` records, each the whole
+  row as committed. Nothing is read out of a comment. A settlement made under a
+  grant that the snapshot lacks reads as unreadable, never as settled.
 * It does **not** attempt to synthesise task ROWS that never existed in the
   snapshot from event records alone. An event says a task was created; it does
   not carry the full row. Such tasks are reported as ``orphan_events`` for an
@@ -37,7 +40,7 @@ import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from hermes_cli import kanban_journal
+from hermes_cli import kanban_journal, kanban_records_close
 
 __all__ = ["replay_into", "ReplayResult"]
 
@@ -57,6 +60,8 @@ class ReplayResult:
         self.grant_ids_dropped = 0
         self.grants_revoked = 0
         self.grants_closed = 0
+        self.closes_restored = 0
+        self.closes_dropped = 0
         self.snapshot_ts: float = 0.0
 
     def as_dict(self) -> dict:
@@ -70,6 +75,8 @@ class ReplayResult:
             "grant_ids_dropped": self.grant_ids_dropped,
             "grants_revoked": self.grants_revoked,
             "grants_closed": self.grants_closed,
+            "closes_restored": self.closes_restored,
+            "closes_dropped": self.closes_dropped,
             "snapshot_ts": self.snapshot_ts,
         }
 
@@ -107,6 +114,15 @@ def _snapshot_watermark(conn: sqlite3.Connection) -> float:
             except (TypeError, ValueError):
                 continue
     return newest
+
+
+def _event_payload(kind: str, payload: dict, closes: kanban_records_close.Replay, task_id: str) -> dict:
+    if kind == "commented":
+        # Even with stamping off, later backfill must recognize copied evidence.
+        return {**payload, "replayed": True}
+    if kind == "close_record":   # a comment id of the lost board would outrank the comments still to come
+        return {**payload, "through_comment": closes.newest_comment(task_id)}
+    return payload
 
 
 def replay_into(
@@ -150,6 +166,7 @@ def replay_into(
             str(r[0]) for r in conn.execute("SELECT id FROM tasks").fetchall()
         }
 
+        closes = kanban_records_close.Replay(conn)
         for record in kanban_journal.read_entries(board):
             result.entries_read += 1
             try:
@@ -193,7 +210,7 @@ def replay_into(
                 # grant_id is part of the row's identity: a granted record and an
                 # identical ungranted operator record are two comments, and
                 # collapsing them would lose the durable one (Prism 3ee6a1868ab2).
-                dupe_sql = ("SELECT 1 FROM task_comments WHERE task_id = ? AND author = ? "
+                dupe_sql = ("SELECT id FROM task_comments WHERE task_id = ? AND author = ? "
                             "AND body = ? AND created_at = ?")
                 dupe_args = [task_id, author, body, created]
                 if has_grant_col:
@@ -201,6 +218,7 @@ def replay_into(
                     dupe_args.append(grant_id)
                 dupe = conn.execute(dupe_sql, dupe_args).fetchone()
                 if dupe:
+                    closes.comment(payload, dupe[0])
                     result.comments_already_present += 1
                     continue
                 if has_grant_col and grant_id and (ksg.parse_granted_author(author) or (None, None))[1] == grant_id:
@@ -239,6 +257,7 @@ def replay_into(
                     + ", ".join("?" * len(cols)) + ")",
                     vals,
                 )
+                closes.comment(payload, cur.lastrowid)
                 if has_actors:  # a snapshot can predate the actor columns
                     from hermes_cli.kanban_actors import stamp_comment
 
@@ -274,15 +293,16 @@ def replay_into(
                     ).rowcount
                 continue
 
+            if closes.took(kind, task_id, payload):
+                continue
+
             # Every other kind is a lifecycle event: replay it so the audit
             # trail is continuous across the restore seam.
             if not kind or not task_id:
                 continue
             import json as _json
 
-            if kind == "commented":
-                # Even with stamping off, later backfill must recognize copied evidence.
-                payload = {**payload, "replayed": True}
+            payload = _event_payload(kind, payload, closes, task_id)
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
             run_id = record.get("run_id")
             if kind in ("placement", "allocation") and run_id is not None:
@@ -321,6 +341,7 @@ def replay_into(
             )
             result.events_restored += 1
 
+        result.closes_restored, result.closes_dropped = closes.finish()
         conn.commit()
     finally:
         conn.close()

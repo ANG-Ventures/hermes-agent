@@ -56,15 +56,24 @@ def failed(name: str, exc: BaseException) -> None:
     _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)", name, type(exc).__name__, exc)
 
 
-def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object]) -> None:
+def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object], journals: bool) -> None:
+    from hermes_cli import kanban_db_connect as dbc
+    from hermes_cli.kanban_lock_time import known_board
+
+    boards = known_board(conn) if journals else []   # a slow lookup: before the lock
     wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     conn.execute(f"PRAGMA busy_timeout = {_WAIT_MS}")   # the board write is done: its caller does not wait long for us
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if journals:   # the lines of ``fn`` wait for the commit and go with a rollback, as in ``write_txn``
+            dbc._post_commit_open(conn)
+            dbc._POST_COMMIT[id(conn)][2].extend(boards)
         fn()
         _leave_room(conn, path)   # after the rows: they count, whatever their size
         conn.execute("COMMIT")
+        dbc._post_commit_run(conn)
     finally:
+        dbc._post_commit_drop(conn)
         with contextlib.suppress(sqlite3.Error):
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -72,7 +81,7 @@ def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable
 
 
 def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False,
-          when: Optional[Callable[[], object]] = None) -> None:
+          when: Optional[Callable[[], object]] = None, journals: bool = False) -> None:
     """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: in the caller's transaction, and a
     failure fails the board write.
 
@@ -84,7 +93,9 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
     fails a transaction that only reads it, too.
 
     ``in_statement``: called by a trigger. A statement outside any transaction has no commit to wait for, so ``fn``
-    then runs inside it: small rows only, and each statement of ``fn`` right without the next."""
+    then runs inside it: small rows only, and each statement of ``fn`` right without the next.
+
+    ``journals``: ``fn`` appends journal lines of its rows."""
     mode = record_switch.mode(name)
     if mode == "off":
         return
@@ -104,7 +115,7 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
                 _leave_room(conn, path)
                 fn()
             else:
-                _own_transaction(conn, path, fn)
+                _own_transaction(conn, path, fn, journals)
         except Exception as exc:  # health: allow BLE001 -- whatever fails here, the board write stands; it is logged
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
                 _DAMAGED.add(path)

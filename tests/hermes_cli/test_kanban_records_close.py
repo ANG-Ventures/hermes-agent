@@ -6,7 +6,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as records
 from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
-from hermes_cli import kanban_sign_grants as grants
+from hermes_cli import kanban_journal as journal, kanban_sign_grants as grants
 from tests.hermes_cli import kanban_records_board as rec, test_kanban_linear_transport as wire
 from tests.hermes_cli.test_kanban_records_prs import _cli
 from tests.hermes_cli.test_kanban_records_reviews import _linear
@@ -369,3 +369,157 @@ def test_sessionless_sendback_gate(conn, monkeypatch):
                                  coverage=_coverage(close_on="manual: acceptance pending"))
     assert ok, why
     assert close.close_condition(tid).kind == "manual"
+
+
+def _snapshot(conn, tmp_path):
+    with sqlite3.connect(tmp_path / "snapshot.db") as copy:
+        conn.backup(copy)
+    copy.close()
+    return tmp_path / "snapshot.db"
+
+
+def _recover(conn, snapshot):
+    """Lose the board, rebuild it from the snapshot and the journal tail, and open it in place of the lost one."""
+    from hermes_cli.kanban_journal_replay import replay_into
+
+    result = replay_into("default", snapshot, snapshot.with_name("recovered.db"))
+    recovered = sqlite3.connect(snapshot.with_name("recovered.db"))
+    recovered.backup(conn)
+    recovered.close()
+    return result
+
+
+def _facts(row):
+    return {k: v for k, v in vars(row).items() if k != "comment_id"}
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_replay_applies_an_explicit_close(conn, home, monkeypatch, tmp_path, mode):
+    from hermes_cli.kanban_records_close import close_condition
+
+    rec.switch(home, close=mode)
+    tid = kb.create_task(conn, title="live", close_when="evidence: page loads")
+    snapshot = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "met", tid, "page loaded") == 0
+    before = close_condition(tid)
+    assert _recover(conn, snapshot).closes_restored == 1
+    assert close_condition(tid) == before
+    assert (before.state, before.evidence, before.settled_by) == ("met", "page loaded", "apollo")
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+def test_replay_applies_a_gate_and_an_offer(conn, home, monkeypatch, tmp_path, mode):
+    from hermes_cli.kanban_records_close import close_condition
+
+    rec.switch(home, close=mode)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    # The snapshot never had this card: its comments stay lost, so every later comment gets a lower id.
+    newer = kb.create_task(conn, title="after the snapshot")
+    for n in range(5):
+        kb.add_comment(conn, newer, "worker", f"note {n}")
+    with monkeypatch.context() as m:
+        m.setattr(ident, "operator_label_proven", lambda name: True)
+        kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("worker", "worker_run"))
+    monkeypatch.setattr(records, "own_run", lambda c, t: 10)
+    assert _cli("records", "close", "met", tid, "HTTP 200") != 0
+    before = close_condition(tid)
+    assert (before.detail, before.state, before.evidence) == ("page loads", "open", "HTTP 200")
+    _recover(conn, snapshot)
+    after = close_condition(tid)
+    assert _facts(after) == _facts(before)
+    assert [c.id for c in kb.list_comments(conn, tid)] == [after.comment_id] != [before.comment_id]
+
+
+def test_a_gate_after_the_replay_still_counts(conn, monkeypatch, tmp_path):
+    from hermes_cli.kanban_records_close import close_condition
+
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    newer = kb.create_task(conn, title="after the snapshot")
+    for n in range(5):
+        kb.add_comment(conn, newer, "worker", f"note {n}")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    assert _cli("records", "close", "met", tid, "loaded") == 0
+    _recover(conn, snapshot)
+    assert close_condition(tid).state == "met"
+    kb.add_comment(conn, tid, "apollo", "close-on: manual: read again")
+    assert (close_condition(tid).kind, close_condition(tid).state) == ("manual", "open")
+
+
+def test_rolled_back_shadow_row_leaves_no_line(conn, home, monkeypatch):
+    rec.switch(home, close="shadow")
+
+    def full(*a):
+        raise sqlite3.OperationalError("almost full")
+
+    monkeypatch.setattr(records, "_leave_room", full)
+    tid = kb.create_task(conn, title="full", close_when="manual")
+    assert not conn.execute("SELECT 1 FROM close_conditions").fetchone()
+    assert [r["kind"] for r in journal.read_entries("default") if r["task_id"] == tid] == ["created"]
+
+
+def test_replay_into_a_board_without_the_table_says_so(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="old", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    with sqlite3.connect(snapshot) as old:
+        old.execute("DROP TABLE close_conditions")
+    old.close()
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "waive", tid, "cancelled") == 0
+    result = _recover(conn, snapshot)
+    assert (result.closes_restored, result.closes_dropped) == (0, 1)
+
+
+def test_granted_settlement_outlives_the_grant(conn, monkeypatch):
+    from agent.delegation_context import delegated_child_context
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(grants, "enabled", lambda: True)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    gid = grants.mint(conn, cards=[tid], by="apollo", parent_profiles=["apollo"], verbs=["release"],
+                      child_session_ref=kb.derive_session_ref("child"), parent_model="same", child_model="same")["grant_id"]
+    with delegated_child_context("child"):
+        assert _cli("records", "close", "met", tid, "read", "--grant", gid) == 0
+    settled = close_condition(tid)
+    expiry = "UPDATE sign_grants SET created_at = ?, expires_at = ?"
+    conn.execute(expiry, (settled.settled_at - 60, settled.settled_at + 1))
+    monkeypatch.setattr(kb.time, "time", lambda: settled.settled_at + 7200.0)
+    assert close_condition(tid) == settled
+    conn.execute(expiry, (settled.settled_at - 60, settled.settled_at))   # expired when it was written
+    with pytest.raises(records.RecordsUnreadable):
+        close_condition(tid)
+
+
+def test_replay_keeps_grant_proof_and_a_later_revocation(conn, monkeypatch, tmp_path):
+    from agent.delegation_context import delegated_child_context
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(grants, "enabled", lambda: True)
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    gid = grants.mint(conn, cards=[tid], by="apollo", parent_profiles=["apollo"], verbs=["release"],
+                      child_session_ref=kb.derive_session_ref("child"), parent_model="same", child_model="same")["grant_id"]
+    snapshot = _snapshot(conn, tmp_path)
+    with delegated_child_context("child"):
+        assert _cli("records", "close", "met", tid, "read", "--grant", gid) == 0
+    settled = close_condition(tid)
+    _recover(conn, snapshot)
+    assert close_condition(tid) == settled and settled.proof == "grant"
+    grants.revoke(conn, gid)
+    _recover(conn, snapshot)
+    with pytest.raises(records.RecordsUnreadable):
+        close_condition(tid)
+
+
+def test_off_writes_no_row_and_no_line(conn, home, monkeypatch):
+    rec.switch(home, close="off")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    tid = kb.create_task(conn, title="off", close_when="manual")
+    kb.add_comment(conn, tid, "apollo", "close-on: merged")
+    assert _cli("records", "close", "met", tid, "read") == 1
+    assert not conn.execute("SELECT 1 FROM close_conditions").fetchone()
+    assert [r["kind"] for r in journal.read_entries("default")] == ["created", "commented", "comment_body"]
