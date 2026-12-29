@@ -211,13 +211,18 @@ def writing_outside_a_turn(home: Path, session_id: str) -> Iterator[Outside]:
             _note_outside(home, session_id, found)
 
 
+def home_of(persistence: Any) -> Path:
+    """The profile home *persistence*, a store's handle, is of: where the hand-over's files of its sessions are.
+    A handle that names no profile is of the current home."""
+    scope = getattr(persistence, "scope", None)
+    return Path(scope.profile_dir) if isinstance(scope, ProfileScope) else get_hermes_home()
+
+
 def append_outside_a_turn(persistence: Any, session_id: str, message: Any) -> Outside:
     """Append *message*, which no turn wrote (a `/merge` fold, a message a restart recovers), to *persistence*'s
     transcript of *session_id*, inside ``writing_outside_a_turn`` of the home that store is of: its profile's,
     whichever profile is bound here. A handle that names no profile is of the current home. Blocking."""
-    scope = getattr(persistence, "scope", None)
-    home = Path(scope.profile_dir) if isinstance(scope, ProfileScope) else get_hermes_home()
-    with writing_outside_a_turn(home, session_id) as outside:
+    with writing_outside_a_turn(home_of(persistence), session_id) as outside:
         persistence.messages.append(session_id, message)
     return outside
 

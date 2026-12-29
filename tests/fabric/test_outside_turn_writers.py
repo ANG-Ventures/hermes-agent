@@ -123,11 +123,59 @@ def test_what_merge_folds_into_a_chat_on_a_pool_computer_is_owed_there(store):
     runner._evict_cached_agent = MagicMock()
     runner._resume_target_allowed = AsyncMock(return_value=True)
 
-    asyncio.run(runner._handle_merge_command(MessageEvent(text="/merge target-p", source=source)))
+    said = asyncio.run(runner._handle_merge_command(MessageEvent(text="/merge target-p", source=source)))
 
     assert any("KIWI SUMMARY" in str(row["content"]) for row in transcript_rows(store.persistence, target.session_id))
     assert _owed(home, target.session_id) == [HOST]
     assert _owed(home, mine.session_id) == [HOST]
+    # Prism 4d4e79462b0f: the confirmation said the summary "is now in its context", of a target that never sees it.
+    assert f"runs on {HOST}, which does not have the summary" in said
+
+
+def test_a_merge_into_a_conversation_of_the_gateway_adds_nothing_to_its_confirmation():
+    from gateway.fabric_turn import fold_unseen
+    unnamed = host_pin.Outside()
+    unnamed.unseen_on = ""
+    assert fold_unseen(host_pin.Outside()) == "" and "a pool computer" in fold_unseen(unnamed)
+
+
+def test_an_observed_message_that_finds_the_lock_busy_on_the_event_loop_is_written_once_it_is_free(store):
+    """Prism e744921b1977: an adapter observes on the event loop, where the lock is taken at once or not at all. A
+    delivery held it, the append raised, and the update, which the adapter had accepted, was lost with its line."""
+    import threading
+    from tests.waiting import wait_until
+    session_id = store.get_or_create_session(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
+    home = _on_a_pool_computer(store, session_id)
+    held, free = threading.Event(), threading.Event()
+
+    def holder():
+        with host_pin.mirror_lock(home):
+            held.set()
+            free.wait(30)
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert held.wait(30)
+
+    async def observe():
+        store.append_to_transcript(session_id, {"role": "user", "content": "moved to 15:00", "observed": True})
+    asyncio.run(observe())
+    assert _owed(home, session_id) == []            # the lock is held: nothing yet, and nothing raised
+    free.set()
+    thread.join()
+    assert wait_until(lambda: _owed(home, session_id) == [HOST])
+    assert wait_until(lambda: [row["content"] for row in transcript_rows(store.persistence, session_id)
+                               if row.get("observed")] == ["moved to 15:00"])
+
+
+def test_new_reads_the_ledger_of_the_home_it_is_given(tmp_path):
+    """Prism 79c21a3ab913: a button's callback runs with the bot's profile bound; the conversation can be of
+    another, and its line is in that one's home."""
+    from gateway.fabric_turn import with_owed_on_leaving
+    (tmp_path / host_pin.PLACED_FILE).write_text(json.dumps({"s1": HOST}), encoding="utf-8")
+    with host_pin.writing_outside_a_turn(tmp_path, "s1"):
+        pass
+    assert "was delivered into the conversation that just ended" in with_owed_on_leaving("reset", "s1", tmp_path)
 
 
 def test_new_says_what_the_conversation_it_ends_is_still_owed(tmp_path):

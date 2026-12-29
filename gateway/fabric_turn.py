@@ -95,11 +95,23 @@ def owed_text(owed: list, host: str = "") -> str:
         owed_line(owed)) if part)
 
 
-def with_owed_on_leaving(body: str, session_id: Optional[str]) -> str:
-    """*body*, the reply of `/new`, with the line the conversation it ends is still owed (the bound profile's).
-    Blocking."""
+def fold_unseen(folded: Any) -> str:
+    """What the confirmation of a `/merge` adds when its target runs on a pool computer (*folded*: what the fold's
+    append found, ``host_pin.Outside``): the summary is in the gateway's record only, whatever the confirmation
+    says of the target's context. "" for a target that is the gateway's."""
+    on = getattr(folded, "unseen_on", None)
+    if on is None:
+        return ""
+    return (f"\n\n(That conversation runs on {on or 'a pool computer'}, which does not have the summary: its answers "
+            "from there are without it. `/host clear` in that conversation runs it here, with the summary.)")
+
+
+def with_owed_on_leaving(body: str, session_id: Optional[str], home: Any = None) -> str:
+    """*body*, the reply of `/new`, with the line the conversation it ends is still owed. *home*: the home of the
+    profile that conversation is of (a button's callback runs with the bot's profile bound, which can be
+    another); the bound one without it. Blocking."""
     from hermes_constants import get_hermes_home
-    owed = owed_on_leaving(get_hermes_home(), session_id)
+    owed = owed_on_leaving(home or get_hermes_home(), session_id)
     return f"{body}\n\n{owed}" if owed else body
 
 

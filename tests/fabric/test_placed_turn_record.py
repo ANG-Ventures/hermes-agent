@@ -72,7 +72,8 @@ def test_a_message_sent_to_a_pool_computer_is_in_the_gateways_record_before_its_
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
-        history = store.load_transcript(session_id)
+        # written by a thread the stop does not end
+        history = await async_wait_until(lambda: users(store.load_transcript(session_id)) and store.load_transcript(session_id))
         assert users(history) == ["the code word is BANANA"]
         assert [row.get("message_id") for row in history if row.get("role") == "user"] == ["m1"]
     chat(tmp_path, monkeypatch, steps)
@@ -108,6 +109,7 @@ def test_the_turn_a_restart_resumes_adds_no_empty_message_to_the_gateways_record
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
             await waiting
+        await async_wait_until(lambda: users(store.load_transcript(session_id)))
         rig.conns["host-b"].sent.clear()
         resumed = await answered(rig, turn("", store.load_transcript(session_id), message_id=None),
                                  reply="host-b answers: BANANA")
