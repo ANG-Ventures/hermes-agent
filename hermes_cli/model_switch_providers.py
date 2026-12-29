@@ -1771,7 +1771,8 @@ def blank_key_aliases(cfg: Any, reserved: Any = ()) -> frozenset[str]:
 
 
 def named_alias_needs_custom_route(target: str, base_url: str, credential: dict[str, str]) -> bool:
-    """Keep a matching named route: bare ``custom`` may itself name an unrelated entry."""
+    """Keep a matching named route: bare ``custom`` may itself name an unrelated entry. A built-in vendor's route never
+    matches: at relaunch it would send the vendor's own key to the alias's host."""
     from hermes_cli.config import read_user_config_raw
     from hermes_cli.profile_model_seed import _routing_view
     from hermes_cli.route_identity import normalize_route_base_url
@@ -1782,7 +1783,7 @@ def named_alias_needs_custom_route(target: str, base_url: str, credential: dict[
     view = _routing_view(read_user_config_raw())
     entry = _get_named_custom_provider(target, config=view, resolve_credentials=False)
     if not entry:
-        return False
+        return True
     url = normalize_route_base_url(entry["base_url"])
     # A key_cmd outranks key_env at launch, so the alias's reference never matches it.
     fields = {k: entry[k] for k in ("api_key", "key_env", "key_cmd") if entry.get(k)}
@@ -1809,7 +1810,7 @@ def alias_route_provider(target: str, user_providers: Any) -> str:
     return "custom" if find_provider_entry(providers, clean)[1] is not None else clean
 
 
-def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, str]:
+def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, Any]:
     """``{"api_key": ...}`` or ``{"key_env": ...}`` from the picked user alias's on-disk entry.
 
     A URL-bearing alias session authenticates with the alias's own credential; persisting the route
@@ -1819,8 +1820,10 @@ def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, str]:
     never from the loaded alias, whose ``api_key: "${VAR}"`` is already expanded — persisting that
     would write the secret itself. The row is the one that wins once loaded (``model_switch._load_direct_aliases``:
     variables expanded, managed layer on top), never another row of that name that wins only as written. ``raw_cfg``
-    None reads the active profile's raw file."""
+    None reads the active profile's raw file. A literal key in the managed file stays there: ``{"api_key": None}``, so
+    the saved route has no key and no other key stands in."""
     from hermes_cli.config import _expand_env_vars, read_user_config_raw
+    from hermes_cli.config_secret_refs import is_env_reference
     from hermes_cli.managed_scope import apply_managed_overlay
     from hermes_cli.model_switch import _BUILTIN_DIRECT_ALIASES, _clean
     from hermes_cli.route_identity import normalize_route_base_url
@@ -1838,7 +1841,9 @@ def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, str]:
     if not alias_url or alias_url != normalize_route_base_url(result.base_url):
         return {}
     entry = _written_alias_row(loaded, apply_managed_overlay(raw_cfg, expand=False), section, row)
-    if not isinstance(entry, dict):
-        return {}
     field = next((f for f in ("api_key", "key_env") if _clean(entry.get(f))), None)
+    if field == "api_key" and not is_env_reference(entry[field]):
+        managed = _written_alias_row(loaded, apply_managed_overlay({}, expand=False), section, row)
+        if isinstance(managed, dict) and "api_key" in managed:
+            return {field: None}
     return {field: _clean(entry[field])} if field else {}

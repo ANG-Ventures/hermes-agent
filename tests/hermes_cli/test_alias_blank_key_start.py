@@ -98,6 +98,12 @@ def test_the_other_starts_refuse_it_with_the_same_words(monkeypatch, url):
     with pytest.raises(ms.AliasKeyBlank):
         server._resolve_startup_runtime()
     assert server._session_default_route({}) == ("second", "")  # a label, not a start
+    monkeypatch.setenv("HERMES_TUI_PROVIDER", "anthropic")  # `--tui -m second --provider anthropic`
+    with pytest.raises(ms.AliasKeyBlank):
+        server._resolve_startup_runtime()
+    monkeypatch.setenv("T0239_KEY", "sk-own")
+    assert server._resolve_startup_runtime() == ("second", "anthropic")  # the typed provider still wins
+    monkeypatch.setenv("T0239_KEY", "")
     main._confirm_startup_expensive_model_override(types.SimpleNamespace(model="second"))  # leaves it to the start
 
 
@@ -158,3 +164,41 @@ def test_saving_a_pick_stores_the_key_of_the_row_that_won(monkeypatch, urls, emp
     ms.persist_model_selection(result)
     saved = yaml.safe_load(path.read_text(encoding="utf-8"))["model"]
     assert (saved["base_url"], saved.get("api_key")) == (won[0], won[2])
+
+
+@pytest.mark.parametrize("managed, saved_key", [
+    ({"api_key": "sk-managed"}, {}), ({"api_key": "${T0239_KEY}"}, {"api_key": "${T0239_KEY}"}),
+    ({"key_env": "T0239_KEY"}, {"api_key": "sk-user"}), ({}, {"api_key": "sk-user"})])
+def test_saving_a_pick_does_not_copy_a_key_out_of_the_managed_file(tmp_path, monkeypatch, managed, saved_key):
+    """The administrator's literal stays in the managed file; a reference, or the user's own key, is saved."""
+    from hermes_cli import managed_scope
+
+    (tmp_path / "managed").mkdir()
+    (tmp_path / "managed" / "config.yaml").write_text(
+        yaml.safe_dump({"model_aliases": {"second": {"base_url": ALIAS_URL, **managed}}}), encoding="utf-8")
+    monkeypatch.setenv("HERMES_MANAGED_DIR", os.fspath(tmp_path / "managed"))
+    managed_scope.invalidate_managed_cache()
+    monkeypatch.setenv("T0239_KEY", "sk-own")
+    _config(OTHER_URL, api_key="sk-user", key_env="OPENROUTER_API_KEY")
+    result = ms.switch_model("second", "openrouter", "openai/gpt-4o", current_base_url=PROVIDER_URL,
+                             current_api_key="sk-or", probe_catalog=False)
+    assert (result.success, result.base_url) == (True, ALIAS_URL), result.error_message
+    ms.persist_model_selection(result)
+    text = (get_hermes_home() / "config.yaml").read_text(encoding="utf-8")
+    model = yaml.safe_load(text)["model"]
+    assert "sk-managed" not in text
+    assert {k: model[k] for k in ("api_key", "key_env") if k in model} == saved_key
+    url, key = _start(monkeypatch)
+    assert url == ALIAS_URL and key == (result.api_key if saved_key else "no-key-required")  # never the provider's
+
+
+@pytest.mark.parametrize("provider", ["openrouter", "anthropic"])
+def test_a_saved_alias_starts_on_its_own_host_and_key_not_its_vendors(monkeypatch, provider):
+    monkeypatch.setenv("T0239_KEY", "sk-own")
+    _config(ALIAS_URL, provider=provider)
+    result = ms.switch_model("second", "openrouter", "openai/gpt-4o", current_base_url=PROVIDER_URL,
+                             current_api_key="sk-or", probe_catalog=False)
+    assert (result.base_url, result.api_key) == (ALIAS_URL, "sk-own"), result.error_message
+    ms.persist_model_selection(result)
+    assert "sk-own" not in (get_hermes_home() / "config.yaml").read_text(encoding="utf-8")
+    assert _start(monkeypatch) == (ALIAS_URL, "sk-own")
