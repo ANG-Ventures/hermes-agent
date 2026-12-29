@@ -202,3 +202,34 @@ def test_deploy_in_repo_name(board):
     tid = block(c, 'unblock_when: pr_merged:actions/deploy-pages#1')
     assert tick(c)[0].action == 'unblocked'
     assert kb.get_task(c, tid).status == 'ready'
+
+def test_inline_deferred_timer(board):
+    c, _ = board
+    tid = kb.create_task(c, title='deferred')
+    reason = 'check later; unblock_when: time:2099-01-01T00:00:00Z'
+    assert kb.block_task(c, tid, kind='deferred', until=4070908800, reason=reason)
+    assert [w.kind for w in waits.open_waits(c, tid)] == ['time']
+
+
+def test_first_tick_after_off_edit(board):
+    c, home = board
+    tid = kb.create_task(c, title='edit', body='unblock_when: pr_merged:o/r#1')
+    assert kb.block_task(c, tid, kind='needs_input', reason='pending')
+    rec.switch(home, waits='off')
+    assert kb.edit_task(c, tid, body='unblock_when: pr_merged:o/r#2')
+    rec.switch(home, waits='on')
+    tick(c, lambda r, n: merged(r, n) if n == 1 else {'state': 'OPEN'})
+    assert kb.get_task(c, tid).status == 'blocked'
+    waits.reconcile(c)
+    assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#2']
+    assert tick(c)[0].action == 'unblocked'
+
+
+def test_w1_backfill_without_origin(board):
+    c, _ = board
+    tid = block(c)
+    c.execute("UPDATE task_waits SET source='backfill', opened_event_id=NULL, opened_by=NULL WHERE task_id=?", (tid,))
+    waits.reconcile(c)
+    assert not waits.reconcile(c, apply=False)
+    tick(c)
+    assert kb.get_task(c, tid).status == 'ready'

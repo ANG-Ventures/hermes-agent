@@ -198,7 +198,7 @@ def _specs(kind, data, body, at):
 
 
 def _text_specs(at, reason, body=None):
-    from hermes_cli.kanban_pr_gate import _deploy_checks, _gate_ref_text, PrRef
+    from hermes_cli.kanban_pr_gate import _deploy_checks, _gate_ref_text, _LINE_LEAD, PrRef
 
     prose = _PR_RE.sub(' ', reason or '')
     for text in (reason, body):
@@ -214,7 +214,7 @@ def _text_specs(at, reason, body=None):
                 matches.append(('pr_deployed:' if checks else 'pr_merged:') + ref)
             else:
                 declared = _LINE.findall(line)
-                if ref is None and not declared:
+                if ref is None and not declared and line.lstrip(_LINE_LEAD).lower().startswith('unblock_when'):
                     # A bare or malformed replacement must not revive an earlier PR.
                     return _UNKNOWN
                 matches.extend(declared)
@@ -365,11 +365,11 @@ def _repair(conn, task_id, status, body, waits, *, apply):
                 missing.discard((name, target, due))
                 if closer == 'pr_gate' and state == 'satisfied':
                     settled.add((name, target, due))
-        elif stale or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
+        elif stale or (writer in ('event', 'backfill') and (name == 'unknown' or eid)
                        and (name, target, due) not in specs):
             replace.append(wid)
-        elif release_by == 'auto' and origin is not None and (
-                _legacy_pr(name, writer, opener) or _operator_hold(name, data)):
+        elif release_by == 'auto' and (
+                _legacy_pr(name, writer, opener) or (origin is not None and _operator_hold(name, data))):
             # Replace W1 projections even when the predicate itself is unchanged.
             replace.append(wid)
         elif not known:
@@ -445,8 +445,6 @@ def pr_cards(conn, contexts=None):
             refs = {}
             for row in rows:
                 if row.scope == 'park' and row.release_by == 'auto' and row.kind in ('pr_merged', 'pr_deployed'):
-                    if _legacy_pr(row.kind, row.source, row.opened_by):
-                        continue  # periodic reconciliation upgrades W1 rows
                     repo, number = _target(row.kind, row.target).rsplit('#', 1)
                     refs[row.id] = gate.PrRef(repo, int(number))
             if not refs or kb._task_status(conn, tid) != 'blocked':
@@ -454,6 +452,13 @@ def pr_cards(conn, contexts=None):
             snapshot = tuple(rows)
             if contexts is None or contexts.get(tid) == (snapshot, None):
                 cards[tid] = snapshot, refs
+        # Edits while projection was off leave even corrected writers stale.
+        # Preview only projected candidates; explicit waits are authoritative.
+        projected = [tid for tid, (rows, refs) in cards.items()
+                     if any(r.id in refs and r.source in ('event', 'backfill') for r in rows)]
+        if projected:
+            for tid in reconcile(conn, projected, apply=False):
+                cards.pop(tid, None)
         return cards
     except (records.RecordsUnreadable, sqlite3.Error, ValueError, AttributeError) as exc:
         gate._log.warning('kanban PR-gate: waits unavailable; holding row decisions: %s', exc)
