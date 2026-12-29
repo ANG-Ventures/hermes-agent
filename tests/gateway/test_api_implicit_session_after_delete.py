@@ -110,15 +110,14 @@ async def test_an_explicit_session_id_of_a_deleted_session_is_still_refused(api,
 
 @pytest.mark.asyncio
 async def test_an_idempotency_key_retry_keeps_its_deleted_session(api, owner, served):
-    """An exact retry replays its original answer on the deleted id; a changed payload under the
-    same key conflicts. Neither is moved to a new generation or run again."""
+    """An exact retry is told its session was deleted; a changed payload under the same key
+    conflicts. Neither is moved to a new generation or run again."""
     async with TestClient(TestServer(_app(api))) as client:
         status, first, deleted_sid = await _post(client, _OPENING, key='once')
         assert status == 200, first
         await _delete(client, deleted_sid)
-        status, replay, replay_sid = await _post(client, _OPENING, key='once')
-        assert status == 200 and _content(replay) == _content(first), replay
-        assert replay_sid == deleted_sid
+        status, replay, _sid = await _post(client, _OPENING, key='once')
+        assert status == 409 and replay['error']['code'] == 'session_deleted', replay
         changed_body = [*_OPENING, {'role': 'assistant', 'content': 'x'}, {'role': 'user', 'content': 'changed'}]
         status, changed, _sid = await _post(client, changed_body, key='once')
         assert status == 409 and changed['error']['code'] == 'admission_conflict', changed

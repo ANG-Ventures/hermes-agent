@@ -22,13 +22,16 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Iterator, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
 from persistence.core.admin import (
     PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin, require_session_files_lab)
 from persistence.core.backend import PersistenceStore
 from persistence.core.context import _canonical_dir
+
+if TYPE_CHECKING:
+    from persistence.sqlite._side_checkpoint import SideCheckpointer
 
 __all__ = [
     "Persistence",
@@ -44,6 +47,7 @@ __all__ = [
     "production_state_roots",
     "profile_scope",
     "session_file_settings",
+    "side_checkpointer",
     "state_guard_bypass",
     "storage_health",
     "store_exists",
@@ -492,6 +496,15 @@ def write_lock_ledger() -> ModuleType:
     from persistence.sqlite._state import lockowners
 
     return lockowners
+
+
+def side_checkpointer(db_path: str) -> Optional[SideCheckpointer]:
+    """state.db's checkpoints on a side thread, for a plugin's own SQLite file (LCM's ``lcm.db``). A connection that gets
+    one sets ``wal_autocheckpoint=0``, calls ``wrote`` after each commit and ``release`` when it closes. None where this
+    SQLite must not run them: keep its automatic checkpoints."""
+    from persistence.sqlite._side_checkpoint import acquire
+
+    return acquire(db_path)
 
 
 def store_exists(scope: ProfileScope) -> bool:

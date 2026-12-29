@@ -149,6 +149,7 @@ _EXITS = {'unblocked', 'promoted', 'promoted_manual', 'requeued', 'claimed', 'ar
           'block_loop_detected', 'dependency_wait', 'review_requested', 'reopened', 'demoted', 'changes_requested'}
 _LINE = re.compile(r'^[ \t]*unblock_when:[ \t]*(\S[^\r\n]*)$', re.M | re.I)
 _UNKNOWN = [('unknown', None, None)]
+_OPERATOR = {'start_hold', 'breaker', 'unknown', 'ruling', 'person_step', 'external', 'capability'}
 
 
 def _predicate(spec, at):
@@ -161,6 +162,9 @@ def _predicate(spec, at):
         due = parse_until_iso(arg)
         if due is not None:
             return 'time', None, due
+    elif kind == 'ruling' and arg.strip():
+        # A question id can be followed by a sentence explaining the block.
+        return kind, _target(kind, arg.split()[0].rstrip('.,;')), None
     elif kind not in _ONLY_SCOPE:
         return (*parse_spec(spec), None)
     raise WaitRefused('invalid park predicate')
@@ -175,8 +179,16 @@ def _specs(kind, data, body, at):
         return [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
     wake = {'scheduled': 'until', 'schedule_wake_set': 'wake_at'}.get(kind)
     if wake and type(data.get(wake)) is int:
-        return [('time', None, data[wake])]
-    for text in (data.get('reason'), body):
+        timer = [('time', None, data[wake])]
+        if data.get('kind') == 'deferred':
+            # Only a deferred block declares an early release alongside its deadline.
+            timer.extend(_text_specs(at, data.get('reason')))
+        return timer
+    return _text_specs(at, data.get('reason'), body) or _UNKNOWN
+
+
+def _text_specs(at, *texts):
+    for text in texts:
         matches = []
         for line in (text or '').splitlines():
             # Accept the gate's Markdown and inline forms, not PRs in unmarked prose.
@@ -195,14 +207,14 @@ def _specs(kind, data, body, at):
                 except WaitRefused:
                     out.extend(_UNKNOWN)
             return out
-    return _UNKNOWN
+    return []
 
 
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
         open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
                   reason=data.get('reason'), resume_status=data.get('source_status'),
-                  release_by='operator' if name in ('start_hold', 'breaker', 'unknown') else 'auto',
+                  release_by='operator' if name in _OPERATOR else 'auto',
                   source=source, event_id=event_id, run_id=run_id)
 
 
@@ -343,7 +355,7 @@ def _current(conn, task_id, audit):
     return sticky or (None, None, {}, None, None)
 
 
-def _repair(conn, task_id, status, body, waits, *, apply, source):
+def _repair(conn, task_id, status, body, waits, *, apply):
     audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=? AND new_status=? '
                          'AND old_status IS NOT new_status ORDER BY id DESC LIMIT 1', (task_id, status)).fetchone()
     eid, kind, data, at, run = _current(conn, task_id, audit)
@@ -351,13 +363,14 @@ def _repair(conn, task_id, status, body, waits, *, apply, source):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
-    for wid, name, origin, opened, state, target, due in waits:
+    for wid, name, origin, opened, state, target, due, writer, closer in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
-            if not stale and (origin is not None or (eid is None and audit)):
+            if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
-        elif stale or (known and name == 'unknown' and ('unknown', None, None) not in specs):
+        elif stale or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
+                       and (name, target, due) not in specs):
             replace.append(wid)
         elif not known:
             missing.clear()
@@ -365,32 +378,50 @@ def _repair(conn, task_id, status, body, waits, *, apply, source):
             missing.discard((name, target, due))
     if apply:
         if replace:
-            close_waits(conn, task_id, state='withdrawn', ids=replace)
+            # An edited body can later restore the same predicate. This isn't a manual close.
+            close_waits(conn, task_id, state='withdrawn', ids=replace, closed_by='wait_reconcile')
         if missing:
-            _open(conn, task_id, [spec for spec in specs if spec in missing], data, eid, run, source)
+            _open(conn, task_id, [spec for spec in specs if spec in missing], data, eid, run, 'backfill')
     return bool(missing or replace)
 
 
-def reconcile(conn, *, apply=True, source='event'):
-    """One board pass, within the caller's transaction. Return cards needing repair."""
+def reconcile(conn, candidates=None, *, apply=True):
+    """Preview the board or recheck only the selected cards in the write transaction."""
+    # Bind one list even on boards larger than SQLite's parameter limit.
+    args = (json.dumps(candidates) if candidates is not None else None,)
     stale = [tid for tid, in conn.execute(
         "SELECT DISTINCT task_id FROM task_waits WHERE state='open' AND scope='park' "
         "AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_id AND status IN ('blocked','scheduled')) "
-        "ORDER BY task_id")]
+        " AND (?1 IS NULL OR task_id IN (SELECT value FROM json_each(?1))) ORDER BY task_id", args)]
     if apply:
         for tid in stale:
             close_waits(conn, tid, state='released', scope='park')
     # Only open waits are indexed. Group history once rather than scan it for each card.
     by_card = {}
     for tid, *wait in conn.execute(
-            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at "
+            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
-            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"):
+            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"
+            " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
         by_card.setdefault(tid, []).append(wait)
     return stale + [tid for tid, status, body in conn.execute(
-        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled') ORDER BY id")
-        if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply, source=source)]
+        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled')"
+        " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
+        if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
 
 
-def on_tick(conn):
-    _project(conn, reconcile)
+def pending_repairs(conn):
+    switch = mode()
+    if switch == 'off':
+        return []
+    try:
+        return reconcile(conn, apply=False)
+    except Exception as exc:  # health: allow BLE001 -- a shadow read cannot block promotions
+        if switch == 'on':
+            raise
+        records.failed('waits', exc)
+        return []
+
+
+def on_tick(conn, candidates):
+    _project(conn, reconcile, candidates)

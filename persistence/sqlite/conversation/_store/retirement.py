@@ -6,7 +6,7 @@ import logging
 import time
 import weakref
 from persistence.core.errors import AuthorityRefusal
-from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX
+from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TEXT_PREFIXES
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
 from persistence.core.canonical import canonical_json as _json
 from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
@@ -40,9 +40,9 @@ _TRANSCRIPT_FIELDS = frozenset({'messages', 'last_reasoning', 'tools', '_turn_us
 
 
 def _compact_result(conn, admission_id):
-    """A retired result keeps the exact-retry outcome (final response, flags, usage/accounting)
-    but not the transcript copies a turn result carries (cumulative ``messages``, reasoning, the
-    settled ``_turn_user_row``)."""
+    """A live session's result past the retry horizon keeps its outcome (final response, flags,
+    usage/accounting) but not the transcript copies a turn result carries (cumulative ``messages``,
+    reasoning, the settled ``_turn_user_row``). A deleted session's result is dropped whole."""
     from persistence.sqlite.conversation._store.terminal import RESULT_PREFIX, encode_result, load_result
     saved = conn.execute('SELECT value FROM state_meta WHERE key=?', (RESULT_PREFIX + admission_id,)).fetchone()
     if saved is None:
@@ -55,7 +55,7 @@ def _compact_result(conn, admission_id):
 
 
 def retire_terminal_receipts(conn, session_ids, *, media_root):
-    from persistence.sqlite.conversation._store.terminal import ADMISSION_PREFIX, WORKER_PREFIX, identity_key
+    from persistence.sqlite.conversation._store.terminal import ADMISSION_PREFIX, RESULT_PREFIX, WORKER_PREFIX, identity_key
     for sid in session_ids:
         admissions = conn.execute('SELECT * FROM session_admissions WHERE target_session_id=?', (sid,)).fetchall()
         workers = conn.execute('SELECT * FROM worker_executions WHERE session_id=?', (sid,)).fetchall()
@@ -66,11 +66,12 @@ def retire_terminal_receipts(conn, session_ids, *, media_root):
             row = dict(raw)
             from persistence.sqlite.conversation._store.media import retire_media
             retire_media(conn, json.loads(row['payload_json']), row['request_id'], media_root=media_root)
-            # Keep the digest for exact retries, not another copy of user input/history.
+            # Keep the digest and outcome, so an exact retry is recognised and never runs again, but no
+            # copy of what was said: not the input, and not the reply its stored result holds.
             row['payload_json'] = '{}'
             row['lineage_json'] = '[]'
             row['retired_at'] = time.time()
-            _compact_result(conn, row['admission_id'])
+            conn.execute('DELETE FROM state_meta WHERE key=?', (RESULT_PREFIX + row['admission_id'],))
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                          (ADMISSION_PREFIX + row['admission_id'], _json(row)))
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
@@ -301,6 +302,7 @@ def retire_routes(conn, session_ids, *, expiring=()):
         conn.execute('DELETE FROM state_meta WHERE key=?', ('codex.persistent_turn.v1.' + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', (VIEWER_CLOSE_PREFIX + sid,))
         conn.execute('DELETE FROM state_meta WHERE key=?', ('gateway.prompts.v1.' + sid,))
+        conn.executemany('DELETE FROM state_meta WHERE key=?', [(prefix + sid,) for prefix in SESSION_TEXT_PREFIXES])
         # The chat's provider-outage records, one per route, on the key index. The route digest holds no ':', so a
         # key with one after the prefix belongs to another chat whose id starts with '<sid>:'.
         outage_prefix = PROVIDER_OUTAGE_PREFIX + sid + ':'

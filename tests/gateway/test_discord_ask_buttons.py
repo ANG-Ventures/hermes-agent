@@ -6,6 +6,10 @@ the tap to the question. The tap goes through the adapter's real ``_build_slash_
 
 import asyncio
 import json
+import os
+import stat
+import time
+from datetime import datetime, timezone
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -19,6 +23,7 @@ from plugins.platforms.discord import ask_buttons
 from tests.waiting import async_wait_until
 
 OWNER, OTHER, THREAD = "42", "77", 555
+TAPPED_AT = datetime(2026, 12, 29, 5, 29, tzinfo=timezone.utc)
 
 
 async def _accept(event):
@@ -59,7 +64,8 @@ def _tap(button, user_id=OWNER):
     channel.id, channel.name, channel.parent_id, channel.guild = THREAD, "t", None, None
     return SimpleNamespace(
         data={"custom_id": button.custom_id}, channel=channel, channel_id=THREAD, guild_id=None, guild=None,
-        user=SimpleNamespace(id=int(user_id), display_name="u"), message=SimpleNamespace(edit=AsyncMock()),
+        id=1587000000000000001, created_at=TAPPED_AT,
+        user=SimpleNamespace(id=int(user_id), display_name="u"), message=SimpleNamespace(id=9001, edit=AsyncMock()),
         response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()))
 
 
@@ -114,6 +120,100 @@ async def test_undelivered_tap_can_be_tapped_again():
     adapter.handle_message = AsyncMock(side_effect=_accept)
     await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
     adapter.handle_message.assert_awaited_once()
+
+
+# ── who tapped ──────────────────────────────────────────────────────────────────────────────────
+
+def _taps(adapter):
+    return {path.stem: json.loads(path.read_text()) for path in (adapter._asks_dir.parent / "ask-answers").glob("*.json")}
+
+
+@pytest.mark.asyncio
+async def test_who_tapped_is_on_disk_before_the_answer_arrives_and_outlives_the_question():
+    adapter = _adapter()
+    buttons = await _ask(adapter, {**_question(), "ref": "1fa54486"})
+    seen = []
+
+    async def deliver(event):
+        seen.append(_taps(adapter))
+        await _accept(event)
+
+    adapter.handle_message = AsyncMock(side_effect=deliver)
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    assert seen == [{"1fa54486": {
+        "platform": "discord", "ref": "1fa54486", "ask_id": buttons[0].custom_id.split(":")[1], "question_number": 1,
+        "question": "Ship it now?", "choice": "Yes, ship it", "choice_index": 0, "tapped_by": OWNER,
+        "tapped_at": TAPPED_AT.timestamp(), "interaction_id": "1587000000000000001", "channel_id": str(THREAD),
+        "message_id": "9001", "session_key": adapter._source_session_key(_source())}}]
+    assert not list(adapter._asks_dir.glob("*.json"))  # the question is gone
+    assert _taps(adapter) == seen[0]
+    [path] = (adapter._asks_dir.parent / "ask-answers").glob("*.json")
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["raises", "not accepted"])
+async def test_an_undelivered_tap_leaves_no_record_and_the_next_tap_does(refusal):
+    adapter = _adapter()
+    buttons = await _ask(adapter, {**_question(), "ref": "1fa54486"})
+    seen = []
+
+    async def refuse(_event):
+        seen.append(_taps(adapter)["1fa54486"]["choice"])
+        if refusal == "raises":
+            raise RuntimeError("boom")
+
+    adapter.handle_message = AsyncMock(side_effect=refuse)
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    assert seen == ["Yes, ship it"] and _taps(adapter) == {}
+
+    adapter.handle_message = AsyncMock(side_effect=_accept)
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[1]))
+    assert _taps(adapter)["1fa54486"]["choice"] == "Wait"
+
+
+@pytest.mark.asyncio
+async def test_only_the_owners_tap_is_recorded():
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0], OTHER))
+    assert _taps(adapter) == {}
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    assert [tap["tapped_by"] for tap in _taps(adapter).values()] == [OWNER]
+
+
+@pytest.mark.asyncio
+async def test_a_tap_that_cannot_be_saved_is_still_delivered_and_an_older_record_does_not_stand_for_it(monkeypatch):
+    """The gateway died between saving "Yes" and delivering it; then he taps "Wait" on a full disk."""
+    from gateway import ask_store
+
+    adapter = _adapter()
+    buttons = await _ask(adapter, {**_question(), "ref": "1fa54486"})
+    adapter.handle_message = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    assert _taps(adapter)["1fa54486"]["choice"] == "Yes, ship it"
+    ask_buttons._IN_FLIGHT.clear()
+
+    monkeypatch.setattr(ask_store, "atomic_json_write", MagicMock(side_effect=OSError("disk full")))
+    restarted = _adapter()
+    await ask_buttons.handle_interaction(restarted, _tap(buttons[1]))
+    restarted.handle_message.assert_awaited_once()
+    assert _taps(restarted) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_tap_record_is_kept_a_day_and_dropped_later():
+    adapter = _adapter()
+    for ref, hours in (("aaaaaaaa", 24), ("bbbbbbbb", 24 * 7)):
+        await _ask(adapter, {**_question(), "ref": ref})
+        await ask_buttons.handle_interaction(adapter, _tap(adapter.channel.send.await_args.kwargs["view"].children[0]))
+        then = time.time() - hours * 3600
+        os.utime(adapter._asks_dir.parent / "ask-answers" / f"{ref}.json", (then, then))
+    await _ask(adapter, {**_question(), "ref": "cccccccc"})
+    await ask_buttons.handle_interaction(adapter, _tap(adapter.channel.send.await_args.kwargs["view"].children[0]))
+    assert set(_taps(adapter)) == {"aaaaaaaa", "cccccccc"}
 
 
 def _busy(adapter, monkeypatch, *, mode="interrupt", text_mode="interrupt", agent=None):
@@ -245,6 +345,21 @@ async def test_tap_the_running_turn_took_is_settled(monkeypatch, mode, text_mode
     tap.followup.send.assert_not_awaited()
     assert key not in adapter._pending_messages
     adapter._discard_text_debounce(key)
+
+
+@pytest.mark.asyncio
+async def test_a_tap_behind_a_running_turn_is_taken_during_a_drain(monkeypatch):
+    """A drain refuses new turns only; the running one still takes what is said to it."""
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    runner, _key = _busy(adapter, monkeypatch, mode="steer", agent=MagicMock())
+    runner._resolve_busy_steer_or_redirect = AsyncMock(
+        return_value=SimpleNamespace(effective_mode="steer", steered=True, redirected=False))
+    adapter.gateway_runner, runner._external_drain_active = runner, True
+    tap = _tap(buttons[0])
+    await ask_buttons.handle_interaction(adapter, tap)
+    tap.message.edit.assert_awaited_once()
+    assert len(_taps(adapter)) == 1
 
 
 @pytest.mark.asyncio
@@ -498,6 +613,34 @@ async def test_a_reply_the_runner_refuses_leaves_the_buttons_live(refuse, monkey
     await _say(adapter, _words(text="yes", reply_to_message_id="9001"))
     runner._run_agent.assert_awaited_once()
     assert list(edits) == [9001]
+
+
+def _refuse_restarting(runner, monkeypatch):
+    monkeypatch.setattr(runner, "_draining", True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse", [
+    _refuse_paused, _refuse_muted, _refuse_draining, _refuse_restarting, _refuse_session_limit])
+async def test_a_tap_the_runner_would_drop_leaves_no_record_and_the_question_open(refuse, monkeypatch, tmp_path):
+    adapter = _adapter()
+    buttons = await _ask(adapter, _question())
+    runner = adapter.gateway_runner = _live(adapter, monkeypatch, tmp_path)
+    with monkeypatch.context() as refusal:
+        refuse(runner, refusal)
+        tap = _tap(buttons[0])
+        await ask_buttons.handle_interaction(adapter, tap)
+        await _settled(adapter)
+    runner._run_agent.assert_not_awaited()
+    tap.message.edit.assert_not_awaited()
+    tap.followup.send.assert_awaited_once()
+    assert _taps(adapter) == {} and _open(adapter) == 1
+
+    runner._external_drain_active = False
+    await ask_buttons.handle_interaction(adapter, _tap(buttons[0]))
+    await _settled(adapter)
+    runner._run_agent.assert_awaited_once()
+    assert len(_taps(adapter)) == 1 and _open(adapter) == 0
 
 
 @pytest.mark.asyncio

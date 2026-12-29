@@ -559,7 +559,7 @@ def test_settled_result_fence_is_epoch_then_lookup_then_owner(backend, scope_a):
     assert stale.value.kind is StaleFenceKind.STALE_GENERATION
 
 
-def test_settled_result_survives_retirement(backend, scope_a):
+def test_a_retired_admission_keeps_its_record_but_not_its_result(backend, scope_a):
     store_a = backend.open(scope_a)
     _require(backend)
     epoch = _seed(backend, scope_a)
@@ -570,13 +570,12 @@ def test_settled_result_survives_retirement(backend, scope_a):
         outcome=AdmissionOutcome.COMPLETED, result={"answer": 42},
     )
     _retire_session(backend, scope_a, epoch, settled)
-    # CONTRACT: the retired admission answers from its tombstone and keeps its committed result, fenced or not.
-    found = store_a.admissions.settled_result(admission_id=record.admission_id)
-    assert found.record.status == AdmissionStatus.TERMINAL and found.record.seq == settled.seq
-    assert found.result == {"answer": 42}
-    fenced = store_a.admissions.settled_result(
-        admission_id=record.admission_id, epoch=epoch, generation=claimed.generation)
-    assert fenced.result == {"answer": 42}
+    # CONTRACT: the retired admission answers from its tombstone; the result left with the session, fenced or not.
+    kept = store_a.admissions.get(admission_id=record.admission_id)
+    assert kept.status == AdmissionStatus.TERMINAL and kept.seq == settled.seq
+    assert store_a.admissions.settled_result(admission_id=record.admission_id) is None
+    with pytest.raises(AuthorityRefusal, match="^storage_unavailable$"):
+        store_a.admissions.settled_result(admission_id=record.admission_id, epoch=epoch, generation=claimed.generation)
 
 
 def test_cancel_terminates_queued_replays_terminal_refuses_started_and_unknown(backend, scope_a):

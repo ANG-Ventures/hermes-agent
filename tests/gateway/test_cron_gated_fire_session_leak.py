@@ -314,7 +314,7 @@ def test_settled_suppressed_fire_can_be_pruned_with_exact_retry_tombstone(owner,
             row = await _fire(owner, authority, db, jobs['gate'], script='gate', suppressed=True, fallback=True)
             row = admission_row(db.admissions.get(admission_id=row['admission_id']))
             sid = row['target_session_id']
-            result = admission_result(db, row['admission_id'])
+            assert admission_result(db, row['admission_id'])['result']['cron_result']
             assert raw_holder(db)._execute_write(lambda conn: conn.execute('PRAGMA foreign_keys').fetchone()[0]) == 1
             assert (await asyncio.to_thread(db.maintenance.prune_sessions, older_than_days=None,
                                            media_root=str(owner.home / 'media'))).count == 1
@@ -325,10 +325,7 @@ def test_settled_suppressed_fire_can_be_pruned_with_exact_retry_tombstone(owner,
             replay, _created = db.admissions.admit(epoch=authority.epoch, principal_id=row['principal_id'],
                                          session_id=sid, request_id=row['request_id'], payload=row['payload'])
             assert replay.status == 'terminal' and replay.admission_id == row['admission_id']
-            retained = admission_result(db, row['admission_id'])
-            assert retained['result']['cron_result'] == result['result']['cron_result']
-            assert retained['result']['messages'] == []
-            assert retained['usage'] == result['usage']
+            assert admission_result(db, row['admission_id']) is None
             assert (owner.home / 'scripts' / 'gate.count').read_text() == '1'
             assert owner.server.requests == []
         finally:

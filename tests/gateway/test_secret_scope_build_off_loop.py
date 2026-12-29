@@ -1,8 +1,8 @@
-"""A served profile's re-scan builds no secret scope on the event loop.
-
-A slow build there (``secrets.inherit_env``, 2026-12-29) held the loop for 10 s at 04:34 (t_487f7e0d).
+"""A gateway builds no served profile's secret scope on the event loop: not at the start, on the first message or in a
+re-scan. A slow build there (``secrets.inherit_env``, 2026-12-29) held the loop for 10 s at 04:34 (t_487f7e0d).
 """
 import threading
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -10,7 +10,7 @@ import pytest
 from agent.prepared_scopes import prepared_for
 from agent.secret_sources import registry
 from agent.secret_sources.base import FetchResult
-from hermes_cli import env_loader, secret_snapshot
+from hermes_cli import env_inherit, env_loader, secret_snapshot
 from tests.gateway.test_multiplex_hot_serve import _mkprofile, _runner
 
 
@@ -71,3 +71,60 @@ async def test_a_rescan_applies_the_secrets_of_its_last_source_pull(tmp_path, mo
     assert result["rescanned"] == ["alpha"], result
     [(recorded, bound)] = seen
     assert pulls and recorded == bound
+
+
+def _served_with_a_plugin(runner_home, monkeypatch):
+    """Two served profiles that inherit from the root, and the thread of each look at a home's plugin manifests."""
+    looks, look = {}, env_inherit._look_at_manifests
+
+    def recorded(home, key):
+        looks.setdefault(home.name, []).append(threading.get_ident())
+        return look(home, key)
+
+    monkeypatch.setattr(env_inherit, "_look_at_manifests", recorded)
+    (runner_home / ".env").write_text("ODD_KEY=v\n", encoding="utf-8")
+    profiles = [_mkprofile(runner_home, name) for name in ("alpha", "beta")]
+    for profile in profiles:
+        (profile / "config.yaml").write_text("model: {default: m}\nsecrets: {inherit_env: [ODD_KEY]}\n", encoding="utf-8")
+    return profiles, looks
+
+
+@pytest.mark.asyncio
+async def test_the_start_first_looks_at_every_served_profiles_plugins_off_the_loop(tmp_path, monkeypatch):
+    from gateway import run_bootstrap
+
+    runner, home = _runner(tmp_path, monkeypatch)
+    _profiles, looks = _served_with_a_plugin(home, monkeypatch)
+    decided = []
+
+    async def attach(*_args):  # the step after the settings check that reads every served profile first
+        decided.append(dict(looks))
+        return True
+
+    monkeypatch.setattr("gateway.run._host_attach_or_none", attach)
+    monkeypatch.setattr(run_bootstrap, "_start_gateway_own_process_env", lambda: None)
+    monkeypatch.setattr(run_bootstrap, "_start_gateway_early_environment_probe", lambda: None)
+    monkeypatch.setattr("tools.spawn_nofork.install_process_hook", lambda: None)
+    assert await run_bootstrap._start_gateway_runtime(runner.config) is True
+
+    [looked] = decided
+    assert {"alpha", "beta", home.name} <= looked.keys()
+    assert threading.get_ident() not in {thread for threads in looked.values() for thread in threads}
+
+
+@pytest.mark.asyncio
+async def test_a_first_message_looks_at_the_profiles_plugins_off_the_loop(tmp_path, monkeypatch):
+    runner, home = _runner(tmp_path, monkeypatch)
+    [alpha, _beta], looks = _served_with_a_plugin(home, monkeypatch)
+    handled = []
+
+    async def handle(_event):
+        handled.append(env_inherit.hermes_home_key(alpha) in env_inherit._USER_PLATFORM_ENV)
+
+    monkeypatch.setattr(runner, "_handle_message", handle)
+    monkeypatch.setattr(runner, "_admit_primary_source", lambda _source, _home: alpha)
+    handler = runner._make_default_profile_message_handler()
+    await handler(SimpleNamespace(source=SimpleNamespace(), text="hi"))
+
+    assert handled == [True]
+    assert looks["alpha"] and threading.get_ident() not in {thread for threads in looks.values() for thread in threads}

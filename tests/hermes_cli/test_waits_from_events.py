@@ -36,12 +36,106 @@ def event(c):
     return c.execute("SELECT max(id) FROM task_events WHERE kind IN ('blocked','scheduled','gave_up')").fetchone()[0]
 
 
+@pytest.mark.parametrize('kind', ['ruling', 'person_step', 'external', 'capability'])
+def test_human_release(c, recover, kind):
+    assert kb.block_task(c, card(c), kind='needs_input', reason=f'unblock_when: {kind}:t_123-colour')
+    query = "SELECT release_by FROM task_waits WHERE state='open'"
+    assert c.execute(query).fetchone()[0] == 'operator'
+    c.execute('DELETE FROM task_waits')
+    recover()
+    assert c.execute(query).fetchone()[0] == 'operator'
+
+
+def test_ruling_with_prose(c, recover):
+    reason = 'unblock_when: ruling:t_123-host. The operator has the details.'
+    assert kb.block_task(c, card(c), kind='capability', reason=reason)
+    expected = [('ruling', 't_123-host', event(c))]
+    assert rows(c) == expected
+    c.execute('DELETE FROM task_waits')
+    recover()
+    assert rows(c) == expected
+
+
+def test_deferred_predicate(c, recover):
+    from hermes_cli import kanban_wait_backfill as bf
+    due = int(time.time()) + 86400
+    assert kb.block_task(c, card(c), kind='deferred', until=due, reason=PR)
+    expected = [('time', None, event(c)), ('pr_merged', 'o/r#1', event(c))]
+    assert rows(c) == expected
+    c.execute("DELETE FROM task_waits WHERE kind='pr_merged'")
+    assert bf.main(['--check']) == 1
+    recover()
+    assert rows(c) == expected
+    assert bf.main(['--check']) == 0
+
+
 def test_block(c):
     t = card(c, body='unblock_when: ruling:other')
     assert kb.block_task(c, t, reason=PR)
     assert rows(c) == [('pr_merged', 'o/r#1', event(c))]
     assert kb.unblock_task(c, t)
     assert not rows(c)
+
+
+def test_clean_shadow_tick_never_takes_lock(c, home):
+    rec.switch(home, waits='shadow')
+    card(c, initial_status='blocked')
+    trace = []
+    c.set_trace_callback(trace.append)
+    assert kb.recompute_ready(c) == 0
+    c.set_trace_callback(None)
+    assert not [sql for sql in trace if sql.upper().startswith(('BEGIN', 'SAVEPOINT'))]
+
+
+def test_recheck_after_lock(c, home, monkeypatch):
+    from hermes_cli import kanban_db_connect as kbc
+    rec.switch(home, waits='off')
+    t = card(c)
+    assert kb.block_task(c, t, reason=PR)
+    rec.switch(home, waits='shadow')
+    boundary = kbc._execute_boundary_with_retry
+    trace = []
+    c.set_trace_callback(trace.append)
+
+    def change(conn, sql, *args, **kwargs):
+        if sql == 'BEGIN IMMEDIATE':
+            assert any('FROM task_waits' in stmt for stmt in trace)
+            conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (t,))
+        return boundary(conn, sql, *args, **kwargs)
+
+    monkeypatch.setattr(kbc, '_execute_boundary_with_retry', change)
+    assert kb.recompute_ready(c) == 0
+    c.set_trace_callback(None)
+    assert kb.get_task(c, t).status == 'ready' and not rows(c)
+
+
+def test_undo_tick(c, home):
+    from hermes_cli import kanban_wait_backfill as bf
+    rec.switch(home, waits='off')
+    assert kb.block_task(c, card(c), reason=PR)
+    rec.switch(home, waits='shadow')
+    assert kb.recompute_ready(c) == 0
+    assert rows(c) == [('pr_merged', 'o/r#1', event(c))]
+    live = card(c, initial_status='blocked')
+    rec.switch(home, waits='off')
+    assert bf.main(['--undo']) == 0
+    assert [tuple(r) for r in c.execute('SELECT task_id,source FROM task_waits')] == [(live, 'event')]
+
+
+def test_undo_keeps_manual_close(c, home):
+    from hermes_cli import kanban_db_waits as waits, kanban_wait_backfill as bf
+    rec.switch(home, waits='off')
+    t = card(c)
+    assert kb.block_task(c, t, reason=PR)
+    rec.switch(home, waits='shadow')
+    assert bf.main(['--apply']) == 0
+    wid = waits.open_waits(c, t)[0].id
+    assert waits.close_waits(c, t, ids=[wid], state='withdrawn', evidence='superseded') == 1
+    rec.switch(home, waits='off')
+    assert bf.main(['--undo']) == 0
+    rec.switch(home, waits='shadow')
+    assert bf.main(['--apply']) == 0 and not rows(c)
+    assert c.execute('SELECT evidence FROM task_waits WHERE id=?', (wid,)).fetchone()[0] == 'superseded'
 
 
 def test_raw(c):
@@ -269,6 +363,20 @@ def test_markdown_gate(c, reason):
     assert _gate_ref_text(reason) == 'o/r#1'
     assert kb.block_task(c, card(c), kind='needs_input', reason=reason)
     assert rows(c) == [('pr_merged', 'o/r#1', event(c))]
+
+
+def test_body_predicate_changes_in_same_park(c, recover):
+    from hermes_cli import kanban_wait_backfill as bf
+    t = card(c, body='unblock_when: event:foo')
+    assert kb.block_task(c, t, kind='needs_input', reason='pending')
+    eid = event(c)
+    assert rows(c) == [('event', 'foo', eid)]
+    for target in ('bar', 'foo'):
+        assert kb.edit_task(c, t, body='unblock_when: event:' + target)
+        assert bf.main(['--check']) == 1
+        recover()
+        assert rows(c) == [('event', target, eid)]
+        assert bf.main(['--check']) == 0
 
 
 def test_undo_replacement(c, recover):
