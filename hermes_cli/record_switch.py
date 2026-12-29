@@ -34,7 +34,7 @@ MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 # reads its switch at the write, and adds the default row in config_defaults.py. A slice with a new record adds its
 # name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
-         "waits", "attrs", "actors", "landing",                                 # D2
+         "waits", "attrs", "placement", "actors", "landing",                                 # D2
          "run_workers", "workspaces", "conversations", "card_homes", "owed_wakes", "board_refs")            # D3
 PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "executions",         # D3, agent/delegation_context.py
@@ -63,6 +63,8 @@ def _parse(section: Any) -> Mapping[str, Mode]:
             _log.warning("records.%s: a YAML boolean is not a mode; write 'on' in quotes (reads off)", name)
         else:
             _log.warning("records.%s: %r is not a known switch and value; ignored (reads off)", name, value)
+    if out["attrs"] == "off":
+        out["placement"] = "off"
     return out
 
 
