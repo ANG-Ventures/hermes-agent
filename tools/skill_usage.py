@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from hermes_constants import get_hermes_home
+from agent import skills_refresh
 from agent.skill_utils import is_excluded_skill_path, is_external_skill_path
 from utils import atomic_write_text
 
@@ -676,6 +677,7 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
                     return False, f"failed to {action}: {e}"
     except catalog_provenance.CatalogError as exc:
         return False, str(exc)
+    skills_refresh.expire()
     archiving = action == "archive"
     if archiving:
         # `curator purge` ages archives by mtime; a move keeps the skill's last-edit mtime, so an
