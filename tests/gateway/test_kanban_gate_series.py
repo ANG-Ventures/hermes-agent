@@ -21,6 +21,7 @@ from unittest.mock import Mock
 import pytest
 
 from gateway import kanban_gate_series as series
+from gateway import kanban_gate_tick as kgt
 from gateway import kanban_watchers as watchers
 from hermes_cli import config, kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
@@ -302,3 +303,18 @@ def test_pool_budget_is_the_plan_budget_before_any_take():
                              builder=SimpleNamespace(), allowance=0, pool_budget=budget, spawn_paused=None,
                              local_spawned=0, results=[], tick_ms_cpu=1.0, tick_ms_wall=1.0, boards=1, queries=0)
     assert rec["pool_budget"] == 4 and rec["pool_free_by_host"] == {"ace-ai": 0}
+
+
+@pytest.mark.asyncio
+async def test_leases_are_renewed_before_the_pool_is_probed_and_the_boards_dispatched(two_boards, monkeypatch):
+    """2026-12-29: leases last renewed 05:21 lapsed 05:51:27 while the restarted gateway's first tick (05:48-05:59)
+    was still dispatching; the renewal waited for the tick's end. Pool planning (ssh probes) comes after the renewal."""
+    order: list = []
+    real_dispatch, real_plan = kbd.dispatch_once, kgt.GateTickBuilder.plan_pool
+    monkeypatch.setattr(kgt.GateTickBuilder, "renew_reservations",
+                        lambda self, **kw: order.append("renew" if self._boards else "renew without boards"))
+    monkeypatch.setattr(kgt.GateTickBuilder, "plan_pool",
+                        lambda self, *a, **kw: (order.append("plan"), real_plan(self, *a, **kw))[1])
+    monkeypatch.setattr(kbd, "dispatch_once", lambda conn, **kw: (order.append("dispatch"), real_dispatch(conn, **kw))[1])
+    await _run_ticks(two_boards.clock, 2)
+    assert order[:3] == ["renew", "plan", "dispatch"], order
