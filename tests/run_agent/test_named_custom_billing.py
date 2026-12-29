@@ -690,6 +690,21 @@ def test_a_turn_that_ends_on_the_one_shot_keeps_the_effort_of_the_call_before(ho
     assert _turn_effort(home) == want
 
 
+def test_a_one_shot_that_is_refused_too_leaves_the_effort_of_the_call_before(home):
+    """Prism 38ef9125bff9: neither call is accepted, so the row names the live route, not a level nobody sent."""
+    _configure(home, {"spark-ds41f": {**SPARK["spark-ds41f"], "reasoning_efforts": ["low", "medium"]}})
+    agent = _agent("spark-ds41f")
+    agent.reasoning_config = {"enabled": True, "effort": "xhigh"}
+    refused = _response()
+    refused.choices[0].message = SimpleNamespace(content="", tool_calls=None, refusal="no")
+    refused.choices[0].finish_reason = "content_filter"
+    agent.client.chat.completions.create.side_effect = [_reasoning_only(), refused]
+    agent.run_conversation("hello")
+    sent = [call.kwargs["reasoning_effort"] for call in agent.client.chat.completions.create.call_args_list]
+    assert sent == ["medium", "none"]
+    assert _turn_effort(home) == "medium"
+
+
 def test_a_one_shot_whose_request_names_no_effort_does_not_name_the_turn():
     """A wire whose effort is not read (Gemini, Bedrock) is still a one-shot; with no call before it, the
     live effort is all there is."""
@@ -705,6 +720,12 @@ def test_a_one_shot_whose_request_names_no_effort_does_not_name_the_turn():
                         ([before, cut, one_shot], "medium"), ([before, one_shot, cut], "low")):
         route = turn_route(agent, calls)
         assert (route["provider"], turn_reasoning_effort(agent, calls, route)) == ("gemini", want)
+    # No accepted call: the row names the live route, and only an effort sent on that route goes with it.
+    here = {**cut, "provider": "gemini", "model": "m", "base_url": ""}
+    refused = {**here}
+    del refused["reasoning_effort"]
+    for calls, want in (([here, refused], "medium"), ([{**here, "model": "fallback"}, refused], "high"), ([refused], "high")):
+        assert turn_reasoning_effort(agent, calls, turn_route(agent, calls)) == want
 
 
 @pytest.mark.parametrize("request_, want", [

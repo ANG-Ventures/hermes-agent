@@ -64,15 +64,19 @@ def turn_route(agent: Any, turn_calls: list[dict[str, Any]]) -> dict[str, str]:
     route, which a later failed fallback (or a voice turn's end) has already put back on the primary. A
     turn with no accepted call has only the live route to name (Prism 3931f89e7f03). A one-shot continuation
     names no effort (``sent_route``): the call before it does, most often the reply cut at the length limit
-    that it continues, which is billed but not accepted (Prism 4f25acc823a6)."""
+    that it continues, which is billed but not accepted (Prism 4f25acc823a6). With no accepted call, the
+    effort is still one that was sent on the live route, when a call was (Prism 38ef9125bff9)."""
     calls = list(turn_calls)
     while calls and not calls[-1].get("route"):
         calls.pop()
-    if not calls:
-        return live_route(agent)
+    if calls:
+        route = calls[-1]["route"]
+    else:
+        route = live_route(agent)
+        calls = [call for call in turn_calls if all(call.get(key) == route[key] for key in ("provider", "model", "base_url"))]
     efforts = ((call.get("route") or call).get("reasoning_effort") for call in reversed(calls))
     effort = next((sent for sent in efforts if sent is not None), None)
-    return {**calls[-1]["route"], **({} if effort is None else {"reasoning_effort": effort})}
+    return {**route, **({} if effort is None else {"reasoning_effort": effort})}
 
 
 def live_reasoning_effort(agent: Any) -> Optional[str]:

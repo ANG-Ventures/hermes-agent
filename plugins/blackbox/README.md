@@ -54,7 +54,8 @@ where the calls disagree. `reasoning_effort` is the effort that same accepted
 call carried (after any clamp to a level its route takes); when the request names
 none, the effort the session was set to at that call. The one-shot "answer
 without thinking" continuation does not count: the row keeps the effort of the
-call before it, also when that reply was cut at the length limit.
+call before it, also when that reply was cut at the length limit. With no accepted
+call it is the effort last sent on the live route, else the live one.
 
 A turn cut short by an exit (quit, session close, a signal) is stored under its
 own id as interrupted, until the turn's own row replaces it. A session closed
