@@ -28,6 +28,7 @@ def served(api, owner):
     api._api_key = _API_KEY
     app = web.Application()
     app.router.add_post('/v1/responses', api._handle_responses)
+    app.router.add_get('/v1/responses/{response_id}', api._handle_get_response)
     app.router.add_delete('/api/sessions/{session_id}', api._handle_delete_session)
     return app, calls
 
@@ -90,3 +91,66 @@ async def test_a_deleted_compressed_chat_loses_the_answer_its_continuation_sent(
         assert root not in _replay_records(tmp_path)[0]
         assert sessions_cmd._delete(owner.persistence, root)
         assert _replay_records(tmp_path) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('first_stream', [False, True])
+async def test_a_refused_streaming_retry_keeps_the_stored_response(served, owner, api, first_stream):
+    """The refusal streams a ``response.failed`` under the response's own id; what is stored there stays."""
+    app, _calls = served
+    async with TestClient(TestServer(app)) as client:
+        first, _ = await _ask(client, 'heron', stream=first_stream)
+        with closing(sqlite3.connect(owner.persistence.scope.profile_dir / 'response_store.db')) as conn:
+            (response_id,), = conn.execute("SELECT response_id FROM responses WHERE response_id LIKE 'resp_%'")
+        stored = api._current_response_store().get(response_id)
+        assert sessions_cmd._delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
+        _again, text = await _ask(client, 'heron', stream=True)
+        assert 'session_deleted' in text, text
+        kept = await client.get('/v1/responses/' + response_id, headers=_AUTH)
+        assert (await kept.json())['status'] == 'completed'
+        assert api._current_response_store().get(response_id) == stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('retry_stream', [False, True])
+async def test_deleting_only_the_continuation_refuses_the_answer_it_sent(served, owner, tmp_path, retry_stream):
+    """The request was admitted on the root, which lives on; its answer went with the deleted continuation."""
+    from gateway.session_results import execution_result
+    from persistence.conversation.lineage import CompressionChild
+    from persistence.conversation.messages import NewMessage
+    app, _calls = served
+    calls = []
+
+    async def handle(event):
+        calls.append(event.text)
+        root = event.source.chat_id
+        owner.persistence.lineage.publish_compression_child(
+            root, CompressionChild(session_id='continuation', source='api_server'),
+            [NewMessage.from_live({'role': 'assistant', 'content': 'summary'})], require_compression_lease=False)
+        execution_result.get()['result'] = {'final_response': 'answer heron', 'messages': [], 'session_id': 'continuation'}
+        return 'answer heron'
+
+    owner.runner._handle_message = handle
+    async with TestClient(TestServer(app)) as client:
+        first, text = await _ask(client, 'heron', store=False)
+        assert first.headers['X-Hermes-Session-Id'] == 'continuation', text
+        assert sessions_cmd._delete(owner.persistence, 'continuation')
+        again, text = await _ask(client, 'heron', store=False, stream=retry_stream)
+        assert 'session_deleted' in text and 'answer' not in text, text
+        assert retry_stream or again.status == 409
+    assert _replay_records(tmp_path) == []
+    assert calls == ['heron']
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_answer_leaves_the_files_of_a_store_the_gateway_has_open(served, owner, tmp_path):
+    app, _calls = served
+    async with TestClient(TestServer(app)) as client:
+        first, _ = await _ask(client, 'heron', store=False)
+
+        def held():
+            return any(b'answer heron' in path.read_bytes() for path in tmp_path.glob('response_store.db*'))
+
+        assert held()
+        assert sessions_cmd._delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
+        assert not held()

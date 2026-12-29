@@ -471,6 +471,10 @@ def _settled_api_result(authority, admission_id):
             # Delivered into the running turn (``if_busy: steer``): that turn's run carries the answer.
             return {'final_response': '', 'completed': True, 'steered': True}, {}
         raise AuthorityRefusal('unknown_execution')
+    answered_on = saved['result'].get('session_id')
+    if answered_on and store.runtime.retired_session(answered_on):
+        # Admitted on the live root, answered on a compression continuation that was deleted by itself.
+        raise AuthorityRefusal('session_deleted')
     return saved['result'], saved['usage']
 
 

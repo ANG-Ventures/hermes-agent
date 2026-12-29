@@ -409,7 +409,14 @@ class _ResponsesStream:
 
     async def persist_snapshot(self, response_env: dict[str, Any], *, history=None, session_id=None):
         if self.store:
-            await self.response_store.off_loop(self._persist_snapshot, response_env, history, session_id)
+            await self.response_store.off_loop(self._persist_unanswered, response_env, history, session_id)
+
+    def _persist_unanswered(self, response_env, history, session_id):
+        """``_persist_snapshot`` of a stream that has no settled result. An exact retry in that state (its
+        session was deleted, its client left) keeps the finished response already stored under its id."""
+        stored = self.response_store.get(self.response_id) if self.terminal_replay else None
+        if stored is None or stored['response'].get('status') == 'in_progress':
+            self._persist_snapshot(response_env, history, session_id)
 
     def _persist_snapshot(self, response_env, history, session_id):
         """One store unit (worker thread, store lock held): the settled check, the body and the

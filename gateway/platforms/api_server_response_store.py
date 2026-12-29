@@ -65,20 +65,21 @@ def _replays_of(conn: sqlite3.Connection, home: Path, deleted: set[str]) -> list
     return keys
 
 
-def forget_session_replays(home: Path, session_ids: Iterable[str]) -> int:
-    """Drop the Idempotency-Key replay records of deleted sessions from *home*'s response store; how many went.
+def forget_session_replays(home: Path, session_ids: Iterable[str]) -> None:
+    """Drop the Idempotency-Key replay records of deleted sessions from *home*'s response store.
 
     The key's compact identity stays, so an exact retry finds its retired admission and is refused with
     ``session_deleted``. A connection of its own: the delete may run in another process than the gateway's."""
     path = home / "response_store.db"
     if not path.exists():
-        return 0
+        return
     with closing(open_db(path, db_label="response_store.db", row_factory=None)) as conn:
         conn.execute("PRAGMA secure_delete=ON")  # zero the freed pages: the answer must not stay in the file
         keys = _replays_of(conn, home, set(session_ids))
         with conn:
             conn.executemany("DELETE FROM responses WHERE response_id=?", [(key,) for key in keys])
-    return len(keys)
+        if keys:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")  # nor in the -wal a running gateway keeps open
 
 
 class ResponseStore:
