@@ -10,6 +10,7 @@ JSON body a real OpenAI client serializes over an ``httpx.MockTransport`` (no ne
 
 from __future__ import annotations
 
+import contextlib
 import json
 import types
 from types import SimpleNamespace
@@ -70,16 +71,28 @@ def _primary_auth_fails(**kw):
     return dict(RUNG_RUNTIME)  # the rung, walked by resolve_runtime_with_fallback
 
 
-def _real_agent(**kwargs) -> AIAgent:
+@contextlib.contextmanager
+def _agent_stubs():
+    """What building a real AIAgent must not reach. ``patch`` swaps process globals and is not thread-safe: a test
+    that builds agents on several threads enters this once, around all of them, and calls ``_build_agent``."""
     with (
         patch("tools.schemas.get_tool_definitions", return_value=[]),
         patch("tools.schemas.check_toolset_requirements", return_value={}),
         patch("agent.process_bootstrap.OpenAI"),
         patch("agent.context_compressor.get_model_context_length", return_value=200_000),
     ):
-        agent = AIAgent(**{**kwargs, "quiet_mode": True, "skip_context_files": True, "skip_memory": True})
+        yield
+
+
+def _build_agent(**kwargs) -> AIAgent:
+    agent = AIAgent(**{**kwargs, "quiet_mode": True, "skip_context_files": True, "skip_memory": True})
     agent.client = MagicMock()
     return agent
+
+
+def _real_agent(**kwargs) -> AIAgent:
+    with _agent_stubs():
+        return _build_agent(**kwargs)
 
 
 def _wire_body(agent) -> dict:
