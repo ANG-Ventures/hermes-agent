@@ -17507,6 +17507,7 @@ def unblock_task(
     expect_card_text: Optional[tuple] = None,
     expect_card_digest: Optional[str] = None,
     start_beside: Optional[int] = None,
+    expect_host_wait: Optional[int] = None,
 ) -> bool:
     """Transition ``blocked``/``scheduled`` to its safe resumable phase.
 
@@ -17538,6 +17539,13 @@ def unblock_task(
     """
     now = int(time.time())
     with _comments_inside(comment), _krec.journal_at_commit(conn), write_txn(conn):
+        if expect_host_wait is not None:
+            if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked':
+                return False
+            current = _kwaits.answer('host_check', task_id, lambda: None,
+                                     lambda: _kwaits.host_wait(conn, task_id), hold=None)
+            if not current or current.id != expect_host_wait:
+                return False
         if expect_card_text is not None:
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or tuple(row) != expect_card_text:
@@ -17632,7 +17640,10 @@ def requeue_host_transient_blocks(
     worker reads why it is running again.
     """
     now = int(time.time()) if now is None else int(now)
+    wait_ids = {}
+
     def legacy():
+        wait_ids.clear()  # shadow returns the legacy candidates without a typed CAS
         found = {}
         rows = conn.execute(
             "SELECT t.id AS id, "
@@ -17656,19 +17667,23 @@ def requeue_host_transient_blocks(
         return found
 
     def typed():
-        return dict(conn.execute(
-            "SELECT t.id, COALESCE(w.reason, '') FROM tasks t JOIN task_waits w ON w.task_id=t.id "
-            "WHERE t.status='blocked' AND t.block_kind='transient' AND w.scope='park' "
-            "AND w.state='open' AND w.kind='host_load' AND w.opened_at<=?", (now - min_blocked_seconds,)))
+        found = {}
+        for tid, in conn.execute("SELECT id FROM tasks WHERE status='blocked' AND block_kind='transient'"):
+            wait = _kwaits.host_wait(conn, tid, now - min_blocked_seconds)
+            if wait:
+                wait_ids[tid] = wait.id
+                found[tid] = wait.reason or ''
+        return found
 
     out: list[str] = []
-    for task_id, reason in _kwaits.answer('host_load', 'board', legacy, typed, hold={}).items():
-
+    candidates = _kwaits.answer('host_load', 'board', legacy, typed, hold={})
+    for task_id, reason in candidates.items():
         body = (
             f"auto-requeue: host recovered ({note}). This card was blocked "
             f"kind=transient for a host condition: {reason[:300]}"
         )
-        if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None)):
+        guard = {'expect_host_wait': wait_ids[task_id]} if task_id in wait_ids else {}
+        if unblock_task(conn, task_id, comment=("kanban-dispatcher", body, None, None), **guard):
             out.append(task_id)
     return out
 

@@ -45,6 +45,20 @@ def park(conn, task_id):
     return open_waits(conn, task_id, scope='park')
 
 
+def host_wait(conn, task_id, cutoff=None):
+    """A recovered host cannot clear a second park or a newer raw re-block."""
+    rows = park(conn, task_id)
+    if len(rows) != 1 or rows[0].kind != 'host_load' or (cutoff is not None and rows[0].opened_at > cutoff):
+        return None
+    wait = rows[0]
+    audit = conn.execute("SELECT changed_at, source FROM task_status_audit WHERE task_id=? "
+                         "AND new_status='blocked' AND old_status IS NOT new_status ORDER BY id DESC LIMIT 1",
+                         (task_id,)).fetchone()
+    if audit and (audit[0] > wait.opened_at or (audit[0] == wait.opened_at and audit[1] == 'unknown')):
+        return None
+    return wait
+
+
 def block_source(conn, task_id):
     kinds = {wait.kind for wait in park(conn, task_id)}
     if kinds == {'start_hold'}:
@@ -204,7 +218,7 @@ def _predicate(spec, at):
     elif kind == 'ruling' and arg.strip():
         # A question id can be followed by a sentence explaining the block.
         return kind, _target(kind, arg.split()[0].rstrip('.,;')), None
-    elif kind not in _ONLY_SCOPE:
+    elif kind not in _ONLY_SCOPE and kind not in ('start_hold', 'host_load'):
         return (*parse_spec(spec), None)
     raise WaitRefused('invalid park predicate')
 

@@ -165,3 +165,28 @@ def test_bodyless_gate_rollout(c, home, mode):
         kb.schedule_task(c, t)
     with kb.connect_closing() as other, pytest.raises(sqlite3.IntegrityError, match='wake'):
         other.execute("UPDATE tasks SET status='scheduled' WHERE id=?", (t,))
+
+
+@pytest.mark.parametrize('spec', ['start_hold', 'host_load'])
+def test_prose_cannot_declare_internal_release(c, spec):
+    t = card(c)
+    assert kb.block_task(c, t, kind='transient', reason='unblock_when: ' + spec)
+    assert waits.park(c, t)[0].kind == 'unknown'
+
+
+def test_host_old_park(c):
+    t = card(c)
+    assert kb.block_task(c, t, kind='transient', reason='EAGAIN')
+    with sqlite3.connect(kb.kanban_db_path()) as raw:
+        raw.execute("UPDATE tasks SET status='ready' WHERE id=?", (t,))
+        raw.execute("UPDATE tasks SET status='blocked' WHERE id=?", (t,))
+    assert not kb.requeue_host_transient_blocks(c, note='ok', min_blocked_seconds=0)
+
+
+def test_other_park_prevents_creation_release(c):
+    p = card(c)
+    t = card(c, initial_status='blocked', parents=[p])
+    waits.open_wait(c, t, scope='park', kind='breaker', target='budget')
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (p,))
+    assert not kb.recompute_ready(c)
+    assert not kb.requeue_host_transient_blocks(c, note='ok')
