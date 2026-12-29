@@ -3175,7 +3175,7 @@ def _assert_live_board_write_allowed(path: Path) -> None:
     roots = _production_kanban_roots()
     spellings, pinned = (_path_spellings(Path(p)) for p in (path, os.environ.get("HERMES_KANBAN_DB", "").strip() or path))
     # A board symlinked off the root is only recognisable by the pin's spelling of the same file; resolve() keeps case.
-    same_file = pinned[0] == spellings[0] or (_path_identity(path) or ()) == _path_identity(pinned[0])
+    same_file = pinned[0] == spellings[0] or _same_path(path, pinned[0])
     targets = spellings + (pinned if same_file else ())
     hit = next(((t, r) for t in targets for r in roots if _is_production_board_db(t, r)), None)
     if hit is None:
