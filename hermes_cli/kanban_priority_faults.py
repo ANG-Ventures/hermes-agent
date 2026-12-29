@@ -1,7 +1,8 @@
 """Fleet-priority FAULT TAXONOMY for the kanban door (Apollo ruling 2026-11-05 19:30, card t_0c5ef02e).
 
 1. REGISTRY absent or unreadable (fleet/admission-priority.json): spawn-only, i.e. today's behaviour, but loud: a
-   warning every tick and ONE page while door config exists on the box, cleared when the file is back.
+   warning every tick and ONE page while door config exists on the box, cleared when the file is back. On a machine
+   with no door config an absent registry is normal and is logged once per process (say_absent).
 2. CONFIG fault in fcfs/classes (host table missing or without the host, typed auth/invalid with the pair token
    present, owner token, root provisioning): refuse every start, the card that hit it is blocked kind=capability,
    and the door is LATCHED (no further door calls) until the token, table or registry changes. ONE page.
@@ -267,6 +268,23 @@ def door_config_present() -> bool:
     return _table_path().exists() or bool(_kanban_tokens())
 
 
+_absence_said: set = set()
+
+
+def say_absent(path: Path) -> bool:
+    """Whether to log now that the fleet file ``path`` is missing. A box with door config is part of a fleet and
+    needs the file: every time. A machine with none never gets one: once per process, again only after the file
+    came and went."""
+    if path.exists():
+        _absence_said.discard(path)
+        return False
+    if door_config_present():
+        return True
+    first = path not in _absence_said
+    _absence_said.add(path)
+    return first
+
+
 def fingerprint() -> str:
     """Changes when any door credential, the host table or the registry changes (path, mtime, size, mode, owner,
     ctime): a permission-only repair (chmod 000 -> 600) moves mode and ctime only (Prism 917208e77049)."""
@@ -345,13 +363,16 @@ def tick_interval() -> float:
 # -- class 1 -------------------------------------------------------------------------------------------------------
 
 def check_registry() -> str:
-    """Once per tick. Returns the registry state; logs every tick and pages once while it is absent/unreadable."""
+    """Once per tick. Returns the registry state; logs (say_absent: every tick on a fleet box) and pages once while
+    it is absent/unreadable."""
     state = registry_state()
+    say = say_absent(_registry_path()) or state == "unreadable"
     if state == "ok" and not (_root() / STATE_REL).exists():
         return state                      # steady state: no lock, no write
     with _state() as doc:
         if state != "ok":
-            _log.warning("kanban door: priority registry %s (%s); running spawn-only", state, _registry_path())
+            if say:
+                _log.warning("kanban door: priority registry %s (%s); running spawn-only", state, _registry_path())
             if not doc.get("registry_paged") and door_config_present():
                 _page(f"kanban door: priority registry {state} ({_registry_path()}); running spawn-only")
                 doc["registry_paged"] = _now()

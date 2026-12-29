@@ -22,6 +22,9 @@ prefix is never a sample, see ``prompt_cache_clock.response_upstream``):
 - learned lifetime: >= 2 misses at a gap longer than the longest hit ever seen (kept apart from the
   recent gaps, so it survives their trim), shorter than the tier. Keep-alives fire at 5/6 of the shortest
   such gap, or stop when that is under a minute. Never longer than the tier.
+- ``output-cap-refused``: the route answered a keep-alive with an error because the reply outgrew the replay's
+  tiny output cap (:func:`note_output_cap_refused`; a Claude Code bridge). One sample is enough, the refusal is
+  the route's own rule. No keep-alives until :data:`EXPIRY_SECONDS` after the refusal.
 - ``explicit``: the implicit cache dies early (learned lifetime) while the explicit one reads: prefer
   markers for the model.
 
@@ -74,7 +77,11 @@ def _load(path: Path, now: float) -> dict[str, dict[str, Any]]:
     from utils.files import read_json_or_empty
 
     data = read_json_or_empty(path)
-    return {k: v for k, v in data.items() if _well_formed(v) and now - v["updated"] < EXPIRY_SECONDS}
+    kept = {k: v for k, v in data.items() if _well_formed(v) and now - v["updated"] < EXPIRY_SECONDS}
+    for entry in kept.values():  # ordinary replies keep ``updated`` fresh, so the refusal ages on its own clock
+        if now - entry.get("cap_refused_at", now) >= EXPIRY_SECONDS:
+            del entry["cap_refused_at"]
+    return kept
 
 
 def _finite(value: Any) -> bool:
@@ -91,7 +98,7 @@ def _well_formed(entry: Any) -> bool:
     A hand-edited or foreign file's bad entry is dropped (and rewritten away on the next save), never raised."""
     if not isinstance(entry, dict) or not _finite(entry.get("updated")):
         return False
-    counters = ("reads", "attempts", "write_on_hit", "samples", "longest_hit")
+    counters = ("reads", "attempts", "write_on_hit", "samples", "longest_hit", "cap_refused_at")
     gaps = ("hit_gaps", "miss_gaps", "write_on_hit_gaps")
     sessions = ("miss_gaps_sessions", "write_on_hit_gaps_sessions")
     return (all(_finite(entry.get(k, 0)) for k in counters)
@@ -182,6 +189,20 @@ def observe(*, provider: str, base_url: str, model: str, explicit: bool, read: i
         logger.debug("prompt-cache route store not written (%s)", exc)
 
 
+def note_output_cap_refused(*, provider: str, base_url: str, model: str, explicit: bool,
+                            now: Optional[float] = None) -> None:
+    """The route refused a keep-alive for its output cap: warm nothing there until the fact expires."""
+    now = time.time() if now is None else now
+    path = _path()
+    try:
+        with _lock:
+            data = _load(path, now)
+            data.setdefault(route_key(provider, base_url, model, explicit), {}).update(cap_refused_at=now, updated=now)
+            _save(path, data)
+    except OSError as exc:  # the store is advisory: a read-only home learns nothing
+        logger.debug("prompt-cache route store not written (%s)", exc)
+
+
 def _store(now: float) -> dict[str, dict[str, Any]]:
     try:
         return _load(_path(), now)
@@ -207,8 +228,8 @@ def learned_lifetime(entry: dict[str, Any], tier_s: float) -> Optional[float]:
 
 def rule_for(provider: str, base_url: str, model: str, explicit: bool, *, tier_s: Optional[float] = None,
              now: Optional[float] = None) -> Optional[str]:
-    """The learned rule in effect for a route: ``no-cache`` | ``write-on-hit`` | ``short-lived`` |
-    ``lifetime:<s>`` (warm on that lifetime instead of the tier), or None."""
+    """The learned rule in effect for a route: ``no-cache`` | ``output-cap-refused`` |
+    ``write-on-hit`` | ``short-lived`` | ``lifetime:<s>`` (warm on that lifetime instead of the tier), or None."""
     now = time.time() if now is None else now
     return _rule(_entry(route_key(provider, base_url, model, explicit), now), tier_s)
 
@@ -232,6 +253,8 @@ def _rule(entry: dict[str, Any], tier_s: Optional[float]) -> Optional[str]:
     if (not entry.get("reads") and int(entry.get("attempts", 0)) >= MIN_SAMPLES
             and _sessions(entry, "miss_gaps") >= MIN_SAMPLES):
         return "no-cache"
+    if "cap_refused_at" in entry:
+        return "output-cap-refused"
     if int(entry.get("write_on_hit", 0)) >= MIN_SAMPLES and _sessions(entry, "write_on_hit_gaps") >= MIN_SAMPLES:
         return "write-on-hit"
     if tier_s and (life := learned_lifetime(entry, tier_s)) is not None:

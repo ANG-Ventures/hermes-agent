@@ -21,6 +21,7 @@ from hermes_cli import kanban_load_gate as klg
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import placement_ledger as pledger
 from hermes_cli import allocation_policy as ppolicy
+from hermes_cli.kanban_priority_faults import door_config_present, say_absent
 
 logger = logging.getLogger("gateway.kanban_watchers")
 
@@ -76,7 +77,8 @@ def pool_health(root, pool, last: Optional[bool] = None) -> Optional[bool]:
         return last
     script = root / "scripts" / "lib" / "episode_pager.py"
     if not script.is_file():
-        logger.warning("kanban pool health: episode_pager.py missing at %s", script)
+        if say_absent(script):
+            logger.warning("kanban pool health: episode_pager.py missing at %s", script)
         return last
     args = ["page" if bad else "clear", "--producer", "kanban-pool-health",
             "--key", "pool-unavailable", "--via", "fleet-alert", "--severity", "notice",
@@ -383,6 +385,11 @@ class GateTickBuilder:
                         pass
         if boards and not read:
             return None                            # no board readable: publish nothing, the last doc ages out
+        table = self._root() / "config" / kwp.FLEET_HOSTS_FILE
+        if not table.exists() and not door_config_present():
+            if say_absent(table):
+                logger.warning("kanban demand: no host table at %s; a single machine publishes no demand", table)
+            return None
         err = klg.publish_ready_demand(n, root=self._root())
         if err:
             self._log(logger.warning, f"kanban demand: publish of {n} ready card(s) failed, retried next tick: {err}")

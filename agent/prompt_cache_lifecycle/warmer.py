@@ -50,6 +50,8 @@ ANY_MISSES_TO_STOP = 3
 #: A miss that still read at least this share of the stable system + tools prefix (rough size) found the
 #: route's cache alive: the conversation part was served by another upstream.
 _PARTIAL_READ_SHARE = 0.5
+#: A Claude Code bridge's code when the reply outgrew ``max_tokens``: it errors where the API would truncate.
+OUTPUT_CAP_REFUSED_CODE = "max_output_tokens_exceeded"
 #: Replays are one HTTP round trip; never let a hung socket pin the timer thread.
 WARM_REQUEST_TIMEOUT_S = 60.0
 
@@ -79,9 +81,9 @@ def guaranteed_window(agent: Any) -> Optional[tuple[float, float]]:
 def learned_window(agent: Any, window: tuple[float, float], marked: bool
                    ) -> tuple[Optional[tuple[float, float]], Optional[str]]:
     """``window`` as the route store (``agent.prompt_cache_routes``) has learned it really behaves:
-    ``(None, rule)`` when keep-alives cannot pay on it (``no-cache``, ``write-on-hit``, or a learned
-    lifetime too short to warm), the window shortened to a learned lifetime (never lengthened past the
-    tier), or unchanged."""
+    ``(None, rule)`` when keep-alives cannot pay on it (``no-cache``, ``output-cap-refused``,
+    ``write-on-hit``, or a learned lifetime too short to warm), the window shortened to a learned
+    lifetime (never lengthened past the tier), or unchanged."""
     from agent.prompt_cache_routes import warming_rule
 
     deadline, tier_s = window
@@ -637,8 +639,7 @@ class PromptCacheWarmer:
             message = self._send(run)
         except Exception as exc:  # health: allow BLE001 -- warming must never disturb the live turn; logged
             self._set_in_flight(None)  # it renewed nothing
-            logger.info("%sprompt cache warm failed: %s", self._prefix(), exc, exc_info=True)
-            self._stop_if_current(run, f"warm request failed: {type(exc).__name__}")
+            self._stop_if_current(run, self._send_failed(run, exc))
             return
         finally:
             run.refreshing = False
@@ -688,6 +689,21 @@ class PromptCacheWarmer:
                 return
             run.deadline_at, run.ttl_s = window
             self._schedule(run)
+
+    def _send_failed(self, run: _Run, exc: Exception) -> str:
+        """Why this keep-alive failed, as the stop reason. A route that refuses the replay's output cap
+        refuses every replay (and bills each one), so the route store learns it and later requests arm
+        nothing; that is expected there, so it logs no traceback."""
+        from agent.error_classifier import body_names_error_code
+        from agent.prompt_cache_routes import note_output_cap_refused
+
+        if body_names_error_code(getattr(exc, "body", None), OUTPUT_CAP_REFUSED_CODE):
+            b = run.billing
+            note_output_cap_refused(provider=b["provider"], base_url=b["base_url"], model=b["model"],
+                                    explicit=has_cache_markers(run.api_kwargs))
+            return "route refuses the keep-alive's output cap"
+        logger.info("%sprompt cache warm failed: %s", self._prefix(), exc, exc_info=exc)
+        return f"warm request failed: {type(exc).__name__}"
 
     def _announce(self) -> None:
         """Tell the chat's owner a keep-alive moved the clock and the session totals (usually between turns, when
