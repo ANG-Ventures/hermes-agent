@@ -198,3 +198,10 @@ def test_reschedule_preserves_wait(board, cli):
     cli("schedule", tid, "--at", str(at + 60))
     assert kb.wake_due_scheduled(c, now=at + 60) == []
     assert [w.target for w in waits.open_waits(c, tid)] == ['o/r#1']
+
+
+def test_event_gate_is_additive(board, cli):
+    _, c = board
+    tid = kb.create_task(c, title="event", body="unblock_when: event:deploy")
+    cli("schedule", tid, "--wait", PR)
+    assert {(w.kind, w.target) for w in waits.open_waits(c, tid)} == {("event", "deploy"), ("pr_merged", "o/r#1")}

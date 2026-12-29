@@ -6939,15 +6939,14 @@ def create_task(
             f"{'/'.join(sorted(OPERATOR_PROFILES))} session), or --unhomed to "
             "mint it unhomed on purpose (the orphan watch then infers a home)."
         )
-    body = body if typed_attrs else stamp_origin_body(
-        body,
-        inherited_origin or format_origin_line(session_id, created_by=created_by),
-    )
+    if not typed_attrs:
+        body = stamp_origin_body(body, inherited_origin or format_origin_line(session_id, created_by=created_by))
     # Only hard parent declarations inherit; body sniffs and Studio-only words never do (t_1aea9763).
     from hermes_cli import kanban_requires_inherit as _kri
     _inherited_line, _not_inherited = _kri.inherited_line(
         conn, parents, kanban_home() / 'fleet', continues=continues)
-    if _inherited_line:
+    inherit_rows = any(name in ("requires", "reach", "host") for name, *_ in typed_attrs)
+    if _inherited_line and not inherit_rows:
         body = (body or '') + '\n' + _inherited_line
 
     # Inherit the board's scoped project when the caller didn't name one, so a
@@ -7112,7 +7111,7 @@ def create_task(
                         or format_origin_line(session_id, created_by=created_by),
                     )
                     # The rebuild starts from the caller's body; keep the inherited line (t_41763e36).
-                    if _inherited_line:
+                    if _inherited_line and not inherit_rows:
                         body = (body or '') + '\n' + _inherited_line
                 ruled_mint = None
                 # Determine task status from parent status, unless the caller
@@ -7332,6 +7331,10 @@ def create_task(
                     'next_eligible_at': int(until) if until is not None else None,
                 })
                 if typed_attrs:
+                    if _inherited_line and inherit_rows:
+                        from hermes_cli import kanban_db_attrs as attrs
+                        for attr in attrs.attrs_from_body(_inherited_line):
+                            attrs.set_attr(conn, task_id, attr.name, attr.value, source="inherited")
                     apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id)
                 _krc.created(conn, task_id, condition, now)
                 bring_back_parents(conn, parents, parents_kind)

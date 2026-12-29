@@ -235,6 +235,10 @@ def schedule_task(
         row = conn.execute("SELECT status, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if wake_at is None and not (row and has_event_gate(row["body"])):
             raise ValueError("scheduled needs a wake time (--at or --now) or unblock_when: event:<name>")
+        if declared and wake_at is None:
+            # W1 gives declared waits precedence over body parsing. Preserve the event gate too.
+            for event in re.findall(r"(?m)^unblock_when:[ \t]*event:([A-Za-z0-9_.:-]+)[ \t]*$", row["body"]):
+                declared['waits'].append(('event', event))
         parked_from = _kb._resume_phase_for_park(conn, task_id, row["status"]) if row else "ready"
         params: list[Any] = [wake_at, task_id]
         sql = """
