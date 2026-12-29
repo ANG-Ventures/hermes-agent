@@ -108,7 +108,7 @@ def _turn(runner, who, seen, errors):
     from gateway.turn_context import TurnContext
 
     def build(**kwargs):
-        agent = rung._real_agent(**kwargs)
+        agent = rung._build_agent(**kwargs)  # the test thread holds rung._agent_stubs() around both turns
 
         def run_conversation(_message, **_kw):
             rung.fast_mode.begin_turn(agent, [])
@@ -137,7 +137,8 @@ def test_two_sessions_on_one_runner_keep_their_own_origin_and_tier(partner, firs
     order = [partner, "ok"] if first == "partner" else ["ok", partner]
     runner = _shared_runner(order)
     seen, errors = {}, []
-    with patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=_per_session_runtime()), \
+    with rung._agent_stubs(), \
+         patch("hermes_cli.runtime_provider.resolve_runtime_provider", side_effect=_per_session_runtime()), \
          patch("hermes_cli.runtime_provider._get_model_config", return_value=dict(PRIMARY)), \
          patch("gateway.run._load_gateway_config", return_value={"fallback_providers": rung._chain("normal")}), \
          patch("gateway.run._resolve_gateway_model", return_value="sol"), \
@@ -146,7 +147,7 @@ def test_two_sessions_on_one_runner_keep_their_own_origin_and_tier(partner, firs
         for th in threads:
             th.start()
         for th in threads:
-            th.join(60)
+            th.join()  # no deadline: a late turn must not build with the stubs gone; the file timeout bounds a hang
     assert not errors, errors
     for who in order:
         wire = seen[who]
