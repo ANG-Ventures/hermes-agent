@@ -31,7 +31,7 @@ from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import drain_notice
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
-from gateway import inbox_log, owner_inbox_note, session_ingress
+from gateway import inbox_log, owner_inbox_fast_close, owner_inbox_note, session_ingress
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
 from gateway.run_inbound_reaped import evict_if_reaped, evict_reaped_agent_off_loop, reaped_session_id
 from gateway.run_inbound_hooks import GatewayInboundHooksMixin
@@ -1463,18 +1463,18 @@ class GatewayInboundMixin(
     async def _hm_pre_turn_intercepts(
         self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool
     ) -> tuple[bool, Optional[str]]:
-        """``(True, reply)`` when a person's message ends here, before every turn path (authority
-        FIFO, busy steer/interrupt, idle): a pending-reply intercept answered it, or ``/mute``
-        drops it (``reply`` None). Answers to a prompt Hermes is waiting on (clarify, confirm, a
-        bare yes/no to a blocking approval) pierce the mute, so the running turn never hangs on
-        them; commands pierce it too. Internal events skip both, so completions are never lost."""
+        """``(True, reply)`` when a person's message ends here, before every turn path: a pending-reply
+        intercept or ``owner_inbox_fast_close`` took it, or ``/mute`` drops it (``reply`` None). Answers to
+        a prompt Hermes is waiting on (clarify, confirm, a bare yes/no to a blocking approval) and commands
+        pierce the mute, so the running turn never hangs. Internal events skip all: completions are never lost."""
         if is_internal:
             return False, None
         _reply = await self._hm_pending_reply_intercepts(event, source, _quick_key)
         if _reply is not None:
             return True, _reply
         if not self._mute_drops(event):
-            return False, None
+            _reply = await owner_inbox_fast_close.reply(self, event, _quick_key)
+            return _reply is not None, _reply
         if self._is_session_running(_quick_key):
             await self._route_plaintext_approval_while_busy(event, _quick_key)
         return True, None
