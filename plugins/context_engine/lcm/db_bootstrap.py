@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any, Iterable, Sequence
 
+from .config import integrity_check_interval
 from .fts_index import (
     ExternalContentFtsSpec,
     _database_path_for_connection,
@@ -51,7 +52,7 @@ from .fts_rebuild import (
     rebuild_was_interrupted,
     rebuild_was_started,
 )
-from .sqlite_util import guard_connection
+from .sqlite_util import GuardedConnection, guard_connection
 
 logger = logging.getLogger(__name__)
 
@@ -109,12 +110,10 @@ def configure_connection(conn: sqlite3.Connection) -> None:
                           write transaction commit.  WAL + FULL is the only
                           combination SQLite guarantees survives power loss
                           without data loss (NORMAL may lose the WAL index).
-    - wal_autocheckpoint=500 : after 500 WAL pages (~2 MB) SQLite will try
-                               an automatic passive checkpoint.  This is a
-                               best-effort hint — it is silently skipped when
-                               another connection holds a read transaction.
-                               Under checkpoint starvation WAL can grow well
-                               beyond this trigger.
+    - wal_autocheckpoint=500 : after 500 WAL pages (~2 MB) the COMMIT that crosses the mark also runs a passive
+                               checkpoint, best effort: skipped while another connection holds a read transaction,
+                               so WAL can grow well beyond it. ``lcm.side_checkpoint: true`` sets 0 and leaves the
+                               work to state.db's side checkpointer (``GuardedConnection.move_checkpoints_aside``).
     - journal_size_limit=67108864 (64 MiB) : limits the WAL file size after
                                              a successful checkpoint or reset.
                                              It does NOT force a checkpoint
@@ -141,6 +140,8 @@ def configure_connection(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA wal_autocheckpoint=500")
     conn.execute("PRAGMA journal_size_limit=67108864")
     conn.execute("PRAGMA mmap_size=268435456")
+    if isinstance(conn, GuardedConnection):
+        conn.move_checkpoints_aside()
 
 
 def _execute_wal_conversion_with_lock_retry(
@@ -2453,30 +2454,6 @@ def _should_run_parity_check(
     return (current - last) >= hours * 3600.0
 
 
-INTEGRITY_CHECK_INTERVAL_ENV = "LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS"
-DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = 24.0
-
-
-def _integrity_check_interval_hours() -> float:
-    """Hours between startup FTS deep integrity-checks.
-
-    ``0`` checks on every startup (previous behavior); a negative value never
-    checks on startup (relies on structural checks + LIKE fallback + doctor).
-    """
-    raw = os.environ.get(INTEGRITY_CHECK_INTERVAL_ENV)
-    if raw is None:
-        return DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS
-    try:
-        value = float(raw)
-    except (TypeError, ValueError):
-        return DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS
-    if not math.isfinite(value):
-        # nan/inf would suppress startup checks indefinitely once a marker
-        # exists; treat non-finite values as invalid.
-        return DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS
-    return value
-
-
 def _integrity_marker_key(spec: ExternalContentFtsSpec) -> str:
     return f"fts_integrity_checked_at:{spec.table_name}"
 
@@ -2515,7 +2492,7 @@ def _record_integrity_checked(
 def _should_run_integrity_check(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
 ) -> bool:
-    hours = _integrity_check_interval_hours()
+    hours, _source = integrity_check_interval()
     if hours == 0:
         return True
     if hours < 0:

@@ -133,6 +133,15 @@ def test_loop_route_from_before_the_scope_was_recorded(caplog):
     assert caplog.text.count("without scope_id") == 1
 
 
+def test_loop_wakeup_reports_a_missing_scope_once_when_route_and_origin_both_lack_it(caplog):
+    origin = SessionSource(platform=Platform.DISCORD, chat_id="chat-loop", chat_type="group")
+    runner = _route_runner(origin)
+    for _tick in range(3):
+        source, _ = runner._loop_route_source(ROUTE, None)
+        assert source.scope_id is None
+    assert caplog.text.count("without scope_id") == 1
+
+
 @pytest.mark.asyncio
 async def test_gateway_loop_status_pause_stop(loop_env):
     runner = _make_runner()
