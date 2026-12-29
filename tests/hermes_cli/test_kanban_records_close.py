@@ -300,3 +300,56 @@ def test_sendback_gate(conn, monkeypatch):
                                  coverage=_coverage(close_on="manual: acceptance pending"))
     assert ok, why
     assert close.close_condition(tid).kind == "manual"
+
+def test_gateway_cron_gate(home, conn, monkeypatch):
+    from gateway.session_context import set_cron_session, clear_cron_session
+    from hermes_cli.kanban_records_close import close_condition
+
+    rec.switch(home, close="shadow")
+    tid = kb.create_task(conn, title="scheduled", close_when="manual")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("default", "operator"))
+    monkeypatch.delenv(ident.CRON_JOB_ID_ENV, raising=False)
+    token = set_cron_session()
+    try:
+        kb.add_comment(conn, tid, "default", "close-on: merged")
+        assert close_condition(tid).kind == "manual"
+        assert _cli("records", "close", "waive", tid, "skip") != 0
+        assert close_condition(tid).state == "open"
+    finally:
+        clear_cron_session(token)
+
+
+def test_unproven_author_cannot_replace_gate(conn, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    tid = kb.create_task(conn, title="dashboard", close_when="manual")
+    kb.add_comment(conn, tid, "default", "close-on: merged", unproven_author=True)
+    assert close_condition(tid).kind == "manual"
+
+
+def test_first_gate_wins(conn, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    tid = kb.create_task(conn, title="multiple", close_when="merge")
+    kb.add_comment(conn, tid, "apollo", "close-on: manual: acceptance pending\nclose-on: merged")
+    row = close_condition(tid)
+    assert (row.kind, row.detail) == ("manual", "acceptance pending")
+
+
+def test_sessionless_sendback_gate(conn, monkeypatch):
+    from hermes_cli import kanban as cli, kanban_records_close as close
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import _coverage
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(cli, "_caller_session_id", lambda: None)
+    tid = kb.create_task(conn, title="review", assignee="builder", close_when="merge")
+    impl = kb.claim_task(conn, tid)
+    assert kb.request_review(conn, tid, summary="ready", reviewer="human", expected_run_id=impl.current_run_id)
+    monkeypatch.setattr(kb, "_operator_caller_profiles", lambda: {"apollo"})
+    ok, why = kb.request_changes(conn, tid, reason="rework", claimer="apollo", operator="Apollo: rework", session_ref=None,
+                                 coverage=_coverage(close_on="manual: acceptance pending"))
+    assert ok, why
+    assert close.close_condition(tid).kind == "manual"

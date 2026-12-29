@@ -9331,7 +9331,7 @@ def _add_comment_txn(
     # compose comment writes under one outer commit.
     signer = author.strip()
     said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
-    gate = _krc.for_comment(conn, task_id, signer, body, run_id, grant_id)
+    gate = None if unproven_author else _krc.for_comment(conn, task_id, signer, body, run_id, grant_id)
     with write_txn(conn, allow_nested=True, journals=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
@@ -16729,7 +16729,10 @@ def request_changes(
             )
             _actors.stamp_comment(conn, comment_cur.lastrowid, author=comment_author, run_id=int(current_run_id))
             if kind != "machine":
-                gate = _krc.for_comment(conn, task_id, comment_author, coverage_body, int(current_run_id))
+                # A verified operator opening this run inside the transaction owns it
+                # even without a CLI session. Existing runs still need a binding.
+                binding = None if opened and operator_reason is not None else int(current_run_id)
+                gate = _krc.for_comment(conn, task_id, comment_author, coverage_body, binding)
                 _krc.commented(conn, task_id, gate, comment_cur.lastrowid, now)
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))

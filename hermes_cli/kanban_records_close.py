@@ -10,6 +10,7 @@ import time
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
+from gateway.session_context import is_cron_session
 from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
 from hermes_cli import kanban_close_on_guard as guard
 
@@ -103,7 +104,7 @@ def for_comment(conn, tid, author: str, body: str, run_id: int | None, grant_id:
         from hermes_cli.kanban_identity import CRON_JOB_ID_ENV
 
         proof = rec.comment_proof(author, run_id=None, grant_id=grant_id)
-        if proof != "operator" or os.environ.get(CRON_JOB_ID_ENV):
+        if proof != "operator" or os.environ.get(CRON_JOB_ID_ENV) or is_cron_session():
             return None
         authors = guard._load("our_authors")
         machine = authors.is_machine(body) if authors else body.lstrip().startswith("[review-merge-pass]")
@@ -117,7 +118,8 @@ def for_comment(conn, tid, author: str, body: str, run_id: int | None, grant_id:
             lines = guard.without_followup_answers(conn, tid, body).split("\n")
             gates = [m["gate"].strip() for i in sorted(rec._prose(lines))
                      if (m := guard._LINE_RE_FALLBACK.fullmatch(lines[i]))]
-        if not gates or not (gate := gates[-1]):
+        # The release reader keeps the first directive at equal timestamps.
+        if not gates or not (gate := gates[0]):
             return None
         if re.fullmatch(r"merged\.?", gate.strip(" *_`"), re.I):
             return _Gate("merge", None, author, proof, run_id)
@@ -209,7 +211,7 @@ def _authority(conn, args):
         receipt = cron_comment_receipt()
         if receipt and receipt[0] in _CLOSERS:
             return receipt[0], "machine"
-        if receipt or os.environ.get(CRON_JOB_ID_ENV):
+        if receipt or os.environ.get(CRON_JOB_ID_ENV) or is_cron_session():
             return who, None
     if proof == "operator":
         return who, proof
