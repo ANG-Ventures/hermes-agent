@@ -1732,6 +1732,26 @@ def user_alias_table(cfg: Any, reserved: Any = ()) -> dict[str, tuple[str, Any]]
     return table
 
 
+class AliasKeyBlank(ValueError):
+    """A pick of, or a start on, an alias whose ``api_key`` variable is set but blank: no other key stands in."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(f"Alias `{name}` cannot be used: the variable in its `api_key` is set but empty. "
+                         "Set it, then pick the alias again.")
+
+
+def _alias_rows(cfg: Any, section: str) -> dict[Any, Any]:
+    model = cfg.get("model")
+    found = cfg.get(section) if section == "model_aliases" else isinstance(model, dict) and model.get("aliases")
+    return found if isinstance(found, dict) else {}
+
+
+def _written_alias_row(cfg: Any, written: Any, section: str, row: Any) -> Any:
+    """*row*, which won in the expanded *cfg*, as the *written* config has it. By its own key: another row of that
+    name can win as written, when a variable empties a ``model``."""
+    return _alias_rows(written, section).get(next(key for key, value in _alias_rows(cfg, section).items() if value is row))
+
+
 def blank_key_aliases(cfg: Any, reserved: Any = ()) -> frozenset[str]:
     """Names in the loaded (expanded) *cfg* whose alias ``api_key`` is blank only since expansion: the config as
     written (user file and managed layer) has one. A row that says ``api_key: ""`` itself declares none. Each name
@@ -1739,20 +1759,14 @@ def blank_key_aliases(cfg: Any, reserved: Any = ()) -> frozenset[str]:
     from hermes_cli.config_store import ConfigLayer, ConfigStore
     from hermes_cli.managed_scope import apply_managed_overlay
 
-    def rows(config: Any, section: str) -> dict[Any, Any]:
-        model = config.get("model")
-        found = config.get(section) if section == "model_aliases" else isinstance(model, dict) and model.get("aliases")
-        return found if isinstance(found, dict) else {}
-
     def blank(row: dict[str, Any]) -> bool:
         return not str(row["api_key"] or "").strip()
-    suspects = {name: (section, next(key for key, value in rows(cfg, section).items() if value is row))
-                for name, (section, row) in user_alias_table(cfg, reserved).items()
+    suspects = {name: (section, row) for name, (section, row) in user_alias_table(cfg, reserved).items()
                 if isinstance(row, dict) and "api_key" in row and blank(row)}
     if not suspects:
         return frozenset()
     raw = apply_managed_overlay(ConfigStore.active().read(ConfigLayer.RAW, readonly=True), expand=False)
-    written = {name: rows(raw, section).get(key) for name, (section, key) in suspects.items()}
+    written = {name: _written_alias_row(cfg, raw, section, row) for name, (section, row) in suspects.items()}
     return frozenset(name for name, row in written.items() if isinstance(row, dict) and "api_key" in row and not blank(row))
 
 
@@ -1803,20 +1817,28 @@ def alias_credential_on_disk(raw_cfg: Any, result: Any) -> dict[str, str]:
     ``base_url`` IS the alias's endpoint: an alias without one keeps the session's original host,
     and its secret must never be persisted against that foreign endpoint. Read from the raw file,
     never from the loaded alias, whose ``api_key: "${VAR}"`` is already expanded — persisting that
-    would write the secret itself. Same lookup and precedence as ``model_switch._load_direct_aliases`` /
-    ``direct_alias_api_key``. ``raw_cfg`` None reads the active profile's raw file."""
+    would write the secret itself. The row is the one that wins once loaded (``model_switch._load_direct_aliases``:
+    variables expanded, managed layer on top), never another row of that name that wins only as written. ``raw_cfg``
+    None reads the active profile's raw file."""
     from hermes_cli.config import _expand_env_vars, read_user_config_raw
+    from hermes_cli.managed_scope import apply_managed_overlay
     from hermes_cli.model_switch import _BUILTIN_DIRECT_ALIASES, _clean
     from hermes_cli.route_identity import normalize_route_base_url
     raw_cfg = read_user_config_raw() if raw_cfg is None else raw_cfg
     name = _clean(getattr(result, "resolved_via_alias", "")).lower()
-    # user_alias_table: the live loader's precedence, so a case-variant spelling cannot swap the key.
-    _section, entry = user_alias_table(raw_cfg, _BUILTIN_DIRECT_ALIASES).get(name, ("", None)) if name else ("", None)
-    if not isinstance(entry, dict):
+    if not name or not isinstance(raw_cfg, dict):
         return {}
-    # The switch matched the loaded (env-expanded) alias; compare that endpoint, copy the raw key field.
-    alias_url = normalize_route_base_url(_expand_env_vars(_clean(entry.get("base_url"))))
+    loaded = apply_managed_overlay(_expand_env_vars(raw_cfg))
+    # user_alias_table: the live loader's precedence, so a case-variant spelling cannot swap the key.
+    section, row = user_alias_table(loaded, _BUILTIN_DIRECT_ALIASES).get(name, ("", None))
+    if not isinstance(row, dict):
+        return {}
+    # The switch matched the loaded alias; compare that endpoint, copy the raw key field.
+    alias_url = normalize_route_base_url(_clean(row.get("base_url")))
     if not alias_url or alias_url != normalize_route_base_url(result.base_url):
+        return {}
+    entry = _written_alias_row(loaded, apply_managed_overlay(raw_cfg, expand=False), section, row)
+    if not isinstance(entry, dict):
         return {}
     field = next((f for f in ("api_key", "key_env") if _clean(entry.get(f))), None)
     return {field: _clean(entry[field])} if field else {}

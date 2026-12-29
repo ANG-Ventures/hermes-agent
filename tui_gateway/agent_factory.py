@@ -63,7 +63,8 @@ def _resolve_startup_runtime() -> tuple[str, str | None]:
         return model, explicit_provider
     if not (explicit_model := _env_model_seed()):
         return model, None
-    with contextlib.suppress(Exception):
+    from hermes_cli.model_switch_providers import AliasKeyBlank
+    try:
         from hermes_cli.model_switch import resolve_startup_model_route
         from hermes_cli.models import detect_static_provider_for_model
         full_cfg = _load_cfg()
@@ -78,6 +79,10 @@ def _resolve_startup_runtime() -> tuple[str, str | None]:
         if detected := detect_static_provider_for_model(explicit_model, current_provider):
             provider, detected_model = detected
             return detected_model, provider
+    except AliasKeyBlank:
+        raise
+    except Exception:  # health: allow BLE001 -- as it was: a seed that cannot be decoded runs as typed
+        return model, None
     return model, None
 
 

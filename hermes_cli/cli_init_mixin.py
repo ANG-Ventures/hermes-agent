@@ -209,15 +209,15 @@ class CLIInitMixin:
         self._last_input_mode_recovery = self._last_termios_drift_check = None  # None = never; monotonic epoch is arbitrary
         self._input_mode_recovery_notice_shown = self._termios_drift_notice_shown = False
 
-    def _init_model_routing(self, model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget, checkpoints, pass_session_id, ignore_rules):
+    def _init_model_routing(self, model, toolsets, provider, reasoning, api_key, base_url, max_turns, run_budget, checkpoints, pass_session_id, ignore_rules, resumed=False):
         """Resolve model/provider/base_url, turn limits, toolsets, checkpoints, prompt/personality, reasoning + routing config."""
-        self._init_model_and_provider(model, provider, api_key, base_url)
+        self._init_model_and_provider(model, provider, api_key, base_url, resumed)
         self._init_turn_limits(max_turns, run_budget)
         self._init_toolsets(toolsets)
         self._init_checkpoints_and_rules(checkpoints, pass_session_id, ignore_rules)
         self._init_prompt_and_reasoning(reasoning)
 
-    def _init_model_and_provider(self, model, provider, api_key, base_url):
+    def _init_model_and_provider(self, model, provider, api_key, base_url, resumed=False):
         """Priority: CLI args > env vars > config file."""
         from cli import CLI_CONFIG, _normalize_moa_model, _split_model_config_default
         # LLM_MODEL/OPENAI_MODEL env vars are deliberately NOT checked (multi-agent setups
@@ -234,15 +234,22 @@ class CLIInitMixin:
         _cfg_provider = _model_config.get("provider") or os.getenv("HERMES_INFERENCE_PROVIDER")
         _startup_provider_override = _startup_base_url_override = _startup_api_key_override = ""
         if self.model:
-            from hermes_cli.model_switch import resolve_startup_model_route
+            from hermes_cli.model_switch import AliasKeyBlank, resolve_startup_model_route
 
-            _startup_route = resolve_startup_model_route(
-                self.model,
-                explicit_provider=provider or "",
-                current_provider=(provider or _nested_provider or _cfg_provider or ""),
-                user_providers=CLI_CONFIG.get("providers"),
-                custom_providers=CLI_CONFIG.get("custom_providers"),
-            )
+            try:
+                _startup_route = resolve_startup_model_route(
+                    self.model,
+                    explicit_provider=provider or "",
+                    current_provider=(provider or _nested_provider or _cfg_provider or ""),
+                    user_providers=CLI_CONFIG.get("providers"),
+                    custom_providers=CLI_CONFIG.get("custom_providers"),
+                    explicit_api_key=api_key or "",
+                    explicit_base_url=base_url or "",
+                )
+            except AliasKeyBlank:
+                if model or not resumed:
+                    raise
+                _startup_route = None  # the resumed session runs its own frozen route, not the config default
             if _startup_route is not None:
                 self.model = _startup_route.model
                 _startup_provider_override = _startup_route.provider

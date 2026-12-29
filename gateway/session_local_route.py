@@ -79,6 +79,17 @@ def resolve_launch_route(params: dict, config: dict) -> dict:
     return resolved
 
 
+def create_launch_route(params: dict, config: dict) -> dict:
+    """:func:`resolve_launch_route` for ``session.create``: an alias whose own key is blank refuses the session, in the
+    words a ``/model`` pick of it gets."""
+    from persistence.core.errors import AuthorityRefusal
+    from hermes_cli.model_switch_providers import AliasKeyBlank
+    try:
+        return resolve_launch_route(params, config)
+    except AliasKeyBlank as exc:
+        raise AuthorityRefusal('invalid_params', field='model', detail=str(exc)) from exc
+
+
 def entry_default_model(params: dict, config: dict) -> str:
     """The model a ``--provider <entry>`` pick without ``-m`` runs: that entry's own default model, as the
     classic CLI resolves it (#86978), since the profile default was chosen for another endpoint. ``''`` for
