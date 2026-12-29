@@ -64,3 +64,19 @@ class TestSessionCwdOverride:
         finally:
             rt._SESSION_CWD.reset(token)
 
+
+
+class TestRemoteTerminalCwd:
+    """TERMINAL_CWD of an ssh terminal is a directory on the pool host, not on this one."""
+
+    @pytest.mark.parametrize("backend, warned", [("ssh", False), ("local", True)])
+    def test_missing_here_is_a_fault_only_for_a_local_terminal(self, monkeypatch, tmp_path, caplog, backend, warned):
+        from terminal_backends.terminal_scope import reset_terminal_scope, set_terminal_scope
+        monkeypatch.chdir(tmp_path)
+        token = set_terminal_scope({"TERMINAL_ENV": backend, "TERMINAL_CWD": str(tmp_path / "on-pool-host")})
+        try:
+            assert resolve_agent_cwd() == tmp_path
+            assert resolve_context_cwd() is None
+        finally:
+            reset_terminal_scope(token)
+        assert ("TERMINAL_CWD does not exist" in caplog.text) is warned

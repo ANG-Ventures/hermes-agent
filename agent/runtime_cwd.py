@@ -81,6 +81,15 @@ def scope_terminal_cwd() -> str:
     return terminal_env("TERMINAL_CWD", "")
 
 
+def _terminal_is_remote() -> bool:
+    """Whether the active terminal scope runs commands somewhere other than this host's filesystem."""
+    try:
+        from terminal_backends.terminal_scope import terminal_env
+    except ImportError:
+        return os.environ.get("TERMINAL_ENV", "") not in ("", "local")
+    return terminal_env("TERMINAL_ENV", "") not in ("", "local")
+
+
 def _existing_dir(raw: str, label: str) -> Path | None:
     p = Path(raw).expanduser()
     if p.is_dir():
@@ -107,7 +116,13 @@ def _resolve_configured_cwd(
             if p is not None or override_is_final:
                 return p
     raw = scope_terminal_cwd().strip()
-    return _existing_dir(raw, "TERMINAL_CWD") if raw else None
+    if not raw:
+        return None
+    if _terminal_is_remote():
+        # The path names a directory on the terminal's host; missing here says nothing about it.
+        p = Path(raw).expanduser()
+        return p if p.is_dir() else None
+    return _existing_dir(raw, "TERMINAL_CWD")
 
 
 def process_cwd() -> str:
