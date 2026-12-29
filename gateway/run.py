@@ -5771,11 +5771,19 @@ class GatewayRunner(
         background.add(task)
         task.add_done_callback(background.discard)
 
-    async def _stored_message_rows(self, session_id: str, **page: Any) -> list[dict[str, Any]]:
+    async def _stored_message_rows(self, session_id: str, *, session_key: str | None = None, **page: Any) -> list[dict[str, Any]]:
         """A session's active stored rows as wire dicts, read off the loop. Damaged ``tool_calls`` text reads
         ``{"unparseable": True}`` so the resume gates can fail closed; *page* is ``TranscriptRead`` paging."""
         from persistence.conversation.messages import TranscriptRead
-        rows = await self._session_db.aio.messages.read_transcript(
+        # Recovery runs outside the turn's profile scope. Never fall back to a
+        # launch-profile transcript with the same id if the owner is unavailable.
+        if session_key and getattr(self.config, "multiplex_profiles", False):
+            db = await self.async_session_store._persistence_for_key(session_key)
+        else:
+            db = self._session_db
+        if db is None:
+            raise RuntimeError("session transcript store unavailable")
+        rows = await db.aio.messages.read_transcript(
             session_id, TranscriptRead(preserve_unparseable_tool_calls=True, **page))
         return [row.as_wire_row() for row in rows]
 
@@ -5842,9 +5850,9 @@ class GatewayRunner(
             if _has_stop_marker:
                 _stop_rows: list[dict[str, Any]] = []
                 _stop_session_id = getattr(entry, "session_id", None)
-                if self._session_db is not None and _stop_session_id:
+                if _stop_session_id:
                     try:
-                        _stop_rows = await self._stored_message_rows(_stop_session_id)
+                        _stop_rows = await self._stored_message_rows(_stop_session_id, session_key=entry.session_key)
                     except Exception as exc:
                         logger.warning(
                             "user_stopped supersession check failed for %s; "
@@ -5872,10 +5880,10 @@ class GatewayRunner(
             if getattr(entry, "resume_kind", None) == RESUME_KIND_SELF:
                 continue
             session_id = getattr(entry, "session_id", None)
-            if self._session_db is None or not session_id:
+            if not session_id:
                 continue
             try:
-                messages = await self._stored_message_rows(session_id)
+                messages = await self._stored_message_rows(session_id, session_key=entry.session_key)
                 decisions[entry.session_key] = has_resumable_work(messages)
             except Exception as exc:
                 logger.warning(
@@ -6476,7 +6484,7 @@ class GatewayRunner(
                     auto_eligible=False,
                     reason="unknown or non-messaging surface",
                 )
-            elif self._session_db is None or not getattr(entry, "session_id", None):
+            elif not getattr(entry, "session_id", None):
                 assessment = InterruptedTurnAssessment(
                     turn_rowid=None,
                     auto_eligible=False,
@@ -6484,7 +6492,7 @@ class GatewayRunner(
                 )
             else:
                 try:
-                    messages = await self._stored_message_rows(entry.session_id)
+                    messages = await self._stored_message_rows(entry.session_id, session_key=entry.session_key)
                     assessment = assess_interrupted_turn(messages)
                 except Exception as exc:
                     logger.warning(
@@ -6961,7 +6969,7 @@ class GatewayRunner(
     @staticmethod
     def _render_user_stop_timings(timings: dict) -> str:
         keys = ("rowid_s", "store_s", "lock_s", "save_lock_s", "upsert_s",
-                "wait_s", "exec_s", "commit_s", "route_check_s", "route_sql_s", "fallback_s", "other_s")
+                "wait_s", "exec_s", "commit_s", "route_precheck_s", "route_check_s", "route_sql_s", "fallback_s", "other_s")
         return " ".join(
             f"{k}={timings[k]:.3f}" if isinstance(timings.get(k), (int, float)) else f"{k}=-"
             for k in keys)
@@ -6997,11 +7005,11 @@ class GatewayRunner(
         # whatever the key routes to by the time the write runs.
         session_id = expected_session_id or getattr(entry, "session_id", None)
         _t0 = time.monotonic()
-        if self._session_db is not None and session_id:
+        if session_id and (self._session_db is not None or getattr(self.config, "multiplex_profiles", False)):
             try:
                 # Newest row only (same filter, ORDER BY id DESC LIMIT 1 on the session index): the
                 # full transcript load this replaced scaled with session size on the /stop path.
-                rows = await self._stored_message_rows(session_id, latest=True, limit=1)
+                rows = await self._stored_message_rows(session_id, session_key=session_key, latest=True, limit=1)
                 for row in reversed(rows or []):
                     if not isinstance(row, dict):
                         continue
@@ -7966,15 +7974,20 @@ class GatewayRunner(
         return exit_timeout
 
     def _mark_resume_pending_for_shutdown(
-        self, session_key: str, *, interrupted: bool = False
+        self, session_key: str, *, interrupted: bool = False, hedge_only: bool = False
     ) -> tuple[bool, str, bool]:
         reason = self._resume_reason_for_shutdown_mark(
             session_key, interrupted=interrupted
         )
         alert = False
+        state = self._peek_session_state(session_key)
+        marked = self.session_store.mark_resume_pending(
+            session_key, reason, turn_started_at=state.turn.started_at() if state is not None else None)
         marked_this_stop = getattr(self, "_replay_marked_during_stop", set())
         if (
-            session_key in getattr(self, "_resumed_this_boot", set())
+            marked
+            and not hedge_only
+            and session_key in getattr(self, "_resumed_this_boot", set())
             and session_key not in marked_this_stop
         ):
             alert = self._record_restart_replay_mark(session_key)
@@ -7982,9 +7995,6 @@ class GatewayRunner(
                 marked_this_stop.add(session_key)
             except Exception:
                 pass
-        state = self._peek_session_state(session_key)
-        marked = self.session_store.mark_resume_pending(
-            session_key, reason, turn_started_at=state.turn.started_at() if state is not None else None)
         # PHASE observability (spec 2026-07-01 restart-reboot-continuity, INV-6):
         # make the per-session mark DECISION visible — the reason chosen, whether
         # this pass counted as an interrupted-turn mark, and whether a replay-mark
@@ -8915,6 +8925,7 @@ class GatewayRunner(
             or value.get("replay_marks")
             or value.get("replay_request_ids")
             or value.get("armed")
+            or value.get("progress_rowid")
         }
         try:
             if payload:
