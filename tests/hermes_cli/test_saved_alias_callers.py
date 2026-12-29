@@ -6,7 +6,7 @@ import pytest
 import yaml
 
 from tests.hermes_cli.test_saved_alias_route import (  # noqa: F401 - _home is the autouse fixture
-    ALIAS_URL, KEYLESS, MANAGED, OTHER_URL, STARTS, VENDOR_URL, _alias, _cli, _home, _loaded, _managed, _pick_and_save,
+    ALIAS_URL, KEYLESS, MANAGED, OTHER_URL, STARTS, VENDOR_KEYS, VENDOR_URL, _alias, _cli, _home, _loaded, _managed, _pick_and_save,
     _session, _tui, _write)
 from hermes_cli import model_switch as ms
 from hermes_constants import get_hermes_home
@@ -304,6 +304,23 @@ def test_a_default_alias_that_names_no_provider_stays_on_the_configured_one(monk
     box = {"box": {"base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"}}
     _write({"default": name, "provider": "box"}, {name: {"model": "x/long"}}, providers=box)
     assert start(monkeypatch) == ("x/long", OTHER_URL, "sk-other")
+
+
+@SIDE
+@pytest.mark.parametrize("row, route", [({"provider": "custom"}, (OTHER_URL, "sk-other")), ({}, (VENDOR_URL, "sk-or-vendor"))])
+def test_a_default_alias_that_names_the_entry_called_custom_runs_on_it(monkeypatch, start, row, route):
+    _write({"default": "short", "provider": "openrouter"}, {"short": {"model": "x/long", **row}}, providers=ENTRY)
+    assert start(monkeypatch) == ("x/long", *route)
+
+
+@SIDE
+@pytest.mark.parametrize("default", ["mini", "gpt-4o-mini"])
+@pytest.mark.parametrize("providers", [{}, ENTRY])
+def test_openai_as_the_main_provider_stays_openai(monkeypatch, start, default, providers):
+    _write({"default": default, "provider": "openai"}, {"mini": {"model": "gpt-4o-mini", "provider": "openai"}},
+           providers=providers)
+    expected = ("gpt-4o-mini", "https://api.openai.com/v1", VENDOR_KEYS["OPENAI_API_KEY"])
+    assert _cli(monkeypatch) == start(monkeypatch) == expected
 
 
 def test_a_pin_that_would_run_on_the_entry_named_custom_is_refused():

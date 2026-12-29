@@ -25,7 +25,7 @@ def _main_model_pin() -> tuple[Optional[str], Optional[str]]:
     except ConfigBackendUnavailable as exc:
         raise ValueError(f"cannot pin the job to the main model: {exc.code}") from exc
     from hermes_cli.runtime_provider_custom import (
-        configured_request, default_alias, has_named_custom_provider, is_alias_pick)
+        configured_request, default_alias, expand_direct_api_alias, has_named_custom_provider, is_alias_pick)
     asked, model = configured_request(cfg)
     model = _normalize_job_optional_text(model)
     if not model:
@@ -40,8 +40,11 @@ def _main_model_pin() -> tuple[Optional[str], Optional[str]]:
                              "providers: entry named `custom` would be used for the job instead. Rename that entry, or "
                              "leave the job unpinned.")
         return "custom", model
-    if asked and asked.lower() != str(block.get("provider") or "").strip().lower():
-        return asked.lower(), model  # an alias without an endpoint, on another provider than ``model.provider``
+    if asked and (asked.lower() != str(block.get("provider") or "").strip().lower()
+                  or expand_direct_api_alias(asked, None)[0] != asked):
+        # An alias without an endpoint, on another provider than ``model.provider``; or ``openai``, which resolves to a
+        # bare ``custom`` that a fire would send to OpenRouter or to the entry named ``custom``.
+        return asked.lower(), model
     provider = None
     with contextlib.suppress(Exception):
         from hermes_cli.runtime_provider import resolve_runtime_provider

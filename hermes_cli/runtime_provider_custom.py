@@ -1069,13 +1069,19 @@ def configured_request(config: dict[str, Any]) -> tuple[str, str]:
     ``model.default``, or what an alias named there stands for. An empty provider is the configured route itself, which
     is how an alias with its own endpoint is reached."""
     from hermes_cli.model_switch import startup_alias_for
+    from hermes_cli.model_switch_providers import user_alias_table
     model, default = config.get("model"), configured_default(config)
     if default_alias(config):
         return "", configured_model(config)
     provider = _clean(model.get("provider")) if isinstance(model, dict) else ""
     if default and (alias := startup_alias_for(default, config)) and not alias.base_url:
-        # ``custom`` without an endpoint is a row that names no provider: it only renames the model.
-        return provider if alias.provider.lower() == "custom" else alias.provider, alias.model
+        # A row that names no provider (loaded as ``custom``), or a ``custom`` no entry has as its name, only renames the
+        # model.
+        raw = user_alias_table(config).get(default.lower(), ("", None))[1]
+        unnamed = isinstance(raw, dict) and not _clean(raw.get("provider"))
+        if unnamed or (alias.provider.lower() == "custom" and not named_custom_provider_config_path("custom", config)):
+            return provider, alias.model
+        return alias.provider, alias.model
     return provider, default
 
 
