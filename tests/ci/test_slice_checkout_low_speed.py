@@ -1,4 +1,4 @@
-"""The slice checkout's env drops a stuck fetch, and leaves a healthy one alone."""
+"""The env of the test jobs' checkouts drops a stuck fetch, and leaves a healthy one alone."""
 
 import os
 import subprocess
@@ -12,9 +12,9 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _slice_checkout_env():
+def _checkout_env(job):
     jobs = yaml.safe_load((ROOT / ".github/workflows/tests.yml").read_text())["jobs"]
-    step = next(s for s in jobs["test"]["steps"] if s.get("name") == "Checkout code")
+    step = next(s for s in jobs[job]["steps"] if s.get("name") == "Checkout code")
     return step.get("env", {})
 
 
@@ -92,7 +92,7 @@ def remote(tmp_path):
 
 
 def _fetch(tmp_path, remote):
-    env = _slice_checkout_env()
+    env = _checkout_env("test")
     assert (env.get("GIT_HTTP_LOW_SPEED_LIMIT"), env.get("GIT_HTTP_LOW_SPEED_TIME")) == ("1000000", "60")
     env = {**env, "GIT_HTTP_LOW_SPEED_TIME": "2"}  # the window, shortened for the test
     dest = tmp_path / "dest"
@@ -127,3 +127,8 @@ def test_healthy_fetch_is_not_dropped(tmp_path, remote):
     assert result.returncode == 0, result.stderr
     assert remote.fetches == 1
     assert _git(dest, "rev-parse", "refs/remotes/pull/1/merge", text=True).strip() == remote.sha
+
+
+@pytest.mark.parametrize("job", ["ptb-tests", "messaging-tests"])
+def test_other_shallow_checkouts_use_the_env_proven_here(job):
+    assert _checkout_env(job) == _checkout_env("test")

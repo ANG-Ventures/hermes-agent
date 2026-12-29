@@ -480,6 +480,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+        env:
+          # As in the slice checkout above: a fetch under 1 MB/s for 60 s is dropped and tried again (3 tries).
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm
@@ -534,6 +538,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+        env:
+          # As in the slice checkout above: a fetch under 1 MB/s for 60 s is dropped and tried again (3 tries).
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000000"
+          GIT_HTTP_LOW_SPEED_TIME: "60"
 
       - name: Set up locked Python and test dependencies
         uses: ./.github/actions/setup-pm

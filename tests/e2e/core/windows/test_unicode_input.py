@@ -16,6 +16,7 @@ import re
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -39,6 +40,7 @@ pytestmark = [pytest.mark.platforms("windows"), pytest.mark.integration]
 TEXT = "Grüße, 日本語 und Emoji 😂👍🏽"
 REPLY = "Réponse ✓ 😂"
 BMP = "Grüße, 日本語"
+PROMPT = "❯"   # the default skin's prompt symbol
 
 
 def test_chat_q_argv_non_ascii_reaches_wire_and_state_db(tmp_path: Path) -> None:
@@ -107,6 +109,13 @@ class _Console:
     def quiet_for(self, seconds: float) -> bool:
         return bool(self._chunks) and time.monotonic() - self._last >= seconds
 
+    def wait(self, condition: Callable[[], object], timeout: float, what: str) -> None:
+        """wait_until, with the end of the screen in the failure."""
+        try:
+            wait_until(condition, timeout, what)
+        except AssertionError as exc:
+            raise AssertionError(f"{exc}; console tail: {_plain(self.screen)[-600:]!a}") from exc
+
     def close(self) -> None:
         tree = process_tree(self.proc.pid)
         try:
@@ -133,18 +142,17 @@ def test_classic_cli_console_non_ascii_reaches_wire(tmp_path: Path) -> None:
         home = make_home(tmp_path, srv.base_url)
         console = _Console(hermes_argv("chat"), home.project, home.env({"TERM": "xterm-256color"}))
         try:
-            wait_until(lambda: console.quiet_for(3.0), 120, "the classic CLI to finish painting its prompt")
+            # Quiet alone is not ready: the CLI is silent while its gateway starts, and allows that start 60 s.
+            console.wait(lambda: PROMPT in console.screen and console.quiet_for(3.0), 120,
+                         "the classic CLI to finish painting its prompt")
             console.proc.write(f"{BMP} {tag}")
-            wait_until(lambda: tag in console.screen, 30, "the composer to echo the typed text")
+            console.wait(lambda: tag in console.screen, 30, "the composer to echo the typed text")
             echoed = _plain(console.screen)
             # An Enter within 50 ms of the last composer change is read as a pasted newline, and the
             # echo can paint inside that window: submit only once the typed echo has gone quiet.
-            wait_until(lambda: console.quiet_for(0.2), 30, "the typed composer to settle before Enter")
+            console.wait(lambda: console.quiet_for(0.2), 30, "the typed composer to settle before Enter")
             console.proc.write("\r")
-            try:
-                wait_until(lambda: srv.main_requests(), 90, "the typed turn to reach the provider")
-            except AssertionError as exc:
-                raise AssertionError(f"{exc}; console tail: {_plain(console.screen)[-600:]!a}") from exc
+            console.wait(lambda: srv.main_requests(), 90, "the typed turn to reach the provider")
             user = last_user(srv.main_requests()[0])
         finally:
             screen = console.screen

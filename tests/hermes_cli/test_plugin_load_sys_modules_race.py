@@ -63,6 +63,14 @@ def test_directory_plugin_load_survives_concurrent_sys_modules_churn(tmp_path):
     assert errors == []
 
 
+def _live_iterations(source: str) -> list[int]:
+    """Line of every loop or comprehension over the live dict."""
+    if "sys" not in source or "modules" not in source:
+        return []  # the flagged iterable spells both: skip the parse
+    return [node.iter.lineno for node in ast.walk(ast.parse(source))
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)) and _iterates_sys_modules_live(node.iter)]
+
+
 def _iterates_sys_modules_live(node: ast.AST) -> bool:
     """``sys.modules`` / ``sys.modules.keys|items|values()`` used as a loop iterable."""
     target = node
@@ -95,18 +103,9 @@ def test_no_live_iteration_of_sys_modules_outside_tests():
     hits = []
     for path, rel in _sources():
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
+            hits += [f"{rel}:{line}" for line in _live_iterations(path.read_text(encoding="utf-8"))]
         except (SyntaxError, UnicodeDecodeError):
             continue
-        for node in ast.walk(tree):
-            iters = []
-            if isinstance(node, (ast.For, ast.AsyncFor)):
-                iters.append(node.iter)
-            elif isinstance(node, ast.comprehension):
-                iters.append(node.iter)
-            for it in iters:
-                if _iterates_sys_modules_live(it):
-                    hits.append(f"{rel}:{it.lineno}")
     assert hits == [], "iterate list(sys.modules) instead: " + ", ".join(hits)
 
 
@@ -114,14 +113,9 @@ def test_no_live_iteration_of_sys_modules_outside_tests():
     ("[n for n in sys.modules]", True),
     ("{n for n in sys.modules.keys()}", True),
     ("for k, v in sys.modules.items(): pass", True),
+    ("async def f():\n    async for n in sys.modules.values(): pass", True),
     ("[n for n in list(sys.modules)]", False),
     ("'x' in sys.modules", False),
 ])
 def test_guard_detects_the_shape(src, flagged):
-    tree = ast.parse(src)
-    found = any(
-        _iterates_sys_modules_live(n.iter)
-        for n in ast.walk(tree)
-        if isinstance(n, (ast.For, ast.comprehension))
-    )
-    assert found is flagged
+    assert bool(_live_iterations(src)) is flagged

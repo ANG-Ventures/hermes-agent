@@ -10,8 +10,14 @@ import pytest
 from scripts.code_health.config import RULES_BY_ID, _matches
 from scripts.code_health.gitio import tracked_files
 from scripts.code_health.py_rules import CHECKERS, Ctx
+from scripts.code_health.py_rules_entry_key import KEY_READERS
 
 ROOT = Path(__file__).resolve().parents[2]
+NAMES = (*KEY_READERS, "explicit_api_key")   # every flagged line has one of them
+
+
+def _names_a_reader(source: str) -> bool:
+    return any(name in source for name in NAMES)
 
 
 def _lines(source: str) -> list[int]:
@@ -33,6 +39,7 @@ def _lines(source: str) -> list[int]:
 ])
 def test_an_unpaired_key_is_flagged(source):
     assert _lines(source) == [2]
+    assert _names_a_reader(source)   # the tree walk below parses only such files
 
 
 @pytest.mark.parametrize("source", [
@@ -48,8 +55,11 @@ def test_a_paired_allowed_or_unrelated_read_passes(source):
 
 def test_every_reader_in_the_tree_is_paired():
     rule = RULES_BY_ID["HX020"]
-    unpaired = [
-        f"{path}:{line}" for path in tracked_files(ROOT, None)
+    # Parsing all 17,900 files ran past 60 s on a busy runner; a few dozen name a reader.
+    readers = {
+        path: source for path in tracked_files(ROOT, None)
         if path.endswith(".py") and not _matches(path, rule.exclude) and (ROOT / path).is_file()
-        for line in _lines((ROOT / path).read_text(encoding="utf-8-sig"))]
+        and _names_a_reader(source := (ROOT / path).read_text(encoding="utf-8-sig"))}
+    assert "agent/auxiliary_chain_entry.py" in readers   # the module that defines the reader
+    unpaired = [f"{path}:{line}" for path, source in readers.items() for line in _lines(source)]
     assert not unpaired, f"{rule.title}: {unpaired}\n{rule.fix}"

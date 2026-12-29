@@ -183,8 +183,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   30 seconds within a 300-second batch deadline. Never repeat the whole list to resolve an unknown result.
 - **By filter.** Instead of IDs, pass `filter` (literal substring, 3–500 characters). One `/ext/fleet/select`
   per call searches facts in this bank, including archived facts. `all` and `everything` are literal, not aliases.
-  The client counts spaces as supplied but rejects blank text. Older stores also require three characters after
-  trimming. The dry-run shows up to 25 fact IDs, not text. The selector does not return liveness. In a forget batch,
+  A filter is its trimmed text: the client trims it before it sends it, and a reply names it (`filter`) when that changed it.
+  Only the store decides the length. The dry-run shows up to 25 fact IDs, not text. The selector does not return liveness. In a forget batch,
   the store's `nothing` refusal counts as `already_forgotten`, not a new change. The attempt counts toward the
   hourly cap and the batch continues. A single forget still reports this as not applied.
   It refuses a mass match (at least 90% of the bank or 200 facts); no token for zero matches. No filter restore.
@@ -266,8 +266,8 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   delete by id up to the hard ceiling (100); the ledger row says `force`.
 - **By filter** (needs `hindsight_curate`): the store applies the filter, so the preview and the confirmed run work at any
   size. A match is one fact that holds the text, live, forgotten or superseded, not the turn around it, and `count`,
-  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters; a blank one, `*` and `all`
-  are refused without a request, and the store refuses them too. The token is good for the facts as they were when
+  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters without the spaces around it,
+  which are not sent; the store decides that. A blank one, `*` and `all` are refused without a request. The token is good for the facts as they were when
   previewed, also for a delete or forget that a maintenance window held (one that changed since: the held row is set aside, and
   nothing of it is done). A delete sends each version along and the store checks it as it deletes; a forget, which can be undone,
   is checked just before. The ledger row says `force` when that lifted the soft cap. Without

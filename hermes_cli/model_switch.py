@@ -1435,11 +1435,10 @@ def _config_declares_model(
 def _apply_direct_alias_endpoint(st: _Switch, da: DirectAlias) -> None:
     """Route a direct alias to its own base_url and decide its credential (mutates ``st``).
 
-    Credentials were resolved against the DEFAULT provider; carrying that key onto the alias
-    endpoint both 401s and ships the default provider's secret to an unrelated host. The alias's
-    own endpoint decides: its declared key; else the session key only for the SAME ORIGIN; else a
-    fresh resolution against the alias base_url (env-key fallbacks are host-gated: OLLAMA_API_KEY
-    resolves for ollama.com, OPENROUTER_API_KEY never reaches an unrelated host)."""
+    Credentials were resolved against the DEFAULT provider; carrying that key onto the alias endpoint both 401s and
+    ships the default provider's secret to an unrelated host. The alias's own endpoint decides: its declared key;
+    else the session key only for the SAME ORIGIN; else a fresh resolution against the alias base_url (env-key fallbacks
+    are host-gated: OLLAMA_API_KEY resolves for ollama.com, OPENROUTER_API_KEY never reaches an unrelated host)."""
     from hermes_cli.models_local import _same_ollama_native_root
     from hermes_cli.runtime_provider import resolve_runtime_provider
     alias_key = direct_alias_api_key(da)
@@ -1932,8 +1931,7 @@ def _openrouter_mirror_base_url() -> str:
 
 
 def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
-    """COMMON PATH part 1: credentials, direct-alias endpoint override, and the api_mode for the
-    final (provider, base_url) before validation."""
+    """COMMON PATH part 1: credentials, direct-alias endpoint, api_mode for the final (provider, base_url)."""
     st.provider_label = _switch_provider_label(st)
     st.api_key, st.base_url = st.current_api_key, st.current_base_url
     if st.provider_changed or st.explicit_provider:
@@ -1948,13 +1946,15 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
         _ensure_direct_aliases()
         da = DIRECT_ALIASES.get(st.resolved_alias)
         if da is not None and da.base_url:
+            if da.key_blank:  # no other key (``key_env``'s, the provider's) stands in, as in a pinned chat
+                return st.fail_on_target(f"Alias `{st.resolved_alias}` cannot be used: the variable in its `api_key` is "
+                                         "set but empty. Set it, then pick the alias again.")
             _apply_direct_alias_endpoint(st, da)
             st.alias_endpoint_applied = True
 
-    # Fills an empty mode (alias cleared it) and overrides a STALE mode carried from previous
-    # session state when the host mandates one wire protocol (e.g. gpt-5.x on api.openai.com
-    # would otherwise 400 on tools+reasoning). ``codex_app_server`` is the resolver's
-    # ``model.openai_runtime`` opt-in, not a wire protocol the host can mandate: keep it.
+    # Fills an empty mode (alias cleared it) and overrides a STALE mode carried from previous session state when the
+    # host mandates one wire protocol (e.g. gpt-5.x on api.openai.com would otherwise 400 on tools+reasoning).
+    # ``codex_app_server`` is the resolver's ``model.openai_runtime`` opt-in, not a host's to mandate: keep it.
     from hermes_cli.providers import is_actual_route
     mandated_mode = "chat_completions" if is_actual_route(st.target_provider, st.base_url) else host_mandated_api_mode(st.base_url)
     if mandated_mode is not None and st.api_mode != "codex_app_server":

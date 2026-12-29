@@ -10,7 +10,10 @@ tainted argument is a finding.
 """
 
 import ast
+import re
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -24,6 +27,13 @@ NAME_SENTINELS = {
     "JOBS_NAME", "jobs_file",
 }
 ATTR_SENTINELS = {"jobs_file", "DB_NAME", "JOBS_FILE"}
+
+# Text every ``_mentions`` seed needs, so a file without it is not parsed. A needle may be split between adjacent
+# literals or over a continued line (_SPLIT), or spell a printable character as an escape (_ESCAPE).
+_SPLIT = r"""(?:\\\r?\n|["'](?:[\s()\\"']|\#.*\n)*[a-zA-Z]{0,2}["'])?"""
+_ESCAPE = r"\\(?:x[2-7]|u00[2-7]|U000000[2-7]|N\{|[0-7]{2})"
+_MENTION_TEXT = re.compile("|".join(
+    [_SPLIT.join(map(re.escape, n)) for n in NEEDLES] + sorted(NAME_SENTINELS | ATTR_SENTINELS) + [_ESCAPE]))
 
 COPY_FUNCS = {"copy", "copy2", "copyfile", "copyfileobj", "move", "copytree"}
 OS_FUNCS = {"replace", "rename", "renames", "link", "symlink"}
@@ -136,12 +146,13 @@ def _os_open_writes(call):
 
 
 def scan_source(src, rel):
+    if not _MENTION_TEXT.search(src):
+        return []
     tree = ast.parse(src)
     # Taint is seeded only by a mention (needle literal or sentinel name/attr), and a finding needs
     # a mentioned or tainted operand, so a tree with no mention has no finding. One walk instead
     # of a taint fixpoint per function keeps the whole-tree gate inside the 60 s per-test clock on
-    # a loaded CI slice (125-131 s per file there, t_0fcbd3fa). Decided on the AST, so a split or
-    # escaped spelling of the needle still reaches the full check.
+    # a loaded CI slice (125-131 s per file there, t_0fcbd3fa).
     if not _mentions(tree, set()):
         return []
     findings = []
@@ -210,3 +221,12 @@ def ok(home):
 '''
     hits = scan_source(src, "x.py")
     assert [h.split(":")[1] for h in hits] == ["6", "10", "13", "16", "19"]
+
+
+@pytest.mark.parametrize("path", [
+    '"jobs.json"', '"runtime_state.db"', '"jobs." "json"', "('jobs.'  # half\n    r'json')", '"jobs.\\\njson"',
+    r'"jobs\x2ejson"', r'"\u006aobs.json"', r'"jobs\56json"', r'"jobs\N{FULL STOP}json"',
+    *sorted(NAME_SENTINELS), *(f"store.{name}" for name in sorted(ATTR_SENTINELS)),
+])
+def test_every_spelling_of_the_pair_is_scanned(path):
+    assert scan_source(f"def f(tmp):\n  open({path}, 'w')\n", "x.py") == ["x.py:2"]

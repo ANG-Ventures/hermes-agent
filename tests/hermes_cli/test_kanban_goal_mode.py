@@ -523,6 +523,7 @@ def test_goal_handoff_predicate_is_defined_exactly_once():
     surface wrapper delegates to it instead of re-implementing it."""
     import ast
 
+    asks, wrapper = "completion_handoff", "_goal_mode_handoff_rejection"
     root = Path(goals.__file__).resolve().parents[2]
     definers = []
     delegating = {}
@@ -532,16 +533,19 @@ def test_goal_handoff_predicate_is_defined_exactly_once():
             continue
         for path in base.rglob("*.py"):
             try:
-                tree = ast.parse(path.read_text(encoding="utf-8"))
+                source = path.read_text(encoding="utf-8")
+                if asks not in source and wrapper not in source:
+                    continue  # neither name below can be in it: skip the parse
+                tree = ast.parse(source)
             except (SyntaxError, UnicodeDecodeError):
                 continue
             for fn in ast.walk(tree):
                 if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
                 calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
-                if any(k.arg == "completion_handoff" for c in calls for k in c.keywords):
+                if any(k.arg == asks for c in calls for k in c.keywords):
                     definers.append((path.relative_to(root).as_posix(), fn.name))
-                if fn.name == "_goal_mode_handoff_rejection":
+                if fn.name == wrapper:
                     names = {
                         getattr(c.func, "attr", None) or getattr(c.func, "id", None)
                         for c in calls

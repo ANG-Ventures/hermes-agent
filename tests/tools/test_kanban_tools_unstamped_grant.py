@@ -67,6 +67,73 @@ def test_manual_worker(card, monkeypatch, surface):
         assert kb.get_task(conn, card.id).status == "done", result
 
 
+class Launched(Exception):
+    """The launch reached this surface."""
+
+
+def launch_on_a_tty(monkeypatch, *flags, tui_env=None):
+    """Run ``hermes chat --kanban-worker`` through ``main()`` on a terminal whose config prefers the TUI."""
+    import sys
+    from hermes_cli import config, gateway_chat_startup, main
+
+    def surface(name):
+        def reached(*_args, **_kwargs):
+            raise Launched(name)
+        return reached
+
+    (config.get_hermes_home() / "config.yaml").write_text(
+        "display:\n  interface: tui\nmodel:\n  provider: custom\n  base_url: http://127.0.0.1:9/v1\n  default: m\n")
+    monkeypatch.setattr(main, "_EARLY_INTERFACE_CACHE", None)
+    if tui_env:
+        monkeypatch.setenv("HERMES_TUI", tui_env)
+    for stream in (sys.stdin, sys.stdout):
+        monkeypatch.setattr(stream, "isatty", lambda: True, raising=False)
+    monkeypatch.setattr(main, "_prepare_agent_startup", lambda args: None)
+    monkeypatch.setattr(main, "_has_any_provider_configured", lambda: True)
+    monkeypatch.setattr(main, "_start_chat_background_prefetch", lambda: None)
+    monkeypatch.setattr(main, "_launch_tui", surface("tui"))
+    monkeypatch.setattr(gateway_chat_startup, "launch_gateway_chat", surface("gateway"))
+    monkeypatch.setattr("cli.main", surface("classic"))
+    monkeypatch.setattr(sys, "argv", ["hermes", *flags])
+    main.main()
+
+
+@pytest.mark.parametrize("tui_env", [None, "1"])
+def test_manual_worker_runs_in_process_when_the_tui_is_preferred(card, monkeypatch, tui_env):
+    with pytest.raises(Launched, match="classic"):
+        launch_on_a_tty(monkeypatch, "chat", "--kanban-worker", tui_env=tui_env)
+    assert execution.current().owns_card
+    result = complete(card, "tool")
+    with connect_closing() as conn:
+        assert kb.get_task(conn, card.id).status == "done", result
+
+
+def test_manual_worker_discovers_its_own_tools_when_the_tui_is_preferred(card, monkeypatch):
+    from hermes_cli import main
+    monkeypatch.setenv("HERMES_TUI", "1")
+    args = main._light_chat_parser().parse_args(["chat", "--kanban-worker"])
+    assert main._should_background_mcp_startup(args)
+
+
+@pytest.mark.parametrize("flags, named", [
+    (("chat", "--kanban-worker", "-q", "x", "--format", "stream-json"), "--format stream-json"),
+    (("chat", "--kanban-worker", "--safe-mode"), "--safe-mode"),
+    (("chat", "--kanban-worker", "--ignore-user-config"), "--ignore-user-config"),
+    (("chat", "--kanban-worker", "--tui"), "--tui"),
+    (("--tui", "chat", "--kanban-worker"), "--tui"),
+    (("chat", "--kanban-worker", "--native"), "--tui-native"),
+    (("-z", "x", "chat", "--kanban-worker"), "-z/--oneshot"),
+])
+def test_manual_flag_refuses_a_transport_that_cannot_hold_the_card(card, monkeypatch, flags, named):
+    with pytest.raises(SystemExit) as refused:
+        launch_on_a_tty(monkeypatch, *flags)
+    assert isinstance(refused.value.code, str)  # printed to stderr, exit status 1
+    assert f"--kanban-worker cannot be used with {named}" in refused.value.code
+    assert "\n" not in refused.value.code
+    assert dc.KANBAN_OWNER_PID_ENV not in os.environ
+    assert not execution.current().owns_card
+
+
 @pytest.mark.parametrize("stamp", ["placed:42", "invalid", "99999999"])
 def test_manual_flag_does_not_replace_an_inherited_stamp(card, monkeypatch, stamp):
     monkeypatch.setenv(dc.KANBAN_OWNER_PID_ENV, stamp)

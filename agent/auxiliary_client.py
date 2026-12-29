@@ -36,7 +36,7 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
-from agent.auxiliary_chain_entry import own_route_entry, pair_entry_key
+from agent.auxiliary_chain_entry import own_route_entry, pair_entry_key, pair_task_key
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
     fast_catalog_provider)
@@ -6728,7 +6728,7 @@ def _resolve_task_provider_model(
         # vars instead of locking into "custom".
         return cfg_provider, resolved_model, cfg_base_url, None, resolved_api_mode
     if cfg_provider and cfg_provider != "auto":
-        return cfg_provider, resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
+        return cfg_provider, resolved_model, *pair_task_key(task, cfg_provider, resolved_model, cfg_base_url, cfg_api_key), resolved_api_mode
     return "auto", resolved_model, None, None, resolved_api_mode
 
 

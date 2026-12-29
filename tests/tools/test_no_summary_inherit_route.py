@@ -10,6 +10,7 @@ Replaces the source-contract test of t_8e5ac5a5 item b.
 from __future__ import annotations
 
 import ast
+import re
 import subprocess
 from pathlib import Path
 
@@ -19,6 +20,8 @@ REPO = Path(__file__).resolve().parents[2]
 ROUTE = "summary"
 #: Names of the deleted route that must not appear at all (constant, name, attribute or def).
 FORBIDDEN_NAMES = frozenset({"fold_live_parent", "_fold_conversation_history_to_context", "fork_enabled"})
+#: Every finding has the route as a whole string, or one of the names, in the file's text.
+_NAMES_THE_ROUTE = re.compile("|".join((f"[\"']{ROUTE}[\"']", *sorted(FORBIDDEN_NAMES))))
 #: A name/attribute/key text containing one of these marks a route or mode slot.
 _SLOT_WORDS = ("mode", "inherit", "route")
 #: Not runtime: tests, docs and evidence, live-probe harnesses, site, plans, evals, skills.
@@ -48,6 +51,8 @@ def _text(node: ast.AST) -> str:
 
 def route_findings(source: str, filename: str = "<src>") -> list[str]:
     """``file:line: why`` for every use of the deleted route in *source*."""
+    if not _NAMES_THE_ROUTE.search(source):
+        return []  # nothing below can match: skip the parse
     tree = ast.parse(source, filename)
     out: list[str] = []
 
