@@ -143,6 +143,11 @@ class InMemoryTurnFacts:
         self._tables()['turn_facts'][turn_id] = replace(row, stop_cause=cause, restart_id=restart_id)
         return True
 
+    def stop_running(self, *, turns, cause, restart_id=None):
+        found = [open_turn(self._tables(), {'target_session_id': session_id, 'generation': generation})
+                 for session_id, generation in turns]
+        return sum(self.stop(turn_id=turn.turn_id, cause=cause, restart_id=restart_id) for turn in found if turn is not None)
+
     def finish(self, *, turn_id, user_row, reply_row):
         row = self.get(turn_id)
         if row is None or row.ended_at is not None:

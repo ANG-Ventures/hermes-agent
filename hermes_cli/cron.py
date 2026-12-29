@@ -381,18 +381,30 @@ def _job_warnings(job: dict[str, Any]) -> list[str]:
     return lines
 
 
-def cron_tick(lane="all"):
+def cron_tick(lane="all", named_rows_only=False):
     """Run due jobs once and exit (external-scheduler mode: a system crontab calls this).
 
     No gateway runs here by definition, and none is started: agent jobs are skipped with a logged
     reason until the gateway is up (headless surfaces refuse rather than spawn). ``lane``: see
-    ``cron.scheduler_tick.tick``."""
+    ``cron.scheduler_tick.tick``. ``named_rows_only``: this computer's scheduler runs beside the
+    main one and takes only the jobs whose ``runs_on`` names it (cron/runs_on.py). A computer the
+    host registry does not carry cannot be named by any job, so the tick is refused (exit 2)
+    before the store or its locks are touched."""
     from cron.scheduler import CronTickYielded, tick
     from hermes_cli.observability.shared_metrics_process import begin_process
 
+    scope = {}
+    if named_rows_only:
+        from cron.runs_on import HOSTS_REL, registered_host
+
+        if registered_host() is None:
+            print(f"✗ cron tick --named-rows-only refused: this computer is not a host in {HOSTS_REL}; "
+                  "no job was run", file=sys.stderr)
+            return 2
+        scope["named_rows_only"] = True
     begin_process("cron")
     try:
-        tick(verbose=True, lane=lane, headless=True)
+        tick(verbose=True, lane=lane, headless=True, **scope)
     except CronTickYielded as exc:
         # Inert for a one-shot CLI (no boot fingerprint); report cleanly rather than traceback.
         print(color(f"✗ {exc}", Colors.YELLOW))
@@ -1190,7 +1202,8 @@ _JOB_DETAIL_LINES = (
     ("continuity", "  Continuity: on (each run sees the previous run's output)"),
     ("timezone", "  Timezone: {} (schedule runs on this zone's wall clock)"),
     ("workdir", "  Workdir: {}"),
-    ("interpreter", "  Python: {}"))
+    ("interpreter", "  Python: {}"),
+    ("fallback_alert_deliver", "  Fallback alert: {}"))
 
 
 def _print_job_details(job_data: dict[str, Any]) -> None:
@@ -1285,7 +1298,9 @@ def cron_edit(args):
     result = _cron_api(action="update", job_id=args.job_id,
                        schedule=getattr(args, "schedule", None),
                        prompt=getattr(args, "prompt", None), skills=final_skills,
-                       no_agent=getattr(args, "no_agent", None), **_job_api_kwargs(args))
+                       no_agent=getattr(args, "no_agent", None),
+                       fallback_alert_deliver=getattr(args, "fallback_alert_deliver", None),
+                       **_job_api_kwargs(args))
     if not result.get("success"):
         print(color(f"Failed to update job: {result.get('error', 'unknown error')}", Colors.RED))
         return 1
@@ -1490,6 +1505,23 @@ def cron_runtime_export(args) -> int:
     return 0
 
 
+def cron_view(job_id: Optional[str] = None) -> int:
+    """``hermes cron view --json [--job ID]``: the whole store in one read (cron/job_view.py). rc 3, and nothing
+    on stdout, when it cannot be read; a job that does not exist is an empty list."""
+    from hermes_constants import get_hermes_home
+    from cron.job_view import StoreUnavailable, view
+
+    try:
+        found = view(get_hermes_home())
+    except StoreUnavailable as exc:
+        print(f"cron store cannot be read: {exc}", file=sys.stderr)
+        return 3
+    jobs = [job for job in found.jobs if job_id is None or str(job.get("id")) == job_id]
+    # ASCII: a prompt can hold what the caller's stdout encoding cannot.
+    print(json.dumps({"v": 1, "complete": True, "orphan_rows": found.orphan_rows, "jobs": jobs}))
+    return 0
+
+
 def cron_runner(args) -> int:
     """``hermes cron runner [rearm|install|uninstall|lint]`` (cron/script_runner.py,
     hermes_cli/cron_runner_plist.py)."""
@@ -1528,10 +1560,11 @@ def cron_cancel(args) -> int:
 # Late-bound lambdas keep module-level monkeypatching working; list/status/runs return None -> 0.
 _CRON_SUBCOMMANDS = {
     "list": lambda a: cron_list(getattr(a, "all", False), as_json=getattr(a, "json", False)) or 0,
+    "view": lambda a: cron_view(getattr(a, "job", None)),
     "status": lambda a: cron_status() or 0,
     "doctor": lambda a: cron_doctor(),
     "runtime-export": lambda a: cron_runtime_export(a),
-    "tick": lambda a: cron_tick(getattr(a, "lane", "all")),
+    "tick": lambda a: cron_tick(getattr(a, "lane", "all"), getattr(a, "named_rows_only", False)),
     "runner": lambda a: cron_runner(a),
     "runs": lambda a: cron_runs(getattr(a, "job_id", None), getattr(a, "limit", 20)) or 0,
     "incidents": lambda a: cron_incidents(a),

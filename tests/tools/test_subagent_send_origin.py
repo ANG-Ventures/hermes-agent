@@ -190,19 +190,20 @@ def test_send_origin_clear_is_nestable(_clean_env):
 
 # --------------------------------------------------------------------------- #
 # AC4 — instrumentation: warns on unexpected home-fallback, never alters state,
-# silent on cron.
+# silent on cron and in local chats.
 # --------------------------------------------------------------------------- #
-def test_resolver_warns_on_unexpected_home_fallback(_clean_env, caplog):
+@pytest.mark.parametrize("platform, session_key, warns", [
+    ("", "agent:main:discord:group:CHAN:user", True),  # keyed turn that lost its platform -> tripwire
+    ("local", "agent:main:local:dm:local-1b98", False),  # one-shot/CLI/desktop chat: home is the intended target
+])
+def test_resolver_warns_only_on_unexpected_home_fallback(_clean_env, caplog, platform, session_key, warns):
     import logging
-    # session_key resolvable but no messaging origin -> tripwire.
-    st = set_session_vars(session_key="agent:main:discord:group:CHAN:user")
-    # but clear platform so _has_messaging_origin is False
+    st = set_session_vars(platform=platform, session_key=session_key)
     try:
-        # session_key set via set_session_vars also set platform=""; ensure no platform
         with caplog.at_level(logging.WARNING, logger="gateway.outbound.send"):
             state, _c, _t = _resolve_send_target("discord")
         assert state == _SEND_TARGET_NOT_IN_TURN
-        assert any("home-fallback despite session_key" in r.message for r in caplog.records)
+        assert any("home-fallback despite session_key" in r.message for r in caplog.records) is warns
     finally:
         clear_session_vars(st)
 

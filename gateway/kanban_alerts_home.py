@@ -44,18 +44,25 @@ def is_alerts_entry(entry: Any) -> bool:
 
 
 def live_alerts_home(store: Any, home_sid: Optional[str],
-                     read_row: Callable[[str], Optional[dict]]) -> Optional[Any]:
+                     read_row: Callable[[str], Optional[dict]], *, board=None, task_id=None) -> Optional[Any]:
     """The card home's live session-store entry when its chat is #alerts, else None.
 
     Blocking (may read state.db); worker thread only. An unreadable state.db is None: the
     event keeps today's route rather than being held."""
-    if not enabled() or not home_sid:
+    if not enabled() or not (home_sid or task_id):
         return None
     from gateway import kanban_home_route as _hr
     from gateway import kanban_owner_wake as _ow
 
     try:
-        entry = _ow.resolve_owner(store, str(home_sid), read_row)
+        if task_id:
+            from hermes_cli import kanban_wakes
+            card = kanban_wakes.gateway_op("card", board, task_id=task_id)
+            entry = _ow.resolve_owner(store, str(home_sid or ""), read_row,
+                                      conversation_id=(card or {}).get("home_conversation_id"))
+        else:
+            assert home_sid
+            entry = _ow.resolve_owner(store, home_sid, read_row)
     except _hr.SessionLookupError as exc:
         logger.debug("kanban alerts-home: home %s unreadable (%s); today's route", home_sid, exc)
         return None
@@ -68,8 +75,34 @@ def own_session_ids(entry: Any, home_sid: Optional[str]) -> set[str]:
     return {str(home_sid or ""), str(getattr(entry, "session_id", "") or "")} - {""}
 
 
+def redirect_ids(delivery, entry, home_sid, wake_kinds):
+    ids = {ev.id for ev in delivery["events"]
+           if ev.kind in wake_kinds and ev.id not in (delivery.get("auto") or {})}
+    own = own_event_ids(delivery, ids, own_session_ids(entry, home_sid))
+    # Self-echo was judged against the subscriber; only the home's own events stay echoes.
+    for event_id in (ids & set(delivery.get("self_event_ids") or ())) - own:
+        (delivery.get("suppressed") or {}).pop(event_id, None)
+    return ids, own
+
+
+class HomeLeased(RuntimeError):
+    """Another delivery owns the home; no send was attempted."""
+
+
+def own_event_ids(delivery: dict, ids: set, own: set[str]) -> set:
+    """Those of ``ids`` the home session made itself: its own echo, no wake. With the board on another computer
+    (``files_elsewhere``) a close that made children ready is not one: the owner-wake scan, which gives the home
+    its turn for them when the board is here, reads the copy on this computer and never sees that close. When
+    the board's home did not say which closes did (``facts_unread``), none is taken for an echo."""
+    if delivery.get("facts_unread"):
+        return set()
+    ready = set(delivery.get("ready_state") or ()) if delivery.get("files_elsewhere") else set()
+    return {ev.id for ev in delivery["events"] if ev.id in ids and ev.actor_session_id in own} - ready
+
+
 async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str], task_id: str,
-                    title: str, kinds: Any, event_ts: Any, carried_ids: Any = ()) -> None:
+                    title: str, kinds: Any, event_ts: Any, carried_ids: Any = (),
+                    claimed_key=None, events=()) -> None:
     """Enqueue the notifier's wake turn into the #alerts home ``entry``. Raises when the turn was
     not taken, so the notifier rewinds its claim and retries like any wake-only delivery.
 
@@ -77,11 +110,31 @@ async def wake_home(runner: Any, entry: Any, text: str, *, board: Optional[str],
     home's own chat, so the owner-wake does not wake the same session again for them."""
     from gateway import kanban_owner_wake as _ow
 
+    import asyncio
+    from hermes_cli import kanban_wakes, record_switch
+
     kinds = sorted(kinds)
+    recorded = record_switch.mode("owed_wakes") == "on"
+    held = {}
+    if recorded and claimed_key != entry.session_key:
+        events = events or [(i, kinds[0]) for i in carried_ids]
+        if events:
+            held = await asyncio.to_thread(_ow.take_owner, runner, entry, board, task_id, events)
+            if held is None:
+                raise HomeLeased("alerts home wake already leased")
+            if not held:
+                return
     card = {"board": board, "task_id": task_id, "title": title,
             "items": [{"kind": k, "trigger": k, "event_ts": event_ts} for k in kinds]}
     if not await _ow.deliver_turn(runner, entry, text, [card]):
+        if held:
+            await asyncio.to_thread(kanban_wakes.gateway_op, "release", board, refs=list(held.values()))
         raise RuntimeError(f"#alerts home session {getattr(entry, 'session_key', '?')} did not take the wake")
+    if recorded:
+        if held:
+            await asyncio.to_thread(kanban_wakes.gateway_op, "finish", board,
+                                    refs=list(held.values()), state="delivered")
+        return
     origin = entry.origin
     try:
         active = runner._active_profile_name()  # noqa: SLF001

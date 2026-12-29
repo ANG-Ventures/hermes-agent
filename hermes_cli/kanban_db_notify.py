@@ -1,12 +1,15 @@
 """Notification subscriptions consumed by the gateway kanban-notifier: per-(task, platform, chat, thread) rows with delivery metadata, unseen-event cursors and purge of stale done-task subs.
+Also the typed home of a card and the conversation of each subscription (switch ``records.card_homes``; the section at the end).
 
 Split out of ``hermes_cli.kanban_db``; origin-resident helpers are reached
 late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 ``kanban_db.<name>`` keeps working.
 """
 from __future__ import annotations
+import argparse
 import json
 import sqlite3
+import sys
 import threading
 import time
 from contextlib import closing
@@ -19,7 +22,9 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
+    from hermes_cli.conversations import Conversation
     from hermes_cli.kanban_db import Event, Run, Task
+    from hermes_cli.record_switch import Mode
 
 # The three plain modes are the only STORED modes.
 from hermes_cli.kanban_constants import BOOMERANG_REQUEST_MODES, NOTIFY_DELIVERY_MODES as _NOTIFY_DELIVERY_MODES
@@ -446,8 +451,7 @@ def add_notify_sub(
     takeover: bool = False,
     preserve_live_owner: bool = False,
 ) -> str:
-    """Register a gateway source that wants terminal-state notifications
-    for ``task_id``. Idempotent on (task, platform, chat, thread).
+    """Subscribe a chat to a card's terminal-state notifications. Idempotent on (task, platform, chat, thread).
 
     One WAKER per card (t_74bf5296): a wake mode is granted only when no other
     row on the card holds one, or on a takeover (``takeover=True``, the
@@ -613,9 +617,9 @@ def add_notify_sub(
             INSERT OR IGNORE INTO kanban_notify_subs
                 (task_id, platform, chat_id, thread_id, user_id, user_id_alt,
                  chat_type, scope_id, notifier_profile, delivery_mode,
-                 delivery_metadata, created_at, last_event_id)
+                 delivery_metadata, created_at, last_event_id, made)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    COALESCE((SELECT MAX(id) FROM task_events WHERE task_id = ?), 0))
+                    COALESCE((SELECT MAX(id) FROM task_events WHERE task_id = ?), 0), lower(hex(randomblob(8))))
             """,
             (
                 task_id,
@@ -648,7 +652,7 @@ def add_notify_sub(
             conn.execute(
                 """
                 UPDATE kanban_notify_subs
-                   SET notifier_profile = ?
+                   SET notifier_profile = ?, conversation_id = NULL
                  WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
                    AND (notifier_profile IS NULL OR notifier_profile = '')
                 """,
@@ -672,7 +676,7 @@ def add_notify_sub(
             conn.execute(
                 """
                 UPDATE kanban_notify_subs
-                   SET user_id = ?
+                   SET user_id = ?, conversation_id = NULL
                  WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
                    AND (user_id IS NULL OR user_id = '')
                 """,
@@ -693,7 +697,7 @@ def add_notify_sub(
             conn.execute(
                 """
                 UPDATE kanban_notify_subs
-                   SET user_id_alt = ?
+                   SET user_id_alt = ?, conversation_id = NULL
                  WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
                    AND (user_id_alt IS NULL OR user_id_alt = '')
                    AND (user_id IS NULL OR user_id = '' OR user_id = ?)
@@ -711,7 +715,7 @@ def add_notify_sub(
             conn.execute(
                 """
                 UPDATE kanban_notify_subs
-                   SET scope_id = ?
+                   SET scope_id = ?, conversation_id = NULL
                  WHERE task_id = ? AND platform = ? AND chat_id = ? AND thread_id = ?
                    AND (scope_id IS NULL OR scope_id = '')
                 """,
@@ -738,6 +742,7 @@ def add_notify_sub(
                 """,
                 (metadata_json, task_id, platform, chat_id, thread_id or ""),
             )
+    record_home(conn, task_id)
     return outcome
 
 
@@ -932,11 +937,15 @@ def remove_notify_sub(
     platform: str,
     chat_id: str,
     thread_id: Optional[str] = None,
+    made: Optional[str] = None,
 ) -> bool:
+    """``made``: only the row inserted with that ``made`` is removed (``""``: a row older than the column). A caller
+    that decided on a row it read earlier (the notifier, at the end of a batch) names it so: by the time the delete
+    runs, the chat may have left and subscribed again, and that row is another subscription."""
     with _kb.write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM kanban_notify_subs " + _SUB_KEY_WHERE,
-            _sub_key(task_id, platform, chat_id, thread_id),
+            "DELETE FROM kanban_notify_subs " + _SUB_KEY_WHERE + " AND (? IS NULL OR COALESCE(made, '') = ?)",
+            (*_sub_key(task_id, platform, chat_id, thread_id), made, made),
         )
     return cur.rowcount > 0
 
@@ -944,8 +953,9 @@ def remove_notify_sub(
 def retarget_notify_subs(
     conn: sqlite3.Connection, *, platform: str, from_chat_ids: Iterable[str], to_chat_id: str,
 ) -> int:
-    """Re-key subscriptions bound to any of ``from_chat_ids`` onto ``to_chat_id`` (cursor kept), returning
-    how many moved. A row whose new key already exists is dropped: the owner's own subscription wins."""
+    """Re-key subscriptions bound to any of ``from_chat_ids`` onto ``to_chat_id`` (cursor and open claim kept: a batch
+    nobody delivered goes to the new chat), returning how many moved. A row whose new key already exists is dropped:
+    the owner's own subscription wins."""
     ids = sorted({c for c in from_chat_ids if c and c != to_chat_id})
     if not ids:
         return 0
@@ -954,9 +964,13 @@ def retarget_notify_subs(
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             where = f"LOWER(platform) = LOWER(?) AND chat_id IN ({','.join('?' * len(chunk))})"
+            cards = [r[0] for r in conn.execute(
+                f"SELECT DISTINCT task_id FROM kanban_notify_subs WHERE {where}", (platform, *chunk))]
             moved += conn.execute(
-                f"UPDATE OR IGNORE kanban_notify_subs SET chat_id = ? WHERE {where}", (to_chat_id, platform, *chunk),
+                f"UPDATE OR IGNORE kanban_notify_subs SET chat_id = ?, conversation_id = NULL WHERE {where}",
+                (to_chat_id, platform, *chunk),
             ).rowcount
+            record_home(conn, *cards)
             conn.execute(f"DELETE FROM kanban_notify_subs WHERE {where}", (platform, *chunk))
     return moved
 
@@ -1027,19 +1041,22 @@ def unseen_events_for_sub(
     cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
     if cursor is None:
         return 0, []
-    kind_list = list(kinds) if kinds else None
-    q = (
-        "SELECT * FROM task_events WHERE task_id = ? AND id > ? "
-        + ("AND kind IN (" + ",".join("?" * len(kind_list)) + ") " if kind_list else "")
-        + "ORDER BY id ASC"
-    )
-    params: list[Any] = [task_id, cursor]
+    out = _events_between(conn, task_id, cursor, None, kinds)
+    return max([cursor, *(ev.id for ev in out)]), out
+
+
+def _events_between(conn: sqlite3.Connection, task_id: str, after: int, upto: Optional[int],
+                    kinds: Optional[Iterable[str]]) -> list[Event]:
+    """The card's events with ``after < id <= upto`` (``upto`` None: to the end) of ``kinds`` (None: all)."""
+    kind_list = list(kinds) if kinds else []
+    q = "SELECT * FROM task_events WHERE task_id = ? AND id > ? "
+    params: list[Any] = [task_id, after]
+    if upto is not None:
+        q += "AND id <= ? "
+        params.append(upto)
     if kind_list:
-        params.extend(kind_list)
-    rows = conn.execute(q, params).fetchall()
-    out = [_kb.Event.from_row(r) for r in rows]
-    max_id = max([cursor, *(int(r["id"]) for r in rows)])
-    return max_id, out
+        q += "AND kind IN (" + ",".join("?" * len(kind_list)) + ") "
+    return [_kb.Event.from_row(r) for r in conn.execute(q + "ORDER BY id ASC", (*params, *kind_list)).fetchall()]
 
 
 @dataclass(frozen=True)
@@ -1087,6 +1104,50 @@ def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,
     return [rows[-1]["id"] if rows else cursor, events]
 
 
+@dataclass(frozen=True)
+class OpenClaim:
+    """``kanban_notify_subs.open_claim``: the batch a claimant took and has not settled. It is written with the cursor
+    move, and gone with the advance or the rewind that ends the batch, so a claimant killed in between leaves it.
+    Its text is unique (``no`` counts the claimant's claims): whoever holds it can tell its own claim from any other."""
+
+    old_cursor: int
+    new_cursor: int
+    at: int
+    no: int
+    tries: int      # how many gateways have claimed this batch, this one included
+    claimant: str
+
+    def __str__(self) -> str:
+        return f"{self.old_cursor}:{self.new_cursor}:{self.at}:{self.no}:{self.tries}:{self.claimant}"
+
+    @classmethod
+    def parse(cls, raw: Optional[str]) -> Optional[OpenClaim]:
+        try:
+            old, new, at, no, tries, claimant = str(raw or "").split(":", 5)
+            return cls(int(old), int(new), int(at), int(no), int(tries), claimant)
+        except ValueError:
+            return None
+
+
+def _swap_claim(conn: sqlite3.Connection, key: tuple, *, held: Optional[str], claim: Optional[str], cursor: int,
+                at: Optional[int] = None) -> bool:
+    """The one writer of ``open_claim``, always with the cursor: ``held``, the exact claim the caller read or made
+    (None: the row had none), becomes ``claim``. False, one log line and nothing written when the row has another claim
+    by now, is gone, or (``at``) its cursor is somewhere else."""
+    done = conn.execute(
+        "UPDATE kanban_notify_subs SET last_event_id = ?, open_claim = ? " + _SUB_KEY_WHERE
+        + " AND open_claim IS ? AND last_event_id = COALESCE(?, last_event_id)",
+        (int(cursor), claim, *key, held, at)).rowcount > 0
+    if not done:
+        _claim_lost(key, held)
+    return done
+
+
+def _claim_lost(key: tuple, held: Optional[str]) -> None:
+    _kb._log.info("kanban notify: claim %s of %s on %s is not the stored one any more; nothing changed",
+                  held, key[0], key[1])
+
+
 def claim_unseen_events_for_sub(
     conn: sqlite3.Connection,
     *,
@@ -1095,6 +1156,9 @@ def claim_unseen_events_for_sub(
     chat_id: str,
     thread_id: Optional[str] = None,
     kinds: Optional[Iterable[str]] = None,
+    stamp: Optional[str] = None,
+    take_over: Optional[str] = None,
+    wake: Optional[dict] = None,
 ) -> tuple[int, int, list[Event]]:
     """Atomically claim unseen events for one subscription.
 
@@ -1104,27 +1168,139 @@ def claim_unseen_events_for_sub(
     writer lock and only the first claims a given event range. Callers send the
     events, then leave the cursor or call :func:`rewind_notify_cursor` on
     delivery failure.
+
+    ``stamp`` (an :class:`OpenClaim`'s text after its two cursors): the claim :func:`claim_text` is recorded with the
+    cursor move, until the caller advances or rewinds with it. While a row has a claim nothing of it is claimed: a
+    second claim would erase the only record of the first batch. ``take_over`` is the ``open_claim`` the caller read
+    and may take. Its batch is claimed again as it was, without anything newer: ``stamp`` counts the tries of these
+    events. A claim the cursor has left (older code went past it) is cleared, and what is new is claimed.
     """
+    key = _sub_key(task_id, platform, chat_id, thread_id)
     with _kb.write_txn(conn):
-        old_cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
-        if old_cursor is None:
+        row = conn.execute("SELECT last_event_id, open_claim FROM kanban_notify_subs " + _SUB_KEY_WHERE, key).fetchone()
+        if row is None:
             return 0, 0, []
-        new_cursor, events = unseen_events_for_sub(
-            conn, task_id=task_id, platform=platform, chat_id=chat_id,
-            thread_id=thread_id, kinds=kinds,
-        )
-        if not events:
-            return old_cursor, old_cursor, []
-        _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), new_cursor, old_cursor)
-        return old_cursor, new_cursor, events
+        cursor = int(row["last_event_id"])
+        if row["open_claim"] != take_over:
+            _claim_lost(key, take_over)
+            return cursor, cursor, []
+        left = OpenClaim.parse(take_over)
+        if left is not None and left.new_cursor == cursor:
+            old_cursor, new_cursor = left.old_cursor, cursor
+            events = _events_between(conn, task_id, old_cursor, new_cursor, kinds)
+        else:
+            old_cursor, events = cursor, _events_between(conn, task_id, cursor, None, kinds)
+            new_cursor = events[-1].id if events else cursor
+        if wake:
+            from hermes_cli import kanban_wakes as wakes
+
+            # Resolution ran outside the board lock. Never charge a replacement subscription.
+            current = conn.execute("SELECT conversation_id, delivery_mode FROM kanban_notify_subs "
+                                   + _SUB_KEY_WHERE, key).fetchone()
+            if tuple(current) != (wake["original"], wake["delivery_mode"]):
+                return cursor, cursor, []
+            recipient = wake.get("recipient")
+            if recipient:
+                for alias in wake.get("aliases", ()):
+                    # Keep the original receipt and attempt count unless the
+                    # survivor already has this cause. Preserve the id, generation
+                    # and lease so an in-flight holder can still settle its claim.
+                    for old in wakes.open_for(conn, recipient=alias, task_id=task_id):
+                        if old.state == "deferred":
+                            continue
+                        moved = conn.execute("UPDATE OR IGNORE owed_wakes SET recipient=? WHERE id=?",
+                                             (recipient, old.id))
+                        if not moved.rowcount and not (old.state == "claimed" and old.claim_expires > time.time()):
+                            wakes.settle(conn, old.id, expected_gen=old.gen, state="dropped", outcome="merged duplicate")
+                for ev in events:
+                    if ev.kind in wake["kinds"]:
+                        wakes.owe(conn, task_id=task_id, cause_event_id=ev.id, recipient=recipient, trigger=ev.kind)
+                # The cursor may already be past a crashed batch. Replay just its wakes,
+                # never its passive lines, and leave the old cursor unchanged on put-back.
+                if wake["mode"] == "on":
+                    pending = wakes.open_for(conn, task_id=task_id, recipient=recipient)
+                    now = int(time.time())
+                    wake["waiting"] = any(r.state == "claimed" and r.claim_expires > now for r in pending)
+                    due = {r.cause_event_id for r in pending if r.cause_event_id <= old_cursor
+                           and (r.state == "owed" or (r.state == "claimed" and r.claim_expires <= now))}
+                    if due:
+                        recovered = [e for e in _events_between(conn, task_id, min(due) - 1, max(due), wake["kinds"])
+                                     if e.id in due]
+                        wake["replay"] = [e.id for e in recovered]
+                        events = recovered + events
+        claim = claim_text(old_cursor, new_cursor, stamp) if events else None
+        if events or take_over is not None:
+            _swap_claim(conn, key, held=take_over, claim=claim, cursor=new_cursor)
+        return (old_cursor, new_cursor, events) if events else (cursor, cursor, [])
 
 
-def _cas_cursor(conn: sqlite3.Connection, key: tuple, new_cursor: int, expected: int) -> sqlite3.Cursor:
-    """Move ``last_event_id`` only if it still equals ``expected``."""
-    return conn.execute(
-        "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE + " AND last_event_id = ?",
-        (int(new_cursor), *key, int(expected)),
-    )
+def notifier_wakes(conn, *, task_id, platform, chat_id, thread_id, action, refs=None,
+                   recipient=None, event_ids=(), boot_id=None, reason=None):
+    """Board-home operation. A reference is the id and generation this delivery owns."""
+    from hermes_cli import kanban_wakes as wakes
+
+    with _kb.write_txn(conn):
+        if action == "claim":
+            held = {}
+            waiting = False
+            for row in wakes.open_for(conn, recipient=recipient, task_id=task_id):
+                if row.cause_event_id not in event_ids or row.state == "deferred":
+                    continue
+                if wakes.claim(conn, row.id, holder="notifier", boot_id=boot_id,
+                               expected_gen=row.gen, lease_s=300):
+                    held[str(row.cause_event_id)] = [row.id, row.gen + 1, row.attempts + 1]
+                else:
+                    waiting = True
+            return held, waiting
+        if action == "reconcile":
+            # JSON was fsynced before the defer CAS. Complete that exact transition
+            # after a crash; a newer generation belongs to a different delivery.
+            owned = False
+            for wid, gen, _ in refs:
+                row = conn.execute("SELECT state, gen FROM owed_wakes WHERE task_id=? AND id=?",
+                                   (task_id, wid)).fetchone()
+                if row and tuple(row) == ("claimed", gen - 1):
+                    owned |= wakes.defer(conn, wid, expected_gen=gen - 1, not_before=0, reason="pending")
+                elif row and tuple(row) == ("deferred", gen):
+                    owned = True
+            return owned
+        for wid, gen, _ in refs:
+            if action == "deferred":
+                wakes.defer(conn, wid, expected_gen=gen, not_before=0, reason=reason)
+            elif action == "retry":
+                conn.execute("UPDATE owed_wakes SET state='owed', gen=gen+1, holder=NULL, holder_boot_id=NULL, "
+                             "claim_expires=NULL, updated_at=? WHERE id=? AND gen=? AND state='claimed'",
+                             (int(time.time()), wid, gen))
+            else:
+                wakes.settle(conn, wid, expected_gen=gen, state=action, outcome=reason or action)
+
+
+def claim_text(old_cursor: int, new_cursor: int, stamp: Optional[str]) -> Optional[str]:
+    """The ``open_claim`` that ``claim_unseen_events_for_sub`` recorded for ``stamp`` with these cursors."""
+    return f"{old_cursor}:{new_cursor}:{stamp}" if stamp else None
+
+
+def give_up_claim(
+    conn: sqlite3.Connection, *, task_id: str, platform: str, chat_id: str, thread_id: Optional[str] = None,
+    claim: str, kinds: Iterable[str],
+) -> None:
+    """End the batch of ``claim`` as failed: the cursor stays behind it and a comment on the card names its events, in
+    one write. Nothing when the row has another claim by now."""
+    left = OpenClaim.parse(claim)
+    if left is None:
+        return
+    with _kb.write_txn(conn):
+        if not _swap_claim(conn, _sub_key(task_id, platform, chat_id, thread_id), held=claim, claim=None,
+                           cursor=left.new_cursor, at=left.new_cursor):
+            return
+        named = ", ".join(f"{ev.id} ({ev.kind})" for ev in
+                          _events_between(conn, task_id, left.old_cursor, left.new_cursor, kinds))
+        _kb.add_comment(
+            conn, task_id, "kanban-notifier",
+            f"Notification given up: {left.tries} gateway processes ended while they delivered this card's events "
+            f"{named} to {platform}:{chat_id}. "
+            "The line may have posted up to that many times; no wake is owed from here for these events. "
+            "Later events are delivered as usual.")
 
 
 def advance_notify_cursor(
@@ -1135,12 +1311,14 @@ def advance_notify_cursor(
     chat_id: str,
     thread_id: Optional[str] = None,
     new_cursor: int,
-) -> None:
+    claim: Optional[str] = None,
+) -> bool:
+    """End a delivered batch: its ``claim`` goes, the cursor is behind it and never moves back. False when ``claim``
+    (None: no claim) is not what the row has: another gateway took the batch over, or the row moved to another chat."""
     with _kb.write_txn(conn):
-        conn.execute(
-            "UPDATE kanban_notify_subs SET last_event_id = ? " + _SUB_KEY_WHERE,
-            (int(new_cursor), *_sub_key(task_id, platform, chat_id, thread_id)),
-        )
+        cursor = _notify_cursor(conn, task_id, platform, chat_id, thread_id)
+        return _swap_claim(conn, _sub_key(task_id, platform, chat_id, thread_id), held=claim, claim=None,
+                           cursor=max(int(new_cursor), cursor or 0))
 
 
 def record_notify_ping(
@@ -1165,13 +1343,14 @@ def rewind_notify_cursor(
     thread_id: Optional[str] = None,
     claimed_cursor: int,
     old_cursor: int,
+    claim: Optional[str] = None,
 ) -> bool:
     """Undo a claim when delivery fails. The CAS guard only rewinds if no later
-    notifier advanced the row, so retries never clobber newer progress.
+    notifier advanced the row or took over ``claim``, so retries never clobber newer progress.
     """
     with _kb.write_txn(conn):
-        cur = _cas_cursor(conn, _sub_key(task_id, platform, chat_id, thread_id), old_cursor, claimed_cursor)
-    return cur.rowcount > 0
+        return _swap_claim(conn, _sub_key(task_id, platform, chat_id, thread_id), held=claim, claim=None,
+                           cursor=old_cursor, at=claimed_cursor)
 
 def rehome_card(
     conn: sqlite3.Connection, task_id: str, sid: str, row: Optional[Mapping[str, Any]],
@@ -1229,7 +1408,342 @@ def rehome_card(
     return True
 
 
+# --- the home of a card (ontology D3, slice D3-09; switch ``records.card_homes``) -----------------------------------
+# ``tasks.session_id`` names the session that owned the card last, and a session ends at the next ``/new``. The home
+# columns name the chat. A write of ``session_id`` empties them in its own transaction, whatever the switch says, and
+# the conversations of the card's subscriptions with them (:func:`home_changed`), so none describes an earlier home. A
+# write that fills in who a subscription names empties its conversation too, for the same reason.
+# :func:`record_home` fills them after the commit: no other writer waits for the conversation store, and a store that
+# cannot be read costs the card nothing but the columns. A home that is recorded stays: a session that another chat
+# resumes later does not take its cards along, and a child that inherits the session inherits the recorded chat.
+#
+# ``home_kind`` NULL: not recorded (the switch was off, or a store could not be read). ``conversation`` with no id:
+# the stores were read, and the session belongs to no conversation they know. ``backfill-homes`` fills in both.
+
+HOMES = "card_homes"
+HOME_NOT_RECORDED = "home_kind = NULL, home_conversation_id = NULL, home_actor_id = NULL"
+_NEW_CONVERSATION = "(a new one)"   # in a dry run only
+
+
+@dataclass(frozen=True)
+class CardHome:
+    kind: str    # conversation | operator | none; "" = not recorded
+    conversation_id: Optional[str] = None
+    actor_id: Optional[str] = None
+
+
+def homes_mode() -> Mode:
+    from hermes_cli import record_switch
+
+    return record_switch.mode(HOMES)
+
+
+def creator_columns() -> dict[str, Optional[str]]:
+    """Who is creating a card: the session its ``created`` event names, and ``minted_by.class``. Never changed later."""
+    if homes_mode() == "off":
+        return {}
+    return {"creator_session_id": _kb._event_actor()[1], "creator_class": _kb.classify_create_origin()}
+
+
+def inherited_home(conn: sqlite3.Connection, card_id: Optional[str]) -> dict[str, Optional[str]]:
+    """The home columns of a new card that takes its session from *card_id*: the chat recorded there. Its session may
+    run in another chat by now. Empty when no chat is recorded there: then the session decides."""
+    if not card_id or homes_mode() == "off":
+        return {}
+    row = conn.execute("SELECT home_conversation_id FROM tasks WHERE id = ? AND home_kind = 'conversation'",
+                       (card_id,)).fetchone()
+    return {"home_kind": "conversation", "home_conversation_id": row[0]} if row and row[0] else {}
+
+
+class SessionsUnreadable(RuntimeError):
+    """A profile's sessions could not be read. Never evidence that a session does not exist."""
+
+
+def _session_row(session_id: str) -> tuple[str, Optional[dict]]:
+    """``(profile, state.db row)`` of a session, from the first profile that has it. Raises ``SessionsUnreadable`` when
+    none has it and one could not be asked."""
+    from persistence_assembly import open_persistence_reader
+    from hermes_cli.profiles import get_profile_dir, list_profile_names
+
+    broken: list[str] = []
+    for name in list_profile_names():
+        home = Path(get_profile_dir(name))
+        if not (home / "state.db").is_file():
+            continue
+        try:
+            with open_persistence_reader(home, record_init_error=False) as store:
+                record = store.sessions.get(session_id)
+        except Exception as exc:  # health: allow BLE001 -- one profile's broken store must not hide the others; logged
+            _kb._log.warning("kanban records: %s: the sessions of profile %s are unreadable (%s)", HOMES, name, exc)
+            broken.append(name)
+            continue
+        if record is not None:
+            return name, record.as_session_row()
+    if broken:
+        raise SessionsUnreadable(f"session {session_id} may be in a profile that cannot be read: {', '.join(broken)}")
+    return "", None
+
+
+def _conversation_of(session_id: str, *, create: bool) -> Optional[str]:
+    """The conversation of a session. One that the gateway has not listed (it ended before the store existed, or its
+    ``/new`` was a moment ago) is found by its chat's key. A CLI or TUI session has no chat: it gets a conversation
+    here (``create``), unless ``records.conversations`` is off. Raises ``ConversationStoreUnavailable`` and
+    ``SessionsUnreadable``."""
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from gateway.session_policy import SURFACES
+    from session_keys import profile_from_session_key
+    from hermes_cli import conversations, record_switch
+
+    lost: Optional[Exception] = None
+    try:
+        if found := conversations.of_session(session_id):
+            return found
+    except conversations.ConversationConflict as exc:   # two chats have run it: its row names the one that has it now
+        _kb._log.info("kanban records: %s: %s", HOMES, exc)
+    except conversations.ConversationStoreUnavailable as exc:
+        if conversations.conversations_db_path().exists():
+            raise
+        lost = exc   # no store yet: only a CLI or TUI session may start one
+    profile, row = _session_row(session_id)
+    key = (row or {}).get("session_key")
+    if key and lost is None:
+        # A profile with a gateway of its own writes ``agent:main:`` keys too: only another name says whose key it is.
+        named = profile_from_session_key(key)
+        if found := conversations.of_key(key, profile=named if named and named != "default" else profile):
+            return found
+    if row and row["source"] in {*SURFACES, "local", "desktop"} and record_switch.mode("conversations") != "off":
+        return conversations.upsert(SessionSource(platform=Platform.LOCAL, chat_id="cli", chat_type="dm"),
+                                    profile=profile, session_key=None, session_id=session_id
+                                    ) if create else _NEW_CONVERSATION
+    if lost is not None:
+        raise lost
+    return None
+
+
+def home_of(session_id: Optional[str], *, create: bool = True) -> CardHome:
+    """The home that a ``tasks.session_id`` stands for. Raises as :func:`_conversation_of` does."""
+    sid = str(session_id or "").strip()
+    if not sid or _kb.is_unhomed(sid):
+        return CardHome("none")
+    if _kb.is_operator_home(sid):
+        return CardHome("operator", actor_id=sid.removeprefix(_kb.OPERATOR_HOME_PREFIX))
+    return CardHome("conversation", _conversation_of(sid, create=create))
+
+
+def _sub_conversation(sub: Mapping[str, Any], chats: Iterable[Conversation], home_id: Optional[str]) -> Optional[str]:
+    """The one conversation at a subscription's address, else None: #logs is a chat that nobody talks in. Where each
+    member of a chat has a conversation of their own, the card's home decides, else the row's user: a wake goes to that
+    member's own conversation, not to one that the chat shares."""
+    platform = str(sub["platform"]).lower()
+    chat, thread = str(sub["chat_id"]), str(sub["thread_id"] or "")
+    if platform == "discord" or thread == chat:   # a Discord thread is a chat, as in conversations._describe
+        chat, thread = thread or chat, ""
+    users = {str(u) for u in (sub["user_id"], sub["user_id_alt"]) if u}
+    profile, scope = sub["notifier_profile"], sub["scope_id"]
+    found = [c for c in chats
+             if (c.platform, c.chat_id, c.thread_id) == (platform, chat, thread)
+             and (not profile or c.profile == profile)
+             and (not scope or not c.scope_id or c.scope_id == scope)
+             and (not users or not c.participant_id or users & {c.participant_id, c.participant_alt_id})]
+    if any(c.conversation_id == home_id for c in found):
+        return home_id
+    found = [c for c in found if users & {c.participant_id, c.participant_alt_id}] or found
+    return found[0].conversation_id if len(found) == 1 else None
+
+
+def home_changed(conn: sqlite3.Connection, task_id: str) -> None:
+    """In the transaction that wrote ``session_id`` and emptied the home. The home decides which conversation of a chat
+    a subscription means (:func:`_sub_conversation`), so those are told again as well."""
+    conn.execute("UPDATE kanban_notify_subs SET conversation_id = NULL WHERE task_id = ? AND conversation_id IS NOT NULL",
+                 (task_id,))
+    record_home(conn, task_id)
+
+
+def record_home(conn: sqlite3.Connection, *task_ids: str) -> None:
+    """Once the caller's transaction commits (now, when none is open), record the home of these cards and the
+    conversations of their subscriptions. Never fails the caller."""
+    if not task_ids or homes_mode() == "off":
+        return
+
+    def fill() -> None:
+        try:
+            homes = HomeFiller(conn)
+            for task_id in task_ids:
+                homes.fill(task_id)
+        except Exception as exc:  # health: allow BLE001 -- the card is committed: too late to fail it; logged
+            _kb._log.warning("kanban records: %s of %s not recorded (%s: %s)", HOMES, ", ".join(task_ids[:5]),
+                             type(exc).__name__, exc)
+    _kbc.on_commit(conn, fill)
+
+
+class HomeFiller:
+    """Fills the empty home columns of cards, and the conversations of their subscriptions."""
+
+    def __init__(self, conn: sqlite3.Connection, *, apply: bool = True) -> None:
+        self._conn, self._apply = conn, apply
+        self._homes: dict[Optional[str], CardHome] = {}
+        self._chats: Optional[list[Conversation]] = None
+
+    def _home(self, session_id: Optional[str]) -> CardHome:
+        if session_id not in self._homes:
+            self._homes[session_id] = home_of(session_id, create=self._apply)
+        return self._homes[session_id]
+
+    def fill(self, task_id: str) -> tuple[CardHome, CardHome, list[tuple[dict, Optional[str]]]]:
+        """``(the home that was recorded, the home now, [(subscription, its new conversation)])``: the subscriptions
+        whose conversation changes, and with None those that have none. Raises when a store cannot be read."""
+        from hermes_cli.conversations import ConversationStoreUnavailable
+
+        row = self._conn.execute("SELECT session_id, home_kind, home_conversation_id, home_actor_id FROM tasks "
+                                 "WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            return CardHome(""), CardHome(""), []
+        have = home = CardHome(row[1] or "", row[2], row[3])
+        if have in (CardHome(""), CardHome("conversation")):
+            home = self._home(row[0])
+        found: list[tuple[dict, Optional[str]]] = []
+        lost: Optional[Exception] = None
+        try:
+            for sub in list_notify_subs(self._conn, task_id):
+                known = sub["conversation_id"]
+                cid = self._chat_of(sub, home) or known   # what was known once is worth more than nothing
+                if not cid or cid != known:
+                    found.append((sub, cid))
+        except (ConversationStoreUnavailable, SessionsUnreadable) as exc:   # an operator's card has a home all the same
+            lost = exc
+        if self._apply and (home != have or any(cid for _, cid in found)):
+            self._write(task_id, row[0], home if home != have else None, found)
+        if lost is not None:
+            raise lost
+        return have, home, found
+
+    def _write(self, task_id: str, session_id: Optional[str], home: Optional[CardHome],
+               found: list[tuple[dict, Optional[str]]]) -> None:
+        with _kbc.write_txn(self._conn):
+            if self._conn.execute("SELECT 1 FROM tasks WHERE id = ? AND session_id IS ?",
+                                  (task_id, session_id)).fetchone() is None:
+                return   # another process re-homed the card meanwhile: it records its own
+            if home is not None:
+                self._conn.execute("UPDATE tasks SET home_kind = ?, home_conversation_id = ?, home_actor_id = ? "
+                                   "WHERE id = ?", (home.kind, home.conversation_id, home.actor_id, task_id))
+            self._conn.executemany(
+                "UPDATE kanban_notify_subs SET conversation_id = ? " + _SUB_KEY_WHERE,
+                [(cid, *_sub_key(task_id, sub["platform"], sub["chat_id"], sub["thread_id"]))
+                 for sub, cid in found if cid])
+
+    def _chat_of(self, sub: dict, home: CardHome) -> Optional[str]:
+        from hermes_cli import conversations
+
+        if str(sub["platform"]).lower() == "tui":   # its chat_id is the session itself
+            return sub["conversation_id"] or self._home(sub["chat_id"]).conversation_id
+        if self._chats is None:
+            self._chats = conversations.live()
+        return _sub_conversation(sub, self._chats, home.conversation_id)
+
+
+def owner_profile(session_id: str) -> str:
+    """The profile that owns a session, "" when none does: from its conversation in ``on``, else (and for a session in
+    no conversation) by a look into every profile's store. ``shadow`` compares the two."""
+    from hermes_cli import conversations
+
+    mode, known = homes_mode(), ""
+    if mode != "off":
+        try:
+            found = conversations.of_session(session_id)
+            chat = conversations.get(found) if found else None
+            known = chat.profile if chat else ""
+        except (conversations.ConversationStoreUnavailable, conversations.ConversationConflict) as exc:
+            _kb._log.info("kanban records: %s: no owner of session %s from its conversation (%s)", HOMES, session_id, exc)
+    if mode == "on" and known:
+        return known
+    old = _kb.session_owner_profile(session_id) or ""
+    if known and known != old:
+        _kb._log.warning("record_mismatch name=%s key=%s field=notifier_profile old=%r new=%r", HOMES, session_id,
+                         old, known)
+    return old
+
+
+def _fill_creator(conn: sqlite3.Connection, task_id: str, *, apply: bool) -> bool:
+    """Take the creator of a card from before the switch from its ``created`` event. True: there was one to write."""
+    row = conn.execute(
+        "SELECT e.actor_session_id, e.payload FROM tasks t JOIN task_events e ON e.task_id = t.id AND e.kind = 'created' "
+        "WHERE t.id = ? AND t.creator_session_id IS NULL AND t.creator_class IS NULL ORDER BY e.id LIMIT 1",
+        (task_id,)).fetchone()
+    try:
+        minted = (json.loads(row[1] or "{}").get("minted_by") or {}).get("class") if row else None
+    except (ValueError, AttributeError):
+        minted = None
+    if row is None or not (row[0] or minted):
+        return False
+    if apply:
+        with _kbc.write_txn(conn):
+            conn.execute("UPDATE tasks SET creator_session_id = ?, creator_class = ? WHERE id = ?",
+                         (row[0], minted, task_id))
+    return True
+
+
+def backfill_homes(conn: sqlite3.Connection, *, apply: bool) -> tuple[dict[str, int], list[str]]:
+    """Home, creator and conversations of the open cards: counts, and a line for each one that could not be resolved.
+    Safe to repeat. Raises ``ConversationStoreUnavailable``."""
+    homes = HomeFiller(conn, apply=apply)
+    counts = dict.fromkeys(("cards", "homes", "conversation", "operator", "none", "no_conversation", "unreadable",
+                            "creators", "subs", "subs_without", "wakes_without"), 0)
+    lines: list[str] = []
+    for task_id, session_id in conn.execute(
+            "SELECT id, session_id FROM tasks WHERE status NOT IN ('done', 'archived') ORDER BY id").fetchall():
+        counts["cards"] += 1
+        counts["creators"] += _fill_creator(conn, task_id, apply=apply)
+        try:
+            had, home, subs = homes.fill(task_id)
+        except SessionsUnreadable as exc:
+            counts["unreadable"] += 1
+            lines.append(f"not recorded: {task_id} {exc}")
+            continue
+        if home != had:
+            counts["homes"] += 1
+            counts[home.kind] += 1
+        if home == CardHome("conversation"):
+            counts["no_conversation"] += 1
+            lines.append(f"no conversation: {task_id} session={session_id}")
+        for sub, found in subs:
+            wakes = (sub["delivery_mode"] or "notify") in NOTIFY_WAKE_MODES
+            counts["subs" if found else "subs_without"] += 1
+            if wakes and not found:
+                counts["wakes_without"] += 1
+                lines.append(f"wakes without a conversation: {task_id} {sub['platform']}:{sub['chat_id']}")
+    return counts, lines
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    from hermes_cli.conversations import ConversationStoreUnavailable
+
+    p = argparse.ArgumentParser(prog="python -m hermes_cli.kanban_db_notify")
+    p.add_argument("verb", choices=("backfill-homes",))
+    p.add_argument("--board", default=None)
+    p.add_argument("--apply", action="store_true", help="write the columns (without it: count and list)")
+    args = p.parse_args(argv)
+    if args.apply and homes_mode() == "off":
+        print(f"records.{HOMES} is off: set it to 'shadow' first, or what happens after the backfill is not recorded",
+              file=sys.stderr)
+        return 2
+    try:
+        with closing(_kbc.connect(board=args.board, readonly=not args.apply)) as conn:
+            counts, lines = backfill_homes(conn, apply=args.apply)
+    except ConversationStoreUnavailable as exc:
+        print(f"the conversation store cannot be read, so no home can be told: {exc}\n"
+              "set records.conversations to 'shadow' and let the gateway write it first", file=sys.stderr)
+        return 1
+    print(*lines, ("" if args.apply else "dry run: ") + " ".join(f"{k}={v}" for k, v in counts.items()), sep="\n")
+    return 1 if counts["unreadable"] else 0
+
+
 # Late-bound origin namespace (see module docstring); imported LAST so this
 # module is fully populated before ``kanban_db`` imports from it.
 from hermes_cli import kanban_db as _kb
 from hermes_cli import kanban_db_connect as _kbc
+
+if __name__ == "__main__":
+    from hermes_cli import kanban_db_notify   # the copy that kanban_db imported
+
+    sys.exit(kanban_db_notify.main())

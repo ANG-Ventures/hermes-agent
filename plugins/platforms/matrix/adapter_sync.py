@@ -38,8 +38,11 @@ class MatrixIntakeMixin:
     is_connected: bool
     _sync_read_at: Optional[float] = None  # when the last answered /sync was asked for (monotonic)
 
-    def note_sync(self: Any, sync_data: dict[str, Any]) -> None:
-        """Every event of one /sync answer as the homeserver sent it: encrypted ones name their sender too."""
+    def note_sync(self: Any, sync_data: dict[str, Any], snapshot: bool = False) -> None:
+        """Every event of one /sync answer as the homeserver sent it: encrypted ones name their sender too.
+        A ``snapshot`` also repeats old events. In one, a person was there when the homeserver dated the event, and an
+        event without a date (a pending invite) tells nothing. Otherwise what comes is new, whatever its date."""
+        now = time.time()
         for membership in (sync_data.get("rooms") or {}).values():
             for room in membership.values():
                 if (room.get("timeline") or {}).get("limited"):
@@ -47,11 +50,15 @@ class MatrixIntakeMixin:
                 for part in ("state", "timeline", "invite_state", "knock_state", "ephemeral"):
                     for event in (room.get(part) or {}).get("events") or []:
                         content = event.get("content") or {}
-                        people = [event.get("sender"), *(content.get("user_ids") or [])]  # user_ids: typing now
+                        people = [(event.get("sender"), event.get("origin_server_ts"))]
+                        people += [(user, now * 1000) for user in content.get("user_ids") or []]  # typing now
                         if event.get("type") == "m.receipt":
-                            people += [user for kinds in content.values() for users in kinds.values() for user in users]
-                        for person in filter(None, people):
-                            self.note_inbound(person, str(event.get("type")))
+                            people += [(user, receipt.get("ts")) for kinds in content.values()
+                                       for users in kinds.values() for user, receipt in users.items()]
+                        for person, sent_ms in people:
+                            if person and (sent_ms is not None or not snapshot):
+                                idle = max(0.0, now - sent_ms / 1000) if snapshot else 0.0
+                                self.note_inbound(person, str(event.get("type")), idle)
 
     @property
     def intake_age(self) -> Optional[float]:

@@ -219,7 +219,10 @@ records:
   prs: "off"             # which pull requests belong to a card
   reviews: "off"         # review turns, and the verdicts on pull requests
   run_workers: "off"     # each worker process of a run, with its exit code
+  workspaces: "off"      # which machine holds a card's working directory
   conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
+  card_homes: "off"      # the chat a card belongs to, who created it, and the chat of each subscription
+  owed_wakes: "off"      # which card events still need to wake a chat
 ```
 
 | Value | Effect |
@@ -230,7 +233,13 @@ records:
 
 Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A change takes effect without a restart. With `records.prs` in `shadow` or `on`, `hermes kanban records pr-link <card> <owner/repo#N> --role implements` corrects which card has a pull request.
 
+`records.workspaces` starts empty. After you set it to `shadow`, run `python -m hermes_cli.kanban_workspaces backfill --apply` once to write the rows of the open cards, and again after any time in `off`. `python -m hermes_cli.kanban_workspaces compare` lists the cards for which the rows and the old source disagree.
+
 For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.
+
+`records.card_homes` needs `records.conversations`: without it the chat of a card stays empty. A card whose chat cannot be read is still saved, in `on` too. After you set it to `shadow`, run `python -m hermes_cli.kanban_db_notify backfill-homes` to see what it would write for the open cards of a board (`--board <slug>` for another than the default), then the same with `--apply`. Run it again after any time in `off`.
+
+`records.owed_wakes` controls how the notifier tracks wakes for subscriptions with a conversation ID. With `"off"` (default), the notifier uses the existing delivery path. With `"shadow"`, it also writes wake rows and logs mismatches without changing delivery. With `"on"`, it uses the rows to wake the stored chat and retry unfinished wakes after a restart.
 
 `records.turn_facts` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps one row for each turn that runs through the durable queue, in that profile's `state.db`: who caused the turn, its question and reply, when it started and ended, and the id its agent ran under. Chats that use the in-process queue (`gateway.chat_queue_in_process: true`, the default) write no rows yet:
 
@@ -240,6 +249,15 @@ records:
 ```
 
 `"shadow"` writes these rows and changes nothing else. `"on"` also stores who wrote each queued message, and that changes the queue: a person's message runs before waiting automation, and a session holds at most 8 waiting automation messages. A row that fails to write never stops a message or a reply.
+
+`records.cron_occurrences` is per profile too. It keeps one row for each run a cron job owes, in that profile's `cron/runtime_state.db`: when it was due, why, and whether it is waiting, claimed, done or missed:
+
+```yaml
+records:
+  cron_occurrences: "off"
+```
+
+`"shadow"` writes these rows next to the job's own fields and logs `record_mismatch name=cron_occurrences` once for each job and field where the two disagree. The job's fields still decide what runs and when, and a row that fails to write is logged and never stops, delays or repeats a run. `"on"` does the same as `"shadow"` for now. A change takes effect without a restart.
 
 `records.executions` is separate: each profile's own `config.yaml` sets it. It chooses how Hermes decides whether the running code is a card's worker or something that worker started:
 
@@ -1317,7 +1335,7 @@ The value is the **first rung** of an escalating ladder, not a fixed interval: c
 
 `protect_first_n` controls how many **non-system** head messages are pinned across every compaction. Default `3` — the opening user/assistant exchange survives every summarizer pass so the original goal stays visible. On long-running rolling-compaction sessions where the opening turn is no longer relevant, set `protect_first_n: 0` to pin nothing but the system prompt + summary + tail. The system prompt itself is always preserved regardless of this setting.
 
-`in_place` (default `true`) controls what happens to the session identity when compaction fires. When `true`, compaction rewrites the message list and rebuilds the system prompt **without rotating the session id** — the conversation keeps one durable id for its whole life (no `parent_session_id` chain, no `name #2` / `#3` renumbering in session lists). Compaction is non-destructive: the live context is compacted, but the pre-compaction turns are soft-archived under the same id (marked inactive/compacted) — still searchable via `session_search` and recoverable, not deleted. Hooks see the mode via the `in_place` field on the `session:compress` event. Set `in_place: false` to restore the legacy behavior where each compaction rotates to a new session id linked to the old one.
+`in_place` (default `true`) keeps the session identity when compaction fires: compaction rewrites the message list and rebuilds the system prompt **without rotating the session id** — the conversation keeps one durable id for its whole life (no `parent_session_id` chain, no `name #2` / `#3` renumbering in session lists). Compaction is non-destructive: the live context is compacted, but the pre-compaction turns are soft-archived under the same id (marked inactive/compacted) — still searchable via `session_search` and recoverable, not deleted. Hooks see the mode via the `in_place` field on the `session:compress` event. `in_place: false` is refused on this fork: a compaction that starts a new session id would leave cards, wakes and background processes holding a dead one. Hermes logs one error per profile and process and compacts in place.
 
 `threshold_tokens` sets an optional **absolute token cap** for the compression trigger. When set, compression fires at the lower of the ratio-based `threshold` and this absolute count, so compaction never fires later than that token count regardless of which model is active. Use it when you want a fixed cost ceiling per call, for example `threshold_tokens: 256000` to compact a 1M-window model at 256K instead of 500K. The cap is clamped to the model's context length, so a value above the window is a no-op. Default `null` (disabled — ratio-based threshold only). The cap survives model switches and fallback activations.
 

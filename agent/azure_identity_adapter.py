@@ -340,7 +340,7 @@ def build_bearer_http_client(
         else:
             request.headers["Authorization"] = f"Bearer {token}"
 
-    return httpx.Client(event_hooks={"request": [_inject_auth]}, **httpx_kwargs)
+    return httpx.Client(event_hooks={"request": [_inject_auth]}, **httpx_kwargs)  # lane-door: ok -- the Anthropic adapter pins a lane's
 
 
 __all__ = [

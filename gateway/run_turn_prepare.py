@@ -209,7 +209,7 @@ def _session_override_uses_managed_oauth(override: Optional[dict]) -> bool:
 def is_managed_pick(pick: Optional[dict]) -> bool:
     """:func:`_session_override_uses_managed_oauth`, also for a persisted identity: that has no ``base_url`` and
     is re-resolved on its provider's own host, so the provider decides."""
-    if not pick or pick.get("base_url") or pick.get("owns_credentials"):
+    if not pick or pick.get("base_url") or pick.get("owns_credentials") or pick.get("alias"):
         return _session_override_uses_managed_oauth(pick)
     provider = str(pick.get("provider") or "").strip().lower()
     row = _oauth_registry_row(provider)
@@ -308,6 +308,12 @@ def _resolve_channel_runtime(runner, source, model, runtime_kwargs, keep_model=F
     return model, runtime_kwargs
 
 
+def _pin_route_identity(runner, o: dict) -> tuple:
+    return o.get("alias") or "", runner._configured_route_identity({"model": {
+        "default": o.get("model"), "provider": o.get("provider"), "api_mode": o.get("api_mode"),
+    }})
+
+
 def _session_tier(runner, source, session_key, route_lookup) -> tuple:
     """``(session key whose /model this turn reads, its persisted lookup when read)``; no key in a pinned
     channel. A stored pick is kept there and never read, and one already in memory is dropped so nothing later
@@ -323,6 +329,56 @@ def _session_tier(runner, source, session_key, route_lookup) -> tuple:
         return skey, route_lookup
     runner._session_model_overrides.pop(skey, None)
     return None, None
+
+
+def _unavailable_reason(identity: dict) -> str:
+    if alias := identity.get("alias"):
+        return (f"its model alias `{alias}` no longer resolves to it. The preference was preserved; "
+                "restore the alias and its key, pick a model again or use `/model reset`.")
+    return ("its credentials could not be resolved. The preference was "
+            "preserved; restore that provider's credentials or use `/model reset`.")
+
+
+def resolve_chat_model_route(runner, skey: str, lookup=None) -> Optional[dict]:
+    """The route of *skey*'s ``/model`` choice with its credentials, None without one or after a clear: what
+    memory holds (a one-turn model, or a pick its pin cannot rebuild), else the pin resolved now and kept
+    nowhere. While a one-turn model is pending, the lookup answers that model. Raises
+    ``SessionRouteUnavailableError`` when there is a choice that cannot be read, validated or run: a chat
+    turn and an API request that names the chat both stop there, and neither runs another route."""
+    from gateway.run import SessionRouteUnavailableError
+    if lookup is None:
+        lookup = runner._persisted_session_route_identity(skey)
+    if lookup.state == "unavailable":
+        raise SessionRouteUnavailableError(
+            "The persisted session model preference could not be read or "
+            "validated. No provider request was made; repair the session "
+            "store or use `/model reset`."
+        )
+    identity = lookup.identity
+    runner._rehydrate_session_model_override(skey)
+    state = runner._peek_session_state(skey)
+    override = state.conversation.model_override if state else None
+    if override and identity and _pin_route_identity(runner, override) != _pin_route_identity(runner, identity):
+        # Reconciliation, not a preference clear (P3b/RC-2): the pin is the choice, and it names
+        # something else now.
+        runner._session_model_overrides.pop(skey, None)
+        override = None
+    if override and override.get("alias"):
+        identity = identity or override  # not pinned (the store refused it): it stops the turn just the same
+    if identity:
+        override = runner._resolve_model_choice(identity, override)
+    unavailable = getattr(runner, "_session_model_override_unavailable", None)
+    if unavailable is None:
+        unavailable = runner._session_model_override_unavailable = set()
+    if identity and (not override or not override.get("api_key")):
+        unavailable.add(skey)
+        provider = str(identity.get("provider") or "<unknown>")
+        preferred_model = str(identity.get("model") or "<unset>")
+        raise SessionRouteUnavailableError(
+            f"Session model preference `{provider}/{preferred_model}` is currently unavailable because "
+            + _unavailable_reason(identity))
+    unavailable.discard(skey)
+    return override
 
 
 def _resolve_default_route(runner, source, override, model) -> tuple:
@@ -380,8 +436,8 @@ class GatewayTurnPrepareMixin:
         The persisted route identity is durability truth: an UNAVAILABLE lookup fails closed before
         any provider work, a VALID identity whose credentials cannot be re-resolved raises
         ``SessionRouteUnavailableError`` (the preference is preserved, the turn does not silently
-        fall back to the default provider), and a cached override that diverges from the persisted
-        identity is discarded so rehydration rebuilds it from the entry."""
+        fall back to the default provider), and an override in memory that diverges from the persisted
+        identity is discarded."""
         from gateway.run import (
             SessionRouteUnavailableError, _credential_pool_for_provider, _resolve_gateway_model,
         )
@@ -413,49 +469,8 @@ class GatewayTurnPrepareMixin:
             return model, runtime_kwargs
         skey, persisted_route_lookup = _session_tier(self, source, session_key, persisted_route_lookup)
 
-        persisted_identity = None
-        route_lookup = None
-        if skey:
-            route_lookup = (
-                persisted_route_lookup if persisted_route_lookup is not None
-                else self._persisted_session_route_identity(skey)
-            )
-            if route_lookup.state == "unavailable":
-                raise SessionRouteUnavailableError(
-                    "The persisted session model preference could not be read or "
-                    "validated. No provider request was made; repair the session "
-                    "store or use `/model reset`."
-                )
-            persisted_identity = route_lookup.identity
-            cached_override = self._session_model_overrides.get(skey)
-            if persisted_identity and cached_override:
-                def _identity(o):
-                    return self._configured_route_identity({"model": {
-                        "default": o.get("model"), "provider": o.get("provider"), "api_mode": o.get("api_mode"),
-                    }})
-                if _identity(cached_override) != _identity(persisted_identity):
-                    # Cache reconciliation, not a preference clear (P3b/RC-2): the persisted identity
-                    # stays authoritative and is rehydrated below without a user-action stamp.
-                    self._session_model_overrides.pop(skey, None)
-
+        override = resolve_chat_model_route(self, skey, persisted_route_lookup) if skey else None
         model = _resolve_gateway_model(user_config)
-        if skey:
-            self._rehydrate_session_model_override(skey, persisted_route_lookup=route_lookup)
-        _override_state = self._peek_session_state(skey) if skey else None
-        override = _override_state.conversation.model_override if _override_state else None
-        if persisted_identity and (not override or not override.get("api_key")):
-            unavailable = getattr(self, "_session_model_override_unavailable", None)
-            if unavailable is None:
-                unavailable = self._session_model_override_unavailable = set()
-            unavailable.add(skey)
-            provider = str(persisted_identity.get("provider") or "<unknown>")
-            preferred_model = str(persisted_identity.get("model") or "<unset>")
-            raise SessionRouteUnavailableError(
-                "Session model preference "
-                f"`{provider}/{preferred_model}` is currently unavailable because "
-                "its credentials could not be resolved. The preference was "
-                "preserved; restore that provider's credentials or use `/model reset`."
-            )
         managed_oauth = _session_override_uses_managed_oauth(override)
         if override:
             override_model = override.get("model", model)
@@ -533,7 +548,7 @@ class GatewayTurnPrepareMixin:
                 unavailable_override["provider"], unavailable_override.get("model"), runtime_kwargs.get("provider"), model)
         model, runtime_kwargs, replaced = _apply_channel_route(self, source, ch, model, runtime_kwargs, fell_back)
         if override and skey and not (fell_back and not replaced):
-            model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs)
+            model, runtime_kwargs = self._apply_session_model_override(skey, model, runtime_kwargs, override)
         if replaced:
             pre_agent_rung = False  # the channel's own provider: its request_overrides are its own
         elif pre_agent_rung and (model != runtime_model or (override and skey and not fell_back)):
@@ -816,7 +831,9 @@ class GatewayTurnPrepareMixin:
             )
         if route_lookup.state == "valid":
             try:
-                self._resolve_session_agent_runtime(
+                # Off the loop: it resolves the choice's credentials on every turn.
+                await asyncio.to_thread(
+                    self._resolve_session_agent_runtime,
                     source=source, session_key=session_key, user_config=_load_gateway_config(),
                     persisted_route_lookup=route_lookup,
                 )

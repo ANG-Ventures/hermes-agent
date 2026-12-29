@@ -67,8 +67,8 @@ def relay_header_mutations() -> list[Mutation]:
             "return-value: provider gate accepts direct anthropic",
             lambda p: replace_once(
                 p,
-                '_POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf"})',
-                '_POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "anthropic"})',
+                "return bool(origin) and origin in _affinity_relay_origins()",
+                "return True",
             ),
         ),
         Mutation(
@@ -148,7 +148,7 @@ def compaction_ext_mutations() -> list[Mutation]:
             "branch-classification: disable stored wire-mode rendering",
             lambda p: replace_once(
                 p,
-                "wire_mode = bool(stored and (wire_before or 0) > 0 and (wire_after or 0) > 0)",
+                "wire_mode = bool((wire_before or 0) > 0 and (wire_after or 0) > 0)",
                 "wire_mode = False",
             ),
         ),
@@ -222,8 +222,8 @@ def restart_codec_mutations() -> list[Mutation]:
             "return-value: allow negative decoded counts",
             lambda p: replace_once(
                 p,
-                'return {\n            "count": max(0, count),\n            "replay_marks": clean_marks,',
-                'return {\n            "count": count,\n            "replay_marks": clean_marks,',
+                'entry = {\n            "count": max(0, count),\n            "replay_marks": clean_marks,',
+                'entry = {\n            "count": count,\n            "replay_marks": clean_marks,',
             ),
         ),
         Mutation(
@@ -246,8 +246,8 @@ def restart_codec_mutations() -> list[Mutation]:
             "branch-classification: force compact encoding for armed entries",
             lambda p: replace_once(
                 p,
-                "if replay_marks or replay_request_ids or armed:",
-                "if replay_marks or replay_request_ids:",
+                "if replay_marks or replay_request_ids or armed or strike:",
+                "if replay_marks or replay_request_ids or strike:",
             ),
         ),
     ]

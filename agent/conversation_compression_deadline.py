@@ -13,10 +13,14 @@ from __future__ import annotations
 import contextlib
 import logging
 import math
+import threading
+import time
+from collections.abc import Iterator
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 from agent import sleep_clock
+from agent.build_stage_clock import BuildStageClock
 from agent.proxy_bypass import is_loopback_host, split_host_port
 
 if TYPE_CHECKING:
@@ -196,6 +200,135 @@ def compression_call_clock(base_url: str, task: str | None, monotonic):
         yield sleep_clock.awake_seconds
 
 
+def compression_attempt_stalled(
+    *, commit_fence: Optional[CompressionCommitFence], started_at: float, idle_timeout_seconds: Optional[float] = None
+) -> bool:
+    """Return whether a pre-commit cancel landed after the stall window.
+    An early ``/stop`` stays cooldown-neutral; an interrupt after the inactivity budget counts as a stall so
+    the next automatic turn does not blindly retry.
+
+    When the fence (or, without a fence, the attempt clock) has already sat idle for the configured
+    compression inactivity budget, the interrupt is a stalled attempt — the same condition the host timeout
+    uses — and the next automatic turn must not blindly retry that strategy (#96775).
+    """
+    idle = idle_timeout_seconds
+    if idle is None:
+        idle, _ceiling = resolve_context_compression_timeouts()
+    try:
+        idle = float(idle)
+    except (TypeError, ValueError):
+        return False
+    if idle <= 0:
+        return False
+    if commit_fence is not None:
+        try:
+            return float(commit_fence.seconds_since_progress()) >= idle
+        except Exception:
+            return False
+    try:
+        return (time.monotonic() - float(started_at)) >= idle
+    except (TypeError, ValueError):
+        return False
+
+
+# The attempt whose engine runs in this context, for the functions a context engine calls below.
+_active_fence: ContextVar[CompressionCommitFence | None] = ContextVar("compression_fence", default=None)
+
+
+def note_local_progress(stage: str | None = None) -> None:
+    """A context engine's own work moved forward: restart the attempt's idle limit. *stage* names and times the work
+    that starts now. No-op outside a compression."""
+    fence = _active_fence.get()
+    if fence is None:
+        return
+    if stage is None or fence.stages is None:
+        fence.touch_local_progress(stage)
+    else:
+        fence.stages.enter(stage)
+
+
+def waiting_for_summary_model(route_info: dict[str, str] | None = None) -> contextlib.AbstractContextManager[None]:
+    """Around every provider call a context engine makes while it compacts. A timeout inside it is the model's, so
+    the host tries its fallback; the same silence outside it is the gateway's own work. *route_info* is the dict the
+    call gives ``call_llm``, which keeps the route it is asking in it."""
+    fence = _active_fence.get()
+    if fence is None or fence.stages is None:
+        return contextlib.nullcontext()
+    return fence.stages.waiting_for_model(route_info)
+
+
+def skips_stall_retry(agent: Any, fence: CompressionCommitFence | None) -> bool:
+    """True, with one WARNING, when a model stalled and the engine does not read the route a stall retry pins: the
+    retry would ask the route that just stalled again. Counting these lines decides whether LCM gets its own route
+    retry (t_5f4f39ef)."""
+    from agent.context_engine import ContextEngine
+
+    engine = agent.context_compressor if agent is not None else None
+    if fence is None or fence.stalled_step or not isinstance(engine, ContextEngine) or engine.reads_pinned_summary_route:
+        return False
+    logger.warning(
+        "Compression stall retry skipped (t_5f4f39ef): engine=%s does not read a pinned summary route; "
+        "stalled route=%s, silent for %.0fs", engine.name,
+        (fence.stages.asked_routes() if fence.stages is not None else "") or "unknown", fence.seconds_since_progress())
+    return True
+
+
+def stall_cause(local_step: str) -> str:
+    """What was silent when the idle limit passed, for the timeout messages."""
+    if local_step:
+        return f"because the gateway's own step '{local_step}' ran past the idle limit"
+    return "with no output from the summary model"
+
+
+class HostStages:
+    """The steps of one compression attempt: each restarts the idle limit and is timed, in one
+    ``PHASE=compression_stages`` line per attempt of a second or more, also when it was dropped."""
+
+    def __init__(self, fence: Optional[CompressionCommitFence]) -> None:
+        self._fence, self._clock, self._stage = fence, BuildStageClock("compression_stages"), "admission"
+        self._thread = threading.get_ident()  # its CPU clock; parallel summary calls run on others
+        self._waits_lock, self._waits, self._around = threading.Lock(), 0, ""
+        self._routes: list[dict[str, str]] = []  # ``route_info`` of the calls in flight
+        if fence is not None:
+            fence.stages = self
+
+    def enter(self, stage: str, *, waits_for_model: bool = False) -> None:
+        if threading.get_ident() == self._thread:
+            self._clock.lap(self._stage)
+        self._stage = stage
+        if self._fence is not None:
+            self._fence.touch_local_progress("" if waits_for_model else stage)
+
+    @contextlib.contextmanager
+    def waiting_for_model(self, route_info: dict[str, str] | None = None) -> Iterator[None]:
+        """Until the last of several overlapping calls returns, the attempt waits for a model."""
+        route = {} if route_info is None else route_info
+        with self._waits_lock:
+            self._routes.append(route)
+            self._waits += 1
+            if self._waits == 1:
+                self._around = self._stage
+                self.enter("summary model", waits_for_model=True)
+        try:
+            yield
+        finally:
+            with self._waits_lock:
+                self._waits -= 1
+                if self._fence is None or not self._fence.is_cancelled:  # the watchdog reads them after it cancels
+                    self._routes = [asked for asked in self._routes if asked is not route]
+                if not self._waits:
+                    self.enter(self._around)
+
+    def asked_routes(self) -> str:
+        """``provider/model`` of each call in flight, or in flight when the attempt was cancelled."""
+        with self._waits_lock:
+            return ", ".join(sorted({f"{r['provider']}/{r.get('model', '')}" for r in self._routes if r.get("provider")}))
+
+    def finish(self, session: object) -> None:
+        self._clock.lap(self._stage)
+        self._clock.finish(session, last=self._stage)
+
+
 @contextlib.contextmanager
 def compression_deadline_scope(fence: Optional[CompressionCommitFence]):
     """Share *fence*'s deadline with the summary stream, live, and push it back while the
@@ -207,8 +340,12 @@ def compression_deadline_scope(fence: Optional[CompressionCommitFence]):
     if fence is None:
         yield
         return
-    with (
-        fence.clock.bind(), aux_stream_deadline(lambda: fence.deadline_monotonic),
-        prompt_reading_hook(fence.extend_deadline),
-    ):
-        yield
+    token = _active_fence.set(fence)
+    try:
+        with (
+            fence.clock.bind(), aux_stream_deadline(lambda: fence.deadline_monotonic),
+            prompt_reading_hook(fence.extend_deadline),
+        ):
+            yield
+    finally:
+        _active_fence.reset(token)

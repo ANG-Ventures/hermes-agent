@@ -42,6 +42,7 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
     ``_tick_admitted``. ``named_rows_only``: for a second scheduler beside today's one; it runs only
     the rows whose ``runs_on`` names this computer (cron/runs_on.py)."""
     from hermes_cli.backend_retirement import retirement
+    from cron.jobs import prune_occurrences
     from cron.lanes import LANES, TickOutcome, record_lock_wait
     from hermes_cli.profiles_run_elsewhere import run_elsewhere_for_home
     from hermes_constants import get_hermes_home
@@ -69,9 +70,11 @@ def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None
             if not admitted:
                 _report(TickOutcome.REFUSED_RETIREMENT)
                 return 0
-            return _tick_admitted(
+            ran = _tick_admitted(
                 verbose, adapters, loop, sync, can_dispatch=can_dispatch, headless=headless,
                 lane=lane, report=_report, scan_report=scan_report, named_rows_only=named_rows_only)
+            prune_occurrences()  # after the dispatch, so it holds up no fire of this tick
+            return ran
     finally:
         record_lock_wait(f"tick:{lane}", time.monotonic() - started)
 

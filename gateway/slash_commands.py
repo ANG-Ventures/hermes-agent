@@ -26,6 +26,7 @@ from gateway.chat_mute import any_mutes, clear_chat_mute, event_muted, format_re
 from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
 from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.event import MessageEvent
+from gateway.run_runtime import note_running_stop
 from gateway.session import AsyncSessionStore, SessionSource, build_session_key, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
@@ -645,9 +646,8 @@ class GatewaySlashCommandsMixin(
         # sync store call on the event loop, never get_or_create).
         invoking_session_id = None
         try:
-            _entry = await self.async_session_store.entry_for(
-                self._session_key_for_source(event.source)
-            )
+            route_key = self._session_key_for_source(event.source)
+            _entry = await self.async_session_store.entry_for(route_key)
             invoking_session_id = getattr(_entry, "session_id", None) or None
         except Exception as exc:
             logger.warning(
@@ -694,10 +694,13 @@ class GatewaySlashCommandsMixin(
             chat_admin, admin_key = False, "allow_admin_from"
 
         try:
-            output, task_id = await asyncio.to_thread(
-                run_slash_created, text, session_id=invoking_session_id, chat_admin=chat_admin,
-                chat_admin_key=admin_key,
-            )
+            from gateway.session_context import scoped_session_key
+
+            with scoped_session_key(route_key if invoking_session_id else ""):
+                output, task_id = await asyncio.to_thread(
+                    run_slash_created, text, session_id=invoking_session_id, chat_admin=chat_admin,
+                    chat_admin_key=admin_key,
+                )
         except Exception as exc:  # pragma: no cover - defensive
             return t("gateway.kanban.error_prefix", error=exc)
 
@@ -854,6 +857,7 @@ class GatewaySlashCommandsMixin(
         await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
 
         async def _stop(key: str, invalidation_reason: str) -> None:
+            note_running_stop(self, 'user_stop', lambda live: live.route == key)  # a sibling key's turn too
             await self._interrupt_and_clear_session(
                 key, source, interrupt_reason=_INTERRUPT_REASON_STOP,
                 invalidation_reason=invalidation_reason,
@@ -875,12 +879,10 @@ class GatewaySlashCommandsMixin(
             await _stop(run_key, "stop_command_handler")
             return EphemeralReply(t("gateway.stop.stopped") + _queue_suffix(run_key))
 
-        # No run under the caller's own key: a live turn in THIS chat may still carry a differently
-        # shaped key. One scan feeds both tiers; the chat tier is a superset of the thread-sibling
-        # tier (a sibling needs the caller's own thread slot, which satisfies the chat predicate), so
-        # it is the set to act on — acting on the sibling subset alone would reply "Stopped" while a
-        # same-thread run under a differently shaped key kept going. See `_chat_scoped_run_keys` for
-        # the shapes and isolation bounds; both tiers are authorization-gated.
+        # No run under the caller's own key: a live turn in THIS chat may still carry a differently shaped key. One
+        # scan feeds both tiers; the chat tier is a superset of the thread-sibling tier, so it is the set to act on:
+        # the siblings alone would reply "Stopped" while a same-thread run under another key kept going. See
+        # `_chat_scoped_run_keys` for the shapes and isolation bounds; both tiers are authorization-gated.
         runs = self._same_chat_runs(source, session_key)
         sibling_keys = self._sibling_thread_run_keys(source, runs)
         fallback_keys = self._chat_scoped_run_keys(source, runs)
@@ -2146,7 +2148,7 @@ class GatewaySlashCommandsMixin(
         event.accept_interrupt()  # past admission and slash access: the adapter may cancel the turn
         source = event.source
         session_key = self._session_key_for_source(source)
-        await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None))
+        await self._hm_stop_owner_turn(session_key, arrival=getattr(event, '_relay_arrival', None), cause='user_reset')
         self._invalidate_session_run_generation(session_key, reason="session_reset")
         # Evict the running-agent slot now that the generation is bumped: the in-flight run's own
         # guarded release (old generation) returns False and would leave a zombie slot that silently
@@ -2226,8 +2228,7 @@ class GatewaySlashCommandsMixin(
             invalid_model_preference = route_lookup.state == "unavailable"
             if (
                 route_lookup.identity
-                or self._session_model_overrides.get(session_key)
-                or session_key in getattr(self, "_session_model_override_unavailable", set())
+                or self._session_model_overrides.get(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 or invalid_model_preference
             ):
                 unavailable_model_preference = invalid_model_preference or session_key in getattr(
@@ -3512,7 +3513,7 @@ class GatewaySlashCommandsMixin(
             route_provider = _ch_forced
         configured_model = current_model
         configured_provider = current_provider
-        override = self._session_model_overrides.get(session_key, {})
+        override = await asyncio.to_thread(self._session_model_choice, session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         restore_snapshot = (
             self._snapshot_session_model_override(session_key) if one_turn else None
         )
@@ -3563,9 +3564,8 @@ class GatewaySlashCommandsMixin(
             local.current_base_url, local.current_api_key = current_base_url, current_api_key
             return local
 
-        # Explicit preference clear is authoritative. It clears both the
-        # identity field and the legacy sanitized mirror so a later /new or
-        # restart cannot resurrect the prior pin.
+        # Explicit preference clear is authoritative: the chat's pin becomes a
+        # tombstone, so a later /new or restart cannot resurrect the prior pick.
         if model_input.strip().lower() == "reset" and not explicit_provider:
             if is_local:
                 # A local session runs a frozen policy with no override tier: the owner commits the pick.
@@ -3912,7 +3912,7 @@ class GatewaySlashCommandsMixin(
                 "base_url": result.base_url,
                 "api_mode": result.api_mode,
                 # Catalog alias names carry no credential authority; only a direct alias endpoint does.
-                "owns_credentials": result.alias_endpoint_applied,
+                "owns_credentials": result.alias_endpoint_applied, "alias": result.alias_endpoint_applied and result.resolved_via_alias or "",
                 "request_overrides": dict(result.request_overrides or {}),
                 # Upstream: the override carries the route's resolved runtime capabilities
                 # (native compaction etc.) so the next agent build does not re-probe them.
@@ -4134,18 +4134,11 @@ class GatewaySlashCommandsMixin(
                 await step("record_update_model", "model_column", store.aio.sessions.update_model(
                     entry.session_id, result.new_model, provider=result.target_provider,
                     base_url=result.base_url, api_mode=result.api_mode))
-        # Save the selected identity first: a failed global cleanup must not restore the old pick.
-        await step("record_override", "override_identity", self._persist_session_model_override(
-            session_key, override, require_persistence=True, persist_only=True))
-        try:
-            async_store = self.async_session_store
-        except AttributeError:  # a runner without a session store (main skipped this write too)
-            async_store = None
-        if not one_turn and async_store is not None:
-            # A --once override must NOT outlive a restart (#29923).
-            await step("record_durable", "chat_pin",
-                       async_store.set_model_override(session_key, override),
-                       span="durable_set_override")
+        # Pin the pick first: a failed global cleanup must not restore the old one. A --once model is
+        # never pinned: it must NOT outlive a restart (#29923).
+        if not one_turn:
+            await step("record_durable", "chat_pin", self._persist_session_model_override(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                session_key, override, require_persistence=True, persist_only=True), span="durable_set_override")
         if persist_global:
             saved = await step("record_durable", "config.yaml",
                                self._persist_ordered_model_config(result, config_path), span="durable_config")
@@ -4974,14 +4967,12 @@ class GatewaySlashCommandsMixin(
     def _rehydrate_manual_reset_route_preferences(
         self, session_key: str, entry: Any
     ) -> None:
-        """Rebuild runtime caches from the newly rotated persisted entry."""
-        if not hasattr(self, "_session_model_overrides"):
-            self._session_model_overrides = {}
+        """Restore /reasoning from the newly rotated persisted entry, and note whether the chat's
+        pinned model can run. Nothing of the model choice is kept: the next turn reads the pin."""
         if not hasattr(self, "_session_model_override_unavailable"):
             self._session_model_override_unavailable = set()
-        # NOTE(P3b/RC-2): cache reconciliation, not a preference clear. The
-        # newly rotated persisted entry is authoritative and is applied below.
-        self._session_model_overrides.pop(session_key, None)
+        # NOTE(P3b/RC-2): reconciliation, not a preference clear: the chat's pin stays.
+        self._session_model_overrides.pop(session_key, None)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         conversation = self._session_state(session_key).conversation
         conversation.reasoning_override = None
         self._session_model_override_unavailable.discard(session_key)
@@ -4990,30 +4981,13 @@ class GatewaySlashCommandsMixin(
         if isinstance(reasoning, dict):
             conversation.reasoning_override = dict(reasoning)
 
-        # Prefer the same chat-pin-aware authority as the next turn. Only
-        # lightweight stores without that capability use the returned entry.
-        # No user-action setter is called, so this cannot announce a switch.
-        identity = getattr(entry, "model_override_identity", None) if entry else None
-        store = getattr(self, "session_store", None)
-        if callable(getattr(type(store), "lookup_persisted_route_identity", None)):
-            route_lookup = self._persisted_session_route_identity(session_key)
-            identity = route_lookup.identity
-            if route_lookup.state == "unavailable":
-                self._session_model_override_unavailable.add(session_key)
-        if (
-            isinstance(identity, dict)
-            and identity.get("model")
-            and identity.get("provider")
+        # The same authority as the next turn. No user-action setter is called, so this
+        # cannot announce a switch.
+        route_lookup = self._persisted_session_route_identity(session_key)
+        if route_lookup.state == "unavailable" or (
+            route_lookup.identity and not self._session_model_choice(session_key).get("api_key")  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         ):
-            try:
-                resolved = self._reresolve_model_override_credentials(identity)
-            except Exception:
-                resolved = None
-            if resolved is not None:
-                self._session_model_overrides[session_key] = resolved
-                self._session_model_override_unavailable.discard(session_key)
-            else:
-                self._session_model_override_unavailable.add(session_key)
+            self._session_model_override_unavailable.add(session_key)
         getattr(self, "_override_target_just_changed", {}).pop(session_key, None)
 
     def _render_last_turn_card(self, source, thin_snap, fallback_label=None, compressions=None) -> list:

@@ -384,7 +384,7 @@ def build_bedrock_openai_http_client(region: str, *, timeout: Optional[float] = 
     kwargs: dict[str, Any] = {"auth": BedrockOpenAISigV4Auth(region)}
     if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and timeout > 0:
         kwargs["timeout"] = timeout
-    return httpx.Client(**kwargs)
+    return httpx.Client(**kwargs)  # lane-door: ok -- AWS-signed, for Bedrock only
 
 
 def configure_bedrock_openai_client_kwargs(client_kwargs: dict[str, Any], *, timeout: Optional[float] = None) -> dict[str, Any]:

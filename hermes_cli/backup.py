@@ -40,6 +40,7 @@ from hermes_cli.import_record import protected_destination, record_plain_restore
 from hermes_cli.home_data_layout import (
     BRIDGE_LOG_PARTS, HOST_MANAGED_ROOT_DIRS, PM_RUNTIME_ROOT_DIRS, PROFILE_HISTORY_STORES, PROVIDER_PLUGIN_SNAPSHOT_PARTS,
     SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
+from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
 
 from hermes_cli.backup_restore import (
@@ -52,10 +53,10 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file,
+    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
+    restore_session_files, session_files_restorable,
     _print_replaced_data_warnings,
     _restore_auth_json,
-    _restore_destination_epoch,
     _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
@@ -778,12 +779,16 @@ def _checkout_clean_tracked(checkout: Path, rel_parts: tuple) -> Optional[frozen
 # --- SQLite safe copy ---
 
 def _snapshot_db(src: Path, dst: Path) -> bool:
-    """WAL-safe snapshot of the database *src* into *dst*: a store file through its store admin, any other database
-    with ``_safe_copy_db``; False, with *dst* removed, when none can be made."""
-    if not _is_store_file(src):
-        return _safe_copy_db(src, dst)
-    admin = open_store_admin(src)
-    return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+    """WAL-safe snapshot of *src* into *dst*. False when none can be made, or, with *dst* kept, when a board lacks its moved comments."""
+    if _is_store_file(src):
+        admin = open_store_admin(src)
+        copied = not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+    else:
+        copied = _safe_copy_db(src, dst)
+    if not copied:
+        dst.unlink(missing_ok=True)
+        return False
+    return whole_copy(src, dst)
 
 
 def _discard_failed_zip_members(zf: zipfile.ZipFile, filelist_len: int) -> None:
@@ -832,15 +837,18 @@ def _write_zip_file(zf: zipfile.ZipFile, path: Path, arcname: str) -> None:
         raise
 
 
-def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path) -> Optional[int]:
-    """Add a WAL-safe snapshot of *abs_path* to *zf*; return its byte size, or None on failure.
+def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path,
+                         on_db_failure=lambda _rel: None) -> Optional[int]:
+    """Add a WAL-safe snapshot of *abs_path* to *zf*; return its byte size, or None when there is none to add.
 
     Staged beside the output zip: /tmp may be a small tmpfs that cannot hold large databases.
     """
     with staged_backup_file(out_path.parent, "snapshot.db") as tmp_db:
         warn_legacy_backup_file(abs_path)
         if not _snapshot_db(abs_path, tmp_db):
-            return None
+            on_db_failure(rel_path)
+            if not tmp_db.exists():
+                return None
         _write_zip_file(zf, tmp_db, str(rel_path))
         return tmp_db.stat().st_size
 
@@ -860,9 +868,8 @@ def _write_zip_entries(
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
         try:
             if abs_path.suffix == ".db":
-                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path)
+                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure)
                 if size is None:
-                    on_db_failure(rel_path)
                     continue
                 total_bytes += size
             else:
@@ -1705,7 +1712,7 @@ def _revive_gateway_after_import(hermes_root: Path) -> None:
 # --- Quick state snapshots (used by /snapshot slash command and hermes backup --quick) ---
 
 # Critical state files (relative to HERMES_HOME) for quick snapshots; everything else is
-# regeneratable or managed separately (skills, repo, sessions/). Entries may be files OR
+# regeneratable or managed separately (skills, repo, transcripts; session SQLite files are added). Files OR
 # directories (recursive); missing entries are skipped. Pairing data lives in platform JSON blobs
 # outside state.db, so it is listed explicitly — ``hermes update`` snapshots this set (#15733).
 _QUICK_STATE_FILES = (
@@ -1953,6 +1960,19 @@ def create_quick_snapshot(
         return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size)
 
 
+def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str]) -> bool:
+    """:func:`_snapshot_db`, a failure named in *failed_dbs*, which stops the rotation. True when there is a copy to keep."""
+    if _snapshot_db(src, dst):
+        return True
+    failed_dbs.append(rel)
+    if dst.exists():
+        return True
+    print(f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel} — file may be locked or corrupted")
+    if is_zeroed_sqlite_file(src):
+        print(f"  ⚠ Snapshot: {rel} looks ZEROED (no SQLite header; {src.stat().st_size} bytes)")
+    return False
+
+
 def _create_quick_snapshot_locked(
     label: Optional[str] = None,
     hermes_home: Optional[Path] = None,
@@ -2028,7 +2048,7 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in _QUICK_STATE_FILES:
+    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # with each session's own file
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
@@ -2078,17 +2098,7 @@ def _create_quick_snapshot_locked(
                     # board DB with an open WAL (the gateway may hold it at
                     # snapshot time) is captured consistently.
                     if sub.suffix == ".db":
-                        if not _snapshot_db(sub, dst):
-                            failed_dbs.append(sub_rel)
-                            print(
-                                f"  ⚠ Snapshot: SQLite safe copy FAILED for {sub_rel} "
-                                f"— file may be locked or corrupted"
-                            )
-                            if is_zeroed_sqlite_file(sub):
-                                print(
-                                    f"  ⚠ Snapshot: {sub_rel} looks ZEROED "
-                                    f"(no SQLite header; {sub.stat().st_size} bytes of NULs?)"
-                                )
+                        if not _snapshot_named(sub, dst, sub_rel, failed_dbs):
                             continue
                     else:
                         shutil.copy2(sub, dst)
@@ -2110,17 +2120,7 @@ def _create_quick_snapshot_locked(
 
         try:
             if src.suffix == ".db":
-                if not _snapshot_db(src, dst):
-                    failed_dbs.append(rel)
-                    print(
-                        f"  ⚠ Snapshot: SQLite safe copy FAILED for {rel} "
-                        f"— file may be locked or corrupted"
-                    )
-                    if is_zeroed_sqlite_file(src):
-                        print(
-                            f"  ⚠ Snapshot: {rel} looks ZEROED "
-                            f"(no SQLite header; {src.stat().st_size} bytes)"
-                        )
+                if not _snapshot_named(src, dst, rel, failed_dbs):
                     continue
             else:
                 shutil.copy2(src, dst)
@@ -2128,6 +2128,7 @@ def _create_quick_snapshot_locked(
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
 
+    session_files = seal_session_unit(manifest, staging_dir, failed_dbs, oversized_skipped)
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
@@ -2162,7 +2163,7 @@ def _create_quick_snapshot_locked(
         "rotated": keep is not None,  # taken by an automatic rotation, not by a person
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
-        "files": manifest,
+        "files": manifest, "session_files": session_files,  # the registry state.db holds: one unit with it
         "failed_dbs": failed_dbs,
         "oversized_skipped": oversized_skipped,
     }
@@ -2260,19 +2261,6 @@ def restore_quick_snapshot(
         return False
 
 
-def _snapshot_epochs_restorable(files, entry_paths) -> bool:
-    """False (logged) when any listed ``state.db`` destination cannot prove its runtime epoch."""
-    for rel in files:
-        entry = entry_paths(rel)
-        if entry and entry[0].exists() and "state.db" in (entry[1].name, entry[1].resolve().name):
-            try:
-                _restore_destination_epoch(entry[1])
-            except OSError as exc:
-                logger.error("%s", exc)
-                return False
-    return True
-
-
 def quick_snapshot_dir(snapshot_id: str, hermes_home: Optional[Path] = None) -> Optional[Path]:
     """The directory of a restorable quick snapshot, or None for an invalid or missing id."""
     root = _quick_snapshot_root(hermes_home)
@@ -2323,16 +2311,16 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         if rel == _CRON_RUNTIME_REL:
             continue  # restored with jobs.json under the cron store's own lock
         entry = _entry_paths(rel)
-        if entry and entry[1].suffix == ".db":
+        if entry and entry[1].suffix == ".db" and not is_session_file(rel):  # a session file's home is ``home``
             homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
     with exclusive_maintenance(homes):
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not _snapshot_epochs_restorable(files, _entry_paths):
+        if not (_snapshot_epochs_restorable(files, _entry_paths) and session_files_restorable(meta, _entry_paths, home)):
             return False
 
         restored = 0
-        auth_restore_failed = False
+        auth_restore_failed = state_restored = False
         if _CRON_JOBS_REL in files or _CRON_RUNTIME_REL in files:
             # I4 (t_82c613d9): the pair is restored as ONE unit under the cron store lock. A snapshot
             # without runtime_state.db (taken before #2287) clears the live rows: its jobs.json
@@ -2352,8 +2340,8 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             except (store_pair.PairRefused, OSError, RuntimeError) as exc:
                 logger.error("Failed to restore the cron store pair from %s: %s", snapshot_id, exc)
         for rel in files:
-            if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL):
-                continue
+            if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
+                continue  # session files: after state.db, below
             entry = _entry_paths(rel)
             if entry is None:
                 logger.error("Manifest path traversal blocked: %s", rel)
@@ -2370,11 +2358,14 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             dst.parent.mkdir(parents=True, exist_ok=True)
             if _restore_snapshot_entry(rel, src, dst):
                 restored += 1
-            elif rel == "auth.json":
-                auth_restore_failed = True
+                state_restored = state_restored or rel == "state.db"
+            elif rel == "auth.json" or Path(rel).name in ("kanban.db", "kanban-archive.db"):
+                auth_restore_failed = True   # a board or its comment archive that was not put back is an incomplete restore
+        session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
+        restored += session_files
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
-    return restored > 0 and not auth_restore_failed
+    return restored > 0 and not auth_restore_failed and not sessions_failed
 
 
 def restore_cron_jobs_if_emptied(

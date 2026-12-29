@@ -401,14 +401,17 @@ class GatewayModelCommandsMixin:
                 logger.debug("Failed to persist model switch to DB: %s", exc)
         # No model-facing note: the switch changes ``intended`` only; the per-call route note
         # (agent/route_identity.py) tells the model what actually serves.
-        self._session_model_overrides[ctx.session_key] = {
+        override = {
             "model": result.new_model, "provider": result.target_provider, "api_key": result.api_key,
             "base_url": result.base_url, "api_mode": result.api_mode,
             # Catalog alias names carry no credential authority; only a direct alias endpoint does.
-            "owns_credentials": result.alias_endpoint_applied,
+            "owns_credentials": result.alias_endpoint_applied, "alias": result.alias_endpoint_applied and result.resolved_via_alias or "",
             "request_overrides": dict(result.request_overrides or {}),
             "capabilities": dict(result.runtime_capabilities or {}),
         }
+        conversation = self._session_state(ctx.session_key).conversation  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        conversation.model_override = override
+        conversation.model_pick_count += 1
         if one_turn:
             # A repeated --once before the turn runs must keep the EARLIEST snapshot: the later
             # command's snapshot is the first temporary model, not the user's standing override.
@@ -437,20 +440,12 @@ class GatewayModelCommandsMixin:
                 global_error = t("gateway.model.err_stale_override", error=e)
             else:
                 self._session_model_overrides.pop(ctx.session_key, None)
-        # Non-secret write-through so the override survives a restart (api_key/api_mode are
-        # re-resolved on rehydration); a --once override must NOT outlive a restart.
-        # Write-through the non-secret parts (model/provider/base_url) to the session store so the override
-        # survives a gateway restart. api_key/api_mode are never persisted — they are re-resolved via
-        # runtime provider resolution on rehydration. /model --once is intentionally EXCLUDED from the
-        # write-through: a one-turn override must never survive a restart. The persisted value stays at the
-        # pre-once state (the prior session override, or nothing), which is exactly what the finally-restore
-        # reverts the in-memory dict to. (#29923 review defect: the original implementation wrote through,
-        # so a crash before the restore rehydrated the once-model permanently.)
+        # The pick becomes the chat's pin, which the next turn reads. /model --once is EXCLUDED: a one-turn
+        # model must never survive a restart, so the pin stays at the pre-once choice (#29923).
         elif not one_turn:
             try:
-                await self.async_session_store.set_model_override(
-                    ctx.session_key, self._session_model_overrides[ctx.session_key]
-                )
+                if await self.async_session_store.set_model_override(ctx.session_key, override) is True:
+                    await asyncio.to_thread(self._release_pinned_model_override, ctx.session_key, override)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             except Exception:
                 logger.debug("Failed to persist session model override", exc_info=True)
         self._evict_cached_agent(ctx.session_key)  # next turn builds fresh from the override
@@ -1022,7 +1017,7 @@ class GatewayModelCommandsMixin:
                 ctx.current_base_url, ctx.current_api_key = ch_route.get("base_url") or "", ch_route.get("api_key") or ""
             elif ch_forced and ch_forced != ctx.current_provider:
                 ctx.current_provider, ctx.current_base_url = ch_forced, ""
-        ctx.apply_override(self._session_model_overrides.get(session_key, {}))
+        ctx.apply_override(self._session_model_choice(session_key))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         live = None
         with contextlib.suppress(Exception):
             live = self._resident_agent_for(session_key)
@@ -1133,11 +1128,9 @@ class GatewayModelCommandsMixin:
         replies, landed = [], []
 
         def _stored(command: str):
-            """The override ``command`` replaces: every commit writes a fresh dict."""
-            if command == "/model":
-                return self._session_model_overrides.get(session_key)
+            """What changes when ``command`` commits: /model counts its picks, the others write a fresh dict."""
             return getattr(getattr(self._peek_session_state(session_key), "conversation", None),
-                           "reasoning_override", None)
+                           "model_pick_count" if command == "/model" else "reasoning_override", None)
 
         async def _post(text) -> None:
             replies.append(str(text))
@@ -1272,7 +1265,7 @@ class GatewayModelCommandsMixin:
         model_cfg = cfg.get("model", {}) if isinstance(cfg, dict) else {}
         if isinstance(model_cfg, str):
             model_cfg = {"default": model_cfg}
-        override = self._session_model_overrides.get(session_key) or {}
+        override = self._session_model_override(session_key) or {}  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         channel = None
         with contextlib.suppress(Exception):
             channel = self._channel_override_for(self._agent_route_source(session_key))
@@ -1366,10 +1359,8 @@ class GatewayModelCommandsMixin:
             if error is not None:
                 return error
             return await self._commit_model_switch_locked(result, ctx, source=source, picker=False)
-        # A restart leaves the persisted override unloaded until first use: load it, or the reply
-        # says "none active" while the store resurrects it on the next message.
-        await asyncio.to_thread(self._rehydrate_session_model_override, session_key)
-        previous = self._session_model_overrides.pop(session_key, None)
+        previous = await asyncio.to_thread(self._session_model_override, session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+        self._session_model_overrides.pop(session_key, None)
         if (_otr_state := self._peek_session_state(session_key)) is not None:
             _otr_state.conversation.one_turn_restore = None
         try:
@@ -1469,23 +1460,21 @@ class GatewayModelCommandsMixin:
 
         async def _switch() -> str:
             ctx.read_config()
-            ctx.apply_override(self._session_model_overrides.get(session_key, {}))
+            ctx.apply_override(await asyncio.to_thread(self._session_model_choice, session_key))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             result, error = await self._perform_model_switch(ctx, model_id, "nous", event.source)
             if error is not None:
                 return error
             return await self._commit_model_switch(result, ctx, source=event.source, picker=True)
 
-        before = self._session_model_overrides.get(session_key)
+        before = self._session_state(session_key).conversation.model_pick_count  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         if profile_home is None:
             reply = await _switch()
         else:
             from gateway.run import _profile_runtime_scope
             with _profile_runtime_scope(profile_home):
                 reply = await _switch()
-        after = self._session_model_overrides.get(session_key)
-        switched = after is not None and after is not before and after.get("provider") == "nous"
-        if switched:
-            # Only after the switch landed (an error reply leaves the override unchanged). Exactly a typed /retry from the same sender (rewinds the refused turn, runs the message
+        if self._session_state(session_key).conversation.model_pick_count != before:  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            # Only after the switch landed (an error reply commits no pick). Exactly a typed /retry from the same sender (rewinds the refused turn, runs the message
             # again, and the adapter delivers the reply). Called directly, the re-run's reply would be
             # returned to nobody.
             self._track_background_task(self._dispatch_usage_limit_retry(event, offer))
@@ -1600,7 +1589,7 @@ class GatewayModelCommandsMixin:
         /model override over config.yaml's model block (fail-open on config read errors)."""
         from gateway.run import _load_gateway_config
         from hermes_cli.codex_runtime_switch import get_current_runtime
-        _session_route = ((getattr(self, "_session_model_overrides", {}) or {}).get(session_key) or {})
+        _session_route = self._session_model_choice(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         _model_cfg = {}
         with contextlib.suppress(Exception):
             _model_cfg = _load_gateway_config(config_path=getattr(self, "config_path", None)).get("model", {}) or {}
@@ -1734,9 +1723,7 @@ class GatewayModelCommandsMixin:
         if (_live := local_live(self, event.source)) is not None:
             self._show_reasoning = getattr(_live, "show_reasoning", None) is True
         # Effective model (session /model override wins) so per-model reasoning_overrides display.
-        _session_model = str(
-            ((getattr(self, "_session_model_overrides", {}) or {}).get(session_key) or {}).get("model") or ""
-        )
+        _session_model = str((await asyncio.to_thread(self._session_model_override, session_key) or {}).get("model") or "")  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         self._reasoning_config = self._resolve_session_reasoning_config(
             source=event.source, session_key=session_key, model=_session_model,
         )
@@ -1762,7 +1749,7 @@ class GatewayModelCommandsMixin:
         # Labels tell the truth about the route: a Hermes-internal step (``ultra``) that the wire
         # clamps is shown as "ultra (sends max on this route)" instead of a distinct level (#61634).
         from agent.reasoning_effort import effort_display_label, offered_effort_levels
-        _route = self._reasoning_route(session_key)
+        _route = await asyncio.to_thread(self._reasoning_route, session_key)
         if rc is None:
             level, current_effort = t("gateway.reasoning.level_default"), "medium"
         elif rc.get("enabled") is False:

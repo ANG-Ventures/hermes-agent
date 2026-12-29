@@ -200,6 +200,7 @@ def _post_image_request(
     ``base_url`` must come from the same resolution as ``token`` (``_read_codex_credential``)."""
     import httpx
     from agent.codex_headers import codex_cloudflare_headers
+    from agent.fork_ext import lane_door
 
     base_url = base_url.strip().rstrip("/")
     require_model_endpoint(base_url, "image call")
@@ -211,7 +212,7 @@ def _post_image_request(
     })
     path, body = _build_image_request(prompt=prompt, size=size, quality=quality, input_images=input_images)
     timeout = httpx.Timeout(300.0, connect=30.0, read=300.0, write=60.0, pool=30.0)
-    with httpx.Client(timeout=timeout, headers=headers) as http:
+    with lane_door.http_client(base_url, timeout=timeout, headers=headers) as http:
         response = http.post(f"{base_url}/{path}", json=body)
     if response.status_code >= 400:
         raise RuntimeError(

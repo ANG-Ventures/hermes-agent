@@ -765,7 +765,9 @@ def _api_key_provider_model_list(provider_id: str, pconfig, existing_key: str, k
             return model_list
         _show_curated(curated)
         return list(curated)
-    live_models = fetch_api_models(api_key_for_probe, effective_base)
+    from agent.fork_ext.relay_headers import naming_route
+    with naming_route(provider_id, base_url=effective_base):
+        live_models = fetch_api_models(api_key_for_probe, effective_base)
     if live_models and len(live_models) >= len(curated):
         _report_live_models(live_models, f"{pconfig.name} API")
         return live_models

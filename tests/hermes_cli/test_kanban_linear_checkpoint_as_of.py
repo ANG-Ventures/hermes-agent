@@ -19,6 +19,7 @@ from tests.hermes_cli.test_kanban_linear_large_enrollment import DEFERRED, _conf
 from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, SPLIT, _cold
 from tests.hermes_cli.test_kanban_linear_split_index import _board as _split_board
 from tests.hermes_cli.test_kanban_linear_w5 import cli
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 A, B, C = "t_00000000", "t_00000001", "t_00000002"
@@ -133,8 +134,9 @@ def test_a_local_write_leaves_the_witness_a_send_does_not(fake, tmp_path, monkey
     seen = []
     _during_send(fake, monkeypatch, lambda: seen.append(_witness()["state"]))
     assert cli("claim", A)["exit"] == 0                                       # the claim door sends A's changes first
-    assert seen == ["pending"]
-    after = _witness()                                                        # and certifies again at its end
+    assert seen == ["pending"] and _witness()["state"] == "pending"           # the next sync certifies, no claim does
+    assert cli("linear-sync")["exit"] == 0
+    after = _witness()
     assert after["state"] == "clean" and after["generation"] > clean["generation"] and after[cp.AS_OF]["cards"] == {}
     rebuilt, (shown,), _ = _cold(tmp_path, monkeypatch, A)
     assert rebuilt["exit"] == 0 and shown["task"]["title"] == "alpha card, edited" and len(shown["comments"]) == 2
@@ -234,8 +236,8 @@ def test_a_failed_poll_moves_no_checkpoint(fake, monkeypatch):
     assert cli("linear-sync")["exit"] == 0 and _witness()["state"] == "clean"
 
 
-def test_a_claim_after_a_failed_poll_keeps_the_time_of_the_last_good_one(fake, monkeypatch):
-    """Prism 571d91620e69: nobody read what the person changed, so B's receipts are new and the time is not."""
+def test_a_claim_after_a_failed_poll_certifies_nothing(fake, monkeypatch):
+    """Prism 571d91620e69: nobody read what the person changed, so B's receipts are new and no time is theirs."""
     clean = _witness()
     _later(monkeypatch)
     fake.person_edit(next(i for i in fake.issues if fake.issues[i]["description"] == "alpha"), title="a person's")
@@ -243,10 +245,7 @@ def test_a_claim_after_a_failed_poll_keeps_the_time_of_the_last_good_one(fake, m
         _down(m, fake)
         assert "poll: failed" in cli("linear-sync")["stdout"] and _witness() == clean
     _do(kb.edit_task, B, title="alpha card, edited")
-    assert cli("claim", B)["exit"] == 0
-    after = _witness()
-    assert after["state"] == "clean" and after["generation"] > clean["generation"]
-    assert after[cp.AS_OF]["at"] == clean[cp.AS_OF]["at"]
+    assert cli("claim", B)["exit"] == 0 and _witness()["state"] == "pending"
     began = int(time.time())
     assert cli("linear-sync")["exit"] == 0                                    # this one reads it
     assert _witness()["state"] == "clean" and _witness()[cp.AS_OF]["at"] >= began
@@ -405,7 +404,8 @@ def test_reenrolled_board_and_attribution_upgrade_still_certify(fake, tmp_path, 
 
 
 def test_every_sync_confirms_while_writers_never_stop(fake, tmp_path, monkeypatch):
-    wrote = []
+    """Each sync waits for the writer, not for a time: writes land before it, while it sends, and after it."""
+    wrote, during = [], []
 
     def write(stop):
         with contextlib.closing(kb.connect()) as conn:
@@ -417,12 +417,21 @@ def test_every_sync_confirms_while_writers_never_stop(fake, tmp_path, monkeypatc
                     kb.edit_task(conn, card, title=f"alpha card {len(wrote)}")
                 wrote.append(card)
                 stop.wait(0.01)
+
+    def more(n):
+        goal = len(wrote) + n
+        wait_until(lambda: len(wrote) >= goal or not writer.is_alive(), timeout=60, what=f"{n} more writes")
+        assert len(wrote) >= goal, "the writer died"
+        return n
     for _ in range(5):
         stop = threading.Event()
         writer = threading.Thread(target=write, args=(stop,))
         writer.start()
         try:
+            more(1)
+            _during_send(fake, monkeypatch, lambda: during.append(more(4)))
             step = cli("linear-sync")
+            more(2)                                                           # an edit and a comment
         finally:
             stop.set()
             writer.join()
@@ -431,4 +440,4 @@ def test_every_sync_confirms_while_writers_never_stop(fake, tmp_path, monkeypatc
         rebuilt, _, _ = _cold(tmp_path, monkeypatch)
         assert rebuilt["exit"] == 0 and "staged=3" in rebuilt["stdout"], rebuilt
         shutil.rmtree(tmp_path / "blank")
-    assert len(wrote) > 20
+    assert during == [4] * 5

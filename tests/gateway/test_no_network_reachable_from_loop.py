@@ -15,7 +15,7 @@ reachability gate could see it::
     _handle_model_command                     (async def, gateway/slash_commands.py)
       _finish_switch                          (async def)
         _set_session_model_override           gateway/run.py  <- plain def
-          _model_override_is_persistable
+          _release_pinned_model_override
             _reresolve_model_override_credentials
               switch_model                    hermes_cli/model_switch.py
                 validate_requested_model      hermes_cli/models.py
@@ -92,6 +92,8 @@ NETWORK_SINK_DOTTED = frozenset({
     "httpx.request",
     "socket.create_connection",
     "request.urlopen",
+    "lane_door.get",
+    "lane_door.post",
 })
 NOQA_TOKEN = "# noqa: network-on-loop"
 
@@ -110,15 +112,15 @@ REACHABLE_BASELINE = frozenset({
     # rows below, via resolve_runtime_provider>_get_model_config>
     # _auto_detect_local_model, present on fork/main too). Measured against
     # fork/main c14e059f8f2: 17 sites before, 18 after; none newly reachable.
+    # t_2ec276a6: the same five chains end in agent/fork_ext/lane_door.py (get, urlopen), which sends for them.
     # Parity slice 2 (v0.23.0): four rows follow their coroutine out of run_turn.py; two are gone.
-    "gateway/run_inbound.py _inbound_model_context_length -> requests.get",
-    "gateway/run_startup.py _start_log_startup_environment -> open_credentialed_url",
+    "gateway/run_inbound.py _inbound_model_context_length -> lane_door.get",
+    "gateway/run_startup.py _start_log_startup_environment -> urlopen",
     "gateway/run_startup.py _start_recover_previous_run -> urlopen",
-    "gateway/run_turn_prepare.py _hmwa_check_persisted_route -> requests.get",
-    "gateway/run_background.py _run_background_task_inner -> requests.get",
-    "gateway/slash_commands_goals.py _handle_refine_command -> requests.get",
+    "gateway/run_background.py _run_background_task_inner -> lane_door.get",
+    "gateway/slash_commands_goals.py _handle_refine_command -> lane_door.get",
     "gateway/slash_commands_login.py _run_login -> urlopen",
-    "gateway/slash_commands_status.py _handle_status_command -> requests.get",
+    "gateway/slash_commands_status.py _handle_status_command -> lane_door.get",
     # Not blocking: the websockets client's own async create_connection, matched by name.
     "gateway/relay/ws_transport.py create_connection -> create_connection",
 })
@@ -298,13 +300,13 @@ def test_reresolve_calls_switch_model_with_the_probe_off():
     The reachability walk is name-based and cannot see a kwarg, so the
     contract is pinned at the call site.
     """
-    src = (_repo_root() / "gateway" / "run.py").read_text(encoding="utf-8")
+    src = (_repo_root() / "gateway" / "run_agent_cache.py").read_text(encoding="utf-8")
     calls = _reresolve_switch_model_calls(src)
     assert calls, "_reresolve_model_override_credentials no longer calls switch_model"
     bad = [c.lineno for c in calls if not _passes_probe_off(c)]
     assert not bad, (
         "_reresolve_model_override_credentials calls switch_model without "
-        f"probe_catalog=False at gateway/run.py:{bad} -- that is the 2026-09-24 "
+        f"probe_catalog=False at gateway/run_agent_cache.py:{bad} -- that is the 2026-09-24 "
         "sync GET /v1/models on the event loop."
     )
 

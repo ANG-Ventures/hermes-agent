@@ -403,15 +403,15 @@ def note_turn_persisted(agent):
 
 
 def repair_message_sequence_with_cursor(agent, messages: list[dict]) -> int:
-    """Run :func:`repair_message_sequence` and keep ``_last_flushed_db_idx`` consistent. Repair
-    shrinks the list in place; counting identity-preserved survivors of the flushed prefix gives
-    the exact new cursor, whereas a ``min()`` clamp would skip unflushed rows (used only without a snapshot)."""
+    """Run :func:`repair_message_sequence` and keep ``_last_flushed_db_idx`` consistent. Repair shrinks the list in place; counting
+    identity-preserved survivors of the flushed prefix gives the exact new cursor (a ``min()`` clamp skips unflushed rows)."""
     from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.session_persistence import repair_message_sequence_with_origins
 
     flush_cursor = getattr(agent, "_last_flushed_db_idx", None)
     flushed_ids = {id(m) for m in messages[:flush_cursor]} if isinstance(flush_cursor, int) and flush_cursor > 0 else None
     stamped_ids = {id(m) for m in messages if isinstance(m, dict) and m.get(_DB_PERSISTED_MARKER)}
-    repairs = repair_message_sequence(agent, messages)
+    repairs = repair_message_sequence_with_origins(agent, messages)
     if repairs > 0:
         # A stamped survivor that lost its marker was mutated in place by a merge/prune pass; the
         # bounded flush scan would skip past it inside the identity-matched prefix, so force a
@@ -1759,10 +1759,10 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     client_kwargs = dict(client_kwargs)
     if client_kwargs.get("base_url"):
         client_kwargs["base_url"] = _to_openai_base_url(client_kwargs["base_url"])
-    from agent.fork_ext.relay_headers import require_loopback_lane
+    from agent.fork_ext import lane_door
     from agent.openai_client_transport import install_http_client
-    loopback_lane = require_loopback_lane(
-        client_kwargs.get("base_url"), getattr(agent, "provider", ""), getattr(agent, "requested_provider", ""))
+    route = getattr(agent, "provider", ""), getattr(agent, "requested_provider", "")
+    loopback_lane = lane_door.require_loopback_lane(client_kwargs.get("base_url"), *route, api_key=client_kwargs.get("api_key"))
     try:
         from providers import get_provider_profile
 
@@ -1828,7 +1828,7 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     apply_xai_grok_proxy_headers(client_kwargs)
     # ``process_bootstrap.OpenAI`` is a lazy SDK proxy; resolved at call time so tests can patch it.
     from agent import process_bootstrap
-    client = install_llm_response_hook(process_bootstrap.OpenAI(**client_kwargs))
+    client = install_llm_response_hook(lane_door.sdk_client(process_bootstrap.OpenAI, *route, **client_kwargs))
     # Routing proxies name the deployment they served in a response header (#54864).
     from agent.served_model import install_served_model_capture
     install_served_model_capture(agent, client)

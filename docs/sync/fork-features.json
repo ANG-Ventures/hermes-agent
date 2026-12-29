@@ -385,7 +385,7 @@
     "surfaces": [
       "agent"
     ],
-    "proposed_canary": "/tmp/fork-e2e-lane/tests/test_fork_canary_relay_lane_headers.py (RED-proven: widen _POOL_AFFINITY_PROVIDERS -> 2 egress failures)",
+    "proposed_canary": "/tmp/fork-e2e-lane/tests/test_fork_canary_relay_lane_headers.py (RED-proven: widen the session_affinity gate (relay_headers._on_affinity_relay) -> 2 egress failures)",
     "coverage_gap": "Pre-existing tests/agent/test_pool_affinity_header.py (20 tests) collects clean, but did NOT assert (a) that the pool gate is a frozenset rather than a bare literal — the exact mechanism that silently killed stamping on the claude-app->claude-apr rename (#241, 2026-07-08) — nor (b) the no-signal fail-safe (absent platform AND absent HERMES_SESSION_SOURCE must classify background, so a headless burst cannot claim interactive headroom). Complement canary added."
   },
   {
@@ -1201,7 +1201,7 @@
       "hermes_cli/config_defaults.py",
       "hermes_cli/config_defaults_*.py"
     ],
-    "why": "2026-10-11 01:59-02:34 PT (the 02:14 cascade): a fable turn walked alr -> dtlr -> btpr -> bpr and the user got zero bytes for 34 minutes, because every lane kept its own clock (relay per_attempt_timeout_s 420 s, stale floor 600-840 s) and nothing spanned the chain. One clock now arms when a call starts waiting, posts a still-waiting line every fallback.still_waiting_notice_seconds (120) and cuts the attempt once fallback.no_first_byte_budget_seconds (600) is spent with a usable lane ahead. Upstream has none of these modules; a parity merge resolving chat_completion_helpers.py / turn_api_request.py / error_classifier.py toward upstream drops the arm/cut/classify call sites with no import error. Canaries d-cut, f-credit, g-field in tests/fork_canaries/test_fork_canary_fallback_recovery.py. t_e35032e2 (2026-10-15): on the buffering claude relay lanes (agent.fork_ext.relay_headers._POOL_CAPABILITY_PROVIDERS: alr/dtlr/btpr/bpr faces) the notice reads 'turn in progress on <lane> (buffering lane, first byte not visible until the turn ends): Ns elapsed; long outputs run 2-4 min; cut at <budget>s; ahead: ...' because the relay holds the whole body and a healthy 4k-19k token turn ran 90-257 s with upstream ttfb 1-7 s. Wording only: clock, cadence, cut and banner class are unchanged; other lanes keep the 'still waiting for a first reply' text.",
+    "why": "2026-10-11 01:59-02:34 PT (the 02:14 cascade): a fable turn walked alr -> dtlr -> btpr -> bpr and the user got zero bytes for 34 minutes, because every lane kept its own clock (relay per_attempt_timeout_s 420 s, stale floor 600-840 s) and nothing spanned the chain. One clock now arms when a call starts waiting, posts a still-waiting line every fallback.still_waiting_notice_seconds (120) and cuts the attempt once fallback.no_first_byte_budget_seconds (600) is spent with a usable lane ahead. Upstream has none of these modules; a parity merge resolving chat_completion_helpers.py / turn_api_request.py / error_classifier.py toward upstream drops the arm/cut/classify call sites with no import error. Canaries d-cut, f-credit, g-field in tests/fork_canaries/test_fork_canary_fallback_recovery.py. t_e35032e2 (2026-10-15): on the buffering claude relay lanes (agent.fork_ext.relay_headers.on_pool_capability_relay: alr/dtlr/btpr/bpr faces) the notice reads 'turn in progress on <lane> (buffering lane, first byte not visible until the turn ends): Ns elapsed; long outputs run 2-4 min; cut at <budget>s; ahead: ...' because the relay holds the whole body and a healthy 4k-19k token turn ran 90-257 s with upstream ttfb 1-7 s. Wording only: clock, cadence, cut and banner class are unchanged; other lanes keep the 'still waiting for a first reply' text.",
     "lifecycle": "upstream-intended",
     "upstream_ref": null,
     "absorbed_date": null,
@@ -1290,7 +1290,7 @@
       "agent/fork_ext/relay_quota.py",
       "agent/turn_api_error.py"
     ],
-    "why": "2026-10-12/13: ALR turns waited 10+ minutes on a relay quota 429/503 (x-relay-error-class quota_seat/quota_model, Retry-After ~1783 s) - the retry loop slept the 600 s Retry-After cap and retried the exhausted lane while dtlr/btpr/bpr sat untouched in the chain. A proven long quota on a pool relay now exhausts the attempt block on THIS error and the native walker takes the next lane; short/unproven waits, deploy drain and non-relay providers keep the in-place retry; with no usable fallback the turn fails loud after one call. Keyed on our relay's x-relay-error-class header and _POOL_CAPABILITY_PROVIDERS, so fork-permanent. turn_api_error.py exists upstream: resolving its handle_api_error hunk toward upstream restores the 600 s sleep with every other test green. The two exhaustion pins (~L174 retry_count = max_retries - 1, ~L233 fallthrough retry_count = max_retries) are redundant on the no-fallback path: dropping one alone stays green (measured), so a merge must keep at least one. Canaries a, b-short, b-unproven, c-pins, c-revert in tests/fork_canaries/test_fork_canary_fallback_recovery.py.",
+    "why": "2026-10-12/13: ALR turns waited 10+ minutes on a relay quota 429/503 (x-relay-error-class quota_seat/quota_model, Retry-After ~1783 s) - the retry loop slept the 600 s Retry-After cap and retried the exhausted lane while dtlr/btpr/bpr sat untouched in the chain. A proven long quota on a pool relay now exhausts the attempt block on THIS error and the native walker takes the next lane; short/unproven waits, deploy drain and non-relay providers keep the in-place retry; with no usable fallback the turn fails loud after one call. Keyed on our relay's x-relay-error-class header and relay_headers.on_pool_capability_relay, so fork-permanent. turn_api_error.py exists upstream: resolving its handle_api_error hunk toward upstream restores the 600 s sleep with every other test green. The two exhaustion pins (~L174 retry_count = max_retries - 1, ~L233 fallthrough retry_count = max_retries) are redundant on the no-fallback path: dropping one alone stays green (measured), so a merge must keep at least one. Canaries a, b-short, b-unproven, c-pins, c-revert in tests/fork_canaries/test_fork_canary_fallback_recovery.py.",
     "lifecycle": "fork-permanent",
     "upstream_ref": null,
     "absorbed_date": null,
@@ -3704,6 +3704,7 @@
       "tests/plugins/memory/test_mem0_readdress.py",
       "tests/plugins/memory/test_mem0_rerank_guard.py",
       "tests/plugins/memory/test_mem0_prefetch_current_turn.py",
+      "tests/plugins/memory/test_gbrain_note_text.py",
       "tests/plugins/memory/test_gbrain_recall_nonfinite_score.py",
       "tests/plugins/memory/test_gbrain_recall_score_scales.py",
       "tests/plugins/memory/test_mem0_capture_drain_crash_route.py",
@@ -3732,6 +3733,7 @@
       "plugins/memory/mem0/readdress.py",
       "plugins/memory/mem0/rerank_guard.py",
       "plugins/memory/mem0/temporal_parse.py",
+      "plugins/memory/mem0/turn_search.py",
       "plugins/memory/mem0/window.py"
     ],
     "why": "Upstream moved plugins/memory/mem0/__init__.py. The fork half (durable capture queue, secret scrub, recall gate, maintenance window) hangs off that file. Audit t_11272f83, id P02.",

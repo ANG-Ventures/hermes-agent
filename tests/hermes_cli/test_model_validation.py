@@ -1002,6 +1002,19 @@ class TestModelIdWhitespace:
         assert result["recognized"] is True
         assert not _spaces_message(result)
 
+    @pytest.mark.parametrize("listed", [["claude-opus-5-6"], None], ids=["not listed", "listing unreadable"])
+    @pytest.mark.parametrize("api_mode", ["anthropic_messages", "chat_completions"])
+    def test_a_chat_message_is_no_model_on_a_loopback_relay_lane(self, api_mode, listed):
+        """A chat message typed after ``/model`` became the model of the session, and each call got HTTP 400."""
+        result = _validate("please look at why the build is slow today", provider="claude-alr", api_models=listed,
+                           base_url="http://127.0.0.1:18818/anthropic", api_mode=api_mode)
+        assert (result["accepted"], result["persist"]) == (False, False)
+
+    def test_an_unlisted_spaced_id_on_a_custom_endpoint_is_still_taken(self):
+        result = _validate("My Custom Model", provider="custom", api_models=None, base_url="http://127.0.0.1:8000/v1",
+                           api_mode="chat_completions")
+        assert result["accepted"] is True
+
     def test_tab_in_cloud_id_is_still_rejected(self):
         result = _validate("claude\topus", provider="anthropic")
         assert result["accepted"] is False

@@ -16,26 +16,22 @@ a resumed session WRITE-CAPABLE asks this guard before loading history:
 Detection is persisted provenance (``sessions.is_kanban_owned``, or a store client's
 ``is_kanban_owned_session``: the session row's ``kanban`` source, checked across the compression
 lineage a resume would materialize) plus
-dispatch-time env for the exemption: a process that itself holds ``HERMES_KANBAN_TASK`` is a
+the execution record for the exemption: a process that itself runs under a card is a
 dispatcher-owned run — the one legitimate supervised continuation — and may proceed.
 """
 
 import logging
-import os
+
+from agent import execution
 
 logger = logging.getLogger(__name__)
 
 
 def _dispatcher_owned_run() -> bool:
-    """This process holds a dispatcher-granted Kanban task (``HERMES_KANBAN_TASK``, exactly
-    what ``_default_spawn`` injects into worker children). That is the grant boundary: only a
+    """This process runs under a card the dispatcher granted. That is the grant boundary: only a
     run the dispatcher owns — task, run id, claim, heartbeat — may continue a worker
     transcript, so it is exempt from the guard."""
-    try:
-        from gateway.session_context import get_session_env
-    except ImportError:  # no gateway context (plain CLI child) — read the process env
-        get_session_env = os.environ.get
-    return bool(str(get_session_env("HERMES_KANBAN_TASK", "") or "").strip())
+    return execution.current().task_id is not None
 
 
 def kanban_resume_refusal(db, session_id: str, *, persistence=None):

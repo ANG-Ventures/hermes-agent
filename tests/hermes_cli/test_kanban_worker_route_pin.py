@@ -19,6 +19,8 @@ from hermes_cli import kanban_db as kb
 from hermes_cli.auth import CODEX_RATE_LIMITED_CODE, AuthError
 from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
 
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
+
 
 @pytest.fixture
 def board(tmp_path, monkeypatch):
@@ -26,7 +28,6 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb.init_db()
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     # A dispatcher-spawned shell carries the CLAIMED pin of ITS card; an inherited
     # ``{"model": null, "provider": null}`` would seed this board as unpinned (15 reds
     # on a worker-run control worktree, t_b730782e). Pin reads come from the row.

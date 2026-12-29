@@ -43,13 +43,13 @@ from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_o
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
 from cron.jobs_model_pin import _apply_pin_update, _main_model_pin, resolve_model_update
 from cron.jobs_normalize import (
-    _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
+    _jobs_from_id_map, _normalize_base_url, _normalize_context_from, _normalize_failure_deliver, _normalize_job_optional_text,
 )
 from cron import jobs_time
-from cron.script_findings import failure_key, persisted_error
+from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, store_health
+from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -442,6 +442,7 @@ def _jobs_lock():
         # See #80703.
         _jobs_lock_state.load_stamp = None
         _jobs_lock_state.load_baseline = None
+        _jobs_lock_state.occ_notes = {}
         lock_fd = None
         acquired = False
         try:
@@ -488,6 +489,7 @@ def _jobs_lock():
             _jobs_lock_state.depth = 0
             _jobs_lock_state.load_stamp = None
             _jobs_lock_state.load_baseline = None
+            _jobs_lock_state.occ_notes = None
             _jobs_lock_state.degraded = False
             _jobs_lock_state.no_backend = False
     # Outside the lock: the coalesced jobs.json mirror (t_94e91559) takes its own section.
@@ -1802,7 +1804,7 @@ def load_jobs() -> list[dict[str, Any]]:
             skipped = [k for k, v in jobs.items() if not isinstance(v, dict)]
             if skipped:
                 notes.append(f"Skipping {len(skipped):d} non-dict entr{('y' if len(skipped) == 1 else 'ies')} in id-keyed jobs map: {', '.join(map(repr, skipped))}")
-            jobs = [{**v, "id": v.get("id") or k} for k, v in jobs.items() if isinstance(v, dict)]
+            jobs = _jobs_from_id_map(jobs)
             repair = "id-keyed jobs map flattened to list"
             unmergeable = True
         elif not isinstance(jobs, list):
@@ -1846,18 +1848,19 @@ def load_jobs() -> list[dict[str, Any]]:
         if not locked:
             with _jobs_lock():
                 return load_jobs()
-        if _destructive_ok():
-            export_runtime_to_json(keep_orphans=True)
-            if _runtime_db_path().exists():
-                # Only rows with no definition are left (kept, never dropped silently): remember
-                # the db's identity so later loads do not re-fold it, and say so once.
+        if not _destructive_ok():
+            _warn_degraded_fold_once()
+        elif not missing:  # else only the records define a job here: shown below first, as in sqlite mode
+            with contextlib.suppress(RuntimeRecordsUnshown):  # likewise, or recorded
+                export_runtime_to_json(keep_orphans=True)
+                # A database still there has only rows with no definition and retirements left (never
+                # dropped silently): remember its identity so later loads do not re-fold it, say so once.
                 _note_kill_switch_orphans_only()
                 _warn_json_mode_with_runtime_db()
-            return load_jobs()  # re-read the folded file
+                return load_jobs()  # re-read the folded file
         # R1: the fold retires rows, which a degraded lock forbids, so the database stays. R3:
         # json mode is in effect only once the fold has happened; until then this store is read
         # (and written, see _split_store) exactly as in sqlite mode.
-        _warn_degraded_fold_once()
         split = True
     file_jobs, read_stamp = jobs, pre_read_stamp
     if split:
@@ -1947,8 +1950,9 @@ def _db_identity(path: Path) -> Optional[tuple[int, int, int]]:
 def _kill_switch_pair_identity(path: Path) -> tuple[Optional[tuple[int, int, int]], ...]:
     # Prism ec644af502fe: a WAL commit changes the -wal file, not the main db's inode/size/mtime,
     # so the WAL identity is part of the key or a sibling's adopted rows would stay invisible.
+    # retired.json too: only a load that does not trust the remembered fold records a new entry.
     return (_db_identity(path), _db_identity(Path(str(path) + "-wal")),
-            _db_identity(_current_cron_store().jobs_file))
+            _db_identity(_current_cron_store().jobs_file), _db_identity(path.with_name(_rs.RETIRED_NAME)))
 
 
 def _kill_switch_orphans_only() -> bool:
@@ -2038,6 +2042,8 @@ def _record_mode() -> str:
     mode = _rs.overrides_mode()
     if mode == "0" or not _split_store():
         return "0"
+    if mode == "only" and not _rs.enabled():
+        return "both"  # the kill switch folds only what jobs.json shows, and ``only`` never writes it there
     if mode == "only" and not _rs.definitions_only():
         raise RuntimeError("only mode requires HERMES_CRON_DEFINITIONS_ONLY=1")
     return mode
@@ -2118,10 +2124,9 @@ def _effective_view(jobs, stamp, repair, data):
 def _leftover_view(jobs, stamp, repair, locked: bool):
     """``_effective_view`` in mode ``0``: what another mode left behind still counts until jobs.json shows it. The
     file is judged as it always was in this mode; a damaged one is repaired first and shows the records after that."""
+    if locked:
+        _recover_pending_now()  # a replacement or restore jobs.json already names brings its records first
     records = _stored_records("0")
-    if records is not None and locked:
-        _recover_pending_now()  # a replacement jobs.json already names finishes its records first
-        records = _stored_records("0")
     if records is None:
         return jobs, stamp, repair, None
     damaged = bool(repair)
@@ -2146,6 +2151,12 @@ def _new_retirements(records: Optional[_rs.Records]) -> list[dict[str, Any]]:
     return [e for e in _retired_entries()
             if records is None or ((e["id"], e["retired_at"]) not in records.retirements
                                    and e["retired_at"] > records.cleared.get(e["id"], ""))]
+
+
+def _held_back(records: _rs.Records) -> set[str]:
+    """The jobs only a clear keeps running: without its record their ``retired.json`` entry retires them again."""
+    listed = {e["id"] for e in _retired_entries()} & records.cleared.keys()
+    return listed - records.standing - {e["id"] for e in _new_retirements(records)}
 
 
 def _lost_job_ids(data, jobs: list[dict[str, Any]]) -> set[str]:
@@ -2524,11 +2535,6 @@ def clear_retired_job(job_id: str, *, by: str, why: str) -> list[str]:
             cleared = _rs.clear_retirements(conn, job_id, by, why)
             record_retirement_cleared(job_id, cleared, job, by=by, why=why)  # before the commit, as the removal's
         return cleared
-
-
-def _refuse_export_of_records(conn) -> None:
-    if _rs.has_records(conn):
-        raise RuntimeRetireRefused("cannot export cron definition records")
 
 
 def _save_with_records(jobs: list[dict[str, Any]], mode: str, *, removed_ids: Optional[Collection[str]],
@@ -3127,7 +3133,18 @@ def _mirror_after_section() -> None:
         _jobs_lock_state.mirror_flushing = False
 
 
-def _write_definitions_file(defs: list[dict[str, Any]], *,
+@contextlib.contextmanager
+def _no_mirror_flush():
+    """No mirror flush when a ``_jobs_lock`` section inside this block exits."""
+    prior = getattr(_jobs_lock_state, "mirror_flushing", False)
+    _jobs_lock_state.mirror_flushing = True
+    try:
+        yield
+    finally:
+        _jobs_lock_state.mirror_flushing = prior
+
+
+def _write_definitions_file(defs: list[dict[str, Any]], *, removed_ids: Collection[str] = (),
                             authoritative_rows: Optional[dict[str, dict[str, Any]]] = None) -> None:
     """Atomic temp+rename of *defs* as jobs.json. Used by the migration and the export only.
     Prism d925dce7cb01: the caller holds the lock, but a sibling whose lock acquisition timed out
@@ -3141,7 +3158,7 @@ def _write_definitions_file(defs: list[dict[str, Any]], *,
     tmp_path = None
     try:
         for attempt in range(_SAVE_JOBS_MERGE_ATTEMPTS + 1):
-            defs = _merge_unexpected_disk_jobs(defs)
+            defs = _merge_unexpected_disk_jobs(defs, removed_ids=removed_ids)
             if authoritative_rows:
                 # Prism 7b52062e31e5: the shrink-merge reconciles DEFINITIONS against a concurrent
                 # file; runtime comes from the rows, never from a file the merge saw. Re-overlay so
@@ -3152,7 +3169,7 @@ def _write_definitions_file(defs: list[dict[str, Any]], *,
             tmp_path = _stage_jobs_payload(jobs_file, defs)
             # Verify-after-stage, as _save_jobs_unlocked does: a sibling landing during
             # serialization forces another merge round.
-            if attempt < _SAVE_JOBS_MERGE_ATTEMPTS and _unmerged_disk_jobs(defs, None):
+            if attempt < _SAVE_JOBS_MERGE_ATTEMPTS and _unmerged_disk_jobs(defs, removed_ids):
                 _unlink_quiet(tmp_path)
                 tmp_path = None
                 continue
@@ -3189,9 +3206,75 @@ class RuntimeOrphansRefused(RuntimeRetireRefused):
     def __init__(self, ids: list[str]):
         self.ids = ids
         super().__init__(
-            f"{len(ids)} runtime row(s) have no definition in jobs.json ({', '.join(ids)}); "
+            f"{len(ids)} runtime row(s) or override(s) have no definition in jobs.json ({', '.join(ids)}); "
             f"refusing to retire {_rs.DB_NAME} (rows kept). Re-add the definitions, or pass "
             "--drop-orphans to discard them")
+
+
+class RuntimeRecordsUnshown(RuntimeRetireRefused):
+    """``runtime-export`` refused: jobs.json does not show every record of the database, or the database does
+    not have every entry of ``retired.json``."""
+
+    def __init__(self, unreadable: Collection[str], unrecorded: Collection[str] = ()):
+        if unrecorded:
+            super().__init__(
+                f"{_rs.RETIRED_NAME} retires job(s) {', '.join(sorted(unrecorded))}, and no load has recorded that; "
+                f"refusing to retire {_rs.DB_NAME} (nothing written). Load the store once (`hermes cron list`) first")
+            return
+        super().__init__(
+            f"{_rs.DB_NAME} holds changes made through the cron API that jobs.json does not show; refusing to "
+            "export (nothing written). " + (
+                f"Records of job(s) {', '.join(sorted(unreadable))} cannot be read: repair them first" if unreadable
+                else "A load with the records switched off writes them there; export after that"))
+
+
+def _export_snapshot(conn) -> tuple:
+    """``(records, records as stored, rows, ids of unreadable rows, row texts)``, one snapshot: what is parsed AND
+    what retire compares. The unreadable rows are counted (Prism 61ba1c33f294): a row that is not a JSON
+    object has no record to fold into, and dropping the database would delete it unread."""
+    conn.execute("BEGIN")
+    out = (_rs.read_records(conn, isolate=True), _rs.record_rows(conn), *_rs._rows_and_unreadable(conn),
+           _rs.row_texts(conn))
+    conn.execute("COMMIT")
+    return out
+
+
+def _refuse_export_over_records(jobs: list[Any], records: _rs.Records, stored: dict[str, list[tuple]], *, retire: bool,
+                                drop_orphans: bool, keep_orphans: bool) -> Collection[str]:
+    """Raise, before the export writes anything, when jobs.json (*jobs*) does not show the *records* or *retire*
+    would lose one. Returns the finished one-shots jobs.json must no longer list once the database that hides
+    them is gone; they never stop an export."""
+    finished = set() if keep_orphans else records.standing - records.removed  # the kill switch's load takes them out
+    listed = [j for j in jobs if not (isinstance(j, dict) and str(j.get("id")) in finished)]
+    unreadable = records.unreadable | {jid for jid, _ in records.torn}
+    if unreadable or _rs.effective_jobs(listed, records)[1] or (retire and _local_text_differs(listed, records)):
+        raise RuntimeRecordsUnshown(unreadable)
+    if retire and _rs.overrides_mode() != "0" and (new := _new_retirements(records)):  # mode 0 runs those jobs
+        raise RuntimeRecordsUnshown((), {e["id"] for e in new})
+    if retire and not keep_orphans and (held := _held_back(records)):  # --drop-orphans too: nobody asked to lose these
+        raise RuntimeRetireRefused(
+            f"{_rs.RETIRED_NAME} still lists job(s) {', '.join(sorted(held))}, and only the clear recorded in "
+            f"{_rs.DB_NAME} keeps them running; refusing to retire it (nothing written). Take those entries out of "
+            f"{_rs.RETIRED_NAME} first")
+    removals = [row for row in stored["job_retired"] if row[3] != "finished"]
+    if removals and retire and not (drop_orphans or keep_orphans):
+        raise RuntimeRetireRefused(
+            f"{_rs.DB_NAME} holds {len(removals)} retirement(s) of removed jobs, cleared ones included "
+            f"({', '.join(sorted({row[0] for row in removals}))}); refusing to retire it (nothing written). Pass "
+            "--drop-orphans to discard them")
+    return finished if retire else ()
+
+
+def _local_text_differs(jobs: list[Any], records: _rs.Records) -> bool:
+    """Whether a local definition says something else than jobs.json. The file wins; the mode ``0`` load that
+    drops the local one journals it first (``_show_records``), an export does not."""
+    for job in jobs:
+        jid = str(job.get("id")) if isinstance(job, dict) else ""
+        if jid in records.local:
+            local = _rs._apply_overrides(records.local[jid], records.overrides.get(jid, {}))[0]
+            if {k: v for k, v in local.items() if k != _rs.STALE_KEY} != _rs.strip_runtime(job):
+                return True
+    return False
 
 
 def _retire_runtime_rows(conn, folded: dict[str, str]) -> list[str]:
@@ -3219,7 +3302,11 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
     retires every row that HAS a definition and keeps only the orphan rows in the database.
     *retire* on a degraded jobs lock refuses on EVERY path, *keep_orphans* included (ruling R1;
     load_jobs checks ``_destructive_ok()`` before it calls here). Returns the number of jobs that
-    had a row."""
+    had a row.
+
+    Definition records (``_refuse_export_over_records``): refuses while jobs.json does not show them. *retire*
+    drops those it shows, and refuses over a removed job's retirement unless *drop_orphans* discards it
+    or *keep_orphans* keeps it."""
     with _jobs_lock():
         jobs_file = _current_cron_store().jobs_file
         cron_dir = _current_cron_store().cron_dir
@@ -3248,29 +3335,28 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             _record_load_baseline(jobs)
         _guard_against_test_write_to_live_store(jobs_file)
         _recover_pending_now()  # a generation the file names is part of the rows to export
-        # Count what we could NOT read (Prism 61ba1c33f294): a row that is not a JSON object has
-        # no record to fold into, and dropping the database would delete it unread.
         with _rs.connect(cron_dir) as conn:
-            conn.execute("BEGIN")  # one snapshot: the parsed rows AND the texts retire compares
-            _refuse_export_of_records(conn)
-            rows, unreadable = _rs._rows_and_unreadable(conn)
-            texts = _rs.row_texts(conn)
-            conn.execute("COMMIT")
+            records, stored, rows, unreadable, texts = _export_snapshot(conn)
+        gone = _refuse_export_over_records(jobs, records, stored, retire=retire, drop_orphans=drop_orphans,
+                                           keep_orphans=keep_orphans)
+        jobs = [j for j in jobs if not (isinstance(j, dict) and str(j.get("id")) in gone)]
+        rows = {jid: row for jid, row in rows.items() if jid not in records.standing}
         if unreadable and retire and not keep_orphans:
             raise RuntimeError(
                 f"{len(unreadable)} runtime row(s) in {_rs.DB_NAME} are not readable JSON objects "
                 f"({', '.join(unreadable)}); refusing to retire it (nothing written, rows kept)")
         file_ids = {str(j.get("id")) for j in jobs if isinstance(j, dict)}
-        orphans = sorted(jid for jid in rows if jid not in file_ids)
+        orphans = sorted((rows.keys() | records.overrides.keys()) - records.standing - file_ids)
         if orphans:
             if retire and not (drop_orphans or keep_orphans):
                 raise RuntimeOrphansRefused(orphans)
-            logger.warning("cron runtime-state: %d runtime row(s) have no definition in jobs.json"
+            logger.warning("cron runtime-state: %d runtime row(s) or override(s) have no definition in jobs.json"
                            " (%s); %s", len(orphans), ", ".join(orphans),
                            "dropped with the database" if retire and drop_orphans
                            else "kept in the database")
         # keep_orphans (kill switch, must not raise): unreadable rows are kept like orphans.
-        kept = ([] if drop_orphans else orphans) + unreadable
+        kept = ([] if drop_orphans else orphans) + unreadable + (sorted(records.standing) if keep_orphans else [])
+        stays = bool(kept or (keep_orphans and stored["job_retired"]))
         if unreadable:
             logger.error("cron runtime-state: %d unreadable runtime row(s) kept in %s: %s",
                          len(unreadable), _rs.DB_NAME, ", ".join(unreadable))
@@ -3286,24 +3372,25 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             # Only reachable without retire (retire refused above). The jobs list may predate a
             # sibling's write (the read is outside any cross-process lock): never publish it.
             raise RuntimeExportNotWritten(merged)
-        if applied or not kept:
-            _write_definitions_file(merged, authoritative_rows=rows)
+        if applied or gone or not stays:
+            _write_definitions_file(merged, authoritative_rows=rows, removed_ids=gone)
         changed: list[str] = []
         if retire and _destructive_ok():  # compare-and-delete the folded rows only
             with _runtime_txn() as conn:
-                changed = _retire_runtime_rows(
-                    conn, {j: texts[j] for j in rows if j not in kept and j in texts})
+                changed = _retire_runtime_rows(conn, {j: text for j, text in texts.items() if j not in kept})
+                changed += _rs.delete_records_if_unchanged(
+                    conn, stored, file_ids - records.standing if keep_orphans else None)
         if retire and changed:
             # A sibling wrote these rows after our snapshot: jobs.json carries the older value,
             # so the database (still the source of truth for them) is kept.
-            msg = (f"{len(changed)} runtime row(s) changed while exporting "
+            msg = (f"{len(changed)} runtime row(s) or record(s) changed while exporting "
                    f"({', '.join(changed)}); {_rs.DB_NAME} kept (those rows are newer than "
                    "jobs.json). Re-run the export")
             if keep_orphans:
                 logger.warning("cron runtime-state: %s", msg)
                 return applied
             raise RuntimeRetireRefused(msg)
-        if retire and kept:
+        if retire and stays:
             logger.warning("cron runtime-state: exported runtime fields of %d job(s) back into "
                            "jobs.json; %s kept for %d row(s)", applied, _rs.DB_NAME,
                            len(kept))
@@ -3323,10 +3410,11 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
             # and, under R4, a contended one refuses before writing. The txn only gives the check
             # a consistent read.
             with _runtime_txn() as conn:
-                _refuse_export_of_records(conn)
-                left = [r[0] for r in conn.execute("SELECT job_id FROM job_runtime").fetchall()]
+                left = [r[0] for r in conn.execute(
+                    "SELECT job_id FROM job_runtime UNION SELECT job_id FROM job_override"
+                    " UNION SELECT job_id FROM job_local UNION SELECT job_id FROM job_retired").fetchall()]
             if left:
-                msg = (f"{len(left)} runtime row(s) appeared while exporting "
+                msg = (f"{len(left)} runtime row(s) or record(s) appeared while exporting "
                        f"({', '.join(left)}); {_rs.DB_NAME} kept (not folded into jobs.json). "
                        "Re-run the export")
                 if keep_orphans:
@@ -3521,11 +3609,361 @@ def _with_job_runtime(job_id: Any, fn: Callable, missing: Any) -> Any:
         merged = _reconcile_job_fields(new_runtime, disk, base_runtime) if disk != base_runtime \
             else new_runtime
         _rs.upsert_rows(conn, {str(job_id): merged})
+    _write_occurrences({str(job_id): _rs.overlay_row(jobs[0], merged)})
     _flush_after_save(scope)
     return result
 
 
 _MISSING_FAST = object()
+
+
+# --- Occurrence rows beside the slot fields (docs/ontology/a1-providers-messages-cron.md, section 9, slice C2) ---
+#
+# ``records.cron_occurrences``: ``off`` (shipped) writes nothing; ``shadow`` keeps the ``occurrences`` table of
+# runtime_state.db in step with the slot fields and logs ``record_mismatch`` where it is not. The fields decide what
+# fires in every mode; until C4 reads the rows, ``on`` is the same as ``shadow``.
+#
+# A row follows the fields once they are committed, in a transaction of its own: a full disk makes SQLite drop the
+# whole transaction, savepoints too, so a shared one could lose a claim or a completion. A crash between the two
+# commits leaves the rows one step behind; the first scan of the next process brings them up.
+#
+# The points that change a slot only say what the fields cannot (``_note_occurrence``): how the old slot ended, which
+# slot a claim took, how a run ended. A writer that says nothing still gets rows that agree; a slot it gave up reads
+# ``cancelled``.
+#
+# ``done`` means the run is over, whatever its result: that is in the executions row of the same job and slot.
+# ``claimed`` covers the whole run: no writer in this module sees it start.
+
+_OCC_WAITING = ("due", "held")
+_OCC_IN_FLIGHT = ("claimed", "running")
+_OCC_BUSY_TIMEOUT_MS = 250  # a shadow row never waits longer than this for the database
+_OCC_PRUNE_INTERVAL_S = 3600.0
+_OCC_KEEP_CLOSED = 10  # per job. The store's 50 makes one prune hold the database for 1.2 s with 900 jobs.
+_occ_said: set[tuple[str, ...]] = set()  # mismatches (store, job, field) and failures (store, text) already logged
+_occ_brought_up: set[str] = set()  # stores whose rows this process has checked against every job
+_occ_pruned_at: dict[str, float] = {}
+
+
+@dataclass(frozen=True)
+class _Slots:
+    """What a job's fields say about its occurrences. Instants are UTC ISO text, as in the table."""
+
+    next_at: Optional[str] = None
+    pending: Optional[str] = None
+    restore: Optional[str] = None  # the scheduled slot under a queued run-now
+    owner: Optional[str] = None  # of the fire claim
+    refire_owed: bool = False  # an interrupted run waits for its restart_requeue / replay_pending
+    cause: occurrence_store.Cause = "schedule"  # of ``next_at``
+    prompt: Optional[str] = None
+    key: str = ""  # the expression ``next_at`` was computed from
+    key_stamped: bool = False  # else it is only the job's present one
+
+    def waiting(self, rows: list[occurrence_store.Occurrence]) -> list[str]:
+        """The slots still to run. A run-now of a one-shot past its time keeps ``next_run_at`` and the saved slot
+        while it runs, and uses that slot up."""
+        taken = any(r.state in _OCC_IN_FLIGHT and r.due_at == self.next_at and r.cause != "schedule" for r in rows)
+        return sorted({at for at in (self.next_at, self.pending, None if taken else self.restore) if at})
+
+
+def _occ_instant(value: Any) -> Optional[str]:
+    at = _parse_aware(value) if isinstance(value, str) else None
+    return at.astimezone(UTC).isoformat() if at is not None else None
+
+
+def _slots_of(job: Optional[dict[str, Any]]) -> _Slots:
+    if job is None:
+        return _Slots()
+    schedule, claim, pending = job.get("schedule") or {}, job.get("fire_claim"), job.get("pending_slot")
+    next_run = job.get("next_run_at")
+    retry, owed = job.get("unreachable_retry") or {}, job.get(RESTART_REQUEUE_KEY) or job.get("replay_pending")
+    cause: occurrence_store.Cause = "schedule"
+    if next_run and job.get("manual_run_at") == next_run:
+        cause = "manual"
+    elif next_run and (retry.get("at") == next_run or (
+            job.get("quota_hold_cron_expr") and job.get("quota_hold_until") == next_run)):
+        cause = "retry"
+    return _Slots(
+        next_at=_occ_instant(next_run),
+        pending=_occ_instant(pending.get("scheduled_at")) if isinstance(pending, dict) else None,
+        restore=_occ_instant(job.get(extra_fire.RESTORE_KEY)) if extra_fire.queued(job) else None,
+        owner=str(claim["by"]) if isinstance(claim, dict) and claim.get("by") else None,
+        refire_owed=bool(owed), cause=cause,
+        prompt=job.get("manual_run_prompt") if cause == "manual" else None,
+        key=str((schedule.get("kind") == "cron" and job.get(NEXT_RUN_EXPR_KEY)) or schedule.get("expr")
+                or schedule.get("run_at") or f"every {schedule.get('minutes')}m"),
+        key_stamped=schedule.get("kind") == "cron" and bool(job.get(NEXT_RUN_EXPR_KEY)))
+
+
+def _occurrences_on() -> bool:
+    """The switch of the profile that owns the store, not of the caller: two writers of one store must agree."""
+    from hermes_cli.record_switch import profile_mode
+
+    return profile_mode("cron_occurrences", _current_cron_store().cron_dir.parent) != "off"
+
+
+def _note_occurrence(job_id: Any, **said: Any) -> None:
+    """For the next save in this jobs-lock section: ``ended`` (state of a slot the job gives up), ``claimed`` (the
+    ``next_run_at``-style value and cause a fire claim takes), ``finished`` (a run ended; its success), ``unclaimed`` (the slot
+    that run used up and its cause, when it held no fire claim: ``cron run --wait``)."""
+    notes = getattr(_jobs_lock_state, "occ_notes", None)
+    if notes is not None:
+        notes.setdefault(str(job_id), {}).update(said)
+
+
+@contextlib.contextmanager
+def _occurrence_txn():
+    """A write transaction that gives up fast. As in ``_runtime_txn``, a file it made as root goes to the owner."""
+    base = _runtime_db_path()
+    fresh = not all(Path(str(base) + s).exists() for s in ("", "-wal", "-shm"))
+    try:
+        with _rs.connect(_current_cron_store().cron_dir) as conn:
+            assert conn is not None  # create=True
+            conn.execute(f"PRAGMA busy_timeout={_OCC_BUSY_TIMEOUT_MS}")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+    finally:
+        if fresh or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            _secure_runtime_db()
+
+
+def _occ_failed(exc: Exception) -> None:
+    said = (str(_runtime_db_path()), f"{type(exc).__name__}: {exc}")
+    if said not in _occ_said:
+        _occ_said.add(said)
+        logger.warning("cron_occurrences: rows not written to %s (%s); cron goes on by the job fields", *said)
+
+
+def _write_occurrences(records: dict[str, Optional[dict[str, Any]]], *, named_rows_only: bool = False) -> None:
+    """Bring the rows of *records* (merged job by id, None: removed) in step with their committed fields, then
+    compare. Never raises: nothing here may stop a fire. Caller holds ``_jobs_lock``."""
+    try:
+        notes = getattr(_jobs_lock_state, "occ_notes", None) or {}
+        said = {jid: notes.pop(jid, {}) for jid in records}
+        if not _occurrences_on():
+            _occ_brought_up.discard(str(_runtime_db_path()))  # the rows fall behind from here
+            return
+        if not records or _write_refused_by_r4():
+            return
+        from cron.runs_on import rows_for_this_host
+
+        # A job another computer runs keeps its rows in that computer's file.
+        here = {str(j["id"]) for j in rows_for_this_host(
+            [j for j in records.values() if j is not None], named_rows_only=named_rows_only)}
+        differ: list[tuple] = []
+        with _occurrence_txn() as conn:
+            for jid, job in records.items():
+                if job is None or jid in here:
+                    slots = _slots_of(job)
+                    _follow_slots(conn, jid, slots, said[jid], job or {})
+                    differ += [(jid, *found) for found in _occurrence_mismatches(conn, jid, slots)]
+        for jid, what, old, new in differ:
+            if (seen := (str(_runtime_db_path()), jid, what)) not in _occ_said:
+                _occ_said.add(seen)
+                logger.warning("record_mismatch name=cron_occurrences key=%s field=%s old=%r new=%r", jid, what, old, new)
+    except Exception as exc:  # health: allow BLE001 -- whatever fails here, the fields are committed and decide; it is logged
+        _occ_failed(exc)
+
+
+def _occurrences_after_save(jobs: list[Any], rows: dict[str, dict[str, Any]], deletes: Collection[str]) -> None:
+    """``_write_occurrences`` for what one save changed: *rows* as committed, and every job somebody noted."""
+    by_id = {str(j["id"]): j for j in jobs if isinstance(j, dict) and j.get("id")}
+    noted = getattr(_jobs_lock_state, "occ_notes", None) or {}
+    records: dict[str, Optional[dict[str, Any]]] = {jid: by_id[jid] for jid in noted if jid in by_id}
+    records.update({jid: _rs.overlay_row(by_id[jid], row) for jid, row in rows.items() if jid in by_id})
+    records.update(dict.fromkeys(deletes))
+    _write_occurrences(records)
+
+
+def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict[str, Any]) -> None:
+    now = _hermes_now().astimezone(UTC)
+    rows = occurrence_store.open_for(conn, jid)
+    move = occurrence_store.move
+    finished = "finished" in said
+    in_flight = [r for r in rows if r.state in _OCC_IN_FLIGHT]
+    over = None  # the run that ended in this write
+    for row in in_flight:
+        if row.owner == slots.owner:
+            continue
+        if slots.refire_owed:
+            to: occurrence_store.State = "interrupted"
+        elif finished and "unclaimed" not in said:
+            to, over = "done", row.id
+        else:  # released before it started, or its owner died
+            to = "due" if row.due_at in slots.waiting([]) else "cancelled"
+        move(conn, row.id, expect=row.state, to=to)
+    repeats = _occ_interrupted(conn, jid, slots, rows, bool(in_flight))
+    if slots.owner and not any(r.owner == slots.owner for r in in_flight):
+        slot, cause = said.get("claimed") or _occ_running_slot(job)
+        taken = _occ_ensure(conn, jid, _occ_instant(slot) or now.isoformat(), cause, slots.key, rerun=True)
+        assert taken is not None  # rerun=True
+        occurrence_store.claim(conn, taken, owner=slots.owner,
+                               lease_until=(now + timedelta(seconds=FIRE_CLAIM_TTL_SECONDS)).isoformat())
+    ended = said.get("ended") or (("missed" if in_flight or "unclaimed" in said else "done") if finished else "cancelled")
+    slot, cause = said.get("unclaimed") or (None, "manual")
+    alone = (_occ_instant(slot) or now.isoformat()) if "unclaimed" in said else None  # until a row takes it
+    rows = occurrence_store.open_for(conn, jid)
+    waiting = slots.waiting(rows)
+    for row in rows:
+        if row.state in _OCC_WAITING and row.due_at not in waiting:
+            # A slot still ahead was not missed, and no run used it up: it was only moved.
+            passed = row.due_at <= now.isoformat() or said.get("ended") == "done"
+            if row.due_at == alone:
+                to, alone = "done", None
+            else:
+                to = ended if passed else "cancelled"
+            move(conn, row.id, expect=row.state, to=to)
+    if alone:  # no slot, or ahead of the job's slot: a run of its own; else its slot has no waiting row
+        extra = _occ_ensure(conn, jid, alone, cause if slot else "manual", slots.key, rerun=True)
+        assert extra is not None  # rerun=True
+        move(conn, extra, expect="due", to="done")
+    for at in waiting:
+        cause, retry_of = "schedule", None
+        if at == slots.next_at and slots.cause != "schedule":
+            cause, retry_of = slots.cause, over if slots.cause == "retry" else None
+            if repeats and cause == "manual":
+                cause, retry_of = "replay" if (job.get("schedule") or {}).get("kind") == "once" else "requeue", repeats
+        taken = _occ_ensure(conn, jid, at, cause, slots.key, retry_of=retry_of, rekey=slots.key_stamped and at == slots.next_at,
+                            rerun=finished and not said["finished"])
+        if taken and at == slots.next_at and cause != "schedule":
+            conn.execute("UPDATE occurrences SET prompt=? WHERE id=? AND prompt IS NOT ?",
+                         (slots.prompt, taken, slots.prompt))
+
+
+def _occ_interrupted(conn, jid: str, slots: _Slots, rows: list[occurrence_store.Occurrence],
+                     was_in_flight: bool) -> Optional[str]:
+    """Keep a killed run's row ``interrupted`` while its re-fire is owed. Returns the row a re-fire now repeats."""
+    cut = [r.id for r in rows if r.state == "interrupted"]
+    if not slots.refire_owed:
+        for occ_id in cut:
+            occurrence_store.move(conn, occ_id, expect="interrupted", to="done")
+        return cut[-1] if cut else None
+    if not cut and not was_in_flight:  # request_restart_requeue comes after the killed run was recorded
+        last = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND state='done'"
+                            " ORDER BY updated_at DESC LIMIT 1", (jid,)).fetchone()
+        if last is not None:
+            occurrence_store.move(conn, last[0], expect="done", to="interrupted")
+    return None
+
+
+def _occ_running_slot(job: dict[str, Any]) -> tuple[Any, occurrence_store.Cause]:
+    """The slot of a claim taken before the rows were kept."""
+    claim = job["fire_claim"]
+    if extra_fire.is_extra(job):
+        return claim.get("at"), "manual"
+    if (job.get("schedule") or {}).get("kind") == "once":
+        return job.get("next_run_at") or claim.get("at"), "schedule"
+    stamp = job.get("last_dispatch") or {}
+    dispatched, ran = _parse_aware(stamp.get("dispatched_at") or ""), _parse_aware(job.get("last_run_at") or "")
+    if dispatched and ran and ran >= dispatched:  # that dispatch has run; a provider's claim leaves no stamp
+        return claim.get("at"), "schedule"
+    return stamp.get("scheduled_at") or claim.get("at"), "schedule"
+
+
+def _occ_ensure(conn, jid: str, at: str, cause: occurrence_store.Cause, key: str, *, retry_of: Optional[str] = None,
+                rekey: bool = False, rerun: bool = False) -> Optional[str]:
+    """The id of a waiting row at *at*, made when there is none. *rekey*: *key* also goes on a row that is there.
+    None: the slot's row is in flight or over, and nothing says it runs again (*rerun*)."""
+    here = [row for row in occurrence_store.open_for(conn, jid) if row.due_at == at]
+    for row in here:
+        if row.state in _OCC_WAITING:
+            if rekey and row.schedule_key != key and row.cause == "schedule":
+                conn.execute("UPDATE occurrences SET schedule_key=? WHERE id=?", (key, row.id))
+            return row.id
+    if here and not rerun:  # a one-shot's next_run_at stays on the slot, or the run-now, that is running
+        return None
+    if cause == "manual" and rerun:  # a restart re-fire: the tick's advance gave its slot up before this claim
+        left = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND due_at=? AND cause<>'schedule'"
+                            " AND state='missed'", (jid, at)).fetchone()
+        if left is not None:
+            occurrence_store.move(conn, left[0], expect="missed", to="due")
+            return left[0]
+    try:
+        return occurrence_store.plan(conn, jid, at, cause, schedule_key=key, retry_of=retry_of).id
+    except sqlite3.IntegrityError:
+        occ_id, state = _occ_slot_row(conn, jid, at)
+        if occ_id is None:
+            raise  # refused for another reason than the slot's one row
+    if state in ("missed", "cancelled"):  # the job is back on a slot it had left
+        conn.execute("UPDATE occurrences SET state='due', schedule_key=?, updated_at=? WHERE id=?",
+                     (key, datetime.now(UTC).isoformat(), occ_id))
+        return occ_id
+    if not rerun:
+        return None
+    return occurrence_store.plan(conn, jid, at, "retry", schedule_key=key, retry_of=occ_id).id
+
+
+def _occ_slot_row(conn, jid: str, at: str) -> tuple[Optional[str], Optional[str]]:
+    return conn.execute("SELECT id, state FROM occurrences WHERE job_id=? AND due_at=? AND cause='schedule'",
+                        (jid, at)).fetchone() or (None, None)
+
+
+def _occurrence_mismatches(conn, jid: str, slots: _Slots) -> list[tuple[str, Any, Any]]:
+    """``(field, by the fields, by the rows)`` where the two disagree; read back, not taken from the write."""
+    rows = occurrence_store.open_for(conn, jid)
+    waiting = [r for r in rows if r.state in _OCC_WAITING]
+    others = [r for r in rows if r.state not in _OCC_WAITING]
+    # A one-shot keeps its slot in next_run_at while it runs, and a slot that ran early comes up once more for the
+    # executions ledger to drop: the slot's own row says so already.
+    old = [at for at in slots.waiting(rows) if any(r.due_at == at for r in waiting)
+           or not (any(r.due_at == at for r in others) or _occ_slot_row(conn, jid, at)[1] == "done")]
+    pairs = [
+        ("open", old, sorted(r.due_at for r in waiting)),
+        ("next_run_at", min([*old, *(r.due_at for r in others)], default=None),
+         occurrence_store.next_run_at(conn, jid)),
+        ("fire_claim", [slots.owner] if slots.owner else [], [r.owner for r in others if r.state in _OCC_IN_FLIGHT]),
+    ]
+    if not slots.refire_owed:  # the other way round is a run killed before the rows were kept
+        pairs.append(("refire_owed", 0, sum(r.state == "interrupted" for r in others)))
+    for row in waiting:
+        if row.due_at == slots.next_at and row.due_at != slots.pending:
+            if row.cause == "schedule" and slots.key_stamped:
+                pairs.append(("next_run_expr", slots.key, row.schedule_key))
+            pairs.append(("manual_run_prompt", bool(slots.prompt), bool(row.prompt)))  # its text stays out of the log
+    return [pair for pair in pairs if pair[1] != pair[2]]
+
+
+def _bring_up_occurrences(jobs: list[dict[str, Any]], named_rows_only: bool) -> None:
+    """Once per process and store, and again after ``off``: the rows of every job, for a switch just turned on or a
+    crash between a field's commit and its row's."""
+    store = str(_runtime_db_path())
+    try:
+        if not _occurrences_on():
+            _occ_brought_up.discard(store)
+            return
+        if store in _occ_brought_up or not _split_store():
+            return
+        _occ_brought_up.add(store)  # before the write: a store that refuses rows must not cost every scan a try
+        records: dict[str, Optional[dict[str, Any]]] = {
+            str(j["id"]): j for j in jobs if j.get("id")}  # the scan gives the others an id, and its save their rows
+        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+            for (jid,) in conn.execute("SELECT DISTINCT job_id FROM occurrences WHERE state IN"
+                                       " ('due','claimed','running','held','interrupted')").fetchall() if conn else ():
+                records.setdefault(jid, None)
+    except Exception as exc:  # health: allow BLE001 -- as in _write_occurrences
+        _occ_failed(exc)
+        return
+    _write_occurrences(records, named_rows_only=named_rows_only)
+
+
+def prune_occurrences() -> None:
+    """Drop old closed rows, at most hourly per store. The tick calls it once its jobs are dispatched."""
+    store = str(_runtime_db_path())
+    try:
+        if time.monotonic() - _occ_pruned_at.get(store, -_OCC_PRUNE_INTERVAL_S) < _OCC_PRUNE_INTERVAL_S:
+            return
+        if not _occurrences_on() or not _split_store() or not _runtime_db_path().exists() or not _runtime_write_allowed():
+            return
+        _occ_pruned_at[store] = time.monotonic()
+        with _occurrence_txn() as conn:
+            occurrence_store.prune(conn, keep_per_job=_OCC_KEEP_CLOSED)
+    except Exception as exc:  # health: allow BLE001 -- as in _write_occurrences
+        _occ_failed(exc)
 
 
 def _flush_after_save(scope: _SingleJobScope) -> None:
@@ -4125,6 +4563,7 @@ def _save_split_unlocked(
             with _runtime_txn() as conn:
                 rows, deletes, disk_rows = merged_changes(conn)
                 _rs.upsert_rows(conn, rows, delete_ids=deletes, current=disk_rows)
+            _occurrences_after_save(jobs, rows, deletes)
             refresh_baseline()
         return
 
@@ -4133,17 +4572,19 @@ def _save_split_unlocked(
         _jobs_lock_state.load_baseline = None
     gen = uuid.uuid4().hex
     with _gen_owner_lock(gen):  # held until the generation is applied or discarded
-        _save_split_two_phase(gen, defs, merged_changes, removed_ids=removed_ids,
-                              replace=replace, base_defs=base_defs,
-                              saved_baseline=saved_baseline, records=records)
+        rows, deletes = _save_split_two_phase(gen, defs, merged_changes, removed_ids=removed_ids,
+                                              replace=replace, base_defs=base_defs,
+                                              saved_baseline=saved_baseline, records=records)
+    _occurrences_after_save(jobs, rows, deletes)
     refresh_baseline()
 
 
 def _save_split_two_phase(gen, defs, merged_changes, *, removed_ids, replace, base_defs,
-                          saved_baseline, records) -> None:
+                          saved_baseline, records) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Stage -> rename -> apply for ``_save_split_unlocked`` (caller holds the generation's owner
     lock). Each staged row records the row it was computed from, so ``apply_pending`` merges a
-    sibling's intervening write instead of replacing it (Prism 682ece27eb8b)."""
+    sibling's intervening write instead of replacing it (Prism 682ece27eb8b). Returns the changed
+    rows and the deleted ids."""
     with _runtime_txn(lands=False) as conn:
         rows, deletes, disk_rows = merged_changes(conn)
         rows = {jid: r for jid, r in rows.items()
@@ -4209,6 +4650,7 @@ def _save_split_two_phase(gen, defs, merged_changes, *, removed_ids, replace, ba
             _rs.mark_due(conn)
         else:
             _record_mirror_written(conn, seq)
+    return rows, deletes
 
 
 _MIRROR_MARK_RE = re.compile(
@@ -4814,11 +5256,33 @@ def _next_run_or_reject_past_oneshot(
 # D-lane first, then a B-lane. A job pinned to an A-lane with no chain of its own is otherwise
 # pin-filtered by the scheduler (``_filter_fallback_chain_for_pinned_job``) down to alr->alr,
 # which lane-fallback-census pages (t_6c0138c7; hand fixes t_a23f5558, t_edf30aab, t_c10eb59a).
-_A_LANE_DEFAULT_FALLBACK_PROVIDERS = ("claude-dtlr", "claude-btpr")
+# The lanes are ``cron.a_lane_fallback_providers``: a client install must not get our relays.
+def _a_lane_fallback_providers() -> list[str]:
+    """The configured lanes, ``[]`` for none. A malformed value or an unreadable config.yaml raises:
+    reading either as the default would store a relay the config meant to exclude. ``auto`` is
+    refused because the runtime resolves it to whatever provider the profile has, not a named lane."""
+    from hermes_cli.config import cfg_get
+    from hermes_cli.config_store import ConfigLayer, ConfigStore, OnReadError
+
+    try:
+        config = ConfigStore.active().read(ConfigLayer.MERGED, on_error=OnReadError.RAISE, readonly=True)
+    except Exception as exc:
+        raise ValueError(
+            "config.yaml cannot be read, so cron.a_lane_fallback_providers is unknown and the job was not "
+            f"created; fix the file first ({type(exc).__name__})") from exc
+    lanes = cfg_get(config, "cron", "a_lane_fallback_providers")
+    if lanes is None:
+        return []
+    if not isinstance(lanes, list) or not all(
+            isinstance(lane, str) and lane.strip().lower() not in ("", "auto") for lane in lanes):
+        raise ValueError(
+            "cron.a_lane_fallback_providers in config.yaml must be a list of provider names, "
+            "without 'auto' ([] = none)")
+    return [lane.strip() for lane in lanes]
 
 
 def _apply_a_lane_default_fallback(job: dict[str, Any]) -> None:
-    """Give a new A-lane-pinned job the ruling's chain (dtlr, then btpr, same model) plus
+    """Give a new A-lane-pinned job the configured chain (default dtlr, then btpr; same model) plus
     ``allow_cross_provider_fallback`` so the scheduler's pin filter keeps it. A job that already
     carries a ``fallback`` or the opt-in is left alone. A rung whose lane list refuses the model
     is dropped (never a route the job cannot fire on); an unreadable list is admitted, as
@@ -4836,7 +5300,7 @@ def _apply_a_lane_default_fallback(job: dict[str, Any]) -> None:
     # ids, so each rung is checked with the slot's current id (Prism 07e86974b011).
     check = slot_resolve(model)[0] or model
     chain = []
-    for rung in _A_LANE_DEFAULT_FALLBACK_PROVIDERS:
+    for rung in _a_lane_fallback_providers():
         try:
             ok = resolve(rung, check, resolve_aliases=False).ok
         except Exception:
@@ -5851,18 +6315,17 @@ def note_fire_forward_failure(job_id: str, detail: str) -> bool:
     return _with_job(job_id, apply, False)
 
 
-# hermes-home's house DEFERRED rc (scripts/lib/cron_exit_contract.py DEFERRED_RC), as the script
-# runner renders it (cron/scheduler_script.py "Script exited with code N").
-_DEFERRED_EXIT_RE = re.compile(r"^Script exited with code 76\b")
+def running_outcome(job: dict[str, Any], error: Optional[str]) -> Optional[run_outcome.RunOutcome]:
+    """The outcome of *job*'s run in progress, which failed with *error*; outside a run, *error* parsed."""
+    run_outcome.stamp_job(run := {"id": job.get("id")})
+    return run_outcome.from_row(run.get("last_outcome"), error)
 
 
-def is_deferred_exit(error: Optional[str]) -> bool:
+def is_deferred_exit(error: Optional[str], outcome: Optional[run_outcome.RunOutcome] = None) -> bool:
     """True when *error* is the script runner's rc 76 (house DEFERRED: the job did not run).
     One rule for the run record (last_status "deferred") and the failure pager (no page)."""
-    return bool(_DEFERRED_EXIT_RE.match(error or ""))
-
-
-_SCRIPT_RC_RE = re.compile(r"^Script exited with code (\d+)\b")
+    exited = script_exit(error, outcome)
+    return exited is not None and exited.exit_code == run_outcome.DEFERRED_RC
 
 
 def is_declared_findings_exit(job: dict[str, Any], error: Optional[str]) -> bool:
@@ -5870,13 +6333,9 @@ def is_declared_findings_exit(job: dict[str, Any], error: Optional[str]) -> bool
     the job found something AND paged it itself (hermes-home scripts/lib/cron_signal_exits.py, written
     into the row by cron-dashboard-refresh). Not a failure for the streak or the failure lane
     (t_ad5e6f81). 1 (any traceback), 2 (blind) and 76 never count; a traceback never counts."""
-    m = _SCRIPT_RC_RE.match(error or "")
-    if not (m and job.get("no_agent")) or "Traceback (most recent call last)" in (error or ""):
-        return False
-    declared = job.get("findings_rc")
-    declared = declared if isinstance(declared, list) else [declared]
-    codes = {c for c in declared if isinstance(c, int) and not isinstance(c, bool)} - {0, 1, 2, 76}
-    return int(m.group(1)) in codes
+    exited = script_exit(error, running_outcome(job, error)) if job.get("no_agent") else None
+    return exited is not None and run_outcome.from_exit(
+        exited.exit_code or 0, error or "", "", findings_rc=job.get("findings_rc")).kind == "findings"
 
 
 def _record_run_outcome(
@@ -5889,8 +6348,12 @@ def _record_run_outcome(
     ``no_change`` tick, or an empty/gated script run). The desktop's Bell tray reads it to tell
     results worth surfacing from bookkeeping-only ticks; a later run overwrites it either way.
     """
+    _note_occurrence(job.get("id"), finished=success)
     job["last_run_at"] = now
     job["last_run_silent"] = bool(silent)
+    last_outcome = run_outcome.from_row(job.get("last_outcome"), job.get("last_error"))
+    run_outcome.stamp_job(job)
+    outcome = run_outcome.from_row(job.get("last_outcome"), error)
     job.pop("manual_run_at", None)
     job.pop("manual_run_restore_at", None)
     # The transient manual-run context is single-fire: the run that just completed consumed it.
@@ -5899,20 +6362,21 @@ def _record_run_outcome(
     # rc 76 is the house DEFERRED exit (hermes-home scripts/lib/cron_exit_contract.py DEFERRED_RC:
     # host in its other OS / outside its window). The job did not run, so it is neither a failure nor a
     # success: last_status "deferred", failure_streak left where it was (t_5c58441f).
-    deferred = not success and status is None and is_deferred_exit(error)
+    deferred = not success and status is None and is_deferred_exit(error, outcome)
     cancelled = status == "cancelled"  # an operator stop is not a failure
     # Consecutive failures carrying the same error (failure_key: the FINDINGS when printed, t_c7381202) — read (before this write) by
     # the scheduler's repeated-error page gate, which pages a stuck no_agent job once instead
     # of per tick (t_04822736). Any success or changed error resets.
     if success or not error or deferred or cancelled:
         job["error_repeat_streak"] = 0
-    elif job.get("last_status") == "error" and failure_key(job.get("last_error")) == failure_key(error):
+    elif job.get("last_status") == "error" and (
+            failure_key(job.get("last_error"), last_outcome) == failure_key(error, outcome)):
         job["error_repeat_streak"] = int(job.get("error_repeat_streak") or 0) + 1
     else:
         job["error_repeat_streak"] = 1
     job["last_status"] = status or ("deferred" if deferred else (
         "error" if not success else ("delivery_failed" if delivery_failed else "ok")))
-    job["last_error"] = None if success or cancelled else persisted_error(error)
+    job["last_error"] = None if success or cancelled else persisted_error(error, outcome)
     if success:
         # Healthy run: drop the alert-once dedup markers so a FUTURE break re-alerts, and clear
         # the forward-failure stamp so it only describes CURRENT auto-fire health.
@@ -5931,7 +6395,7 @@ def _record_run_outcome(
         # failure_streak, erasing the only job-level trace that a run ever failed, so a monitor
         # sampling jobs.json sees a permanently green job. last_failure survives success (latest
         # failure wins); the recency window is the consumer's call.
-        job["last_failure"] = {"at": now, "detail": persisted_error(error) or (status or "run failed")}
+        job["last_failure"] = {"at": now, "detail": persisted_error(error, outcome) or (status or "run failed")}
     if delivery_failed or not (silent or status == "delivery_queued"):  # no send finished yet
         job["last_delivery_error"] = jobs_error_text.sanitize_persisted_error(delivery_error)
     # Clear both claims: the run is over, so the job is claimable again.
@@ -6061,6 +6525,8 @@ def mark_job_run(
                     "mark_job_run: job_id %s fire claim owner changed; discarding stale completion",
                     job_id)
                 return False
+        if defer_to_live_fire_claim:
+            _note_occurrence(job_id, unclaimed=extra_fire.slot_used(job, _hermes_now(), True))
         now = _hermes_now().isoformat()
         extra = extra_fire.is_extra(job)  # read before the outcome clears the claim
         held = extra_fire.held_markers(job) if extra else {}
@@ -6121,13 +6587,12 @@ def correct_counted_run_outcome(
         job["last_status"] = "ok" if success else "error"
         job["last_error"] = None if success else persisted_error(error)
         job["error_repeat_streak"] = 0 if success else 1
+        job["failure_streak"] = 0 if success else streak + 1
+        run_outcome.stamp_job(job)
         if success:
             job.pop("preflight_alerted", None)
             job.pop("last_fire_error", None)
             job.pop(RESTART_REQUEUE_COUNT_KEY, None)
-            job["failure_streak"] = 0
-        else:
-            job["failure_streak"] = streak + 1
         save_jobs(jobs)
         return True
 
@@ -6322,6 +6787,7 @@ def advance_next_runs(job_ids) -> int:
                 job["schedule"], now, timezone=job.get("timezone"))
             if new_next and new_next != job.get("next_run_at"):
                 _record_interval_fire(job, now_dt, tick=True)
+                _note_occurrence(job["id"], ended="missed")  # a dispatched slot stays: pending_slot holds it
                 job["next_run_at"] = new_next
                 _stamp_next_run_expr(job)
                 advanced += 1
@@ -6406,6 +6872,7 @@ def claim_job_for_fire(
             completed, watermark = False, None  # recurring: a duplicate beats a silent skip
         if completed:
             if recurring:
+                _note_occurrence(job_id, ended="done")
                 nxt = compute_next_run(
                     job["schedule"], now.isoformat(), timezone=job.get("timezone"))
                 if nxt:
@@ -6973,6 +7440,7 @@ def _retire_expired_oneshot(d: _DueJob, manual_run: bool = False) -> bool:
         d.scan.on_saved.append(lambda job=d.job, due=d.next_run: write_missed(
             job, due, window_seconds=(
                 ONESHOT_GRACE_SECONDS if job.get("catch_up") is False else catchup_s)))
+        _note_occurrence(d.job["id"], ended="missed")
         d.scan.retire(d.job["id"])
         d.scan.on_saved.append(lambda job=d.job: record_cron_missed(job))
         d.scan.on_saved.append(lambda job=d.job, first=d.next_run: _book_missed(
@@ -7121,6 +7589,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
             return False
         completed_at = watermark = None  # recurring: a duplicate beats a silent skip
     if completed_at:
+        _note_occurrence(job["id"], ended="done")
         if not recurring:
             _settle_completed_oneshot(job, scan, completed_at)
             return False
@@ -7157,6 +7626,7 @@ def _evaluate_due_job(job: dict[str, Any], scan: _DueScan, run_claim_ttl: float)
     if recurring and not manual_run and job["id"] in scan.skip_slots:
         # Before the pending-slot stamp below: a stamped slot that nobody claims is restored and run late.
         if new_next := d.recompute_next():
+            _note_occurrence(job["id"], ended="missed")
             scan.persist(job["id"], next_run_at=new_next)
         return False
 
@@ -7239,6 +7709,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
     from cron.runs_on import rows_for_this_host
 
     raw_jobs = load_jobs()
+    _bring_up_occurrences(raw_jobs, named_rows_only)  # first: a slot this scan drops needs a row to close
     scan = _DueScan(raw_jobs, _hermes_now(), skip_slots=skip_slots)
     scan.needs_save = _normalize_due_scan_records(raw_jobs)
     jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
@@ -7413,13 +7884,14 @@ def _prune_job_output(job_output_dir: Path, keep: int) -> int:
     return deleted
 
 
-def save_job_output(job_id: str, output: str):
-    """Save job output to file."""
+def save_job_output(job_id: str, output: str, *, stem: Optional[str] = None):
+    """Save job output to file. A caller that may save the same report twice passes its own ``stem``, so
+    the second write replaces the first; it starts with the timestamp, which is what pruning sorts on."""
     ensure_dirs()
     job_output_dir = _job_output_dir(job_id)
     _ensure_cron_dir(job_output_dir)
     _secure_dir(job_output_dir)
-    output_file = job_output_dir / f"{_hermes_now().strftime('%Y-%m-%d_%H-%M-%S')}.md"
+    output_file = job_output_dir / f"{stem or _hermes_now().strftime('%Y-%m-%d_%H-%M-%S')}.md"
     atomic_write_text(output_file, output, tmp_prefix=".output_", mode=0o600)
     _secure_file(output_file)
     # Bound per-job output growth so long-running deploys don't fill the disk (#52383).

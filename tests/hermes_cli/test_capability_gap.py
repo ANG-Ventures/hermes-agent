@@ -23,6 +23,8 @@ from tools import capability_gap_hooks as hooks
 from tools import rail_preflight as rp
 from hermes_cli import kanban_worker_hosts as kwh
 
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
+
 REPO = Path(__file__).resolve().parents[2]
 
 FHO_STUB = '''
@@ -82,7 +84,6 @@ def _card(monkeypatch, *, owned=True):
         conn.close()
     if owned:
         monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
-        monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
         monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run.id))
     else:
         monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)

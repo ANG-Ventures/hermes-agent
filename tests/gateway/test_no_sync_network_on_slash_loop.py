@@ -5,7 +5,7 @@ respond". The event-loop watchdog (PHASE=event_loop_blocked seconds=10) caught t
 
     slash_commands._handle_model_command -> _finish_switch (async)
       -> GatewayRunner._set_session_model_override            (sync, called inline)
-      -> _model_override_is_persistable -> _reresolve_model_override_credentials
+      -> _release_pinned_model_override -> _reresolve_model_override_credentials
       -> hermes_cli.model_switch.switch_model -> models.validate_requested_model
       -> fetch_api_models -> urllib.request.urlopen(timeout=5.0) -> socket.connect
 

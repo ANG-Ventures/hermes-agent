@@ -80,7 +80,7 @@ def _serve(request, receive, wire, pause):
             raise RuntimeError(reply["error"])
         return reply["result"]
 
-    with receipt.worker_context(request.get("update_id")):
+    with receipt.worker_context(request.get("update_id"), request.get("caller")):
         try:
             load_package_definitions(request.get("packages", []))
             operation = request["operation"]

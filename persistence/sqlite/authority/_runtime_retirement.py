@@ -66,7 +66,7 @@ def delete_in_transaction(holder, conn, session_id, payload, *, media_root, owne
     from ._runtime_guards import require_idle, delete_targets
     from ..conversation._store.core import _delete_unreferenced_system_prompts
     from ..conversation._store.messages import _bump_conversation_generation
-    from ..conversation._store.retirement import retire_sessions
+    from ..conversation._store.retirement import FILE_STORES, retire_sessions
     targets = delete_targets(conn, session_id, owner)
     if payload.get('keep_pinned'):
         # In the writer's transaction, over the writer's own target walk: a pin set after the caller's
@@ -75,7 +75,7 @@ def delete_in_transaction(holder, conn, session_id, payload, *, media_root, owne
                         (json.dumps(targets),)).fetchone() is not None:
             raise AuthorityRefusal('session_pinned', field='session_id', detail='the delete would remove a pinned chat')
     require_idle(holder, conn, targets)
-    retire_sessions(conn, targets, media_root=media_root)
+    retire_sessions(conn, targets, media_root=media_root, files=holder in FILE_STORES)
     for sid in targets:
         _bump_conversation_generation(holder, conn, sid, 'session_reset')
         conn.execute('UPDATE sessions SET parent_session_id=NULL, runtime_revision=runtime_revision+1 WHERE parent_session_id=?', (sid,))

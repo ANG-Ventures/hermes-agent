@@ -171,6 +171,44 @@ def test_unreadable_session_context_fails_closed(monkeypatch):
     assert elapsed < 5
 
 
+@pytest.mark.parametrize("base_url, own_process, status", [
+    ("http://127.0.0.1:1/unrouted-claude-alr", True, "rejected"),
+    ("http://127.0.0.1:1/unrouted-claude-alr", False, "dispatched"),  # here its fallback chain can still serve it
+    ("http://127.0.0.1:1/v1", True, "dispatched"),  # an endpoint of the user's own that happens to use port 1
+])
+def test_a_unit_on_a_lane_without_an_address_is_not_dispatched(monkeypatch, base_url, own_process, status):
+    """t_e3b71296: the gateway had no address for the lane, the unit's process did, and the unit refused the
+    difference after the reply had said dispatched."""
+    from tools import async_delegation_kanban
+
+    dt, seen = _seams(monkeypatch)
+    build = dt._build_child_agent
+
+    def routed(**kw):
+        child = build(**kw)
+        child._fallback_chain = []
+        child.reasoning_config = child.providers_allowed = child.providers_ignored = child.providers_order = None
+        child._boomerang_parent_route = {
+            "source": "parent", "model": "m", "provider": "claude-alr", "api_mode": "anthropic_messages",
+            "base_url": base_url, "fallback_chain": [], "request_overrides": {}}
+        return child
+
+    monkeypatch.setattr(dt, "_build_child_agent", routed)
+    monkeypatch.setattr(async_delegation_kanban, "ineligible_reason",
+                        lambda **kw: None if own_process else "knob_in_process")
+    monkeypatch.setattr(async_delegation_kanban, "parent_route", lambda *a: {})
+    monkeypatch.setattr(async_delegation, "kanban_launch_runtime", lambda *a: None)
+    monkeypatch.setattr(async_delegation, "dispatch_async_delegation_batch",
+                        lambda **kw: {"status": "dispatched", "delegation_id": kw["delegation_id"]})
+    set_session_vars(platform="discord", chat_id="c", session_key="agent:main:discord:c",
+                     session_id="parent-sess", async_delivery=True)
+    out, _ = _delegate(dt, _parent())
+    assert out["status"] == status, out
+    if status == "rejected":
+        assert out["reason"] == "route_unavailable" and "claude-alr" in out["error"] and out["started"] is False
+        assert len(seen["closed"]) == len(seen["built"]) == 1 and seen["ran"] == []
+
+
 def test_refusal_after_construction_closes_children_unrun(monkeypatch):
     """Preflight passed, then another dispatch took the slot: the built child is closed, never joined."""
     dt, seen = _seams(monkeypatch)

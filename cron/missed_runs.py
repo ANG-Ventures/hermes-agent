@@ -102,7 +102,7 @@ def fast_forward_missed_recurring(d: Any, grace: int) -> bool:
     never calls advance_next_run. mark_job_run re-anchors on completion, so the value is
     provisional.
     """
-    from cron.jobs import _elapsed_seconds, record_cron_missed
+    from cron.jobs import _elapsed_seconds, _note_occurrence, record_cron_missed
 
     if _elapsed_seconds(d.scan.now, d.next_run_dt) <= grace:
         return False
@@ -113,6 +113,7 @@ def fast_forward_missed_recurring(d: Any, grace: int) -> bool:
     missed = count_missed_slots(d.schedule, d.next_run, d.scan.now, timezone=d.job)
     capped = missed >= _MAX_COUNTED_SLOTS
     if skipped_on_to(d.job, d.next_run_dt, d.scan.now, grace):
+        _note_occurrence(d.job["id"], ended="missed")
         logger.info(
             "Job '%s' missed its scheduled time (%s, grace=%ds). "
             "Skipping %d missed occurrence(s) because catch-up is off for this job; next run: %s",

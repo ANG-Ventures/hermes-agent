@@ -305,7 +305,7 @@ def _seed_cron_session(
     scope_id (Slack team id) are all part of it, so callers pass exactly what the reply carries."""
     from gateway.config import Platform
     from gateway.session import SessionSource
-    from gateway.mirror import mirror_to_session
+    from gateway.mirror import Mirror, mirror_to_session
     seeded_session_id: Optional[str] = None
     session_store = getattr(adapter, "_session_store", None)
     if session_store is not None:
@@ -330,11 +330,11 @@ def _seed_cron_session(
             # bails on populated chats.
             _entry = session_store.get_or_create_session(dest_source)
             seeded_session_id = getattr(_entry, "session_id", None)
-    return mirror_to_session(
-        platform_name, str(chat_id), _cron_mirror_message(job, text),
-        source_label="cron", thread_id=thread_id, user_id=user_id, role="user",
-        session_id=seeded_session_id,
-    )
+    mirrored = mirror_to_session(
+        platform_name, str(chat_id), _cron_mirror_message(job, text), source_label="cron",
+        thread_id=thread_id, user_id=user_id, role="user", session_id=seeded_session_id)
+    # Written is seeded, also when not "mirrored" (a chat on a pool computer): else it is written twice.
+    return mirrored is Mirror.WRITTEN or bool(mirrored)
 
 
 def _seed_cron_thread_session(

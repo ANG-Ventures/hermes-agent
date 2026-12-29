@@ -1041,7 +1041,8 @@ class GatewayStreamConsumer(StreamTransportMixin, StreamFallbackMixin, StreamThi
         return not (_is_partial_silence_marker(cleaned)
                     # Raw buffer: an interim frame carries the cursor after the marker.
                     or _ends_with_partial_silence_marker(self._accumulated)
-                    or has_pending_media_directive(cleaned) or has_pending_media_directive(frame))
+                    or has_pending_media_directive(cleaned, self._accumulated)
+                    or has_pending_media_directive(frame, self._accumulated[:settled]))
 
     async def _split_first_send(self, tick: _Tick) -> bool:
         """No message to edit yet and the buffer overflows: seal only the head chunks; the

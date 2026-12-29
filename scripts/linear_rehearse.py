@@ -21,13 +21,27 @@ the fake, and an audit hook refuses (and counts) every socket connect, lookup or
 (plugin loading asks git for a version: refused too, and no failure).
 The fake answers at once, so the seconds are this machine's own work; a real run adds the provider's reply time. It
 refuses the 2,001st comment on an issue and the 201st new one in a minute, as Linear does; the syncs are a minute apart on
-its clock, not on yours.
+its clock, not on yours. A sync that pauses for the hourly request quota is no end: the syncs go on until none pauses (40 at
+most), and the report says how many that took.
 
 ``--write-every S`` changes the board while it syncs, one write every S seconds (comments, titles, statuses, assignees,
 new cards and links), until every card has the comments it will get. One more comment is written in each sync between its
 last send and its checkpoint, however fast the sync is. The checkpoint has to confirm all the same
 (``checkpoint_as_of: true``), and the rebuild from it has to name each card that had a change Linear did not have yet.
 A last sync with no writes has to send everything but the refused texts and what waits behind a refused card.
+
+``--claim-every S`` (with ``--write-every``) is the gateway beside those syncs: a claim every S seconds, from 4 threads in
+turn, through the claim door the dispatcher uses. Each claim takes the next ready card, comments on it so that the claim
+has something to send, and gives the card back. The first sync enrols the board and runs without claims; the syncs after
+it run with them until there were 40 claims of cards an earlier sync had sent, and one more sync or more follows the last
+claim. The report then has the claims tried, claimed and refused by code and how long they took, and the seconds of the
+syncs they ran beside; the requests and the fake's seconds of
+such a sync include theirs. The rehearsal fails on a claim over 10 s, on such a sync over 60 s, on a ``linear_pending``
+refusal of a card that an earlier sync had left with nothing to send (unless the writers changed the card again during
+its claim; the report counts those), and on a claim that writes the checkpoint, however fast: that reads the whole board
+under its lock, and in a busy gateway it took minutes (2026-12-28). It also fails when the syncs run out before 40 claims
+of cards an earlier sync had left with nothing to send: claim more often then.
+
 A copy that was enrolled before and rolled back is enrolled again: the fake first gets what the earlier enrolment left in
 Linear, made from the copy's id map (``linear_rehearse_earlier.py`` says what is made up). With ``reenrol_continues: true``
 every one of those issues has to follow its card; without it a card closed since fails the rehearsal, and is named.
@@ -38,6 +52,7 @@ earlier enrolment, rolled back, and changes it since.
 
     <venv>/bin/python scripts/linear_rehearse.py HOME [--board SLUG ...] [--json REPORT.json]
     <venv>/bin/python scripts/linear_rehearse.py HOME --synthetic 2500 [--cards 3000] [--enrolled-before] --write-every 0.2
+    <venv>/bin/python scripts/linear_rehearse.py HOME --write-every 4.3 --claim-every 0.5
 
 Exit 0: every check passed (refused texts are listed, and are no failure when every reader names them); 1: a check
 failed; 2: refused to run.
@@ -58,7 +73,6 @@ import threading
 import time
 import uuid
 from collections import Counter
-from dataclasses import replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -67,6 +81,8 @@ DENIED = frozenset({
     "socket.gethostbyaddr", "socket.getnameinfo", "subprocess.Popen", "os.system", "os.exec", "os.posix_spawn",
     "os.fork", "os.forkpty"})
 MAX_SYNCS = 40   # per board; the loop ends earlier when nothing is pending or a run moved nothing more
+CLAIM_THREADS, CLAIMS_AFTER_SYNC = 4, 40   # 40: about the ready cards of the board that failed live on 2026-12-28
+CLAIM_SECONDS, SYNC_SECONDS = 10.0, 60.0   # the most one claim, and one sync beside the claims, may take
 SYNTHETIC = """kanban:
   backend: {boards: {default: linear}}
   linear:
@@ -86,9 +102,8 @@ SYNTHETIC = """kanban:
         comment_attribution: {approved_ref: "12345678901234567", team_id: team-synthetic, namespace: rehearsal-synthetic}
 """
 _CODE = re.compile(r"egress:[a-z_]+(?::[a-z_]+)?|[a-z]+(?:_[a-z]+)+|[A-Z][A-Za-z]*(?:Error|Refused)")
-# A refused field, and the harmless value that takes its place so the next refused field of the same record shows.
-NEUTRAL = {"title": ("title", "card"), "body": ("body", ""), "status": ("status", "todo"),
-           "comment": ("body", "note"), "author": ("author", "agent"), "created_at": ("created_at", 1)}
+# A sync that stopped for Linear's request quota, or left cards for it: exit 0, and a later sync goes on.
+_QUOTA = re.compile(r"^(?:poll: failed: )?quota paused |^quota: \d+ card\(s\) wait for a later run$", re.MULTILINE)
 
 
 class Refused(Exception):
@@ -126,10 +141,11 @@ class Probe:
     def __init__(self) -> None:
         self.refused: dict = {}
         self.seconds: dict = {}
+        self.aside = 0   # checkpoints written on another thread than the syncs': by a claim
         self.writers: Writers | None = None
 
     def reset(self) -> None:
-        self.refused, self.seconds = {}, {"enrol": [], "publish": []}
+        self.refused, self.seconds, self.aside = {}, {"enrol": [], "publish": []}, 0
 
     def install(self) -> None:
         from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_transport as lt
@@ -161,6 +177,7 @@ class Probe:
 
     def _after_a_write(self, real):
         def call(*args, **kwargs):
+            self.aside += threading.current_thread() is not threading.main_thread()
             if self.writers:
                 self.writers.write_before_checkpoint()
             return real(*args, **kwargs)
@@ -197,11 +214,12 @@ class Writers(threading.Thread):
                         kb.edit_task(conn, card, title=f"retitled during a sync, number {n}")
                     elif n % 10 == 7:
                         new = kb.create_task(conn, title=f"made during a sync, number {n}")
-                        kb.link_tasks(conn, new, card, kind="derived-from")
+                        with contextlib.suppress(ValueError):   # refused while a claim holds the card, as an agent's is
+                            kb.link_tasks(conn, new, card, kind="derived-from")
                     else:
                         with kb.write_txn(conn):
                             conn.execute("UPDATE tasks SET status = CASE status WHEN 'ready' THEN 'todo' ELSE 'ready' END "
-                                         "WHERE id = ?" if n % 10 == 8 else
+                                         "WHERE id = ? AND status != 'running'" if n % 10 == 8 else
                                          "UPDATE tasks SET assignee = 'lane-' || abs(random() % 9) WHERE id = ?", (card,))
                     self.writes += 1
         # health: allow BLE001 -- the report names its type and fails; its message could quote a card
@@ -228,6 +246,105 @@ class Writers(threading.Thread):
     def stop(self) -> None:
         self.halt.set()
         self.join()
+
+
+class Claims:
+    """The gateway's dispatcher from :meth:`start` to :meth:`stop`: a claim every ``every`` seconds, :data:`CLAIM_THREADS`
+    threads in turn, through ``kanban_db.gated_claim``. A claimed card is released the way the dispatcher undoes a claim."""
+
+    def __init__(self, board: str, every: float) -> None:
+        from hermes_cli import kanban_db as kb
+        self.db, self.every, self.halt, self.failed = kb.kanban_db_path(board), every, threading.Event(), ""
+        # (card, whether an earlier sync had left it with nothing to send, seconds, refusal code, whether all it is
+        # refused for was written during the claim)
+        self.took: list = []
+        self.synced: set = set()   # those cards; replaced whole, after a sync
+        self.beside: list = []     # the seconds of each sync they ran beside
+        self.lanes = [threading.Thread(target=self._lane, args=(n,), daemon=True) for n in range(CLAIM_THREADS)]
+
+    def start(self) -> None:
+        for lane in self.lanes:
+            lane.start()
+
+    def stop(self) -> None:
+        self.halt.set()
+        for lane in self.lanes:
+            if lane.ident:
+                lane.join()
+
+    def after_sync(self, conn, seconds: float) -> None:
+        """A sync ended; the claims start after the first one, which enrols the board."""
+        from hermes_cli import kanban_linear_rebuild as klr
+        unsent_of = set().union(*klr.unconfirmed(conn).values())
+        self.synced = self.synced | {tid for tid, in conn.execute("SELECT id FROM tasks WHERE status = 'ready'")} - unsent_of
+        if self.lanes[0].ident:
+            self.beside.append(seconds)
+        else:
+            self.start()
+
+    def enough(self) -> bool:
+        return bool(self.failed) or sum(took[1] for took in self.took) >= CLAIMS_AFTER_SYNC
+
+    def _lane(self, n: int) -> None:
+        from hermes_cli import kanban_db_connect as kbc
+        try:
+            with contextlib.closing(kbc.connect(self.db)) as conn:
+                turn, wait = 0, n * self.every
+                while not self.halt.wait(wait):
+                    # the lane's own cards: no two claims of one card at a time, as in the dispatcher
+                    ready = [tid for tid, in conn.execute(
+                        "SELECT id FROM tasks WHERE status = 'ready' AND rowid % ? = ? ORDER BY id", (CLAIM_THREADS, n))]
+                    if ready:
+                        self.took.append(self._claim(conn, ready[turn % len(ready)]))
+                        turn += 1
+                    wait = max(0.0, CLAIM_THREADS * self.every - (self.took[-1][2] if ready else 0.0))
+        # health: allow BLE001 -- the report names its type and fails; its message could quote a card
+        except Exception as exc:
+            self.failed = type(exc).__name__
+
+    def _claim(self, conn, card: str) -> tuple:
+        """One claim of ``card`` and its release: an entry of ``took``."""
+        from hermes_cli import kanban_db as kb, kanban_db_dispatch as kd, kanban_linear_out as lo
+        kb.add_comment(conn, card, "rehearsal-claimer", "written before a claim")
+        written = conn.execute("SELECT revision FROM kanban_capture_meta").fetchone()[0]
+        task, code, synced = None, "not_claimable", card in self.synced   # that code: not ready any more, or an undone parent
+        start = time.perf_counter()
+        try:
+            task = kb.gated_claim(conn, card, kb.claim_task)
+        except lo.LinearOutRefused as exc:
+            code = exc.code
+        seconds = time.perf_counter() - start
+        if task:
+            kb._release_claim_for_workspace_refusal(conn, card, kd.DispatchResult(), "released by the rehearsal",
+                                                    expected_run_id=task.current_run_id)
+        left = [generation for _, _, generation in lo.unconfirmed(conn, card)] if code == lo.REFUSE_PENDING else []
+        return card, synced, seconds, "" if task else code, bool(left) and min(left) > written
+
+    def report(self, checkpoints: int) -> dict:
+        """``checkpoints``: how many the claims wrote, ``aside`` of :class:`Probe`."""
+        from hermes_cli.kanban_linear_out import REFUSE_PENDING
+        waits = sorted(took[2] for took in self.took) or [0.0]
+        codes = Counter(took[3] for took in self.took if took[3])
+        return {"tried": len(self.took), "claimed": len(self.took) - sum(codes.values()), "refused": dict(sorted(codes.items())),
+                "wait_p50": waits[len(waits) // 2], "wait_p95": waits[int(len(waits) * 0.95)], "wait_max": waits[-1],
+                "after_its_sync": sum(took[1] for took in self.took), "changed_during": sum(took[4] for took in self.took),
+                "pending_after_its_sync": sorted({card for card, synced, _, code, changed in self.took
+                                                  if synced and code == REFUSE_PENDING and not changed}),
+                "sync_seconds": self.beside, "checkpoints": checkpoints, "failed": self.failed}
+
+
+def claim_checks(claims: dict) -> dict:
+    """The verdicts on :meth:`Claims.report`. Nothing measured is no pass."""
+    return {
+        f"no claim waited over {CLAIM_SECONDS:.0f} s": (
+            claims["tried"] > 0 and not claims["failed"] and claims["wait_max"] <= CLAIM_SECONDS),
+        f"no sync ran over {SYNC_SECONDS:.0f} s while claims ran": (
+            bool(claims["sync_seconds"]) and max(claims["sync_seconds"]) <= SYNC_SECONDS),
+        "no ready card refused linear_pending after its sync": (
+            claims["after_its_sync"] > 0 and not claims["pending_after_its_sync"]),
+        "no claim wrote the checkpoint": claims["tried"] > 0 and not claims["checkpoints"],
+        # the syncs may run out first: a small board syncs fast
+        f"{CLAIMS_AFTER_SYNC} claims or more came after their card's sync": claims["after_its_sync"] >= CLAIMS_AFTER_SYNC}
 
 
 def make_synthetic(home: Path, comments: int, launched: list, cards: int = 120) -> None:
@@ -440,22 +557,9 @@ def refusal_of(reason: str) -> tuple:
     return (field, code) if ":" in code else ("", code_of(reason))
 
 
-def judged(transport, rev) -> list:
-    """Every ``(field, code)`` egress refuses in ``rev``; the run itself stops at the first."""
-    found, payload = [], rev.payload
-    while reason := transport.refusal(replace(rev, payload=payload)):
-        field, code = refusal_of(reason)
-        found.append((field, code))
-        name, value = NEUTRAL.get(field, ("", None))
-        if not name or payload["state"].get(name) == value:
-            break
-        payload = {**payload, "state": {**payload["state"], name: value}}
-    return found
-
-
 def unsent(conn, settings: dict, probe: Probe) -> dict:
-    """``{(kind, key): (card, [(field, code), ...])}`` of what is still pending. No code: nothing in that record is
-    refused, it waits for its card."""
+    """``{(kind, key): (card, [(field, code), ...])}`` of what is still pending, the refused texts as the checkpoint reads
+    them (remembered refusals too). No code: nothing in that record is refused, it waits for its card or a later sync."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_rebuild as klr
     from hermes_cli import kanban_linear_transport as lt
     pending = klr.unconfirmed(conn)
@@ -467,8 +571,12 @@ def unsent(conn, settings: dict, probe: Probe) -> dict:
             kind, _, key = ref.partition(":")
             state = cap._state(conn, kind, key)
             card = key if kind == "card" else key.partition(">")[2] if kind == "link" else (state or {}).get("task_id")
-            codes = judged(transport, lo.Revision(kind, key, 0, "", lo._payload(kind, key, state)))
-            if not codes and (kind, key) in probe.refused:   # refused by size, by the provider, or as remembered
+            try:
+                codes = [(field.partition(":")[0], code) for field, code, _ in (
+                    transport.refused_texts(kind, key, state, True) if state and kind != "link" else [])]
+            except lt.TransportRefused as exc:   # the secret stores cannot be read
+                codes = [refusal_of(exc.code)]
+            if not codes and (kind, key) in probe.refused:   # refused by size or by the provider, or no text
                 field, code = refusal_of(probe.refused[(kind, key)])
                 if kind == "card" or field not in lo.TEXT_FIELDS:   # else it is a text of its card, listed there
                     codes = [(field, code)]
@@ -596,37 +704,43 @@ def quiet_sync_faults(rc: int, out: str, before: dict, after: dict) -> list:
     return faults + ["no confirmed checkpoint"] * ("checkpoint: confirmed" not in out)
 
 
-def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, every: float = 0) -> dict:
+def rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, every: float = 0,
+             claim_every: float = 0) -> dict:
     from hermes_cli import kanban_db as kb, kanban_db_connect as kbc, kanban_linear_checkpoint as cp
     from hermes_cli import kanban_linear_out as lo
     probe.reset()
     writers = probe.writers = Writers(board, every, probe.refused) if every else None
+    claims = Claims(board, claim_every) if claim_every else None
     if writers:
         writers.start()
     try:
-        return _rehearse(board, settings, fake, probe, home, work, writers)
+        return _rehearse(board, settings, fake, probe, home, work, writers, claims)
     finally:
+        if claims:
+            claims.stop()
         if writers:
             writers.stop()
 
 
-def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, writers) -> dict:
+def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: Path, writers, claims) -> dict:
     from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_db_connect as kbc
     from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo
     first = len(fake.http)
     report: dict = {"board": board, "syncs": [], "error": ""}
     pending: dict = {}
-    held = Counter(c["issue"] for c in fake.comments.values())
+    held = Counter(c["issue"] for c in list(fake.comments.values()))
     for n in range(1, MAX_SYNCS + 1):
         step(board, f"sync {n}")
         start, requests, busy, before = time.perf_counter(), len(fake.http), fake.seconds, set(pending)
         rc, out, err = verb("--board", board, "linear-sync")
-        had, held = held, Counter(c["issue"] for c in fake.comments.values())
+        had, held = held, Counter(c["issue"] for c in list(fake.comments.values()))
         # by what was created: a card's line names a refused link of it before its comments that wait for a later run
         paced = max((held - had).values(), default=0) >= lo.NEW_COMMENTS_PER_RUN
+        quota = _QUOTA.search(out) is not None
         report["syncs"].append({
             "exit": rc, "seconds": time.perf_counter() - start, "fake_seconds": fake.seconds - busy,
             "requests": len(fake.http) - requests, "confirmed": "checkpoint: confirmed" in out, "paced": paced,
+            "quota_paused": quota,
             "uncertain": sorted(re.findall(r"^pending (\S+): send_uncertain", out, re.M))})
         fake.skipped += 60
         with kbc.connect_closing(board=board) as conn:
@@ -635,9 +749,17 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
         if rc in (1, 2) or not enrolled or said(err).startswith("kanban: checkpoint refused"):
             report["error"] = said(err) or f"linear-sync exit {rc}"
             return report
-        if not pending or set(pending) == before or (writers and n > 1 and not paced):
+        if claims and not claims.halt.is_set():
+            with kbc.connect_closing(board=board) as conn:
+                claims.after_sync(conn, report["syncs"][-1]["seconds"])
+            if n < MAX_SYNCS - 1 and not claims.enough():
+                continue
+            claims.stop()   # a claim's flush ends the checkpoint: one more sync writes it again
+            continue
+        if not pending or not quota and (set(pending) == before or (writers and n > 1 and not paced)):
             break   # done, or a whole run moved nothing more, or only what the writers do is left
-    report["still_moving"] = bool(pending) and set(pending) != before and (writers is None or paced)
+    report["still_moving"] = bool(pending) and (quota or set(pending) != before and (writers is None or paced))
+    fake.skipped += 3600   # the quota is full again: what the syncs left of it does not fail the rebuild or the quiet sync
     if writers:
         writers.stop()
         with kbc.connect_closing(board=board) as conn:   # with what was written after the last sync
@@ -709,11 +831,27 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
                 not writers.failed and all(s["confirmed"] for s in report["syncs"])),
             "the rebuild names each card with a change not in Linear": by_then <= named <= ever,
             "one quiet sync sends the rest": not quiet}
+    if claims:
+        report["claims"] = claims.report(probe.aside)
+        report["checks"] |= claim_checks(report["claims"])
     return report
 
 
 def _ids(ids: list) -> str:
     return ", ".join(ids[:20]) + (f" and {len(ids) - 20} more" if len(ids) > 20 else "")
+
+
+def claim_lines(c: dict, count) -> list:
+    """What ``--claim-every`` measured, as text."""
+    lines = [
+        f"claims: tried={c['tried']} claimed={c['claimed']} refused: {count(c['refused'])} "
+        f"({c['changed_during']} changed again during the claim){'; STOPPED: ' + c['failed'] if c['failed'] else ''}",
+        f"claim wait: seconds p50={c['wait_p50']:.2f} p95={c['wait_p95']:.2f} max={c['wait_max']:.2f}; "
+        f"{c['after_its_sync']} claims came after the card's sync; checkpoints written by claims: {c['checkpoints']}",
+        f"syncs while claims ran: {len(c['sync_seconds'])}, seconds {' '.join(f'{s:.1f}' for s in c['sync_seconds']) or 'none'}"]
+    if c["pending_after_its_sync"]:
+        lines.append(f"refused linear_pending after its sync: {_ids(c['pending_after_its_sync'])}")
+    return lines
 
 
 def lines_of(r: dict) -> list:
@@ -722,8 +860,12 @@ def lines_of(r: dict) -> list:
     for n, s in enumerate(r["syncs"], 1):
         lines.append(f"sync {n}: exit={s['exit']} seconds={s['seconds']:.1f} (fake provider {s['fake_seconds']:.1f}) "
                      f"requests={s['requests']} checkpoint={'confirmed' if s['confirmed'] else 'not confirmed'}"
-                     + (" comments paced" if s["paced"] else "")
+                     + (" comments paced" if s["paced"] else "") + (" quota paused" if s["quota_paused"] else "")
                      + (f" send_uncertain: {_ids(s['uncertain'])}" if s["uncertain"] else ""))
+    if paused := [n for n, s in enumerate(r["syncs"], 1) if s["quota_paused"]]:
+        lines.append(f"request quota: {len(paused)} sync(s) paused for it; "
+                     + (f"drained in {paused[-1] + 1} syncs" if paused[-1] < len(r["syncs"]) else
+                        f"NOT drained in {len(r['syncs'])} syncs"))
     if "earlier" in r:
         e = r["earlier"]
         lines.insert(1, f"enrolled before: cards={e['cards']} comments={e['comments']} links={e['links']} are in Linear, "
@@ -748,6 +890,8 @@ def lines_of(r: dict) -> list:
                      f"{' STOPPED: ' + w['failed'] if w['failed'] else ''}; checkpoint confirmed in "
                      f"{w['confirmed_syncs']} of {len(r['syncs'])} syncs; the rebuild names {len(w['named'])} card(s) "
                      f"with changes not in Linear: {_ids(w['named'])}")
+    if "claims" in r:
+        lines += claim_lines(r["claims"], count)
     if r["left_behind"]:
         lines.append(f"issues that no longer follow their card: {len(r['left_behind'])}: {_ids(r['left_behind'])}")
     lines.append(f"checkpoint: {r['checkpoint']}")
@@ -795,6 +939,7 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("home", type=Path, help="throwaway HERMES_HOME with the copied boards; it is written to")
     ap.add_argument("--board", action="append", default=[], help="only this board (repeatable; default: every linear one)")
     ap.add_argument("--write-every", type=float, default=0, metavar="S", help="change the board while it syncs, every S seconds")
+    ap.add_argument("--claim-every", type=float, default=0, metavar="S", help="with --write-every: claim a ready card every S seconds")
     ap.add_argument("--synthetic", type=int, metavar="N", help="make HOME: a made-up board with N comments on one card")
     ap.add_argument("--cards", type=int, default=120, metavar="M", help="with --synthetic: M active cards, 120 or more")
     ap.add_argument("--enrolled-before", action="store_true", help="with --synthetic: the board was enrolled and rolled back")
@@ -804,6 +949,8 @@ def main(argv: list | None = None) -> int:
         ap.error("--enrolled-before needs --synthetic; a copy says itself whether it was enrolled")
     if args.cards < 120 or (args.cards != 120 and args.synthetic is None):
         ap.error("--cards needs --synthetic, and at least 120")
+    if args.claim_every and not args.write_every:
+        ap.error("--claim-every needs --write-every")
     home = args.home.resolve()
     sys.path.insert(0, str(REPO))
     launched = launch_roots()
@@ -855,7 +1002,7 @@ def main(argv: list | None = None) -> int:
                     failed[board] = stopped(board, exc)
         for board, settings in boards.items():
             try:
-                reports.append(failed[board] if board in failed else rehearse(board, settings, fake, probe, home, Path(tmp).resolve(), args.write_every)
+                reports.append(failed[board] if board in failed else rehearse(board, settings, fake, probe, home, Path(tmp).resolve(), args.write_every, args.claim_every)
                                | ({"earlier": left[board]} if board in left else {}))
             except Exception as exc:
                 reports.append(stopped(board, exc))

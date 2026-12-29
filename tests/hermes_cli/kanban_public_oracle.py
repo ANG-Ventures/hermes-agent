@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -349,6 +350,13 @@ class _FakeAgent:
         return True
 
 
+def _enter_execution() -> None:
+    """A step's ``env`` says which process it runs in, and a real one enters that at boot. The frozen pre-slice tree has
+    no execution value: its readers ask the environment."""
+    if importlib.util.find_spec("agent.execution") is not None:
+        importlib.import_module("agent.execution").enter_process_from_env()
+
+
 class Runner:
     def __init__(self, home: Path, scenario: dict) -> None:
         self.home = home
@@ -451,12 +459,16 @@ class Runner:
         if "advance" in step:
             self.clock.now += float(step["advance"])
         env = {k: self._sub(v) for k, v in step.get("env", {}).items()}
+        # Worker steps run in this arm's process, possibly forked after preload.
+        if env.get("HERMES_KANBAN_TASK"):
+            env.setdefault("HERMES_KANBAN_OWNER_PID", str(os.getpid()))
         saved = {k: os.environ.get(k) for k in env}
         for k, v in env.items():
             if v == "":
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        _enter_execution()
         try:
             self.trace.take()
             surface = step["surface"]
@@ -510,6 +522,10 @@ class Runner:
         _time.time_ns = self.clock.time_ns
         self.trace.install()
         from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_dispatch as kbd
+        # The host's live memory is no input of the board: two arms read it at different moments. tests/conftest.py
+        # pins the same seam, but an arm is its own process.
+        kbd._system_memory_sample = dict
         # every board path must resolve inside the scratch home before anything is created there
         home = self.home.resolve()
         for what, path in (("kanban home", kb.kanban_home()), ("boards root", kb.boards_root()),

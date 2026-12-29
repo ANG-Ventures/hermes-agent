@@ -151,9 +151,10 @@ class BoomerangWakeState:
 
     # --- file I/O (caller holds _LOCK) ---------------------------------------
 
-    def _read(self) -> dict:
-        """The hot file with the archived terminal claims merged under ``claims`` (hot wins on a key)."""
-        archived = self._read_archive()
+    def _read(self, *, shared: bool = False) -> dict:
+        """The hot file with the archived terminal claims merged under ``claims`` (hot wins on a key). ``shared``: for
+        a caller that only reads; its archived claims are the cached records, never to be changed or handed out."""
+        archived = self._read_archive(shared=shared)
         raw, self._disk_sha = wake_queue.read_state(self.path)
         if archived:
             hot = raw.get("claims")
@@ -162,13 +163,14 @@ class BoomerangWakeState:
             return {}
         return self._migrate_card_text(self._migrate_blocked(self._migrate(raw)))
 
-    def _read_archive(self) -> dict:
-        """key -> archived record; later lines win, a torn line (crash mid-append) is skipped."""
+    def _read_archive(self, *, shared: bool = False) -> dict:
+        """key -> archived record; later lines win, a torn line (crash mid-append) is skipped. The records are the
+        caller's own copies (13k on the Studio, most of a read's time), or with ``shared`` the cached ones."""
         try:  # a wake tick reads the state a dozen times; the archive changes only when a claim ends
             self._archived = read_keyed_jsonl(self.archive_path, "key")
         except (OSError, ValueError):
             self._archived = {}
-        return {k: dict(v) for k, v in self._archived.items()}
+        return self._archived if shared else {k: dict(v) for k, v in self._archived.items()}
 
     def _partition(self, data: dict) -> tuple:
         """``(hot_data, cold)``: ``cold`` is key -> archive record for the terminal claims no pending
@@ -246,10 +248,10 @@ class BoomerangWakeState:
         claims = data.get("claims")
         if not isinstance(claims, dict):
             return data
-        for entry in claims.values():
+        for key, entry in claims.items():
             if isinstance(entry, dict) and "assessed_card_text" in entry:
-                text = entry.pop("assessed_card_text")
-                digest = _card_digest(text)
+                claims[key] = entry = dict(entry)   # not in place: it may be a cached record
+                digest = _card_digest(entry.pop("assessed_card_text"))
                 if digest is not None and "assessed_card_digest" not in entry:
                     entry["assessed_card_digest"] = digest
         return data
@@ -348,22 +350,13 @@ class BoomerangWakeState:
 
     @staticmethod
     def _retries_of(data: dict) -> dict:
-        raw = data.get("retries")
-        if not isinstance(raw, dict):
-            return {}
-        out = {}
-        for k, v in raw.items():
-            try:
-                out[str(k)] = int(v)
-            except (TypeError, ValueError):
-                continue
-        return out
+        return BoomerangWakeState._restart_spent_of(data, "retries")
 
     # --- public API ------------------------------------------------------------
 
     def retries(self, task_id: str) -> int:
         with _LOCK:
-            return self._retries_of(self._read()).get(str(task_id), 0)
+            return self._retries_of(self._read(shared=True)).get(str(task_id), 0)
 
     def bump_retry(self, task_id: str) -> int:
         """Record one more automatic retry for ``task_id``; returns the new count."""
@@ -401,11 +394,11 @@ class BoomerangWakeState:
 
     def restart_spent(self, task_id: str) -> int:
         with _LOCK:
-            return self._restart_spent_of(self._read()).get(str(task_id), 0)
+            return self._restart_spent_of(self._read(shared=True)).get(str(task_id), 0)
 
     def blocked_spent(self, task_id: str) -> int:
         with _LOCK:
-            return self._restart_spent_of(self._read(), "blocked_spent").get(str(task_id), 0)
+            return self._restart_spent_of(self._read(shared=True), "blocked_spent").get(str(task_id), 0)
 
     def reset_counters(self, task_id: str) -> bool:
         """Drop ``task_id``'s counters (``retries``, ``restart_spent``, ``blocked_spent``); True when one existed.
@@ -468,11 +461,11 @@ class BoomerangWakeState:
         if not self.path.exists():
             return False
         with _LOCK:
-            return key in self._claims_of(self._read())
+            return key in self._claims_of(self._read(shared=True))
 
     def get_claim(self, key: str) -> Optional[dict]:
         with _LOCK:
-            entry = self._claims_of(self._read()).get(key)
+            entry = self._claims_of(self._read(shared=True)).get(key)
         return dict(entry) if isinstance(entry, dict) else None
 
     def update_claim(self, key: str, *, handback: Optional[tuple] = None, unless_state: tuple = (),
@@ -515,7 +508,7 @@ class BoomerangWakeState:
         if not self.path.exists():
             return {}
         with _LOCK:
-            return {k: dict(v) for k, v in self._claims_of(self._read()).items() if isinstance(v, dict)}
+            return {k: dict(v) for k, v in self._claims_of(self._read(shared=True)).items() if isinstance(v, dict)}
 
     # --- pending handbacks: ``handbacks[delegation_id]`` = what the operator still has to receive.
     # Written BEFORE any send; a part leaves the row only on its delivery receipt.
@@ -570,7 +563,7 @@ class BoomerangWakeState:
         if not self.path.exists():
             return {}
         with _LOCK:
-            return {k: dict(v) for k, v in self._handbacks_of(self._read()).items() if isinstance(v, dict)}
+            return {k: dict(v) for k, v in self._handbacks_of(self._read(shared=True)).items() if isinstance(v, dict)}
 
     # --- dead letters (t_827d5940): ``dead_letters[delegation_id]`` = parts that could never be
     # delivered (permanent send error, or still undeliverable past DEAD_LETTER_AFTER_S). Kept for the
@@ -609,7 +602,7 @@ class BoomerangWakeState:
         if not self.path.exists():
             return {}
         with _LOCK:
-            raw = self._read().get("dead_letters")
+            raw = self._read(shared=True).get("dead_letters")
             return {k: dict(v) for k, v in (raw or {}).items() if isinstance(v, dict)} if isinstance(raw, dict) else {}
 
     def prune_claims(self, now: float, ttl_s: float) -> int:
@@ -657,6 +650,7 @@ import contextvars  # noqa: E402
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 from gateway import kanban_boomerang_yes as _yes  # noqa: E402
+from gateway import kanban_wake_land_note as _land_note  # noqa: E402
 import re  # noqa: E402
 import secrets  # noqa: E402
 import time as _time  # noqa: E402
@@ -1273,17 +1267,6 @@ REVIEW_DEADMAN_STEPS = (
 )
 
 
-MECHANICAL_WAKE_STEPS = (
-    "1. Read the card: `hermes kanban --board {board} show {task_id}` (status, the comment thread, any "
-    "`mechanical_wake` event's payload: its `source`, `episode` and `text`).",
-    "2. Read what the event points at (a detached job's log path, the obligation rows it lists) read-only.",
-    "3. Return `acknowledge` ONLY when nothing in it needs the card owner: the outcome is expected, already "
-    "handled on the card, or already re-queued. Your summary becomes the one card comment. If anything needs a "
-    "decision (fix and re-queue, claim an obligation, answer a question), return `surface`. You cannot claim or "
-    "resolve an obligation; acknowledging never stops its escalation clock.",
-)
-
-
 REVIEW_HUMAN_STEPS = (
     "1. Read the card: `hermes kanban --board {board} show {task_id}` (the newest review run's summary and "
     "metadata, the comment thread: any merge-hold or operator note).",
@@ -1305,11 +1288,6 @@ def _review_human_brief(entry: dict) -> str:
     fields = {"board": entry.get("board") or "default", "task_id": entry["task_id"],
               "home": display_hermes_home(get_default_hermes_root())}
     return "Do this first read:\n" + "\n".join(s.format(**fields) for s in REVIEW_HUMAN_STEPS) + "\n"
-
-
-def _mechanical_wake_brief(entry: dict) -> str:
-    fields = {"board": entry.get("board") or "default", "task_id": entry["task_id"]}
-    return "Do this read:\n" + "\n".join(s.format(**fields) for s in MECHANICAL_WAKE_STEPS) + "\n"
 
 
 def _review_deadman_brief(entry: dict) -> str:
@@ -1355,7 +1333,7 @@ ROW_BRIEFS = {"blocked_assess": _blocked_brief,
               "review_deadman": _review_deadman_brief,
               ROW_REVIEW_HUMAN: _review_human_brief,
               ROW_PARK_RETURN: _park_return_brief,
-              "mechanical_wake": _mechanical_wake_brief}
+              "mechanical_wake": _land_note.mechanical_wake_brief}
 
 
 #: t_671c1ea1: the extra verdict field of the executor-guarded yes verb, per row.
@@ -2091,7 +2069,8 @@ def _execute_verdict(entry: dict, child_final_message: Any, *, state: Optional[B
     raw_evidence = verdict.get("evidence")
     raw_evidence = raw_evidence if isinstance(raw_evidence, list) else []
     finding = {"detail": _first_line(verdict.get("summary"), 600),
-               "evidence": [_first_line(e, 160) for e in raw_evidence if str(e).strip()][:3]}
+               "evidence": [_first_line(e, 160) for e in raw_evidence if str(e).strip()][:3],
+               "whole": _land_note.is_whole(verdict, summary, str(child_final_message), str(live["delegation_id"]))}
     if action not in ALLOWED.get(live.get("row") or "", frozenset()):
         return {"ok": False, "action": action, "reason": f"action not allowed for {live.get('row')}",
                 "summary": summary, "refused": True, **finding}
@@ -2270,7 +2249,7 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "home_sid": entry.get("home_sid") or "", "title": entry.get("title"), "kind": entry.get("kind"),
         "event_ts": entry.get("event_ts"), "event_id": entry.get("event_id"),
         "assignee": entry.get("assignee"), "pr": entry.get("pr"),
-        "claim_key": entry.get("key"), "parts": parts, "action": result.get("action"),
+        "claim_key": entry.get("key"), "path": entry.get("path"), "parts": parts, "action": result.get("action"),
         "merged_open": bool(result.get("merged")),   # t_c9540659: the deliver-stage guard re-reads with surfaced=True
         "line": f"{HANDLED_PREFIX}{entry['task_id']} ({row}): {summary}", "turn": turn_text,
         "attempts": 0, "created_at": _time.time()}
@@ -2529,20 +2508,11 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
                 await asyncio.to_thread(state.update_handback, delegation_id, parts=left)
                 delivery_parts.append(PART_LINE)
             continue
-        token = _SEND_FAILURE.set(fail)
-        try:
-            if part == PART_TURN:
-                ok = await resurface(runner, entry, row.get("turn"))
-            elif handled:
-                ok = await _deliver_handled_line(runner, entry, row,
-                                                 turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
-            else:
-                # ``delivered_line`` says the wake arrived: only on the turn part's receipt, never for a turn
-                # that is still owed or was dead-lettered.
-                line = (row.get("delivered_line") if PART_TURN in done else None) or row.get("line")
-                ok = await post_line(runner, entry, str(line or ""))
-        finally:
-            _SEND_FAILURE.reset(token)
+        ok = await wake_queue.send_part(runner, entry, part, fail, handled=handled, arrived=PART_TURN in done,
+                                        turn_failed=PART_TURN in failures or bool(row.get("turn_failed")))
+        if fail.get("not_allowed"):   # the card's home is a worker's now
+            await wake_queue.drop_refused_handback(state, entry, fail["not_allowed"])
+            return sent
         if not ok:
             failures[part] = fail
             if part == PART_TURN and row.get("warn_on_failure") and PART_LINE not in done and PART_LINE not in left:
@@ -2974,8 +2944,9 @@ def _surfaced_summary(kb: Any, conn: Any, task_id: str, delegation_id: str) -> O
     return None
 
 
-def record_surface(entry: dict, summary: str) -> bool:
-    """One executor-authored ``surfaced:`` comment per claim (keyed by delegation id)."""
+def record_surface(entry: dict, summary: str, *, whole: bool = False) -> bool:
+    """One executor-authored ``surfaced:`` comment per claim (keyed by delegation id). ``whole``: it is all the child
+    said, so a mechanical wake's comment id goes to the ledger (t_b213fc7f, :mod:`gateway.kanban_wake_land_note`)."""
     from hermes_cli import kanban_db as kb
 
     conn = kb.connect(board=entry.get("board"))
@@ -2983,11 +2954,16 @@ def record_surface(entry: dict, summary: str) -> bool:
         if _surfaced_summary(kb, conn, entry["task_id"], entry["delegation_id"]) is not None:
             return False
         with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"):
-            kb.add_comment(conn, entry["task_id"], AUTHOR,
-                           f"{MARKER} surfaced: {summary or 'no summary'} (delegation {entry['delegation_id']})")
-        return True
+            cid = kb.add_comment(conn, entry["task_id"], AUTHOR,
+                                 f"{MARKER} surfaced: {summary or 'no summary'} (delegation {entry['delegation_id']})")
     finally:
         conn.close()
+    if whole and entry.get("row") == ROW_MECHANICAL_WAKE:
+        try:
+            ledger_append(_land_note.id_row(entry, cid, _now_iso()))
+        except (OSError, ValueError) as exc:   # no id: the note is read like any other
+            logger.warning("kanban boomerang-wake: surfaced comment id of %s not recorded: %s", entry["task_id"], exc)
+    return True
 
 
 _MERGED_REFUSAL = "summarized PR merged"
@@ -3144,6 +3120,9 @@ async def resurface(runner: Any, entry: dict, text: Optional[str] = None, *,
             failure["error"] = "no live home session"
             # An operator home has no session to come back: settle the part now (t_1637dd3e).
             failure["permanent"] = _operator_home(home_sid)
+            return False
+        if why := await asyncio.to_thread(wake_queue.not_allowed, runner, batch or [entry], home):
+            failure["not_allowed"] = why
             return False
         cards = []
         for e in batch or [entry]:
@@ -4141,7 +4120,8 @@ async def _run_entry_scoped(runner: Any, entry: dict, state: BoomerangWakeState)
         return
     if result.get("surface"):
         try:
-            await asyncio.to_thread(record_surface, live, result.get("summary") or "")
+            await asyncio.to_thread(record_surface, live, result.get("summary") or "",
+                                    whole=result.get("whole") is True)
         except Exception as exc:
             logger.warning("kanban boomerang-wake: surfaced comment on %s not written: %s", live["task_id"], exc)
         # The operator turn (resurface) AND the passive line, both pending until their receipt;
@@ -4292,7 +4272,7 @@ async def notifier_dispatch(runner: Any, d: dict, sub: dict, board: Optional[str
     owned: dict = {}
     for ev in d["events"]:
         disp = (d.get("auto") or {}).get(ev.id)
-        if ev.kind not in wake_kinds:
+        if ev.kind not in wake_kinds or ev.id in (d.get("suppressed") or ()):
             continue
         ok = disp is not None and await dispatch_or_warn(
             runner, route, board=board, task=task, event_id=ev.id, kind=ev.kind, event_ts=ev.created_at,
@@ -4356,16 +4336,18 @@ def _owner_all_answered(kb: Any, conn: Any, task: Any, item: dict, memo: dict) -
 
 
 async def owner_wake_filter(runner: Any, card: dict, items: list, entry: Any, *, dispatch_on: bool) -> list:
-    """Owner-wake: items minus the ones a claim owns (already claimed by the notifier: the
-    second path finds the claim and does nothing; or dispatched here when ``dispatch_on``)."""
-    state = BoomerangWakeState()
-    if state.path.exists():
-        keys = {int(i["event_id"]): claim_key(card["board"], card["task_id"], i["event_id"]) for i in items}
-        claimed = {eid for eid, k in keys.items() if await asyncio.to_thread(state.has_claim, k)}
-        items = [i for i in items if int(i["event_id"]) not in claimed]
+    """Owner-wake: items minus those a claim owns (the notifier's, or one dispatched here when ``dispatch_on``)."""
+    try:
+        claims = await asyncio.to_thread(wake_queue.claim_outcomes, card["board"], card["task_id"],
+                                         [int(i["event_id"]) for i in items])
+    except OSError as exc:   # ``read_state`` paged it; a wake too many, never none for every card
+        logger.warning("kanban boomerang-wake: claims of %s not read, its owner is woken: %s", card["task_id"], exc)
+        return items
+    items = [i for i in items if claims.get(int(i["event_id"]), "dispatch_failed") == "dispatch_failed"]
     if not items or not dispatch_on:
         return items
-    cands = await asyncio.to_thread(_owner_candidates, card["board"], card["task_id"], items)
+    cands = await asyncio.to_thread(_owner_candidates, card["board"], card["task_id"], [
+        i for i in items if int(i["event_id"]) not in claims])   # no second child after a failed dispatch
     task = cands.pop("task", None)
     if not cands:
         return items
@@ -4478,12 +4460,16 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
     await _maybe_prune_claims(state, now)
     handled = 0
     claims = await asyncio.to_thread(state.claims)
+    successors = wake_queue.restart_successors(claims)
+    requeued = await wake_queue.back_in_line(runner, state, {k: e for k, e in claims.items() if k not in successors},
+                                             run_entry)
+    handled += len(requeued)
     # A restart keeps the queue's order, a merged wake's inherited place included.
     for key, entry in sorted(claims.items(), key=lambda kv: float(kv[1].get("queued_at") or _claimed_at(kv[1]))):
         st = entry.get("state")
-        if st not in OPEN_STATES or entry.get("resurfaced"):
-            continue
-        successor = _restart_successor(key, claims)
+        if st not in OPEN_STATES or entry.get("resurfaced") or key in requeued:
+            continue   # requeued: ``entry`` still has the slot of the process before, and its age
+        successor = successors.get(key)
         if successor:
             # The gateway stopped between persisting the restart redispatch and closing this claim
             # (Prism P1 4623a20b225a): the successor owns the wake, so close this one quietly.
@@ -4503,11 +4489,7 @@ async def reconcile(runner: Any, *, now: Optional[float] = None, state: Optional
             handled += 1
             continue
         if wake_queue.never_started(entry):
-            live = await wake_queue.unstarted_claim(state, key)   # the same claim, back in line: no retry is spent
-            if live and not _alive(key):
-                _INFLIGHT[key] = asyncio.ensure_future(wake_queue.run_queued(runner, live, state, run_entry))
-                handled += 1
-            continue
+            continue   # it changed since ``claims`` was read; the next tick has it
         if st == STATE_EXECUTING and await asyncio.to_thread(
                 board_has_receipt, entry.get("board"), entry["task_id"], entry["delegation_id"]):
             # The write landed before the exit: its handback is owed too, in the same state write.
@@ -4651,13 +4633,6 @@ def _restart_refusal(entry: dict, state: BoomerangWakeState, now: float) -> Opti
     if not entry.get("status") or card_snapshot(entry.get("board"), entry["task_id"])["status"] != entry["status"]:
         return "card moved"
     return None
-
-
-def _restart_successor(key: str, claims: dict) -> Optional[str]:
-    """The ``<key>#restartN`` claim a restart redispatch created for ``key``, if any (newest N)."""
-    prefix = f"{key}#restart"
-    found = [k for k in claims if k.startswith(prefix) and k[len(prefix):].isdigit()]
-    return max(found, key=lambda k: int(k[len(prefix):])) if found else None
 
 
 async def _restart_redispatch_or_lost(runner: Any, entry: dict, state: BoomerangWakeState, now: float) -> None:

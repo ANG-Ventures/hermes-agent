@@ -73,11 +73,13 @@ def walk_init_fallback_chain(agent, fallback_model, *, primary: Optional[tuple[A
     for index, fb in enumerate(_fallback_entries(fallback_model)):
         fb_provider = str(fb["provider"])
         try:
-            from hermes_cli.fallback_config import resolve_entry_api_key
-            fb_client, fb_model = resolve_provider_client(
-                fb["provider"], model=fb["model"], raw_codex=True,
-                explicit_base_url=fb.get("base_url"), explicit_api_key=resolve_entry_api_key(fb),
-            )
+            from agent.auxiliary_chain_entry import pair_entry_key
+            fb_client = None
+            if (route := pair_entry_key(fb, "fallback entry")) is not None:
+                fb_client, fb_model = resolve_provider_client(
+                    fb["provider"], model=fb["model"], raw_codex=True,
+                    explicit_base_url=route.get("base_url"), explicit_api_key=route.get("api_key"),
+                )
         except Exception as fb_exc:
             logger.debug("Init-time fallback entry %s failed: %s", fb_provider, fb_exc, exc_info=True)
             # A bare exception (``KeyError()``) stringifies empty; name its type instead.

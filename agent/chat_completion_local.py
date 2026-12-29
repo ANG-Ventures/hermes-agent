@@ -43,7 +43,7 @@ def _local_server_answers(agent) -> bool:
         return False
     # "localhost" can resolve to ::1 first and wait out a timeout on a server bound to IPv4.
     netloc = parts.netloc.replace("localhost", "127.0.0.1", 1) if parts.hostname == "localhost" else parts.netloc
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # lane-door: ok -- /health, no key
     try:
         with opener.open(f"{parts.scheme}://{netloc}/health", timeout=3) as response:
             return response.status == 200

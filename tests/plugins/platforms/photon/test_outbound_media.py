@@ -123,6 +123,7 @@ async def test_standalone_send_text_then_attachments(
     )
 
     assert result.get("success") is True
+    assert result.get("media_delivered") is True  # else the send is reported as text only
     # First call is the text /send, second is /send-attachment.
     assert posted[0][0].endswith("/send")
     assert posted[0][1]["text"] == "hello"

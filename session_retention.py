@@ -43,7 +43,7 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         profile = profile_name_for_home(home)
         payload: dict = {"session_id": primary if primary in ids else ids[0], "reason": reason, "profile": profile}
         if len(ids) > 1:
-            payload["deleted_ids"] = ids
+            payload["deleted_ids"] = list(ids)  # a callback may edit its list; the engine cleanup below reads ours
         if sessions_dir is not None:
             payload["sessions_dir"] = str(sessions_dir)
         rebind = profile is not None and os.path.realpath(home) != os.path.realpath(get_hermes_home())
@@ -51,6 +51,8 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         token = set_hermes_home_override(home) if rebind else None
         try:
             invoke_hook("on_session_delete", **payload)
+            if reason == "delete":
+                _forget_in_context_engine(ids)
         finally:
             if token is not None:
                 reset_hermes_home_override(token)
@@ -58,10 +60,51 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         logger.warning("on_session_delete dispatch failed", exc_info=True)
 
 
+def _forget_in_context_engine(ids: list[str]) -> None:
+    """A chat the user deleted also leaves the context engine's own store. The other reasons keep it there: an archived chat can come back, a repaired one lives on in another profile, and a retention prune only trims ``state.db``."""
+    try:
+        from plugins.context_engine import forget_sessions
+        forget_sessions(ids)
+    except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
+        logger.warning("the context engine still holds the text of %d deleted session(s): %s", len(ids), exc)
+
+
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:
     """Remove each id's ``<id>.json``/``.jsonl``, the legacy ``session_<id>.json`` snapshot, and gateway ``request_dump_<id>_*.json``, listing the directory once for the whole batch; OSError is swallowed so a filesystem hiccup never blocks a store operation. Every historical writer name is swept because a deleted session's snapshot can carry plaintext secrets."""
     if sessions_dir is not None:
         SessionArtifacts(Path(sessions_dir)).remove_for(SessionId(sid) for sid in session_ids)
+
+
+def _session_file_door(store):
+    """The door to *store*'s session files (``sqlite-sessions``), or None on a backend that has none."""
+    from persistence_assembly import open_profile_repair
+    door = open_profile_repair(store.scope, read_only=False)
+    return None if isinstance(door, AdminUnsupported) else door
+
+
+def remove_session_stores(store, session_ids: Sequence[str]) -> None:
+    """Move the SQLite file of each deleted session (``sessions/<2 hex>/<id>.db``, the session's whole transcript) to ``sessions/.trash``; the sweep deletes it a day later. A failure is logged and never blocks a store operation: the sweep comes back to the file."""
+    try:
+        if (door := _session_file_door(store)) is not None:
+            door.remove_session_files(session_ids)
+    except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
+        logger.warning("the session files of %d deleted session(s) were not moved to the trash: %s", len(session_ids), exc)
+
+
+def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
+    """What the canonical ``session.mutate`` owes after a commit that made sessions go (``MutationOutcome.gone``): the plugin hook, and for a delete the SQLite file of each deleted session, which would otherwise stay readable in its shard. The retired media is the caller's, after its projections."""
+    emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
+    if gone.reason == "delete":
+        remove_session_stores(store, gone.session_ids)
+
+
+def sweep_session_stores(store) -> None:
+    """The one caller of the session-file sweep: each automatic maintenance pass trashes the files no session names and deletes what has been in the trash for a day."""
+    try:
+        if (door := _session_file_door(store)) is not None and any((done := door.sweep_session_files()).values()):
+            logger.info("state.db auto-maintenance: session files: %d moved to the trash, %d deleted", done["trashed"], done["deleted"])
+    except Exception as exc:  # health: allow BLE001 -- a failing sweep never blocks the pass
+        logger.warning("the session-file sweep failed: %s", exc)
 
 
 def collect_retired_spillover(store, store_home) -> None:
@@ -102,13 +145,14 @@ def collect_retired_media(store, store_home) -> None:
 
 def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
                            sessions_dir: Optional[Path] = None) -> None:
-    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir*."""
+    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir* and its SQLite file of its own, if it has one."""
     try:
         emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
         collect_retired_media(store, store_home)
     finally:
         if removed_ids:
             remove_session_files(sessions_dir, removed_ids)
+            remove_session_stores(store, removed_ids)
 
 
 def _finish_prune(store, store_home, sessions_dir, ids):
@@ -257,6 +301,7 @@ def run_auto_prune_and_vacuum(
             respect_gateway_heartbeats=False,  # state-owned lifecycles, not gateway heartbeats
         )
         result["closed"] = len(closed)
+        sweep_session_stores(store)
         # VACUUM only if rows were freed, the time throttle passed AND the
         # freelist ratio passed: it holds an exclusive lock for a full rewrite.
         since_vacuum = _seconds_since(now, store.state_meta.get("last_vacuum"))

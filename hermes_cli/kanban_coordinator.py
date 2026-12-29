@@ -11,14 +11,14 @@ raises :class:`KanbanBoardAway`, and ``hermes kanban ...`` and the ``kanban_*`` 
 (:func:`kanban_entry`, :func:`tool_door`). ``state: moving`` is the minutes of the move: writers are refused and told
 to try again. The readers that work inside a long-lived process ask the home too (:func:`at_home`, ``READERS``):
 ``/kanban`` typed in a chat (:func:`run_slash`), the gateway's notifier and the dashboard's board routes
-(:func:`board_route_class`, :func:`board_events`).
+(:func:`board_route_class`, :func:`board_events`, :func:`board_live`).
 
 The move, run on a computer that is one of its two ends (the other is reached by ssh):
 
 0. a new home (or an ``--also`` computer) that has cards of its own is refused before anything is copied: only a home
    without cards, or one the board has left, is written over. So is a new home that is not fit (:func:`fit`): a
    SQLite with the WAL-reset bug or one that opens a new board outside WAL, another runtime commit, a pool host's
-   worker key missing, no pool host that answers it;
+   worker key missing, no pool host that answers it, or no pool at all on a computer that is not the board's first;
 1. copy while everything runs: an online backup of every ``kanban.db`` under the kanban home (the default board's and
    every named board's), then rsync of those copies, the attachment trees and the boards' own files. The first copy
    reserves the old home for this move (``coordinator-move/reserved``), so a second move is refused;
@@ -58,6 +58,7 @@ from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from agent import execution
 from hermes_cli import kanban_identity
 
 POINTER = "coordinator.json"
@@ -69,12 +70,19 @@ SSH = ("ssh", "-o", "BatchMode=yes")
 STEP_S = 3600              # one step on one end: a backup of every database, or the checks before the board is taken
 COPY_S = 6 * 3600          # one rsync pass; the first one carries every attachment
 CALL_S = 600               # one forwarded `hermes kanban` or tool call
+NOTIFY_S = 120             # one question of a gateway's notifier tick: a home that hangs is a home that is silent
 # Beside a kanban.db and part of its board: history moved out of it (sqlite), and the files its writers keep.
 SIBLING_DBS = ("kanban-archive.db", "kanban-events-archive.db")
 SIDECARS = ("kanban.db.linear-checkpoint.json", "kanban.db.mint-cap.jsonl")
 # What a forwarded call carries from the caller's environment: who is calling, never which card it works.
 FORWARDED_ENV = ("KANBAN_OPERATOR_TOKEN", "HERMES_SESSION_ID", "HERMES_PROFILE", "HERMES_SESSION_SOURCE",
                  "HERMES_TENANT", "HERMES_CRON_JOB_ID", "HERMES_KANBAN_WEB_CHAT")
+# The chat a call is made from (what ``tools.kanban_tools._resolve_notify_target`` reads): a card created through
+# the board's home subscribes that chat, as it does with the board here. Bound per turn in a gateway, so read
+# through the session context, not this process's environment.
+CHAT_ENV = tuple("HERMES_SESSION_" + name for name in (
+    "PLATFORM", "CHAT_ID", "CHAT_TYPE", "THREAD_ID", "USER_ID", "USER_ID_ALT", "SCOPE_ID", "PARENT_CHAT_ID",
+    "MESSAGE_ID", "PROFILE", "KEY"))
 # Verbs that are one request and one answer about the board, with every input in argv, stdin or a carried file.
 # Only these are sent to the board's home. Any other verb works on the files or processes of the computer it is typed
 # on (a dispatcher, a workspace sweep, an export to a local path, a stream), so away from the board it is refused
@@ -88,6 +96,7 @@ FORWARDED_VERBS = frozenset({
     "log", "runs", "heartbeat", "context", "assignees", "obligation", "home-lint"})
 LOCAL_VERBS = frozenset({"clone", "base-check"})     # git on this computer; they read no board
 CARRIED_MAX = 25 * 1024 * 1024                      # one --body-file or attached file sent with a forwarded call
+AT_PATH_FLAGS = {"--json": "json_input", "--coverage": "coverage"}     # flag -> argparse dest; the value may be @PATH
 # rsync rules under kanban/boards, each anchored to a board's own directory: an attachment may have any name.
 _BOARD_DIRS = ("/*", "/_archived/*")
 # The boards' own files: not the databases (copied by backup), the attachments, or what is this computer's own.
@@ -100,16 +109,19 @@ READ_TOOLS = frozenset({"kanban_show", "kanban_list", "kanban_attachments", "kan
 # What a reader inside a long-lived process (gateway, dashboard) asks the board's home: name -> "module:function".
 # The function runs on the home with the caller's keyword arguments and returns something JSON can carry.
 READERS = {
-    "slash": "hermes_cli.kanban:run_slash",
-    "slash-created": "hermes_cli.kanban_coordinator:slash_created_here",
+    "slash": "hermes_cli.kanban_slash_surface:forwarded_slash",
+    "slash-created": "hermes_cli.kanban_slash_surface:forwarded_slash_created",
     "subscribe": "hermes_cli.kanban_db_notify:subscribe_chat",
     "notify-pending": "gateway.kanban_watchers_notifier:home_pending",
     "notify-claim": "gateway.kanban_watchers_notifier:home_claim",
+    "gateway-wakes": "hermes_cli.kanban_wakes:gateway_op",
     "notify-sub-op": "gateway.kanban_watchers_notifier:sub_op",
     "notify-facts": "gateway.kanban_watchers_notifier:home_facts",
     "notify-receipt": "gateway.kanban_notify_suppress:home_record_suppressed",
+    "notify-owner-scan": "gateway.kanban_owner_wake:home_scan",
     "plugin-request": "hermes_cli.kanban_coordinator:_plugin_request",
     "events": "hermes_cli.kanban_coordinator:board_events",
+    "board-live": "hermes_cli.kanban_coordinator:board_live",
 }
 
 _own_move: ContextVar[bool] = ContextVar("kanban_coordinator_own_move", default=False)
@@ -124,6 +136,10 @@ def _run(argv: list, *, timeout: float, capture: bool = True, stdin: Optional[st
 
 class KanbanBoardAway(RuntimeError):
     """The board database on this computer is not the live one: it moved, or is moving."""
+
+
+class HomeUnanswered(KanbanBoardAway):
+    """The board's home was asked and gave no answer within the time limit: it may have run the call."""
 
 
 class MoveRefused(RuntimeError):
@@ -193,10 +209,42 @@ def guest_home(root: Optional[Path] = None) -> str:
     """Why the dispatcher on this computer starts no card on the computer itself, or "" when it may: the board is
     here by a move and was first another computer's (the Studio). A card routed to the dispatcher's own computer
     names the Studio's files, accounts or devices; here it waits, and pool hosts take the rest."""
-    pointer = read_pointer(root if root is not None else _home())
-    if pointer.state != HERE or pointer.origin in ("", socket.gethostname()):
+    root = root if root is not None else _home()
+    pointer = read_pointer(root)
+    if pointer.state != HERE or not pointer.origin or same_host(pointer.origin, socket.gethostname(), root):
         return ""
     return f"the board's home is {socket.gethostname()}, not {pointer.origin}"
+
+
+def same_host(one: str, other: str, root: Optional[Path] = None) -> bool:
+    """Whether two host names are one computer. A computer's name changes with the network it is on
+    (``Mac-Studio.local``, ``Mac-Studio.lan``) and the fleet's host registry (``kanban_worker_pool.pin_aliases``:
+    pool ids, ssh aliases, host labels, declared aliases) may know it by an alias, so one spelling is never compared
+    with another as text. Two names the registry has an id for are compared by that id alone. Otherwise the name
+    without its domain decides, unless two registered hosts share it: ``node.prod.example`` and
+    ``node.stage.example`` are two computers, and ``node.lan`` is not known to be either."""
+    from hermes_cli import kanban_worker_pool as kwp
+    aliases = kwp.pin_aliases((root if root is not None else _home()) / "fleet")
+    names = [str(name).strip().lower() for name in (one, other)]
+    shorts = [name.split(".", 1)[0] for name in names]
+    ids = [aliases.get(name) or aliases.get(short) for name, short in zip(names, shorts)]
+    if all(ids):
+        return ids[0] == ids[1]
+    if names[0] == names[1]:
+        return bool(names[0])
+    sharing = {canon for alias, canon in aliases.items() if alias.split(".", 1)[0] == shorts[0]}
+    return bool(shorts[0]) and shorts[0] == shorts[1] and len(sharing) < 2
+
+
+def own_pool_host(root: Optional[Path] = None) -> str:
+    """The id of the pool host that is this computer, or "": this host name, with or without its domain, as the
+    fleet's host registry knows it (:func:`same_host`). On a home the board moved to that entry is no destination
+    for a loop, and no worker the move can count on: a loop placed on it runs here."""
+    from hermes_cli import kanban_worker_pool as kwp
+    aliases = kwp.pin_aliases((root if root is not None else _home()) / "fleet")
+    full = socket.gethostname().strip().lower()
+    canon = aliases.get(full) or aliases.get(full.split(".", 1)[0], "")
+    return "" if canon == kwp.PIN_STUDIO else canon
 
 
 def refuse_if_away(db_path: Path) -> None:
@@ -273,7 +321,7 @@ def status(root: Path) -> dict:
 def fit(root: Path) -> dict:
     """What the board's home needs, as this computer has it. Both ends answer before a move stops the old home:
     a SQLite without the WAL-reset bug that opens a new board in WAL (the board's copy to the NAS reads the WAL),
-    the runtime commit, for a home with pool hosts each one's worker key and one host that answers it, and why its
+    the runtime commit, for a home with pool hosts other than itself each one's worker key and one that answers it, and why its
     dispatcher would place nothing on the pool (``pool_off``: the operator's switch, or a refused pool)."""
     from hermes_cli import kanban_db_connect as kbc
     from hermes_cli import kanban_worker_pool as kwp
@@ -299,27 +347,37 @@ def fit(root: Path) -> dict:
     pool = kwp.read_pool(root / "fleet", kanban_cfg=kanban_cfg)        # as the dispatcher's tick reads it
     pool_off = ("kanban.worker_pool.enabled is false" if cfg_get(kanban_cfg, "worker_pool", "enabled", default=True) is False
                 else "; ".join(pool.warnings) if pool.refused else "")
-    keyed = [h for h in pool.pool_hosts if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
+    own = own_pool_host(root)       # not a worker of this home's dispatcher (guest_home)
+    others = [h for h in pool.pool_hosts if h.name.lower() != own]
+    keyed = [h for h in others if h.ssh_identity and os.access(os.path.expanduser(h.ssh_identity), os.R_OK)]
     problems += [f"pool host {h.name}: its worker key {h.ssh_identity} is not readable here"
-                 for h in pool.pool_hosts if h not in keyed]
+                 for h in others if h not in keyed]
     answered = next((h.name for h in keyed if not _run(kwp._ssh_argv(h, "true"), timeout=60).returncode), "")
     if keyed and not answered:
         problems.append(f"no pool host answers the worker key from here (asked {', '.join(h.name for h in keyed)})")
     return {"host": socket.gethostname(), "python": sys.executable, "sqlite": sqlite3.sqlite_version, "journal_mode": mode,
-            "commit": runtime_commit(), "pool_hosts": len(pool.pool_hosts), "pool_host_that_answered": answered,
+            "commit": runtime_commit(), "pool_hosts": len(others), "pool_host_that_answered": answered,
             "pool_off": pool_off, "problems": problems}
 
 
-def _refuse_unfit(old: dict, new: dict) -> None:
+def _refuse_unfit(old: dict, new: dict, origin: str = "") -> None:
+    """``origin``: the computer the board first lived on (the old home's pointer; empty before a first move). Any
+    other new home starts no card on itself (:func:`guest_home`), so without a pool its dispatcher starts none. A
+    return to the first computer is never refused for its count of pool hosts: it starts its own cards."""
     problems = list(new["problems"])
+    home_again = bool(origin) and same_host(new["host"], origin)
     if new["commit"] != old["commit"]:
         problems.append(f"it runs commit {new['commit']}, the old home {old['host']} runs {old['commit']}")
     if old["pool_hosts"] and new.get("pool_off"):
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s) and the dispatcher there "
                         f"would place none: {new['pool_off']}")
-    elif old["pool_hosts"] and not new["pool_hosts"]:
+    elif old["pool_hosts"] and not new["pool_hosts"] and not home_again:
         problems.append(f"{old['host']} places cards on {old['pool_hosts']} pool host(s); fleet/kanban-pool.json and "
                         "fleet/fleet-roles.json name none there")
+    elif not same_host(new["host"], origin or old["host"]) and (new.get("pool_off") or not new["pool_hosts"]):
+        problems.append("its dispatcher would start no card: a home the board moved to starts none on itself, and it "
+                        "places none on a pool host ("
+                        + (new.get("pool_off") or "fleet/kanban-pool.json and fleet/fleet-roles.json name none there") + ")")
     if problems:
         raise MoveRefused(f"{new['host']} is not fit to be the board's home; nothing was changed: " + "; ".join(problems))
 
@@ -620,6 +678,10 @@ def settle(root: Path, token: str) -> dict:
             write_pointer(root, replace(pointer, state=HERE))       # it died between the receipt and the pointer
         if token in accepted:
             return {"taken": True, "epoch": int(accepted[token]), "dbs": {}}
+        if token and pointer.state == HERE and pointer.move == token:
+            # A home taken by the earlier unpack, which wrote this pointer first and kept no receipt: it is
+            # writable, so a no here would let the old home write again too.
+            return {"taken": True, "epoch": pointer.epoch, "dbs": {}}
         _discard(root, _inbox(root, token).name)
         return {"taken": False}
 
@@ -741,7 +803,7 @@ def move(plan: MovePlan) -> dict:
         raise MoveRefused(f"{new['host']} is giving its own board to another computer")
     for there in (new, *(End(host, plan.remote_cmd).call("status") for host in plan.also)):
         _refuse_own_boards(there)
-    _refuse_unfit(src.call("fit"), dst.call("fit"))
+    _refuse_unfit(src.call("fit"), dst.call("fit"), old["pointer"]["origin"])
     back = ("--state", HERE, "--epoch", str(old["pointer"]["epoch"]), "--home", old["host"], "--token", token)
     reach = plan.reach or (plan.to if plan.to != HERE else "")
     t0, stopped = clock(), False
@@ -802,7 +864,9 @@ def _take(src: End, dst: End, new_host: str, token: str, back: tuple, remote_cmd
 
 def _forwarded_env() -> dict:
     from hermes_cli.profiles import current_profile_name
+    from gateway.session_context import get_session_env
     env = {k: os.environ[k] for k in FORWARDED_ENV if os.environ.get(k)}
+    env.update({k: str(v) for k in CHAT_ENV if (v := get_session_env(k, ""))})
     # `-p` and a gateway turn's profile are not in this environment; the far side would answer as its own profile.
     return {**env, "HERMES_PROFILE": current_profile_name() or env.get("HERMES_PROFILE", "")}
 
@@ -822,9 +886,10 @@ def _as_caller(payload: dict) -> None:
     kb.HAND_TYPED_SLASH.set(bool(payload.get("hand")))
     vouched_sessions = frozenset(payload.get("sessions") or ())
     kanban_identity.external_server = bool(payload.get("external_server"))
-    for name in (*FORWARDED_ENV, "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
+    for name in (*FORWARDED_ENV, *CHAT_ENV, "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         os.environ.pop(name, None)
-    os.environ.update({k: env[k] for k in FORWARDED_ENV if env.get(k)})
+    os.environ.update({k: env[k] for k in (*FORWARDED_ENV, *CHAT_ENV) if env.get(k)})
+    execution.enter_process_from_env()  # it was entered from this computer's own variables
 
 
 def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
@@ -842,7 +907,7 @@ def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
         return f"{pointer.line()}; a delegate child's calls are not forwarded"
     if os.environ.get("HERMES_KANBAN_DB", "").strip():
         return f"{pointer.line()}; HERMES_KANBAN_DB names a file of this computer, so the call is not forwarded"
-    if not reads and os.environ.get("HERMES_KANBAN_TASK", "").strip():
+    if not reads and kanban_identity.inherited_card():
         # Nor can it see which card and run this process may write: without them it would allow every card.
         return f"{pointer.line()}; a write from inside a card's run is not forwarded"
     return ""
@@ -855,19 +920,27 @@ def _piped_stdin(args: argparse.Namespace) -> str:
     return base64.b64encode(sys.stdin.buffer.read()).decode()
 
 
-def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool) -> subprocess.CompletedProcess:
-    return _run([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator {verb}"], timeout=CALL_S,
+def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool,
+          timeout: float = CALL_S) -> subprocess.CompletedProcess:
+    return _run([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator {verb}"], timeout=timeout,
                 capture=capture, stdin=json.dumps(payload) + "\n")
 
 
-def _carried(args: argparse.Namespace) -> list[dict]:
-    """The files of this computer a forwarded verb names: ``--body-file``, ``--json @PATH`` and ``attach``'s path."""
-    structured = str(getattr(args, "json_input", None) or "")
-    named = {"--body-file": getattr(args, "body_file", None), "--json": structured if structured.startswith("@") else None,
+def _named_files(args: argparse.Namespace) -> dict:
+    """``{option: token}`` for the files of this computer a verb names: ``--body-file``, ``--json @PATH``,
+    ``request-changes --coverage @PATH`` and ``attach``'s path (option ``""``)."""
+    at_path = {flag: value if (value := str(getattr(args, dest, None) or "")).startswith("@") else None
+               for flag, dest in AT_PATH_FLAGS.items()}
+    named = {"--body-file": getattr(args, "body_file", None), **at_path,
              "": getattr(args, "path", None) if args.kanban_action == "attach" else None}
+    return {option: token for option, token in named.items() if token and token != "-"}
+
+
+def _carried(args: argparse.Namespace) -> list[dict]:
+    """The files of this computer a forwarded verb names, with their bytes."""
     files = []
-    for option, token in ((o, t) for o, t in named.items() if t and t != "-"):
-        path = Path(token[1:] if token == structured else token).expanduser()
+    for option, token in _named_files(args).items():
+        path = Path(token[1:] if option in AT_PATH_FLAGS else token).expanduser()
         if path.stat().st_size > CARRIED_MAX:
             raise MoveRefused(f"{token} is over {CARRIED_MAX} bytes; it is not sent to the board's home")
         files.append({"option": option, "token": token, "name": path.name, "b64": base64.b64encode(path.read_bytes()).decode()})
@@ -1000,11 +1073,20 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
         raise ValueError(f"at_home({reader}): the board is on this computer")
     if pointer.state == MOVING or not pointer.ssh:
         raise KanbanBoardAway(pointer.line())
-    done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()}, capture=True)
+    try:
+        done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()},
+                     capture=True, timeout=NOTIFY_S if reader.startswith("notify-") else CALL_S)
+    except subprocess.TimeoutExpired as exc:    # the home may have run it: for the caller, an answer that was lost
+        raise HomeUnanswered(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
+    except OSError as exc:                      # ssh did not start (no file handle, no process slot): not asked
+        raise KanbanBoardAway(f"{pointer.line()}; {reader} could not be sent: {exc}") from None
     if done.returncode or not done.stdout.strip():
         raise KanbanBoardAway(f"{pointer.line()}; it did not answer {reader} (rc {done.returncode}): "
                               f"{done.stderr.strip()[-300:]}")
-    return json.loads(done.stdout.strip().splitlines()[-1])
+    try:
+        return json.loads(done.stdout.strip().splitlines()[-1])
+    except ValueError:
+        raise KanbanBoardAway(f"{pointer.line()}; its answer to {reader} cannot be read") from None
 
 
 def slash_created_here(rest: str, **kw: Any) -> list:
@@ -1030,14 +1112,23 @@ def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin
         text, made = slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
                                         chat_admin_key=chat_admin_key)
         return text, made
+    # Only the text goes: a path in it would be opened on the board's home, where it is another file or none.
+    files = _named_files(kanban._slash_parser()[0].parse_args(kanban._slash_tokens(rest)))
+    if files:
+        return (f"kanban: {action}: {', '.join(files.values())} is a file of this computer and /kanban sends only "
+                f"its text to the board's home ({pointer.home}), so nothing was sent. In a terminal here, "
+                f"`hermes kanban {action} ...` carries the file."), None
     from hermes_cli.kanban_read import READ_ACTIONS
     refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
     if refusal:
         return f"kanban: {refusal}", None
-    if chat_admin is None and kanban.WEB_CHAT_SURFACE.get():        # read where the chat is: the home has no surface
+    from hermes_cli.kanban_slash_surface import WEB_CHAT, slash_surface
+    surface = slash_surface()               # read where the chat is: the home's own process has no surface
+    if chat_admin is None and surface == WEB_CHAT:
         chat_admin, chat_admin_key = False, None
     try:
-        text, made = at_home("slash-created", pointer, rest=rest, session_id=session_id or kanban._caller_session_id(),
+        text, made = at_home("slash-created", pointer, rest=rest, surface=surface,
+                             session_id=session_id or kanban._caller_session_id(),
                              chat_admin=chat_admin, chat_admin_key=chat_admin_key)
         return text, made
     except KanbanBoardAway as exc:
@@ -1050,10 +1141,12 @@ def _plugins_dir() -> Path:
     return bundled_plugins_dir().resolve()
 
 
-def board_route_class(plugin_file: str, mount: str, this_computer: tuple) -> type:
+def board_route_class(plugin_file: str, mount: str, this_computer: tuple, not_sent: tuple = ()) -> type:
     """The route class of a dashboard plugin's board router. While the board is away, a request is answered by the
     same router on the board's home; paths under ``this_computer`` (relative to ``mount``) are about the computer the
-    dashboard runs on and stay here."""
+    dashboard runs on and stay here. A path matching one of the ``not_sent`` patterns reads the board and writes a
+    file where it runs: away from the board it is refused (409), never run on either computer."""
+    from fnmatch import fnmatchcase
     from fastapi.responses import JSONResponse, Response
     from fastapi.routing import APIRoute
     file, plugins = Path(plugin_file).resolve(), _plugins_dir()
@@ -1068,7 +1161,14 @@ def board_route_class(plugin_file: str, mount: str, this_computer: tuple) -> typ
                 path = request.scope["path"]
                 path = path[path.find(mount):] if mount in path else mount + path
                 sub = path[len(mount):]
-                if _served or any(sub == p or sub.startswith(p + "/") for p in this_computer) or away() is None:
+                if _served or away() is None:
+                    return await local(request)
+                if any(fnmatchcase(sub, pattern) for pattern in not_sent):   # first: a board may be named like a local path
+                    home = away()
+                    return JSONResponse({"detail": f"{home.line() if home else 'the board is away'}; {sub} writes a "
+                                                   "file on the computer that holds the board, so it is not sent "
+                                                   "there. Run it on that computer."}, status_code=409)
+                if any(sub == p or sub.startswith(p + "/") for p in this_computer):
                     return await local(request)
                 if not rel:
                     return JSONResponse({"detail": f"the board is away and {file} is not below the bundled plugins "
@@ -1140,6 +1240,17 @@ def board_events(board: Optional[str], cursor: Optional[int], conn: Optional[sql
     return kbn.board_events_after(cursor, board=board, conn=conn)
 
 
+def board_live(board: str) -> bool:
+    """Whether the named board exists and is not archived, for the dashboard's event stream. Asked of the board's
+    home when the board is away: the copy here does not know a board made, archived or removed since the move.
+    Raises :class:`KanbanBoardAway` when the home cannot be asked."""
+    if not _served and away() is not None:
+        return bool(at_home("board-live", board=board))
+    from hermes_cli import kanban_db as kb
+    # The archive tombstone is a board.json too, so existence alone is not liveness.
+    return kb.board_exists(board) and not kb.board_archived(board, kb.read_board_metadata(board))
+
+
 def _serve_reader(payload: dict) -> int:
     """On the board's home: run one reader's question and print its answer as the last line."""
     import importlib
@@ -1149,7 +1260,13 @@ def _serve_reader(payload: dict) -> int:
         return 1
     _as_caller({"env": payload.get("env")})
     module, _, name = READERS[str(payload["reader"])].partition(":")
-    with contextlib.redirect_stdout(sys.stderr):
+    route = contextlib.nullcontext()
+    if payload["reader"] in ("slash", "slash-created"):
+        from gateway.session_context import scoped_session_key
+
+        # _forwarded_env already carries the invoking route, not the remote process's turn.
+        route = scoped_session_key(os.environ.get("HERMES_SESSION_KEY", ""))
+    with route, contextlib.redirect_stdout(sys.stderr):
         answer = getattr(importlib.import_module(module), name)(**payload["kwargs"])
     print(json.dumps(answer))
     return 0

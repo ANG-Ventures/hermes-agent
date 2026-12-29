@@ -7,6 +7,8 @@ import cli
 from hermes_cli.auth import AuthError, CODEX_RATE_LIMITED_CODE
 from hermes_cli.cli_agent_setup_mixin import CLIAgentSetupMixin
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.mark.parametrize("quiet", [False, True])
 @pytest.mark.parametrize("worker", [False, True])

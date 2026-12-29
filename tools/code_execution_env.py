@@ -48,6 +48,9 @@ _HERMES_CHILD_ALLOWED = frozenset({
     "HERMES_GATEWAY_INSTALL_DISABLED",
     # A test rig's fence (agent/only_model_endpoint.py): dropped here, a script's own agent would reach a real lane.
     "HERMES_ONLY_MODEL_ENDPOINT", "HERMES_MODEL_TEST_RIG",
+    # The run a pool-host worker loop's processes belong to (hermes_cli/kanban_loop_attach.py FENCE_ENV): the host
+    # proves the run dead by finding no process that carries it, so a script without it would be left running.
+    "HERMES_KANBAN_LOOP_FENCE",
 })
 
 # Git lane env from agent.process_env_files / gh-lane-env.sh (t_45c11886). The

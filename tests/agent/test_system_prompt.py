@@ -61,7 +61,7 @@ def _captured_context_cwd(agent):
 
 
 @pytest.mark.parametrize("task_id, expected", [(None, False), ("t_worker", True)])
-def test_kanban_guidance_requires_worker_task_at_agent_init(monkeypatch, task_id, expected):
+def test_kanban_guidance_requires_worker_task_at_agent_init(monkeypatch, task_id, expected, kanban_worker):
     """A profile can expose kanban tools without making the session a worker."""
     from agent.agent_init import _load_tools
     from agent.prompt_builder import KANBAN_GUIDANCE
@@ -89,7 +89,7 @@ def test_kanban_guidance_requires_worker_task_at_agent_init(monkeypatch, task_id
     ("t_worker", True, True),   # the dispatcher-owned worker
     ("t_worker", False, False), # cron run / delegate child inheriting the worker's env
 ])
-def test_kanban_guidance_fallback_requires_owned_worker_task(monkeypatch, task_id, owner, expected):
+def test_kanban_guidance_fallback_requires_owned_worker_task(monkeypatch, task_id, owner, expected, kanban_worker):
     """Prompt fallback preserves the worker boundary when init was bypassed: tool access
     is not identity, and an inherited HERMES_KANBAN_TASK is not ownership (#112486)."""
     from contextlib import nullcontext
@@ -721,6 +721,24 @@ def _build(builder, **overrides):
         patch("agent.prompt_builder.build_skills_system_prompt", return_value=_SKILLS),
     ):
         return builder(agent)
+
+
+@pytest.mark.parametrize("skills, compact, loadable", [
+    ({"agents": [("hermes-agent", "Use Hermes."), ("other", "x")]}, None, True),
+    ({"agents": [("hermes-agent", "Use Hermes."), ("other", "x")]}, frozenset({"*"}), True),  # every subagent
+    ({"hermes-agent": [("hermes-agent", "Use Hermes.")]}, frozenset({"*"}), True),
+    ({"agents": [("hermes-agent-skill-authoring", "x"), ("other", "see hermes-agent")]}, frozenset({"*"}), False),
+])
+def test_help_text_points_at_the_skill_whenever_the_index_lists_it(skills, compact, loadable):
+    """The compact index has no ``name: description`` row, so subagents were told to point the user at the docs."""
+    from agent import prompt_builder as pb
+
+    index = pb._render_skills_index(skills, compact, None)
+    with patch("agent.system_prompt._skills_prompt", return_value=index):
+        stable = _build(build_system_prompt_parts, platform="subagent")["stable"]
+        with_view = _stable_prompt(_make_agent(valid_tool_names=["skill_view"], platform="subagent"))
+    assert pb.HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS in stable  # no skill_view tool: nothing to load it with
+    assert (pb.HERMES_AGENT_HELP_GUIDANCE in with_view) is loadable
 
 
 class TestSkillsInVolatileBand:

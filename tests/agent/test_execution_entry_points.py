@@ -67,7 +67,7 @@ import json, os, subprocess, sys
 def report(*_a, **_k):
     from agent.execution import current
     now = current()
-    print("REPORT", json.dumps([now.kind, now.owns_card, now.task_id]), flush=True)
+    print("REPORT", json.dumps([now.kind, now.owns_card, now.task_id, now.run_id]), flush=True)
     import hermes_logging
     hermes_logging.flush_log_queue()  # os._exit does not
     if len(sys.argv) < 2 or sys.argv[1] != "nested":
@@ -83,10 +83,9 @@ from hermes_cli import kanban_loop_remote as m
 home = Path(os.environ["HERMES_HOME"], "runs", "r1", "profiles", "p")
 home.mkdir(parents=True)
 start = {"env": {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_WORKSPACE": os.getcwd()}, "secret_names": [], "argv": []}
-m.Link = lambda *_: SimpleNamespace(read_start=lambda: start, watch=lambda: None, request=lambda *_a, **_k: None)
+m.Spool = lambda *_: SimpleNamespace(read_start=lambda: start, watch=lambda: None, request=lambda *_a, **_k: None)
 m.check_ready, m.make_home, m.forward_board = (lambda _: None), (lambda *_: home), report
-out = os.dup(1)
-os.setsid = lambda: os.dup2(out, 1)  # main() has just sent stdout to stderr; the report needs it
+sys.argv = ["hermes", str(home)]  # its supervisor names the run's directory
 m.main()
 """
 
@@ -99,6 +98,48 @@ m.main()
 _NATIVE = "from hermes_cli import kanban_native_worker as m; m.worker_command = report; m.run()"
 _UNIT = "import hermes_cli.main; from tools import delegation_unit_worker as m; m.read_unit = report; m.run()"
 _DETACHED = "from tools import delegate_detached as m; m._child_main = report; m.main(['--job', 'x'])"
+# ``hermes-acp``'s own main, which goes through ``hermes_cli.main``; stopped where ``--check`` would look at the packages.
+_ACP = """
+from acp_adapter import entry as m
+def stop():
+    sys.argv = ["x", "nested"]
+    report()
+m._run_check = stop
+sys.argv = ["hermes-acp", "--check"]
+m.main()
+"""
+# Stopped at the first call after it has dropped the card's variables from its environment.
+_CLIENT = """
+from hermes_cli import kanban_worker_client as m
+m._register_worker = lambda *_: True
+def stop(*_):
+    print("LEFT", sorted(k for k in os.environ if k in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID")), flush=True)
+    report()
+m.run = stop
+m.main()
+"""
+# ``python batch_runner.py``, stopped once its pool is up. First what a process of that pool answers: the agents run there.
+_BATCH = """
+import multiprocessing, runpy
+from pathlib import Path
+from agent.delegation_context import is_dispatcher_owned_worker_context, owns_kanban_worker_authority
+from agent.execution import current
+start_pool = multiprocessing.Pool
+def pool(**how):
+    with start_pool(**how) as started:
+        now = started.apply(current)
+        may_act = [started.apply(owns_kanban_worker_authority), started.apply(is_dispatcher_owned_worker_context)]
+    print("POOL", json.dumps([now.kind, now.owns_card, now.task_id, now.run_id, *may_act]), flush=True)
+    sys.argv = ["x", "nested"]
+    report()
+multiprocessing.Pool = pool
+runner = os.path.abspath("batch_runner.py")
+sys.path.insert(0, os.getcwd())
+os.chdir(os.environ["HERMES_HOME"])  # it writes ./data
+Path("prompts.jsonl").write_text('{"prompt": "x"}\\n', encoding="utf-8")
+sys.argv = [runner, "--dataset_file=prompts.jsonl", "--batch_size=1", "--run_name=x", "--num_workers=1"]
+runpy.run_path(runner, run_name="__main__")
+"""
 _UNSTAMPED = [
     pytest.param("from agent.transports import hermes_tools_mcp_server as m; m._build_server = report; m.main()",
                  id="codex-tools-server"),  # codex_app_server hands the card to this process alone
@@ -109,42 +150,120 @@ _UNSTAMPED = [
 ]
 
 
-@pytest.mark.parametrize(("start", "kind"), [
-    pytest.param(_CLI, "dispatched_worker", id="cli"),
-    pytest.param(_LOOP_STUB, "dispatched_worker", id="loop-stub"),
-    pytest.param(_NATIVE, "dispatched_worker", id="native"),
-    pytest.param(_UNIT, "delegation_unit", id="unit"),
-    pytest.param(_LOOP_REMOTE, "dispatched_worker", id="loop-remote",
-                 marks=pytest.mark.platforms("posix")),  # it calls os.setsid: pool hosts are POSIX
+_DISPATCHED = {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_RUN_ID": "7", dc.KANBAN_OWNER_PID_ENV: dc.KANBAN_OWNER_PID_PENDING}
+
+
+@pytest.mark.parametrize(("start", "kind", "given"), [
+    pytest.param(_CLI, "dispatched_worker", _DISPATCHED, id="cli"),
+    pytest.param(_LOOP_STUB, "dispatched_worker", _DISPATCHED, id="loop-stub"),
+    pytest.param(_NATIVE, "dispatched_worker", _DISPATCHED, id="native"),
+    pytest.param(_UNIT, "delegation_unit", _DISPATCHED, id="unit"),
+    # Its card comes in the frame, after the start (without the run id: the stub keeps that). So nothing of a card is
+    # given here, or a module that entered before the frame was read would look right. It calls os.setsid: POSIX.
+    pytest.param(_LOOP_REMOTE, "dispatched_worker", {}, id="loop-remote", marks=pytest.mark.platforms("posix")),
 ])
-def test_a_worker_process_owns_its_card_and_a_hermes_started_from_it_does_not(clean, start, kind):
+def test_a_worker_process_owns_its_card_and_a_hermes_started_from_it_does_not(clean, start, kind, given):
+    run = 7 if given else None
     nested = f"NESTED = ''\n{_REPORT}\n{_CLI}"
     done = subprocess.run(
         [sys.executable, "-c", f"NESTED = {nested!r}\n{_REPORT}\nsys.argv = ['hermes']\n{start}"], cwd=_REPO_ROOT,
-        env={**os.environ, "HERMES_KANBAN_TASK": "t_1", dc.KANBAN_OWNER_PID_ENV: dc.KANBAN_OWNER_PID_PENDING},
-        capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+        env={**os.environ, **given}, capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
     reports = [json.loads(line[7:]) for line in done.stdout.splitlines() if line.startswith("REPORT ")]
-    assert reports == [[kind, True, "t_1"], ["nested", False, "t_1"]], done.stderr[-3000:]
+    assert reports == [[kind, True, "t_1", run], ["nested", False, "t_1", run]], done.stderr[-3000:]
 
 
-def _state(start: str, **card: str) -> str:
+def _state(start: str, *, mark: str = "REPORT ", **card: str) -> str:
     """The report of a process that runs *start*, given *card*'s variables and nothing else of a card."""
     done = subprocess.run([sys.executable, "-c", f"{_REPORT}\nsys.argv = ['x', 'nested']\n{start}"], cwd=_REPO_ROOT,
                           env={**os.environ, **card}, stdout=subprocess.PIPE, text=True, encoding="utf-8", timeout=120,
                           stderr=subprocess.STDOUT, check=False)  # loading tui_gateway sends print() to stderr
-    found = [line for line in done.stdout.splitlines() if line.startswith("REPORT ")]
+    found = [line for line in done.stdout.splitlines() if line.startswith(mark)]
     return found[0] if found else done.stdout[-3000:]
 
 
 @pytest.mark.parametrize("start", _UNSTAMPED)
-def test_a_process_given_a_card_without_an_owner_stamp_owns_it(clean, start):
-    assert _state(start, HERMES_KANBAN_TASK="t_1") == 'REPORT ["dispatched_worker", true, "t_1"]'
+def test_a_process_given_a_card_without_an_owner_stamp_does_not_own_it(clean, start):
+    assert _state(start, HERMES_KANBAN_TASK="t_1") == 'REPORT ["nested", false, "t_1", null]'
+
+
+@pytest.mark.parametrize("start", [pytest.param(_ACP, id="hermes-acp"), pytest.param(_BATCH, id="batch-runner")])
+@pytest.mark.parametrize(("owner", "expected"), [
+    (dc.KANBAN_OWNER_PID_PENDING, '["dispatched_worker", true, "t_1", 7]'),
+    ("", '["nested", false, "t_1", 7]'), ("1", '["nested", false, "t_1", 7]')])
+def test_a_process_below_a_card_says_which(clean, start, owner, expected):
+    """Started by a worker's shell (*owner* is another pid), or as the first process of a grant."""
+    assert _state(start, **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == f"REPORT {expected}"
+
+
+@pytest.mark.parametrize("method", [
+    "spawn", *(pytest.param(how, marks=pytest.mark.platforms("posix")) for how in ("fork", "forkserver"))])
+@pytest.mark.parametrize("owner", [dc.KANBAN_OWNER_PID_PENDING, "1", ""])
+def test_the_processes_of_a_batch_run_are_below_the_card_and_never_own_it(clean, owner, method):
+    """The agents run in the pool. No pool process may claim the batch worker’s card.
+    The last two are the predicates, which read the variables while ``records.executions`` is off, as it is here."""
+    start = f"import multiprocessing; multiprocessing.set_start_method({method!r})\n{_BATCH}"
+    assert _state(start, mark="POOL ", **{**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: owner}) == \
+        'POOL ["nested", false, "t_1", 7, false, false]'
+
+
+# What an agent of the pool can do to the card, on a real board. Importing run_agent loads the profile's .env, as the
+# pool's own task does.
+_POOL_ACTS = """
+import json, os, time
+from types import SimpleNamespace
+def act():
+    import run_agent
+    from tools import kanban_tools as kt
+    agent = SimpleNamespace(session_id="s", _session_db=None)
+    agent._persist_session_activity_if_due = lambda: None
+    run_agent.AIAgent._touch_activity(agent, "calling the model")
+    while kt._auto_heartbeat.busy:
+        time.sleep(0.05)
+    card = os.environ["HERMES_KANBAN_TASK"]
+    return [json.loads(kt._handle_comment({"task_id": card, "body": "from the pool"})),
+            json.loads(kt._handle_complete({"task_id": card, "summary": "from the pool"}))]
+"""
+
+
+@pytest.mark.parametrize("dotenv", ["", f"{dc.KANBAN_OWNER_PID_ENV}=\n"], ids=["plain", "blank-stamp"])
+def test_a_batch_pool_cannot_write_the_card_whatever_the_dotenv_says(clean, tmp_path, dotenv):
+    from contextlib import closing
+
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect
+
+    clean.setenv("HERMES_KANBAN_HOME", str(tmp_path))
+    clean.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
+    kb.init_db()
+    with closing(connect()) as conn:
+        card = kb.claim_task(conn, kb.create_task(conn, title="x", assignee="default"))
+        before = (kb.get_task(conn, card.id), kb.list_comments(conn, card.id), kb.list_events(conn, card.id))
+    (tmp_path / ".env").write_text(dotenv, encoding="utf-8")
+    (tmp_path / "pool_acts.py").write_text(_POOL_ACTS, encoding="utf-8")
+    batch = _BATCH.replace("started.apply(current)", "started.apply(current); acts = started.apply(pool_acts.act)")
+    start = (f"import multiprocessing; multiprocessing.set_start_method('spawn')\n"
+             f"sys.path.insert(0, {str(tmp_path)!r}); import pool_acts\n"
+             + batch.replace('print("POOL",', 'print("ACTS", json.dumps(acts), flush=True); print("POOL",'))
+    said = _state(start, mark="ACTS ", **{
+        **_DISPATCHED, "HERMES_KANBAN_TASK": card.id, "HERMES_KANBAN_RUN_ID": str(card.current_run_id),
+        "HERMES_KANBAN_CLAIM_LOCK": card.claim_lock})
+    with closing(connect()) as conn:
+        after = (kb.get_task(conn, card.id), kb.list_comments(conn, card.id), kb.list_events(conn, card.id))
+    assert after == before, said
+    assert said.count("does not own") == 2, said
+
+
+def test_the_worker_client_keeps_its_card_after_it_drops_the_variables(clean, tmp_path):
+    """The owner it may start must not inherit them; the client itself is still the worker of that card."""
+    card = {**_DISPATCHED, "HERMES_KANBAN_CLAIM_LOCK": "x", "HERMES_KANBAN_DB": str(tmp_path / "kanban.db")}
+    assert _state(_CLIENT, mark="LEFT ", **card) == "LEFT []"
+    assert _state(_CLIENT, **card) == 'REPORT ["dispatched_worker", true, "t_1", 7]'
 
 
 def test_a_detached_delegation_is_a_delegation_unit_and_owns_no_card(clean):
     """``spawn_child`` seals the environment: a card its starter was given arrives with the starter's pid as owner."""
     assert _state(_DETACHED, HERMES_KANBAN_TASK="t_1", **{dc.KANBAN_OWNER_PID_ENV: "1"}) == \
-        'REPORT ["delegation_unit", false, "t_1"]'
+        'REPORT ["delegation_unit", false, "t_1", null]'
 
 
 @pytest.mark.parametrize("source", ["kanban", "tui"])
@@ -215,7 +334,7 @@ def test_a_fault_in_describing_the_process_does_not_stop_its_start(clean, tmp_pa
     done = subprocess.run([sys.executable, "-c", f"{_REPORT}\n{_BOOT_FAULT}\nsys.argv = ['x', 'nested']\n{start}"],
                           cwd=_REPO_ROOT, env={**os.environ, "HERMES_KANBAN_TASK": "t_1"}, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True, encoding="utf-8", timeout=120, check=False)
-    assert 'REPORT ["unknown", false, null]' in done.stdout, done.stdout[-3000:]
+    assert 'REPORT ["unknown", false, null, null]' in done.stdout, done.stdout[-3000:]
     logs = [path.read_text(encoding="utf-8") for path in tmp_path.rglob("agent.log")]  # once logging is set up
     assert "".join([done.stdout, *logs]).count("RuntimeError('boot fault')") == 1  # and says so, once
 
@@ -225,13 +344,33 @@ def test_a_fault_in_describing_the_process_does_not_stop_its_start(clean, tmp_pa
     pytest.param(_UNIT, id="unit"), pytest.param(_DETACHED, id="detached"), *_UNSTAMPED])
 def test_a_boot_fault_that_cannot_be_logged_does_not_stop_the_start_either(clean, start):
     assert _state(f"{_BOOT_FAULT}\nagent.execution._log.warning = boom\n{start}", HERMES_KANBAN_TASK="t_1") == \
-        'REPORT ["unknown", false, null]'
+        'REPORT ["unknown", false, null, null]'
 
 
 def test_a_fault_in_describing_a_managed_worker_does_not_stop_its_start(clean):
     done = subprocess.run([sys.executable, "-c", f"{_BOOT_FAULT}\n{_MANAGED}", "tui", "null"], cwd=_REPO_ROOT,
                           capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
     assert 'REPORT ["unknown", false, null, false, false, ""]' in done.stdout, done.stderr[-3000:]
+
+
+@pytest.mark.parametrize("changed_by", ["dotenv", "code"])
+def test_a_comment_names_the_run_of_the_card_the_process_entered(clean, tmp_path, changed_by):
+    from hermes_cli.env_loader import load_hermes_dotenv
+    from hermes_cli.kanban_identity import resolve_comment_provenance
+
+    other = {"HERMES_KANBAN_TASK": "t_2", "HERMES_KANBAN_RUN_ID": "8"}
+    for name, value in {**_DISPATCHED, dc.KANBAN_OWNER_PID_ENV: str(os.getpid())}.items():
+        clean.setenv(name, value)
+    ex.enter_process_from_env()
+    if changed_by == "dotenv":
+        (tmp_path / ".env").write_text("".join(f"{k}={v}\n" for k, v in other.items()), encoding="utf-8")
+        load_hermes_dotenv(hermes_home=tmp_path)
+    else:
+        for name, value in other.items():
+            clean.setenv(name, value)
+    assert resolve_comment_provenance("t_1")[0] == 7
+    assert resolve_comment_provenance("t_2")[0] is None
+    assert resolve_comment_provenance("t_2", env=other)[0] == 8  # a described environment answers for itself
 
 
 def test_a_delegate_child_is_a_child_of_what_started_it(worker):
@@ -397,7 +536,7 @@ def test_both_answers_agree_in_every_case(clean, caplog, task, owner, marker, pl
     assert "record_mismatch" not in caplog.text
 
 
-def test_shadow_logs_a_difference_once_per_caller_and_keeps_the_old_answer(clean, caplog):
+def test_shadow_logs_a_difference_once_per_caller_and_keeps_the_old_answer(clean, caplog, worker_pid):
     clean.setenv("HERMES_KANBAN_TASK", "t_1")  # and no entry point ran
     _switch("shadow")
     with caplog.at_level(logging.WARNING, logger=dc.__name__):
@@ -536,7 +675,7 @@ def test_a_process_reads_the_switch_once_per_profile(clean, tmp_path):
     assert read == ["executions"] * 2
 
 
-def test_the_switch_is_the_active_profiles_and_no_board_record(clean, tmp_path):
+def test_the_switch_is_the_active_profiles_and_no_board_record(clean, tmp_path, worker_pid):
     from hermes_cli import record_switch
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
@@ -553,7 +692,7 @@ def test_the_switch_is_the_active_profiles_and_no_board_record(clean, tmp_path):
         reset_hermes_home_override(token)
 
 
-def test_a_process_that_may_not_read_the_profiles_config_does_not(clean):
+def test_a_process_that_may_not_read_the_profiles_config_does_not(clean, worker_pid):
     from agent import safe_worker_policy as policy
 
     clean.setenv("HERMES_KANBAN_TASK", "t_1")

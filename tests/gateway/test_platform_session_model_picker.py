@@ -100,7 +100,7 @@ def test_channel_provider_only_and_no_session_allocation(settings_env, catalog, 
         raise AssertionError("Picker reads must not prepare a session")
 
     monkeypatch.setattr(runner, "_session_state", forbidden)
-    monkeypatch.setattr(runner, "_rehydrate_session_model_override", forbidden)
+    monkeypatch.setattr(runner, "_reresolve_model_override_credentials", forbidden)
     before = vars(source).copy()
     adapter.list_session_model_picker_providers(source)
     assert vars(source) == before
@@ -190,7 +190,8 @@ def test_persisted_pick_reaches_catalog_without_rehydration(settings_env, catalo
     before_restart = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
     key = before_restart.get_or_create_session(source).session_key
     raw = "https://user:secret@picked.example/v1?token=secret"
-    before_restart.set_model_override(key, {"model": "saved-model", "provider": "saved-provider", "base_url": raw})
+    (home / "config.yaml").write_text(f"providers:\n  saved-provider:\n    name: Saved\n    base_url: {raw}\n")
+    before_restart.set_model_override(key, {"model": "saved-model", "provider": "saved-provider"})
     runner.session_store = SessionStore(sessions_dir=home / "sessions", config=GatewayConfig())
     adapter.list_session_model_picker_providers(source)
     assert catalog[0][0]["current_base_url"] == raw

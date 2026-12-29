@@ -129,6 +129,16 @@ def _reject_whitespace(req: _Request) -> Optional[dict[str, Any]]:
     return None
 
 
+def _reject_unlisted_prose(req: _Request, verdict: dict[str, Any]) -> dict[str, Any]:
+    """A spaced name passes ``_reject_whitespace`` on a local base_url because the server there may list one. When it
+    does not, a provider with a catalog of its own (a relay lane on 127.0.0.1) must not take the name on trust: a chat
+    message sent as ``/model <text>`` became the session's model. Self-hosted and ``custom`` endpoints still may."""
+    if (verdict["accepted"] and not verdict["recognized"] and any(ch.isspace() for ch in req.requested)
+            and not (_is_self_hosted_provider(req.normalized) or _is_self_hosted_provider(req.provider))):
+        return _reject("Model names cannot contain spaces.")
+    return verdict
+
+
 _SELF_HOSTED_PROVIDERS = frozenset({
     "lmstudio", "ollama", "local", "vllm", "llamacpp", "llama.cpp", "llama-cpp",
 })
@@ -897,10 +907,17 @@ def validate_requested_model(
 
     if not requested:
         return _reject("Model name cannot be empty.")
+    from agent.fork_ext.relay_headers import LoopbackLaneRefused, naming_route, require_loopback_lane
+    try:  # before any branch sends the key to the endpoint's listing
+        if base_url:
+            require_loopback_lane(base_url, provider)
+    except LoopbackLaneRefused as exc:
+        return _reject(str(exc))
     req = _Request(requested, lookup, provider, normalized, api_key, base_url, api_mode, headers)
-    for gate, branch in _LADDER:
-        if gate(req):
-            verdict = branch(req)
-            if verdict is not None:
-                return verdict
+    with naming_route(provider, base_url=base_url):
+        for gate, branch in _LADDER:
+            if gate(req):
+                verdict = branch(req)
+                if verdict is not None:
+                    return _reject_unlisted_prose(req, verdict)
     raise AssertionError("unreachable: _validate_catalog_fallback always decides")

@@ -1,5 +1,6 @@
 """``records.<name>``: the one switch family of the typed card records (ontology D1, D2, D3).
-For ``conversations`` the writer is the gateway and *shadow* and *on* are the same to it.
+For ``conversations`` the writer is the gateway and *shadow* and *on* are the same to it. A ``card_homes`` row that
+fails never fails the board write, in *on* either.
 
 ======== ==================== =============================================
 value    kernel writes rows   readers use
@@ -29,13 +30,15 @@ from typing import Any, Callable, Literal, Mapping
 Mode = Literal["off", "shadow", "on"]
 MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 
-# Only ``prs``, ``run_workers`` and ``conversations`` have a writer yet: the slice that writes a record reads its switch
-# at the write, and adds the default row in config_defaults.py. A slice with a new record adds its name here.
+# Only ``prs``, ``reviews`` and D3's have a writer yet: the slice that writes a record
+# reads its switch at the write, and adds the default row in config_defaults.py. A slice with a new record adds its
+# name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
          "waits", "attrs", "actors", "landing",                                 # D2
-         "run_workers", "conversations")                                        # D3
+         "run_workers", "workspaces", "conversations", "card_homes", "owed_wakes")            # D3
 PROFILE_NAMES = ("executions",         # D3, agent/delegation_context.py
-                 "turn_facts")         # G1, gateway/session_results.py
+                 "turn_facts",         # G1, gateway/session_results.py
+                 "cron_occurrences")   # A1, cron/jobs.py: the profile that owns the cron store
 # Switches that are gone: the record is always on. A config.yaml may still name one.
 RETIRED = frozenset({"delegation_units"})   # D3-20, tools/delegation_store/units.py
 

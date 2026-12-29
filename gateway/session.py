@@ -17,7 +17,7 @@ from pathlib import Path
 
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field, fields, replace
-from typing import Callable, Dict, List, Optional, Any, Literal, NamedTuple
+from typing import Callable, ClassVar, Dict, List, Optional, Any, Literal, NamedTuple
 
 from .config import Platform, GatewayConfig, HomeChannel, session_isolation_flags
 from .whatsapp_identity import canonical_whatsapp_identifier
@@ -25,7 +25,7 @@ from utils import atomic_replace
 from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
 from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, transport_profile_of
-from gateway.session_persistence import ConversationWriter, SessionPersistenceMixin, _DB_UNPINNED, _SESSIONS_JSON_README
+from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, RESUME_RESET, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
@@ -560,21 +560,6 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
     return "\n".join(lines)
 
 
-# /model override keys safe to persist; ``api_key``/``api_mode`` must NEVER reach sessions.json.
-PERSISTABLE_MODEL_OVERRIDE_KEYS = ("model", "provider", "base_url")
-
-
-def sanitize_model_override(override: Optional[dict[str, Any]]) -> Optional[dict[str, str]]:
-    """Copy of *override* with only persistable, non-secret keys, or ``None`` when empty."""
-    if not isinstance(override, dict):
-        return None
-    cleaned = {
-        k: str(v) for k, v in override.items()
-        if k in PERSISTABLE_MODEL_OVERRIDE_KEYS and v not in (None, "")
-    }
-    return cleaned or None
-
-
 @dataclass
 class SessionEntry:
     """Routing-index entry: maps a session key to its current session ID and metadata."""
@@ -626,9 +611,6 @@ class SessionEntry:
     # SIGKILL/OOM so unclean startup recovers the exact session instead of guessing.
     active_turn_token: Optional[str] = None
     active_turn_started_at: Optional[datetime] = None
-    # Session-scoped /model override (model/provider/base_url ONLY — never credentials, see
-    # sanitize_model_override). Persisted so a restart keeps the chosen model.
-    model_override: Optional[dict[str, str]] = None
     # Profile owning the bot that received this lane's traffic (``RoutingIdentity.transport_profile``,
     # "default" spelled out). The key namespace only says where the turn RUNS; after a restart this is
     # what says which bot may deliver to it. None = unknown (row predates the field, or standalone).
@@ -683,19 +665,17 @@ class SessionEntry:
     # or None; {"enabled": False, "effort": "none"} is an explicit override.
     reasoning_override: Optional[dict[str, Any]] = None
 
-    # Session-scoped /model override IDENTITY (never the secret): only
-    # {model, provider, api_mode}. The api_key/base_url are NEVER persisted to
-    # the plaintext sessions.json — they are re-resolved from provider config on
-    # rehydrate. Only persisted for provider-config-resolvable overrides; an
-    # ad-hoc/inline-credential override is not persisted (it can't be safely
-    # reconstructed and would silently re-route to the config endpoint).
+    # A chat's /model choice as routes written before G1-20 carried it: {model, provider, api_mode}, no
+    # secret. The pin store (gateway/chat_model_pins.py) is the only store of the choice now. This is read
+    # for one release, to pin a route that has a copy and no pin (``_seed_chat_model_pins``); nothing sets it.
     model_override_identity: Optional[dict[str, Any]] = None
 
     # True when persisted data explicitly contained model_override_identity,
     # but its value was not a valid {model, provider, api_mode?} mapping.  The
     # sanitized public field remains None; this bit preserves the crucial
     # distinction between absent and malformed so routing fails closed.  It is
-    # serialized as an empty identity marker, never as the untrusted raw value.
+    # serialized as an empty identity marker, never as the untrusted raw value:
+    # a malformed copy cannot be pinned, and dropping it would run the default.
     _model_override_identity_invalid: bool = field(
         default=False, repr=False, compare=False
     )
@@ -726,6 +706,52 @@ class SessionEntry:
         "is_fresh_reset", "was_auto_reset", "auto_reset_reason", "reset_had_activity",
         "prev_session_id",
     )
+    # The fields set since ``track_changes``, equal value or not; None: not tracked. Not a dataclass field:
+    # never saved, compared, or passed on by ``replace``.
+    touched: ClassVar[Optional[set[str]]] = None
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        object.__setattr__(self, name, value)
+        if self.touched is not None:
+            self.touched.add(name)
+
+    def track_changes(self, *touched: str) -> None:
+        """Note every field set from here on: this route was read or made while state.db could not be read, and
+        only those fields go over the row it has (``reconciled``)."""
+        # Its own copy: ``to_dict`` hands out the live dict, and the loaded row must not change with it.
+        object.__setattr__(self, "metadata", dict(self.metadata))
+        object.__setattr__(self, "touched", set(touched))
+
+    def stop_tracking(self) -> None:
+        object.__setattr__(self, "touched", None)
+
+    def reconciled(self, durable: "SessionEntry", loaded: dict[str, Any]) -> "SessionEntry":
+        """This key's route after an outage start, now that state.db answers with *durable*. *loaded*: the row
+        that start took from sessions.json (empty: it had none)."""
+        touched = self.touched
+        if touched is None:
+            return self  # a /new, /resume or the like made here: the user's newest word on this chat
+        same_start = durable.session_id == loaded.get("session_id")
+        moved_on = "session_id" in touched and same_start  # compressed here: still that conversation
+        if self.session_id != durable.session_id and not moved_on:
+            if same_start:
+                return self  # the session both name had ended, and routing replaced it here
+            # The start knew no route, or an older one, only because it could not read state.db.
+            if "updated_at" in touched:
+                durable.updated_at = self.updated_at
+            if "yolo" in touched and durable.yolo and not self.yolo:
+                durable.yolo = self.yolo  # an OFF holds for the chat; an ON was given to the other session
+            if "user_stopped_at" in touched and self.user_stopped_at is not None:
+                for name in ("user_stopped_at", "user_stopped_boot_id", "user_stopped_message_id", *RESUME_RESET):
+                    setattr(durable, name, getattr(self, name))
+            return durable
+        known = loaded.get("metadata") or {}
+        mine = {name: value for name, value in self.metadata.items() if name not in known or known[name] != value}
+        for item in fields(self):
+            if item.name not in touched:
+                setattr(self, item.name, getattr(durable, item.name))  # in place: a running turn holds this entry
+        self.metadata = {**durable.metadata, **mine}  # written key by key, so *touched* does not name them
+        return self
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -751,16 +777,13 @@ class SessionEntry:
         result["user_stopped_boot_id"] = self.user_stopped_boot_id
         result["user_stopped_message_id"] = self.user_stopped_message_id
         result["reasoning_override"] = self.reasoning_override
-        result["model_override_identity"] = (
-            {}
-            if self._model_override_identity_invalid
-            else sanitize_model_override_identity(self.model_override_identity)
-        )
+        if self._model_override_identity_invalid:
+            result["model_override_identity"] = {}
+        elif self.model_override_identity:
+            # Not pinned yet (or no chat to pin it to): this old copy is still the only one there is.
+            result["model_override_identity"] = sanitize_model_override_identity(self.model_override_identity)
         result["last_served_identity"] = self.last_served_identity
         result["route_known"] = self.route_known
-        if self.model_override:
-            # Defence-in-depth against an unsanitized dict stored directly.
-            result["model_override"] = sanitize_model_override(self.model_override)
         if self.prompt_pin:
             # Same defence-in-depth: routing JSON must never preserve malformed pin state.
             if pin := sanitize_prompt_pin(self.prompt_pin):
@@ -801,20 +824,12 @@ class SessionEntry:
         if _is_path_unsafe(session_key, strict=False):
             raise ValueError("Invalid session_key: potential directory traversal detected")
 
+        # The copies of the /model choice, read for the seed only. The older field counts when the newer is absent.
         raw_model_identity = data.get("model_override_identity")
+        if raw_model_identity is None:
+            raw_model_identity = data.get("model_override") or None
         model_identity = sanitize_model_override_identity(raw_model_identity)
-        model_identity_invalid = (
-            raw_model_identity is not None and model_identity is None
-        )
-        legacy_model_identity = sanitize_model_override_identity(
-            data.get("model_override")
-        )
-        if raw_model_identity is None and legacy_model_identity is not None:
-            # Upgrade a legacy-only preference as it enters memory. This keeps
-            # its non-secret api_mode before the compatibility mirror is
-            # sanitized, and makes the identity authoritative for subsequent
-            # reset/save/restart cycles.
-            model_identity = legacy_model_identity
+        model_identity_invalid = raw_model_identity is not None and model_identity is None
 
         defaults = {f.name: f.default for f in fields(cls)}
         plain = {n: data.get(n, defaults[n]) for n in cls._PLAIN_FIELDS + cls._RESET_FIELDS}
@@ -856,7 +871,6 @@ class SessionEntry:
                 else None
             ),
             route_known=data.get("route_known") if isinstance(data.get("route_known"), dict) else None,
-            model_override=sanitize_model_override(data.get("model_override")),
             prompt_pin=sanitize_prompt_pin(data.get("prompt_pin")),
             transport_profile=transport_profile if isinstance(transport_profile, str) and transport_profile else None,
             **plain,
@@ -1191,7 +1205,7 @@ class AsyncSessionStore:
 
 # ---- fork-only module helpers carried from gateway/session.py monolith (parity 2026-10-01, lane L02) ----
 
-PERSISTABLE_MODEL_IDENTITY_KEYS = ("model", "provider", "api_mode")
+PERSISTABLE_MODEL_IDENTITY_KEYS = ("model", "provider", "api_mode", "alias")  # alias: a name, never its URL or key
 
 
 class PersistedSessionRouteLookup(NamedTuple):
@@ -1215,6 +1229,20 @@ def sanitize_model_override_identity(
     if not cleaned.get("model") or not cleaned.get("provider"):
         return None
     return cleaned
+
+
+def chat_pin_address(session_key: str, origin: Optional[SessionSource]) -> Optional[tuple[str, str, str]]:
+    """``(namespace, platform, chat id)`` of the chat a route belongs to in the pin store; None without one."""
+    parts = session_key.split(":")
+    if len(parts) < 5 or parts[0] != "agent":
+        return None
+    if origin and origin.chat_id:
+        return parts[1], origin.platform.value, str(origin.chat_id)
+    # Discord snowflakes are unambiguous even before a wake has an entry.
+    if parts[2] == "discord":
+        return parts[1], "discord", parts[4]
+    return None
+
 
 def _is_transient_db_busy(exc: BaseException) -> bool:
     """True for the store lock/busy class: a transient, retryable condition.
@@ -1247,23 +1275,7 @@ class SessionStore(
         self._reported_session_key_conflicts: set[tuple[str, str]] = set()
         self.on_session_key_conflict: Optional[Callable[[Any], None]] = None
         self.source_resolver: Optional[Callable[[SessionSource], None]] = None
-        # --- sessions.json mirror writer (off the event loop) --------------
-        # The legacy mirror is written with mkstemp + fsync + os.replace.  On
-        # the live Apollo gateway (2026-09-20) that rename blocked the event
-        # loop for >=30s, reached per turn from clear_resume_pending -> _save.
-        # When a running loop is on the calling thread the write is handed to
-        # this single writer thread, which COALESCES: N back-to-back saves
-        # collapse into one rename of the newest snapshot.
-        self._sessions_json_cv = threading.Condition(threading.Lock())
-        self._sessions_json_pending: Optional[
-            tuple[int, int, dict[str, Any], frozenset]
-        ] = None
-        self._sessions_json_writer: Optional[threading.Thread] = None
-        self._sessions_json_writer_stop = False
-        # Bumped every time the writer finishes a pending snapshot; lets
-        # flush() wait for durability without polling the filesystem.
-        self._sessions_json_written_seq = 0
-        self._sessions_json_queued_seq = 0
+        self._routing_file_state = RoutingFile()
         self._inflight_lock = threading.Lock()
         self._inflight_sessions: dict[str, _SessionFlight] = {}
         # An unscoped legacy Slack key is claimed once per process (two workspaces must not both
@@ -1280,7 +1292,7 @@ class SessionStore(
         # SessionTranscriptMixin._rebuild_fts_once for the cooldown this gates.
         self._fts_rebuild_last_attempt_at: Optional[float] = None
         self._has_active_processes_fn = has_active_processes_fn
-        self._write_sessions_json = bool(getattr(config, "write_sessions_json", True))
+        self._write_sessions_json = bool(getattr(config, "write_sessions_json", False))
 
         # Storage handles are cached per profile and resolved for the active scope per call, never bound
         # once: a multiplexed gateway serves every profile from ONE process and a handle frozen to
@@ -1446,7 +1458,7 @@ class SessionStore(
         if decision.restore_owner is not None:
             self._route_restore(decision, session_key)
         if decision.needs_recover and decision.prev_session_id is None:
-            self._route_recover(decision, session_key, source, now)
+            self._route_recover(decision, session_key, source, now, observed)
         create_kwargs = None
         if decision.entry is None:
             create_kwargs = self._route_create(
@@ -1574,7 +1586,8 @@ class SessionStore(
         return True
 
     def _route_recover(
-        self, decision: _RouteDecision, session_key: str, source: SessionSource, now: datetime
+        self, decision: _RouteDecision, session_key: str, source: SessionSource, now: datetime,
+        observed: Optional[SessionEntry] = None,
     ) -> None:
         """Adopt a recoverable state.db row, or schedule its reset (no lock held on entry)."""
         recovered = self._query_recoverable_session(session_key=session_key, source=source, now=now)
@@ -1582,6 +1595,7 @@ class SessionStore(
             return
         self._reopen_session_row(session_key, recovered.session_id)
         with self._lock:
+            self._track_outage_route_locked(recovered, observed)
             decision.entry = self._entries.setdefault(session_key, recovered)
         decision.needs_save = True
 
@@ -1597,7 +1611,9 @@ class SessionStore(
             current = self._entries.get(session_key)
             restored = current is not None and current.session_id == child
             if restored:
-                self._entries[session_key] = current = self._owner_route_entry(current, owner)
+                handed_back = self._owner_route_entry(current, owner)
+                self._track_outage_route_locked(handed_back, current)
+                self._entries[session_key] = current = handed_back
             decision.entry = current
         decision.needs_save = True
         if restored:
@@ -1626,6 +1642,8 @@ class SessionStore(
         with self._lock:
             current = self._entries.get(session_key)
             if current is None or (force_new and current is observed):
+                if not force_new and decision.reset_reason is None:
+                    self._track_outage_route_locked(candidate, observed)
                 self._entries[session_key] = current = candidate
                 self._lazy("_rows_pending", set).add(session_id)  # the caller settles it once create_kwargs land
         decision.entry = current
@@ -1732,58 +1750,52 @@ class SessionStore(
         """
         return self._update_entry_metadata(session_key, lambda e: e.metadata.__setitem__(key, value))
 
-    def set_model_override(self, session_key: str, override: Optional[dict[str, Any]]) -> None:
-        """Persist (or clear, with ``None``) the /model override; non-secret keys only."""
-        from dataclasses import replace
-
-        cleaned = sanitize_model_override(override)
-
+    def set_model_override(self, session_key: str, override: Optional[dict[str, Any]]) -> bool:
+        """Pin (or clear, with ``None``) the chat's /model choice: the one place it is stored, in one write.
+        False when the route names no chat to pin. A failed write raises, with nothing changed."""
         self._ensure_loaded()
         with self._lock:
-            if session_key not in self._entries:
-                return
             pin_key = self._chat_pin_key(session_key)
-
-        def _prepare(entry):
-            if entry.model_override == cleaned:
-                return "noop", None, None
-            return "write", replace(entry, model_override=cleaned).to_dict(), None
-
-        def _publish(entry, _state):
-            entry.model_override = cleaned
-            return True
-
-        # Published only after persistence, so a failed clear remains retryable: it raises here, before
-        # the chat pin below would record a clear that never landed.
-        self._persist_entry_candidate(session_key, _prepare, _publish)
-        if pin_key and (override is None or sanitize_model_override_identity(override)):
+        if pin_key:
             # chat-model-pins.sqlite3 write: outside ``_lock`` (t_cc8533d1).
             from gateway.chat_model_pins import ChatModelPins
             ChatModelPins(self.sessions_dir).set(*pin_key, override)
+            with self._lock:
+                if (entry := self._entries.get(session_key)) is not None:
+                    # The pin outranks what an older version left on the route; that goes with its next write.
+                    entry.model_override_identity = None
+                    entry._model_override_identity_invalid = False
+            return True
+
+        def _prepare(entry):
+            if not (entry._model_override_identity_invalid or entry.model_override_identity):
+                return "noop", None, None
+            candidate = replace(entry, model_override_identity=None)
+            candidate._model_override_identity_invalid = False
+            return "write", candidate.to_dict(), None
+
+        def _publish(entry, _state):
+            entry.model_override_identity = None
+            entry._model_override_identity_invalid = False
+            return True
+
+        # No chat to pin it to: the old copy is the only durable one there is, so it must not outlive this pick.
+        self._persist_entry_candidate(session_key, _prepare, _publish)
+        return False
 
     def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no
         entry yet or it is unchanged."""
         def _apply(entry: SessionEntry):
-            if entry.yolo is enabled:
-                return False
-            entry.yolo = enabled
+            changed = entry.yolo is not enabled
+            entry.yolo = enabled  # set even when equal: after an outage start this is the user's word, not the file's
+            return changed
         return self._update_entry(session_key, _apply)
 
     def get_model_override(self, session_key: str) -> Optional[dict[str, str]]:
-        """Return the persisted /model override for *session_key*, if any."""
+        """The chat's pinned /model choice, if any."""
         self._ensure_loaded()
-        with self._lock:
-            pin_key = self._chat_pin_key(session_key)
-        if pin_key:
-            # chat-model-pins.sqlite3 read: outside ``_lock`` (t_cc8533d1).
-            from gateway.chat_model_pins import ChatModelPins
-            present, pin = ChatModelPins(self.sessions_dir).get(*pin_key)
-            if present and pin is None:
-                return None
-        with self._lock:
-            entry = self._entries.get(session_key)
-            return dict(entry.model_override) if entry and entry.model_override else None
+        return self.get_chat_model_pin(session_key)[1]
 
     def reset_session(
         self,
@@ -1803,24 +1815,6 @@ class SessionStore(
             old_entry = self._entries.get(session_key)
             if old_entry is None:
                 return None
-            preserved_model_identity = None
-            preserved_model_identity_invalid = False
-            if preserve_route_preferences:
-                if old_entry._model_override_identity_invalid:
-                    preserved_model_identity_invalid = True
-                else:
-                    preserved_model_identity = sanitize_model_override_identity(
-                        old_entry.model_override_identity
-                    )
-                    if preserved_model_identity is None:
-                        # Migrate a pre-identity legacy preference into the
-                        # authoritative credential-free shape. The sanitizer
-                        # intentionally drops api_key, base_url, and all other
-                        # endpoint/secret material. The new entry never keeps
-                        # the legacy mirror.
-                        preserved_model_identity = sanitize_model_override_identity(
-                            old_entry.model_override
-                        )
             now = _now()
             session_id = _new_session_id(now)
             local = bool(old_entry.origin and old_entry.origin.platform == Platform.LOCAL)
@@ -1834,8 +1828,13 @@ class SessionStore(
                     session_key, old_entry, session_id, now,
                     display_name=display_name if display_name is not None else old_entry.display_name,
                     is_fresh_reset=True,
-                    model_override_identity=preserved_model_identity,
-                    _model_override_identity_invalid=preserved_model_identity_invalid,
+                    # The /model choice is the chat's pin and outlives any session; only a copy that cannot
+                    # be pinned rides along, so a manual reset neither loses nor unblocks it.
+                    model_override_identity=(
+                        sanitize_model_override_identity(old_entry.model_override_identity)
+                        if preserve_route_preferences else None),
+                    _model_override_identity_invalid=(
+                        preserve_route_preferences and old_entry._model_override_identity_invalid),
                     reasoning_override=(
                         dict(old_entry.reasoning_override)
                         if preserve_route_preferences
@@ -1915,6 +1914,9 @@ class SessionStore(
         self._record_profile_rename(rename)  # the profile's conversations without a route move too
         if save is not None:
             self._persist_routing_data(*save)
+        # Its chats' model choices are stored by namespace, not on the routes that just moved.
+        from gateway.chat_model_pins import ChatModelPins
+        ChatModelPins(self.sessions_dir).rename_namespace(old_ns.split(":")[1], new_ns.split(":")[1])
         return len(moving) + len(moving_held)
 
     def purge_profile_routing(self, profile: str) -> int:
@@ -2062,7 +2064,7 @@ class SessionStore(
                     )
                 new_entry, save = self._replace_route_locked(
                     session_key, old_entry, target_session_id, _now(),
-                    display_name=old_entry.display_name, model_override=old_entry.model_override,
+                    display_name=old_entry.display_name,
                     yolo=old_entry.yolo,
                     prompt_pin=(
                         dict(old_entry.prompt_pin)
@@ -2264,56 +2266,6 @@ class SessionStore(
             return None
         return result
 
-    def clear_model_route_override(self, session_key: str) -> bool:
-        """Atomically clear authoritative identity and its legacy mirror.
-
-        Both fields are cleared in one routing snapshot, persisted with the
-        store lock released (t_cc8533d1), then published in memory.  If the
-        primary persistence fails the live entry is untouched and the
-        exception propagates.  Once state.db commits, an optional JSON-mirror
-        failure is only a warning and memory remains consistent with the
-        authoritative primary.
-        """
-        self._ensure_loaded()
-        with self._lock:
-            entry = self._entries.get(session_key)
-            if entry is None:
-                return False
-            candidate = replace(
-                entry,
-                model_override_identity=None,
-                model_override=None,
-            )
-            candidate._model_override_identity_invalid = False
-            captured_override = (entry.model_override_identity, entry.model_override)
-            data, generation = self._routing_save_locked(session_key)
-            revision = self._state.key_revisions[session_key]
-            data[session_key] = candidate.to_dict()
-            pin_key = self._chat_pin_key(session_key)
-
-        self._persist_routing_data(data, generation, require_primary=True)
-        superseded = outrun = False
-        with self._lock:
-            current = self._entries.get(session_key)
-            if current is entry:
-                # A /model set that landed while the lock was released is NEWER than this clear:
-                # keep it, and leave its chat pin alone below.
-                superseded = (current.model_override_identity, current.model_override) != captured_override
-                if not superseded:
-                    current.model_override_identity = None
-                    current._model_override_identity_invalid = False
-                    current.model_override = None
-                # A row or snapshot serialized meanwhile still carried the old override, and is numbered
-                # above this save, so it wins on disk: write the live entry again.
-                outrun = (self._state.last_full_snapshot_generation > generation
-                          or self._state.key_revisions.get(session_key) != revision)
-        if outrun:
-            self._save_index()
-        if pin_key and not superseded:
-            from gateway.chat_model_pins import ChatModelPins
-            ChatModelPins(self.sessions_dir).set(*pin_key, None)
-        return True
-
     def migrate_discord_session_keys(self, chat_types: dict[str, str]) -> int:
         """Merge type-only aliases using channel types resolved by the adapter.
 
@@ -2375,38 +2327,20 @@ class SessionStore(
             self._ensure_loaded()
             entry = self.entry_for(session_key)
             has_chat_pin, chat_pin = self.get_chat_model_pin(session_key)
-            if has_chat_pin:
-                return PersistedSessionRouteLookup(
-                    "valid" if chat_pin else "absent", chat_pin
-                )
-            if entry is None:
-                return PersistedSessionRouteLookup("absent")
-            if entry._model_override_identity_invalid:
-                return PersistedSessionRouteLookup("unavailable")
-            identity = (
-                entry.model_override
-                if entry.model_override_identity is None
-                else entry.model_override_identity
-            )
-        except Exception:
+        except Exception:  # health: allow BLE001 -- any fault of this read must stop the turn, never run the default
             return PersistedSessionRouteLookup("unavailable")
-
-        if identity is None:
+        if has_chat_pin:
+            return PersistedSessionRouteLookup("valid" if chat_pin else "absent", chat_pin)
+        if entry is None:
             return PersistedSessionRouteLookup("absent")
-        if not isinstance(identity, dict):
+        if entry._model_override_identity_invalid:
             return PersistedSessionRouteLookup("unavailable")
-        model = identity.get("model")
-        provider = identity.get("provider")
-        if not model or not provider:
+        # Only a route with no chat to pin still answers from its old copy.
+        raw = entry.model_override_identity
+        identity = sanitize_model_override_identity(raw)
+        if raw and not identity:
             return PersistedSessionRouteLookup("unavailable")
-        return PersistedSessionRouteLookup(
-            "valid",
-            {
-                "model": str(model),
-                "provider": str(provider),
-                "api_mode": identity.get("api_mode"),
-            },
-        )
+        return PersistedSessionRouteLookup("valid" if identity else "absent", identity)
 
     def _mark_resume_pending_in_memory_locked(
         self,
@@ -2458,97 +2392,6 @@ class SessionStore(
         entry.last_resume_marked_at = _now()
         stamp_cut_turn(entry, turn_started_at)
         return True
-
-    def _sessions_json_writer_loop(self) -> None:
-        """Drain the pending snapshot until stopped. One rename per wakeup."""
-        from gateway.routing_identity import SessionKeyConflict
-
-        while True:
-            with self._sessions_json_cv:
-                while (
-                    self._sessions_json_pending is None
-                    and not self._sessions_json_writer_stop
-                ):
-                    self._sessions_json_cv.wait()
-                if (
-                    self._sessions_json_pending is None
-                    and self._sessions_json_writer_stop
-                ):
-                    return
-            seq = 0
-            try:
-                with self._state.mirror_write_lock:
-                    with self._sessions_json_cv:
-                        pending = self._sessions_json_pending
-                        if pending is None:
-                            continue  # a newer inline write took its place
-                        seq, _generation, data, retired = pending
-                        self._sessions_json_pending = None
-                    self._save_sessions_json(
-                        data, **({"retired_keys": tuple(retired)} if retired else {})
-                    )
-            except SessionKeyConflict as exc:
-                self._reject_session_key_conflict(exc)
-            except Exception as exc:
-                # state.db already committed (see _dispatch_sessions_json_save:
-                # the mirror only runs off-thread when db_saved was True), so a
-                # mirror failure must not take the process down.
-                logger.warning(
-                    "gateway.session: deferred sessions.json mirror save "
-                    "failed after state.db commit: %s",
-                    exc,
-                )
-            finally:
-                with self._sessions_json_cv:
-                    # ``seq`` is the queue position of the snapshot just
-                    # written.  Coalescing means one write can satisfy several
-                    # queued positions, so the watermark jumps to seq rather
-                    # than incrementing -- that is what lets a waiter that
-                    # queued at position N return as soon as a write numbered
-                    # >= N lands.
-                    self._sessions_json_written_seq = max(self._sessions_json_written_seq, seq)
-                    self._sessions_json_cv.notify_all()
-
-    def _queue_sessions_json_save(
-        self,
-        data: dict[str, Any],
-        generation: int,
-        *,
-        retired_keys=(),
-    ) -> None:
-        """Hand the newest snapshot to the single writer thread.
-
-        Coalescing: only ONE pending snapshot is kept.  A newer generation
-        replaces an older one that has not been written yet, so N back-to-back
-        saves collapse into one mkstemp+fsync+rename.  Retired keys accumulate
-        across coalesced snapshots -- dropping them would let a superseded
-        write resurrect a key the newer snapshot deliberately retired.
-        """
-        with self._sessions_json_cv:
-            pending = self._sessions_json_pending
-            merged_retired = frozenset(retired_keys)
-            if pending is not None:
-                prev_seq, prev_gen, prev_data, prev_retired = pending
-                merged_retired = prev_retired | merged_retired
-                if prev_gen > generation:
-                    # A newer snapshot is already queued; keep it, but carry
-                    # this one's retired keys forward.
-                    self._sessions_json_pending = (
-                        prev_seq,
-                        prev_gen,
-                        prev_data,
-                        merged_retired,
-                    )
-                    return
-            self._sessions_json_queued_seq += 1
-            self._sessions_json_pending = (
-                self._sessions_json_queued_seq,
-                generation,
-                data,
-                merged_retired,
-            )
-            self._ensure_sessions_json_writer_locked()
-            self._sessions_json_cv.notify_all()
 
     def mark_user_stopped(
         self,
@@ -2713,8 +2556,7 @@ class SessionStore(
             # Preserve the most recently updated pinned entry when the
             # newer, accidentally-created session has no preference.
             for _, entry in aliases:
-                if entry.model_override_identity or entry.model_override or entry._model_override_identity_invalid:
-                    primary.model_override = entry.model_override
+                if entry.model_override_identity or entry._model_override_identity_invalid:
                     primary.model_override_identity = entry.model_override_identity
                     primary._model_override_identity_invalid = entry._model_override_identity_invalid
                     break
@@ -2848,20 +2690,22 @@ class SessionStore(
         return age_seconds >= _NEVER_PERSISTED_STUB_GRACE.total_seconds()
 
     def _seed_chat_model_pins(self, entries: dict[str, SessionEntry]) -> None:
-        """Record the model preference of every loaded route as its chat's pin, where none exists yet."""
+        """Pin the /model choice of every route written before G1-20 whose chat has no pin, on each load and
+        before any row is written back without its copy. The newest route of a chat speaks for it; a pin,
+        or a cleared one, is never overwritten."""
         from gateway.chat_model_pins import ChatModelPins
 
         seeds = []
         for entry in sorted(entries.values(), key=lambda e: e.updated_at, reverse=True):
             key = self._chat_pin_key(entry.session_key, entry)
-            identity = entry.model_override_identity or entry.model_override
-            if key and sanitize_model_override_identity(identity) and not entry._model_override_identity_invalid:
-                seeds.append((key, identity))
+            if key and sanitize_model_override_identity(entry.model_override_identity):
+                seeds.append((key, entry))
         if not seeds:
             return
         pins = ChatModelPins(self.sessions_dir)
-        for key, identity in seeds:  # INSERT OR IGNORE: an explicit pin written meanwhile wins
-            pins.set(*key, identity, seed=True)
+        for key, entry in seeds:  # INSERT OR IGNORE: an explicit pin written meanwhile wins
+            pins.set(*key, entry.model_override_identity, seed=True)
+            entry.model_override_identity = None  # only now: until the pin is written the row keeps its copy
 
     @staticmethod
     def _legacy_alias_canonical_key(session_key: str) -> Optional[str]:
@@ -3007,23 +2851,6 @@ class SessionStore(
                     logger.exception("Session route conflict notification failed")
         raise conflict
 
-    def drain_sessions_json_writes(self, timeout: float = 10.0) -> bool:
-        """Block until every queued mirror write has been attempted.
-
-        For shutdown and for tests that need the on-disk file to be current.
-        Returns False on timeout.
-        """
-        deadline = time.monotonic() + timeout
-        with self._sessions_json_cv:
-            target = self._sessions_json_queued_seq
-            while self._sessions_json_written_seq < target:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return False
-                if not self._sessions_json_cv.wait(remaining):
-                    return False
-        return True
-
     @staticmethod
     def _loop_is_running() -> bool:
         """True when the CALLING thread is running an asyncio event loop.
@@ -3054,45 +2881,9 @@ class SessionStore(
         except Exception:
             logger.debug("turn handoff discard failed for %s", session_key, exc_info=True)
 
-    def _ensure_sessions_json_writer_locked(self) -> None:
-        """Start the writer thread on first use. Caller holds the condition."""
-        thread = self._sessions_json_writer
-        if thread is not None and thread.is_alive():
-            return
-        self._sessions_json_writer_stop = False
-        thread = threading.Thread(
-            target=self._sessions_json_writer_loop,
-            name="sessions-json-writer",
-            daemon=True,
-        )
-        self._sessions_json_writer = thread
-        thread.start()
-
     def _chat_pin_key(self, session_key: str, entry: Optional[SessionEntry] = None):
         entry = entry or self._entries.get(session_key)
-        parts = session_key.split(":")
-        if len(parts) < 5 or parts[0] != "agent":
-            return None
-        source = entry.origin if entry else None
-        if source and source.chat_id:
-            return parts[1], source.platform.value, str(source.chat_id)
-        # Discord snowflakes are unambiguous even before a wake has an entry.
-        if parts[2] == "discord":
-            return parts[1], "discord", parts[4]
-        return None
-
-    def stop_sessions_json_writer(self, timeout: float = 10.0) -> bool:
-        """Drain, then retire the writer thread."""
-        drained = self.drain_sessions_json_writes(timeout=timeout)
-        with self._sessions_json_cv:
-            self._sessions_json_writer_stop = True
-            thread = self._sessions_json_writer
-            self._sessions_json_cv.notify_all()
-        if thread is not None:
-            thread.join(timeout=timeout)
-        with self._sessions_json_cv:
-            self._sessions_json_writer = None
-        return drained
+        return chat_pin_address(session_key, entry.origin if entry else None)
 
     def _find_session_key_conflict(self, candidate=None, *, entries: Optional[dict[str, SessionEntry]] = None):
         from gateway.routing_identity import SessionKeyConflict, assert_unique_routing_entries
@@ -3110,9 +2901,7 @@ class SessionStore(
     def flush(self) -> None:
         """Synchronously persist current in-memory session entries."""
         self._save_index()
-        # The save may have handed the legacy mirror to the writer thread (it
-        # does whenever the caller is on an event loop).  ``flush`` promises a
-        # durable write, so wait for the queue to drain before returning.
+        # A save on an event loop queues its sessions.json write; ``flush`` promises a durable one.
         self.drain_sessions_json_writes()
 
     def get_chat_model_pin(self, session_key: str):
@@ -3122,7 +2911,13 @@ class SessionStore(
         if not hasattr(self, "sessions_dir"):
             return False, None
         key = self._chat_pin_key(session_key)
-        return ChatModelPins(self.sessions_dir).get(*key) if key else (False, None)
+        if not key:
+            return False, None
+        entry = self._entries.get(session_key)
+        if entry is not None and entry.model_override_identity:
+            # A route that joined the index after the load (a held row, a recovered state.db): seed it now.
+            self._seed_chat_model_pins({session_key: entry})
+        return ChatModelPins(self.sessions_dir).get(*key)
 
     def lookup_chat_model_pin(self, source: SessionSource):
         """Read the destination's pin independently of the emitting session."""

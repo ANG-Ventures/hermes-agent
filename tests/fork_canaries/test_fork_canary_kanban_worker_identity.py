@@ -25,6 +25,8 @@ import cli
 from hermes_cli import kanban_db as kb
 from tests.fork_canaries._kanban_dispatcher_rig import empty_home
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 REQUEUE, COUNTED_FAILURE = 75, 1
 
 

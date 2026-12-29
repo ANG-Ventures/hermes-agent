@@ -56,6 +56,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_comment_archive import bring_back, moved
 
 KINDS = ("card", "comment", "link")
 CARD_COLUMNS = ("title", "body", "status", "assignee", "priority")
@@ -152,6 +153,13 @@ _POINT_INCLUDED = (
     " SELECT 1 FROM reachable JOIN tasks USING (id)"
     f" WHERE ({_SEED}) LIMIT 1")
 
+# A card and its required parents at any distance.
+_REQUIRED_BY = (
+    "WITH RECURSIVE needed(id) AS (SELECT id FROM tasks WHERE id = ?"
+    " UNION SELECT l.parent_id FROM task_links l JOIN needed ON l.child_id = needed.id"
+    f" WHERE {_REQUIRED_EDGE} AND EXISTS (SELECT 1 FROM tasks WHERE id = l.parent_id)) SELECT id FROM needed")
+
+
 def has_linear_exclusion_table(conn: sqlite3.Connection) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' "
                         "AND name = 'kanban_linear_out_excluded'").fetchone() is not None
@@ -209,11 +217,30 @@ def linear_panel_block(conn: sqlite3.Connection, card: str) -> Optional[sqlite3.
                         (card,)).fetchone()
 
 
-def refresh_linear_exclusions(conn: sqlite3.Connection) -> None:
+def linear_required_by(conn: sqlite3.Connection, card: str) -> list[str]:
+    """``card`` and its required parents at any distance: what is in scope when ``card`` is."""
+    return [r[0] for r in conn.execute(_REQUIRED_BY, (card,))]
+
+
+def refresh_linear_exclusions(conn: sqlite3.Connection, cards: Optional[list[str]] = None) -> None:
     """Drop from the excluded table every card that is active again or a required parent, at any distance, of an
-    included card (a reopen, a new prerequisite). Inside the caller's write transaction."""
-    if has_linear_exclusion_table(conn):
+    included card (a reopen, a new prerequisite). Inside the caller's write transaction. ``cards``: decide only them,
+    their children (a link lives in its child's issue) and the required parents of both, without reading the board."""
+    if not has_linear_exclusion_table(conn):
+        return
+    if cards is None:
         conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card NOT IN ({LINEAR_EXCLUDED_SELECT})")
+        # The runtime brings a card's moved comments back at the write that takes it in. This is for one that did not: a
+        # fresh enrollment, a process on older code. Nothing of such a card is sent before it is whole.
+        back = moved(conn)
+        if back:
+            bring_back(conn, back.keys() - {r[0] for r in conn.execute("SELECT card FROM kanban_linear_out_excluded")})
+        return
+    for card in cards:
+        for end in (card, *(r[0] for r in conn.execute("SELECT child_id FROM task_links WHERE parent_id = ?", (card,)).fetchall())):
+            if linear_card_included(conn, end):
+                conn.execute(f"DELETE FROM kanban_linear_out_excluded WHERE card IN ({_REQUIRED_BY})", (end,))
+                bring_back(conn, [end])
 
 
 def seed_linear_exclusions(conn: sqlite3.Connection, *, keep_sent: bool = False) -> None:

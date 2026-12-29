@@ -4,7 +4,8 @@ from __future__ import annotations
 import copy
 
 from agent.subagents.auth_lock_retry import with_auth_lock_retry
-from tools.async_delegation_store import _carries_credential, persistable_fallback_chain
+from tools.async_delegation_store import _carries_credential, persistable_fallback_chain, redact_url
+from utils.urls import is_unrouted_base_url
 
 _ROUTING_FILTERS = frozenset({"providers_allowed", "providers_ignored", "providers_order", "provider_sort",
                              "provider_require_parameters", "provider_data_collection"})
@@ -78,6 +79,52 @@ def persist_route(agent):
     return route
 
 
+def _no_address(provider):
+    return (f"provider {provider} has no address in this process right now, so the subagent could "
+            "not start; use another provider, or retry when the lane is back")
+
+
+def unrouted_refusal(durable_spec):
+    """Why a unit cannot run in its own process, or None: a task's lane had no address when its child was built.
+
+    A provider plugin answers ``http://127.0.0.1:1/unrouted-<lane>`` for such a lane. The unit's process resolves the
+    lane itself, and :func:`recover_route_parent` refuses any other address than the recorded one. A route that records
+    no address (:func:`persist_task_route`) is not refused: its unit asks the name again."""
+    for task in durable_spec["source"]["tasks"]:
+        route = task.get("parent_route") or {}
+        if is_unrouted_base_url(route.get("base_url")):
+            return _no_address(route.get("provider"))
+    return None
+
+
+def persist_task_route(child, creds, routing_cfg, *, source):
+    """``(parent_route, credential_ref)`` of one task: its route, and where a unit finds the key for it."""
+    route = persist_route(child)
+    if source != "live-parent":
+        if routing_cfg.get("base_url"):
+            return route, {"source": "delegation_config"}
+        if creds.get("endpoint_by_name"):
+            # The name owns this endpoint, so the unit asks the name again. A recorded copy is what THIS
+            # process resolved: nine units died comparing one that had gone stale (t_7a9d56bf).
+            route.update(base_url=None, api_mode=None)
+    return route, {"source": "provider", "provider": route["provider"]}
+
+
+def shown_endpoint(url, missing="(no endpoint)"):
+    """Scheme, host and path only: the error is stored, and any query value may be a credential."""
+    if not url:
+        return missing
+    return redact_url(url).split("?", 1)[0] if "://" in str(url) else "(not a URL)"
+
+
+def _endpoint_mismatch(route, current, source):
+    was, now = shown_endpoint(route.get("base_url")), shown_endpoint(current, "(unset)")
+    return ValueError(
+        "boomerang routing-unavailable: selected endpoint credentials could not be resolved: "
+        f"the unit was dispatched on {was}, but {source} is now {now}"
+        + (" with another query string or credentials" if was == now else ""))
+
+
 def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=None):
     from agent.route_snapshot import snapshot_parent
     from gateway.run import _resolve_runtime_agent_kwargs_for_provider
@@ -93,7 +140,7 @@ def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=N
         endpoint = cfg.get("base_url")
         if (not isinstance(endpoint, str) or not route.get("base_url")
                 or endpoint.rstrip("/") != route["base_url"].rstrip("/")):
-            raise ValueError("boomerang routing-unavailable: selected endpoint credentials could not be resolved")
+            raise _endpoint_mismatch(route, endpoint, "delegation.base_url")
         runtime = with_auth_lock_retry(
             lambda: _resolve_delegation_credentials({**cfg, "model": route["model"]}, parent), parent=parent)
         # The current config owns this key only for its configured endpoint. Do not
@@ -105,7 +152,10 @@ def recover_route_parent(parent, route, *, credential_ref=None, delegation_cfg=N
     if not runtime.get("api_key") or not runtime.get("base_url"):
         raise ValueError("boomerang routing-unavailable: credentials could not be resolved")
     if route.get("base_url") and route["base_url"].rstrip("/") != runtime["base_url"].rstrip("/"):
-        raise ValueError("boomerang routing-unavailable: selected endpoint credentials could not be resolved")
+        raise _endpoint_mismatch(route, runtime["base_url"], f"the endpoint of provider {route['provider']!r}")
+    if is_unrouted_base_url(runtime["base_url"]) and not route.get("fallback_chain"):
+        # Nothing listens there, so the unit would only retry a refused connection. A fallback can still serve it.
+        raise ValueError(f"boomerang routing-unavailable: {_no_address(route['provider'])}")
     view = snapshot_parent(parent)
     view.model = route["model"]
     view.provider = runtime["provider"]

@@ -56,7 +56,7 @@ def _agent(provider="claude-apr", session_id="20260830_120000_abc123",
 
 def test_headers_stamped_for_the_api_proxy_pool():
     """RED-PROVABLE: in agent/fork_ext/relay_headers.py (~L118) change the gate
-    to ``if provider in _POOL_AFFINITY_PROVIDERS: return {}`` (invert it)."""
+    in ``_on_affinity_relay`` to ``return not listed`` (invert it)."""
     headers = _pool_affinity_headers(_agent())
     assert headers.get("x-hermes-session") == "20260830_120000_abc123"
     assert headers.get("x-hermes-lane") == "interactive"
@@ -79,30 +79,29 @@ def test_headers_never_egress_to_a_non_pool_provider(provider):
     third-party endpoint is an outbound-attribution leak.
 
     RED-PROVABLE: in agent/fork_ext/relay_headers.py (~L83) widen
-    ``_POOL_AFFINITY_PROVIDERS`` to include the provider under test, or delete
-    the membership check at ~L118."""
+    ``_on_affinity_relay`` to return True for a name without a row, or delete
+    the check of the pool's own row."""
     assert _pool_affinity_headers(_agent(provider=provider)) == {}, (
         f"fork relay headers leaked to provider {provider!r} — routing metadata "
         f"must never egress beyond the claude-apr loopback hop."
     )
 
 
-def test_pool_gate_is_a_set_membership_not_a_bare_literal():
+def test_pool_gate_reads_the_lane_table_not_a_bare_literal(claude_lane_table, monkeypatch):
     """A stale single ``==`` literal silently killed affinity/lane stamping
     when the pool was renamed claude-app→claude-apr (#241, 2026-07-08). The
-    frozenset keeps the gate rename-auditable in one place.
+    gate is the pool's row in the lane table, so a rename needs no code.
 
-    RED-PROVABLE: in agent/fork_ext/relay_headers.py (~L83) replace
-    ``_POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr"})`` with a bare string
-    constant and an ``==`` comparison at the call site."""
-    from agent.fork_ext import relay_headers
+    RED-PROVABLE: in agent/fork_ext/relay_headers.py replace the row lookup in
+    ``_on_affinity_relay`` with ``provider == "claude-apr"``."""
+    from agent import lane_facts
 
-    gate = relay_headers._POOL_AFFINITY_PROVIDERS
-    assert isinstance(gate, (frozenset, set)), (
-        f"the pool gate degraded to {type(gate).__name__}; a bare literal is "
-        f"how the claude-app→claude-apr rename silently broke stamping."
-    )
-    assert "claude-apr" in gate
+    table = lane_facts._lane_table()
+    monkeypatch.setattr(lane_facts, "_lane_table", lambda: {
+        **table, "families": {**table["families"], "q": table["families"]["a"]},
+        "url_fields": {**table["url_fields"], "q.p": "route_base_url"},
+        "pools": [{**row, "name": "claude-qpr"} if row["name"] == "claude-apr" else row for row in table["pools"]]})
+    assert _pool_affinity_headers(_agent(provider="claude-qpr"))["x-hermes-session"]
 
 
 def test_provider_matching_is_case_and_whitespace_insensitive():

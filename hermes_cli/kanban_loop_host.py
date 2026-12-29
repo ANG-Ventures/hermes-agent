@@ -35,6 +35,16 @@ t_80e24f69). The line
 holds only a start whose loop would run on this host: while it holds, the tick asks the allocator for a host loop on the
 hosts that run it and on no other (:func:`candidate_hosts`), and with none open the card waits :data:`NO_LOOP_HOST`.
 
+A loop outlives its stub's connection, so a stub that dies without the host's proof that its run is dead leaves a run
+behind. The card's next run starts (:func:`stop_wait`) only when the host has PROVEN every such run of the card dead,
+every process of it gone, which :func:`settle_stops` asks of it every tick; or when the host cannot be reached, has
+answered nothing at all for :data:`UNREACHED_SECONDS` of this host's monotonic clock, and as long has passed since the
+stub was first seen dead: the loop ends itself after 15 minutes on its own, and its supervisor kills what is left of
+the run 20 seconds later. No shorter wait opens it, and no wall clock is compared on either side. A host that answers
+and cannot prove it is asked again every tick, for as long as it takes, and the run says so (:data:`UNPROVEN`). The
+card does not wait in silence for that: after :data:`ASK_SECONDS` it is blocked with the question to the operator
+(:func:`_ask_operator`), whose ``unblock --start-beside`` starts the next run without the proof.
+
 A native lane with ``foreign_lane.pool_host: true`` (cc-worker, t_2bdd2c0b) has no agent loop here either: its lane
 runs on whatever pool host its card is placed on, from that host's skills mirror. So it is a host loop on every pool
 host, whatever the card's line, the switch and the readiness table say, and counts as one stub.
@@ -43,10 +53,14 @@ host, whatever the card's line, the switch and the readiness table say, and coun
 from __future__ import annotations
 
 import copy
+import dataclasses
+import functools
+import json
 import re
 import sqlite3
+import subprocess
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional, TypeVar, cast
 from urllib.parse import urlsplit
 
 from hermes_cli.kanban_dispatch_defaults import ADMIT_ANY
@@ -61,6 +75,15 @@ NO_LOOP_HOST = "no_loop_host"       # placement_waits code: the line holds, and 
 RESOURCES_OFF_FILE = "worker-loop-resources.off"  # in the same state dir; hermes-home's allocator reads it too
 OLD_MAX_STUBS = 70                  # the count that file brings back
 STUB_GIB = 0.25                     # one stub here: 63 live ones measured 2026-12-27, 0.15 median, 0.22 max
+OWED = "loop_host_stop_owed"        # on an ended run: its stub was first seen dead, at this reading of this boot's monotonic clock
+STOP_WAIT = "loop_host_stop_unconfirmed"    # respawn-guard reason: a run of the card is not proven dead on its host
+UNPROVEN = "loop_host_unproven"     # on an ended run: its host answers, and cannot prove the run dead; why, and what to do
+ASK_SECONDS = 3600                  # after the stub was seen dead, when the host still cannot prove it: then the operator is asked
+STOP_TRY_SECONDS = 30               # one connection that asks a host to end a run and prove it is given this long
+UNREACHED_SECONDS = 16 * 60         # a host that answers nothing for this long, the stub dead as long: its loop has ended itself
+STOP_ASKS = 8                       # connections of :func:`settle_stops` open at one time, over every board of this process.
+#                                     All may go to one host: a stock sshd (MaxStartups 10:30:100) answered 8 at once every
+#                                     time and dropped 1 in 36 of 12, 7 in 48 of 16, 25 in 96 of 32 (measured 2026-12-28)
 FALLBACK_MINUTES_DEFAULT = 10
 _LOOP_LINE = re.compile(r"^loop: (host|studio)[ \t\r]*$", re.MULTILINE)
 _GREEN = re.compile(r"^Green in every column: (.*) \(\d+ of \d+\)$", re.MULTILINE)
@@ -141,9 +164,12 @@ def commit_on(host: str) -> Optional[str]:
 
 
 def stub_env(host: Any) -> dict[str, str]:
-    """What the stub of a loop on ``host`` is told beyond the worker's environment: the commit to run."""
-    from hermes_cli.kanban_loop_stub import COMMIT_ENV
-    return {COMMIT_ENV: commit_on(host.name) or ""}
+    """What the stub of a loop on ``host`` is told beyond the worker's environment: the commit to run, and that the
+    dispatcher that starts it holds the card's next run behind :func:`stop_wait`. A dispatcher that still runs the
+    code from before that wait (its process outlives a deploy) does not say so, and the stub then lets the loop end
+    with its connection, as it did then."""
+    from hermes_cli.kanban_loop_stub import COMMIT_ENV, WAITS_ENV
+    return {COMMIT_ENV: commit_on(host.name) or "", WAITS_ENV: "1"}
 
 
 def green_hosts() -> frozenset[str]:
@@ -158,7 +184,11 @@ def fit_hosts(body: Optional[str]) -> frozenset[str]:
     lines = _LOOP_LINE.findall(body or "")
     if "studio" in lines or not (lines or _default_is_host()):
         return frozenset()
-    return green_hosts().union(_HOLDS.findall(_readiness()) if lines else ())
+    hosts = green_hosts().union(_HOLDS.findall(_readiness()) if lines else ())
+    # A home the board moved to runs no agent loop, also not as a host of its own pool.
+    from hermes_cli import kanban_coordinator as kco
+    own = kco.own_pool_host() if hosts and kco.guest_home() else ""
+    return frozenset(h for h in hosts if h.lower() != own)
 
 
 def asked(body: Optional[str]) -> bool:
@@ -235,9 +265,14 @@ def _pool_name(host: Any) -> Optional[str]:
 
 
 def _lane_there(assignee: Optional[str], host: Any) -> bool:
-    """Whether ``assignee`` is a native lane that runs on ``host``, a pool host or a route to one."""
+    """Whether ``assignee`` is a native lane that runs on ``host``, a pool host or a route to one. Not on this
+    computer's own pool entry when the board is here by a move: that lane would run on the board's home."""
+    from hermes_cli import kanban_coordinator as kco
     from hermes_cli.kanban_native_worker import lane_on_pool
-    return _pool_name(host) is not None and lane_on_pool(assignee)
+    name = _pool_name(host)
+    if name is None or not lane_on_pool(assignee):
+        return False
+    return not (kco.guest_home() and str(name).lower() == kco.own_pool_host())
 
 
 def wanted(body: Optional[str], host: Any) -> bool:
@@ -267,6 +302,15 @@ def _door_hosts(url: Optional[str]) -> Optional[frozenset[str]]:
     if parts.hostname not in ("127.0.0.1", "localhost", "::1") or door is None or parts.port == int(door[1]):
         return None
     return _also_answers().get(parts.port or 0, frozenset())
+
+
+def _unreadable(url: str) -> bool:
+    """Whether ``url`` is what a provider plugin answers for a lane it has no address for
+    (``http://127.0.0.1:1/unrouted-<lane>``, where nothing listens, so that no client falls back to the
+    vendor's). It says nothing about a door (t_c448fc53). A reason never quotes the URL: a
+    configured one can carry a password, and a reason goes to the model and the board."""
+    parts = urlsplit(url)
+    return parts.hostname == "127.0.0.1" and parts.port == 1 and parts.path.startswith("/unrouted-")
 
 
 def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
@@ -307,6 +351,8 @@ def stays(conn: sqlite3.Connection, task: Any, host: Any) -> Optional[tuple[str,
     served = _door_hosts(url)
     if served is None or among(left & served):
         return None
+    if _unreadable(url):
+        return "no_door", "its provider's door is unreadable: this process has no address for it"
     return "no_door", f"its provider's door, port {urlsplit(url).port}, answers on {', '.join(sorted(served)) or 'no pool host'}"
 
 
@@ -350,6 +396,8 @@ def no_door(task: Any, lane: Any) -> Optional[str]:
     name = effective_provider(task)
     if not url:
         return f"its provider {name} has no login that can be sent to any pool host"
+    if _unreadable(url):
+        return f"the door of its provider {name} is unreadable: this process has no address for it"
     return f"its provider {name} has no door on any pool host: port {urlsplit(url).port} answers on none of {', '.join(sorted(hosts))}"
 
 
@@ -417,11 +465,12 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
     is judged as it will spawn: for ``assignee``, on its lane's route or the tick's ``fallback`` from a capped pool.
     Before the tick has looked for one, ``ask`` does (``(deferred, fallback)``; it probes, so only for a card that gets
     this far). A deferred card is judged on its own route: its turn says why it waits. ``capped=False`` (admit) leaves
-    the stub's room out: only where the loop runs."""
+    the stub's room out: only where the loop runs. So does a home the board moved to: the room is for stubs beside
+    loops that run here, and none runs there."""
     from hermes_cli import kanban_db as kb
     if not assignee or not (wanted(row["body"], host) or _lane_there(assignee, host)):
         return False
-    if capped and _default_is_host() and not _stub_fits(conn):
+    if capped and guest_wait("") is None and _default_is_host() and not _stub_fits(conn):
         return False
     task = kb.get_task(conn, row["id"])
     if task is None:
@@ -438,7 +487,7 @@ def passes_start_line(conn: sqlite3.Connection, row: Any, host: Any, assignee: O
 def requeue_refused(conn: sqlite3.Connection) -> None:
     """Make every card ready again whose stub ended because the host refused the loop. No agent ran and the next run goes
     to another host, so nothing is waited for: no failure, no cooldown. Runs before the crash sweep, which would book
-    the stub's exit code as ``infra_unavailable``."""
+    the stub's exit code as ``infra_unavailable``. Then, in the same place of the tick, :func:`settle_stops`."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_dispatch import _record_task_failure
     from hermes_cli.kanban_loop_stub import REFUSED
@@ -454,6 +503,21 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
             conn, task.id, f"{said.get('host')} refused the worker loop (rc {said.get('rc')}); the next run "
             "leaves that host out. No failure counted.", outcome="reclaimed", infrastructure=True, release_claim=True, end_run=True,
             expected_run_id=run_id)
+    _waited_over.clear()
+    settle_stops(conn)
+
+
+def around_crash_sweep(sweep: _Sweep) -> _Sweep:
+    """The crash sweep, between the two looks at stubs: :func:`requeue_refused` before it, and after it
+    :func:`settle_stops` once more. A stub the sweep has just found dead left a run on its host: that host is asked
+    in this tick, not in the next one, and :func:`stop_wait` takes its answer when the tick comes to the card."""
+    @functools.wraps(sweep)
+    def swept(conn: sqlite3.Connection, *args: Any, **how: Any) -> list[str]:
+        requeue_refused(conn)
+        crashed = sweep(conn, *args, **how)
+        settle_stops(conn)
+        return crashed
+    return cast(_Sweep, swept)
 
 
 def other_hold(cache: dict) -> Optional[str]:
@@ -463,12 +527,51 @@ def other_hold(cache: dict) -> Optional[str]:
     return kanban_pause_hold.local_destination_wait(cache)
 
 
+def guest_wait(what: str) -> Optional[str]:
+    """Why ``what`` does not start on this host whatever its load, or None: the board is here by a move
+    (``kanban_coordinator.guest_home``), and a home the board moved to runs no agent loop of its own."""
+    from hermes_cli.kanban_coordinator import guest_home
+    guest = guest_home()
+    return f"board_home_not_studio ({what}; {guest})" if guest else None
+
+
+def local_wait(cache: dict) -> Optional[str]:
+    """Why a review run with no pool host of its own does not start this tick: :func:`guest_wait`, else
+    :func:`other_hold`. Asked before the review lane leaves budget to such a row, so one that cannot start holds none."""
+    return guest_wait("a review run starts on the board's home") or other_hold(cache)
+
+
+def origin_bound(conn: sqlite3.Connection, row: Any, plan: Any, caps: Any, cache: dict) -> bool:
+    """Whether the launch binds this review to its origin host: origins are enforced, and ``origin_route`` does not
+    send it on as a start on this host (its origin's workspace is empty). What the launch asks, without its writes: a
+    review that will start here is judged by :func:`local_wait` before the reservations, not by its origin's door.
+    The fleet pause hold decides first (``cache`` is the tick's): a review it holds or pins stays with its origin and
+    ``origin_route`` is not asked about it."""
+    from hermes_cli import kanban_continuation, kanban_db_dispatch, kanban_pause_hold
+    config = kanban_db_dispatch._root_kanban_cfg()
+    if not row["origin_host"] or kanban_continuation.mode(config) != "enforce":
+        return False
+    held = kanban_pause_hold.enabled() and kanban_pause_hold.decide(row["origin_host"], row["id"], cache, conn=conn)
+    if held:
+        return True
+    return plan is None or kanban_continuation.origin_route(
+        conn, row, plan.config, config=config, states=plan.continuation_states, caps=caps, dry_run=True) is not None
+
+
+def local_full(budget: Optional[int], spawned: int) -> bool:
+    """Whether the review loop ends at a row that would start here: this host's allowance for the tick is used. Not
+    on a home the board moved to, where the allowance is always 0: there each such row waits with :func:`local_wait`
+    and the reviews behind it that go to a pool host still start."""
+    from hermes_cli.kanban_coordinator import guest_home
+    return budget is not None and spawned >= budget and not guest_home()
+
+
 def start_hold(manual: bool, studio_loop: bool, cache: dict, *, book: bool = False) -> Optional[str]:
-    """Why a start whose loop would run on this host waits, or None. Every :func:`other_hold` refuses a ``manual`` start
-    (``kanban admit``), by name; its ``--studio-loop`` overrides the start line's load hold and nothing else. ``book``
-    counts this start on the line, so that a burst stops inside one tick."""
+    """Why a start whose loop would run on this host waits, or None. :func:`guest_wait` refuses every one. Every
+    :func:`other_hold` refuses a ``manual`` start (``kanban admit``), by name; its ``--studio-loop`` overrides the start
+    line's load hold and nothing else. ``book`` counts this start on the line, so that a burst stops inside one tick."""
     from hermes_cli import studio_agent_pause
-    other = other_hold(cache) if manual else None
+    other = guest_wait("its agent loop would run here") or (other_hold(cache) if manual else None)
     if other is not None:
         return other
     held = studio_agent_pause.load_hold(book=book)
@@ -547,15 +650,17 @@ def closed_wait(only: Any, held: dict, pin: Any) -> Optional[str]:
 
 
 def _closed(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, silent: set, runs: Callable[[str], bool],
-            assignee: Optional[str], board: Optional[str], cache: dict) -> str:
-    """Why each host fit for this card's loop is not asked for it now: the first of :func:`loop_hosts`' reasons."""
+            assignee: Optional[str], board: Optional[str], cache: dict, left_out: Callable[[str], str]) -> str:
+    """Why each host fit for this card's loop is not asked for it now: the first of :func:`loop_hosts`' reasons. Then the
+    hosts the card is limited to that run no loops: they are why none is left (t_f1b1a9c8). ``left_out`` says which line
+    of the card leaves a host out."""
     from hermes_cli import kanban_db as kb, kanban_pause_hold
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
     board = kb._normalize_board_slug(board) or kb.get_current_board()
     refused = refused_by(conn, row["id"])
     checks: tuple[Callable[[str], Any], ...] = (
         lambda n: n in refused and "refused its loop",
-        lambda n: n.lower() not in names and "not a host this card can use",
+        lambda n: n.lower() not in names and left_out(n),
         lambda n: assignee not in plan.hosts[n].profiles and f"does not serve {assignee}",
         lambda n: plan.board_refusal(n, board),
         lambda n: plan.pin_host_refusal(n, skip_admission=True),
@@ -563,14 +668,18 @@ def _closed(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, silent: se
         lambda n: n in silent and "no answer to this tick's probe",
         lambda n: not runs(n) and "its provider's door does not answer there",
     )
+    fit = fit_hosts(row["body"])
     said = [f"{n}: {next((why for why in (check(n) for check in checks) if why), 'open')}"
-            for n in sorted(fit_hosts(row["body"])) if n in plan.hosts]
+            for n in sorted(fit) if n in plan.hosts]
+    if only is not None:
+        said += [f"{n}: the card can use it, but it is not ready for worker loops"
+                 for n in sorted(plan.hosts) if n.lower() in names and n not in fit]
     return "; ".join(said) or "none of them is a pool host of this board"
 
 
 def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: Any, *how: Any, route: str,
                     force_host: Optional[str], studio_loop: bool, cache: dict, conn: sqlite3.Connection,
-                    board: Optional[str]) -> Any:
+                    board: Optional[str], left_out: Callable[[str], str]) -> Any:
     """The hosts the allocator is asked for: the card's routed hosts ``only`` (None = every pool host), and once one has
     refused its loop, the :func:`loop_hosts` of them until it is :func:`overdue`. The agent start line holds only a
     start whose agent loop would run on this host: while it holds, a card whose loop can go to a pool host is asked of
@@ -579,7 +688,8 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
     :func:`loop_hosts` has the relay door this card's loop calls, every host that cannot run it is left out; one that
     did not answer this tick's probe does not count (a full one does). For ``kanban admit --host any``, while :func:`start_hold` holds:
     those that ``host_loop`` passes, so that a pick is a start. With none, ``only`` as it was: a loop on this host, which
-    a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback."""
+    a hold refuses with :func:`held_reason`. A pin or an admit to one host is left alone. ``how``: assignee, fallback.
+    ``left_out``: why a host is not in ``only``, for the wait."""
     if route != "portable" or force_host not in (None, ADMIT_ANY):
         return only
     fit = fit_hosts(row["body"])
@@ -589,14 +699,16 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
         def runs(name: str) -> bool:
             return host_loop(row, plan.hosts[name], *how)
         return [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent and runs(n)] \
-            or NoLoopHost(f"{NO_LOOP_HOST} ({_closed(conn, row, only, plan, silent, runs, how[0], board, cache)})")
+            or NoLoopHost(f"{NO_LOOP_HOST} ({_closed(conn, row, only, plan, silent, runs, how[0], board, cache, left_out)})")
     if fit and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
         only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
     every_door = fit.intersection(*_also_answers().values())
     if fit and not every_door.issuperset(plan.hosts) and host_loop(row, route, *how):
         only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
                 if n in every_door or host_loop(row, plan.hosts[n], *how)] or only
-    if force_host is None or start_hold(True, studio_loop, cache) is None:
+    # Also every tick on a home the board moved to: a pick that cannot run the loop starts nothing there, so the
+    # allocator is asked only for hosts that can (it would pick the same unready host again each tick).
+    if (guest_wait("") if force_host is None else start_hold(True, studio_loop, cache)) is None:
         return only
     names = {str(h).lower() for h in (plan.hosts if only is None else only)}
     return [n for n, host in plan.hosts.items()
@@ -626,3 +738,324 @@ def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, 
                 if is_load_wait(held) and other_hold(cache) is None else "")
     return (f"{ADMIT_FULL_LOOP}: new agent starts are held on the Studio, {held}, and this card's agent loop would run on "
             f"the Studio; {way}{override}")
+
+
+# -- a run whose stub is gone -------------------------------------------------------------------------------------
+
+_Guard = TypeVar("_Guard", bound=Callable[..., Optional[str]])
+_Sweep = TypeVar("_Sweep", bound=Callable[..., list[str]])
+
+
+@dataclasses.dataclass
+class _Ask:
+    """What this process knows of asking one run's host: the open connection and when it was made; since when every
+    asking has ended without one word from the host (None: the last one brought some, or none has ended yet); how
+    often the host had no code generation for the commit it was asked under; and the last thing written on the run
+    about a host that answers and cannot prove."""
+    proc: Optional[subprocess.Popen] = None
+    since: float = 0.0
+    silent_since: Optional[float] = None
+    absent: int = 0
+    told: str = ""
+
+
+_asking: dict[tuple[str, int], _Ask] = {}       # (board file, run id) -> the asking of its host
+_settled_below: dict[str, int] = {}             # board file -> the run id below which every run is settled
+_waited_over: list[int] = []                    # this tick's half-second polls of stubs past the ten of any worker
+
+
+def term_polls(conn: Optional[sqlite3.Connection], run_id: Optional[int]) -> int:
+    """Half-second polls a worker gets between SIGTERM and SIGKILL: ten, and for the stub of a loop on a pool host
+    enough for that host to end the run and prove it (``kanban_loop_stub.STOP_WAIT_SECONDS``) and two seconds more,
+    less what other stubs of this tick have used of those (:func:`term_waits`)."""
+    from hermes_cli.kanban_db_graph import run_has_event
+    from hermes_cli.kanban_loop_stub import SENT, STOP_WAIT_SECONDS
+    stub = conn is not None and run_id is not None and run_has_event(conn, run_id, SENT)
+    return 10 + max((STOP_WAIT_SECONDS + 2) * 2 - 10 - len(_waited_over), 0) if stub else 10
+
+
+def term_waits(conn: Optional[sqlite3.Connection], run_id: Optional[int]) -> Iterator[int]:
+    """:func:`term_polls`, one by one. What stubs wait past the ten that every worker gets is one sum for all the
+    reclaims between two calls of :func:`requeue_refused`, one a tick: a host that fell silent under many runs held the
+    dispatcher for 17 seconds each, and nothing else of the board was started meanwhile. A stub that is killed before
+    its host answered costs its card no safety: the next ticks ask that host themselves, without waiting for it."""
+    for n in range(term_polls(conn, run_id)):
+        if n >= 10:
+            _waited_over.append(n)
+        yield n
+
+
+def _stub_dead_for(conn: sqlite3.Connection, run: Any) -> Optional[float]:
+    """Seconds, on this host's monotonic clock, since the stub of ended ``run`` was first seen dead here; None while
+    it lives (it has the host end the run itself, and the terminal reap ends it). The first sight is written on the
+    run with that clock's reading and this boot's id, so a restarted dispatcher counts on. A reading of another
+    boot, whose clock began again, counts for nothing: the wait starts again."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import _boot_id
+    from hermes_cli.kanban_db_dispatch import _worker_alive
+    from hermes_cli.kanban_db_graph import newest_run_event
+    if run["worker_pid"] and str(run["claim_lock"] or "").startswith(kb._host_prefix()) \
+            and _worker_alive(run["worker_pid"], run["worker_started_at"]):
+        return None
+    now, boot = time.monotonic(), _boot_id()
+    said = newest_run_event(conn, run["id"], OWED)
+    if said.get("boot") == boot and type(said.get("mono")) in (int, float) and said["mono"] <= now:
+        return now - said["mono"]
+    with kb.write_txn(conn, allow_nested=True):      # the guard may ask inside a caller's transaction
+        kb._append_event(conn, run["task_id"], OWED, {"mono": now, "boot": boot}, run_id=run["id"])
+    return 0.0
+
+
+def _unsettled(conn: sqlite3.Connection, **which: Any) -> list:
+    """Ended runs whose start went to a pool host and that nothing has said dead (``open_host_runs``)."""
+    from hermes_cli.kanban_db_graph import open_host_runs
+    from hermes_cli.kanban_loop_stub import ENDED, SENT
+    return open_host_runs(conn, SENT, ENDED, **which)
+
+
+def stop_wait(conn: sqlite3.Connection, task_id: str, now: int, detail: Optional[dict] = None) -> Optional[str]:
+    """:data:`STOP_WAIT` while any run of the card may still have a process on a pool host: its start went there, and
+    the run has no word that the host proved it dead or stayed unreachable past the loop's own end
+    (:func:`settle_stops` and the stub write that). Every run of the card is looked at, not its last: a block or a
+    schedule by the operator adds a run row after the one that may live. No time alone opens this. ``now``, the wall
+    clock, only tells the card when the wait ends at the earliest for a host that cannot be reached. A proof that has
+    come in since this tick asked for it counts here and now (:func:`_proven_since`)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_graph import newest_run_event
+    for run in _unsettled(conn, card=task_id):
+        dead_for = _stub_dead_for(conn, run)
+        if dead_for is not None and _proven_since(conn, run):
+            continue
+        if detail is not None:
+            host, unproven = kb._json_dict(run["payload"]).get("host"), newest_run_event(conn, run["id"], UNPROVEN)
+            if unproven:
+                latest = f"; it answers and cannot prove it: {unproven.get('said')}. {unproven.get('by_hand')}"
+            else:
+                latest = "" if dead_for is None else time.strftime(
+                    ", or until %H:%M if it cannot be reached", time.localtime(now + max(UNREACHED_SECONDS - dead_for, 0) + 60))
+            detail["hold"] = f"waiting for {host} to confirm run {run['id']} is dead{latest}"
+        return STOP_WAIT
+    return None
+
+
+def after_stop_wait(guard: _Guard) -> _Guard:
+    """The respawn guard behind :func:`stop_wait`: asked before every start of a card, from every lane."""
+    @functools.wraps(guard)
+    def checked(conn: sqlite3.Connection, task_id: str, **how: Any) -> Optional[str]:
+        return stop_wait(conn, task_id, int(time.time()), how.get("detail")) or guard(conn, task_id, **how)
+    return cast(_Guard, checked)
+
+
+def _ask_stop(start: dict, task_id: str) -> Optional[subprocess.Popen]:
+    """Open one connection that has the host of ``start`` end that run and prove it; None when it cannot be made."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
+    from hermes_cli.kanban_loop_attach import FENCE
+    from hermes_cli.kanban_loop_stub import boot_remote, host_ssh_argv
+    from hermes_cli.kanban_worker_pool import load_pool
+    fence, commit = str(start.get("fence")), str(start.get("commit"))
+    host = next((h for h in load_pool(kb.kanban_home() / "fleet", kanban_cfg=_root_kanban_cfg())[0]
+                 if h.name == start.get("host")), None)
+    if host is None or not FENCE.fullmatch(fence) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        return None
+    remote = boot_remote(commit, entry="hermes_cli.kanban_loop_attach", before=f"export HERMES_KANBAN_TASK={task_id}; ")
+    try:
+        proc = subprocess.Popen(host_ssh_argv(host, remote), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL)
+        assert proc.stdin is not None
+        proc.stdin.write(json.dumps({"fence": fence, "stop": True}).encode() + b"\n")
+        proc.stdin.close()
+    except OSError:
+        return None
+    return proc
+
+
+def _answer(proc: subprocess.Popen) -> tuple[Optional[dict], str]:
+    """From a connection that asked a host to end a run, once it has ended or was dropped: the host's word (``dead``
+    true with the ``proof``, or false), and what the host said instead when it gave none. Both empty: the host said
+    nothing at all, the connection never reached it."""
+    from hermes_cli.kanban_loop_stub import NO_GENERATION
+    assert proc.stdout is not None
+    out, rc = proc.stdout.read() or b"", proc.returncode
+    for line in reversed(out.splitlines()):
+        try:
+            said = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(said, dict) and "dead" in said:
+            return said, "" if said["dead"] else "something of the run still lives there after its kill"
+    if rc == NO_GENERATION:
+        return None, "it has no code generation to check with"
+    if rc < 0 and out.strip():          # dropped here after STOP_TRY_SECONDS
+        return None, f"it was there and did not finish its check within {STOP_TRY_SECONDS} s"
+    if 0 <= rc != 255 or out.strip():   # 255 is ssh's own: no connection, or one that broke
+        return None, f"its check ended with exit code {rc} and no word on the run"
+    return None, ""
+
+
+def _drop(proc: Optional[subprocess.Popen]) -> None:
+    if proc is not None and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+
+
+def _hear(conn: sqlite3.Connection, run: Any, start: dict, state: _Ask) -> Optional[dict]:
+    """End the run's open asking and book how it ended (:func:`_heard`); the host's word, if it gave one."""
+    from hermes_cli.kanban_loop_stub import NO_GENERATION
+    proc, state.proc = state.proc, None
+    assert proc is not None, "only an open asking is heard"
+    _drop(proc)
+    said, why = _answer(proc)
+    _heard(conn, run, start, state, since=None if said is not None or why else state.since, why=why,
+           absent=proc.returncode == NO_GENERATION)
+    return said
+
+
+def _proven_since(conn: sqlite3.Connection, run: Any) -> bool:
+    """Whether the asking :func:`settle_stops` opened for ``run`` has ended since with the host's proof that it is
+    dead; the word is then on the run. So the tick that asked starts the card when it comes to it, and not the one
+    after: a host answers in seconds, and two ticks of a loaded board were five minutes apart (t_08afc3b5). Nothing
+    is waited for here, and an asking that has not ended is left to the next tick. So is a card that is blocked with
+    the question about the run: :func:`settle_stops` answers that."""
+    from hermes_cli import kanban_db as kb
+    key = conn.execute("PRAGMA database_list").fetchone()[2], run["id"]
+    state = _asking.get(key)
+    if state is None or state.proc is None or state.proc.poll() is None or question_block(conn, run["task_id"], run["id"]):
+        return False
+    said = _hear(conn, run, kb._json_dict(run["payload"]), state)
+    if not (said and said.get("dead")):
+        return False
+    del _asking[key]
+    _settle(conn, run, {"how": "dead", "proof": said.get("proof")})
+    return True
+
+
+def _by_hand(start: dict) -> str:
+    """What an operator can do about a run its host answers for and cannot prove dead."""
+    return (f"By hand, on {start.get('host')}: list what is left of the run with `grep -lsa "
+            f"'HERMES_KANBAN_LOOP_FENCE=.*/{start.get('fence')}' /proc/[0-9]*/environ`, kill those pids, and repair "
+            "what the answer names (no code generation: deploy the fleet's current one there). The next tick asks "
+            f"again with a new scan and takes its proof; {ASK_SECONDS // 60} minutes after its stub died the card is "
+            "blocked with this question, and only your answer to it then starts its next run without a proof")
+
+
+def _question(run_id: int) -> str:
+    """How the reason of the block that asks the operator about the run begins: the block is the record of the question."""
+    return f"Run {run_id} of this card is not proven dead on "
+
+
+def question_block(conn: sqlite3.Connection, task_id: str, run_id: int) -> int:
+    """Id of the card's newest block with the question about the run; 0 (no event's id) when it was never asked."""
+    from hermes_cli.kanban_db_graph import block_that_says
+    return block_that_says(conn, task_id, _question(run_id))[0] or 0
+
+
+def _ask_operator(conn: sqlite3.Connection, run: Any, start: dict, why: str) -> bool:
+    """The host of ``run`` answers and could not prove it dead for :data:`ASK_SECONDS`. Block the card with that
+    question as soon as it is waiting for its next run; the pager for such blocks carries it to the card's chat. True
+    once the operator has ended THAT block with ``unblock --start-beside`` and this run: only this word starts the next
+    run without a proof. A block that ended any other way (a plain unblock, which the gateway, the dashboard and other
+    machines make too, or the wake of a card that was scheduled) is no answer, and the question is asked again."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_graph import block_that_says
+    tid = run["task_id"]
+    ended = block_that_says(conn, tid, _question(run["id"]))[1]
+    if ended is not None and (ended.payload or {}).get("start_beside") == run["id"]:
+        return True
+    task = kb.get_task(conn, tid)
+    if task is not None and task.status in ("ready", "review") and not task.claim_lock:
+        kb.block_task(conn, tid, kind="needs_input", loop_breaker=False, reason=(
+            f"{_question(run['id'])}{start.get('host')}, so the next run waits.\n"
+            f"Need: end what is left of run {run['id']} on {start.get('host')}, or say that the next run may start beside it.\n"
+            f"Why: the host answers and cannot prove it: {why}. {_by_hand(start)}.\n"
+            f"How to reply: `hermes kanban unblock --start-beside {run['id']} {tid}` starts the next run without the "
+            "proof; any other unblock does not, and the question comes back. If the host proves the run dead first, "
+            "the card unblocks itself."))
+    return False
+
+
+def _settle(conn: sqlite3.Connection, run: Any, word: dict) -> None:
+    """Write ``word`` on the run: its card's next run may start. A card still blocked with the question about this
+    run (:func:`_ask_operator`), and by nothing since, is unblocked: it is answered. That goes first: a dispatcher
+    that ends between the two finds the run unsettled and does the rest, while the run without its word holds the card."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_loop_stub import ENDED
+    if block := question_block(conn, run["task_id"], run["id"]):
+        kb.unblock_task(conn, run["task_id"], expect_block_event=block, comment=(
+            "dispatcher", f"Run {run['id']} is over on its host now ({word['how']}): the question above is answered.", None, None))
+    with kb.write_txn(conn, allow_nested=True):     # the guard may settle inside a caller's transaction
+        kb._append_event(conn, run["task_id"], ENDED, {**word, "by": "dispatcher"}, run_id=run["id"])
+
+
+def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[subprocess.Popen]] = _ask_stop) -> None:
+    """For every ended run whose stub is dead and that nothing has said dead: have its host end it and prove it,
+    before and after a tick's crash sweep (:func:`around_crash_sweep`), without waiting: a connection is read when the
+    tick comes to the run's card (:func:`stop_wait`) or on a later tick; the dispatcher never waits for a host. Each
+    asking is a new connection and a new scan there. The run is settled, and its card's next run may start, by one of
+    three words written on it. ``dead``, with the host's proof that no process of it is left. Or ``unreachable``: for
+    :data:`UNREACHED_SECONDS` of this host's monotonic clock every asking has ended without one word from the host,
+    and as long has passed since the stub was first seen dead, by when the loop has ended itself. Or ``operator``:
+    the card was blocked with the question, and he let the next run start beside this one (:func:`_ask_operator`).
+
+    No answer is not unreachable. A host that answers and cannot prove the run dead (something of it still lives,
+    its check failed or took too long, it has no code generation for the run's commit) is asked again every tick,
+    for as long as it takes, and never given up: the run gets an :data:`UNPROVEN` event that says what the host
+    answered and what an operator can do, and the card's wait quotes it. A host without the run's code generation is
+    asked under this host's own commit next, then the one before it: any generation can make the proof.
+
+    Every unsettled run of the board is looked at, however old; what this process remembers is only the run id
+    below which none is left. At most :data:`STOP_ASKS` connections are open at one time: after an hour that lost
+    many stubs a tick opens the free ones, for the runs asked longest ago, and the rest wait for a later tick."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_graph import host_runs_settled_below
+    from hermes_cli.kanban_loop_stub import ENDED, SENT, previous_commit, runtime_commit
+    board = conn.execute("PRAGMA database_list").fetchone()[2]
+    before = {key: _asking.pop(key) for key in [k for k in _asking if k[0] == board]}
+    _settled_below[board] = host_runs_settled_below(conn, SENT, ENDED, _settled_below.get(board, 0), int(time.time()))
+    idle = []
+    for run in _unsettled(conn, since=_settled_below[board]):
+        dead_for = _stub_dead_for(conn, run)
+        if dead_for is None:
+            continue
+        state, said, start = before.pop((board, run["id"]), None) or _Ask(), None, kb._json_dict(run["payload"])
+        if state.proc is not None and (state.proc.poll() is not None or time.monotonic() - state.since > STOP_TRY_SECONDS):
+            said = _hear(conn, run, start, state)
+        word = None
+        if said is not None and said.get("dead"):
+            word = {"how": "dead", "proof": said.get("proof")}
+        elif (state.silent_since is not None and dead_for > UNREACHED_SECONDS
+              and time.monotonic() - state.silent_since > UNREACHED_SECONDS):
+            word = {"how": "unreachable", "seconds": int(dead_for)}
+        elif state.told and dead_for > ASK_SECONDS and _ask_operator(conn, run, start, state.told):
+            word = {"how": "operator"}
+        if word is not None:
+            _settle(conn, run, word)
+            continue
+        if state.proc is None:
+            idle.append((run, start, state))
+        _asking[board, run["id"]] = state
+    for state in before.values():       # its run is settled, or its stub is back
+        _drop(state.proc)
+    free = max(STOP_ASKS - sum(a.proc is not None for a in _asking.values()), 0)
+    for run, start, state in sorted(idle, key=lambda waits: waits[2].since)[:free]:
+        if state.absent:                # the host has no generation for the run's commit: under another one
+            commits = [c for c in dict.fromkeys((start.get("commit"), runtime_commit(), previous_commit())) if c]
+            start = {**start, "commit": commits[state.absent % len(commits)]}
+        state.proc, state.since = ask(start, run["task_id"]), time.monotonic()
+        if state.proc is None:          # no such pool host any more, or no ssh: it cannot be asked
+            _heard(conn, run, start, state, since=state.since)
+
+
+def _heard(conn: sqlite3.Connection, run: Any, start: dict, state: _Ask, *, since: Optional[float], why: str = "",
+           absent: bool = False) -> None:
+    """Book how one asking of a run's host ended. ``since``: when it was made, if it brought no word from the host
+    at all; a row of those keeps its first. ``why``: what a host that did answer said instead of a proof, written on
+    the run each time it changes."""
+    from hermes_cli import kanban_db as kb
+    state.silent_since = None if since is None else state.silent_since if state.silent_since is not None else since
+    state.absent += absent
+    if why and why != state.told:
+        state.told = why
+        with kb.write_txn(conn, allow_nested=True):
+            kb._append_event(conn, run["task_id"], UNPROVEN,
+                             {"host": start.get("host"), "said": why, "by_hand": _by_hand(start)}, run_id=run["id"])

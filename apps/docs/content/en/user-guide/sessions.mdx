@@ -521,6 +521,8 @@ hermes sessions delete 20250305_091523_a1b2c3d4 --yes
 
 Deleting a session that is still open in a running chat does not stop that chat: its next save recreates the session under the same id with the full in-memory transcript. Close the chat first if you want the session gone.
 
+With `context.engine: lcm`, a delete also removes the chat's messages from `lcm.db`, every summary that holds only that chat, and its large outputs saved under `lcm-large-outputs/`. A summary that also covers another chat stays, and so do large outputs when that folder is a symbolic link or is set with `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`, because other profiles may use the same folder. An agent still open on the deleted chat does not store it there again when it ends, unless a save recreated the session first. Archiving and pruning leave `lcm.db` as it is. Long-term memories a memory provider saved from the chat are not removed.
+
 Deleting a session while a turn is actively executing or compressing is refused (exits with code 1) to prevent transcript loss under the live agent. Wait for the active turn or compression to complete before deleting.
 
 ### Rename a Session
@@ -1128,6 +1130,7 @@ group_sessions:
   recall_scope: sender            # default: shared
   # Optional: senders who may also recall their own DMs with the agent from a group chat
   recall_operators: ["telegram:123456789"]
+  memory_capture: false           # default: true; see "Keeping group chats out of long-term memory"
 ```
 
 With `recall_scope: sender`, when someone talks to the agent in a group, channel or thread,
@@ -1136,7 +1139,8 @@ reaches sessions stored with the same platform, the same chat and that person's 
 sender listed in `recall_operators` (as `<platform>:<user id>`) can also reach their own direct
 messages with the agent on that platform. Sessions with no stored sender, other members' sessions,
 other chats, CLI/TUI/Desktop sessions and other profiles are not reachable from a group chat; a
-session outside the scope reads as not found.
+session outside the scope reads as not found. With the LCM context engine, its `lcm_*` tools and the
+recall it adds by itself follow the same rule; only the chat being answered stays readable to them in full.
 
 The sender is the person whose message the agent is answering now, not whoever started the
 session, so it also holds in a session several people share. It is designed for per-user group
@@ -1148,6 +1152,19 @@ their own recallable session. It changes nothing in direct messages or in the CL
 `USER.md`) is still one store per agent, shared by everyone who talks to it, and anyone with
 operator access to the agent can still open every member's conversation. To keep people fully
 apart, give each of them their own [profile](./profiles.md).
+
+### Keeping group chats out of long-term memory
+
+An external [memory provider](./features/memory-providers.md) is handed every finished turn, so what is said in
+a group chat is stored beside what you say in a direct message, and can come up in any chat. To keep it
+out, set `group_sessions.memory_capture: false` (default: `true`). Then nothing said in a group, channel
+or thread is handed to the provider: not the turn, not the end of the session, not a delegation result.
+Direct messages, CLI, TUI and Desktop are captured as before.
+
+The setting is read at every turn, so no restart is needed. It does not delete what is already stored, does
+not stop memories from being recalled *into* a group chat, and does not block a memory the agent saves on
+purpose with a memory tool. A compaction checkpoint that `compression.checkpoint_required` demands is
+still written.
 
 ### Session continuity
 

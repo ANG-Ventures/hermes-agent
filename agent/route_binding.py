@@ -35,12 +35,15 @@ def resolve_route_entry_client(entry: dict[str, Any], provider: str, model: str,
     caller commits ``pool_choice``."""
     from agent.auxiliary_client import resolve_provider_client
     from agent.chat_completion_helpers import _fallback_api_mode_hint
-    from hermes_cli.fallback_config import resolve_entry_api_key
+    from agent.auxiliary_chain_entry import pair_entry_key
     from hermes_cli.runtime_provider import PoolChoice
+    paired = pair_entry_key(entry, "fallback entry")
+    if paired is None:
+        return RouteEntryClient(None, model, False, "")
     # Pass the entry's base_url/api_key so custom endpoints (Ollama Cloud) resolve instead
     # of falling through to OpenRouter defaults.
-    base_url_hint = (entry.get("base_url") or "").strip() or None
-    api_key_hint = resolve_entry_api_key(entry)
+    base_url_hint = (paired.get("base_url") or "").strip() or None
+    api_key_hint = paired.get("api_key")
     api_mode_explicit, api_mode = _fallback_api_mode_hint(entry, provider, base_url_hint)
     # Ollama Cloud: OLLAMA_API_KEY from env when the entry has no key. Host match, not
     # substring — GHSA-76xc-57q6-vm5m.

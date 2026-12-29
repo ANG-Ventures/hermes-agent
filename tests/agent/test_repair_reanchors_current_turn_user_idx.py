@@ -513,6 +513,7 @@ def test_run_conversation_keeps_history_when_the_turn_merges_after_a_notice(tmp_
         class _Late(ContextEngine):
             name, last_prompt_tokens, compression_count, threshold_tokens, context_length = "late", 0, 0, 100000, 200000
             protect_first_n = protect_last_n = 0
+            reads_pinned_summary_route = True  # so its stall is retried
             _last_compress_aborted, _last_summary_error = False, None
 
             def update_from_response(self, usage):

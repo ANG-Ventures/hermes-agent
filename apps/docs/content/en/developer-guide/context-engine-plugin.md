@@ -36,6 +36,7 @@ Each context engine lives in `plugins/context_engine/<name>/`:
 plugins/context_engine/lcm/
 ├── __init__.py      # exports the ContextEngine subclass
 ├── plugin.yaml      # metadata (name, description, version)
+├── cli.py           # optional, bundled engines only: register_cli(parser) and <name>_command(args) add `hermes <name>`
 └── ...              # any other modules your engine needs
 ```
 
@@ -110,15 +111,20 @@ These have sensible defaults in the ABC. Override as needed:
 
 ### Owner, stock compressor and compaction outcome
 
-Hermes calls `bind_host(host)` once on each agent's engine instance, after construction and before `on_session_start()`. The `EngineHost` it receives carries three callables:
+Hermes calls `bind_host(host)` once on each agent's engine instance, after construction and before `on_session_start()`. The `EngineHost` it receives carries four callables:
 
 - `host.owner()` returns a frozen `ContextOwner`: `session_id`, `parent_session_id`, `role` (`OwnerRole.PRIMARY`, `SUBAGENT` or `BACKGROUND_REVIEW`) and `delegate_depth`. It reads the agent at the moment you call it, because a background review fork is marked after it is built. Use it instead of inspecting the call stack.
 - `host.stock_compressor()` builds a new built-in compressor configured from the user's `compression.*` section for the agent's current model. Delegate to it (for example, prepare tool results yourself and then call its `compress()`) instead of subclassing `ContextCompressor`. Request a new compressor after a model switch. Isolated engines get one active compressor per binding: creating a new one retires the previous handle. Its usage, threshold and compression calls execute in Hermes.
 - `host.with_other_computers(answer, own_last, own_rows)` serves the bundled LCM engine: it takes an `lcm_grep` answer about this computer's own store, a function that says when a session was last active in that store (`None` for one it does not have) and one that gives the first so many rows of the same search there, and returns it merged with the fleet's central copy, or `None` when the answer stands as it is. That is the case unless the profile's `placement.sessions` is `fabric`, and always for an isolated engine.
+- `host.recall_filter()` says which sessions the person being answered may recall under [`group_sessions.recall_scope`](../user-guide/sessions.mdx): a function from a session id to `True` or `False`, or `None` when there is no limit. An engine whose tools read other sessions' transcripts asks it on every call, on the turn's thread, and leaves out the sessions it refuses. An isolated engine gets a `RuntimeError`.
 
 `on_turn_snapshot(turn)` receives a finalized `TurnSnapshot` with message rows, usage, turn and task IDs, call count, and exit information. This hook is independent of the existing `on_turn_complete`. Both turn and compaction snapshots freeze nested lists as tuples and dictionaries as read-only mappings. Opaque runtime objects become `None`.
 
 When an agent starts a compaction attempt, Hermes calls `on_compaction_started(CompactionStarted)` before it calls your `compress()`: the attempt id, the owner, the trigger (`"auto"`, `"manual"`, `"overflow"`, ...), the approximate token count, the focus topic and the input rows as read-only mappings. Exactly one `on_compaction_ended(CompactionEnded)` follows for that attempt; match them by `attempt_id`, because a timed-out attempt can end after its retry has started. `committed` is `True` when the agent kept your rows as `session_id`'s history and `False` when it discarded them (your `compress()` raised, made no progress, the attempt was cancelled or superseded). For a manual `/compress` whose host commits its own history transaction, the event waits until that transaction commits or rolls back. Hermes logs and ignores an exception from either hook.
+
+### Deleted chats
+
+An engine instance exists only while an agent does, so a process that just deletes a chat (`hermes sessions delete`) has none to notify. A bundled engine with its own store defines a module-level `forget_sessions(session_ids, hermes_home)` in its `__init__.py`; Hermes calls it for the engine `context.engine` names, after a delete commits. An engine you install yourself registers the [`on_session_delete`](../user-guide/features/hooks.md#on_session_delete) hook as a general plugin instead.
 
 ### Session storage
 

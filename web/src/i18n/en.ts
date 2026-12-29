@@ -280,6 +280,7 @@ export const en: Translations = {
     estimatedCost: "Est. Cost",
     tokens: "tokens",
     sessions: "sessions",
+    overAllProviders: "over all providers",
     avgPerSession: "avg/session",
     apiCalls: "API calls",
     toolCalls: "tool calls",

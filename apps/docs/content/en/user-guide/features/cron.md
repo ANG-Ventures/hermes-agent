@@ -362,6 +362,10 @@ What they do:
   tick never starts one. With no gateway up, agent jobs are skipped with a logged reason
   (`hermes cron list` shows it) and fire on the next tick after `hermes gateway start`; their
   schedule is not advanced or penalised. `no_agent` script jobs still run from a bare tick.
+  `--named-rows-only` is for a second scheduler on another computer of a fleet, beside the main
+  one: it runs only the jobs whose `runs_on` names that computer and leaves every other job
+  untouched. It is refused (exit 2, nothing runs) on a computer that
+  `config/fleet-hosts.json` does not list.
 
 **Name-based lookup.** The mutating verbs (`pause`, `resume`, `run`, `cancel`, `remove`, `edit`) plus the agent's `cronjob_manage` tool now accept a job **name** (case-insensitive) in place of the hex ID. The agent and CLI both prefer an exact ID match if one exists; ambiguous name matches (multiple jobs sharing the same name) are refused with the full list of candidate IDs so you can pick one explicitly. Names are not unique, so this guard is load-bearing — it prevents silently mutating the wrong job when two share a name.
 
@@ -622,6 +626,19 @@ cron:
 ```
 
 One-shot jobs, jobs with a finite `repeat` count (the interrupted run may be their last), and jobs whose failure lane is `local` are not rerouted.
+
+When a job runs on a fallback model instead of its own, the scheduler sends an
+alert (once per job, model switch and day). Set where those alerts go, with the
+same values as a job's `deliver` (except `inbox`):
+
+```yaml
+cron:
+  fallback_alert_deliver: "telegram"  # default: "" (built-in Discord channels)
+```
+
+`hermes cron edit <job_id> --fallback-alert-deliver <target>` sets it for one job
+and wins over the config; `''` clears it and `local` turns the alert off. If the
+target reaches nobody, the alert goes to the agent's home channel instead.
 
 ### Automatic re-runs when the model was unreachable
 
@@ -1346,6 +1363,15 @@ If the primary API key is rate-limited or the provider returns an error, the cro
 - **Fall back to an alternate provider** from `fallback_providers` (or the legacy `fallback_model`) in `config.yaml` — **unpinned jobs only**. That covers a failure while resolving credentials before the run starts and a provider error mid-run.
 
 A job with its own `provider`, `model` or `base_url` (set with `--provider` / `--model`, `--pin`, the dashboard, or `jobs.json`) never falls back to the global chain. The pin says which route the job runs on, and a fallback entry is a different provider and usually a different model, so when the pinned route fails the run fails and the failure alert says so. This is the same rule [subagent delegation](./delegation.md) applies to a pinned child. To keep fallback for a job, leave it unpinned: it follows `cron.model` / `cron.model_provider` (or the main model) and walks the chain like any other unpinned job.
+
+One exception: a new job pinned to a `claude-a*` lane (such as `claude-alr`) that names no fallback of its own is stored with a fallback list, on the same model. Set the lanes, in order, or `[]` to keep such a job on its own lane:
+
+```yaml
+cron:
+  a_lane_fallback_providers: [claude-dtlr, claude-btpr]  # default
+```
+
+The list is read when the job is created, so a change does not touch existing jobs. If `config.yaml` cannot be parsed, or the value is not a list of provider names (`auto` is not one), the job is refused instead of getting the default lanes. A lane that does not serve the job's model is left out.
 
 Before this rule, a pinned job whose provider failed could run on the first working `fallback_providers` entry instead, with a one-line notice in its output. If you relied on that, unpin the job (`hermes cron edit <job_id> --unpin`) and set the model through `cron.model` instead.
 

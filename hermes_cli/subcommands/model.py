@@ -73,7 +73,8 @@ def set_chat_model(args) -> None:
         )
         if not result.success:
             raise SystemExit(result.error_message)
-        identity = {"model": result.new_model, "provider": result.target_provider, "api_mode": result.api_mode}
+        identity = {"model": result.new_model, "provider": result.target_provider, "api_mode": result.api_mode,
+                    "alias": result.resolved_via_alias if result.alias_endpoint_applied else ""}
     store = SessionStore(sessions_dir=config.sessions_dir, config=config)
     store._ensure_loaded()
     namespace = store._generate_session_key(source).split(":")[1]

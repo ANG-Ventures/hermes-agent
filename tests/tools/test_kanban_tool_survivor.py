@@ -29,7 +29,7 @@ STALE = "af0d85e37470550d554abb89a5cd51039dbbe358"
 
 
 @pytest.fixture
-def worker_env(monkeypatch, tmp_path):
+def worker_env(monkeypatch, tmp_path, execution_from_env):
     """Isolated HERMES_HOME with a claimed task this process OWNS."""
     import os
 

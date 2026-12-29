@@ -18,6 +18,7 @@ import os
 from contextlib import closing
 from typing import Any, Iterable, Optional
 
+from agent import execution
 from agent.delegation_context import owned_kanban_task
 
 
@@ -145,10 +146,10 @@ def build_kanban_stop_nudge(
         _log.info(
             "kanban stop-guard skipped: no kanban terminal tool in this session's "
             "toolset (inherited HERMES_KANBAN_TASK=%s)",
-            os.environ.get("HERMES_KANBAN_TASK", ""),
+            execution.current().task_id or "",
         )
         return None
-    tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
+    tid = (task_id or execution.current().task_id or "").strip() or "this task"
     run_id = os.environ.get("HERMES_KANBAN_RUN_ID")
     if run_id is not None:
         if _worker_run_ended(tid, run_id):

@@ -17,6 +17,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Tuple
 
+from agent import execution
 from agent.display import KawaiiSpinner
 from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason
 from agent.turn_context import drop_stale_api_content
@@ -53,7 +54,6 @@ ITERATION_BUDGET_WARNING_TEMPLATE = (
 
 def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
     """Append the opt-in one-shot warning to the newest tool result."""
-    import os
     from agent.delegation_context import is_dispatcher_owned_worker_context
 
     # Cancellation results still need persistence, but must not urge more work.
@@ -62,7 +62,7 @@ def _maybe_inject_iteration_budget_warning(agent: Any, messages: Any) -> bool:
 
     ratio = getattr(agent, "budget_warning_ratio", None)
     kanban_worker = (
-        bool(os.environ.get("HERMES_KANBAN_TASK"))
+        bool(execution.current().task_id)
         and is_dispatcher_owned_worker_context()
         and "kanban_complete" in getattr(agent, "valid_tool_names", ())
     )

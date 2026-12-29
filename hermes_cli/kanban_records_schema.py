@@ -23,11 +23,12 @@ One vocabulary for the three designs (the design notes differ; this is what is b
 from __future__ import annotations
 
 import contextlib
+import logging
 import secrets
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from hermes_cli import kanban_started_by as origin
 from hermes_cli.sqlite_util import write_txn
@@ -234,7 +235,7 @@ CREATE TABLE IF NOT EXISTS task_link_releases (
 """
 
 D3_SQL = """
--- Ontology D3. The one-open-run index and the claim mirror triggers are slice D3-04, not here.
+-- Ontology D3. The one-open-run index and the claim mirror triggers: enforce_one_open_run.
 CREATE TABLE IF NOT EXISTS run_workers (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id          INTEGER NOT NULL,
@@ -348,6 +349,78 @@ def migrate(conn: sqlite3.Connection) -> None:
         have = _columns(conn, table)
         if have and name not in have:
             add_column_if_missing(conn, table, name, ddl)
+
+
+# The claim, on the open run and mirrored on its card (ontology D3-04).
+CLAIM_COLUMNS = ("claim_lock", "claim_expires", "worker_pid", "worker_started_at", "last_heartbeat_at")
+_CLAIM = ", ".join(CLAIM_COLUMNS)
+_COPY_CLAIM = "UPDATE tasks SET " + ", ".join(f"{c} = NEW.{c}" for c in CLAIM_COLUMNS) + " WHERE id = NEW.task_id"
+_CLEAR_CLAIM = "UPDATE tasks SET " + ", ".join(f"{c} = NULL" for c in CLAIM_COLUMNS)
+_CLOSED = "('done', 'archived', 'cancelled')"
+
+ONE_OPEN_RUN_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_open ON task_runs(task_id) WHERE ended_at IS NULL"
+# They live in the board file, so a process of any version that writes a run also writes the card's copy.
+CLAIM_MIRROR_TRIGGERS = (
+    "CREATE TRIGGER IF NOT EXISTS trg_runs_claim_open AFTER INSERT ON task_runs WHEN NEW.ended_at IS NULL "
+    f"BEGIN {_COPY_CLAIM}; END",
+    # Not on a run that had already ended: its pid stays for the reaper, which edits it later.
+    f"CREATE TRIGGER IF NOT EXISTS trg_runs_claim_change AFTER UPDATE OF {_CLAIM}, ended_at ON task_runs "
+    "WHEN OLD.ended_at IS NULL OR NEW.ended_at IS NULL "
+    f"BEGIN {_COPY_CLAIM} AND NEW.ended_at IS NULL; "
+    f"{_CLEAR_CLAIM} WHERE id = NEW.task_id AND NEW.ended_at IS NOT NULL "
+    "AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = NEW.task_id AND ended_at IS NULL); END",
+)
+
+
+def _has_claim_mirror(conn: sqlite3.Connection) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_runs_claim_change'").fetchone() is not None
+
+
+def end_finished_runs(conn: sqlite3.Connection) -> None:
+    """A run whose status says it finished, with no end time (a table from before ``ended_at``), gets the last time it was
+    known to run: it is history, not an open run. Its end must not clear the claim of a card that still runs, so the
+    trigger goes first; ``enforce_one_open_run`` puts it back. On a board without the trigger (not migrated yet, or its
+    run table was just renumbered) a card also loses a pointer that is not to an open run of its own."""
+    if conn.execute("SELECT 1 FROM task_runs WHERE ended_at IS NULL AND status <> 'running' LIMIT 1").fetchone():
+        conn.execute("DROP TRIGGER IF EXISTS trg_runs_claim_change")
+        # What the trigger would have done for the other cards: a claim left on a ready card stops every later claim.
+        conn.execute(f"{_CLEAR_CLAIM} WHERE status <> 'running' AND id IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL) "
+                     "AND id NOT IN (SELECT task_id FROM task_runs WHERE ended_at IS NULL AND status = 'running')")
+        conn.execute("UPDATE task_runs SET ended_at = COALESCE(last_heartbeat_at, started_at) "
+                     "WHERE ended_at IS NULL AND status <> 'running'")
+    if not _has_claim_mirror(conn):
+        conn.execute("UPDATE tasks SET current_run_id = NULL WHERE current_run_id IS NOT NULL AND NOT EXISTS (SELECT 1 "
+                     "FROM task_runs r WHERE r.id = tasks.current_run_id AND r.task_id = tasks.id AND r.ended_at IS NULL)")
+
+
+def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3.Connection, int], None]) -> None:
+    """One open run per card, and the card's claim columns are a copy of that run's (caller's transaction; after the
+    table rebuild, which drops a table's indexes and triggers). A run left open on a closed card is ended and handed to
+    ``closed_run``. A board that still has two open runs for a card gets no index and an error in the log, and works on."""
+    ended = [r[0] for r in conn.execute("SELECT r.id FROM task_runs r CROSS JOIN tasks t ON t.id = r.task_id "
+                                        f"WHERE r.ended_at IS NULL AND t.status IN {_CLOSED}").fetchall()]
+    for run_id in ended:
+        conn.execute("UPDATE task_runs SET status = 'reclaimed', outcome = 'reclaimed', claim_expires = NULL, ended_at = ?, "
+                     "error = COALESCE(error, 'left open on a closed card; ended by the board migration') WHERE id = ?",
+                     (int(time.time()), run_id))
+        conn.execute("UPDATE tasks SET current_run_id = NULL WHERE current_run_id = ?", (run_id,))
+        closed_run(conn, run_id)
+    conn.execute(f"{_CLEAR_CLAIM} WHERE status IN {_CLOSED} "
+                 "AND (claim_lock IS NOT NULL OR claim_expires IS NOT NULL OR worker_pid IS NOT NULL)")
+    double = [r[0] for r in conn.execute("SELECT task_id FROM task_runs WHERE ended_at IS NULL "
+                                         "GROUP BY task_id HAVING COUNT(*) > 1 ORDER BY task_id")]
+    if double:
+        logging.getLogger(__name__).error(
+            "kanban: %s has two open runs for %s, so the database does not refuse a second one there; end the stale run",
+            conn.execute("PRAGMA database_list").fetchone()[2], ", ".join(double))
+    else:
+        conn.execute(ONE_OPEN_RUN_INDEX)
+    if not _has_claim_mirror(conn):
+        # Until now the readers acted on the card's copy: where the two differ it wins, once.
+        conn.execute(f"UPDATE task_runs SET ({_CLAIM}) = (SELECT {_CLAIM} FROM tasks WHERE id = task_runs.task_id) "
+                     "WHERE ended_at IS NULL AND id IN (SELECT current_run_id FROM tasks WHERE status = 'running')")
+    for sql in CLAIM_MIRROR_TRIGGERS:
+        conn.execute(sql)
 
 
 def ensure_identity(conn: sqlite3.Connection, slug: Optional[str]) -> None:

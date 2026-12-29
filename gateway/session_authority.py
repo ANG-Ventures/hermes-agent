@@ -28,6 +28,7 @@ from gateway import session_input_cancel, session_queue_hold
 from gateway.session_live_listing import masked_pending, shown_before_read
 from gateway.session_pending_controls import PendingControls
 from gateway.reply_delivery import reconcile_local_replies
+from gateway.session_ingress_context import claim_when_linked
 from gateway.session_persistence import authority_persistence
 from gateway.session_busy_controls import accept_person_input
 from gateway.session_runtime_workers import cancel_turn_warmup, track_mutation, tracked_write
@@ -108,6 +109,8 @@ class LiveSession:
     shown: dict = field(default_factory=dict)
     # The old owner cannot deliver controls after handing this claim to its successor.
     handed_off_generation: int | None = None
+    # ``(generation, cause)`` of the last turn that was stopped (``run_runtime.note_stop``): its first cause wins.
+    stop_cause: tuple | None = None
     # ``(revision key, payload)`` of the last ``session.context_breakdown``: Desktop re-polls it on
     # every idle mount and reconnect, and a rebuild walks the whole stored transcript (#140667).
     context_breakdown: tuple | None = None
@@ -1354,7 +1357,7 @@ class SessionAuthority:
             row = admission_row(await authority_persistence(self).aio.admissions.get(admission_id=requested))
         return self._receipt(row)
 
-    async def interrupt(self, actor, ref, generation, *, on_stopped=None, terminal_error=None):
+    async def interrupt(self, actor, ref, generation, *, on_stopped=None, terminal_error=None, cause='user_stop'):
         self.authorize(actor, ref, 'session:control')
         handle = self._handle(ref)
         if handle.execution_generation != generation:
@@ -1383,14 +1386,19 @@ class SessionAuthority:
                         agent._turn_terminal_error = (getattr(agent, '_current_turn_id', None), terminal_error)
                 # Read here: once the lock is released the turn's adoption may consume both latches.
                 stopped = generation in (self.delivered_stops.get(ref.session_id), self.pending_stops.get(ref.session_id))
+        if stopped:
+            from gateway.run_runtime import note_stop
+            note_stop(self, ref.session_id, generation, cause)
         # Stop hard-cancels this turn (aborts compression too) before hold/await so hold errors never skip Stop.
         from agent.interrupt_compat import request_children_hard_interrupt, request_hard_interrupt
+        from agent.interrupt_control import deliver_off_loop
         from gateway.run_plugin_injection import wake_background_wait
         wake_background_wait(self, ref, person_input=True)  # a Stop never sits out a plugin turn's grace
+        # Never waits out a compaction commit on this loop: the Stop is latched above, and lands when it ends.
         if agent is not None:
-            request_hard_interrupt(agent)
+            deliver_off_loop(agent, partial(request_hard_interrupt, agent))
         if parent is not None:
-            request_children_hard_interrupt(parent)
+            deliver_off_loop(parent, partial(request_children_hard_interrupt, parent))
         if on_stopped is not None:
             on_stopped(stopped)  # delivered/latched for *generation*; strictly before wait_for_hold_stop awaits
         if handle.execution_state == 'running':
@@ -1747,7 +1755,7 @@ class SessionAuthority:
                     await self._refuse_head(ref, *refusing)
                     refusing = None
                 try:
-                    row, first = await self._claim_next(ref, live)
+                    row, first = await claim_when_linked(self, ref, live)
                 except AuthorityRefusal as exc:
                     if exc.reason == 'queue_held':  # the store holds a row this view does not name: read it
                         await session_queue_hold.restore(self, ref, live)

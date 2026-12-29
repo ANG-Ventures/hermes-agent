@@ -50,6 +50,13 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     _flag(cron_list, "--all", help="Include disabled and completed jobs")
     _flag(cron_list, "--json", help="Emit raw job records as JSON instead of the human table")
 
+    cron_view = cron_subparsers.add_parser(
+        "view", help="Print every job with its run state and open occurrences, for scripts",
+        description="Read the whole cron store at once, read-only. Exit 3 with nothing on stdout: "
+                    "the store could not be read.")
+    _flag(cron_view, "--json", required=True, help="Print JSON (the only supported format)")
+    cron_view.add_argument("--job", metavar="ID", help="Only this job; an unknown ID gives an empty list")
+
     cron_create = cron_subparsers.add_parser(
         "create", aliases=["add"], help="Create a scheduled job")
     cron_create.add_argument("schedule", help="Schedule like '30m', 'every 2h', or '0 9 * * *'")
@@ -150,6 +157,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
     cron_edit.add_argument("--failure-deliver", dest="failure_deliver",
         help="Override target for failure notices (same grammar as --deliver; "
             "'local' suppresses; '' clears the override)")
+    cron_edit.add_argument("--fallback-alert-deliver", dest="fallback_alert_deliver",
+        help="Target for the alert sent when this job ran on a fallback model (same grammar as "
+            "--deliver, except 'inbox'; 'local' suppresses; '' clears, back to "
+            "cron.fallback_alert_deliver)")
     cron_edit.add_argument("--repeat", type=int, help="New repeat count")
     _add_catch_up(cron_edit)
     _add_wrap_response(cron_edit, allow_inherit=True)
@@ -298,6 +309,10 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         "--lane", choices=["all", "agent", "script"], default="all",
         help="Lane to tick (cron/lanes.py): 'agent' leaves the script lane and its "
              ".tick-script.lock to the script runner (default: all)")
+    cron_tick.add_argument(
+        "--named-rows-only", action="store_true",
+        help="A second scheduler beside the main one: run only the jobs whose runs_on names this "
+             "computer. Refused (exit 2) when this computer is not in config/fleet-hosts.json")
     cron_runner = cron_subparsers.add_parser(
         "runner", help="Run the cron script runner (plain-script jobs outside the gateway)")
     cron_runner.add_argument(

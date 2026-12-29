@@ -24,6 +24,8 @@ from tests.fixtures.storage_read import session_row
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
+
 
 class TestGenerateTitle:
     """Unit tests for generate_title()."""

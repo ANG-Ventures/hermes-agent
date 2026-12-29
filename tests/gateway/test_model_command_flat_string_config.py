@@ -213,9 +213,7 @@ async def test_model_reset_persistence_failure_never_claims_success(
     }
     runner._session_model_overrides[session_key] = dict(original)
     runner.session_store = SimpleNamespace(
-        clear_model_route_override=MagicMock(
-            side_effect=OSError("atomic route save failed")
-        )
+        set_model_override=MagicMock(side_effect=OSError("pin save failed"))
     )
 
     result = await runner._handle_model_command(event)
@@ -227,16 +225,14 @@ async def test_model_reset_persistence_failure_never_claims_success(
 
 
 @pytest.mark.asyncio
-async def test_model_reset_db_commit_survives_json_mirror_failure(
-    tmp_path, monkeypatch, caplog
-):
+@pytest.mark.parametrize("fails", ["the route index", "the pin store"])
+async def test_model_reset_depends_on_the_pin_store_alone(tmp_path, monkeypatch, fails):
+    """A reset is one write, to the chat's pin: when that fails nothing changes and the reply says so; a
+    broken route index has no say in it. The outcome is the same after a restart."""
+    from gateway.chat_model_pins import ChatModelPins
     from persistence_assembly import close_stores_under, open_persistence, profile_scope
 
-    _setup_isolated_home(
-        tmp_path,
-        monkeypatch,
-        {"default": "global-model", "provider": "openai-api"},
-    )
+    _setup_isolated_home(tmp_path, monkeypatch, {"default": "global-model", "provider": "openai-api"})
     db = open_persistence(profile_scope(home=tmp_path))
     sessions_dir = tmp_path / "gateway-sessions"
     store = SessionStore(sessions_dir, GatewayConfig())
@@ -244,106 +240,32 @@ async def test_model_reset_db_commit_survives_json_mirror_failure(
     store._db = db
     runner = _make_runner()
     event = _make_event("/model reset")
-    entry = store.get_or_create_session(event.source)
-    identity = {
-        "model": "session-model",
-        "provider": "openai-codex",
-        "api_mode": "codex_responses",
-    }
-    entry.model_override_identity = dict(identity)
-    entry.model_override = dict(identity)
-    store.persist()
-    # On a running loop the mirror write is queued to the writer thread; settle it so its
-    # ``.sessions.lock`` cannot collide with the command's own inline mirror write.
-    assert store.drain_sessions_json_writes(timeout=10.0)
+    key = store.get_or_create_session(event.source).session_key
+    identity = {"model": "session-model", "provider": "openai-codex", "api_mode": "codex_responses"}
+    store.set_model_override(key, identity)
     runner.session_store = store
-    runner._session_model_overrides[entry.session_key] = {
-        **identity,
-        "api_key": "runtime-only",
-    }
-    monkeypatch.setattr(
-        store,
-        "_save_sessions_json",
-        MagicMock(side_effect=OSError("mirror is read-only")),
-    )
-
-    result = await runner._handle_model_command(event)
-
-    assert "cleared; using" in result
-    assert entry.session_key not in runner._session_model_overrides
-    assert entry.model_override_identity is None
-    assert entry.model_override is None
-    assert "after state.db commit" in caplog.text
+    held = {**identity, "api_key": "runtime-only"}
+    runner._session_model_overrides[key] = dict(held)
+    broken = MagicMock(side_effect=OSError("commit failed"))
+    with monkeypatch.context() as m:
+        if fails == "the pin store":
+            m.setattr(ChatModelPins, "set", broken)
+        else:
+            m.setattr(type(db.routing), "replace_routing_entries", broken)
+            m.setattr(store, "_save_sessions_json", broken)
+        result = await runner._handle_model_command(event)
 
     restarted = SessionStore(sessions_dir, GatewayConfig())
-    # Same pin as ``store``: an unpinned restart reads the isolated home's empty state.db and
-    # falls back to sessions.json, which the async writer thread may not have written yet.
     restarted._db = db
-    restarted._ensure_loaded()
-    durable = restarted.entry_for(entry.session_key)
-    assert durable.model_override_identity is None
-    assert durable.model_override is None
-    close_stores_under(tmp_path)
-
-
-@pytest.mark.asyncio
-async def test_model_reset_db_failure_rolls_back_memory_and_reports_failure(
-    tmp_path, monkeypatch
-):
-    from persistence_assembly import close_stores_under, open_persistence, profile_scope
-
-    _setup_isolated_home(
-        tmp_path,
-        monkeypatch,
-        {"default": "global-model", "provider": "openai-api"},
-    )
-    db = open_persistence(profile_scope(home=tmp_path))
-    sessions_dir = tmp_path / "gateway-sessions"
-    store = SessionStore(sessions_dir, GatewayConfig())
-    # ``store._db = x`` pins this store to one storage handle.
-    store._db = db
-    runner = _make_runner()
-    event = _make_event("/model reset")
-    entry = store.get_or_create_session(event.source)
-    identity = {
-        "model": "session-model",
-        "provider": "openai-codex",
-        "api_mode": "codex_responses",
-    }
-    entry.model_override_identity = dict(identity)
-    entry.model_override = dict(identity)
-    store.persist()
-    # On a running loop the mirror write is queued to the writer thread; settle it so its
-    # ``.sessions.lock`` cannot collide with the command's own inline mirror write.
-    assert store.drain_sessions_json_writes(timeout=10.0)
-    runtime = {**identity, "api_key": "runtime-only"}
-    runner.session_store = store
-    runner._session_model_overrides[entry.session_key] = dict(runtime)
-    monkeypatch.setattr(
-        type(db.routing),
-        "replace_routing_entries",
-        MagicMock(side_effect=OSError("primary commit failed")),
-    )
-
-    result = await runner._handle_model_command(event)
-
-    assert "was not cleared" in result
-    assert "No route change was made" in result
-    assert runner._session_model_overrides[entry.session_key] == runtime
-    assert entry.model_override_identity == identity
-    assert entry.model_override == identity
-
-    restarted = SessionStore(sessions_dir, GatewayConfig())
-    # Same pin as ``store``: an unpinned restart reads the isolated home's empty state.db and
-    # falls back to sessions.json, which the async writer thread may not have written yet.
-    restarted._db = db
-    restarted._ensure_loaded()
-    durable = restarted.entry_for(entry.session_key)
-    assert durable.model_override_identity == identity
-    assert durable.model_override == {
-        "model": identity["model"],
-        "provider": identity["provider"],
-    }
+    if fails == "the pin store":
+        assert "was not cleared" in result
+        assert "No route change was made" in result
+        assert runner._session_model_overrides[key] == held
+        assert restarted.get_model_override(key) == identity
+    else:
+        assert "cleared; using" in result
+        assert runner._session_model_override(key) is None
+        assert restarted.lookup_persisted_route_identity(key).state == "absent"
     close_stores_under(tmp_path)
 
 

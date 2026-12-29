@@ -13,15 +13,22 @@ After a restart it sends what the gateway had not taken, and reads each recent c
 while it was down, by the adapter's own restart sweep (``Taken`` is the transcript that sweep asks). It does the same
 after a lost Discord connection. What was sent before the holder's very first start was the gateway's to answer.
 
-A message the gateway said five times it could not take (``ChatOwnership``, ``MAX_OFFERS``) goes to
-``connector/holder-<bot_id>.dead.jsonl``, mode 0600: one JSON line with the event and the error of each try. The
-holder pages once for it (``scripts/lib/episode_pager.py`` of the install, when there is one; the same text is logged
-at ERROR either way), naming the chat and the file, and offers it no more. Nobody has read it, and nothing says it was.
+A message the gateway said it could not take, five times over ten minutes or more while it took others
+(``ChatOwnership``, ``MAX_OFFERS``), goes to ``connector/holder-<bot_id>.dead.jsonl``, mode 0600: one JSON line with
+the event and the error of the tries kept. The holder pages once for it (``scripts/lib/episode_pager.py`` of the
+install, when there is one; the same text is logged at ERROR either way), naming the chat and the file, and offers
+it no more. Nobody has read it, and nothing says it was. The pages go out one at a time, in the file's order;
+``holder-<bot_id>.dead.jsonl.paged`` keeps how many lines were paged for and which file they are of, so a holder
+that stopped before a page went out pages at its next start, and a file begun after the last was moved away is
+paged for from its first line. A line counts once its newline is written. The file takes ``DEAD_LETTER_MAX_BYTES``: a line that would pass it is not
+written, the holder pages once that the file is full, and the message stays held until the file is moved away.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -37,22 +44,35 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
+from agent.deadline import kill_process_tree
 from fabric.connector.buffer import Buffer, Entry
 from fabric.connector.core.media import MediaShelf
 from fabric.connector.core.server import ConnectorServer
 from fabric.connector.discord.inbound import DiscordInbound, InboundEvent, discord_descriptor
 from fabric.connector.discord.outbound import DISCORD_OPS, DiscordOutbound
-from fabric.connector.ownership import ChatOwnership
+from fabric.connector.ownership import MAX_OFFERS, ChatOwnership
 from gateway.relay.holder_switch import Holder
 
 logger = logging.getLogger(__name__)
 
 STATUS_PATH = "/fabric/holder"
+#: What the dead-letter file may hold. A line that would pass it is not written: its message stays in the buffer.
+DEAD_LETTER_MAX_BYTES = 32 * 1024 * 1024
+#: How long the pages wait after one the pager did not take.
+PAGE_AGAIN_S = 60.0
+#: How long one run of the pager may take. One that takes longer is ended.
+PAGER_TIMEOUT_S = 60.0
+#: Ends a line that a write cut short left with no end. With it the line is not JSON, whatever was written of it.
+_CUT_SHORT = b" (cut short)\n"
 _DISCORD_EPOCH_MS = 1_420_070_400_000
 
 
 class HolderFailed(RuntimeError):
     """The process cannot go on; whoever supervises it starts it again."""
+
+
+class DeadLetterFull(OSError):
+    """The dead-letter file is at its bound: the line was not written."""
 
 
 class Taken:
@@ -112,13 +132,17 @@ class DiscordHolder:
         self.server.media = KeptShelf(buffer)
         self.server.front(holder.bot_id, discord_descriptor(adapter.MAX_MESSAGE_LENGTH, DISCORD_OPS))
         out = DiscordOutbound(adapter, self.server)
+        # A buffer in memory has no file to write beside: it sets nothing down.
+        self._dead = dead_letter_path(buffer.path, holder.bot_id) if buffer.path is not None else None
+        self._to_page, self._full_paged = asyncio.Event(), False
+        self._full_page: asyncio.Task[None] | None = None
+        self._to_page.set()  # what the holder before this one wrote and did not page for
+        if self._dead is not None:
+            forget_set_down(buffer, self._dead)
         # No session host shows a grant yet, so no key is known and every chat is the gateway's.
         self.ownership = ChatOwnership(self.server, {}, out.handle, say=self._say, coordinator_up=_always,
                                        home=holder.gateway_id, buffer=buffer,
-                                       # A buffer in memory has no file to write beside: it sets nothing down.
-                                       dead_letter=partial(self._set_down, dead_letter_path(buffer.path, holder.bot_id))
-                                       if buffer.path is not None else None)
-        self._pages: set[asyncio.Task[None]] = set()
+                                       dead_letter=partial(self._set_down, self._dead) if self._dead else None)
         self._sink = out.answering(self.ownership.take)
         DiscordInbound(adapter, self.server.share_file, self._take)
         adapter.set_session_store(Taken(buffer))
@@ -129,6 +153,7 @@ class DiscordHolder:
         """Until cancelled. Raises :class:`HolderFailed` when Discord is lost for good."""
         at = urlsplit(self._holder.url)
         await self.server.start("127.0.0.1", at.port or (443 if at.scheme == "https" else 80))
+        pages = asyncio.ensure_future(self._page_set_down(self._dead)) if self._dead is not None else None
         try:
             if not await self._adapter.connect():
                 raise HolderFailed(self._adapter.fatal_error_message or "no connection to Discord")
@@ -137,8 +162,14 @@ class DiscordHolder:
                         self._holder.gateway_id, self._holder.url)
             raise HolderFailed(await self._failed)
         finally:
-            await self._adapter.disconnect()
-            await self.server.stop()
+            try:
+                await self._adapter.disconnect()
+                await self.server.stop()
+            finally:
+                paging = [task for task in (pages, self._full_page) if task is not None]
+                for task in paging:
+                    task.cancel()
+                await asyncio.gather(*paging, return_exceptions=True)  # each ends the pager it runs
 
     def _on_fatal_error(self, adapter: Any) -> None:
         if not self._failed.done():
@@ -166,23 +197,65 @@ class DiscordHolder:
             logger.error("holder: not said in chat %s: %s", source["chat_id"], result.error)
 
     def _set_down(self, path: Path, entry: Entry) -> None:
-        """Write *entry*, which the gateway could not take ``MAX_OFFERS`` times, to the dead-letter file *path* and
-        page once for it. Raises OSError when the line is not written: the entry then stays in the buffer."""
-        line = json.dumps({"at": time.time(), "buffer_id": entry.buffer_id, "chat": entry.chat,
-                           "tries": entry.tries, "event": entry.event})
-        with os.fdopen(os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600), "a", encoding="utf-8") as out:
-            out.write(line + "\n")
+        """Write *entry*, which the gateway could not take, to the dead-letter file *path*; the page for it follows
+        (``_page_set_down``). Raises OSError when the line is not written: the entry then stays in the buffer."""
+        record = {"at": time.time(), "buffer_id": entry.buffer_id, "chat": entry.chat, "tries": entry.tries,
+                  "event": entry.event}
+        line = (json.dumps(record) + "\n").encode("utf-8")
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_APPEND, 0o600), "ab") as out:
+            os.fchmod(out.fileno(), 0o600)  # one that was there already has the mode it came with
+            size = os.fstat(out.fileno()).st_size
+            if size and os.pread(out.fileno(), 1, size - 1) != b"\n":
+                # A write cut short left a line with no end, and its message in the buffer, where the gateway may
+                # take it yet: ended bare, a line that lacked only its newline would say nobody read that message.
+                line = _CUT_SHORT + line
+            if size + len(line) > DEAD_LETTER_MAX_BYTES:
+                text = (f"Discord holder, bot {self._holder.bot_id}: the dead-letter file {path} is full "
+                        f"({DEAD_LETTER_MAX_BYTES} bytes). A message in chat {entry.chat[2]} that gateway "
+                        f"{self._holder.gateway_id} cannot take was not written to it and stays held, as will the "
+                        f"next ones, until the file is moved away.")
+                if not self._full_paged:  # once: every later failed offer of every such message comes here
+                    self._full_paged = True
+                    logger.error("holder: %s", text)
+                    if self._full_page is None or self._full_page.done():
+                        self._full_page = asyncio.ensure_future(_page_until_taken(f"dead-full-{self._holder.bot_id}", text))
+                raise DeadLetterFull(f"{path} is full")
+            out.write(line)
             out.flush()
             os.fsync(out.fileno())
-        last = entry.tries[-1]["error"] if entry.tries else ""
-        text = (f"Discord holder, bot {self._holder.bot_id}: a message in chat {entry.chat[2]} failed "
-                f"{len(entry.tries)} times at gateway {self._holder.gateway_id} and is set down. Nobody read it. "
-                f"It is the line with buffer_id {entry.buffer_id} in {path}; the chat's later messages go on. "
+        self._full_paged = False
+        logger.error("holder: %s", self._set_down_text(path, record))
+        self._to_page.set()
+
+    def _set_down_text(self, path: Path, record: Mapping[str, Any]) -> str:
+        tries = record["tries"]
+        last = tries[-1]["error"] if tries else ""
+        return (f"Discord holder, bot {self._holder.bot_id}: a message in chat {record['chat'][2]} failed "
+                f"{len(tries)} times at gateway {self._holder.gateway_id} and is set down. Nobody read it. "
+                f"It is the line with buffer_id {record['buffer_id']} in {path}; the chat's later messages go on. "
                 f"Last error: {last[:200]}")
-        logger.error("holder: %s", text)
-        page = asyncio.ensure_future(_page(f"dead-{self._holder.bot_id}-{entry.buffer_id}", text))
-        self._pages.add(page)
-        page.add_done_callback(self._pages.discard)
+
+    async def _page_set_down(self, path: Path) -> None:
+        """Page for each line of the dead-letter file *path* not paged for yet, one at a time and in order: also
+        for the lines a holder before this one wrote and was stopped before it paged."""
+        mark = path.with_name(path.name + ".paged")
+        while True:
+            await self._to_page.wait()
+            self._to_page.clear()
+            lines, paged = await asyncio.to_thread(_not_paged, path, mark)
+            for line in lines[paged:]:
+                try:
+                    record = json.loads(line)
+                    key, text = f"dead-{self._holder.bot_id}-{record['buffer_id']}", self._set_down_text(path, record)
+                except (ValueError, TypeError, KeyError, IndexError):
+                    logger.error("holder: line %d of %s is not a dead-letter line: not paged for", paged + 1, path)
+                else:
+                    if not await _page(key, text):
+                        await asyncio.sleep(PAGE_AGAIN_S)
+                        self._to_page.set()
+                        break
+                paged += 1
+                await asyncio.to_thread(mark.write_text, f"{paged} {_file_of(lines)}", "utf-8")
 
     async def _status(self, _request: web.Request) -> web.Response:
         """For the operator on this computer: is Discord connected, is the gateway, and what waits for it."""
@@ -194,26 +267,83 @@ class DiscordHolder:
             "held": len(self._buffer.unacked(self._buffer.chats()))})
 
 
-async def _page(key: str, text: str) -> None:
-    """One page for *key* through the install's episode pager, which sends a key once. No pager here (a holder's
-    computer may have none): the ERROR line above is all there is."""
+async def _page_until_taken(key: str, text: str) -> None:
+    while not await _page(key, text):
+        await asyncio.sleep(PAGE_AGAIN_S)
+
+
+async def _page(key: str, text: str) -> bool:
+    """One page for *key* through the install's episode pager, which sends a key once. False when the pager did
+    not take it. No pager here (a holder's computer may have none): the ERROR line of the caller is all there is.
+    The pager and what it started are gone when this returns or is cancelled: the next try runs alone."""
     from hermes_constants import get_default_hermes_root
 
     script = get_default_hermes_root() / "scripts" / "lib" / "episode_pager.py"
     if not script.is_file():
         logger.error("holder: not paged, no %s on this computer", script)
-        return
+        return True
+    pager = None
     try:
         pager = await asyncio.create_subprocess_exec(
             sys.executable, str(script), "page", "--producer", "discord-holder", "--key", key, "--via", "fleet-alert",
             "--subsystem", "discord-holder", "--remind-h", "inf", "--text", text,
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        code = await asyncio.wait_for(pager.wait(), 60)
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True)  # detached-spawn: ok — awaited; a timeout or a cancel ends its group below
+        code = await asyncio.wait_for(pager.wait(), PAGER_TIMEOUT_S)
     except (OSError, asyncio.TimeoutError) as failed:
         logger.error("holder: not paged for %s: %r", key, failed)
-        return
+        return False
+    finally:
+        if pager is not None and pager.returncode is None:
+            kill_process_tree(pager.pid)
+            with contextlib.suppress(asyncio.TimeoutError):  # killed: what is left is the kernel's to end
+                await asyncio.wait_for(pager.wait(), 10)
     if code:
         logger.error("holder: not paged for %s: the pager exited %d", key, code)
+    return not code
+
+
+def _written(path: Path) -> list[bytes]:
+    """The lines of the dead-letter file *path* that were written whole. What follows the last newline is a write
+    cut short: its message is still in the buffer, and the next line written ends it as one that is not JSON."""
+    return path.read_bytes().split(b"\n")[:-1] if path.exists() else []
+
+
+def _file_of(lines: list[bytes]) -> str:
+    """Which dead-letter file *lines* are of: its first line, which has the time it was written."""
+    return hashlib.sha256(lines[0]).hexdigest()
+
+
+def _not_paged(path: Path, mark: Path) -> tuple[list[bytes], int]:
+    """The lines of the dead-letter file *path*, and how many of them *mark* says were paged for."""
+    lines = _written(path)
+    try:
+        count, of = mark.read_text(encoding="utf-8").split()
+        paged = int(count)
+    except (OSError, ValueError):
+        return lines, 0
+    # Moved away or cut, and whatever was begun since: what is in it now was not paged for.
+    return lines, paged if 0 < paged <= len(lines) and of == _file_of(lines) else 0
+
+
+def forget_set_down(buffer: Buffer, path: Path) -> None:
+    """Forget the entries of *buffer* that the dead-letter file *path* already holds: a holder killed between the
+    line and the forgetting must not offer the message again, nor write its line twice. The line must be of this
+    very event: a buffer file begun anew gives the same ids to other messages."""
+    waiting = {entry.buffer_id: entry for entry in buffer.unacked(buffer.chats()) if len(entry.tries) >= MAX_OFFERS}
+    if not waiting or not path.exists():
+        return
+    for line in _written(path):
+        try:
+            record = json.loads(line)
+            entry = waiting.get(record["buffer_id"])
+            same = entry is not None and record["event"] == entry.event and tuple(record["chat"]) == entry.chat
+        except (ValueError, TypeError, KeyError):
+            continue
+        if same:
+            logger.warning("holder: message %s is in %s already and is offered no more", entry.buffer_id, path)
+            buffer.ack(entry.buffer_id)
+            del waiting[entry.buffer_id]
 
 
 def dead_letter_path(buffer_file: Path, bot_id: str) -> Path:

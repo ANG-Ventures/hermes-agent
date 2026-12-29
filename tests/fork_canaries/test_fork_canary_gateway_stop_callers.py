@@ -13,6 +13,8 @@ import ast
 import re
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGES = ("acp_adapter", "agent", "bots", "cron", "gateway", "hermes_cli", "plugins", "terminal_backends", "tools",
             "tui_gateway")
@@ -130,7 +132,10 @@ NAMED = {
         "hermes_cli/kanban_db.py": "_reap_run_env_escapees _reap_worker_session",
         "hermes_cli/kanban_db_dispatch.py": "_stop_own_spawn",
         "hermes_cli/kanban_linear_watch.py": "Sync.kill",  # the linear-sync child it started, at its time limit
+        # a pool host's own run: the processes in its cgroup, that carry its name, or below its supervisor
+        "hermes_cli/kanban_loop_attach.py": "_kill_descendants end_run reap supervise",
         "hermes_cli/kanban_loop_remote.py": "end_process_group",
+        "hermes_cli/kanban_loop_stub.py": "_die",  # the stub ends itself by the signal the dispatcher sent it
         "hermes_cli/kanban_survivor.py": "_kill_group",
         "hermes_cli/kanban_worktree_add.py": "_kill_group",
         "hermes_cli/main_dashboard.py": "_restart_launchd_job",
@@ -158,6 +163,12 @@ NAMED_TS = {
     "web/src/lib/api.ts": "restart and stop buttons",
 }
 _TS_STOP = re.compile(r"'gateway',\s*'(?:restart|stop)'|/api/gateway/(?:restart|stop)|runGatewayOwnerRestart\(")
+
+
+#: Text every shape in ``_stop_in`` needs, in the order of its branches. A file without any is not parsed.
+_STOP_TEXT = ("'gateway'", '"gateway"', "launchctl", *STOPS, "_gateway_subcommand", "_via_service_manager_if_s6",
+              "pause-for-update", "gateway_windows", "RESTART", "gateway restart", "gateway stop", "replace_existing",
+              ".kill", ".pidfd_send_signal")
 
 
 def _stop_in(node, raw_kill):
@@ -195,9 +206,11 @@ def _stop_in(node, raw_kill):
     return None
 
 
-def _functions_that_stop(tree, raw_kill=True):
+def _functions_that_stop(source, raw_kill=True):
     """{function: {what it calls}}; a nested function counts as the outermost one (Class.method)."""
     found = {}
+    if not any(text in source for text in _STOP_TEXT):
+        return found
 
     def walk(node, where, in_function):
         for child in ast.iter_child_nodes(node):
@@ -209,7 +222,7 @@ def _functions_that_stop(tree, raw_kill=True):
                 found.setdefault(inner or "<module>", set()).add(what)
             walk(child, inner, inside)
 
-    walk(tree, "", False)
+    walk(ast.parse(source), "", False)
     return found
 
 
@@ -222,8 +235,7 @@ def test_every_python_caller_that_can_stop_a_gateway_is_named():
             path = file.relative_to(REPO_ROOT).as_posix()
             if "/tests/" in path or "node_modules" in path:
                 continue
-            tree = ast.parse(file.read_text(encoding="utf-8"))
-            for function, calls in _functions_that_stop(tree, package in RAW_KILL_PACKAGES).items():
+            for function, calls in _functions_that_stop(file.read_text(encoding="utf-8"), package in RAW_KILL_PACKAGES).items():
                 found[path, function] = calls
     unnamed = {f"{path}::{function}": sorted(found[path, function]) for path, function in sorted(set(found) - named)}
     assert not unnamed, "can stop a running gateway and is not named in NAMED"
@@ -245,4 +257,17 @@ def test_the_scan_sees_the_three_stops_that_started_it():
         "async def lifespan():\n    _reap_unsupervised_gateway_orphans(min_age_s=1)\n"
         "def attach():\n    ensure_gateway_runtime(home, replace_existing=True)\n"
         "def fine():\n    ensure_gateway_runtime(home, replace_existing=False)\n    os.kill(pid, 0)\n")
-    assert set(_functions_that_stop(ast.parse(source))) == {"webapp", "lifespan", "attach"}
+    assert set(_functions_that_stop(source)) == {"webapp", "lifespan", "attach"}
+
+
+@pytest.mark.parametrize("stop", [
+    "run(['hermes', 'gateway', 'restart'])", "run(('gateway', 'run', '--replace'))", "run(['launchctl', 'bootout', job])",
+    *(f"{name}()" for name in sorted(STOPS)), "asyncio.to_thread(terminate_pid, pid)",
+    "_gateway_subcommand('stop')", "_dispatch_via_service_manager_if_s6('restart')",
+    "_dispatch_all_via_service_manager_if_s6('stop')", "ask('pause-for-update')",
+    "gateway_windows.stop()", "hermes_cli.gateway_windows.restart()",
+    "RESTART_COMMAND.split()", "'hermes gateway stop'.split()", "ensure(home, replace_existing=flag)",
+    "os.kill(pid, 15)", "_os.killpg(pid, 9)", "signal.pidfd_send_signal(fd, 15)",
+])
+def test_the_scan_sees_every_shape_alone(stop):
+    assert set(_functions_that_stop(f"def f():\n    {stop}\n")) == {"f"}

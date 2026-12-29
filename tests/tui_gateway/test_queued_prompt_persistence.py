@@ -122,6 +122,7 @@ def test_queued_turn_replays_as_its_own_turn_after_the_live_turn(monkeypatch, tm
         assert [(r["role"], r["content"]) for r in _active_rows(db, key)] == [
             ("user", "prompt A"), ("assistant", "reply A"),
             ("user", "queued text QUEUED-MARKER"), ("assistant", "reply B")]
+        assert db.sessions.get(key).message_count == 4      # not the superseded accept-time row
         # Exactly one ACTIVE row carries the queued text; the accept-time row survives inactive.
         active = [r for r in _active_rows(db, key) if "QUEUED-MARKER" in str(r["content"])]
         assert len(active) == 1

@@ -16,14 +16,28 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_transport as lt
+from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_secret_release as sr, kanban_linear_transport as lt
 from tests.hermes_cli.linear_fake import MeteredLinear
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("posix")   # the board sync lock is fcntl
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "linear_rehearse.py"
 MARK = "zebrafinch"                                       # in every text: none of it may be printed
 FAKE_SECRET = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"   # a made-up token shape the redactor knows
+# The script with another request quota at the fake: how many an hour, and how many are left when it starts.
+LOW_QUOTA = """
+import runpy, sys
+_, repo, hourly, left, *sys.argv = sys.argv
+sys.path.insert(0, repo)
+from tests.hermes_cli.linear_fake import MeteredLinear
+start = MeteredLinear.__init__
+def low(self):
+    start(self)
+    self.drain(int(left))
+MeteredLinear.hourly, MeteredLinear.__init__ = int(hourly), low
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
 CONFIG = """kanban:
   backend:
     boards:
@@ -64,11 +78,12 @@ def home(tmp_path, monkeypatch):
     return home
 
 
-def _run(home, *argv, **launch):
-    """The script in a shell whose own home is not the copy, unless ``launch`` says so."""
+def _run(home, *argv, quota=(), **launch):
+    """The script in a shell whose own home is not the copy, unless ``launch`` says so. ``quota``: of :data:`LOW_QUOTA`."""
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"} | {
         "PYTHONDONTWRITEBYTECODE": "1", "HERMES_HOME": str(home.parent / "operator")} | launch
-    return subprocess.run([sys.executable, str(SCRIPT), str(home), "--json", str(home.parent / "report.json"), *argv],
+    start = ["-c", LOW_QUOTA, str(REPO), *map(str, quota)] if quota else []
+    return subprocess.run([sys.executable, *start, str(SCRIPT), str(home), "--json", str(home.parent / "report.json"), *argv],
                           cwd=home.parent, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=240)
 
 
@@ -171,6 +186,7 @@ def test_one_refused_comment_stops_the_checkpoint_of_the_whole_board(home, rewri
         assert shows["source_differ"] == [child]
 
 
+@pytest.mark.slow_test(180, reason="a real rehearsal of 230 comments beside a writer: 17 s alone, 77-104 s on a crowded CPU")
 def test_a_card_past_linears_limit_refused_texts_and_writers_that_never_stop(tmp_path):
     """t_721ce4c3, small: more comments than a card may create in one run, while the board is written ten times a second.
     t_a37f8f66: with a refused title and a refused comment, every check still passes, and none by looking away."""
@@ -194,6 +210,105 @@ def test_a_card_past_linears_limit_refused_texts_and_writers_that_never_stop(tmp
     (home.parent / "report.json").unlink()
     again = _run(home, "--synthetic", "1")
     assert again.returncode == 2 and "--synthetic makes a new one" in again.stderr
+
+
+def test_the_syncs_go_on_through_a_quota_pause(home):
+    """t_a15419c4: a sync that pauses for the request quota exits 0 with cards still to send, and that is no end."""
+    (home / "config.yaml").write_text(_script().SYNTHETIC, encoding="utf-8")
+    with contextlib.closing(kb.connect()) as conn:
+        for n in range(60):
+            kb.add_comment(conn, kb.create_task(conn, title=f"{MARK} card {n}"), "lane-a", f"{MARK} note")
+    done, report = _rehearse(home, "--write-every", "3600", quota=(120, 61))
+    (board,) = report["boards"]
+    assert done.returncode == 0 and all(board["checks"].values()), done.stdout + done.stderr
+    paused = [s["quota_paused"] for s in board["syncs"]]
+    assert paused.count(True) > 1 and paused[0] and not paused[-1] and report["provider"]["hourly_quota"] == 120, done.stdout
+    assert f"request quota: {paused.count(True)} sync(s) paused for it; drained in " in done.stdout
+
+
+def test_every_text_the_board_remembers_as_refused_is_counted(home):
+    """t_a15419c4: by the hash of a known secret value, as the checkpoint reads it. The text itself looks harmless, and the
+    sync names the first such field only."""
+    _clean_board("default", comments=1)
+    texts = [f"{MARK} remembered title", f"{MARK} remembered body"]
+    with contextlib.closing(kb.connect()) as conn:
+        card = kb.create_task(conn, title=texts[0], body=texts[1])
+        for text in texts:
+            sr._mark_known(conn, lo.text_hash(text))
+    done, report = _rehearse(home, "--board", "default")
+    (board,) = report["boards"]
+    assert board["refused"] == [[card, "body", "egress:secret_pattern"], [card, "title", "egress:secret_pattern"]], done.stdout
+    assert done.returncode == 0 and all(board["checks"].values()), done.stdout + done.stderr
+
+
+def test_claims_beside_the_syncs(home):
+    """t_1de85055: the real claim door while the board syncs. A claim's flush that writes the checkpoint, the fault of
+    2026-12-28, is counted: no clock is needed to see it."""
+    (home / "config.yaml").write_text(_script().SYNTHETIC, encoding="utf-8")
+    with contextlib.closing(kb.connect()) as conn:
+        for n in range(16):
+            kb.create_task(conn, title=f"{MARK} card {n}")
+    done, report = _rehearse(home, "--write-every", "0.2", "--claim-every", "0.05")
+    (board,) = report["boards"]
+    claims, writers, syncs = board["claims"], board["writers"], board["syncs"]
+    assert claims["checkpoints"] == 0, done.stdout + done.stderr
+    assert writers["before_checkpoint"] == writers["confirmed_syncs"] == len(syncs), done.stdout + done.stderr
+    assert claims["failed"] == "" and claims["after_its_sync"] >= 40 and claims["claimed"] > 30, done.stdout
+    assert claims["tried"] == claims["claimed"] + sum(claims["refused"].values()), done.stdout
+    # The first sync enrols, the last one follows the last claim.
+    assert claims["sync_seconds"] == [s["seconds"] for s in syncs[1:-1]], done.stdout
+    checks = board["checks"]
+    assert len(checks) == 13 and all(ok for name, ok in checks.items() if " over " not in name), done.stdout
+    assert checks["no claim waited over 10 s"] == (claims["wait_max"] <= 10), done.stdout   # the host's load, not this test's
+    assert MARK not in done.stdout + done.stderr + json.dumps(report)
+    assert f"claims: tried={claims['tried']} claimed={claims['claimed']} refused: " in done.stdout
+    with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'running'").fetchone() == (0,)   # each was released
+        assert conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0] == claims["claimed"]
+
+
+# (card, an earlier sync left it with nothing to send, seconds, refusal code, changed again during the claim)
+FINE = [("t_01", True, 0.2, "", False)] * 40   # as many as a rehearsal needs
+
+
+@pytest.mark.parametrize("took, syncs, checkpoints, verdicts", [
+    (FINE, [59.0, 12.0], 0, [True, True, True, True, True]),
+    ([*FINE, ("t_02", True, 10.1, "", False)], [59.0], 0, [False, True, True, True, True]),
+    (FINE, [12.0, 60.1], 0, [True, False, True, True, True]),
+    ([*FINE, ("t_02", True, 0.2, "linear_pending", False)], [1.0], 0, [True, True, False, True, True]),
+    ([*FINE, ("t_02", True, 0.2, "linear_pending", True)], [1.0], 0, [True, True, True, True, True]),    # written again meanwhile
+    ([*FINE, ("t_02", False, 0.2, "linear_pending", False)], [1.0], 0, [True, True, True, True, True]),  # no sync has sent it yet
+    ([*FINE, ("t_02", True, 0.2, "linear_conflict", False)], [1.0], 0, [True, True, True, True, True]),
+    ([("t_01", False, 0.2, "", False)] * 40, [1.0], 0, [True, True, False, True, False]),
+    ([*FINE[1:], ("t_02", False, 0.2, "", False)], [1.0], 0, [True, True, True, True, False]),   # the syncs ran out first
+    (FINE, [1.0], 1, [True, True, True, False, True]),
+    ([], [], 0, [False, False, False, False, False]),
+])
+def test_what_fails_a_rehearsal_with_claims(home, took, syncs, checkpoints, verdicts):
+    script = _script()
+    claims = script.Claims("default", 1.0)
+    claims.took, claims.beside = took, syncs
+    assert list(script.claim_checks(claims.report(checkpoints)).values()) == verdicts
+
+
+def test_the_writers_leave_a_claimed_card_to_its_claim(home):
+    """A link to it is refused, and that stops no writer; its status is not theirs to change."""
+    with contextlib.closing(kb.connect()) as conn:
+        card = kb.create_task(conn, title=f"{MARK} claimed")
+        run = kb.claim_task(conn, card).current_run_id
+        writers = _script().Writers("default", 0.001, {})
+        writers.start()
+        try:
+            wait_until(lambda: writers.failed or writers.writes >= 10, timeout=60)
+        finally:
+            writers.stop()
+        task = kb.get_task(conn, card)
+        assert writers.failed == "" and (task.status, task.current_run_id) == ("running", run)
+
+
+def test_claims_need_the_writers(home):
+    done, report = _rehearse(home, "--claim-every", "1")
+    assert done.returncode == 2 and "--claim-every needs --write-every" in done.stderr and report is None
 
 
 TITLE, TOKEN = [("title", "egress:field_unapproved")], [("comment", "egress:secret_pattern")]
@@ -313,6 +428,33 @@ def test_a_rolled_back_copy_whose_closed_card_is_out_of_scope_fails_and_is_named
     assert board["earlier"] == {"cards": 2, "comments": 3, "links": 1, "made_up_texts": 1, "unconfirmed": 0, "not_made": [],
                                 "most_comments": 3}
     assert board["sent"] == {"card": 2, "comment": 3, "link": 1}
+
+
+@pytest.mark.parametrize("retitled", [False, True])
+def test_a_confirmed_link_whose_child_was_sent_and_never_confirmed(home, monkeypatch, retitled):
+    """t_a15419c4: the link is on the child's issue, so Linear has both, and the link's removal since then goes through."""
+    config = (home / "config.yaml").read_text(encoding="utf-8")
+    (home / "config.yaml").write_text(config.replace("namespace: rehearsal-side\n", "namespace: rehearsal-side\n"
+                                                     "        reenrol_continues: true\n"), encoding="utf-8")
+    parent, child = _clean_board("side-board", comments=3)
+    fake, build = MeteredLinear(), lt.build
+    fake.org = "space-one"
+    monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=fake.post, token_source=lambda: "synthetic"))
+    for verb in ("linear-sync", "linear-unenrol"):
+        assert _script().verb("--board", "side-board", verb)[0] == 0
+    with contextlib.closing(kb.connect(board="side-board")) as conn:
+        (confirmed,), = conn.execute("SELECT name FROM sqlite_master WHERE name GLOB 'kanban_linear_out_unenrolled_*_confirmed'")
+        with kb.write_txn(conn):   # the read-back of the child's own last send never came
+            conn.execute(f'DELETE FROM "{confirmed}" WHERE kind = \'card\' AND key = ?', (child,))
+            conn.execute("UPDATE kanban_linear_out_text SET sent_hash = hash, hash = NULL WHERE card = ?", (child,))
+        kb.unlink_tasks(conn, parent, child)
+        if retitled:
+            kb.edit_task(conn, child, title=f"{MARK} another title")
+    done, report = _rehearse(home, "--board", "side-board")
+    (board,) = report["boards"]
+    assert board["earlier"]["links"] == 1 and board["earlier"]["not_made"] == [], done.stdout
+    assert done.returncode == 0 and all(board["checks"].values()) and board["refused"] == [], done.stdout + done.stderr
+    assert board["sent"] == {"card": 2, "comment": 3}
 
 
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):

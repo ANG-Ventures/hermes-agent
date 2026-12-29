@@ -76,6 +76,11 @@ class LocalSessionAdapter(BasePlatformAdapter):
     async def disconnect(self):
         self.sources.clear()
 
+    #: ``send`` publishes nothing (viewers read the event stream): a line a chat is owed is not taken as said
+    #: on its success, and goes into the reply of the turn instead (``gateway.fabric_turn``). An adapter without
+    #: this attribute shows what it sends.
+    send_shows_text = False
+
     async def send(self, chat_id, content, reply_to=None, metadata=None):
         # TurnRunner already publishes model/tool deltas and settlement exactly once.
         return SendResult(success=True, message_id=uuid.uuid4().hex)

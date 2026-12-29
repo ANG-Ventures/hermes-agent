@@ -186,7 +186,10 @@ class _Hindsight(_Fake):
                     shown[f["id"]] = f
             return 200, {"results": list(shown.values())}
         if (method, path) == ("POST", "/ext/fleet/select"):
-            hits = sorted(f"fact:{k}" for k, f in self.facts.items() if body["text"].lower() in f["text"].lower())
+            text = body["text"].strip()   # hindsight/ext/fleet_curate.py: a filter is its trimmed text, and this alone decides its length
+            if not 3 <= len(text) <= 500 or "\0" in text:
+                return 400, {"detail": "text must be 3 to 500 storable characters"}
+            hits = sorted(f"fact:{k}" for k, f in self.facts.items() if text.lower() in f["text"].lower())
             return 200, {"total": len(self.facts), "count": len(hits), "ids": hits[:body["limit"]],
                          "versions": {i: self.version.get(i, "v") for i in hits[:body["limit"]]}}
         if (method, path) == ("POST", "/ext/fleet/linked"):
@@ -433,10 +436,15 @@ def test_hindsight_kill_turns_a_leg_off_without_a_restart(stores, make):
     _call(p, "memory_search", query="where is the NAS")
     p.queue_prefetch("where is the NAS in the house")
     p._prefetch_future.result(timeout=10)
-    assert [(b.get("use_rerank"), b.get("use_keywords")) for b in _recalls(hs)] == [(False, None)] * 2
+    assert [b.get("skip_legs") for b in _recalls(hs)] == [["rerank"]] * 2
     (home / "mem0.json").write_text(json.dumps({**cfg, "hindsight_kill": {"keyword": True}}))
     _call(p, "memory_search", query="where is the NAS")
-    assert (_recalls(hs)[-1].get("use_rerank"), _recalls(hs)[-1].get("use_keywords")) == (None, False)
+    assert _recalls(hs)[-1]["skip_legs"] == ["keyword"]
+    # either of these hands the whole search to the store's stock engine, not just one leg less
+    assert not any({"use_rerank", "use_keywords"} & set(b) for b in _recalls(hs))
+    (home / "mem0.json").write_text(json.dumps(cfg))
+    _call(p, "memory_search", query="where is the NAS")
+    assert "skip_legs" not in _recalls(hs)[-1]
 
 
 def test_hindsight_search_filters_by_tag_or_refuses(stores, make):
@@ -1377,19 +1385,14 @@ def test_the_ledger_says_when_force_lifted_the_soft_cap_by_filter(big, stores, t
 
 
 @pytest.mark.parametrize("tool", ["memory_forget", "memory_delete"])
-def test_a_filter_that_names_everything_or_next_to_nothing_never_reaches_the_store(big, tool):
+def test_a_filter_that_names_everything_stays_here_and_the_store_decides_the_length(big, tool):
     p, hs = big
     for everything in ("", "  ", "\n", "*", " ALL ", "everything"):
         assert "mass" in _call(p, tool, filter=everything)["error"]
+    assert not hs.calls
     for text in ("f", " fa ", "x" * 501, "fa\0ct"):
         assert "3 to 500 characters" in _call(p, tool, filter=text)["error"]
-    assert not hs.calls
-
-
-def test_a_filter_is_matched_as_written(big):
-    p, _ = big
-    assert _call(p, "memory_forget", filter="oor code")["count"] == 1
-    assert _call(p, "memory_forget", filter=" oor code").get("count", 0) == 0
+        assert hs.calls[-1][2]["text"] == text.strip()
 
 
 def test_a_filter_on_superseded_facts_forgets_nothing_and_costs_nothing(big):

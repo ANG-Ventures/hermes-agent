@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.i18n import t
 from agent.interrupt_compat import _accepts_keyword
+from agent.notice_text import NoticeKind, notice_kind
 from agent.replay_cleanup import strip_stale_dangerous_confirmations
 from gateway import early_tool_line
 from gateway.config import Platform
@@ -1534,13 +1535,13 @@ class GatewayTurnProgressMixin:
         route-notice outbox so the next turn in this chat redelivers it (t_b2e9bb23).
         """
         from gateway.run import (
-            _is_model_route_change_status, _prepare_gateway_status_message,
-            _redact_gateway_user_facing_secrets, _send_or_update_status_coro,
+            _prepare_gateway_status_message, _redact_gateway_user_facing_secrets, _send_or_update_status_coro,
         )
         from gateway.run_status_filter import status_chat_type
         from gateway.warning_notifications import is_warning_status, render_notification
         ctx = self._ctx
-        is_route_change = _is_model_route_change_status(message)
+        kind = notice_kind(message)  # the producer's stamp, never the wording; a line that lost it is posted
+        is_route_change = kind is NoticeKind.ROUTE_CHANGE
         dropped = False if is_route_change else None
 
         def _warn_route_drop(reason: str, detail: str = "") -> None:
@@ -1575,15 +1576,14 @@ class GatewayTurnProgressMixin:
                 write_route_notice_agent_log(ctx.source, redacted)
                 return False
         else:
-            from gateway.response_filters import is_compaction_announce, lifecycle_notice_muted
-            if is_compaction_announce(message) and lifecycle_notice_muted(
+            from gateway.response_filters import lifecycle_notice_muted
+            if kind is NoticeKind.COMPACTION and lifecycle_notice_muted(
                     ctx.source.platform, ctx.source.chat_id, ctx.user_config):
                 # Not a lost send: None tells _emit_compaction_announce the boundary was handled
                 # (no STATUS_CALLBACK_FAILED, no re-announce). t_75a91ccc.
                 logger.info("COMPACTION_ANNOUNCE_MUTED in-turn page_channel=%s", ctx._status_chat_id)
                 return None
-            from gateway.warning_notifications import WaitNoticeText
-            if isinstance(message, WaitNoticeText) and lifecycle_notice_muted(
+            if kind is NoticeKind.WAIT and lifecycle_notice_muted(
                     ctx.source.platform, ctx.source.chat_id, ctx.user_config):
                 # A wall-budget wait notice is the session's own machinery, not a page; the cut
                 # banner and a failed turn are other lines and still post (t_8743ee84).

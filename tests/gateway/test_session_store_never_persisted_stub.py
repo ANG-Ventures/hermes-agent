@@ -26,7 +26,7 @@ def _source() -> SessionSource:
 
 
 def _config() -> GatewayConfig:
-    return GatewayConfig()
+    return GatewayConfig(write_sessions_json=True)
 
 
 def _entry(

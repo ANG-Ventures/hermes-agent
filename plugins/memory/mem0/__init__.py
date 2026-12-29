@@ -40,9 +40,11 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import conclude_gate
+from . import conclude_gate, config_schema, confirmation
+from .dedup_embed import dedup_embed
 from . import gbrain_recall
-from . import history_hint, learned_date, owner_rule, save_text, tool_names
+from .turn_search import _TurnSearch
+from . import history_hint, learned_date, near_duplicate, owner_rule, save_text, tool_names
 from .rerank_guard import (
     RERANK_BUILTIN,
     RERANK_OFF,
@@ -166,35 +168,6 @@ def _error_fields(exc: BaseException) -> str:
     return f"error={type(exc).__name__} status={status if status is not None else '-'}"
 
 
-class _TurnSearch:
-    """The handle on_turn_start() returns for one turn. The provider keeps no table of these:
-    the turn holds the handle and hands the SAME object to prefetch(turn_handle=...), which
-    consumes it once. A search is never found again by query, session id or turn number.
-
-    ``status`` is fixed at start: ``started`` (a worker is filling result/error/answered),
-    ``gated`` (``reason`` trivial|specificity), ``busy`` (the in-flight cap was full) or
-    ``breaker_open``. The worker never touches the breaker; only the consuming turn does."""
-
-    __slots__ = ("provider", "session_id", "query", "status", "reason", "started", "deadline",
-                 "done", "result", "error", "answered", "consumed", "late")
-
-    def __init__(self, provider: Any, session_id: str, query: str, wait_s: float,
-                 status: str = "started", reason: str = ""):
-        self.provider = provider
-        self.session_id = session_id   # read once, at turn start; never re-read at consume
-        self.query = query
-        self.status = status
-        self.reason = reason
-        self.started = time.monotonic()
-        self.deadline = self.started + wait_s
-        self.done = threading.Event()
-        self.result = ""
-        self.error: Optional[BaseException] = None
-        self.answered = False   # the store answered the /search
-        self.late = ""   # what the store answered from when its full answer would have missed the wait
-        self.consumed = False
-
-
 def _shut_socket(sock: Any) -> None:
     try:
         sock.shutdown(socket.SHUT_RDWR)
@@ -284,12 +257,12 @@ class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
 
 
 def _read_by_deadline(req: urllib.request.Request, *, deadline: float, context=None,
-                      extra_handlers: tuple = ()) -> bytes:
+                      extra_handlers: tuple = (), timeout: float = 30) -> bytes:
     """Open ``req`` and read its whole body, or raise TimeoutError at ``deadline`` (monotonic).
     HTTPError/URLError propagate as from urlopen."""
     watch = _RequestDeadline(deadline)
     try:
-        timeout = min(30.0, max(0.05, deadline - time.monotonic()))
+        timeout = min(timeout, max(0.05, deadline - time.monotonic()))
         opener = urllib.request.build_opener(
             _DeadlineHTTPHandler(watch), _DeadlineHTTPSHandler(watch, context=context), *extra_handlers)
         try:
@@ -430,13 +403,29 @@ def _load_config() -> dict:
         config["user_id"] = user_id
 
     config_path = get_hermes_home() / "mem0.json"
-    if config_path.exists():
-        try:
-            file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
-            config.update({k: v for k, v in file_cfg.items()
-                           if v is not None and v != ""})
-        except Exception:
-            pass
+    # Only an absent override authorizes env-only destructive tools. Do not
+    # use exists(): it can also return False when the path is inaccessible.
+    try:
+        # NaN and Infinity are not JSON: such a file never authorizes a change. Search and save
+        # still read its other keys, as before (an invalid rerank deadline turns only rerank off).
+        def not_json(value):
+            config["_destructive_problem"] = "the memory config cannot be read"
+            return float(value)
+
+        file_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"), parse_constant=not_json)
+        if not isinstance(file_cfg, dict):
+            raise ValueError("mem0.json must be an object")
+        file_cfg.pop("_destructive_problem", None)  # internal load results, never profile settings
+        file_cfg.pop("_config_unreadable", None)
+        for key, value in file_cfg.items():
+            if problem := config_schema.route_problem(key, value):
+                config.setdefault("_destructive_problem", problem)
+        config.update({k: v for k, v in file_cfg.items() if v is not None and v != ""})
+    except FileNotFoundError:
+        if config_path.is_symlink():  # dangling override
+            config["_config_unreadable"] = True
+    except (OSError, ValueError, RecursionError):
+        config["_config_unreadable"] = True
 
     return config
 
@@ -446,6 +435,8 @@ def _resolve_backend(config: Optional[dict]) -> tuple:
     one recall reads (absent = the same). Each is "mem0" (default) or "hindsight". A combination
     that cannot work stays on mem0 for both and names the problem."""
     cfg = config or {}
+    if cfg.get("_config_unreadable"):
+        return "mem0", "mem0", "the memory config cannot be read"
     backend = str(cfg.get("backend") or "mem0").strip().lower()
     recall = str(cfg.get("recall_backend") or backend).strip().lower()
     problem = ""
@@ -620,7 +611,7 @@ class _DirectRestMem0Client:
         try:
             if deadline is not None:  # current-turn search: the whole exchange ends by the deadline
                 raw = _read_by_deadline(
-                    req, deadline=deadline, context=self._ssl_context,
+                    req, deadline=deadline, timeout=timeout, context=self._ssl_context,
                     extra_handlers=() if follow_redirects else (_NoRedirectHandler(),))
             else:
                 if follow_redirects:
@@ -927,7 +918,6 @@ class Mem0MemoryProvider(MemoryProvider):
         self._destructive_enabled = False
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         self._ledger_lock = threading.Lock()
-        self._mint_lock = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -1679,14 +1669,20 @@ class Mem0MemoryProvider(MemoryProvider):
         flag = os.environ.get("MEM0_DESTRUCTIVE_TOOLS")
         if flag is None:
             flag = self._config.get("destructive_tools_enabled", False)
-        self._destructive_enabled = not self._read_only and str(flag).strip().lower() in ("1", "true", "yes", "on")
+        self._destructive_enabled = not self._read_only and self._truthy(flag)
+        # Imported IDs can exist in both stores. Read fallback must not authorize a mem0 mutation.
+        if self._config.get("_config_unreadable") or (
+                problem and str(self._config.get("backend", "mem0")).strip().lower() == "hindsight"):
+            self._config.setdefault("_destructive_problem", problem)
+        if self._config.get("_destructive_problem"):
+            self._destructive_enabled = False
         # Per-key config overrides (all caps/limits tunable via mem0.json)
         self._destructive_cfg = dict(_DEFAULT_DESTRUCTIVE)
         for k in self._destructive_cfg:
             if k in self._config and self._config[k] is not None:
                 try:
                     self._destructive_cfg[k] = type(self._destructive_cfg[k])(self._config[k])
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     pass
         # Startup orphan-recovery: the capture drain worker (and its lease-reaper) runs INSIDE a
         # daemon thread that dies with the process on a gateway restart. If rows were `inflight`
@@ -1744,42 +1740,8 @@ class Mem0MemoryProvider(MemoryProvider):
             return 5
 
     def _dedup_embed(self, texts):
-        """Embed texts with the SAME model the store uses (text-embedding-3-small, 1536d).
-
-        Returns a list of vectors aligned to ``texts``, or None on any failure (the
-        caller fails-open to WRITE). Posts to the fleet embeddings door when the profile sets
-        both OPENAI_ELR_BASE_URL and OPENAI_ELR_KEY, else to api.openai.com. A door failure is
-        never retried direct: that would move the spend back onto the shared OpenAI key.
-        """
-        import urllib.request as _u
-        # Profile-scoped (multiplex: never the launch profile's key); no key -> caller's fallback.
-        try:
-            door = (get_secret("OPENAI_ELR_BASE_URL", "") or "").strip().rstrip("/").removesuffix("/v1")
-            door_key = (get_secret("OPENAI_ELR_KEY", "") or "").strip()
-            key = get_secret("OPENAI_API_KEY", "") or ""
-        except UnscopedSecretError:
-            door = door_key = key = ""
-        via_door = bool(door and door_key)
-        url = "https://api.openai.com/v1/embeddings"
-        if via_door:
-            url, key = f"{door}/c/dedup/v1/embeddings", door_key
-        else:
-            key = key or (self._config.get("openai_api_key", "") if self._config else "")
-        if not key or not texts:
-            return None
-        model = (self._config.get("dedup_embed_model") if self._config else None) or "text-embedding-3-small"
-        body = json.dumps({"model": model, "input": list(texts)}).encode("utf-8")
-        try:
-            req = _u.Request(url, data=body, method="POST",
-                             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-            with _u.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return [d["embedding"] for d in data.get("data", [])]
-        except Exception as e:
-            if via_door:  # type and status only: an invalid-header error's text quotes the key
-                logger.warning("mem0: embeddings door failed (%s %s); duplicate check compared text only",
-                               type(e).__name__, getattr(e, "code", ""))
-            return None
+        """Vectors aligned to ``texts``, or None on any failure (the caller fails-open to WRITE)."""
+        return dedup_embed(self._config, texts)
 
     @staticmethod
     def _dedup_cos(a, b) -> float:
@@ -1798,11 +1760,10 @@ class Mem0MemoryProvider(MemoryProvider):
     # paraphrase from a value flip (2026-06-27 calibration: both land 0.6-0.99), which is why a
     # near-match is returned to the reviewer to decide rather than guessed at here.
 
-    def _bgr_threshold(self) -> float:
-        try:
-            return float((self._config or {}).get("dedup_cosine_threshold", 0.95))
-        except (TypeError, ValueError):
-            return 0.95
+    def _bgr_repeats(self, fact: str, stored: str, score: float) -> bool:
+        cfg = self._config or {}
+        keep = self._truthy(cfg.get("review_keep_new_specifics", False))
+        return near_duplicate.is_repeat(fact, stored, score, cfg, keep_new_specifics=keep)
 
     def _bgr_dated_status(self, fact: str) -> bool:
         from .dated_status import is_dated_status
@@ -1896,13 +1857,13 @@ class Mem0MemoryProvider(MemoryProvider):
                 hit = [h for h in hit if h["id"] not in {f["document_id"] for f in old}]
             if hit:
                 out = {"result": "Already stored (exact match); nothing written.", "verdict": "deduped_exact"}
-                from .hindsight_backend import NOT_FOUND
+                from .hindsight_backend import NOT_FOUND, retire_superseded
                 if again and why != NOT_FOUND:  # not found = hidden by the earlier run
-                    out.update(self._retire_superseded(client, old, why, hit))
+                    out.update(retire_superseded(self, client, old, why, hit))
             else:
                 matched, score = self._bgr_nearest(client, fact)
                 # A replayed fact has no reviewer to ask "is yours a correction?": it is stored.
-                if not supersedes and matched and score >= self._bgr_threshold() and self._replay_at is None:
+                if not supersedes and matched and self._replay_at is None and self._bgr_repeats(fact, matched, score):
                     out = {"result": "A near-identical fact is already stored; nothing written. If yours changes "
                                      "or corrects it, call again with supersedes=<the stored text>. If yours adds "
                                      "something it lacks, call again with only that part.",
@@ -1927,7 +1888,8 @@ class Mem0MemoryProvider(MemoryProvider):
                                        **({"wait": True} if old else {}))
                     out = {"result": "Fact stored.", "verdict": "stored_supersedes" if supersedes else "stored"}
                     if retires:
-                        out.update(self._retire_superseded(client, old, why, saved["results"]))
+                        from .hindsight_backend import retire_superseded
+                        out.update(retire_superseded(self, client, old, why, saved["results"]))
                     if matched:
                         out.update(matched=matched, score=round(score, 3))
             self._record_success()
@@ -1941,25 +1903,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _supersedes_retires(self) -> bool:
         return self._backend == "hindsight" and self._truthy((self._config or {}).get("supersedes_retires", False))
-
-    def _retire_superseded(self, client, old: list, why: str, saved: list) -> Dict[str, Any]:
-        """Forget what a stored correction replaces; the reply's fields. The correction is stored by
-        now, so a failure here is reported and never raised."""
-        if old and not saved:
-            why = "no fact could be extracted from the new one"
-        elif old:
-            entry = {"op": "forget", "mode": "supersedes", "id": old[0]["document_id"], "by": saved[0]["id"]}
-            try:
-                self._ledger_append({**entry, "outcome": "pending"})
-                if n := client.retire(old, saved[0]["id"]):
-                    self._ledger_append({**entry, "rows": 1, "facts": n, "outcome": "ok"})
-                    return {"result": "Fact stored. The fact it replaces is forgotten (memory_forget restores it).",
-                            "retired": {"id": entry["id"], "facts": n}}
-                why = "it was already gone"
-            except Exception as e:
-                why = f"hiding it failed: {str(e)[:120]}"
-            self._ledger_append({**entry, "outcome": "fail", "error": why})
-        return {"result": f"Fact stored. Nothing was retired: {why}.", "not_retired": why}
 
     # -- Durable queue for foreground memory_conclude (store unreachable) ----------------------------
 
@@ -2140,7 +2083,7 @@ class Mem0MemoryProvider(MemoryProvider):
     def system_prompt_block(self) -> str:
         return save_text.prompt_block(self._user_id, read_only=self._read_only, capturing=self._captures_turns())
 
-    def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float) -> list:
+    def _gbrain_pointers(self, query: str, *, limit: int, deadline_s: float, with_text: bool = True) -> list:
         """Run the read-only gbrain document leg (Phase 2b). Returns
         [{file,title,score,line,docid}] pointers, and is
         degraded-safe — ANY failure (serve down, auth broken, deadline hit) -> []
@@ -2157,6 +2100,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._gbrain_missing_key_logged = True
                 logger.error("gbrain document leg off: %s", e)
             return []
+        text_chars = gbrain_recall.text_budget(cfg) if with_text else 0
         try:
             rows = gbrain_recall.gbrain_search(
                 query,
@@ -2165,8 +2109,10 @@ class Mem0MemoryProvider(MemoryProvider):
                 deadline_s=float(deadline_s),
                 url=url,
                 creds_path=creds_path,
+                with_text=text_chars > 0,
             )
-            return gbrain_recall.visible(rows, self._gbrain_hidden, int(limit)) if self._gbrain_hidden else rows
+            rows = gbrain_recall.visible(rows, self._gbrain_hidden, int(limit)) if self._gbrain_hidden else rows
+            return gbrain_recall.fill_passages(rows, text_chars) if text_chars else rows
         except Exception as e:  # belt-and-suspenders; gbrain_search already swallows
             logger.debug("gbrain prefetch leg failed: %s", e)
             return []
@@ -2228,6 +2174,14 @@ class Mem0MemoryProvider(MemoryProvider):
                     handle.done.set()
         if handle.status != "started":
             self._log_turn_wait(handle, handle.status)
+        # Note text matched to an earlier message would answer the wrong question, so with text on
+        # the documents are searched for this message, inside the wait the turn already has.
+        cfg = self._gbrain_cfg
+        if (self._gbrain_prefetch_enabled and gbrain_recall.text_budget(cfg) and handle.status != "busy"
+                and gbrain_recall.is_lookup_intent(query, int(cfg.get("intent_min_tokens", 1)))):
+            handle.docs = gbrain_recall.TurnDocs(lambda: self._gbrain_pointers(
+                _cap_query(query), limit=int(cfg.get("prefetch_limit", 3)),
+                deadline_s=min(wait_s, float(cfg.get("total_deadline_s", 4.0)))), spawn_context_thread)
         return handle
 
     def _log_turn_wait(self, handle: "_TurnSearch", outcome: str, waited_s: float = 0.0,
@@ -2299,6 +2253,10 @@ class Mem0MemoryProvider(MemoryProvider):
                     if handle.answered:
                         self._recall_side()._record_success()
                     self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
+        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
+        if handle.docs is not None:
+            own = handle.query == query and handle.session_id and session_id == handle.session_id
+            return gbrain_recall.join_blocks(mem0_block, handle.docs.block(handle.deadline) if own else "")
         docs_block = ""
         if handle.session_id:
             with self._prefetch_lock:
@@ -2308,7 +2266,6 @@ class Mem0MemoryProvider(MemoryProvider):
         if docs_block:
             head, _, rest = docs_block.partition("\n")
             docs_block = f"{head}\n{_DOCS_PREVIOUS_LABEL}" + (f"\n{rest}" if rest else "")
-        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
     def prefetch(self, query: str, *, session_id: str = "", turn_handle: Any = None) -> str:
@@ -2455,8 +2412,8 @@ class Mem0MemoryProvider(MemoryProvider):
         # turn only warms the document leg from this message, for the next turn to use unwaited.
         current = self._prefetch_current_turn
         if current:
-            if not self._gbrain_prefetch_enabled:
-                return
+            if not self._gbrain_prefetch_enabled or gbrain_recall.text_budget(self._gbrain_cfg):
+                return  # off, or searched at turn start (text_chars)
             sid = str(session_id or "")
             if not sid:  # a document block is kept for a named session only, never for ''/None
                 return
@@ -2506,7 +2463,7 @@ class Mem0MemoryProvider(MemoryProvider):
                         gb_hits = self._gbrain_pointers(
                             run_query,
                             limit=int(self._gbrain_cfg.get("prefetch_limit", 3)),
-                            deadline_s=gb_eff_deadline,
+                            deadline_s=gb_eff_deadline, with_text=False,  # block may reach another session
                         )
                         gb_block = gbrain_recall.render_gbrain_block(gb_hits)
                         if gb_block:
@@ -2869,11 +2826,13 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(self._curates())
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete())
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         tool_name = tool_names.current_name(tool_name)
+        if tool_name in ("memory_forget", "memory_delete") and (why := (self._config or {}).get("_destructive_problem")):
+            return tool_error(f"not applied: {why}")
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
             return tool_error(f"{tool_name}: memory is read-only for this profile. Nothing was changed.")
@@ -3049,6 +3008,9 @@ class Mem0MemoryProvider(MemoryProvider):
                     only := [i for i in self._collect_ids(args) if self._recall_client.not_in_mem0(i)]):
                 return tool_error(f"{tool_name}: {', '.join(only)} came from Hindsight and has no mem0 id, so it "
                                   "cannot be changed here. Nothing was changed. Tell the user.")
+            if self._atomic_delete():
+                from . import atomic_batch
+                return json.dumps(atomic_batch.change(self, client, tool_name, args))
             try:
                 if tool_name == "memory_forget":
                     return self._handle_forget(client, args)
@@ -3059,12 +3021,15 @@ class Mem0MemoryProvider(MemoryProvider):
 
         return tool_error(f"Unknown tool: {tool_name}")
 
+    def _atomic_delete(self) -> bool:
+        return self._backend == "hindsight" and (self._config or {}).get("hindsight_atomic_delete") is True
+
     def _curates(self) -> bool:
-        return self._backend == "hindsight" and self._truthy((self._config or {}).get("hindsight_curate", False))
+        return self._backend == "hindsight" and (self._config or {}).get("hindsight_curate") is True
 
     def _save_waits(self, args: dict) -> bool:
         """A forget or delete by id has something to do here though the store is down: a save of that memory waits."""
-        if self._backend != "hindsight" or not self._destructive_enabled or args.get("restore"):
+        if self._backend != "hindsight" or self._atomic_delete() or not self._destructive_enabled or args.get("restore"):
             return False
         try:
             client = self._get_client()
@@ -3122,19 +3087,26 @@ class Mem0MemoryProvider(MemoryProvider):
 
     # --- C4 ledger: append-only, 0o600, write-before-act ---------------------
 
-    def _ledger_append(self, record: dict) -> None:
+    def _ledger_append(self, record: dict, stop: Optional[Callable[[], bool]] = None, *, before_write=None) -> None:
         """Append one JSONL record (never mutate a prior line) and fsync.
 
         Caller appends a `pending` record (fsync'd) BEFORE the irreversible op,
         then a terminal `ok`/`fail` record after. Two rows, never a rewrite.
+        ``stop`` bounds the waits for the locks (TimeoutError), never the write itself.
         """
         record = {"ts": time.time(), "agent_id": self._agent_id, **record}
-        from .capture_queue import append_ledger
-        with self._ledger_lock:
-            append_ledger(self._ledger_path(), record)
+        from .capture_queue import append_ledger, poll_lock
+        if stop is None:
+            self._ledger_lock.acquire()
+        else:
+            poll_lock(lambda: self._ledger_lock.acquire(blocking=False), stop)
+        try:
+            append_ledger(self._ledger_path(), record, stop, before_write=before_write)
+        finally:
+            self._ledger_lock.release()
 
-    def _velocity_count(self, op: str) -> int:
-        """C8d: count trailing-hour terminal `ok` records of an op-type from the
+    def _velocity_count(self, op: str, *, strict=False) -> int:
+        """Count sent attempts (legacy: completed rows) in the trailing hour from the
         DURABLE ledger (not process memory — a restart can't reset the guard)."""
         n = 0
         if self._window_open():
@@ -3144,33 +3116,35 @@ class Mem0MemoryProvider(MemoryProvider):
         if not path.exists():
             return n
         cutoff = time.time() - 3600.0
+        malformed = 0
         try:
-            with open(path, "r", encoding="utf-8-sig") as fh:
+            # A crash can split even a UTF-8 character. Decode one record at a time.
+            with open(path, "rb") as fh:
                 for line in fh:
-                    line = line.strip()
-                    if not line:
+                    if not line.strip():
                         continue
                     try:
-                        rec = json.loads(line)
-                    except ValueError:
-                        continue
-                    if (rec.get("op") == op and rec.get("outcome") in ("ok", "partial")
-                            and rec.get("agent_id") == self._agent_id
-                            and float(rec.get("ts", 0)) >= cutoff):
-                        n += int(rec.get("rows", 1))
+                        rec = json.loads(line.decode("utf-8-sig"))
+                        if not isinstance(rec, dict):
+                            raise ValueError("expected a ledger record")
+                        rows = rec.get("rows", 1)
+                        if type(rows) is not int or rows < 0:
+                            raise ValueError("invalid ledger count")
+                        if (rec.get("budget", rec.get("op")) == op and rec.get("outcome") in ("sent", "ok", "partial")
+                                and rec.get("agent_id") == self._agent_id and float(rec.get("ts", 0)) >= cutoff):
+                            n += rows
+                    except (ValueError, TypeError, OverflowError, RecursionError):
+                        malformed += 1
         except OSError:
+            if strict:
+                raise
             return n
+        if malformed and malformed != getattr(self, "_ledger_warned", 0):
+            logger.warning("mem0: skipped %d malformed destructive ledger records", malformed)
+            self._ledger_warned = malformed
         return n
 
     # --- C3 confirm-token mint-store: random, single-use, TTL, set-hash ------
-
-    @staticmethod
-    def _set_hash(op: str, ids, versions: Optional[dict] = None) -> str:
-        """What a token is good for: this operation on these memories, as they were shown. ``versions``: id -> anything
-        that changes when the memory is written anew under the same id."""
-        import hashlib
-        joined = json.dumps([op, *sorted([str(i), str((versions or {}).get(i, ""))] for i in ids)])
-        return hashlib.sha256(joined.encode("utf-8")).hexdigest()
 
     def _load_mint_store(self) -> dict:
         path = self._mint_store_path()
@@ -3181,36 +3155,19 @@ class Mem0MemoryProvider(MemoryProvider):
         except (ValueError, OSError):
             return {}
 
-    def _save_mint_store(self, store: dict) -> None:
-        path = self._mint_store_path()
-        ttl = self._destructive_cfg["token_ttl_seconds"]
-        now = time.time()
-        pruned = {t: r for t, r in store.items()
-                  if not r.get("consumed") and (now - r.get("issued_at", 0)) < ttl}
-        tmp = str(path) + ".tmp"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(pruned).encode("utf-8"))
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, str(path))
-        try:
-            os.chmod(str(path), 0o600)
-        except OSError:
-            pass
-
-    def _mint_token(self, op: str, ids, versions: Optional[dict] = None) -> str:
+    def _mint_token(self, op: str, ids, versions: Optional[dict] = None, *, deadline=None, roots=None) -> str:
         import secrets
         token = secrets.token_urlsafe(32)
-        with self._mint_lock:
+        with confirmation.locked(self._mint_store_path(), deadline=deadline):
             store = self._load_mint_store()
-            store[token] = {"set_hash": self._set_hash(op, ids, versions),
+            store[token] = {"set_hash": confirmation.set_hash(op, ids, versions, ordered=deadline is not None),
                             "issued_at": time.time(), "consumed": False}
-            self._save_mint_store(store)
+            if roots is not None:
+                store[token]["roots"] = roots
+            confirmation.save(self._mint_store_path(), store, self._destructive_cfg["token_ttl_seconds"])
         return token
 
-    def _consume_token(self, token: str, op: str, ids, versions: Optional[dict] = None):
+    def _consume_token(self, token: str, op: str, ids, versions: Optional[dict] = None, *, deadline=None):
         """Validate exist+unexpired+unconsumed+set-hash, then mark consumed.
 
         Returns (ok: bool, reason: str). Single-use: success marks consumed.
@@ -3218,7 +3175,7 @@ class Mem0MemoryProvider(MemoryProvider):
         if not token:
             return False, "no confirm_token supplied"
         ttl = self._destructive_cfg["token_ttl_seconds"]
-        with self._mint_lock:
+        with confirmation.locked(self._mint_store_path(), deadline=deadline):
             store = self._load_mint_store()
             rec = store.get(token)
             if not rec:
@@ -3227,12 +3184,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 return False, "token already used"
             if (time.time() - rec.get("issued_at", 0)) >= ttl:
                 return False, "token expired — re-run the dry-run"
-            if rec.get("set_hash") != self._set_hash(op, ids, versions):
+            if rec.get("set_hash") != confirmation.set_hash(op, ids, versions, ordered=deadline is not None):
                 return False, ("matched set or one of its memories changed since dry-run (TOCTOU), or the token is another "
                                "operation's — re-run the dry-run")
             rec["consumed"] = True
             store[token] = rec
-            self._save_mint_store(store)
+            confirmation.save(self._mint_store_path(), store, self._destructive_cfg["token_ttl_seconds"])
         return True, "ok"
 
     # --- scope + filter resolution (C7) -------------------------------------
@@ -3303,16 +3260,20 @@ class Mem0MemoryProvider(MemoryProvider):
             return list(allm)
         return [m for m in allm if f in str(m.get("memory", "")).lower()]
 
-    def _match(self, client, filter_arg: str) -> tuple:
+    def _match(self, client, filter_arg: str, *, deadline=None) -> tuple:
         """(the matching memories, how many match, how many there are). A store that can apply the filter
         itself (Hindsight with ``hindsight_curate``) names single facts, up to the mass floor: more are
         refused anyway. Otherwise the whole store is read; that raises ScopeTruncated."""
         select = getattr(client, "select", None)
-        text = filter_arg or ""   # as written: a space at its end is a word's end
-        got = select("" if text.strip().lower() in ("", "*", "all", "everything") else text,
-                     int(self._destructive_cfg["absolute_mass_floor"])) if select else None
+        text = "" if not self._atomic_delete() and filter_arg.lower() in ("", "*", "all", "everything") else filter_arg
+        got = select(text, int(self._destructive_cfg["absolute_mass_floor"]), deadline=deadline) if select else None
         if got is not None:
+            if self._atomic_delete():
+                from . import atomic_batch
+                return atomic_batch.filter_rows(got)
             return [{"id": i, "version": got["versions"][i]} for i in got["ids"]], got["count"], got["total"]
+        if self._atomic_delete():
+            raise self.FilterRefused("not applied: no filter selection from the store")
         allm = self._read_scope(client)
         matches = self._resolve_filter(client, filter_arg, allm)
         return matches, sum(1 for m in matches if self._mem_id(m)), len(allm)
@@ -3688,26 +3649,31 @@ class Mem0MemoryProvider(MemoryProvider):
         return out
 
     @staticmethod
-    def _with_linked(client, ids: list) -> tuple:
+    def _with_linked(client, ids: list, *, deadline=None) -> tuple:
         """(every id to delete, {linked id: the given id it belongs to}, what the reply says about them, {id: when it
         was saved, whether it is live, its version}). A
         chain is deleted from its oldest end and the given id last: after a failure the rest is still linked,
         so the same call finishes it."""
         lookup = getattr(client, "linked", None)
-        chains = [(mid, lookup(mid) if lookup else None) for mid in ids]
+        options = {"deadline": deadline} if deadline is not None else {}
+        chains = [(mid, lookup(mid, **options) if lookup else None) for mid in ids]
         if any(chain is None for _, chain in chains):
             ours = isinstance(client, _DirectRestMem0Client)   # the hosted client's SDK passes the flag on to its server
             return ids, {}, {"note": "delete_linked is not available on this store: only the given ids are deleted"} if ours else {}, {}
-        out, linked_to, about = {}, {}, {}
-        for mid, chain in chains:
-            told = chain.get("about", {})
-            about.update(told)
-            about[mid] = told.get(mid) or told.get(mid.lower(), {})   # the store writes a fact's id in lower case
-            for i in chain["ids"]:
-                if i not in ids and i not in out:
-                    linked_to[i] = mid
-                    out[i] = None
-            out[mid] = None
+        if deadline is not None:
+            from . import atomic_batch
+            out, linked_to, about = atomic_batch.ordered_walks(chains, ids)
+        else:
+            out, linked_to, about = {}, {}, {}
+            for mid, chain in chains:
+                told = chain.get("about", {})
+                about.update(told)
+                about[mid] = told.get(mid) or told.get(mid.lower(), {})   # the store writes a fact's id in lower case
+                for i in chain["ids"]:
+                    if i not in ids and i not in out:
+                        linked_to[i] = mid
+                        out[i] = None
+                out[mid] = None
         note = {"linked": len(linked_to)}
         if left := sum(c.get("ambiguous", 0) + c.get("unattributed", 0) for _, c in chains):
             note["note"] = (f"{left} more link(s) could not be attributed to exactly one memory and were left alone. For a "
@@ -3764,11 +3730,13 @@ class Mem0MemoryProvider(MemoryProvider):
                         "Re-run with force=true to proceed.")
         return ""
 
-    def _bulk(self, op: str, client, args: dict) -> str:
+    def _bulk(self, op: str, client, args: dict, *, atomic_until=None) -> str:
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
+        text = (args.get("filter") or "").strip()   # a filter is its trimmed text, here as in the store
+        used_filter = {"filter": text} if text != args.get("filter") else {}   # for the reply: not what was given
         try:
-            matches, count, total = self._match(client, args.get("filter", ""))
+            matches, count, total = self._match(client, text, deadline=atomic_until)
         except self.FilterRefused as e:
             return tool_error(str(e))
         except self.ScopeTruncated as e:
@@ -3792,20 +3760,28 @@ class Mem0MemoryProvider(MemoryProvider):
 
         if not token and not ids:
             return json.dumps({"tool": f"memory_{op}", "dry_run": True, "count": 0,
-                               "total_in_scope": total,
+                               "total_in_scope": total, **used_filter,
                                "result": "No memory matched the filter; nothing to do."})
 
         # Dry-run: no token supplied → preview + mint token, delete nothing.
         # Where the store gave no version, a row's text is it: the token keeps a hash only.
         versions = {self._mem_id(m): m.get("version") or m.get("memory", "") for m in matches}
+        scope = op
+        if atomic_until is not None:
+            if (type(count) is not int or type(total) is not int or not 0 <= count <= total
+                    or count != len(ids) or len(versions) != count
+                    or not all(isinstance(i, str) and i.startswith("fact:") and isinstance(v, str) and v
+                               for i, v in versions.items())):
+                return tool_error("not applied: incomplete filter selection")
+            scope = json.dumps([client._target, self._agent_id, "filter", op])
         if not token:
             cap_note = self._cap_check(op, len(ids), force=False)
             preview = [{"id": self._mem_id(m), **self._was(m.get("memory", ""), "memory")}
                        for m in matches[:25]]
-            minted = self._mint_token(op, ids, versions) if ids else None
+            minted = self._mint_token(scope, ids, versions, deadline=atomic_until) if ids else None
             resp = {
                 "tool": f"memory_{op}", "dry_run": True, "count": len(ids),
-                "total_in_scope": total, "preview": preview, "confirm_token": minted,
+                "total_in_scope": total, **used_filter, "preview": preview, "confirm_token": minted,
                 "note": cap_note,
             }
             if op == "delete":
@@ -3815,8 +3791,12 @@ class Mem0MemoryProvider(MemoryProvider):
                 resp["hint"] = "Re-call with confirm_token to execute the forget."
             return json.dumps(resp)
 
-        # Execute path: validate token (exist+unexpired+unconsumed+set-hash).
-        ok, reason = self._consume_token(token, op, ids, versions)
+        # A keyed confirmation refused for velocity does not spend its token.
+        if atomic_until is not None:
+            from . import atomic_batch
+            if why := atomic_batch.velocity_error(self, op, ids):
+                return tool_error(why)
+        ok, reason = self._consume_token(token, scope, ids, versions, deadline=atomic_until)
         if not ok:
             return tool_error(reason)
         # Re-check mass + cap at execute time (defence in depth).
@@ -3826,14 +3806,14 @@ class Mem0MemoryProvider(MemoryProvider):
         cap_err = self._cap_check(op, len(ids), force=force)
         if cap_err:
             return tool_error(cap_err)
-        # velocity
-        used = self._velocity_count(op)
-        vcap = self._destructive_cfg["max_delete_per_hour" if op == "delete" else "max_forget_per_hour"]
-        if used + len(ids) > vcap:
-            return tool_error(f"{op} velocity exceeded: {used}/{vcap} in the last hour; cooldown.")
-
         forced = {"force": True} if self._cap_check(op, len(ids), force=False) else {}   # it was needed
         shown = {self._mem_id(m): m["version"] for m in matches if m.get("version")}
+        if atomic_until is not None:
+            return json.dumps(atomic_batch.run(self, client, f"memory_{op}", args, ids, shown, atomic_until,
+                                               forced=bool(forced)))
+        used, vcap = self._velocity_count(op), self._destructive_cfg[f"max_{op}_per_hour"]
+        if used + len(ids) > vcap:
+            return tool_error(f"{op} velocity exceeded: {used}/{vcap} in the last hour; cooldown.")
         if op == "forget":
             return self._forget_ids(client, ids, args.get("reason", "bulk forget"), forced, shown)
         return self._delete_ids_bulk(client, ids, shown, forced)

@@ -22,6 +22,7 @@ from typing import Any, Collection, Iterator, Literal, Mapping, Optional
 from persistence import CorruptStoreError
 from persistence.conversation.sessions import MAX_TITLE_LENGTH
 from persistence.core.admin import MoveProgress, MoveSourceUnreadable
+from persistence.core.errors import SessionFileRefused
 from persistence.sqlite._state.dbfile import _connect_tracked_db, has_invalid_sqlite_header_preopen
 
 from .._holder import StoreHolder
@@ -45,11 +46,17 @@ def _insert_row(conn, table: str, values: dict[str, Any], *, skip: frozenset) ->
         [values[c] for c in columns])
 
 
-def _session_row_payload(conn, session_id: str) -> dict[str, Any] | None:
-    """The row (every column) with the texts its content hashes name, which mean nothing in another store."""
+def _session_row_payload(conn, session_id: str, *, with_rows: bool = False) -> dict[str, Any] | None:
+    """The row (every column but ``file_state``, which is this store's own word about a file that stays here) with
+    the texts its content hashes name, which mean nothing in another store. ``with_rows``: the caller moves the
+    session's messages and usage too. For a session in a file of its own those are stale here, so it is refused."""
     session = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
     if session is None:
         return None
+    session = dict(session)
+    if session.pop("file_state", None) is not None and with_rows:
+        raise SessionFileRefused("state", f"session {session_id!r} has its rows in a file of its own, which a move "
+                                          f"does not read: run `hermes sessions fold {session_id}` first")
 
     def _stored(prompt_hash):
         row = conn.execute("SELECT prompt FROM system_prompts WHERE hash = ?", (prompt_hash,)).fetchone()
@@ -57,7 +64,7 @@ def _session_row_payload(conn, session_id: str) -> dict[str, Any] | None:
     prompt = _stored(session["system_prompt_hash"]) if session["system_prompt_hash"] else None
     # The tools[] pin is content-addressed the same way; a legacy inline list resolves to None.
     tool_pin = _stored(session["tool_names"]) if session["tool_names"] else None
-    return {"session": dict(session), "system_prompt": prompt, "tool_pin": tool_pin}
+    return {"session": session, "system_prompt": prompt, "tool_pin": tool_pin}
 
 
 def _is_pin_hash(tool_names: Optional[str]) -> bool:
@@ -176,7 +183,7 @@ def _stamp(conn, session_id: str) -> tuple:
 
 
 def _source_session(conn, session_id: str) -> dict[str, Any]:
-    payload = _session_row_payload(conn, session_id)
+    payload = _session_row_payload(conn, session_id, with_rows=True)
     if payload is None:
         raise ValueError(f"no session {session_id}")
     return {**payload, "usage": [dict(r) for r in conn.execute(

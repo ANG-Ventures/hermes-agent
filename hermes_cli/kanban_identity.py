@@ -12,12 +12,17 @@ Two concerns live here:
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import logging
 import os
 import re
 import sqlite3
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from typing import Optional
+
+from agent import execution
 
 _log = logging.getLogger(__name__)
 
@@ -28,6 +33,14 @@ _EXTERNAL_SESSION_ID = re.compile(rf"mcp-({'|'.join(HARNESSES)})-[0-9a-f]{{12}}"
 # This process is a ``--kanban-only`` server, or answers a call one forwarded. An id alone proves nothing: a client of
 # the API server chooses its own session id.
 external_server: bool = False
+
+
+def inherited_card() -> Optional[str]:
+    """The card this process runs under, for a guard that refuses on it. A process no entry point of ours described
+    (a script that imports our modules) is described from its variables here, so it is refused too.
+    Never a grant: only ``owns_card`` is one."""
+    undescribed = any(asker.kind == "unknown" for asker in execution.lineage())  # a job started in one names no card
+    return execution.current().task_id or (execution.from_process_env().task_id if undescribed else None)
 
 
 def harness_of(session_id: Optional[str]) -> Optional[str]:
@@ -59,7 +72,7 @@ def resolve_kanban_worker_chat_identity(
 ) -> tuple[str, str]:
     """Return ``(chat_id, chat_name)`` from the worker's pinned environment."""
     source = os.environ if env is None else env
-    task_id = (source.get("HERMES_KANBAN_TASK") or "").strip()
+    task_id = (execution.current().task_id if env is None else (env.get("HERMES_KANBAN_TASK") or "").strip()) or ""
     board = ""
     if task_id:
         # S7: the board is derived from the DB pin, never read from a slug env var.
@@ -186,7 +199,7 @@ def resolve_comment_provenance(
     session (see ``kanban_db.add_comment``'s validation for the write-side
     choke point).
 
-    ``run_id`` is only returned when ``HERMES_KANBAN_RUN_ID`` is scoped to
+    ``run_id`` is only returned when the run is scoped to
     ``task_id`` (same gate ``_worker_run_id`` applies to complete/block/
     heartbeat). A worker's run attests to its OWN card; stamping it on a
     cross-task comment would claim a write the run never made there.
@@ -199,8 +212,10 @@ def resolve_comment_provenance(
 
     source = os.environ if env is None else env
     run_id: Optional[int] = None
-    if source.get("HERMES_KANBAN_TASK") == task_id and _owns_dispatcher_run(env):
-        raw = source.get("HERMES_KANBAN_RUN_ID")
+    # Card and run from one place: the variables may have changed since this process entered its execution.
+    now = execution.current() if env is None else None
+    card, raw = (now.task_id, now.run_id) if now else (source.get("HERMES_KANBAN_TASK"), source.get("HERMES_KANBAN_RUN_ID"))
+    if card == task_id and _owns_dispatcher_run(env):
         if raw:
             try:
                 run_id = int(raw)
@@ -292,6 +307,38 @@ def _worker_rows(chain: list[int]) -> tuple[dict[int, list[tuple[str, str]]], bo
     return found, complete
 
 
+_ASKED = threading.local()   # ``answers``: what this thread's open :func:`ask_once` has found out
+
+
+@contextlib.contextmanager
+def ask_once() -> Iterator[None]:
+    """Until it closes, :func:`worker_ancestor_profile` and :func:`operator_label_proven` look once per question on this
+    thread and then repeat the answer. Put it around a board write that asks before its lock and again under it: each
+    look opens every board, and in a busy gateway a create held the lock for 39 s of them (t_837b4158)."""
+    if getattr(_ASKED, "answers", None) is not None:
+        yield       # inside another one: its answers hold
+        return
+    _ASKED.answers = {}
+    try:
+        yield
+    finally:
+        _ASKED.answers = None
+
+
+def _asked_once(look: Callable) -> Callable:
+    @functools.wraps(look)
+    def answer(*question):
+        answers = getattr(_ASKED, "answers", None)
+        if answers is None:
+            return look(*question)
+        key = (look, *question)
+        if key not in answers:
+            answers[key] = look(*question)
+        return answers[key]
+    return answer
+
+
+@_asked_once
 def worker_ancestor_profile() -> Optional[str]:
     """Profile of the dispatcher-spawned worker this process runs under, or None.
 
@@ -447,6 +494,7 @@ def routing_profile_identity(name: str) -> str:
     return worker_ancestor_profile() or name
 
 
+@_asked_once
 def operator_label_proven(name: str) -> bool:
     """The caller may PERSIST operator label ``name`` as itself: it presents the
     operator token, or it runs under that operator profile's live gateway with

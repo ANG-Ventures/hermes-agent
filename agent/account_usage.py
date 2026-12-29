@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 import httpx
 
 from agent.anthropic_credentials import _is_oauth_token
+from agent.fork_ext import lane_door
 from agent.allowance.anthropic import resolve_anthropic_usage_token as resolve_anthropic_token
 from agent.retry_utils import parse_retry_after_seconds
 from hermes_cli.auth import AuthError, _read_codex_tokens, resolve_codex_runtime_credentials
@@ -430,7 +431,7 @@ def _codex_headers(token: str, account_id: Optional[str]) -> dict[str, str]:
 
 
 def _get_json(url: str, headers: dict[str, str], *, timeout: float) -> dict:
-    with httpx.Client(timeout=timeout) as client:
+    with lane_door.http_client(url, timeout=timeout) as client:
         response = client.get(url, headers=headers)
         response.raise_for_status()
     return response.json() or {}
@@ -642,7 +643,7 @@ def redeem_codex_reset_credit(
             usage_url, _credits_url, consume_url = _codex_backend_urls(resolved_base_url)
             headers = _codex_headers(token, account_id)
             try:
-                with httpx.Client(timeout=15.0) as client:
+                with lane_door.http_client(usage_url, timeout=15.0) as client:
                     usage_resp = client.get(usage_url, headers=headers)
                     usage_resp.raise_for_status()
                     payload = usage_resp.json() or {}
@@ -797,7 +798,7 @@ def _fetch_openrouter_account_usage(base_url: Optional[str], api_key: Optional[s
     if attempt is not None:
         attempt.bind("openrouter", token, normalized)
     headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
-    with httpx.Client(timeout=10.0) as client:
+    with lane_door.http_client(normalized, timeout=10.0) as client:
         def _data(path: str) -> dict:
             resp = client.get(f"{normalized}/{path}", headers=headers)
             resp.raise_for_status()

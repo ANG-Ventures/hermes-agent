@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from agent.context_engine import ContextEngine
+from agent.conversation_compression_deadline import note_local_progress
 from agent.redact import redact_sensitive_json as _redact_secrets_json
 from agent.redact import redact_sensitive_text as _redact_secrets_text
 from agent.turn_context import drop_stale_api_content
@@ -158,7 +159,7 @@ from .tokens import (
     count_stored_messages_tokens,
     count_tokens,
 )
-from . import tools as lcm_tools
+from . import recall_scope, tools as lcm_tools
 
 logger = logging.getLogger(__name__)
 
@@ -758,6 +759,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # Rows whose stored text was kept although the host sent the same message id with other text.
         self._uid_text_changed_count: int = 0
         self._host_uid_seen: host_uid.Seen | None = None
+        # Ids of rows this engine or an earlier one wrote into the live context itself (mode ``uid``).
+        self._emitted_uids: set[str] = set()
 
         # Track which store_ids have been ingested into the DAG
         self._last_compacted_store_id: int = 0
@@ -1045,8 +1048,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def _resolve_db_path(self, hermes_home: str = "") -> Path:
         """Resolve the SQLite path for the active Hermes profile/home."""
-        if self._config.database_path:
-            return Path(self._config.database_path)
+        if database_path := self._config.database_path_for(hermes_home):
+            return Path(database_path)
         if hermes_home:
             return Path(hermes_home) / "lcm.db"
         # Final fallback must respect a redirected HERMES_HOME — a bare
@@ -1206,7 +1209,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """
         if not hermes_home:
             return False
-        if self._config.database_path:
+        db_path = self._resolve_db_path(hermes_home)
+        current_db = Path(getattr(getattr(self, "_store", None), "db_path", ""))
+        if self._config.database_path and current_db == db_path:
             current_home = str(self._hermes_home or "")
             current_store_home = str(getattr(getattr(self, "_store", None), "_hermes_home", "") or "")
             if current_home == str(hermes_home) and current_store_home == str(hermes_home):
@@ -1219,8 +1224,6 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             logger.info("LCM rebound Hermes home for configured database path %s", hermes_home)
             return True
 
-        db_path = self._resolve_db_path(hermes_home)
-        current_db = Path(getattr(getattr(self, "_store", None), "db_path", ""))
         if current_db == db_path and str(self._hermes_home or "") == str(hermes_home):
             return False
 
@@ -2386,11 +2389,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         """
         self._last_compression_made_progress = False
         try:
-            compressed = self._compress_lossless(
-                messages,
-                current_tokens=current_tokens,
-                focus_topic=focus_topic,
-            )
+            note_local_progress("store input")
+            compressed = self._compress_lossless(messages, current_tokens=current_tokens, focus_topic=focus_topic)
         except LCMFailOpenRecoveryError:
             raise
         except Exception as exc:
@@ -2565,6 +2565,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 noop_reason = "no eligible leaf chunk selected"
                 break
 
+            note_local_progress("prepare summary")
             # Pre-compaction extraction: best-effort, never blocks compaction
             if self._config.extraction_enabled:
                 self._run_pre_compaction_extraction(to_compact)
@@ -2573,6 +2574,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 to_compact,
                 focus_topic=focus_topic,
             )
+            note_local_progress("row map")
             remaining_messages = working_messages[leading_anchor_count + len(compacted_chunk):]
 
             source_store_ids = self._get_store_ids_for_messages(compacted_chunk)
@@ -2592,6 +2594,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 latest_at=latest_at,
                 expand_hint=self._extract_expand_hint(summary_text),
             )
+            note_local_progress("store node")
             self._dag.add_node(node)
             self._maybe_gc_compacted_tool_results(compacted_chunk, source_store_ids)
             self._last_compacted_store_id = max(source_store_ids) if source_store_ids else 0
@@ -2681,6 +2684,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             return sanitized_messages
 
         # Step 6: Check if condensation is needed
+        note_local_progress("condense")
         self._maybe_condense(
             focus_topic=focus_topic,
             leaf_compacted_this_turn=True,
@@ -2689,10 +2693,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         )
 
         # Step 7: Assemble new active context
-        self._refresh_raw_backlog_debt(
-            working_messages,
-            observed_tokens=observed_prompt_tokens,
-        )
+        note_local_progress("assemble")
+        self._refresh_raw_backlog_debt(working_messages, observed_tokens=observed_prompt_tokens)
         leading_anchor_count = self._leading_anchor_count(working_messages)
         anchor_leading_count = self._leading_anchor_count(anchor_source_messages)
         self._pending_context_anchor_messages = anchor_source_messages[anchor_leading_count:]
@@ -2774,11 +2776,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # only messages appended *after* this point get ingested next time.
         self._ingest_cursor = len(compressed)
         self._ingest_cursor_needs_reconcile = False
-        self._compaction_source = (
-            len(messages),
-            len(compressed),
-            self._replay_identity_digest(messages),
-        )
+        self._compaction_source = (len(messages), len(compressed), self._replay_identity_digest(messages))
 
         # Per-event node accounting: nodes THIS compress built = current total minus
         # the pre-event snapshot. The lifetime total is kept in parens because it was
@@ -4539,7 +4537,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         source: str,
         conversation_id: str,
     ) -> list[int]:
-        if not session_id or not suffix:
+        if not session_id or not suffix or self._is_deleted_chat(session_id, suffix):
             return []
         kept: list[Dict[str, Any]] = []
         for msg in suffix:
@@ -4848,7 +4846,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     # Best-effort final flush. Keep this path bounded because
                     # host gateways call session-end hooks from lifecycle paths
                     # that must not wait through SQLite's normal busy timeout.
-                    self._ingest_messages(messages)
+                    self._ingest_ended_session(session_id, messages)
                 except KeyboardInterrupt:
                     logger.warning(
                         "LCM session-end raw-message ingest interrupted; "
@@ -5172,7 +5170,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         if handler:
             # Rows stored before ingest redaction covered a key shape still hold it raw; mask every tool
             # result on the way out (read path only, stored rows untouched). t_d3fd03ac.
-            result = _redact_lcm_tool_result(handler(args, engine=self))
+            result = _redact_lcm_tool_result(handler(args, engine=recall_scope.recall_reader(self)))
             if name == "lcm_grep" and window_chars > 0:
                 result = _cap_lcm_grep_result(result, int(getattr(self._config, "grep_agent_result_chars", 0) or 0))
             return result
@@ -5182,7 +5180,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         return int(getattr(self._config, "grep_agent_window_chars", 0) or 0)
 
     def _database_path_source(self) -> str:
-        if self._config.database_path:
+        if self._config.database_path_for(self._hermes_home):
             return "config.database_path"
         if self._hermes_home:
             return "hermes_home"
@@ -5722,6 +5720,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
     def _is_replayed_context_scaffold_message(self, msg: Dict[str, Any]) -> bool:
         """Return true for active-context scaffolding that should not be re-ingested."""
+        if self._is_emitted_row(msg):
+            return True
         role = str(msg.get("role") or "")
         content = normalize_content_value(msg.get("content")) or ""
         if role == "system":
@@ -6264,6 +6264,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         n = len(messages)
         cursor = min(max(self._ingest_cursor, 0), n)
         known_uids = self._known_host_uids(messages)
+        by_id = self._decided_by_ids(messages, known_uids)
         scan_start = 0 if self._ingest_cursor_needs_reconcile else self._host_uid_scan_start(messages, cursor, known_uids)
         ignored_original_messages = [False] * n
         if self._compiled_ignore_message_patterns:
@@ -6280,9 +6281,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 self._current_compress_store_ids_by_message_id = previous_store_id_map
         externalize_messages = [False] * n
         prefer_existing_externalized = [False] * n
-        for idx in range(scan_start, n):
+        for idx in range(self._payloads_from(scan_start, n), n):
             externalize_messages[idx] = not ignored_original_messages[idx]
-        for idx in range(0, scan_start):
+        for idx in range(self._payloads_from(scan_start, n)):
             prefer_existing_externalized[idx] = not ignored_original_messages[idx]
         replay_messages = quarantine_suspicious_assistant_messages(
             messages,
@@ -6308,26 +6309,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         with self._replay_identity_memo_scope():
             reconcile_consumed_durable_tail = False
             reconciled_this_call = False
+            reconcile_messages = None
             if self._ingest_cursor_needs_reconcile:
-                reconcile_messages = [
-                    original_msg
-                    if (
-                        (
-                            str(original_msg.get("role") or "") == "tool"
-                            and _is_hermes_persisted_output_marker(
-                                normalize_content_value(original_msg.get("content")) or ""
-                            )
-                            and self._has_any_durable_persisted_output_payload_for_marker(original_msg)
-                        )
-                        or (
-                            self._compiled_ignore_message_patterns
-                            and ignored_original_messages[idx]
-                        )
-                    )
-                    else replay_msg
-                    for idx, (original_msg, replay_msg) in enumerate(zip(messages, replay_messages))
-                ]
-                self._ingest_cursor = self._reconcile_ingest_cursor_from_store(reconcile_messages)
+                reconcile_messages = self._rows_the_text_matcher_reads(
+                    messages, replay_messages, ignored_original_messages)
+                self._ingest_cursor = self._resume_cursor(messages, replay_messages, reconcile_messages, by_id)
                 self._ingest_cursor_needs_reconcile = False
                 reconciled_this_call = True
                 # Did the reconcile advance the cursor PAST durable (non-scaffold)
@@ -6371,8 +6357,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             replay_messages,
             cursor,
             reconciled_this_call=reconciled_this_call,
-            reconcile_consumed_durable_tail=reconcile_consumed_durable_tail,
+            reconcile_consumed_durable_tail=reconcile_consumed_durable_tail or by_id is not None,
         )
+        known_uids = self._known_after_binding(messages, reconcile_messages, text_start, known_uids, by_id)
         new_indexes = self._rows_to_store(
             messages, replay_messages, text_start, known_uids, ignored=ignored_original_messages,
             reconciled_this_call=reconciled_this_call,
@@ -7310,11 +7297,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         i += 1
 
                     if not matched_direct_result and insert_missing_tool_stubs:
-                        sanitized.append({
+                        sanitized.append(self._emit_row({
                             "role": "tool",
                             "content": "[Result from earlier conversation — see context summary above]",
                             "tool_call_id": expected_id,
-                        })
+                        }, "note"))
                         inserted_stub_results += 1
 
                 while i + 1 < len(messages) and messages[i + 1].get("role") == "tool":
@@ -7767,7 +7754,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                     "scope_bias": scope_bias,
                     "include": "all",
                 },
-                engine=self,
+                engine=recall_scope.recall_reader(self),
                 provider_override=provider_override,
             )
             payload = json.loads(raw)
@@ -7936,6 +7923,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
         # Node ids placed in the summary prefix — used to dedupe proactive-recall
         # injection against summaries already visible in the active context.
         active_summary_node_ids: set = set()
+        node_of_part: dict[str, int] = {}
         all_nodes = self._dag.get_session_nodes(self._session_id)
         if all_nodes:
             # Group by depth, take the most recent uncondensed at each level
@@ -7956,6 +7944,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                         f"{node.summary}\n"
                         f"[Expand for details: {node.expand_hint}]"
                     )
+                    node_of_part[summary_parts[-1]] = node.node_id
 
         if summary_parts:
             selected_parts = summary_parts
@@ -7976,7 +7965,9 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
                 # text surviving content flattening. ``_``-prefixed → stripped by the
                 # transport sanitizer / not copied by the allowlist-rebuild adapters,
                 # so it never reaches a provider request or perturbs the prompt cache.
-                result.append({"role": summary_role, "content": combined, "_lcm_summary": True})
+                nodes = [node_of_part[part] for part in selected_parts if part in node_of_part]
+                result.append(self._emit_row({"role": summary_role, "content": combined, "_lcm_summary": True},
+                                             "summary" if nodes else "objective", nodes))
 
         # Proactive memory injection (SPEC F, default-off). One bounded block is
         # placed adjacent to the summary prefix — a stable position below the
@@ -7987,7 +7978,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             tail_messages, summary_role, active_summary_node_ids
         )
         if proactive_msg is not None:
-            result.append(proactive_msg)
+            result.append(self._emit_row(proactive_msg, "note"))
 
         # Fresh tail
         result.extend(tail_selected)

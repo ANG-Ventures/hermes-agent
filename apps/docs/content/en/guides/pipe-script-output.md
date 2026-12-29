@@ -105,7 +105,7 @@ branch on them the same way they would on `curl` or `grep`.
 `hermes send` resolves the message body in this order:
 
 1. **Positional argument** — `hermes send --to telegram "hi"`
-2. **`--file PATH`** — `hermes send --to telegram --file msg.txt`
+2. **`--file PATH`** — `hermes send --to telegram --file msg.txt` (not together with a positional argument: that is a usage error)
 3. **Piped stdin** — `echo hi | hermes send --to telegram`
 
 When stdin is a TTY (no pipe), Hermes does **not** wait for input — you'll

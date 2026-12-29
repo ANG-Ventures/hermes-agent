@@ -1776,9 +1776,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         try:
             _, pin = store.lookup_chat_model_pin(self._ctx.source)
             agent = (self._ctx.agent_holder or [None])[0]
-            entry = store.entry_for(self._ctx.session_key) if hasattr(store, "entry_for") else None
             own, label = chat_pin_own_fallback(
-                agent, pin, getattr(entry, "model_override_identity", None))
+                agent, pin, store.get_chat_model_pin(self._ctx.session_key)[1])  # ty: ignore[missing-union-attribute]  # checked store
             notice = format_chat_pin_notice(model, provider, pin, reason=result.get("failure_reason"),
                                             own_fallback=own, fallback_label=label)
             # The pinned session's own fallback: once per episode, the 🔄 line
@@ -1849,10 +1848,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             # intended primary only, every turn (t_470c9456): any route with ``origin.fallback`` refuses
             # inside the resolver, before any agent, title call, notice or route change.
             _route_kw = {"refuse_fallback": True} if self._session_is_persistent() else {}
-            model, runtime_kwargs, origin = runner._resolve_session_agent_runtime(
+            from gateway.session_api_turn import api_base_route, prepare_api_runtime
+            model, runtime_kwargs, origin = api_base_route(lambda: runner._resolve_session_agent_runtime(
                 source=ctx.source, session_key=ctx.session_key, user_config=ctx.user_config,
-                with_origin=True, **_route_kw,
-            )
+                with_origin=True, **_route_kw))
             # Stashed turn-locally by _resolve_session_agent_runtime when the primary's credentials failed and
             # a fallback was resolved before any agent exists (#74349); one-shot per turn.
             from agent.primary_auth_fallback import (
@@ -1861,7 +1860,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             pending_primary_auth = take_pending_primary_auth_failure()
             resolved_model, resolved_route = model, route_snapshot(runtime_kwargs)
             resolved_runtime = runtime_kwargs
-            from gateway.session_api_turn import prepare_api_runtime
             model, runtime_kwargs = prepare_api_runtime(model, runtime_kwargs)
             if policy and policy.model and not pending_fallback_notice:
                 # The frozen route's model, unless resolution just fell back: the fallback entry's
@@ -1889,7 +1887,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             logger.warning("Model resolution failed for session %s: %s", ctx.session_key or "", type(exc).__name__)
             from agent.turn_failure_copy import stamp_failure
             from gateway.run import SessionRouteUnavailableError, _redact_gateway_user_facing_secrets
-            if isinstance(exc, SessionRouteUnavailableError):
+            if any(isinstance(e, SessionRouteUnavailableError) for e in (exc, exc.__cause__)):  # cause: an API request's
                 # A persisted session route whose credentials cannot be resolved fails CLOSED here: no
                 # provider request was made and the preference was preserved. Its text is written for
                 # the chat (no URLs/status codes) and names the repair (`/model reset`), so it is sent

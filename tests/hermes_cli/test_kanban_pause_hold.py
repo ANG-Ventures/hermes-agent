@@ -21,6 +21,7 @@ from hermes_cli import kanban_pause_hold as kph
 from hermes_cli import kanban_worker_pool as kwp
 
 MID = "20261017T153000Z-ci-box-3f9a2c1d"
+GONE_PID = 2 ** 22 + 4242   # the made-up worker: over every pid_max, so never a live process of the test host
 
 
 @pytest.fixture(autouse=True)
@@ -78,7 +79,7 @@ def _tick(conn, plan, *, dry_run=False):
 
     def spawn(task, workspace, *, board=None, placement=None):
         spawned.append((task.id, placement.name if placement else "studio"))
-        return 4242
+        return GONE_PID
 
     res = kbd.dispatch_once(conn, spawn_fn=spawn, max_spawn=64, spawn_limit=8, dry_run=dry_run,
                             spillover=plan, reconcile_orphans=False)
@@ -243,7 +244,7 @@ def test_cli_entry_never_publishes_status(home):
     status = home / "state" / "fleet-pause" / "hold-status.json"
     with kb.connect_closing() as conn:
         _cards(conn)
-        kw = dict(spawn_fn=lambda *a, **k: 4242, max_spawn=64, spawn_limit=8, spillover=None,
+        kw = dict(spawn_fn=lambda *a, **k: GONE_PID, max_spawn=64, spawn_limit=8, spillover=None,
                   reconcile_orphans=False)
         kbd.dispatch_once(conn, entry="cli", **kw)
         assert not status.exists()

@@ -43,6 +43,7 @@ from agent.conversation_compression_archive import MERGED_DURABLE_ROWS, RETIRED_
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
 from agent.interrupt_compat import request_hard_interrupt
 from agent.message_metadata import ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX, MESSAGE_UID, ORIGIN, copy_identity_fields, is_compaction_scaffolding, replay_metadata_fields
+from agent.notice_text import NoticeKind, notice_kind
 from agent.turn_context import compression_made_progress
 from agent.session_activity import ActivityProvenance, AwakeIdleMeter
 from hermes_cli.config import cfg_get
@@ -110,6 +111,10 @@ _TELEGRAM_NOISY_STATUS_RE = re.compile(
     rf"|{re.escape(COMPACTION_DONE_STATUS)}|{re.escape(COMPRESSION_REFUSED_WOULD_GROW_WARNING)}"
     r")",
     re.IGNORECASE | re.DOTALL)
+# A stamped line needs no wording match. COMPACTION_PROGRESS is in neither set: the below-threshold
+# maintenance line is shown, the routine ones are not, so the words still decide it.
+_SHOWN_NOTICE_KINDS = frozenset({NoticeKind.ROUTE_CHANGE, NoticeKind.COMPACTION})
+_HIDDEN_NOTICE_KINDS = frozenset({NoticeKind.RETRY, NoticeKind.AUXILIARY_FAILURE})
 
 _HYGIENE_COOLDOWN_LADDER_MULTIPLIERS = (1, 3, 9)
 # Ceiling on an escalated cooldown (cf. _RECONNECT_BACKOFF_CAP): base × ladder can reach 9h ≈ "compaction off".
@@ -731,12 +736,14 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
         return None
     if _gateway_surface_passes_raw_text(platform):
         return text
-    if hidden_outside_dm(chat_type, str(message or "")) or is_terminal_failure_status(message):
+    kind = notice_kind(message)
+    if (kind in _HIDDEN_NOTICE_KINDS or hidden_outside_dm(chat_type, str(message or ""))
+            or is_terminal_failure_status(message)):
         return None
 
     text = _redact_gateway_user_facing_secrets(text)
     # Opt-in `compression.progress_notices` lets ROUTINE (template-derived) progress through; other noise stays.
-    if _TELEGRAM_NOISY_STATUS_RE.search(text) and not (
+    if kind not in _SHOWN_NOTICE_KINDS and _TELEGRAM_NOISY_STATUS_RE.search(text) and not (
         _gateway_compression_progress_notices_enabled() and _COMPRESSION_PROGRESS_STATUS_RE.search(text)
     ):
         return None
@@ -3962,19 +3969,6 @@ def _footer_context_tokens(agent_result: dict) -> int:
         return value
     return agent_result.get("last_prompt_tokens", 0) or 0
 
-def _is_model_route_change_status(message: str) -> bool:
-    """Return whether ``message`` is a durable route/effort announcement.
-
-    The warning prefix is matched with an optional U+FE0F variation selector:
-    the emitter uses emoji presentation (``⚠️``) so the notice renders as the
-    warning emoji on chat surfaces, but a bare ``⚠`` must keep matching so an
-    older/plain-text producer is never silently dropped by this gate.
-    """
-    text = str(message or "").lstrip()
-    if text.startswith(("🔄 Model fallback", "🔄 Model recovery", "🔀 Model switched")):
-        return True
-    return text.startswith("⚠️ replying on ") or text.startswith("⚠ replying on ")
-
 def _executor_drain_timeout() -> float:
     """Return the bounded executor-drain timeout (seconds) for shutdown."""
     raw = os.getenv("HERMES_GATEWAY_EXECUTOR_DRAIN_TIMEOUT", "").strip()
@@ -4209,9 +4203,8 @@ class GatewayRunner(
         self._init_runtime_caches()
         self._init_session_db()
         self._init_registries_and_clocks()
-        # Rehydrate session-scoped /reasoning + /model overrides persisted on the SessionEntry so
-        # they survive a gateway restart (P3). Best-effort; provider config is loaded lazily
-        # per-resolve, so the model leg re-resolves credentials on demand.
+        # Rehydrate session-scoped /reasoning overrides persisted on the SessionEntry so they
+        # survive a gateway restart (P3). Best-effort.
         try:
             self._rehydrate_session_overrides()
         except Exception:
@@ -5313,7 +5306,6 @@ class GatewayRunner(
             try:
                 entry = self.session_store._entries.get(session_key)
                 prev_identity = getattr(entry, "last_served_identity", None) if entry else None
-                override_identity = getattr(entry, "model_override_identity", None) if entry else None
             finally:
                 if lock is not None:
                     lock.release()
@@ -5329,8 +5321,8 @@ class GatewayRunner(
             if prev_route == applied_route and announced_effort == new_effort:
                 return  # /reasoning already delivered this exact effort change.
             override_target = None
-            if isinstance(override_identity, dict):
-                override_target = (override_identity.get("provider"), override_identity.get("model"))
+            if chat_pin := self._pinned_model_choice(session_key):
+                override_target = (chat_pin.get("provider"), chat_pin.get("model"))
             from agent.agent_runtime_helpers import recovery_should_announce
             # ONE shared predicate with the inline restore site (Momus MB-1).
             if not recovery_should_announce(
@@ -7059,60 +7051,6 @@ class GatewayRunner(
             self._log_user_stop_lock_holders(session_key, _waited)
         return bool(marked)
 
-    @staticmethod
-    def _reresolve_model_override_credentials(identity: dict) -> Optional[dict]:
-        """Re-resolve a persisted model override's api_key + base_url from provider
-        config on boot (P3b/RC-3) — NEVER read from disk.
-
-        ``identity`` carries only {model, provider, api_mode}. Returns a full runtime
-        override dict (with re-resolved api_key/base_url) or None when the provider is
-        no longer configured or resolution yields no usable credential. Callers keep
-        the preference persisted and fail the turn closed rather than changing route.
-        """
-        model = (identity or {}).get("model")
-        provider = (identity or {}).get("provider")
-        if not model or not provider:
-            return None
-        try:
-            from hermes_cli.model_switch import switch_model
-            from hermes_cli.config_providers import get_compatible_custom_providers
-        except Exception:
-            return None
-        try:
-            cfg = _load_gateway_config() or {}
-        except Exception:
-            cfg = {}
-        user_provs = cfg.get("providers")
-        try:
-            custom_provs = get_compatible_custom_providers(cfg)
-        except Exception:
-            custom_provs = cfg.get("custom_providers")
-        try:
-            result = switch_model(
-                raw_input=model,
-                current_provider=provider,
-                current_model=model,
-                explicit_provider=provider,
-                user_providers=user_provs,
-                custom_providers=custom_provs,
-                # Credential re-resolution only: NO live /v1/models probe.
-                # This runs on the event loop (every /model persist and every
-                # lazy rehydrate); the probe is a sync urllib GET with a 5 s
-                # timeout that blocked Discord for 10 s on 2026-09-24.
-                probe_catalog=False,
-            )
-        except Exception:
-            return None
-        if result is None or not getattr(result, "api_key", None):
-            return None
-        return {
-            "model": getattr(result, "new_model", model),
-            "provider": getattr(result, "target_provider", provider),
-            "api_key": result.api_key,
-            "base_url": getattr(result, "base_url", None),
-            "api_mode": getattr(result, "api_mode", identity.get("api_mode")),
-        }
-
     def _set_session_model_override(
         self,
         session_key: str,
@@ -7121,44 +7059,54 @@ class GatewayRunner(
         require_persistence: bool = False,
         persist_only: bool = False,
     ) -> None:
-        """Single door for setting/clearing a session-scoped /model override (P3b/RC-2).
+        """Single door for setting/clearing a chat's /model choice (P3b/RC-2).
 
-        Sets or pops the in-memory dict AND writes/nulls the persisted identity on the
-        SessionEntry (config-backed-only per RC-4) AND saves. Manual /new and
-        /reset copy persisted identity directly; /model reset and automatic cleanup
-        use this user-action door.
+        Pins it (or clears the pin) in the chat pin store, its only durable copy; the next turn reads it
+        there. Memory holds the pick only until then (:meth:`_release_pinned_model_override`).
 
         ``persist_only``: the in-memory half already ran on the loop
         (:meth:`_apply_session_model_override_in_memory`, the reply-first /model path,
-        t_2ab07928); write only the durable half and leave the in-memory map alone, so a
-        later switch's in-memory value is never overwritten from a worker thread.
+        t_2ab07928); write only the durable half.
         """
         if not session_key:
             return
-        if override is None:
-            try:
-                store = getattr(self, "session_store", None)
-                if store is not None:
-                    store.clear_model_route_override(session_key)
-            except Exception:
-                if require_persistence:
-                    raise
-                logger.debug("model-route clear persist skipped", exc_info=True)
-        if not persist_only:
-            self._apply_session_model_override_in_memory(session_key, override)
+        pinned = False
         try:
             store = getattr(self, "session_store", None)
-            entry = store.entry_for(session_key) if store is not None else None
-            if entry is not None and override is not None:
-                entry.model_override_identity = (
-                    self._model_override_is_persistable(override)
-                )
-                entry._model_override_identity_invalid = False
-                store.persist()
+            pinned = store is not None and store.set_model_override(session_key, override) is True
         except Exception:
-            if persist_only and require_persistence:
+            if require_persistence:
                 raise
             logger.debug("model-override persist skipped (non-fatal)", exc_info=True)
+        if not persist_only:
+            self._apply_session_model_override_in_memory(session_key, override)
+        if pinned and override is not None:
+            self._release_pinned_model_override(session_key, override)
+
+    def _release_pinned_model_override(self, session_key: str, override: dict) -> None:
+        """Drop *override* from memory once it is pinned: each turn resolves the pin itself.
+
+        Kept when the pin alone does not rebuild this route: the store holds no endpoint and no key, so an
+        endpoint the config does not name, or a credential that no longer resolves, is known only to this process.
+        So is a wire or request setting the pick got from the live catalog, which a rebuild does not ask.
+        A turn still drops it as soon as the pin names something else."""
+        try:
+            rebuilt = self._reresolve_model_override_credentials(override)
+        except Exception:
+            logger.debug("A pinned model pick does not resolve; it stays in memory", exc_info=True)
+            rebuilt = None
+        if rebuilt is None or any(
+            str(rebuilt.get(k) or "").rstrip("/") != str(override.get(k) or "").rstrip("/") for k in ("provider", "base_url")
+        ) or any(
+            (rebuilt.get(k) or None) != (override[k] or None)
+            for k in ("api_mode", "request_overrides", "capabilities") if k in override
+        ):
+            return
+        if override.get("owns_credentials") and rebuilt.get("api_key") != override.get("api_key"):
+            return  # a direct alias's own key at its provider's URL: the pin rebuilds with the provider's key
+        state = self._peek_session_state(session_key)
+        if state is not None and state.conversation.model_override == override:
+            state.conversation.model_override = None
 
     def _apply_session_model_override_in_memory(
         self, session_key: str, override: Optional[dict]
@@ -7170,11 +7118,12 @@ class GatewayRunner(
         # predicate suppresses the manual /model re-target (or clear) transition
         # for exactly one turn, so the user's own switch never reads as a
         # system "recovery" (the #236 manual-dance carve-out). This door is the
-        # ONLY user-action path; rehydrate + MOA quick-swaps write the dict
-        # directly and correctly do NOT stamp.
+        # ONLY user-action path; MOA quick-swaps write the dict directly and
+        # correctly do NOT stamp.
         if not hasattr(self, "_override_target_just_changed"):
             self._override_target_just_changed = {}
         self._override_target_just_changed[session_key] = True
+        self._session_state(session_key).conversation.model_pick_count += 1
         if override is None:
             # NOTE(P3b/RC-2): the in-memory half of the single door (_set_session_model_override),
             # split out so the reply-first /model path can run it on the loop (t_2ab07928).
@@ -7354,20 +7303,13 @@ class GatewayRunner(
             return None
 
     def _rehydrate_session_overrides(self) -> None:
-        """Repopulate the in-memory /reasoning + /model override dicts from the
-        persisted SessionEntry fields on gateway boot (P3).
-
-        Reasoning overrides carry no secret and rehydrate directly. Model overrides
-        persist only their identity ({model, provider, api_mode}); their api_key and
-        base_url are re-resolved from provider config here (never read from disk),
-        and an entry whose provider is no longer configured is marked unavailable.
-        The turn resolver then fails closed before consulting the global provider.
+        """Repopulate the in-memory /reasoning overrides from the persisted SessionEntry
+        fields on gateway boot (P3). The /model choice needs none of this: each turn reads the
+        chat's pin.
         """
         store = getattr(self, "session_store", None)
         if store is None:
             return
-        if not hasattr(self, "_session_model_override_unavailable"):
-            self._session_model_override_unavailable = set()
         try:
             store._ensure_loaded()
         except Exception:
@@ -7380,26 +7322,9 @@ class GatewayRunner(
             key = getattr(entry, "session_key", None)
             if not key:
                 continue
-            # --- reasoning (P3a): no secret, direct rehydrate ---
             ro = getattr(entry, "reasoning_override", None)
             if isinstance(ro, dict) and ro:
                 self._session_reasoning_overrides[key] = dict(ro)
-            # --- model (P3b): re-resolve credentials, skip if unresolvable ---
-            mo = getattr(entry, "model_override_identity", None)
-            if isinstance(mo, dict) and mo.get("model") and mo.get("provider"):
-                try:
-                    resolved = self._reresolve_model_override_credentials(mo)
-                except Exception:
-                    resolved = None
-                if resolved is not None:
-                    self._session_model_overrides[key] = resolved
-                    self._session_model_override_unavailable.discard(key)
-                else:
-                    self._session_model_override_unavailable.add(key)
-                    logger.debug(
-                        "model override rehydrate skipped for %s (provider %r unresolvable)",
-                        key, mo.get("provider"),
-                    )
 
     async def _notify_restart_loop_suspended(self, session_key: str) -> None:
         """Best-effort page when the auto-resume replay breaker arms."""
@@ -8968,28 +8893,6 @@ class GatewayRunner(
             log_message="Session collision notice scheduling failed",
             log_level=logging.WARNING,
         )
-
-    def _model_override_is_persistable(self, override: dict) -> Optional[dict]:
-        """Return the persistable IDENTITY ({model, provider, api_mode}) for a model
-        override IFF it is provider-config-resolvable (P3b/RC-4/C7) — else None.
-
-        Config-resolvability is a faithful proxy for credential provenance here
-        because the gateway /model surface carries NO inline api_key/base_url (C7:
-        parse_model_flags accepts only --provider/--global/--session/--refresh). So an
-        override whose (provider, model) re-resolves cleanly can be safely
-        reconstructed on boot; one that can't (a provider removed from config, an
-        ad-hoc endpoint) is NOT persisted — persisting it would silently re-route to
-        the config endpoint on restart (the silent-drift class P3 exists to kill).
-        """
-        model = (override or {}).get("model")
-        provider = (override or {}).get("provider")
-        if not model or not provider:
-            return None
-        identity = {"model": model, "provider": provider, "api_mode": override.get("api_mode")}
-        # It is persistable iff we can re-resolve a credential for it right now.
-        if self._reresolve_model_override_credentials(identity) is None:
-            return None
-        return identity
 
     def _report_refused_restart_followup(self, source: Any, reason: str) -> None:
         """A replayed restart follow-up refused at intake is LOST, never silent.

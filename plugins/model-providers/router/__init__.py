@@ -193,7 +193,7 @@ def _fetch_catalog_items(*, api_key: str = "", base_url: str = "", timeout: floa
     """Fetch the raw ``/v1/models`` ``data`` array. None on any failure."""
     import urllib.request
 
-    from hermes_cli.urllib_security import open_credentialed_url
+    from agent.fork_ext import lane_door
 
     req = urllib.request.Request((base_url or _base_url()).rstrip("/") + "/models")
     key = api_key or _resolve_api_key()
@@ -202,7 +202,7 @@ def _fetch_catalog_items(*, api_key: str = "", base_url: str = "", timeout: floa
     req.add_header("Accept", "application/json")
     req.add_header("User-Agent", _profile_user_agent())  # Router's WAF rejects the default urllib UA
     try:
-        with open_credentialed_url(req, timeout=timeout) as resp:
+        with lane_door.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode())
     except Exception as exc:
         logger.debug("router: catalog fetch failed: %s", exc)

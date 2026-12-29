@@ -34,6 +34,7 @@ from agent.error_classifier import (
     _extract_status_code, is_read_phase_stall)
 from agent.sdk_transform_bypass import bypass_chat_sdk_request_transform
 from agent.errors import EmptyStreamError, ProviderStreamParseError
+from agent.notice_text import NoticeKind, NoticeText
 from agent.confab_notice import (
     CONFAB_NOTICE_DISPLAY_KIND,
     CONFAB_NOTICE_FIELD,
@@ -46,7 +47,8 @@ from agent.chat_completion_headers import _chat_completion_capturing_headers
 from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, StreamingWaitMonitor, StreamLifetimeExceeded
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
-from agent.relay_lanes import SEAT_PIN_RE as _PINNED_CLAUDE_PROVIDER_RE, is_relay_backed
+from agent.lane_facts import pool_capabilities
+from agent.relay_lanes import is_relay_backed
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
 from agent.wire_projection import project_tool_calls
@@ -79,6 +81,8 @@ from agent.fork_ext.relay_headers import (
     consume_first_request_headers,
     fork_lane_seat_ok,
     merge_pool_capability_headers,
+    messages_call_keeps_receipt,
+    names_its_seat,
     note_fork_first_response,
     note_main_turn_cache_split,
     note_main_turn_served_by,
@@ -147,10 +151,6 @@ _OPENROUTER_PROVIDER_SORT_VALUES = {"throughput", "latency", "price"}
 _PROVIDER_STREAM_ERROR_FINISH_REASONS = {"error", "error_finish"}
 _PROVIDER_STREAM_SSE_FIELDS = {"event", "data", "id", "retry"}
 _PROVIDER_STREAM_ERROR_TEXT_LIMIT = 4096
-
-# Relay-pool providers whose responses carry the x-pool-* attribution headers.
-_POOLED_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "claude-bpr"})
-
 
 _PINNED_PROVIDER_KEYS = {
     "gemini-bridge": "gemini",
@@ -391,8 +391,8 @@ def _route_identity(
     if present:
         # t_9cf2cc83: a credit relay's seat only in its own role's grammar on its own lane.
         if receipt_class == RECEIPT_CREDIT:
-            if credit_seat_ok(provider, served_by):
-                return served_by, "wire"
+            if served_by == "none" or credit_seat_ok(provider, served_by):   # "none": no attempt was made, no seat
+                return (None if served_by == "none" else served_by), "wire"
             if agent is not None:
                 _note_api_call_recording_failure(agent)
             logger.warning("invalid or wrong-role credit x-pool-served-by; recording NULL identity")
@@ -411,7 +411,7 @@ def _route_identity(
         logger.warning("invalid x-pool-served-by value; recording NULL identity")
         if receipt_class == RECEIPT_OPAQUE:
             return None, "wire"
-    if _PINNED_CLAUDE_PROVIDER_RE.fullmatch(provider):
+    if names_its_seat(provider):
         return provider, "pinned"
     if provider in _PINNED_PROVIDER_KEYS:
         return _PINNED_PROVIDER_KEYS[provider], "pinned"
@@ -741,7 +741,7 @@ def _record_successful_api_call(
     # drop or mis-gate this call's ledger row.
     _route = _serving_route(agent, dispatch)
     provider = _route["provider"].strip().lower()
-    if provider in _POOLED_PROVIDERS and not hasattr(response, "pool_headers"):
+    if "seat_attribution" in pool_capabilities(provider) and not hasattr(response, "pool_headers"):
         _note_api_call_recording_failure(agent)
         logger.warning(
             "pooled provider response lost pool_headers stamp; skipping "
@@ -1664,7 +1664,8 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
         # The callback is call-scoped: swapping one onto the shared agent races
         # interrupt-abandoned workers and can transpose two calls' headers.
         _prov = str(getattr(agent, "provider", "") or "").strip().lower()
-        if _prov in _POOLED_PROVIDERS or _prov == "claude-elr":   # elr: the fork seat (t_ffb9bf3e)
+        if ("seat_attribution" in pool_capabilities(_prov)
+                or messages_call_keeps_receipt(_prov, _serving_route(agent).get("base_url"))):
             message = agent._anthropic_messages_create(
                 api_kwargs, client=request_client, on_response=_capture_with_pool_headers,
             )
@@ -1692,7 +1693,7 @@ def _dispatch_nonstreaming_api_request(agent, api_kwargs: dict, *, make_client, 
         # MoA facade above and the suite's stand-in clients are unaffected.
         api_kwargs = bypass_chat_sdk_request_transform(api_kwargs, request_client)
         _commit_send()
-        if (str(getattr(agent, "provider", "") or "").strip().lower() in _POOLED_PROVIDERS
+        if ("seat_attribution" in pool_capabilities(getattr(agent, "provider", ""))
                 or _receipt_relay_lane(agent, request_client)):
             # _create_request_openai_client is the sole make_client supplied here;
             # it returns the OpenAI SDK client (or a test Mock, which never routes a
@@ -3337,7 +3338,7 @@ def _emit_fallback_announce(
         # held until the route settles (first byte / served call / turn end).
         _held = _fbc.held_banner(agent, _ckey, old_label)
         if _held is None:
-            _fbc.hold_banner(agent, msg=msg, key=_ckey, first_from=old_label,
+            _fbc.hold_banner(agent, msg=NoticeText(msg, NoticeKind.ROUTE_CHANGE), key=_ckey, first_from=old_label,
                              to_label=new_label, hops=1, label=_reason_label,
                              rider=msg.partition(" — ")[2])
         else:
@@ -3349,14 +3350,14 @@ def _emit_fallback_announce(
                      f"to {new_label} (from {_held['first_from']})")
             if _rider:
                 _cmsg += f" — {_rider}"
-            _fbc.hold_banner(agent, msg=_cmsg, key=_ckey, first_from=_held["first_from"],
+            _fbc.hold_banner(agent, msg=NoticeText(_cmsg, NoticeKind.ROUTE_CHANGE), key=_ckey, first_from=_held["first_from"],
                              to_label=new_label, hops=_hops, label=_held["label"],
                              rider=_rider)
         return
     _fbc.flush_banner(agent)   # keep chat order: a held hop posts before this line
     emit = getattr(agent, "_emit_status", None)
     if callable(emit):
-        emit(msg)
+        emit(NoticeText(msg, NoticeKind.ROUTE_CHANGE))
     else:
         # No status sink bound (throwaway/CLI-less agent) — the route DID change
         # but nobody can be told. Log at WARNING so a rebound/missing callback on
@@ -3451,18 +3452,17 @@ def format_chat_pin_notice(model, provider, pin, *, reason=None, own_fallback=Fa
     ``own_fallback``: the emitting session's primary IS the pinned route and it
     replied on its own failover route (t_40a9186f: that read "emitting session
     uses a different route"). ``fallback_label`` is the 🔄 line's head label."""
-    if not model or not pin or (
-        _model_matches_pin(model, pin) and provider == pin.get("provider")
-    ):
+    if not model or not pin or (_model_matches_pin(model, pin) and provider == pin.get("provider")):
         return None
     live = _format_model_route_label(provider, model)
     pinned = _format_model_route_label(pin.get("provider"), pin.get("model"))
     if own_fallback:
         if fallback_label:
-            return f"⚠️ replying on {live} (fallback: {fallback_label}) — pinned route {pinned}"
-        return f"⚠️ replying on {live} — on fallback from pinned {pinned}"
-    why = _fallback_reason_label(reason) if reason else None
-    return f"⚠️ replying on {live} — this chat is pinned to {pinned}; {why or 'emitting session uses a different route'}"
+            return NoticeText(f"⚠️ replying on {live} (fallback: {fallback_label}) — pinned route {pinned}",
+                              NoticeKind.ROUTE_CHANGE)
+        return NoticeText(f"⚠️ replying on {live} — on fallback from pinned {pinned}", NoticeKind.ROUTE_CHANGE)
+    why = (_fallback_reason_label(reason) if reason else None) or "emitting session uses a different route"
+    return NoticeText(f"⚠️ replying on {live} — this chat is pinned to {pinned}; {why}", NoticeKind.ROUTE_CHANGE)
 
 
 def _format_switch_announce(
@@ -3501,7 +3501,7 @@ def _format_switch_announce(
         msg += f" · effort {_old_eff or 'default'}→{_new_eff or 'default'}"
     if _window_differs:
         msg += f" · context window {old_lbl_ctx}→{new_lbl_ctx}"
-    return msg
+    return NoticeText(msg, NoticeKind.ROUTE_CHANGE)
 
 
 def rewrite_prompt_model_identity(agent, model: str, provider: str) -> None:
@@ -5616,7 +5616,7 @@ class _StreamingCall(StreamingWaitMonitor):
                     confab_notice_acc["value"] = _notice
             model_name, response_id, upstream_provider = self._chunk_identity(
                 _diag, chunk, model_name, response_id, upstream_provider)
-            _late_receipt = duet_receipt.from_chunk(chunk, self._attempt_duet_headers)
+            _late_receipt = duet_receipt.from_chunk(chunk, self._attempt_duet_headers, self._attempt_pool_headers)
             if _late_receipt:   # t_21b1116c: the head left before the answer's message and spend were known
                 self._attempt_duet_headers = _late_receipt
                 response_id = "chatcmpl-" + _late_receipt.get(duet_receipt.MESSAGE, "")   # its id when not streamed

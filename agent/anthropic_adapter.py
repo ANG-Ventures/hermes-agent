@@ -816,7 +816,7 @@ def _build_anthropic_client_with_bearer_hook(
     # auth header follows each mint, the OAuth identity below the first one: a key_cmd switching
     # between OAuth and a Console key mid-session needs a client rebuild.
     from agent.fork_ext.relay_headers import refuse_redirects, require_loopback_lane
-    lane = require_loopback_lane(base_url, provider, requested_provider)
+    lane = require_loopback_lane(base_url, provider, requested_provider, api_key=token_provider)
     kwargs["http_client"] = build_bearer_http_client(
         token_provider, timeout=kwargs["timeout"],
         sends_as_api_key=(lambda token: not _is_oauth_token(token)) if is_native_anthropic_host(base_url) else None,
@@ -872,7 +872,8 @@ def _new_sdk_client(sdk, kwargs: dict[str, Any], headers: dict[str, str], route:
     merged.update(_custom_provider_extra_headers(route or kwargs.get("base_url"), *identity, kwargs.get("api_key") or kwargs.get("auth_token")))
     if merged:
         kwargs["default_headers"] = merged
-    client = install_llm_response_hook(sdk.Anthropic(**kwargs))
+    from agent.fork_ext.lane_door import sdk_client
+    client = install_llm_response_hook(sdk_client(sdk.Anthropic, *identity, **kwargs))
     if "http_client" in kwargs:  # the caller's transport (Entra bearer, loopback lane) keeps its own redirect policy
         return client
     return _refuse_cross_origin_redirects(client)
@@ -928,7 +929,7 @@ def build_anthropic_client(
     :func:`anthropic_route_is_oauth` for the same route; with ``requested_provider`` it names the
     custom entry whose ``extra_headers`` the client sends."""
     from agent.fork_ext.relay_headers import refuse_redirects, require_loopback_lane
-    lane = require_loopback_lane(base_url, provider, requested_provider)
+    lane = require_loopback_lane(base_url, provider, requested_provider, api_key=api_key)
     sdk = _require_sdk("the Anthropic provider")
     # A kimi-oauth access token is a 15-minute JWT. Every rebuild site (agent init, /model
     # switch, fallback activation, credential rotation, auxiliary clients) funnels through
@@ -946,7 +947,7 @@ def build_anthropic_client(
     normalized_base_url, kwargs = _base_client_kwargs(base_url, timeout)
     if lane:  # direct: an environment proxy would receive the caller key and the prompt
         import httpx
-        kwargs["http_client"] = refuse_redirects(lane, sdk, httpx.Client(
+        kwargs["http_client"] = refuse_redirects(lane, sdk, httpx.Client(  # lane-door: ok -- pinned by refuse_redirects
             timeout=kwargs["timeout"], limits=sdk.DEFAULT_CONNECTION_LIMITS, trust_env=False))
     if "default_query" in kwargs:  # historical: this path also strips a stray trailing slash on Azure
         kwargs["base_url"] = normalized_base_url.rstrip("/")

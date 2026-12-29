@@ -20,6 +20,8 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_worker_route as kwr
 
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
+
 
 @pytest.fixture
 def home(tmp_path, monkeypatch):
@@ -27,7 +29,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     kb.init_db()
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     monkeypatch.delenv(kwr.CLAIMED_CARD_PIN_ENV, raising=False)
     kwr._card_pin_cache.clear()
     yield tmp_path

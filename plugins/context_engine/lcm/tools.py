@@ -60,6 +60,7 @@ from .reasoning import (
 from .presets import preset_status_payload
 from . import secret_mask as _lcm_secret_mask
 from agent.redact import redact_sensitive_json as _redact_sensitive_json
+from .recall_scope import may_read, readable_sessions
 from .rollup_periods import (
     CoverageNode,
     RecentPeriodWindow,
@@ -2208,7 +2209,7 @@ def _recent_conversation_scope_session_ids(engine: "LCMEngine") -> list[str]:
             state = None
         if state is not None:
             for sid in (state.current_session_id, state.last_finalized_session_id):
-                if sid and str(sid) not in ids:
+                if sid and str(sid) not in ids and may_read(engine, str(sid)):
                     ids.append(str(sid))
     return ids or [current]
 
@@ -4533,6 +4534,7 @@ def _lcm_recall_scan_bounds(engine: "LCMEngine") -> dict[str, Any]:
     arm to ``coverage='bounded'``, which the caller already discloses.
     """
     return {
+        "conversation_ids": readable_sessions(engine),
         "full_scan": True,
         "scan_max_rows": max(0, int(getattr(engine._config, "recall_scan_max_rows", 0))),
         "scan_budget_s": max(
@@ -4692,7 +4694,6 @@ def _lcm_recall_summary_arm(
             deadline=deadline,
             since=None,
             until=None,
-            conversation_ids=None,
             source=None,
             vector_store_cls=VectorStore,
             scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),
@@ -4765,7 +4766,6 @@ def _lcm_recall_chunk_arm(
             deadline=deadline,
             since=None,
             until=None,
-            conversation_ids=None,
             source=None,
             vector_store_cls=VectorStore,
             scan_rows=max(1, int(getattr(engine._config, "recall_scan_rows", 25_000))),

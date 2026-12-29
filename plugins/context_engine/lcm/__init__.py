@@ -174,10 +174,13 @@ def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
     if mode == "off" or not context_engine_enabled:
         return {"context": recall_policy}
     try:
+        from .recall_scope import recall_reader
+
         question = str(payload.get("user_message") or "").strip()
         if not question:
             return {"context": recall_policy}
         question_date = _hook_question_date(payload)
+        active_engine = recall_reader(active_engine)  # the refs below are read from its store, not only searched
 
         if mode == "requirements_v1":
             from .answer_contract import compile_answer_contract
@@ -308,6 +311,33 @@ def _pre_llm_context(active_engine, recall_policy: str, payload: dict) -> dict:
     if not augmentations:
         return {"context": recall_policy}
     return {"context": f"{recall_policy}\n\n" + "\n\n".join(augmentations)}
+
+
+def forget_sessions(session_ids, hermes_home: str) -> None:
+    """Remove deleted chats from this home's ``lcm.db``: their messages, and the summary nodes that hold only them.
+    Their files under ``lcm-large-outputs/`` go too.
+
+    The host calls it after a chat delete commits, also in a process that never built an engine (``hermes sessions
+    delete``), so it opens an engine of its own and closes it. ``register()`` is not run: it would replace the
+    process's per-turn ingest hook.
+    """
+    from .command import _delete_clean_candidates_atomically
+    from .config import LCMConfig
+    from .engine import LCMEngine
+    from .externalize import remove_externalized_payloads
+
+    config = LCMConfig.from_env()
+    counts = {"messages_deleted": 0, "nodes_deleted": 0}
+    # A profile can have payload files and no lcm.db: its rows went to the launch profile's LCM_DATABASE_PATH before.
+    if Path(config.database_path_for(hermes_home) or Path(hermes_home) / "lcm.db").exists():
+        engine = LCMEngine(config=config, hermes_home=hermes_home)
+        try:
+            counts = _delete_clean_candidates_atomically(engine, set(session_ids), keep_shared=True)
+        finally:
+            engine.shutdown()
+    files = remove_externalized_payloads(set(session_ids), config=config, hermes_home=hermes_home)
+    logger.info("LCM forgot %d deleted session(s): %d message(s), %d summary node(s), %d payload file(s)",
+                len(session_ids), counts["messages_deleted"], counts["nodes_deleted"], files)
 
 
 def register(ctx):

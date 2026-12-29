@@ -26,8 +26,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from agent.subagents.redaction import read_log_tail
 from tools import async_delegation_store as _store
-from tools.delegation_store.held import remember_record, report as report_held
+from tools.delegation_store.held import report as report_held
 from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_aside, spilled_results
 from tools.delegation_store.units import UnitsUnavailable
 from tools.delegation_unit_store import (
@@ -581,11 +582,7 @@ def _put(payloads: List[Dict[str, Any]], profile_home: Path) -> None:
 
 def _log_tail(task_id: str, limit: int = 2048) -> str:
     try:
-        path = _kb().worker_logs_dir(board=_board()) / f"{task_id}.log"
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, fh.tell() - limit))
-            return fh.read().decode("utf-8", "replace")
+        return read_log_tail(_kb().worker_logs_dir(board=_board()) / f"{task_id}.log", limit)
     except OSError:
         return ""
 
@@ -1020,7 +1017,7 @@ def _write_spilled(path: Path, spill: Path, spilled: dict[str, Any], boot_id: st
         # Locked: what it reads (a sidecar, too) decides whether the only other copy is deleted.
         with _store.locked_registry(home, write=False) as registry:
             why = refusal(registry, path, spilled)
-        if looked or why != "unknown_record" or not remember_record(path, spill, spilled):
+        if looked or why != "unknown_record" or _store.remember_record(path, spill, spilled) is None:
             break
         looked = True  # the JSON file lost the unit, the rows have it: once more
     if why is None:

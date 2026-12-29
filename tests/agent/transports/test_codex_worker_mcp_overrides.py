@@ -14,6 +14,8 @@ from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS
 from agent.transports import codex_app_server as cas
 from hermes_cli.codex_runtime_plugin_migration import migrate
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 class _RecordingPopen:
     commands: list[list[str]] = []
@@ -64,7 +66,7 @@ def _migrated_server_names(tmp_path) -> set[str]:
     return set(tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))["mcp_servers"])
 
 
-def test_worker_overrides_target_the_migrated_server(launch, tmp_path):
+def test_worker_overrides_target_the_migrated_server(launch, tmp_path, kanban_worker):
     """Producer/consumer contract: every ``-c mcp_servers.<name>.env.*`` override the worker
     launcher emits names an entry the migration actually writes to config.toml."""
     overrides = launch({

@@ -33,7 +33,7 @@ from typing import Any
 
 from agent import redact_digests
 from agent.safe_worker_policy import _current_policy
-from agent.secret_served import _AFTER, _BEFORE, _BOUNDED_UNDER
+from agent.secret_served import _AFTER, _BEFORE, _BOUNDED_UNDER, guard_off
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +82,7 @@ _LOCAL = threading.local()                    # busy: this thread is loading, a 
 def home_file_values(home: str) -> HomeValues:
     """The values to mask for the home key *home*; looks at the files at most once a second. Never raises."""
     root = _ROOTS.get(home) or _ROOTS.setdefault(home, _fleet_root(home))
-    if os.path.exists(root / "state" / "secret-guard-off"):  # not Path.exists: it can raise before Python 3.14
+    if guard_off(root):
         return _NONE
     if time.monotonic() >= _DUE.get(home, 0.0) and not getattr(_LOCAL, "busy", False):
         _refresh(home, str(root))

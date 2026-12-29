@@ -41,6 +41,12 @@ def _records_setup(p: argparse.ArgumentParser) -> None:
     setup_parser(p)
 
 
+def _comment_archive_setup(p: argparse.ArgumentParser) -> None:
+    from hermes_cli.kanban_comment_archive import setup_parser
+
+    setup_parser(p)
+
+
 def _add_arguments(p: argparse.ArgumentParser, args) -> None:
     for flags, kw in args:
         if flags == "__group__":
@@ -1036,6 +1042,9 @@ _SPECS = [
              help="Compare-and-swap: unblock only if the card is still blocked by this latest 'blocked' event id"),
         _arg("--expect-last-comment", type=int, metavar="COMMENT_ID",
              help="Compare-and-swap: unblock only if this is still the card's latest comment id (0 = none)"),
+        _arg("--start-beside", type=int, metavar="RUN_ID",
+             help="Answer the block that asks about this run, which its host cannot prove dead: the card's next run "
+                  "starts without that proof. Refused when the card is not blocked with that question"),
         _TASK_IDS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
     _cmd("workspace", children=("workspace_action", _WORKSPACE_SPECS),
@@ -1247,6 +1256,9 @@ _SPECS = [
     ], help="Operator-only: release ONE text the secret redactor refuses by mistake, for its exact current bytes (an edit "
             "voids it). A text holding a value a secret store knows is refused. Needs KANBAN_OPERATOR_TOKEN"),
     _cmd("records", setup=_records_setup, help="Typed card records: link a PR to its card (config records.<name>)"),
+    _cmd("comment-archive", setup=_comment_archive_setup,
+         help="Linear backend: move the comments of old closed cards that Linear does not hold to kanban-archive.db, or "
+              "restore them"),
     _cmd("session-closeout", [
         _arg("session_ids", nargs="+", metavar="SESSION_ID",
              help="Session id(s) whose cards (tasks.session_id) are closed out; pass every id of the chat lineage"),

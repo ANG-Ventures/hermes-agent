@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from agent.subagents.live_log import settle_unfinished
-from agent.subagents.redaction import redact_child_result, unwrap_parent_copies
+from agent.subagents.redaction import redact_child_result, stored_error, unwrap_parent_copies
 from agent.subagents.runner_output import (
     _MISSING,
     _envelope_safe,
@@ -33,6 +33,9 @@ from agent.subagents.runner_output import (
 from hermes_constants import get_hermes_home
 from tools.delegation_store import spill, units
 from tools.delegation_store.caller_stack import capture_caller_stack
+from tools.delegation_store.choose import (
+    _TERMINAL_STATES, SET_ASIDE, TERMINAL_RETENTION_SECONDS, _terminal_pending, append_lifecycle_event, choose, rescue,
+)
 from tools.delegation_store.records import SCHEMA_VERSION, RegistryError, has_usable_structure
 from tools.delegation_store.sidecars import PLACEMENT_KEYS
 from tools.delegation_unit_store import import_pending
@@ -43,39 +46,10 @@ logger = logging.getLogger(__name__)
 MAX_REDISPATCH_ATTEMPTS = 2
 MAX_COMPLETION_REPLAY_AGE_SECONDS = 48 * 3600.0
 MAX_REGISTRY_RECORDS = 256
-TERMINAL_RETENTION_SECONDS = 7 * 24 * 60 * 60
 ABSOLUTE_RETENTION_SECONDS = 30 * 24 * 60 * 60
 # An admitted wake unconfirmed this long is lost, not pending: same horizon as completion replay.
 ADMITTED_MAX_AGE_SECONDS = MAX_COMPLETION_REPLAY_AGE_SECONDS
 ACTIVE_STALE_SECONDS = 30 * 24 * 60 * 60
-# Lifecycle breadcrumb trail cap per record (oldest entries dropped first).
-MAX_LIFECYCLE_EVENTS = 50
-
-
-def append_lifecycle_event(
-    record: dict[str, Any],
-    event: str,
-    detail: str = "",
-    *,
-    now: float | None = None,
-) -> None:
-    """Append a breadcrumb to the record's additive ``lifecycle`` trail.
-
-    Purely observational (Phase-0 cancel forensics): older readers ignore the
-    key, and records written before the upgrade simply have no trail.
-    """
-    try:
-        trail = record.setdefault("lifecycle", [])
-        if not isinstance(trail, list):  # defensive against hand-edited state
-            return
-        entry: dict[str, Any] = {"event": str(event), "ts": now if now is not None else time.time()}
-        if detail:
-            entry["detail"] = str(detail)[:240]
-        trail.append(entry)
-        if len(trail) > MAX_LIFECYCLE_EVENTS:
-            del trail[: len(trail) - MAX_LIFECYCLE_EVENTS]
-    except Exception:  # pragma: no cover - forensics must never break a write
-        pass
 
 
 def _stamp_cancel_attribution(
@@ -99,7 +73,7 @@ def _stamp_cancel_attribution(
         if isinstance(record.get("cancel_attribution"), dict):
             return
         attribution: dict[str, Any] = {
-            "reason": str(reason or "unspecified"),
+            "reason": stored_error(str(reason or "unspecified")),
             "caller": str(caller or "unknown"),
             "via": str(via),
             "cancelled_at": now,
@@ -401,14 +375,6 @@ def write_for_tests(registry: dict[str, Any], profile_home: Path | None = None) 
         current.update(copy.deepcopy(registry))
 
 
-def _terminal_pending(record: dict[str, Any]) -> bool:
-    return any(
-        event.get("state") in {"pending", "admitted"}
-        for event in record.get("outbox", [])
-        if isinstance(event, dict)
-    )
-
-
 def admitted_past_ceiling(event: dict[str, Any], now: float) -> bool:
     """An ``admitted`` row older than the replay horizon will never be confirmed or re-injected:
     its profile is no longer served or its transcript store is gone (t_506536db)."""
@@ -461,9 +427,6 @@ def _expire_admitted_unserved(registry: dict[str, Any], path: Path, now: float) 
                 )
 
 
-_TERMINAL_STATES = frozenset({"done", "failed", "cancelled"})
-#: A unit an imported JSON file had lost for so long that it may have finished (``_choose``): not run again, takes a result.
-SET_ASIDE = "set_aside"
 def is_compacted_payload(payload: Any) -> bool:
     """The envelope's body was dropped at delivery, by code from before D3-20; only identity + ``payload_sha256`` remain."""
     return isinstance(payload, dict) and isinstance(payload.get("payload_sha256"), str)
@@ -515,31 +478,12 @@ def _prune(registry: dict[str, Any], now: float, path: Path, *, limit: int | Non
         records.pop(delegation_id, None)
 
 
-def _choose(row: dict[str, Any], in_file: Any) -> dict[str, Any] | None:
-    """The record to go on with when the JSON file, an older copy or one started anew, is not newer than the rows.
-
-    The row's, unless only the file's copy has the unit's end. A unit the file lacks comes back unless it was settled;
-    one unchanged for the retention time may have finished since, and comes back as ``SET_ASIDE``."""
-    state, pending = row.get("state"), _terminal_pending(row)
-    if isinstance(in_file, dict):
-        ended = state not in _TERMINAL_STATES and in_file.get("state") in _TERMINAL_STATES
-        return in_file if ended and _generation(in_file) >= _generation(row) else row
-    if state in _TERMINAL_STATES:
-        return row if pending else None
-    unchanged = time.time() - float(row.get("updated_at") or row.get("created_at") or 0.0)
-    if state == SET_ASIDE or unchanged < TERMINAL_RETENTION_SECONDS:
-        return row
-    row = {**copy.deepcopy(row), "state": SET_ASIDE}
-    append_lifecycle_event(row, SET_ASIDE, f"was={state} unchanged_days={unchanged / 86400:.1f}")
-    row["integrity"] = _record_checksum(row)
-    return row
+_ROW_RULES = units.Rules(_parse_registry, _validate, choose, rescue, _record_checksum, ABSOLUTE_RETENTION_SECONDS)
 
 
-def _generation(record: dict[str, Any]) -> float:
-    return (record.get("attempt") or {}).get("generation") or 0
-
-
-_ROW_RULES = units.Rules(_parse_registry, _validate, _choose, _record_checksum, ABSOLUTE_RETENTION_SECONDS)
+def remember_record(path: Path, spill_file: Path, spilled: dict[str, Any]) -> bool | None:
+    """``spill.remember_record`` for the registry at ``path``."""
+    return spill.remember_record(path, spill_file, spilled, _ROW_RULES)
 
 
 def _attempt_id(delegation_id: str, generation: int) -> str:
@@ -1039,8 +983,9 @@ def append_terminal(
 
     kept = {"delegation_id": delegation_id, "attempt_id": attempt_id, "status": _envelope_safe(status),
             "result": redacted_archive if redacted_archive is not None else output}
-    payload = spill.write_or_spill(write, spill.spill_path(path, attempt_id), kept,
-                                   lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
+    file = spill.spill_path(path, attempt_id)
+    payload = spill.write_or_spill(write, file, kept, lock_timeout=LOCK_TIMEOUT_SECONDS, budget=budget,
+                                   on_refusal=lambda: remember_record(path, file, kept),
                                    hand_to_drain_of=path if hand_to_drain and redacted_archive is not None else None)
     if payload is not None:
         settle_unfinished(delegation_id, payload["status"], payload.get("error"), path.parent.parent,
@@ -1097,7 +1042,7 @@ def _append_terminal_once(
             # Same guarded value the envelope carries. Both copies are
             # mandatory and whole-record checksummed, so an unencodable error
             # here aborts the terminal write and loses the completed job.
-            "error": payload.get("error"),
+            "error": stored_error(payload.get("error")),
         }
         # canonical_terminal requires terminal.result to be a dict; storing a
         # JSON-native non-dict (["ok"], "done", 3) makes it reject the record
@@ -1473,7 +1418,7 @@ def _fail_recovery_record(
 ) -> None:
     record["state"] = "failed"
     record["updated_at"] = now
-    record["terminal"] = {"status": "error", "error": _envelope_safe(error),
+    record["terminal"] = {"status": "error", "error": _envelope_safe(stored_error(error)),
                           "completed_at": now}
     settle_unfinished(str(record.get("delegation_id")), "error", error, home)
     # A checksum-valid record can carry a truthy NON-DICT route; `or {}` only

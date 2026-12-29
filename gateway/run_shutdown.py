@@ -31,13 +31,11 @@ from gateway.restart import (
     resolve_max_actionable_teardown_reserve_s, resolve_stop_drain_deadline_s,
 )
 from gateway.run_common import _UNSET
-from gateway.run_runtime import interrupt_side_agents, managed_turn_count, stop_managed_turns
+from gateway.run_runtime import interrupt_side_agents, managed_turn_count, note_drain_stops, stop_managed_turns
 from gateway.session_runtime_workers import uncounted_runtime_work_units, wedged_managed_turn_count
 from gateway.run_shutdown_agent_cleanup import GatewayAgentCleanupMixin, halfway_to
 from gateway.run_shutdown_home_notice import (
-    HOME_NOTICE_MUTED,
-    GatewayHomeShutdownNoticeMixin,
-    settle_home_online_notice_debt,
+    HOME_NOTICE_MUTED, GatewayHomeShutdownNoticeMixin, home_told_goodbye, settle_home_online_notice_debt,
 )
 from gateway.run_shutdown_session_end import GatewaySessionEndMixin
 from gateway.run_shutdown_tool_sweep import GatewayToolSweepMixin
@@ -1183,7 +1181,7 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         notified: set[tuple[str, str, Optional[str]]] = set()
         from gateway.response_filters import lifecycle_notice_muted
         from gateway.warning_notifications import effective_user_config, present_notification
-        delivered: set[tuple[str, str, Optional[str]]] = set()  # the subset that really got the notice
+        delivered: set[tuple[str, str, Optional[str]]] = set()  # _told_chat_key of each chat that got the notice
         # Record the loop before sending active-chat notices: a running task in a home chat must not
         # bypass the same restart-loop cap that applies to the home broadcast (#60438).
         home_skip_reason = self._home_shutdown_broadcast_skip_reason()
@@ -1244,7 +1242,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
                         "active chat", platform_str, metadata=metadata
                     ):
                         notified.add(dedup_key)
-                        delivered.add(dedup_key)
+                        delivered.add(self._told_chat_key(platform_str, chat_id, thread_id,
+                                                          bot_profile=getattr(adapter, "_owner_profile", None)))
                 async with scope:
                     # Page-channel policy belongs to this profile too. An in-chat /restart
                     # answer remains exempt; latch suppression so the home notice cannot re-target it.
@@ -1929,12 +1928,12 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             with _log_suppressed(logging.DEBUG, "Stuck-turn snapshot failed: %s"):
                 ctx.stuck_strikes.update(await self.async_session_store.turn_strikes(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                     crash_turn_max_age(), keys=list(ctx.interrupted_keys)))
-        # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions
-        # still escalate via .restart_failure_counts). CURRENT _running_agents, not the drain snapshot.
-        # interrupted=True: a self-initiated restart becomes restart_consumed_interrupted (auto-surfaces
-        # on boot) instead of restart_consumed (silent).
+        # Mark resume_pending BEFORE interrupting so the next message auto-resumes (stuck sessions still escalate via
+        # .restart_failure_counts). CURRENT _running_agents, not the drain snapshot. interrupted=True: a self-initiated
+        # restart becomes restart_consumed_interrupted (auto-surfaces on boot), not restart_consumed (silent).
         await GatewayRunner._mark_running_sessions_resume_pending(self, "mark_resume_pending", interrupted=True)
         reason = GatewayRunner._shutdown_interrupt_reason(self)
+        note_drain_stops(self)  # after the marks' awaits: a turn that ended meanwhile was not cut
         self._interrupt_running_agents(reason)
         interrupt_grace_timeout = GatewayRunner._post_interrupt_grace_timeout(self)
         loop = asyncio.get_running_loop()
@@ -2217,8 +2216,8 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
             from gateway.restart_notice import write_planned_restart_marker
             with _log_suppressed(logging.DEBUG, "Failed to write planned restart notification marker: %s"):
                 write_planned_restart_marker(
-                    via_service=bool(self._restart_via_service),
-                    detached=bool(self._restart_detached),
+                    via_service=bool(self._restart_via_service), detached=bool(self._restart_detached),
+                    home_told=home_told_goodbye(self), quiet_homes=self._homes_kept_quiet,
                 )
         settle_home_online_notice_debt(self)
         if self._restart_requested and self._restart_via_service:

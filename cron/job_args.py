@@ -7,6 +7,7 @@ import urllib.parse
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Union
 
+from cron.inbox import is_inbox_token
 from cron.jobs import effective_job_state
 
 import hermes_time
@@ -311,6 +312,27 @@ def _resolve_cron_context_deliver(deliver: Optional[str]) -> Optional[str]:
     return ",".join(dict.fromkeys(resolved)) or None
 
 
+def _update_deliver_overrides(a: dict[str, Any], updates: dict[str, Any]) -> Optional[str]:
+    """``failure_deliver`` / ``fallback_alert_deliver`` of an update; an error string or None.
+
+    '' clears the override; non-empty values share deliver's validation AND its cron-context origin
+    resolution (a job created from inside a cron run must never store literal 'origin')."""
+    for field in ("failure_deliver", "fallback_alert_deliver"):
+        if a[field] is None:
+            continue
+        value = _normalize_deliver_param(a[field])
+        if value:
+            error = _validate_bot_chat_deliver(value)
+            if error:
+                return error
+            if field == "fallback_alert_deliver" and any(is_inbox_token(p) for p in value.split(",")):
+                return ("fallback_alert_deliver cannot be 'inbox': the Inbox files the run itself, not an "
+                        "alert about it. Use 'local', 'origin', 'bot-chat' or a platform target.")
+            value = _resolve_cron_context_deliver(value)
+        updates[field] = value
+    return None
+
+
 def _endpoint_for(base_url: str, configured: str) -> Optional[str]:
     """The URL a job's *base_url* is sent to when it may carry *configured*'s stored key, else None.
 
@@ -547,7 +569,8 @@ def _validate_context_from_refs(refs: list[Any]) -> Optional[str]:
 # Optional fields echoed by _format_job only when truthy (order = JSON key order).
 _FORMAT_JOB_OPTIONAL_KEYS = (
     "script", "reasoning_effort", "monitor_script", "monitor_url",
-    "monitor_state", "no_agent", "enabled_toolsets", "workdir", "interpreter", "timezone")
+    "monitor_state", "no_agent", "enabled_toolsets", "workdir", "interpreter", "timezone",
+    "fallback_alert_deliver")
 
 
 def _format_job(job: dict[str, Any]) -> dict[str, Any]:

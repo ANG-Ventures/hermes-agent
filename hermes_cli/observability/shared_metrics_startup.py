@@ -16,6 +16,8 @@ import threading
 import time
 from typing import Any
 
+from agent import execution
+
 from . import shared_metrics_contract as contract
 from .shared_metrics_contract import _bucket, _non_negative_number
 
@@ -132,7 +134,7 @@ def cli_prompt_ready_handler():
 def record_cli_one_shot_ready() -> None:
     """A ``-q`` run is ready to dispatch its query. Kanban workers are dispatched processes, not a
     user waiting on a prompt, so they stay out of the CLI startup distribution."""
-    if not os.environ.get("HERMES_KANBAN_TASK"):
+    if not execution.current().task_id:
         record_process_ready("cli")
 
 

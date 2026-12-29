@@ -8,7 +8,7 @@ import sqlite3
 import sys
 import time
 from typing import Any, MutableMapping, Optional
-from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY
+from session_rules.fork_markers import OVERSIZED_USER_PROMPT, STEER_ORIGIN_HEADER, UNANSWERED_VOICE_NOTE_KEY, steer_origin_names
 from session_rules.checkpoints import newest_checkpoint_carrier as _newest_checkpoint_carrier, without_checkpoints
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turns import (
@@ -36,6 +36,7 @@ from persistence.sqlite.conversation._store.uid_projection import UidGroups, res
 from persistence.sqlite.conversation._store.uid_carry import (
     _carry_uid_timestamps, _new_occurrence_slot, recover_legacy_carry_uids, legacy_display_copies,
     link_legacy_display_copies, snapshot_display_links)
+from persistence.sqlite.conversation._store.packed_read import PACKED_ROWS, _list_display_rows, packed_batch
 from persistence.sqlite.conversation._store.replayed_user import ReplayUserIndex
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS, _readable_columns
 from persistence.sqlite.conversation._store.identity import (
@@ -45,7 +46,7 @@ from persistence.sqlite.conversation._store.identity import (
 from persistence.sqlite.conversation._store.messages_sql import (
     ACTIVE_CLONES_SQL, ACTIVE_USER_ROW_BY_UID_SQL, DISPLAY_VISIBLE_SQL, _ACTIVE_IDS_SQL, _ARCHIVE_ACTIVE_SQL, _BUMP_GENERATION_SQL, _DELETE_COMPRESSION_LOCK_SQL,
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
-    _DISPLAY_FOLD_COLUMNS, _DISPLAY_FOLD_ROWS, _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _RECONCILE_KEY_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
+    _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _PRESCAN_COLUMNS, _RECONCILE_KEY_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TIMESTAMP_EPS, _TURN_LEASE_ROW_SQL,
     _coerce_timestamp, _lineage_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
     _stamp_compaction_summary_timestamps, _tool_calls_count, _tool_calls_len, logger,
@@ -1166,19 +1167,6 @@ def set_user_message_content(holder: StoreHolder, session_id: str, row_id: int, 
         row_id, display_metadata_patch)
 
 
-def deactivate_message(holder: StoreHolder, session_id: str, row_id: int) -> int:
-    """Deactivate ONE known row (id-addressed, idempotent; returns the affected row count). Used by
-    the queued-prompt drain: the row written at accept time sits ahead of the in-flight turn's
-    assistant reply, and the drain re-appends an identical row at the transcript end — leaving the
-    early row active would put two user rows before that reply and the alternation repair would
-    glue the two turns into one. The durable row is preserved (inactive), never deleted."""
-    if not session_id or isinstance(row_id, bool) or not isinstance(row_id, int) or row_id <= 0:
-        return 0
-    return holder._write_rowcount(
-        "UPDATE messages SET active = 0 WHERE id = ? AND session_id = ?",
-        (row_id, session_id))
-
-
 def resolve_active_row_id(holder: StoreHolder, session_id: str, row_id: int) -> Optional[int]:
     """The active row that still carries *row_id*'s message: *row_id* itself while active, else the one
     row an in-place compaction re-sequenced it into (``_clone_message_rows`` copies role, content and
@@ -1201,7 +1189,7 @@ def deactivate_messages_by_display_kind(holder: StoreHolder, session_id: str, di
     The durable counterpart to the in-memory strip a self-replacing pivot performs: the in-memory path
     drops the prior entry so N pivots leave one, but a durable append has no such step, so every switch
     left another active row and all of them replayed on resume. Rows are preserved (inactive), never
-    deleted — the same contract as :meth:`deactivate_message`, keyed by class instead of by id.
+    deleted. Unlike ``deactivate_message`` this leaves the session's counters as they are.
     """
     if not session_id or not display_kind:
         return 0
@@ -1375,21 +1363,30 @@ def _prescan_display_identities(holder: StoreHolder, session_id: str) -> dict[in
     Left out, so the transaction reads them whole: rows without a stored value, steer rows (keyed on
     ``api_content``, which the trigger does not watch) and rows that restate another message.
     Best-effort: a failed read returns what it has and the transaction recomputes the rest."""
+    def identities(rows) -> dict[int, tuple[bytes, bytes]]:
+        return {row["id"]: (stored, _display_identity(_display_dedupe_key(holder, row))) for row in rows
+                if (stored := row["display_identity"]) is not None and row["display_kind"] != STEER_DISPLAY_KIND
+                and not row["_compressed_summary"] and not _restated_uids(row)}
+
     found: dict[int, tuple[bytes, bytes]] = {}
     last_id = 0
+    select = f"SELECT {', '.join(_PRESCAN_COLUMNS)} FROM messages"
+    batch_sql = (f"{select} INDEXED BY idx_messages_session_id WHERE session_id = ? AND id > ? "
+                 f"AND (active = 1 OR compacted = 1) ORDER BY id LIMIT {PACKED_ROWS}")
     try:
         while True:
-            rows = holder._read_all(
-                f"SELECT {_RECONCILE_KEY_COLUMNS}, display_identity, message_uid, absorbed_message_uids, "
-                "_compressed_summary FROM messages INDEXED BY idx_messages_session_id "
-                "WHERE session_id = ? AND id > ? AND (active = 1 OR compacted = 1) ORDER BY id LIMIT 1000",
-                (session_id, last_id))
+            after = last_id
+            rows = holder._read_retrying_ioerr(
+                lambda conn: packed_batch(conn, _PRESCAN_COLUMNS, batch_sql, (session_id, after)))
             if not rows:
                 return found
-            for row in rows:
-                if (stored := row["display_identity"]) is not None and row["display_kind"] != STEER_DISPLAY_KIND \
-                        and not row["_compressed_summary"] and not _restated_uids(row):
-                    found[row["id"]] = (stored, _display_identity(_display_dedupe_key(holder, row)))
+            batch = identities(rows)
+            # A hash that matches the stored one proves the packed text exact; any other row is read again, plain.
+            drifted = [row_id for row_id, (stored, identity) in batch.items() if stored != identity]
+            found.update((row_id, batch[row_id]) for row_id in batch.keys() - set(drifted))
+            for chunk in _id_chunks(drifted):
+                found.update(identities(holder._read_all(
+                    f"{select} WHERE id IN ({_placeholders(chunk)})", tuple(chunk))))
             last_id = rows[-1]["id"]
     except sqlite3.Error as exc:
         logger.debug("display-identity prescan for %s stopped early: %s", session_id, exc)
@@ -1410,20 +1407,6 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str,
     updates = _fold_display_orders(
         listing, _key_display_rows(holder, conn, listing, prescan or {}), _multiple_live_uids(conn, session_id))
     _write_display_columns(conn, updates)
-
-
-def _list_display_rows(conn, session_id: str, after: int = 0) -> list[Any]:
-    """The rows above id *after* a re-fold reads (visible rows and removed steers), by id, without bodies."""
-    listing: list[Any] = []
-    while True:
-        batch = conn.execute(
-            f"SELECT {_DISPLAY_FOLD_COLUMNS} FROM messages INDEXED BY idx_messages_session_id "
-            f"WHERE session_id = ? AND id > ? AND {_DISPLAY_FOLD_ROWS} ORDER BY id LIMIT 1000",
-            (session_id, after)).fetchall()
-        if not batch:
-            return listing
-        listing.extend(batch)
-        after = batch[-1]["id"]
 
 
 def _key_display_rows(holder: StoreHolder, conn, listing: list[Any],
@@ -2249,17 +2232,17 @@ def has_steered_platform_message_id(holder: StoreHolder, session_id: str, platfo
     Restart redelivery (Discord backfill, Telegram redelivery) must count that as present, or it
     replays an already-answered message as a new turn (2026-10-18 #hypercube double answer).
     A steer row whose content holds the turn's prompt (#132165) keeps the envelope in ``api_content``.
-    ``instr`` is an exact substring match (no LIKE wildcards); the header is ``json.dumps`` output,
-    so the id is a quoted string or a bare int.
+    ``instr`` only narrows the rows: a steer can quote another message's id, so the parsed origin JSON decides.
     """
     mid = str(platform_message_id)
     quoted, bare = f'"message_id": "{mid}"', f'"message_id": {mid},'
-    return holder._read_one(
-        "SELECT 1 FROM messages WHERE session_id = ?1 AND role = 'user' AND ("
+    rows = holder._read_all(
+        "SELECT content, CASE WHEN display_kind = ?5 THEN api_content END FROM messages WHERE session_id = ?1 AND role = 'user' AND ("
         "(instr(content, ?2) > 0 AND (instr(content, ?3) > 0 OR instr(content, ?4) > 0)) OR "
         "(display_kind = ?5 AND instr(api_content, ?2) > 0 "
-        "AND (instr(api_content, ?3) > 0 OR instr(api_content, ?4) > 0))) LIMIT 1",
-        (session_id, STEER_ORIGIN_HEADER, quoted, bare, STEER_DISPLAY_KIND)) is not None
+        "AND (instr(api_content, ?3) > 0 OR instr(api_content, ?4) > 0)))",
+        (session_id, STEER_ORIGIN_HEADER, quoted, bare, STEER_DISPLAY_KIND))
+    return any(steer_origin_names(text, mid) for row in rows for text in row)
 
 
 def _is_explicit_fork_child_row(holder: ReadHolder, session: dict[str, Any], *, include_reset: bool = False) -> bool:

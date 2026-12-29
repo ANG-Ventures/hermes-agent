@@ -532,7 +532,7 @@ For bot-token platforms (Telegram, Discord, Slack, Signal, SMS, WhatsApp-CloudAP
 | Option | Description |
 |--------|-------------|
 | `-t`, `--to <TARGET>` | Delivery target. Formats: `platform` (uses home channel), `platform:chat_id`, `platform:chat_id:thread_id`, or `platform:#channel-name`. Examples: `telegram`, `telegram:-1001234567890`, `discord:#ops`, `slack:C0123ABCD`, `signal:+15551234567`. |
-| `-f`, `--file <PATH>` | Read the message body from `PATH` (text files only — logs, reports, markdown). Pass `-` to force reading from stdin. To send an image or other binary file, use `MEDIA:<path>` (see below). |
+| `-f`, `--file <PATH>` | Read the message body from `PATH` (text files only — logs, reports, markdown). It replaces the `message` argument; giving both is a usage error. Pass `-` to force reading from stdin. To send an image or other binary file, use `MEDIA:<path>` (see below). |
 | `-s`, `--subject <LINE>` | Prepend a subject/header line before the message body. |
 | `--mention <PHONE_OR_JID>` | WhatsApp only: add a native participant mention. Repeat for several people; bare phone numbers are normalized to JIDs. Put each matching `@<number>` near the start of the message text, e.g. `hermes send --to whatsapp:GROUP@g.us --mention 15551234567 "@15551234567 hello"`. |
 | `-l`, `--list [platform]` | List configured targets across all platforms (or only the given platform). |
@@ -549,7 +549,10 @@ If neither a positional `message` argument nor `--file` is provided, `hermes sen
 hermes send --to telegram "MEDIA:~/.hermes/cache/scratch/screenshot.png"
 hermes send --to telegram "Build chart for today MEDIA:~/.hermes/cache/scratch/chart.png"   # with caption
 hermes send --to discord:#ops "MEDIA:~/.hermes/cache/scratch/report.pdf"
+hermes send --to telegram "MEDIA:./chart.png"                             # relative to the current directory
 ```
+
+If an attachment cannot be sent (the file is missing or not allowed, the path is a URL, or the platform's sends are text only, like SMS and email), the command sends nothing, names the file on stderr and exits `1`. If the platform refuses the upload after the text went out, it also exits `1`. A line that begins with `MEDIA:` always asks for a file: the rest of the line is the path, or a path and a caption when the file exists. In the middle of a sentence, `MEDIA:` asks for a file when the text after it has a slash or a known file extension. Put a path with spaces in quotes: `MEDIA:"my report.pdf"`. To write about a `MEDIA:` tag without sending a file, put the tag in backticks with a relative path; an absolute path to an existing file is attached even there.
 
 By default, image files are sent as photos (platforms like Telegram recompress these). Add `[[as_document]]` to the message to deliver them as uncompressed file attachments instead:
 
@@ -806,12 +809,13 @@ platforms the gateway would start, and scheduled jobs. No key values are printed
 ## `hermes cron`
 
 ```bash
-hermes cron <list|create|edit|pause|resume|run|cancel|remove|status|runs|incidents|notepad|doctor|tick>
+hermes cron <list|view|create|edit|pause|resume|run|cancel|remove|status|runs|incidents|notepad|doctor|runtime-export|tick|runner>
 ```
 
 | Subcommand | Description |
 |------------|-------------|
 | `list` | Show scheduled jobs. |
+| `view --json` | Print every job with its run state and open occurrences as JSON, for scripts. Read-only. `--job ID` prints only that job; an unknown ID gives an empty list. Exit 3 with nothing on stdout means the store could not be read. |
 | `create` / `add` | Create a scheduled job from a prompt, optionally attaching one or more skills via repeated `--skill`. Supports a per-job reasoning pin via `--reasoning-effort <none\|minimal\|low\|medium\|high\|xhigh\|max\|ultra>`. |
 | `edit` | Update a job's schedule, prompt, name, delivery, repeat count, or attached skills. Supports `--clear-skills`, `--add-skill`, and `--remove-skill`, plus `--reasoning-effort` (empty string clears the pin). |
 | `pause` | Pause a job without deleting it. |
@@ -824,7 +828,9 @@ hermes cron <list|create|edit|pause|resume|run|cancel|remove|status|runs|inciden
 | `incidents [list\|ack <id>\|close-removed]` | List or acknowledge durable cron failure incidents. `--state` filters by lifecycle state. `close-removed` lists the open incidents of jobs that no longer exist; `--apply` marks them resolved. |
 | `notepad <job_id> [list\|get\|set\|delete] [key] [value]` | Read or write a job's durable notepad: key/value notes that persist across runs and are shown to the job's later runs (for example a cursor or last-seen ID). Do not store secrets there. |
 | `doctor` | Read-only fleet health check: failed runs, failed deliveries, overdue/missing `next_run_at`, missing scripts or workdirs. Exits non-zero when issues are found. |
+| `runtime-export --to-json` | Fold `cron/runtime_state.db` back into `jobs.json`. `--retire` also removes the database and refuses while it holds rows without a definition; add `--drop-orphans` to discard those rows. Run it with `--retire` before setting `HERMES_CRON_RUNTIME_STATE=json`. |
 | `tick` | Run due jobs once and exit. |
+| `runner [rearm\|install\|uninstall\|lint]` | Run the cron script runner (plain-script jobs outside the gateway). `rearm` clears a watchdog trip so the runner ticks again; `install` / `uninstall` manage the `ai.hermes.cron-script-runner` LaunchAgent (`install --dry-run` prints the plist and writes nothing); `lint` compares its environment with the gateway plist. |
 
 The cron **trigger** is pluggable via the `cron.provider` config key. Empty
 (the default) uses the built-in in-process ticker. Set it to `chronos` (the
@@ -885,6 +891,7 @@ Multi-agent, multi-project collaboration board. Each install can host many board
 | `specify <id>` / `specify --all` | Flesh out a triage-column task into a concrete spec (title + body with goal, approach, acceptance criteria) via the auxiliary LLM, then promote it to `todo`. Flags: `--tenant` (scope `--all` to one tenant), `--author`, `--json`. Configure the model under `auxiliary.triage_specifier` in `config.yaml`. |
 | `decompose <id>` / `decompose --all` | Fan a triage-column task out into a graph of child tasks routed to specialist agents by description. Falls back to specify-style single-task promotion when the LLM decides the task doesn't benefit from fan-out. Same flags as `specify`. Configure the decomposer model under `auxiliary.kanban_decomposer` in `config.yaml`; `kanban.orchestrator_profile` only controls who owns the root/orchestration task after fan-out. Also runs automatically every dispatcher tick when `kanban.auto_decompose: true` (the default). See [Auto vs Manual orchestration](../user-guide/features/kanban.md#auto-vs-manual-orchestration). |
 | `gc` | Garbage-collect archived-task workspaces, old events, and old worker logs. |
+| `comment-archive run\|restore\|whole` | For a board under the Linear recovery checkpoint: `run --closed-before EPOCH` moves the comments of cards closed at least 14 days ago that Linear does not hold to `kanban-archive.db`. `show` still prints them, and a card that is reopened gets them back first. `restore <card>` or `restore --all` writes them back exactly. `whole COPY --archive PATH` writes them into a copy of the board made by another backup tool, so the copy needs no archive. |
 | `repair` | Check `kanban.db` integrity. Only index damage is repaired: Hermes backs up the database and rebuilds the indexes. Other corruption is reported and left alone (exit code 1). `--json` for scripts. |
 | `edit <id>` | Edit task fields, or recovery fields on an already-completed task. |
 | `set-model <id>` | Set or clear a task's model/provider override (takes effect on the next dispatch). |
@@ -1368,6 +1375,26 @@ hermes cloud transfer --agent my-cloud --only default=laptop --only work --yes
 hermes cloud undo --agent my-cloud --transfer <the id the transfer printed>
 hermes cloud transfer --replace --new my-agent --yes
 ```
+
+## `hermes lcm`
+
+```bash
+hermes lcm bind-stored [--session ID | --all] [--apply]
+```
+
+Available when `context.engine` is `lcm`. Gives messages that `lcm.db` stored before the host's message ids their id, so
+a resume finds them by id instead of by text. A resume does this by itself, except for a session with more than 20,000
+rows since its last compaction and for one with a message the host merged from several; this command searches those.
+
+It prints one line per session with counts, never text: `rows` stored, `bound` (given an id, or that would be),
+`unproven` (stored by their text, but more than one row fits or none does) and `new` (live messages the store does not
+have). An unproven message is never guessed at.
+
+| Option | Description |
+|--------|-------------|
+| `--session ID` | Only this session, also if a resume would search it. |
+| `--all` | Also the sessions whose next resume would search them. |
+| `--apply` | Write the ids. Without it the store is opened read-only. Back up `lcm.db` first. |
 
 ## `hermes logs`
 
@@ -2004,7 +2031,7 @@ Subcommands:
 | `recover --source <db> --output <new-db>` | Offline, non-destructive recovery of a damaged `state.db` into a separate clean database; the active database is never replaced. `--inspect-only` reports table readability without creating an output. `--allow-partial` salvages what it can across damaged row ranges and records every skipped range in the JSON report (it cannot be combined with `--inspect-only`); last-resort page-level salvage when table schemas are unreadable requires a `sqlite3` 3.55.0+ shell built with `sqlite_dbpage` on `PATH`. See [Session storage recovery](../user-guide/session-storage-recovery.md). |
 | `set-journal-mode <wal\|delete>` | Convert `state.db` (or another store with `--db`) between WAL and DELETE journal modes offline; every Hermes process must be stopped. |
 | `import-unit [<attempt>]` | Import the transcripts of a background unit that ran with `delegation.unit_store: own` and that the gateway left in `delegation-units/`. Run it once the cause named in `delegation-units/<attempt>.left` is gone, or, after a switch back to `unit_store: home`, for each store that is still there: the gateway then leaves them alone and only logs how many there are. It refuses while nothing proves that the unit's process has ended, and always when the unit ran as another user, so also under `sudo`; `--force` goes on anyway, and what a running unit writes afterwards can be lost. `--set-aside` gives up on the import and keeps the files under a name that nothing reads: that is the way out when the session store holds another session of the same id, or when another process does not let go of the file. It first shows, for each session, how many rows the session store and the unit's store have and what stays out, then asks (`--yes` does not ask). Without an attempt, or with `--list`, it lists the stores that are not imported and the results that were dropped because they had waited more than 48 hours for the import. |
-| `prepare` / `heat <id>` / `fold <id>` / `fold --all [--offline]` / `release <id> [--accept-loss]` | By-hand commands for a session's own SQLite file; each needs `persistence.provider: sqlite-sessions` and prints one line per session (id, rows, seconds, result). `prepare` makes `sessions/` and its 256 directories once and adds three empty pieces to `state.db`. `heat` moves a session out of `state.db` into `sessions/<2 hex>/<id>.db`. `fold` checks it back in (`--all`: every session that has a file; `--offline`: for a home whose processes are stopped, refused while another process holds `state.db`). A fold that finds its file damaged says so on its line: the file is moved to `sessions/.trash` and kept, and `state.db` holds the session again (exit status 1). `release` is for a session whose file is gone or holds 0 bytes: it prints what `state.db` holds and what is lost, and gives the session back to `state.db` only with `--accept-loss`. No turn uses a session file yet, and until step 2c (card t_b3219f37) `fold` is NOT safe on a session whose `state.db` rows were written after the heat: a new message there makes the fold refuse and leaves the session in its file, and an edit, a rewind, a cleared transcript or usage written there is put back to what the file holds. Heat only a session no process is writing, and fold it before one writes it again. Undo for a home: `fold --all`, then set the provider back to `sqlite`. See [Session storage](../developer-guide/session-storage.md). |
+| `prepare` / `heat <id>` / `fold <id>` / `fold --all [--offline]` / `release <id> [--discard-file] [--accept-loss]` | By-hand commands for a session's own SQLite file; each prints one line per session (id, rows, seconds, result). `prepare` and `heat` need `persistence.provider: sqlite-sessions`; `fold` and `release`, the ways back to `state.db`, run under any provider. `prepare` makes `sessions/` and its 256 directories once and adds its empty pieces to `state.db`. `heat` moves a session out of `state.db` into `sessions/<2 hex>/<id>.db`; when a file is already there that holds messages `state.db` has no record of (a `state.db` restored from before an earlier heat), it records that file as the session's again (`adopted`) instead of replacing it, and `fold` then brings its messages home. `fold` checks it back in, 500 message rows a transaction at most (`--all`: every session that has a file, going on past one that fails; `--offline`: for a home whose processes are stopped, refused while another process holds `state.db`); a file another connection is writing is reported `busy`. A fold that finds its file damaged says so on its line: the file is moved to `sessions/.trash` and kept, and `state.db` holds the session again (exit status 1). `release` is for a session whose file is gone or holds 0 bytes: it prints what `state.db` holds and what is lost, and gives the session back to `state.db` only with `--accept-loss`. With `--discard-file` it also releases a session whose file is there, the way out when `fold` refuses: it prints what each side holds, and the file is kept in `sessions/.trash` as `*.released`. The same goes for a file `state.db` has no record of that `heat` refuses to adopt. No turn uses a session file yet: from the heat to the fold `state.db` refuses every write to the session's messages, usage and turn counters, so a turn on a heated session fails at its first write. Heat only a session no process is writing. Deleting a session moves its file to `sessions/.trash`, where the first automatic maintenance pass that runs 24 hours or more later deletes it (none runs with `sessions.auto_prune: false`); `prune` leaves a session that is in its file out, and `repair-profiles` refuses to move one until it is folded. Undo for a home, and before any rollback to a release without session files: `fold --all` first, then set the provider back to `sqlite` ([the steps](../developer-guide/session-storage.md#switching-session-files-off)). With the provider already set back and a session still in its file, `delete` and `prune` refuse and print the fold to run. `hermes backup --quick` copies the session files with `state.db`. See [Session storage](../developer-guide/session-storage.md). |
 | `clean-markers` | Permanently clear stale tool-call marker content left in sessions from older versions. A timestamped `state.db` backup is taken first (`--no-backup` skips it); `--dry-run` reports the affected row count. |
 | `retitle-skills` | Regenerate titles for sessions opened with a `/skill`, using what the user actually typed; lists changes unless `--apply` is passed. |
 

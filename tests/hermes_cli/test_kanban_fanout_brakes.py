@@ -26,6 +26,8 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
@@ -216,12 +218,12 @@ def _write_ledger(home: Path, profile: str, rows) -> Path:
     conn = sqlite3.connect(db)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS turns "
-        "(ts_start INTEGER, cost_usd REAL, user_text TEXT, model TEXT, platform TEXT)"
+        "(ts_start INTEGER, cost_usd REAL, user_text TEXT, model TEXT, platform TEXT, chat_id TEXT)"
     )
     conn.executemany(
-        "INSERT INTO turns (ts_start, cost_usd, user_text, model, platform) "
-        "VALUES (?, ?, ?, ?, ?)",
-        [(ts, cost, text, "m", "cli") for (ts, cost, text) in rows],
+        "INSERT INTO turns (ts_start, cost_usd, user_text, chat_id, model, platform) "
+        "VALUES (?, ?, ?, ?, 'm', 'cli')",
+        [(*row, None)[:4] for row in rows],  # (ts, cost, user_text[, chat_id])
     )
     conn.commit()
     conn.close()
@@ -255,6 +257,33 @@ def test_board_spend_sums_only_in_window_cards_of_this_board(kanban_home):
         kb.kanban_db_path(), window_hours=24, home=kanban_home,
     )
     assert spend == pytest.approx(6.5)
+
+
+def test_board_spend_finds_the_card_by_chat_id_and_reads_text_only_without_one(kanban_home):
+    """A pool-host run's row, sent home without text, still names its card in ``chat_id``."""
+    from hermes_cli import kanban_budget
+
+    now = int(time.time())
+    with kb.connect_closing() as conn:
+        mine = kb.create_task(conn, title="a", assignee="argus")
+    _write_ledger(
+        kanban_home,
+        "daedalus-opus",
+        [
+            (now - 60, 3.0, None, mine),
+            (now - 60, 2.0, "", mine),
+            # A later turn of the same run: its text is not the kickoff.
+            (now - 60, 1.0, "Review the conversation above", mine),
+            # No chat id: the kickoff text still names the card.
+            (now - 60, 0.5, f"work kanban task {mine}", ""),
+            # chat_id wins: a chat that quotes the kickoff is not that card's run.
+            (now - 60, 50.0, f"work kanban task {mine}", "1480525090331561984"),
+            (now - 60, 70.0, f"work kanban task {mine}", "t_ffffffff"),
+        ],
+    )
+    assert kanban_budget.board_spend_usd(
+        kb.kanban_db_path(), window_hours=24, home=kanban_home,
+    ) == pytest.approx(6.5)
 
 
 def test_board_spend_tolerates_missing_and_broken_ledgers(kanban_home):
@@ -655,7 +684,7 @@ def _r16_worker(monkeypatch, worker_tid, *, default_assignee=""):
     monkeypatch.setattr(kwp, "_load_config", lambda: {"kanban": {
         "worker_created_status": "triage", "default_assignee": default_assignee,
     }})
-    monkeypatch.setenv(kwp.WORKER_ENV_MARKER, worker_tid)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", worker_tid)
     return kwp
 
 
@@ -775,7 +804,7 @@ def test_r16_bypass_born_card_children_park_again(kanban_home, monkeypatch):
                           parents_kind="derived-from")
         conn.execute("UPDATE tasks SET status='running' WHERE id=?", (child,))
         conn.commit()
-        monkeypatch.setenv(kwp.WORKER_ENV_MARKER, child)  # gen1's worker runs
+        monkeypatch.setenv("HERMES_KANBAN_TASK", child)  # gen1's worker runs
         grand = _r16_mint(conn, kwp, title="gen2", parents=(child,))
         assert kb.get_task(conn, grand).status == "triage"
         # ...unless Apollo/Ace records a ruling on gen1.
@@ -805,7 +834,7 @@ def test_r16_operator_creates_untouched(kanban_home, monkeypatch):
     """No worker marker: 'apollo' assignee + running parent behave as before."""
     from hermes_cli import kanban_worker_policy as kwp
 
-    monkeypatch.delenv(kwp.WORKER_ENV_MARKER, raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     conn = kb.connect()
     try:
         parent = _r16_parent(conn)

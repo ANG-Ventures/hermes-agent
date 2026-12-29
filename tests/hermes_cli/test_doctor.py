@@ -232,7 +232,7 @@ class TestDoctorToolAvailabilityOverrides:
         assert available == ["kanban"]
         assert unavailable == []
 
-    def test_leaves_kanban_unavailable_when_worker_env_is_set(self, monkeypatch):
+    def test_leaves_kanban_unavailable_when_worker_env_is_set(self, monkeypatch, execution_from_env):
         monkeypatch.setenv("HERMES_KANBAN_TASK", "probe")
         kanban_entry = {"name": "kanban", "env_vars": [], "tools": ["kanban_show"]}
 

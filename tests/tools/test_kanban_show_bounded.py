@@ -15,7 +15,7 @@ REVIEW = ("REVIEW-START changes requested: the head 7bab7b62 still writes the to
 
 
 @pytest.fixture
-def long_card(monkeypatch, tmp_path):
+def long_card(monkeypatch, tmp_path, kanban_worker):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

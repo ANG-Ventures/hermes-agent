@@ -23,8 +23,10 @@ from gateway.outbound.send import _resolve_platform_config
 from gateway.profile_routing import parse_profile_routes
 from gateway.relay import holder_switch
 from gateway.relay.holder_switch import Holder, connects_elsewhere, discord_holder, send_only
-from gateway.relay.ws_transport import _ws_dial_url
+from gateway.relay.ws_transport import WebSocketRelayTransport, _ws_dial_url
+from gateway.session_ingress_context import claim_when_linked
 from hermes_cli import config_backend
+from persistence.core.errors import AuthorityRefusal
 
 URL = "http://127.0.0.1:18840"
 HOLDER = {"url": URL, "bot_id": "999", "gateway_id": "aegis"}
@@ -52,6 +54,27 @@ def test_holder_turns_the_native_connection_off_and_the_relay_on(load):
     assert relay.relay_url() == URL
     assert relay.relay_platform_identities() == [("discord", "999")]
     assert relay.relay_connection_auth()[0] == "aegis"
+
+
+@pytest.mark.asyncio
+async def test_with_connection_local_a_refused_claim_makes_no_call_of_the_holders(load, monkeypatch):
+    """No relay, so no relay link to wait for: a claim that is refused is refused at once, with no second claim, no
+    wait and no read of the store, and no pager is started."""
+    config = load({"connection": "local", "holder": HOLDER})
+    assert discord_holder() is None and Platform.RELAY not in config.get_connected_platforms()
+    claims = []
+
+    async def refused(*args):
+        claims.append(args)
+        raise AuthorityRefusal("permission_denied")
+
+    async def called(*args, **_kwargs):
+        raise AssertionError(f"called: {args}")
+    monkeypatch.setattr(WebSocketRelayTransport, "wait_platform_ready", called)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", called)
+    with pytest.raises(AuthorityRefusal, match="permission_denied"):   # its only attribute: any other read raises
+        await claim_when_linked(SimpleNamespace(_claim_next=refused), "ref", "live")
+    assert claims == [("ref", "live")]
 
 
 @pytest.mark.parametrize("discord, secret", [
@@ -376,6 +399,31 @@ def test_a_read_that_failed_is_tried_again_and_one_that_stays_broken_ever_less_o
     assert runner.config.yaml_unreadable
     assert _ticks(runner, monkeypatch, 10) == 4
     assert _said(caplog, "config.yaml cannot be read") == ["WARNING"]
+
+
+@pytest.mark.parametrize("text", ["", "# nothing set yet\n"])
+def test_an_empty_config_counts_as_read_and_is_not_read_again(load, monkeypatch, tmp_path, text):
+    """An empty config.yaml is a read that worked and named no holder. Taken for one that failed, the watcher
+    would read it again on the 1st, 2nd, 4th ... tick for as long as the gateway runs."""
+    (tmp_path / "config.yaml").write_text(text)
+    holder_switch._answers.clear()
+    config = load_gateway_config()
+    assert config.discord_holder == (None, True)
+    runner, _retired, _started = _runner(monkeypatch, config)
+    assert _ticks(runner, monkeypatch, 10) == 0
+
+
+def test_a_config_no_load_built_names_no_holder_and_is_not_one_a_failed_read_left(monkeypatch):
+    """A config made in code or from ``gateway --config <file>`` was read from no home: it says nothing of a
+    holder, its Discord connects as its token says, and the watcher does not take it for a failed read."""
+    from gateway.config import GatewayConfig, PlatformConfig
+    from gateway.config_env import _apply_env_overrides
+
+    config = GatewayConfig(platforms={Platform.DISCORD: PlatformConfig(enabled=True, token="test-token")})
+    _apply_env_overrides(config)
+    assert (config.discord_holder, _connections(config)) == (None, (True, False))
+    runner = SimpleNamespace(config=config)
+    assert not run_platform_reconcile.GatewayPlatformReconcileMixin._primary_config_was_not_read(runner)
 
 
 def test_a_config_that_stays_broken_is_read_again_every_quarter_of_an_hour(load, monkeypatch, tmp_path):

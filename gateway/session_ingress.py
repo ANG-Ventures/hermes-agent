@@ -371,6 +371,8 @@ async def _execute_claimed(authority, ref, row):
     native = row['admission_id'] in authority.native_waiters
     authority.native_waiters.discard(row['admission_id'])
     if 'native_text_v1' in row['payload']:
+        from gateway.session_ingress_context import relay_link_ready
+        await relay_link_ready(authority.runner, row['payload']['native_text_v1'].get('provenance'))
         event = restore_native(row['payload'], authority.runner)
     else:
         from gateway.session_ingress_media import restore_attachments

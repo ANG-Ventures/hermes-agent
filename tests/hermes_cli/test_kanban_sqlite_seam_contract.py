@@ -378,7 +378,10 @@ def _check_no_sql_drift(tmp_path: Path, monkeypatch) -> None:
 
 
 _IMPORT_PROBE = r"""
-import argparse, contextlib, io, json, sys
+import argparse, codecs, contextlib, io, json, sys
+# Opening a board reads the host's mount table (sqlite_support._mountinfo_fstype), which decodes a mount path holding
+# a space or backslash with this codec. Any process may mount one between the two probes, so load it in both.
+codecs.lookup("unicode_escape")
 from hermes_cli import kanban as kc
 wrap = argparse.ArgumentParser(prog="hermes", add_help=False)
 parser = kc.build_parser(wrap.add_subparsers(dest="_top"))
@@ -423,7 +426,7 @@ def _check_verb_path(tmp_path: Path) -> None:
     for probe in (unset, named):
         assert SETTING_MODULE not in probe["modules"]
         assert "hermes_cli.kanban_db" in probe["modules"]
-    assert unset["modules"] == named["modules"]
+    assert sorted(set(unset["modules"]) ^ set(named["modules"])) == []  # names the modules only one probe loaded
     norm = lambda s: re.sub(r"\b(t_[0-9a-f]{8}|1[0-9]{9}(\.[0-9]+)?)\b", "<v>", s)  # noqa: E731
     assert [[rc, norm(o)] for rc, o in unset["outs"]] == [[rc, norm(o)] for rc, o in named["outs"]]
 

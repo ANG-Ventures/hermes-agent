@@ -34,6 +34,7 @@ import subprocess
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from hermes_cli import kanban_db
 from hermes_cli import kanban_open_pr as _opr
 from hermes_cli import kanban_pr_gate as _prg
 
@@ -122,13 +123,14 @@ def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
     """Every card whose session_id is in ``sids`` on every board, with comments, runs and
     the latest block reason. Returns (cards, unreadable board slugs)."""
     cards, bad = [], []
+    clause, params = kanban_db.home_filter(sids)
     for slug, path in board_dbs(root):
         try:
             conn = _ro(path)
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
-                f"SELECT * FROM tasks WHERE session_id IN ({_ph(len(sids))}) ORDER BY created_at, id",
-                sids).fetchall()
+                f"SELECT * FROM tasks WHERE {clause} ORDER BY created_at, id",
+                params).fetchall()
             if not rows:
                 conn.close()
                 continue
@@ -176,12 +178,13 @@ def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
 def header_counts(root: Path, sids: list[str]) -> tuple[dict, int, dict]:
     """ONE count(*) + GROUP BY status query per board, independent of :func:`load_cards`."""
     by, total, per = collections.Counter(), 0, {}
+    clause, params = kanban_db.home_filter(sids)
     for slug, path in board_dbs(root):
         try:
             with _ro(path) as conn:
                 rows = conn.execute(
                     "SELECT coalesce(status,'NULL'), count(*), sum(count(*)) OVER () FROM tasks "
-                    f"WHERE session_id IN ({_ph(len(sids))}) GROUP BY status", sids).fetchall()
+                    f"WHERE {clause} GROUP BY status", params).fetchall()
         except sqlite3.Error:
             continue
         if rows:

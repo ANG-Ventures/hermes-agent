@@ -4,12 +4,12 @@
 Extracted from ``run_agent.py``; every method resolves through ``AIAgent``'s MRO unchanged.
 """
 import logging
-import os
 import threading
 import time
 from contextlib import suppress
 from typing import Optional
 
+from agent import execution
 from agent.session_activity import ActivityProvenance
 
 # Same logger name as the origin module so log records / caplog filters are unchanged.
@@ -85,7 +85,7 @@ class ActivityTrackingMixin:
             self._turn_liveness_abort_claim = None
         if not persist:
             return
-        if os.environ.get("HERMES_KANBAN_TASK"):
+        if execution.current().task_id:
             # Never let the bridge break the loop; this guard covers import-time failures.
             with suppress(Exception):
                 from tools.kanban_tools import (

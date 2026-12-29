@@ -8,10 +8,14 @@ import re
 import secrets
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from agent.duet_receipt import PROVIDER as DUET_PROVIDER   # one spelling of the claude-duet lane (t_71ff9a79)
 from agent.duet_receipt import note_shim
+from agent.lane_facts import WITHOUT_A_TABLE, ever_pools, lane_of, pool_words, pools
+from agent.relay_lanes import SEAT_PIN_RE, _LANE_RE
+from hermes_constants import hermes_home_key
 
 
 # t_7a8dead1: CLIProxyAPI answers a model call with ``X-Cpa-Trace-Id: <UTC time>-<login index>-<request id>``;
@@ -131,48 +135,95 @@ def _pool_lane_src(agent, aux_task=None) -> str:
     return f"platform={platform};delegate_depth={dd};aux_task={task}"
 
 
-# The api-proxy pool, canonical name `claude-apr` (the api-proxy multi-sub relay,
-# api_mode `anthropic_messages`). A frozenset (not a bare `==`) so the gate is
-# rename-proof — a stale single literal here silently killed affinity/lane
-# stamping when the pool was renamed claude-app→claude-apr (caught 2026-07-08,
-# #241). The legacy `claude-app` alias was fully retired 2026-07-08 (no live
-# config/session/cron references remain), so it is no longer accepted here.
-# claude-alr (t_4c1a9bee, Ace 2026-09-30) is the SAME apr relay (:18810) under the
-# a-family local-execution name: it must carry the same affinity/lane headers.
-# t_ee99d1cd: so are its a/d f/s harness-matrix faces (hermes-home#2173).
-_POOL_AFFINITY_PROVIDERS = frozenset({"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf"})
+# Which headers a lane gets is its pool's row in hermes-home's lane-names.json (ontology A1 L4), read through
+# agent.lane_facts: session_affinity = x-hermes-session, lane_header = x-hermes-lane + x-hermes-lane-src,
+# error_class_v2 = x-hermes-accepts. A pool is decided by its own row, whoever shares its relay (claude-bpr
+# shares :18811 with claude-btpr and has no lane_header: its lane is the opt-in stamp_bridge_lane). Every other
+# name is decided by the relay ORIGIN its request goes to: a pin's record repeats its pool's words, but says
+# nothing about where the pin dials. An edited row counts from the next request; the other facts of a lane that
+# is already minted (family, face, host, seat, billing) from the next gateway restart.
+def _row_lists(provider, capability) -> Optional[bool]:
+    """Whether the row of the pool ``provider`` lists ``capability``; None when the name has no row."""
+    words = pool_words(provider)
+    return None if words is None else capability in words
+
 
 # t_f2d7a918 (Ace 2026-12-07: alr and alx send the same): a pinned face of those relays
 # (claude-alx-N, claude-alxf-N, any future face) dials the SAME relay origin as its pooled
-# face, with ``x-hermes-pin-sub`` (hermes-home _pin_factory l_relay_face). Membership is
-# therefore the request's relay origin, read from the registry entries of the pooled names
-# above; a direct seat proxy (claude-apx-N, its own box) never shares one.
+# face, with ``x-hermes-pin-sub`` (hermes-home _pin_factory l_relay_face), and since
+# t_7aee352b so does a box pin (claude-apx-N, claude-bpx-N). Membership is therefore the
+# request's relay origin, read from the registry entries of the pools whose row lists the
+# word; a pin that dials its own box never shares one.
 _AFFINITY_ORIGIN_TTL_S = 60.0
-_origins_cache: "dict[frozenset, tuple[float, frozenset[str]]]" = {}
+# By profile home too: each home's registry gives its lanes their own addresses.
+_origins_cache: "dict[tuple[str, frozenset], tuple[float, frozenset[str]]]" = {}
 
 # t_ffb9bf3e (owner: forks on every Claude lane; probe t_e28fcebd; rulings 2026-12-09 18:33): two lanes
 # off the affinity relays whose fork reads the parent's cache. claude-apx-N is a direct seat proxy: ONE
 # seat, the box, which sends no x-pool-served-by, so the seat is the lane name. claude-elr is the credit
 # relay: it names its key ``credit:<persona>``, and a fork child dials the relay's own pinned face for
 # that key (``/pin/<persona>/anthropic``, a HARD pin: the relay serves that key or answers 503).
-_APX_LANE_RE = re.compile(r"^claude-apx-(0|[1-9][0-9]*)$")   # no leading zero: claude-apx-00 is no lane
 _CREDIT_LANE = "claude-elr"
 _CREDIT_SEAT_RE = re.compile(r"^credit:(local|sub-vps-[1-9][0-9]*)$")
 _CREDIT_FACE_PATH = "/face/claude-elr/anthropic"
 _CREDIT_PIN_PATH_RE = re.compile(r"^(.*)/pin/(local|sub-vps-[1-9][0-9]*)/anthropic$")
-# t_5dc686ba: claude-btpx-N dials box N's bridge direct (one seat, the box; fork by the per-child key), and
-# claude-alx-N is the apx rule only while it dials claude-apx-N's own origin (today alx-26, a pool-disabled seat).
-_BOX_FACE_RE = re.compile(r"^claude-(btpx|alx)-(0|[1-9][0-9]*)$")
+
+
+class _Shape(NamedTuple):
+    """What a lane is, for the rules that follow its shape and not its pool."""
+    family: str
+    mode: Optional[str]
+    host: str
+    harness: str
+    face: str
+    seat: Optional[str]   # None for a pool, and for a spelling that names no seat (claude-apx-07)
+
+
+def _shape_of(provider) -> Optional[_Shape]:
+    """The shape in the lane record, else (no lane table, or ``claude-apx-07``) as the name spells it."""
+    facts = lane_of(provider)
+    if facts:
+        return _Shape(facts.family, facts.mode, facts.host, facts.harness, facts.face, facts.seat)
+    m = _LANE_RE.fullmatch(str(provider or "").strip().lower())
+    if m is None or (m[4] == "x") != (m[6] is not None):
+        return None
+    seat = None if m[6] is None or m[6] != str(int(m[6])) else "local" if m[6] == "0" else f"sub-vps-{m[6]}"
+    return _Shape(m[1], {"t": "tui"}.get(m[2], m[2]) or None, {"p": "box", "l": "local"}[m[3]],
+                  "full" if m[5] == "f" else "slim", "pin" if m[4] == "x" else "pool", seat)
+
+
+def _plain_box_face(provider, families="ab") -> str:
+    """``"pool"`` / ``"pin"`` for a box lane of ``families`` in its default mode and harness (claude-apr,
+    claude-bpx-7), else ``""``."""
+    s = _shape_of(provider)
+    return s.face if s and s.family in families and (s.mode, s.host, s.harness) == (None, "box", "slim") else ""
+
+
+def names_its_seat(provider) -> bool:
+    """A pin whose name alone says which subscription serves it. Not family c (the CLI front names no sub by its
+    N), and not a credit pin (a key, not a seat)."""
+    facts = lane_of(provider)
+    if facts:
+        return bool(facts.seat) and facts.billing == "subscription" and facts.family != "c"
+    return bool(SEAT_PIN_RE.fullmatch(str(provider or "").strip().lower()))
 
 
 def fork_seat_lane(provider) -> str:
-    """``"apx"`` / ``"elr"`` / ``"btpx"`` for a lane whose fork reads the parent's cache off the affinity relays, else ``""``."""
+    """``"apx"`` / ``"elr"`` / ``"btpx"`` for a lane whose fork reads the parent's cache off the affinity relays, else ``""``.
+
+    t_5dc686ba: claude-btpx-N dials box N's bridge direct (one seat, the box; fork by the per-child key), and
+    claude-alx-N is the apx rule only while it dials claude-apx-N's own origin."""
     p = str(provider or "").strip().lower()
-    m = _BOX_FACE_RE.fullmatch(p)
-    if m and m.group(1) == "alx":
+    if p == _CREDIT_LANE:
+        return "elr"
+    s = _shape_of(p)
+    if not s or not s.seat or s.harness != "slim":
+        return ""
+    if (s.family, s.mode, s.host) == ("a", None, "local"):
         own = _relay_origins_of(frozenset({p}))
-        return "apx" if own and own == _relay_origins_of(frozenset({f"claude-apx-{m.group(2)}"})) else ""
-    return "apx" if _APX_LANE_RE.fullmatch(p) else "elr" if p == _CREDIT_LANE else "btpx" if m else ""
+        n = "0" if s.seat == "local" else s.seat.removeprefix("sub-vps-")
+        return "apx" if own and own == _relay_origins_of(frozenset({f"claude-apx-{n}"})) else ""
+    return {("a", None, "box"): "apx", ("b", "tui", "box"): "btpx"}.get((s.family, s.mode, s.host), "")
 
 
 def fork_lane_seat_ok(provider, seat) -> bool:
@@ -217,8 +268,8 @@ def _relay_origins_of(names: frozenset) -> frozenset:
     """Origins (scheme://host:port) of the relays the pooled ``names`` dial."""
     import time
 
-    now = time.monotonic()
-    cached = _origins_cache.get(names)
+    now, key = time.monotonic(), (hermes_home_key(), names)
+    cached = _origins_cache.get(key)
     if cached is not None and now - cached[0] < _AFFINITY_ORIGIN_TTL_S:
         return cached[1]
     origins = set()
@@ -231,13 +282,13 @@ def _relay_origins_of(names: frozenset) -> frozenset:
         if origin:
             origins.add(origin)
     out = frozenset(origins)
-    _origins_cache[names] = (now, out)
+    _origins_cache[key] = (now, out)
     return out
 
 
 def _affinity_relay_origins() -> frozenset:
     """Origins (scheme://host:port) of the relays the pooled affinity lanes dial."""
-    return _relay_origins_of(_POOL_AFFINITY_PROVIDERS)
+    return _relay_origins_of(pools("session_affinity"))
 
 
 def _active_origin(agent) -> str:
@@ -253,8 +304,9 @@ def _active_origin(agent) -> str:
 
 def _on_affinity_relay(agent) -> bool:
     """True when the request goes to a relay a pooled affinity lane uses (pooled or pinned)."""
-    if _provider_of(agent) in _POOL_AFFINITY_PROVIDERS:
-        return True
+    listed = _row_lists(_provider_of(agent), "session_affinity")
+    if listed is not None:
+        return listed
     origin = _active_origin(agent)
     return bool(origin) and origin in _affinity_relay_origins()
 
@@ -265,36 +317,30 @@ def _on_affinity_relay(agent) -> bool:
 # x-hermes-lane-src by the same relay-origin rule, but NOT x-hermes-session: they speak
 # the OpenAI wire, where the session is the body ``user`` key (hermes-sess:<sid>) the
 # bridge keys its CLI session on (the relay takes the header over ``user`` when both
-# are present). claude-bpr shares :18811 but keeps its own opt-in bridge lane
-# (stamp_bridge_lane), so it is excluded by name.
-_POOL_LANE_PROVIDERS = frozenset({
-    "claude-dtlr", "claude-dtlrs", "claude-dtlrf", "claude-btpr", "claude-bpr-tui",
-})
-_LANE_EXCLUDED_PROVIDERS = frozenset({"claude-bpr"})
+# are present). In the table: pools that list lane_header without session_affinity.
+def _lane_only_pools() -> frozenset:
+    return pools("lane_header") - pools("session_affinity")
 
 
 def _on_lane_relay(agent) -> bool:
     """True when the request goes to the dlr relay or the bpr tui face (pooled or pinned).
     Origin only, also for the pooled names (Prism P2 bd70d4665718): claude-btpr pointed at
     another base URL gets nothing. The a-family keeps its name fast path as on main."""
-    if _provider_of(agent) in _LANE_EXCLUDED_PROVIDERS:
+    if _row_lists(_provider_of(agent), "lane_header") is False:
         return False
     origin = _active_origin(agent)
-    return bool(origin) and origin in _relay_origins_of(_POOL_LANE_PROVIDERS)
+    return bool(origin) and origin in _relay_origins_of(_lane_only_pools())
 
 
-# Pool relays that speak the error-class-v2 contract (fallback spec 2026-09-25
-# D2 / Phase 1b). Both lanes: the affinity helper above is apr-only, but the
-# capability header must reach bpr too, so it has its own provider set.
-# t_c95abb90: the dlr relay faces (claude-dtlr, alias claude-dtlrs; claude-dtlrf)
-# and the bpr relay's tui face (claude-btpr, alias claude-bpr-tui) are the same
-# relay code with error_class_v2 on. A dlr 504 attempt timeout keeps its status
-# under v2 (only a conn-class 429 becomes 503), so it still classifies
-# pool_stalled -> fallback before the stated class is read.
-_POOL_CAPABILITY_PROVIDERS = frozenset({
-    "claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "claude-bpr",
-    "claude-dtlr", "claude-dtlrs", "claude-dtlrf", "claude-btpr", "claude-bpr-tui",
-})
+def takes_fork_pin(provider) -> bool:
+    """A pool whose relay honours a fork's one-shot ``x-hermes-pin-sub``. Pools only, never the origin rule
+    (t_f2d7a918): a pinned face carries its own standing pin, which a fork's must not override."""
+    return bool((pool_words(provider) or frozenset()) & {"session_affinity", "lane_header"})
+
+
+# error_class_v2 = the pool relay speaks the error-class-v2 contract (fallback spec 2026-09-25
+# D2 / Phase 1b). A dlr 504 attempt timeout keeps its status under v2 (only a conn-class 429
+# becomes 503), so it still classifies pool_stalled -> fallback before the stated class is read.
 POOL_ACCEPTS_HEADER = "x-hermes-accepts"
 POOL_ACCEPTS_VALUE = "error-class-v2"
 
@@ -381,11 +427,12 @@ def fetch_relay_stage(base_url, key, *, timeout: float = RELAY_STAGE_TIMEOUT_S,
         import urllib.parse
         import urllib.request
         u = urlsplit(str(base_url))
-        if (u.hostname or "").lower() not in _LOOPBACK_HOSTS or u.scheme not in ("http", "https"):
+        if not _is_loopback_literal(u.hostname) or u.scheme not in ("http", "https"):
             return None
         url = urllib.parse.urlunsplit((u.scheme, u.netloc, "/inflight",
                                        urllib.parse.urlencode({"call": key}), ""))
-        with (opener or urllib.request.urlopen)(url, timeout=timeout) as resp:
+        from agent.fork_ext.loopback_transport import loopback_opener
+        with (opener or loopback_opener().open)(url, timeout=timeout) as resp:
             if getattr(resp, "status", 200) != 200:
                 return None
             data = json.loads(resp.read().decode("utf-8"))
@@ -400,25 +447,29 @@ def on_pool_capability_relay(agent) -> bool:
     t_b1dc9d01: a pinned face (claude-alx-N, claude-dtlx-N) dials the SAME relay origin as its
     pooled face (t_f2d7a918), so it gets the same contract. By name it never did: 12-16 14:41
     claude-alx-26 got a 5h 429 with no x-relay-quota-window, the banner said "account rate
-    limit" and the harness slept 600 s of a 4698 s Retry-After. A direct seat proxy
-    (claude-apx-N, its own box) has its own origin and stays out."""
-    provider = (getattr(agent, "provider", "") or "").strip().lower()
-    if provider in _POOL_CAPABILITY_PROVIDERS:
-        return True
+    limit" and the harness slept 600 s of a 4698 s Retry-After. A pin on its own box has its
+    own origin and stays out."""
+    listed = _row_lists(getattr(agent, "provider", ""), "error_class_v2")
+    if listed is not None:
+        return listed
     origin = _active_origin(agent)
-    return bool(origin) and origin in _relay_origins_of(_POOL_CAPABILITY_PROVIDERS)
+    return bool(origin) and origin in _relay_origins_of(pools("error_class_v2"))
 
 
 def pool_capability_lane(provider, base_url=None) -> bool:
     """:func:`on_pool_capability_relay` for a lane NAME with no agent (a ledger row): by name,
     or by the relay origin ``base_url`` (the resolved endpoint, when the caller knows it) dials,
     else the one the registry entry dials (t_4e567af3)."""
+    listed = _row_lists(provider, "error_class_v2")
+    return _dials(provider, base_url, pools("error_class_v2")) if listed is None else listed
+
+
+def _dials(provider, base_url, names) -> bool:
+    """``base_url``, else the registry entry of ``provider``, dials a relay of the pools ``names``."""
     p = str(provider or "").strip().lower()
-    if p in _POOL_CAPABILITY_PROVIDERS:
-        return True
     resolved = _relay_origin(base_url) if base_url else ""
     own = frozenset({resolved}) if resolved else _relay_origins_of(frozenset({p})) if p else frozenset()
-    return bool(own & _relay_origins_of(_POOL_CAPABILITY_PROVIDERS))
+    return bool(own & _relay_origins_of(names))
 
 
 def pooled_capability_face(provider) -> bool:
@@ -426,7 +477,7 @@ def pooled_capability_face(provider) -> bool:
     POOL's seats (capacity, allowance): a pinned face serves one seat, possibly one the pool
     has disabled, so the pool's answer does not speak for it (t_4e567af3). Everything that is
     about the relay the call dials uses :func:`on_pool_capability_relay` instead."""
-    return str(provider or "").strip().lower() in _POOL_CAPABILITY_PROVIDERS
+    return _row_lists(provider, "error_class_v2") is True
 
 
 def _pool_capability_headers(agent) -> dict:
@@ -462,7 +513,7 @@ def merge_pool_capability_headers(agent, api_kwargs):
 # bridge lane and records the same value on that attempt's ``turn_api_calls``
 # row, so the attributor joins a ledger row to the bridge journal by id
 # instead of by timestamp. A bridge lane is a profile with ``owns_transcript``;
-# the names below hold where no profile is registered. The bridge hands the prompt to a
+# the lane's shape (claude-bpr, claude-bpx-N) holds where no profile is registered. The bridge hands the prompt to a
 # spawned CLI, so request headers never egress; direct vendors never get it.
 #
 # The self-hosted GLM serve's admission gate (``spark-glm53``, a named
@@ -472,7 +523,6 @@ def merge_pool_capability_headers(agent, api_kwargs):
 # call id (GLM serve spec C3). Both end at our own gate on the LAN.
 CALL_ID_HEADER = "x-hermes-call-id"
 SESSION_HEADER = "x-hermes-session"
-_CALL_ID_PROVIDER_RE = re.compile(r"^claude-bpx-\d+$|^claude-bpr$|^(?:custom:)?spark-glm53$")
 _SESSION_PROVIDER_RE = re.compile(r"^(?:custom:)?spark-glm53$")
 _SESSION_BAD = re.compile(r"[^A-Za-z0-9_.:-]")
 CALL_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}:[0-9a-f]{16}$")
@@ -533,7 +583,8 @@ def stamp_call_id(agent, api_kwargs):
         changed = True
     from agent.message_sanitization import provider_owns_transcript
 
-    if not (_CALL_ID_PROVIDER_RE.fullmatch(provider) or provider_owns_transcript(provider)):
+    if not (_plain_box_face(provider, "b") or _SESSION_PROVIDER_RE.fullmatch(provider)
+            or provider_owns_transcript(provider)):
         if CALL_ID_HEADER in eh:
             eh.pop(CALL_ID_HEADER)
             changed = True
@@ -568,7 +619,6 @@ def call_id_of(api_kwargs):
 ROUTE_ID_HEADER = "x-hermes-route-id"
 LANE_SRC_HEADER = "x-hermes-lane-src"
 BRIDGE_LANE_HEADER = "x-hermes-lane"
-_BRIDGE_LANE_PROVIDER_RE = re.compile(r"^claude-bpr$|^claude-bpx-\d+$")
 
 
 def _bridge_lane_enabled() -> bool:
@@ -582,7 +632,7 @@ def stamp_bridge_lane(agent, api_kwargs):
     if not isinstance(api_kwargs, dict):
         return
     provider = _provider_of(agent)
-    if not _BRIDGE_LANE_PROVIDER_RE.fullmatch(provider) or not _bridge_lane_enabled():
+    if not _plain_box_face(provider, "b") or not _bridge_lane_enabled():
         return
     eh = dict(api_kwargs.get("extra_headers") or {})
     eh.pop(BRIDGE_LANE_HEADER, None)
@@ -592,24 +642,26 @@ def stamp_bridge_lane(agent, api_kwargs):
         api_kwargs["extra_headers"] = eh
 ROUTE_ID_RE = re.compile(r"^[hc]?[0-9a-f]{32}$")
 _ROUTE_ID_ORIGINS = {"h": "harness", "c": "cli"}
-_PINNED_ROUTE_PROVIDER_RE = re.compile(r"^claude-[ab]px-\d+$")
-# lane-src is observational at the relay (pick.lane_inputs + counters, never a
-# routing input) and at the box (wirelog field). apr already gets it with the
-# affinity set; bpr and the pinned lanes get it here (S7 P2a / §10 Q2).
-_LANE_SRC_PROVIDER_RE = re.compile(r"^claude-bpr$|^claude-[ab]px-\d+$")
-# Fleet-owned loopback lanes an AUXILIARY call may carry the header to. The
-# pooled relays log it as ``client_route_id`` and forward their own id; the
-# pinned boxes and gemini-bridge record it directly. Never a third party.
-_AUX_ROUTE_PROVIDER_RE = re.compile(
-    r"^claude-apr$|^claude-bpr$|^claude-[ab]px-\d+$|^gemini-bridge$|^gemini-ultra$|^antigravity$"
-)
+
+
+def stamps_lane_src(provider) -> bool:
+    """claude-bpr and the plain box pins get lane-src on every call, whatever they dial (S7 P2a / §10 Q2). It is
+    observational at the relay (pick.lane_inputs + counters, never a routing input) and at the box (wirelog
+    field). apr already gets it with the affinity headers."""
+    return _plain_box_face(provider) == "pin" or bool(_plain_box_face(provider, "b"))
+
+
+def takes_aux_route_id(provider) -> bool:
+    """Fleet-owned loopback lanes an AUXILIARY call may carry the route id to. The pooled relays log it as
+    ``client_route_id`` and forward their own id; the pinned boxes and gemini-bridge record it directly.
+    Never a third party."""
+    return bool(_plain_box_face(provider)) or provider in ("gemini-bridge", "gemini-ultra", "antigravity")
 
 
 def _registry_relay_origins() -> frozenset:
-    """Origins the registry entries of every fleet pool relay face dial (affinity, error-class-v2,
-    lane relays and the credit relay): the only origins whose ``x-pool-route-id`` is a receipt."""
-    return _relay_origins_of(_POOL_AFFINITY_PROVIDERS | _POOL_CAPABILITY_PROVIDERS
-                             | _POOL_LANE_PROVIDERS | frozenset({_CREDIT_LANE}))
+    """Origins the registry entries of every fleet pool relay face dial (every pool of the lane table,
+    and the credit relay): the only origins whose ``x-pool-route-id`` is a receipt."""
+    return _relay_origins_of(pools() | {_CREDIT_LANE})
 
 
 def direct_pinned_face(provider, base_url) -> bool:
@@ -618,10 +670,8 @@ def direct_pinned_face(provider, base_url) -> bool:
     claude-[ab]px-N). Registry authority, never the name alone: the face's own registry entry must
     name an origin, the call must dial exactly that origin, and that origin must not be any fleet
     relay's (a relay pin keeps the relay's own id). Unknown registry entry -> False."""
-    from agent.chat_completion_helpers import _PINNED_CLAUDE_PROVIDER_RE
-
     p = str(provider or "").strip().lower()
-    if not p or not _PINNED_CLAUDE_PROVIDER_RE.fullmatch(p):
+    if not names_its_seat(p):
         return False
     origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
     if not origin:
@@ -684,13 +734,13 @@ def stamp_correlation_headers(agent, api_kwargs):
     except (TypeError, ValueError):
         return None
     route_id = None
-    if _PINNED_ROUTE_PROVIDER_RE.fullmatch(provider) or (
+    if _plain_box_face(provider) == "pin" or (
             provider and _direct_face_of(agent, provider)):
         route_id = mint_harness_route_id()
         eh[ROUTE_ID_HEADER] = route_id
     else:
         eh.pop(ROUTE_ID_HEADER, None)
-    if _LANE_SRC_PROVIDER_RE.fullmatch(provider):
+    if stamps_lane_src(provider):
         eh[LANE_SRC_HEADER] = _pool_lane_src(agent)
     elif not (_on_affinity_relay(agent) or _on_lane_relay(agent)):
         eh.pop(LANE_SRC_HEADER, None)
@@ -701,8 +751,8 @@ def stamp_correlation_headers(agent, api_kwargs):
 
 # t_10506713: which fleet relays' ``x-pool-served-by`` / ``x-pool-route-id`` are RECEIPTS. Any other
 # origin may send the same header names (an external API, a forged proxy); those are not trusted.
-# ``seat``: the claude-pool relays (by name, or by the relay origin their registry entries dial): the
-# value is a canonical sub key. ``opaque``: a fleet proxy lane (usage_pricing.NOTIONAL_PROXY_PROVIDERS)
+# ``seat``: a claude-pool relay whose row lists seat_receipt (by name, or by the relay origin the call
+# dials): the value is a canonical sub key. ``opaque``: a fleet proxy lane (usage_pricing.NOTIONAL_PROXY_PROVIDERS)
 # on its registered provider profile's own endpoint: the value is the proxy's own credential token with
 # no safe sub-key mapping, kept as a separate raw receipt. ``""``: not a receipt.
 RECEIPT_SEAT, RECEIPT_OPAQUE = "seat", "opaque"
@@ -730,6 +780,7 @@ RECEIPT_CREDIT = "credit"
 _ELR_KEY = r"[a-z0-9][a-z0-9_-]{0,63}"
 _ELR_SEAT_RES = {
     _CREDIT_LANE: _CREDIT_SEAT_RE,
+    "claude-epr": _CREDIT_SEAT_RE,   # the same relay: every reply names a key (credit:<persona>), never a seat
     "openai-elr": re.compile(rf"^openai-credit:{_ELR_KEY}$"),
     "gemini-elr": re.compile(rf"^gemini-credit:{_ELR_KEY}$"),
 }
@@ -740,8 +791,10 @@ ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 # ``env_url_var`` of each pooled face in hermes-home's lane-names.json. A PINNED face (claude-apx-N, claude-dtlx-N) is
 # not here: it dials the box or relay its registry row names, which may be another machine. Neither is a provider entry
 # the user gave a name of its own.
-_LOOPBACK_ONLY_LANES = (_POOL_AFFINITY_PROVIDERS | _POOL_CAPABILITY_PROVIDERS | _POOL_LANE_PROVIDERS
-                        | frozenset({DUET_PROVIDER, "claude-bhpr", "claude-btprf", "claude-epr", *_ELR_SEAT_RES}))
+# A list of names on purpose: a table that is edited, refused or missing must never lift this guard from a lane. The
+# table only adds to it (_loopback_only_lanes): a new pool gets headers and a receipt by name, so it gets the guard too,
+# whatever words its row lists, and keeps it until the process ends: the lane stays registered when its row goes.
+_LOOPBACK_ONLY_LANES = frozenset({*WITHOUT_A_TABLE, DUET_PROVIDER, "claude-bhpr", "claude-btprf", *_ELR_SEAT_RES})
 # Loopback origins admitted for a lane, so a client built with only the URL still finds the lane when its relay is not on
 # the registered port. This is lane identity, not affinity state: nothing clears it, so an admission ends with the
 # process. One that outlives its route is harmless: it holds only loopback addresses, is read only for a route with no
@@ -749,9 +802,19 @@ _LOOPBACK_ONLY_LANES = (_POOL_AFFINITY_PROVIDERS | _POOL_CAPABILITY_PROVIDERS | 
 _loopback_lane_origins: dict[str, str] = {}
 
 
+def _loopback_only_lanes() -> frozenset:
+    return _LOOPBACK_ONLY_LANES | ever_pools()
+
+
 class LoopbackLaneRefused(ValueError):
     """A loopback-only lane whose base URL is not on this machine. ``ValueError``, not ``AuthError``: a misconfigured
     endpoint, which no resolution fallback should paper over."""
+
+
+# The name of the route being built or probed, for the code below it that is handed only a URL (the auxiliary HTTP
+# client, the context-window probes, ``/models`` listings), and the origin it dials when the caller knows it. Set by
+# :func:`naming_route`.
+_route_name: ContextVar[tuple[str, str]] = ContextVar("relay_route_name", default=("", ""))
 
 
 def _own_name(name) -> str:
@@ -764,10 +827,17 @@ def _own_name(name) -> str:
 
 def _guarded_lane(name) -> str:
     """``name`` as the loopback-only lane it is, through an old alias (claude-bpp) too, else ``""``."""
-    if name and name not in _LOOPBACK_ONLY_LANES:
-        from providers import get_provider_profile
-        name = getattr(get_provider_profile(name), "name", "")
-    return name if name in _LOOPBACK_ONLY_LANES else ""
+    lanes = _loopback_only_lanes()
+    if not name or name in lanes:
+        return name
+    from providers import get_provider_profile
+    own = getattr(get_provider_profile(name), "name", "")
+    if own in lanes:
+        return own
+    # A spelling only the lane table knows (claude-aprs). A name with the shape of a pool that never had a row
+    # (claude-cpr) stays the user's own.
+    facts = lane_of(name)
+    return facts.name if facts and facts.name in lanes else ""
 
 
 def _named_route(name) -> tuple[str, str]:
@@ -782,41 +852,90 @@ def _named_route(name) -> tuple[str, str]:
     return _guarded_lane(own) or _guarded_lane(_own_name(key)), origin
 
 
+def current_route_name() -> str:
+    return _route_name.get()[0]
+
+
+def _scoped_name(base_url) -> str:
+    """The surrounding route's name, unless it is a loopback-only lane's and ``base_url`` is another endpoint: a
+    context-window lookup for a lane also reads public catalogs (openrouter.ai), which are not the lane. A missing URL
+    is no other endpoint: the client would fill in one of its own."""
+    name, origin = _route_name.get()
+    return "" if origin and base_url and _relay_origin(base_url) != origin and _named_route(name)[0] else name
+
+
+@contextmanager
+def naming_route(provider, requested_provider=None, base_url=None, *, api_key=None):
+    """Name the route everything inside belongs to. A bare ``custom`` clears an outer name: it is another route.
+
+    An unnamed route takes ``requested_provider``'s name. When that is a lane and ``base_url`` is known, only a route
+    with the lane's address or its key takes it: an unnamed fallback at another vendor still carries the lane's name."""
+    name = _own_name(provider)
+    if not name and (name := _own_name(requested_provider)) and base_url and _named_route(requested_provider)[0] \
+            and _asked_lane(base_url, requested_provider, False, api_key) is None:
+        name = ""   # its address may still make it a lane's
+    token = _route_name.set((name, _relay_origin(base_url) if base_url else ""))
+    try:
+        yield
+    finally:
+        _route_name.reset(token)
+
+
 def _lane_at(origin) -> str:
     """The loopback-only lane that lives at ``origin``, for a route with no name."""
     if not origin:
         return ""
     if origin in _loopback_lane_origins:
         return _loopback_lane_origins[origin]
-    if origin in _relay_origins_of(_LOOPBACK_ONLY_LANES):
-        return next((n for n in sorted(_LOOPBACK_ONLY_LANES) if origin in _relay_origins_of(frozenset({n}))), "")
+    lanes = _loopback_only_lanes()
+    if origin in _relay_origins_of(lanes):
+        return next((n for n in sorted(lanes) if origin in _relay_origins_of(frozenset({n}))), "")
     from agent.fork_ext.lane_settings import lane_set_to   # the registry holds what the plugins read at import
     return lane_set_to(origin)
 
 
-def _loopback_lane(base_url, provider, requested_provider, just_resolved) -> str:
+def _asked_lane(base_url, requested_provider, just_resolved, api_key) -> Optional[str]:
+    """The lane (``""``: none) that ``requested_provider`` makes a route with no name of its own; None when that name
+    says nothing about a route at ``base_url``. The rule is :func:`_loopback_lane`'s."""
+    origin = _relay_origin(base_url) if base_url else ""
+    lane, entry_origin = _named_route(requested_provider)
+    if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
+        return lane
+    if lane and api_key:
+        from agent.fork_ext.lane_settings import holds_key_of, stores_key_of
+        # The pool is a file. At a lane's address on this machine the address answers, so a healthy turn never reads it.
+        at_a_relay = _is_loopback_literal(urlsplit(origin).hostname) and _lane_at(origin)
+        if holds_key_of(lane, requested_provider, api_key) or (not at_a_relay and stores_key_of(lane, api_key)):
+            return lane
+    return None
+
+
+def _loopback_lane(base_url, provider, requested_provider, just_resolved, api_key) -> str:
     """The loopback-only lane this route names; for a route with no name, the one whose endpoint ``base_url`` is.
 
     A route with a name of its own (a pinned lane, ``codex-studio``, a user's entry) is never judged by its address: a
     lane whose variable points at the same machine must not take it down. ``requested_provider`` is what was asked for
     first, and an unnamed fallback still carries it. So it names an unnamed (``custom``) route only while the route
-    dials that entry's own address, or when the resolver answered that very request (``just_resolved``)."""
+    dials that entry's own address, when the resolver answered that very request (``just_resolved``), or when the
+    route holds that lane's own key: a fallback brings a key of its own."""
     if _own_name(provider):
         return _named_route(provider)[0]
-    origin = _relay_origin(base_url) if base_url else ""
-    lane, entry_origin = _named_route(requested_provider)
-    if (lane and (just_resolved or not origin)) or (entry_origin and entry_origin == origin):
-        return lane
-    return _lane_at(origin)
+    asked = _asked_lane(base_url, requested_provider, just_resolved, api_key)
+    if asked is not None:
+        return asked
+    if scoped := _scoped_name(base_url):
+        return _named_route(scoped)[0]
+    return _lane_at(_relay_origin(base_url) if base_url else "")
 
 
-def require_loopback_lane(base_url, provider=None, requested_provider=None, *, just_resolved=False) -> str:
-    """THE guard of the loopback-only lanes. Call it before a client or an ``Authorization`` header is built.
+def require_loopback_lane(base_url, provider=None, requested_provider=None, *, just_resolved=False, api_key=None) -> str:
+    """THE guard of the loopback-only lanes. Call it before a client or an ``Authorization`` header is built; the client
+    itself comes from ``lane_door``.
 
     Returns the lane the route belongs to (its client comes from :func:`refuse_redirects` and ignores the
     environment's proxies) or ``""`` for any other route. Raises when the lane's ``base_url`` is not on this
     machine (:class:`LoopbackLaneRefused`), so the caller key and the prompt never leave it."""
-    lane = _loopback_lane(base_url, provider, requested_provider, just_resolved)
+    lane = _loopback_lane(base_url, provider, requested_provider, just_resolved, api_key)
     if not lane:
         return ""
     try:
@@ -866,18 +985,10 @@ def loopback_openai_http_client(lane, base_url, **kwargs):
 
     from agent.process_bootstrap import build_keepalive_http_client
 
-    client = build_keepalive_http_client(str(base_url), direct=True, **kwargs)
+    client = build_keepalive_http_client(str(base_url), direct=True, **kwargs)  # lane-door: ok -- pinned below
     if client is None:   # never the SDK default client: it honours the environment's proxies
         raise RuntimeError(f"{lane}: could not build a direct HTTP client for its relay")
     return refuse_redirects(lane, openai, client)
-
-
-def gemini_elr_lane(base_url, provider=None) -> str:
-    """:func:`require_loopback_lane` for the auxiliary client and the metadata probes, gemini-elr only: the other lanes'
-    side paths are not guarded yet (t_8a7e6c81). ``""`` for any other route."""
-    if _loopback_lane(base_url, provider, None, False) != "gemini-elr":
-        return ""
-    return require_loopback_lane(base_url, provider)
 
 
 def _registered_origin(name) -> str:
@@ -889,6 +1000,17 @@ def _registered_origin(name) -> str:
     return next(iter(origins)) if len(origins) == 1 else ""
 
 
+def names_a_credit_key(provider) -> bool:
+    """A credit relay's lane: its replies name the API key that served them, never a seat."""
+    return str(provider or "").strip().lower() in _ELR_SEAT_RES
+
+
+def _credit_origin_ok(provider, origin) -> bool:
+    """``origin`` is ``provider``'s registered relay on this machine. The registered endpoint follows the lane's
+    base URL variable, so "dials its registered origin" alone would trust an off-host override."""
+    return bool(origin) and origin == _registered_origin(provider) and _is_loopback_literal(urlsplit(origin).hostname)
+
+
 def credit_seat_ok(provider, seat) -> bool:
     """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay."""
     rx = _ELR_SEAT_RES.get(str(provider or "").strip().lower())
@@ -897,43 +1019,67 @@ def credit_seat_ok(provider, seat) -> bool:
 
 def credit_receipt_trusted(provider, base_url=None) -> bool:
     """A credit lane dialing its registered relay endpoint. openai-elr / gemini-elr need BOTH a
-    registered endpoint and a matching origin. claude-elr keeps its name-based contract only where the
+    registered endpoint and a matching origin, on this machine. claude-elr keeps its name-based contract only where the
     origin cannot be checked (no base_url, or no registry entry for it here); a known mismatch is untrusted."""
     p = str(provider or "").strip().lower()
     if p not in _ELR_SEAT_RES:
         return False
     origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
-    registered = _registered_origin(p)
-    if p == _CREDIT_LANE and (not origin or not registered):
+    if p == _CREDIT_LANE and (not origin or not _registered_origin(p)):
         return True
-    return bool(origin) and origin == registered
+    return _credit_origin_ok(p, origin)
+
+
+def _row_gives_seat_receipt(pool) -> Optional[bool]:
+    """Whether the replies of ``pool`` name the seat that served them (``x-pool-served-by``); None when the name
+    has no row. In a table older than the word (no row lists it) every pool on subscription seats does: the
+    runtime and hermes-home deploy separately, and a missing word must not drop the seat of every call."""
+    listed = _row_lists(pool, "seat_receipt")
+    if listed is not False or pools("seat_receipt"):
+        return listed
+    facts = lane_of(pool)
+    return bool(facts) and facts.billing == "subscription"
 
 
 def receipt_relay_class(provider, base_url=None) -> str:
-    """``seat`` / ``opaque`` / ``credit`` / ``""`` for a call on ``provider`` dialing ``base_url`` (see above)."""
-    from agent.chat_completion_helpers import _PINNED_CLAUDE_PROVIDER_RE
+    """``seat`` / ``opaque`` / ``credit`` / ``""`` for a call on ``provider`` dialing ``base_url`` (see above).
 
+    A name with no row and no seat number is judged by ``base_url``. The relay its registry entry names answers only
+    when no URL was given (an advisor's call in a composite turn, a caller that kept only the name)."""
     p = str(provider or "").strip().lower()
     if p in _ELR_SEAT_RES:
         return RECEIPT_CREDIT if credit_receipt_trusted(p, base_url) else ""
-    # Claude lanes keep today's contract: the pool relays, their pinned faces and the
-    # lane-grammar pinned boxes (plugins/model-providers/lane-names.json).
-    if (pool_capability_lane(p) or p in _POOL_AFFINITY_PROVIDERS or p == _CREDIT_LANE
-            or _PINNED_CLAUDE_PROVIDER_RE.fullmatch(p) or fork_seat_lane(p)):
+    # A pool: its own row. A pin: a seat number in its name, or it dials the relay of such a pool. A pin only the
+    # record can read (claude-alx-s) needs the relay: its name attributes the call, but proves no reply.
+    listed = _row_gives_seat_receipt(p)
+    if listed is not None:
+        return RECEIPT_SEAT if listed else ""
+    named = frozenset(pool for pool in pools() if _row_gives_seat_receipt(pool))
+    url = str(base_url or "").strip()
+    if SEAT_PIN_RE.fullmatch(p) or (not url and _dials(p, None, named)):
         return RECEIPT_SEAT
     # t_71ff9a79: the Duet shim (claude-pool #938) sends the same wire contract; trusted by the
     # rule that already scopes its session headers: the name AND a loopback dial (duet_shim_dial).
     if duet_shim_dial(p, base_url):
         return RECEIPT_SEAT
-    origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
-    if origin and origin in _relay_origins_of(_POOL_CAPABILITY_PROVIDERS | _POOL_LANE_PROVIDERS
-                                              | frozenset({_CREDIT_LANE})):
+    origin = _relay_origin(url) if url else ""
+    if origin and origin in _relay_origins_of(named | {_CREDIT_LANE}):
         return RECEIPT_SEAT
     from agent.usage_pricing import proxy_lane
 
     if origin and proxy_lane(p) and origin == _profile_origin(p.split(":", 1)[-1].strip()):
         return RECEIPT_OPAQUE
     return ""
+
+
+def messages_call_keeps_receipt(provider, base_url) -> bool:
+    """Whether a non-streaming Messages call keeps the reply's receipt headers for its ledger row: a credit lane (the
+    key, and elr's fork seat: t_ffb9bf3e), and every route whose receipt is trusted, but a pin's. A pin's row has
+    always gone by its name there."""
+    if names_a_credit_key(provider):
+        return True
+    shape = _shape_of(provider)
+    return not (shape and shape.face == "pin") and bool(receipt_relay_class(provider, base_url))
 
 
 def route_id_of(api_kwargs):
@@ -972,7 +1118,7 @@ class _AuxRoute:
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
         if p in _ELR_SEAT_RES:
-            return bool(self.origin) and self.origin == _registered_origin(p)
+            return _credit_origin_ok(p, self.origin)
         return registry_relay_receipt(p, self.origin)
 
     def id_for(self, provider):
@@ -1047,7 +1193,7 @@ def aux_route_headers(provider, base_url=None) -> dict:
         route.origin = None
         route.cpa_trace_id = None
         p = provider.strip().lower() if isinstance(provider, str) else ""
-        if not (_AUX_ROUTE_PROVIDER_RE.fullmatch(p) or direct_pinned_face(p, base_url)):
+        if not (takes_aux_route_id(p) or direct_pinned_face(p, base_url)):
             return {}
         route.offered_to.add(p)
         return {ROUTE_ID_HEADER: route.route_id}
@@ -1148,7 +1294,7 @@ def direct_api_lane(agent) -> str:
 
     name = _lane_name(agent)
     if (not name or name.startswith("claude-") or name in OPENAI_SEAT_PROVIDERS or fork_seat_lane(name)
-            or name in _POOL_CAPABILITY_PROVIDERS | _POOL_AFFINITY_PROVIDERS | _AGGREGATOR_PROVIDERS):
+            or name in _AGGREGATOR_PROVIDERS):
         return ""
     if getattr(agent, "api_mode", None) not in _DIRECT_API_MODES or getattr(agent, "acp_command", None):
         return ""
@@ -1232,10 +1378,10 @@ def note_main_turn_served_by(agent, provider, headers) -> None:
         return
     lane = fork_seat_lane(provider) if provider == _provider_of(agent) else ""
     if lane in ("apx", "btpx"):   # t_ffb9bf3e: the seat IS the box (claude-apx-0 = local, claude-apx-N = sub-vps-N),
-        n = str(provider).strip().lower().rsplit("-", 1)[1]   # from the NAME: recorded with no headers too (t_5dc686ba)
-        served_by = "local" if n == "0" else f"sub-vps-{n}"
+        shape = _shape_of(provider)   # from the NAME: recorded with no headers too (t_5dc686ba)
+        served_by = shape.seat if shape else None
     elif not isinstance(headers, dict) or (
-            not lane and provider not in _POOL_AFFINITY_PROVIDERS   # t_39f96e9c: lane relays (dlr, bpr tui) too
+            not lane and not _row_lists(provider, "session_affinity")   # t_39f96e9c: lane relays (dlr, bpr tui) too
             and not (provider == _provider_of(agent) and (_on_affinity_relay(agent) or _on_lane_relay(agent)))):
         return
     else:
@@ -1305,10 +1451,7 @@ def consume_first_request_headers(agent) -> dict:
     if fork_seat_lane(getattr(agent, "provider", "")) == "elr":
         agent._fork_pin_sent = True   # t_ffb9bf3e: the pin rides the URL path (credit_pin_url), no header
         return {}
-    # Pooled names only, never the relay-origin rule (t_f2d7a918): a pinned relay face
-    # carries its own standing x-hermes-pin-sub, which a fork's one-shot pin must not override.
-    # t_39f96e9c: the pooled dlr / bpr tui names too (claude-dtlx-N keeps its standing pin).
-    if (getattr(agent, "provider", "") or "").strip().lower() not in _POOL_AFFINITY_PROVIDERS | _POOL_LANE_PROVIDERS:
+    if not takes_fork_pin(getattr(agent, "provider", "")):
         agent._first_request_extra_headers = None
         return {}
     agent._fork_pin_sent = bool(pending.get(POOL_PIN_SUB_HEADER))
@@ -1348,10 +1491,9 @@ def duet_shim_dial(name, url) -> bool:
     if str(name or "").strip().lower() != DUET_PROVIDER or not isinstance(url, str) or not url.strip():
         return False
     try:
-        host = (urlsplit(url).hostname or "").lower()
+        return _is_loopback_literal(urlsplit(url).hostname)
     except ValueError:
         return False
-    return host in _LOOPBACK_HOSTS
 
 
 def _on_duet_shim(agent) -> bool:
@@ -1454,9 +1596,11 @@ def _pool_affinity_headers(agent, aux_task=None) -> dict:
         if sid and isinstance(sid, str):
             out["x-hermes-session"] = sid
     elif _on_lane_relay(agent):
-        out = {}   # lane only: no x-hermes-session (t_b86e96e1, see _POOL_LANE_PROVIDERS)
+        out = {}   # lane only: no x-hermes-session (t_b86e96e1, see _lane_only_pools)
     else:
         return {}
-    out["x-hermes-lane"] = _pool_lane(agent, aux_task)
-    out["x-hermes-lane-src"] = _pool_lane_src(agent, aux_task)
+    listed = _row_lists(_provider_of(agent), "lane_header")
+    if listed or (listed is None and _active_origin(agent) in _relay_origins_of(pools("lane_header"))):
+        out["x-hermes-lane"] = _pool_lane(agent, aux_task)
+        out["x-hermes-lane-src"] = _pool_lane_src(agent, aux_task)
     return out

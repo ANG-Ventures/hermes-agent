@@ -69,6 +69,10 @@ ALLOWED_RAW_SPAWN_ENV_FILES = {
     # needing their real HOME for ~/.ssh and ~/.docker. Same as inheriting (``None``) plus the
     # forwarded values; what crosses into the sandbox is the backend's forward/passthrough policy.
     "tools/environments/remote_common.py",
+    # The pool-host end of a worker loop's connection starts that loop: Hermes itself, with the environment sshd
+    # gave the connection plus the run's name. Standard library only (every connection waits for its import), so
+    # it cannot import the factory; the loop builds the environment of what IT starts with the factory.
+    "hermes_cli/kanban_loop_attach.py",
     # Needing provider keys is not a reason to be here: such a child uses
     # hermes_subprocess_env(inherit_credentials=True), which still drops bot/relay tokens.
 }

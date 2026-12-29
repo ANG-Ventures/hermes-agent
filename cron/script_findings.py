@@ -19,12 +19,30 @@ import hashlib
 import re
 from typing import Optional
 
+from cron import run_outcome
+from cron.run_outcome import RunOutcome
+
 # "<who>: FINDINGS", "FINDINGS:", "x: FINDINGS: a, b". Uppercase word only, so prose such as
 # "1 finding(s)" or "NEW FINDINGS (2 class(es), listed above)" (no items here) is not a marker.
 _MARKER_RE = re.compile(r"^(?P<head>(?:.*?:\s*)?FINDINGS)\s*(?::\s*(?P<inline>.*))?$")
 _ITEM_RE = re.compile(r"^(?:\s+\S|\s*[-•*·]\s+\S)")
 _BULLET_RE = re.compile(r"^\s*[-•*·]\s+")
-_EXIT_RE = re.compile(r"^Script exited with code (-?\d+)\b")
+
+
+def script_exit(error: Optional[str], outcome: Optional[RunOutcome] = None) -> Optional[RunOutcome]:
+    """How the script ended, when ERROR is the runner's report of its nonzero exit; else None.
+
+    ``outcome``: the recorded outcome of the run ERROR came from; without one ERROR is parsed. ERROR is
+    checked first even so: a run can fail for another reason after its script ended (a crash while
+    delivering, a shutdown), and that error is not about the exit code."""
+    said = run_outcome.from_row(None, error)
+    if said is None or said.exit_code is None:
+        return None
+    # A code-skew drain names an exit code too, but its text was never read as an exit.
+    if not (error or "").startswith(run_outcome.sentence(RunOutcome("failed", said.exit_code))):
+        return None
+    ended = outcome or said
+    return ended if ended.exit_code else None
 
 
 def _sections(error: str) -> dict:
@@ -64,9 +82,9 @@ def findings_in_lines(lines) -> Optional[tuple]:
     return None
 
 
-def script_findings(error: Optional[str]) -> Optional[str]:
-    """The finding text of a ``Script exited with code N`` error (stdout first, then stderr)."""
-    if not error or not _EXIT_RE.match(error):
+def script_findings(error: Optional[str], outcome: Optional[RunOutcome] = None) -> Optional[str]:
+    """The finding text of a ``script_exit`` error (stdout first, then stderr)."""
+    if not error or script_exit(error, outcome) is None:
         return None
     sec = _sections(error)
     for name in ("stdout", "stderr"):
@@ -86,18 +104,18 @@ def _stderr_tail_fingerprint(error: str) -> Optional[str]:
     return hashlib.sha256(_normalize_error(tail[-1]).encode()).hexdigest()[:12]
 
 
-def failure_key_parts(error: Optional[str]) -> tuple:
+def failure_key_parts(error: Optional[str], outcome: Optional[RunOutcome] = None) -> tuple:
     """``(body, stderr_tail)``: BODY is exit line + findings when the script printed FINDINGS, else
     the error unchanged; STDERR_TAIL is the fingerprint of stderr's last line beside a FINDINGS
     block (t_7597d9ad), else None. Kept apart so the incident signature can bound BODY and still
     sign the whole fingerprint (Prism 3fdd9cca7a72)."""
-    found = script_findings(error)
+    found = script_findings(error, outcome)
     if found is None:
         return error, None
     return f"{error.splitlines()[0]}\n{found}", _stderr_tail_fingerprint(error)
 
 
-def persisted_error(error: Optional[str]) -> Optional[str]:
+def persisted_error(error: Optional[str], outcome: Optional[RunOutcome] = None) -> Optional[str]:
     """ERROR as jobs.json stores it: upstream's scrubbed, bounded text (cron/jobs_error_text.py). The
     bound cuts from the end and the runner prints stderr first, so a long output would lose the
     FINDINGS its ``failure_key`` is built from; such an error is condensed to exit line, last stderr
@@ -105,7 +123,7 @@ def persisted_error(error: Optional[str]) -> Optional[str]:
     from cron.jobs_error_text import MAX_PERSISTED_ERROR_CHARS, sanitize_persisted_error
 
     if error and len(error) > MAX_PERSISTED_ERROR_CHARS:
-        found = script_findings(error)
+        found = script_findings(error, outcome)
         if found is not None:
             tail = [ln for ln in _sections(error)["stderr"] if ln.strip()][-1:]
             # Findings first: they are the diagnosis, and a long last stderr line must not cut them.
@@ -113,11 +131,11 @@ def persisted_error(error: Optional[str]) -> Optional[str]:
     return sanitize_persisted_error(error)
 
 
-def failure_key(error: Optional[str]) -> Optional[str]:
+def failure_key(error: Optional[str], outcome: Optional[RunOutcome] = None) -> Optional[str]:
     """What "the same error" compares: exit line + findings (+ a fingerprint of stderr's last line,
     so a new crash beside an unchanged finding is a new error, t_7597d9ad) when the script printed
     FINDINGS, else the error unchanged (byte equality, as before). Keyed on the persisted form, so a
     fresh error matches the scrubbed, bounded copy of itself in ``last_error``."""
-    error = persisted_error(error)
-    body, tail = failure_key_parts(error)
+    error = persisted_error(error, outcome)
+    body, tail = failure_key_parts(error, outcome)
     return f"{body}\nstderr-tail:{tail}" if tail else body

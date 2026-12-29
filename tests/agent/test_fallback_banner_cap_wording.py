@@ -287,11 +287,11 @@ def test_first_real_stream_chunk_posts_the_held_banner_and_a_ping_does_not():
 
 
 def test_served_call_posts_the_held_banner(monkeypatch):
-    from agent import chat_completion_helpers as cch
+    from agent import chat_completion_helpers as cch, lane_facts
 
     monkeypatch.setattr(cch, "_note_billed_response", lambda *a, **k: None)
     monkeypatch.setattr(cch, "_note_api_call_recording_failure", lambda *a, **k: None)
-    pooled = sorted(cch._POOLED_PROVIDERS)[0]   # no pool_headers: returns after the settle
+    pooled = sorted(lane_facts.pools("seat_attribution"))[0]   # no pool_headers: returns after the settle
     monkeypatch.setattr(cch, "_serving_route", lambda a, dispatch=None: {"provider": pooled, "api_mode": "x"})
     agent = _SettleAgent()
     msg = _held(agent)

@@ -2035,25 +2035,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     def _session_model_override_for(self, session_key: Optional[str]) -> Optional[dict[str, Any]]:
         """The gateway's per-session ``/model`` override for *session_key*, if any — a
-        user-issued ``/model`` always wins over static route config."""
-        if not session_key:
-            return None
-        try:
-            from gateway.run import _gateway_runner_ref
-            runner = _gateway_runner_ref()
-            if runner is None:
-                return None
-            try:
-                rehydrate = getattr(runner, "_rehydrate_session_model_override", None)
-                if callable(rehydrate):
-                    rehydrate(session_key)
-            except Exception:
-                logger.debug(
-                    "api_server failed to rehydrate session /model override for %s", session_key, exc_info=True)
-            override = runner._session_model_overrides.get(session_key)
-            return dict(override) if isinstance(override, dict) else None
-        except Exception:
-            return None
+        user-issued ``/model`` always wins over static route config. Raises like a chat turn stops."""
+        from gateway.platforms.api_server_request_options import chat_model_override
+        return chat_model_override(session_key) if session_key else None
 
     def _request_route_conflict_error(
         self, *, session_id: Optional[str], gateway_session_key: Optional[str], requested_model: Optional[str],
@@ -2062,8 +2046,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         request_provider = _clean_request_string(requested_provider)
         if not request_provider or not isinstance(route, dict):
             return None
-        if self._session_model_override_for(gateway_session_key or session_id):
-            return None  # session /model wins over both, so nothing is ambiguous
+        try:
+            if self._session_model_override_for(gateway_session_key or session_id):
+                return None  # session /model wins over both, so nothing is ambiguous
+        except _ProviderAuthResolutionError:
+            return None  # the run reports it
         route_provider = _clean_request_string(route.get("provider"))
         route_api_key = _clean_request_string(route.get("api_key"))
         route_base_url = _clean_request_string(route.get("base_url"))
@@ -2144,7 +2131,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self, runtime_kwargs: dict[str, Any], model: str, *, requested_model: Optional[str],
         requested_provider: Optional[str], route: Optional[dict[str, Any]], session_model: Optional[str],
         confirmed_runtime_lock: bool, gateway_session_key: Optional[str], session_id: Optional[str],
-        require_selected_provider: bool = False) -> tuple:
+        require_selected_provider: bool = False, session_override: Any = _REQUEST_OPTION_MISSING) -> tuple:
         """Apply the model/provider precedence chain for one agent (mutates ``runtime_kwargs``):
         confirmed Browser lock > session ``/model`` override > session-persisted model >
         model_routes alias > per-request provider/model > global defaults. A confirmed lock
@@ -2158,9 +2145,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_key = gateway_session_key or session_id
         session_row_model = _clean_request_string(session_model)
         current_provider = _clean_request_string(runtime_kwargs.get("provider"))
-        session_override = None if confirmed_runtime_lock else self._session_model_override_for(session_key)
-        # Model-string precedence (override > session-persisted > global) is owned by
-        # hermes_cli.model_switch.resolve_effective_model.
+        if session_override is _REQUEST_OPTION_MISSING:  # else the caller has read it
+            session_override = None if confirmed_runtime_lock else self._session_model_override_for(session_key)
+        # Owns the model-string precedence (override > session-persisted > global).
         from hermes_cli.model_switch import resolve_effective_model
         if session_override:
             model = resolve_effective_model(session_override, None, model)
@@ -2170,6 +2157,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 target_model=model, required=require_selected_provider and not (
                     session_override.get("api_key") and session_override.get("base_url")))
             _apply_runtime_agent_overrides(runtime_kwargs, session_override)
+            if session_override.get("api_key"):  # never the provider's pool at an alias's own endpoint
+                runtime_kwargs["credential_pool"] = session_override.get("credential_pool")
             if route or request_model or request_provider:
                 logger.debug(
                     "api_server request selection skipped: session /model override wins for %s",

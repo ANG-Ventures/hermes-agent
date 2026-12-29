@@ -301,6 +301,7 @@ def test_stale_marker_pages_once_and_is_not_replayed(home, monkeypatch):
     _seed()
     owner = _owner(home.path, "run", signal.SIGTERM)
     assert owner.swept == [JOB_ID], owner.err[-3000:]
+    marked = _job()["replay_pending"]["marked_at"]
 
     _shift_clock(monkeypatch, 6 * 3600 + 60)  # the gateway stayed down past the window
     _restart()
@@ -308,7 +309,7 @@ def test_stale_marker_pages_once_and_is_not_replayed(home, monkeypatch):
     assert _fire_if_due() == []
     assert len(home.pages) == 1
     key, text = home.pages[0]
-    assert key == f"stale-{JOB_ID}"
+    assert key == f"stale-{JOB_ID}-{_epoch(marked)}"
     assert JOB_ID in text and f"hermes cron resume {JOB_ID} --run-now" in text
 
     _restart()
@@ -325,6 +326,7 @@ def test_stale_marker_retires_job_so_catchup_scan_cannot_fire_it(home, monkeypat
     _seed()
     owner = _owner(home.path, "run", signal.SIGTERM)
     assert owner.swept == [JOB_ID], owner.err[-3000:]
+    marked = _job()["replay_pending"]["marked_at"]
 
     _shift_clock(monkeypatch, 7 * 3600)  # past the 6 h cap, inside the 24 h catch-up window
     _restart()
@@ -341,7 +343,7 @@ def test_stale_marker_retires_job_so_catchup_scan_cannot_fire_it(home, monkeypat
         tick(verbose=False, sync=True)
     run.assert_not_called()
     assert _fire_if_due() == []
-    assert [k for k, _ in home.pages] == [f"stale-{JOB_ID}"]
+    assert [k for k, _ in home.pages] == [f"stale-{JOB_ID}-{_epoch(marked)}"]
     assert f"hermes cron resume {JOB_ID} --run-now" in home.pages[0][1]
 
     # The page's re-run command re-arms it.
@@ -470,10 +472,13 @@ def test_two_cutoffs_of_one_job_have_two_page_keys(home, monkeypatch, record, fi
     monkeypatch.setattr(jobs, "_claim_owner_is_dead", lambda claim: True)
     _seed()
     job = _job()
-    # Two boots over the same persisted record, then a different cutoff in the same second.
+    # Two boots over the same persisted record, then a different cutoff in the same second. Nothing ends a page, so a
+    # record with no readable time is named by the boot that found it, never by the bare job id.
+    boots = []
     for stamp in ("2025-01-01T00:00:00+00:00", "2025-01-01T00:00:00+00:00",
                   "2025-01-01T00:00:00.000001+00:00", "unreadable", None):
         _shift_clock(monkeypatch, 60)
+        boots.append(_epoch(jobs._hermes_now().isoformat()))
         jobs.save_jobs([{**job, record: {"by": "gone", field: stamp}}])
         if kind == "orphaned":
             assert shutdown_replay.release_orphaned_claims() == [JOB_ID]
@@ -481,7 +486,8 @@ def test_two_cutoffs_of_one_job_have_two_page_keys(home, monkeypatch, record, fi
             assert shutdown_replay.consume_replay_markers()[kind] == [JOB_ID]
     key = f"{kind}-{JOB_ID}"
     assert [k for k, _ in home.pages] == [
-        f"{key}-1735689600", f"{key}-1735689600", f"{key}-1735689600.000001", key, key,
+        f"{key}-1735689600", f"{key}-1735689600", f"{key}-1735689600.000001",
+        f"{key}-{boots[3]}", f"{key}-{boots[4]}",
     ]
 
 

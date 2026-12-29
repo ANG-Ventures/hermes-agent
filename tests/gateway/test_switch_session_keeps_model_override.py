@@ -1,10 +1,8 @@
-"""A /model pin belongs to the chat route (session_key), not to one session_id (#119864).
+"""A /model pin belongs to the chat, not to one session_id (#119864).
 
 ``SessionStore.switch_session()`` re-points a key at another session id for non-boundary
-reasons too (async-delegation re-pin, compression-tip binding heal, CLI handoff, /branch), so
-the persisted ``model_override`` must ride along. ``reset_session()`` (/new) is a deliberate
-conversation boundary and must keep dropping it — otherwise the next turn's
-``_rehydrate_session_model_override`` resurrects the override the user reset away.
+reasons too (async-delegation re-pin, compression-tip binding heal, CLI handoff, /branch), and
+``reset_session()`` starts a new one. Neither touches the pin: only ``/model`` sets or clears it.
 """
 from unittest.mock import patch
 
@@ -43,17 +41,19 @@ def test_switch_session_keeps_model_override_on_the_route(store):
     key = _pinned_key(store)
     switched = store.switch_session(key, "other_session_id")
     assert switched is not None and switched.session_id == "other_session_id"
-    assert switched.model_override == OVERRIDE
     assert store.get_model_override(key) == OVERRIDE
 
 
-def test_reset_session_still_drops_persisted_model_override(store):
-    """Control: /new is a boundary; a restart or the next turn must not resurrect the pin."""
+def test_reset_session_leaves_the_pin_and_a_clear_stays_cleared(store):
+    """A fresh session runs the chat's choice; once cleared, no later session brings it back."""
     key = _pinned_key(store)
     fresh = store.reset_session(key)
     assert fresh is not None and fresh.is_fresh_reset
-    assert fresh.model_override is None
-    assert store.get_model_override(key) is None
+    assert fresh.model_override_identity is None  # the route carries no copy
+    assert store.lookup_persisted_route_identity(key).identity == OVERRIDE
+    store.set_model_override(key, None)
+    store.reset_session(key)
+    assert store.lookup_persisted_route_identity(key).state == "absent"
 
 
 IDENTITY = {"model": "nous/hermes-4", "provider": "nous", "api_mode": "chat_completions"}

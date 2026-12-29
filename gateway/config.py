@@ -14,6 +14,7 @@ from typing import Dict, List, Optional, Any, Callable
 from enum import Enum
 
 from hermes_cli.config import get_hermes_home
+from hermes_cli.mem_trim import DEFAULT_FULL_COLLECTION_THRESHOLD, MAX_FULL_COLLECTION_THRESHOLD
 from agent.secret_scope import current_secret_scope, get_secret as _get_secret
 from gateway.shutdown_watchdog import (
     DEFAULT_LIVENESS_STARVATION_LOAD_FACTOR,
@@ -746,7 +747,7 @@ def _discovered_registry_entry(platform: Platform):
 
 # Top-level bool-ish keys read verbatim (no nested ``gateway.`` fallback) with their defaults.
 _TOPLEVEL_BOOL_DEFAULTS = {
-    "write_sessions_json": True, "always_log_local": True, "filter_silence_narration": True,
+    "write_sessions_json": False, "always_log_local": True, "filter_silence_narration": True,
     "group_sessions_per_user": True, "thread_sessions_per_user": False,
 }
 
@@ -758,11 +759,10 @@ class GatewayConfig:
     reset_triggers: list[str] = field(default_factory=lambda: ["/new", "/reset"])
     quick_commands: dict[str, Any] = field(default_factory=dict)  # slash commands that bypass the agent loop
     sessions_dir: Path = field(default_factory=lambda: get_hermes_home() / "sessions")
-    # Legacy sessions.json mirror of the routing index (primary: state.db) for external tooling / downgrades.
-    # The primary copy lives in state.db (gateway_routing table, #9006). Default True for backward
-    # compatibility with external tooling and downgrade safety; set gateway.write_sessions_json: false in
-    # config.yaml to stop producing the file.
-    write_sessions_json: bool = True
+    # Also write the routing index (state.db's gateway_routing table, #9006) to the legacy sessions.json on
+    # every full save, for external tooling or before a downgrade. Off, the file is written only when state.db
+    # refused a save, and once when old aliases retire.
+    write_sessions_json: bool = False
     always_log_local: bool = True  # Always save cron outputs to local files
     # Drop outbound "silence narration" (*(silent)*, 🔇, a bare ".") that ping-pongs in bot-to-bot
     # channels; a substrate guard that survives prompt drift.
@@ -813,6 +813,8 @@ class GatewayConfig:
     # starvation with no successful probe.
     liveness_starvation_load_factor: float = DEFAULT_LIVENESS_STARVATION_LOAD_FACTOR
     liveness_starvation_max_hold_s: float = DEFAULT_LIVENESS_STARVATION_MAX_HOLD_S
+    # Third ``gc.set_threshold`` value of the gateway process (hermes_cli/mem_trim.py); 10 is CPython's own.
+    gc_full_collection_threshold: int = DEFAULT_FULL_COLLECTION_THRESHOLD
     # What happens when the LAST messaging adapter goes down. ``exit`` (default) shuts the gateway
     # down with the failure verdict so a supervising service manager (systemd/launchd) restarts it;
     # ``stay_alive`` keeps the process running and leaves recovery to the reconnect watcher — for
@@ -843,7 +845,7 @@ class GatewayConfig:
         "max_concurrent_sessions", "max_concurrent_turns", "user_turn_reserve",
         "startup_resume_concurrency", "multiplex_profiles",
         "liveness_starvation_load_factor", "liveness_starvation_max_hold_s",
-        "on_all_adapters_down",
+        "on_all_adapters_down", "gc_full_collection_threshold",
         "room_link_url", "systemd_watchdog_seconds", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
@@ -987,7 +989,7 @@ class GatewayConfig:
             platforms=by_platform("platforms", PlatformConfig.from_dict, dicts_only=True),
             reset_triggers=data.get("reset_triggers", ["/new", "/reset"]),
             quick_commands=_coerce_dict(data.get("quick_commands", {})),
-            sessions_dir=Path(data["sessions_dir"]) if "sessions_dir" in data else get_hermes_home() / "sessions",
+            sessions_dir=_sessions_dir(data, get_hermes_home()),
             **{name: _gateway_bool(data.get(name), default) for name, default in _TOPLEVEL_BOOL_DEFAULTS.items()},
             stt_enabled=_gateway_bool(stt_setting("stt_enabled", "enabled"), True),
             stt_echo_transcripts=_gateway_bool(stt_setting("stt_echo_transcripts", "echo_transcripts"), True),
@@ -1002,6 +1004,9 @@ class GatewayConfig:
             liveness_starvation_load_factor=liveness_starvation_load_factor,
             liveness_starvation_max_hold_s=liveness_starvation_max_hold_s,
             max_concurrent_sessions=max_concurrent_sessions,
+            gc_full_collection_threshold=min(MAX_FULL_COLLECTION_THRESHOLD, _coerce_optional_positive_int(
+                pick("gc_full_collection_threshold"), key_label("gc_full_collection_threshold")
+            ) or DEFAULT_FULL_COLLECTION_THRESHOLD),
             unauthorized_dm_behavior=_normalize_choice(data.get("unauthorized_dm_behavior"), UNAUTHORIZED_DM_BEHAVIORS, "pair"),
             unauthorized_dm_decline_message=str(data.get("unauthorized_dm_decline_message") or "").strip(),
             max_concurrent_turns=turn_limits["max_concurrent_turns"],
@@ -1033,6 +1038,17 @@ class GatewayConfig:
         return "public" if choice is None else choice
 
 
+def _sessions_dir(data: dict, home: Path) -> Path:
+    return Path(data["sessions_dir"]) if "sessions_dir" in data else home / "sessions"
+
+
+def gateway_sessions_dir(home: Path) -> Path:
+    """``GatewayConfig.sessions_dir`` of the gateway that runs from *home*, without the full load (which
+    writes *home*'s bridged settings into this process's env). Only ``gateway.json`` can set it."""
+    from gateway import config_loader
+    return _sessions_dir(config_loader.load_legacy_gateway_json(home), home)
+
+
 def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
     """Load gateway configuration. Priority: env > ~/.hermes/config.yaml > legacy gateway.json > defaults.
 
@@ -1043,7 +1059,7 @@ def load_gateway_config(*, strict: bool = False) -> GatewayConfig:
 
     _home = get_hermes_home()
     version = gate_config_version()
-    gw_data = config_loader.load_legacy_gateway_json(_home)
+    gw_data = config_loader.load_legacy_gateway_json(_home, strict=strict)
     # One transaction through typed construction, overrides and validation: the runner's authorization
     # reads the bridged env, so a load that fails after the YAML overlay must not leave its writes.
     with yaml_env_transaction():

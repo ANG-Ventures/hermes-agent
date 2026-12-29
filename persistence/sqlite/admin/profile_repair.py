@@ -17,12 +17,15 @@ empty (no rows, no messages, no payload) without opening anything.
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from contextlib import contextmanager
 from typing import Any, Callable, Collection, Iterable, Iterator, Literal, Mapping, Optional
 
 from persistence.sqlite._state.common import _id_chunks, _placeholders as _session_ids_placeholders
 from persistence import SessionId, SessionLedgered
-from persistence.core.admin import MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove, SessionFileRelease
+from persistence.core.admin import (
+    MoveProgress, ProfileRepairAdmin, SessionCopyMarks, SessionFileMove, SessionFileRecord, SessionFileRelease,
+)
 from persistence.core.keys import session_key_profile
 from session_retention import emit_session_deleted
 from session_rules.route_entries import _session_key_namespace
@@ -327,7 +330,7 @@ class SQLiteProfileRepairAdmin(AdminFile):
             return None
 
         def _read(conn):
-            row = _session_row_payload(conn, session_id)
+            row = _session_row_payload(conn, session_id, with_rows=True)
             if row is None:
                 return None
             messages = [dict(r) for r in conn.execute(
@@ -399,6 +402,15 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def sessions_in_files(self) -> list[str]:
         return [] if self._absent() else session_move.sessions_in_files(self)
 
+    def session_file_registry(self) -> list[SessionFileRecord]:
+        return [] if self._absent() else session_move.registry(self)
+
+    def session_file_record(self, path: Path) -> Optional[SessionFileRecord]:
+        return session_move.record_of(Path(path))
+
+    def set_session_file_aside(self, session_id: str) -> Optional[Path]:
+        return session_move.set_aside(self.db_path.parent, session_id)
+
     def heat_session(self, session_id: str, *, source: Optional[str] = None,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
         return session_move.heat(self, session_id, source=source, on_step=on_step or (lambda step: None))
@@ -406,13 +418,18 @@ class SQLiteProfileRepairAdmin(AdminFile):
     def fold_session(self, session_id: str, *, offline: bool = False,
                      on_step: Optional[Callable[[str], None]] = None) -> SessionFileMove:
         self._require_writable("fold_session")
-        return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
+        with translated():  # a failure of the session's file is the contract's error too, not a raw sqlite3 one
+            return session_move.fold(self, session_id, offline=offline, on_step=on_step or (lambda step: None))
 
-    def release_session_file(self, session_id: str, *, dry_run: bool = False) -> SessionFileRelease:
-        return session_move.release(self, session_id, dry_run=dry_run)
+    def release_session_file(self, session_id: str, *, dry_run: bool = False,
+                             discard_file: bool = False) -> SessionFileRelease:
+        return session_move.release(self, session_id, dry_run=dry_run, discard_file=discard_file)
 
     def sweep_session_files(self, *, now: Optional[float] = None) -> dict[str, int]:
         return session_move.sweep(self, now=now)
+
+    def remove_session_files(self, session_ids: Iterable[str]) -> int:
+        return 0 if self._absent() else session_move.trash_removed(self, session_ids)
 
     def import_moved_session(
         self, payload: Mapping[str, Any], *, profile_name: str, replace: bool = False,
@@ -471,7 +488,8 @@ class SQLiteProfileRepairAdmin(AdminFile):
         behind are detached (the same FK rule as a session delete); topic bindings on the row
         cascade with it. Fires ``on_session_delete`` (``reason="profile_repair"``) after the commit."""
         def _do(conn) -> bool:
-            if conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+            # Read again here: the session may have gone to a file of its own since it was exported.
+            if _session_row_payload(conn, session_id, with_rows=True) is None:
                 return False
             orphaned_child_ids, affected_root_ids = _collect_orphan_effective_last_active_targets(
                 conn, [session_id])

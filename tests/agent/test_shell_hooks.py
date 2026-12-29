@@ -1185,7 +1185,7 @@ def test_unroutable_script_hook_names_the_remediation(tmp_path):
 
 
 @pytest.mark.platforms("posix")
-def test_real_tool_hooks_receive_only_the_owning_workers_identity(tmp_path, monkeypatch):
+def test_real_tool_hooks_receive_only_the_owning_workers_identity(tmp_path, monkeypatch, kanban_worker):
     import shlex
     import sys
     from contextlib import nullcontext

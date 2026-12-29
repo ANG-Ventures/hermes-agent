@@ -18,9 +18,11 @@ import pytest
 from tools import rail_preflight as rp
 from hermes_cli import kanban_worker_hosts as kwh
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture(autouse=True)
-def _clean(monkeypatch):
+def _clean(monkeypatch, kanban_worker):
     rp._emitted.clear()
     rp._probe_ok.clear()
     monkeypatch.setattr(kwh, "BOOT_PLACED_HOST", None)
@@ -33,7 +35,6 @@ def _clean(monkeypatch):
 
 def _worker(monkeypatch, task="t_rail0001"):
     monkeypatch.setenv("HERMES_KANBAN_TASK", task)
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)  # fail-open grant == owning worker
 
 
 def _placed(monkeypatch, host="ace-ai"):

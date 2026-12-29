@@ -1849,7 +1849,7 @@ class TestRunConversation:
         assert msgs[-1].get("role") == "assistant"
         assert "cut off" in (msgs[-1].get("content") or "").lower()  # merged copy wording
 
-    def test_kanban_block_called_on_iteration_exhaustion(self, agent, monkeypatch):
+    def test_kanban_block_called_on_iteration_exhaustion(self, agent, monkeypatch, execution_from_env, kanban_worker):
         """Regression: kanban worker must signal the dispatcher when its
         iteration budget is exhausted, otherwise the task silently re-runs
         forever without ever tripping the failure_limit circuit breaker

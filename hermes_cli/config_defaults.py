@@ -810,10 +810,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Absolute server compaction trigger (input tokens). None follows the local trigger with a
         # safety margin; explicit values only clamp downward so the server goes first.
         "codex_responses_compact_threshold": None,
-        # in_place: compaction rewrites the message list and system prompt WITHOUT rotating the
-        # session id (no parent_session_id chain, no `name #N` renumbering), avoiding the session-rotation
-        # bug cluster. Pre-compaction turns are soft-archived under the same id (active=0, compacted=1) —
-        # still session_search-able. False = legacy rotating-compaction path.
+        # in_place: compaction rewrites the message list and system prompt on the SAME session id; older
+        # turns are soft-archived under it (active=0, compacted=1), still session_search-able. False
+        # (a new session id per compaction) is refused on this fork: cards, wakes and processes would
+        # hold a dead session id. One ERROR per profile and process, then compaction runs in place.
         "in_place": True,
         # Per-model threshold overrides: keys substring-match the model name (longest wins), values
         # replace the global `threshold`, e.g. {"glm-5.2": 0.40}. Prefix a key with "<provider>:" to
@@ -1769,9 +1769,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # skill_search tool. suggestions: up to 3 optional hints on each user message (never loads).
         "search": {"enabled": False},
         "suggestions": {"enabled": False},
-        # One thread keeps the skill index and hint index current for every turn (agent/skills_refresh.py).
-        # false = each turn walks the skill folders itself, slower. Applies without a restart.
-        "background_refresh": True,
+        # One thread keeps the indexes a turn and skill_view read current; false = walk the folders each time.
+        "background_refresh": True,  # agent/skills_refresh.py; false turns name_index off too
+        "name_index": True,  # tools/skill_name_index.py; both apply without a restart
     },
 
     # Curator — background maintenance of AGENT-CREATED skills (never hub-installed): marks
@@ -2220,10 +2220,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "output_retention": 50,
         # Timeout (seconds) for a no-agent cron script. Env: HERMES_CRON_SCRIPT_TIMEOUT. Keep in
         # sync with cron.scheduler._DEFAULT_SCRIPT_TIMEOUT.
-        # Restart catch-up window (seconds) for one-shot jobs. A one-shot whose
-        # run time fell inside a gateway restart fires late on boot (with a
-        # "fired late by N min" note prepended to its prompt) when it is past
-        # due by at most this much; beyond it the job is removed and a loud
+        # Restart catch-up window (seconds) for one-shot jobs. A one-shot whose run time fell inside a
+        # gateway restart fires late on boot (with a "fired late by N min" note prepended to its
+        # prompt) when it is past due by at most this much; beyond it the job is removed and a loud
         # MISSED notice is delivered. 0 = the old 120s grace only. Default 6h.
         "oneshot_catchup_s": 21600,
         # Cron script runner (`hermes cron runner`, cron/script_runner.py): when true in the
@@ -2242,22 +2241,23 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # ── FORK-ONLY knobs (parity merge 2026-08-07) ─────────────────────────
     # Re-homed here from hermes_cli/config.py when upstream extracted
     # DEFAULT_CONFIG into this module. Fork-owned; keep on future syncs.
-        # Suppress the IMMEDIATE per-run failure page when a self-healing
-        # RECURRING job fails on a TRANSIENT provider-capacity/rate-limit/timeout
-        # blip (e.g. the Claude sub relay returns 503 "no eligible sub" when the
-        # subscription pool is momentarily capped). The run is still recorded
-        # (last_status reflects the error, output is saved) and the separate
-        # consecutive-sample monitor still pages loud when the condition
-        # persists — this only silences the single-blip chat noise from a job
-        # that re-fires on its own schedule. One-shot jobs are never suppressed
-        # (their only signal is that one delivery). Set false to restore the old
-        # page-on-every-transient-failure behavior.
+        # Suppress the IMMEDIATE per-run failure page when a self-healing RECURRING job fails on a
+        # TRANSIENT provider-capacity/rate-limit/timeout blip (e.g. the Claude sub relay returns 503
+        # "no eligible sub" when the subscription pool is momentarily capped). The run is still
+        # recorded (last_status reflects the error, output is saved) and the separate
+        # consecutive-sample monitor still pages loud when the condition persists — this only
+        # silences the single-blip chat noise from a job that re-fires on its own schedule. One-shot
+        # jobs are never suppressed (their only signal is that one delivery). Set false to restore
+        # the old page-on-every-transient-failure behavior.
         "suppress_transient_failure_page": True,
         # Deliver target (deliver grammar, e.g. "discord:<logs channel id>") for the "run was cut
         # short by a gateway restart" notice of a RECURRING job, which simply re-runs on schedule.
         # "" = the job's failure lane (failure_deliver, else deliver). Real failures are never
         # rerouted; one-shots, finite repeat.times jobs and failure-lane=local jobs keep their own lane.
         "interrupt_deliver": "",
+        "fallback_alert_deliver": "",  # where "ran on a fallback model" alerts go; "" = built-in; a job's own wins
+        # Fallback lanes a NEW job on a claude-a* lane gets when it names none; [] = its own lane only.
+        "a_lane_fallback_providers": ["claude-dtlr", "claude-btpr"],
         "media_send_timeout_seconds": 300,
         # Managed systemd gateway with no user session (containers, no linger): false runs
         # cron jobs as a direct external subprocess (warns once; no cgroup isolation), true
@@ -2289,9 +2289,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "templates_roots": [],
     },
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
-    # prs, reviews, run_workers: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
-    # executions, turn_facts: each profile's own; executions is read once per process (a change waits for a restart).
-    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "conversations": "off", "executions": "off", "turn_facts": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db
+    # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
+    # executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
+    "records": {"prs": "off", "reviews": "off", "run_workers": "off", "workspaces": "off", "conversations": "off", "card_homes": "off", "owed_wakes": "off", "executions": "off", "turn_facts": "off", "cron_occurrences": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
@@ -2529,8 +2529,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
                       # from card PROSE (CARD_NEEDS / studio_needs, the legacy body list, a capability sniffed from
                       # the body or inferred from a skill NAMED in the body) never holds a card on the Studio; it
                       # is recorded as the placement event's `advisory` plus one card comment, and the card starts
-                      # on a pool host. A `requires:` line, an attached skill or a structural fact still holds it.
-                      # false = the hold before t_c82eded0 (kill switch).
+                      # on a pool host; a CARD_NEEDS word only prefers the pool hosts that have what it names. A
+                      # `requires:` line, an attached skill or a structural fact still holds it. false = the old hold.
                       "prose_pins_advisory": True,
                       # capability_block_excludes_host (t_ab345afe; ROOT config, read per tick): when a card's
                       # last run blocked kind=capability on pool host H, its next unpinned placement skips H (by
@@ -3035,7 +3035,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Keep writing the legacy ~/.hermes/sessions/sessions.json mirror of the routing index
         # (primary copy: state.db gateway_routing table). True for external tooling and downgrade
         # safety; False stops producing the file.
-
         # Host-starvation classification for the loop watchdog's missed-probe
         # escalation (gateway/shutdown_watchdog.py). Exit 75 assumes a WEDGED
         # loop that a supervised restart recovers; a CPU-starved host is not a
@@ -3049,7 +3048,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # PHASE=liveness_starved_giveup.
         "liveness_starvation_load_factor": 2.0,
         "liveness_starvation_max_hold_s": 900.0,
-        "write_sessions_json": True,
+        "gc_full_collection_threshold": 10,  # third gc.set_threshold value, read at start; higher = fewer all-thread stops, cycles freed later
+        "write_sessions_json": False,
         # One gateway for every profile on this host: the DEFAULT profile's gateway also connects
         # each named profile's bots (their own .env / config.yaml, per-profile secret scope) and
         # stamps the profile into session keys. This is the ONLY supported topology — there is no

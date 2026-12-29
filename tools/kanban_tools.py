@@ -18,10 +18,11 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-from agent.delegation_context import owned_kanban_task
+from agent import execution
+from agent.delegation_context import DELEGATED_CHILD_ENV_MARKER
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
-from hermes_cli.kanban_identity import harness_of, safe_comment_provenance, verified_profile_author
+from hermes_cli.kanban_identity import harness_of, inherited_card, safe_comment_provenance, verified_profile_author
 from tools.kanban_attach_source import Unreadable, read_attach_path
 from tools.registry import no_cache_check_fn, registry, tool_error
 from hermes_cli.config import cfg_get, load_config
@@ -39,6 +40,7 @@ from tools.kanban_tools_schemas import (
 
 logger = logging.getLogger(__name__)
 klh = Module("hermes_cli.kanban_linear_holds")
+_kbn = Module("hermes_cli.kanban_db_notify")
 
 
 def _current_session_id() -> Optional[str]:
@@ -103,7 +105,7 @@ def _is_delegated_child_context() -> bool:
 def _is_dispatcher_owned_worker() -> bool:
     """False for delegate_task children AND for cron jobs fired in-process from
     a worker — i.e. whenever HERMES_KANBAN_* is present but not ours."""
-    return _delegation_ctx("is_dispatcher_owned_worker_context", True)
+    return execution.current().owns_card and not os.environ.get(DELEGATED_CHILD_ENV_MARKER)
 
 
 def _owned_worker_task_id() -> Optional[str]:
@@ -119,7 +121,7 @@ def _owned_worker_task_id() -> Optional[str]:
     """
     if not _is_dispatcher_owned_worker():
         return None
-    return os.environ.get("HERMES_KANBAN_TASK") or None
+    return execution.current().task_id
 
 
 def _visible(*, to_env_worker: bool) -> bool:
@@ -127,7 +129,7 @@ def _visible(*, to_env_worker: bool) -> bool:
     (HERMES_KANBAN_TASK) per flag; else the profile toolset decides."""
     if _is_delegated_child_context():
         return False
-    if os.environ.get("HERMES_KANBAN_TASK") and _is_dispatcher_owned_worker():
+    if inherited_card() and _is_dispatcher_owned_worker():
         return to_env_worker
     return _profile_has_kanban_toolset()
 
@@ -247,8 +249,8 @@ def _loud_refusal(tool_name: str, args: dict, error: str) -> str:
     if tool_name not in _LOUD_REFUSAL_TOOLS:
         return error
     tid = args.get("task_id") if isinstance(args.get("task_id"), str) else None
-    tid = tid or os.environ.get("HERMES_KANBAN_TASK")
-    if not tid or (os.environ.get("HERMES_KANBAN_TASK") and not owned_kanban_task()):
+    tid = tid or inherited_card()
+    if not tid or (inherited_card() and not _owned_worker_task_id()):
         return error  # a run that only inherited the worker's environment writes nothing to a card, not even this
     try:
         message = json.loads(error).get("error", error)
@@ -290,12 +292,7 @@ def _default_task_id(arg: Any) -> Optional[str]:
         # A cron job fired in-process from a worker must never inherit the
         # worker's task id as an implicit default.
         return None
-    env_tid = os.environ.get("HERMES_KANBAN_TASK")
-    if env_tid:
-        val = env_tid.strip()
-        if val:
-            return val
-    return None
+    return execution.current().task_id
 
 
 def _require_task_id(args: dict) -> str:
@@ -308,29 +305,21 @@ def _require_task_id(args: dict) -> str:
     tid = _default_task_id(args.get("task_id"))
     if tid:
         return tid
-    if os.environ.get("HERMES_KANBAN_TASK"):
+    if inherited_card():
         # Env task present but not usable here (delegate child / cron run beside
         # a worker): it is not this session's to default to.
         raise _Reject(
             "task_id is required: this session does not own the inherited "
             "HERMES_KANBAN_TASK, so it is not a valid default. Pass an explicit "
-            "task_id.")
+            "task_id. For a hand-started worker use hermes chat --kanban-worker.")
     raise _Reject(
         "task_id is required: this session has no dispatcher-assigned task to "
         "default to. Pass an explicit task_id; discover task ids with kanban_list.")
 
 
-def _own_task_env(task_id: str, var: str) -> Optional[str]:
-    """``$var`` only when this worker OWNS ``task_id`` (not merely inherited it); else None."""
-    return os.environ.get(var) if task_id and owned_kanban_task() == task_id else None
-
 def _worker_run_id(task_id: str) -> Optional[int]:
     """This worker's dispatcher run id when it is scoped to task_id."""
-    raw = _own_task_env(task_id, "HERMES_KANBAN_RUN_ID")
-    try:
-        return int(raw) if raw else None
-    except ValueError:
-        return None
+    return execution.current().run_id if task_id and _owned_worker_task_id() == task_id else None
 
 
 def _live_comments_refusal(conn, tid: str, verb: str) -> Optional[str]:
@@ -351,8 +340,8 @@ def _stamp_worker_session_metadata(task_id: str, metadata: Optional[dict]) -> Op
 def _reject_inherited_task_mutation(tid: str, env_tid: Optional[str] = None) -> None:
     """Refuse a mutation of the card whose ``HERMES_KANBAN_TASK`` this execution inherited
     without owning it; naming it explicitly must not stand in for the dispatcher's grant."""
-    env_tid = env_tid if env_tid is not None else (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
-    if env_tid and tid == env_tid and not owned_kanban_task():
+    env_tid = env_tid if env_tid is not None else (inherited_card() or "").strip()
+    if env_tid and tid == env_tid and not _owned_worker_task_id():
         raise _Reject(
             f"refusing to mutate task {tid}: this run inherited it from the Kanban worker that "
             "fired it and does not own it. Report findings in this run's output or file a new "
@@ -368,11 +357,11 @@ def _enforce_worker_task_ownership(tid: str) -> None:
     a buggy or prompt-injected worker that passed an explicit ``task_id`` for some other task could corrupt
     sibling or cross-tenant runs (see #19534).
     """
-    env_tid = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    env_tid = (inherited_card() or "").strip()
     if not env_tid:
         # Orchestrator or CLI context — no task-scope restriction.
         return
-    if not owned_kanban_task():
+    if not _owned_worker_task_id():
         # Presence of HERMES_KANBAN_TASK proves a grant exists in this process TREE,
         # not that it belongs to the reader: children and in-process cron jobs
         # inherit HERMES_KANBAN_*, so ``tid == env_tid`` matches trivially (a nested
@@ -383,7 +372,7 @@ def _enforce_worker_task_ownership(tid: str) -> None:
             f"task {env_tid} but does not own it. Worker authority belongs to the single "
             "dispatcher-spawned process and is not inherited by nested processes, "
             "delegate_task children, or in-process cron jobs. Report results to the owning "
-            "worker instead.")
+            "worker instead. For a hand-started worker use hermes chat --kanban-worker.")
     if tid != env_tid:
         from hermes_cli.kanban_db_board_registry import worker_scope_refusal
         raise _Reject(worker_scope_refusal(env_tid, tid))
@@ -410,7 +399,7 @@ def _worker_guard(tool_name: str, args: dict) -> str:
     _enforce_worker_task_ownership(tid)
     if (
         tool_name in _RUN_LIFECYCLE_TOOLS
-        and owned_kanban_task()
+        and _owned_worker_task_id()
         and _worker_run_id(tid) is None
     ):
         raise _Reject(
@@ -446,6 +435,9 @@ def _board(board: Optional[str], *, verb: str, card_ids: Iterable[Optional[str]]
     from hermes_cli import kanban_board_select as kbsel
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    now = execution.current()
+    if now.task_id and not kb.kanban_sandbox_enabled() and (now.board_pin or "") != kb.raw_db_pin():
+        raise _Reject("Worker board pin changed since launch; refusing to address another board.")
     slug = kbsel.resolve_slug(board, verb=verb, card_ids=[str(c) for c in card_ids if c])
     if slug == kb.PINNED_SLUG:  # a pin outside every board's layout: the pin routes the open
         scope, target = contextlib.nullcontext(), None
@@ -454,6 +446,8 @@ def _board(board: Optional[str], *, verb: str, card_ids: Iterable[Optional[str]]
     with scope:
         conn = kbc.connect(board=target)
         try:
+            if now.board_id and not kb.board_identity_matches(conn, now.board_id):
+                raise _Reject("This board does not match the worker execution.")
             yield kb, conn
         finally:
             try:
@@ -696,7 +690,7 @@ def register_current_worker_from_env() -> bool:
     (``adopt_worker_pid``). False only when the board says the run was already reclaimed:
     the caller must exit. Anything unreadable (no run id, delegate child, board error)
     lets the worker run, as before."""
-    tid = os.environ.get("HERMES_KANBAN_TASK")
+    tid = inherited_card()
     if not tid:
         return True
     run_id = _worker_run_id(tid)
@@ -715,7 +709,7 @@ def _off_turn(write: Callable[[], bool]) -> Callable[..., bool]:
     """``write`` when a heartbeat is due, off the turn; True iff it succeeded while the turn waited."""
     def heartbeat(progress_at: Optional[float] = None) -> bool:
         global _auto_heartbeat_last_attempt, _auto_heartbeat_progress_at
-        if not os.environ.get("HERMES_KANBAN_TASK") or _is_delegated_child_context():
+        if not inherited_card() or _is_delegated_child_context():
             # An in-process delegate child's activity is not the worker's liveness; checked before
             # stamping the window so a chatty child cannot starve the worker's own heartbeat.
             return False
@@ -739,7 +733,7 @@ def heartbeat_current_worker_from_env() -> bool:
     succeed. ``HERMES_KANBAN_RUN_ID`` pins the run row so a reclaimed stale run is not
     heartbeated; ``HERMES_KANBAN_CLAIM_LOCK`` absent -> default claimer (local workers)."""
     global _auto_heartbeat_fence_warned
-    tid = os.environ["HERMES_KANBAN_TASK"]
+    tid = execution.current().task_id
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, verb="worker", card_ids=(tid,), quiet_close=True) as (kb, conn):
@@ -811,7 +805,7 @@ def inject_new_comments_from_env(agent: Any) -> bool:
     global _comment_poll_last_attempt
     # Operator notes address the dispatcher-owned worker; a delegate_task child sharing
     # this process must neither receive them nor advance the shared watermark (#112817).
-    tid = os.environ.get("HERMES_KANBAN_TASK") if _is_dispatcher_owned_worker() else None
+    tid = _owned_worker_task_id()
     now = time.monotonic()
     if (not tid or agent is None or not hasattr(agent, "steer")
             or _throttled(_comment_poll_last_attempt, now, _COMMENT_POLL_MIN_INTERVAL_SECONDS)):
@@ -1865,8 +1859,9 @@ def _handle_create(args: dict, **kw) -> str:
     force_model = args.get("force_model")
     model_rewritten = None  # G7 (t_1e1450d1): a RETIRED id becomes its successor unless forced
     if model_override and not (force_model or "").strip():
-        from hermes_cli.model_registry import retired_rewrite
-        model_override, model_rewritten = retired_rewrite(model_override)
+        from hermes_cli.model_registry import retired_resolve
+        model_override, note, refusal = retired_resolve(model_override)
+        model_rewritten = note or refusal
     allow_flagship = args.get("allow_flagship")
     # The board's create code sees every caller's REAL body; the hook sees one agent's call (t_4743853f).
     body = args.get("body")
@@ -1890,8 +1885,7 @@ def _handle_create(args: dict, **kw) -> str:
                 raise _Reject(f"invalid until {until_raw!r} (+<N>[smhd], epoch seconds or ISO-8601)")
         from gateway.session_context import get_session_env
         from agent.subagents.background import _current_origin_session_id
-        self_tid = (os.environ.get("HERMES_KANBAN_TASK")
-                    if _is_dispatcher_owned_worker() else None)
+        self_tid = _owned_worker_task_id()
         self_task = store.get_task(self_tid) if self_tid else None
         # The worker/API runtime may be transient; the owning task's origin is durable.
         # The ambient id is the request-scoped ContextVar binding, not the process-global
@@ -2011,7 +2005,7 @@ def _handle_create(args: dict, **kw) -> str:
                    **({"assignee_remapped": assignee_remap} if assignee_remap else {}),
                    **({"model_rewritten": model_rewritten}
                       if model_rewritten and store.get_task(new_tid).model_override
-                      in (model_override, model_override.partition("/")[2]) else {}),
+                      in (model_override.strip(), model_override.strip().partition("/")[2]) else {}),
                    **({"model_canonicalised": _canon} if (_canon := _slot_note(
                        model_override, store.get_task(new_tid).model_override)) else {}),
                    **({"near_duplicates": dup_warning.get("duplicates", [])} if dup_warning else {}),
@@ -2093,7 +2087,7 @@ def resolve_notify_target_for_source(source: dict[str, Any], *,
     (t_ea40ff83, operator ruling 14:0x) both go through it, so a home's sub is exactly
     what the home session itself would write. Pure apart from config/profile/state.db reads.
 
-    ``notifier_profile`` with no ``profile`` in the source: the profile whose state.db holds
+    ``notifier_profile`` with no ``profile`` in the source: the profile that owns
     ``session_id`` (t_e861b07c), else the process's profile. An aegis turn ran
     ``hermes -p default kanban create --session <its own sid>``: the process profile read
     "default", the default gateway claimed the card's wakes and could never deliver them."""
@@ -2119,8 +2113,7 @@ def resolve_notify_target_for_source(source: dict[str, Any], *,
     message_id = _s("message_id")
     notifier_profile = _s("profile")
     if not notifier_profile and session_id:
-        from hermes_cli.kanban_db import session_owner_profile
-        notifier_profile = session_owner_profile(session_id) or ""
+        notifier_profile = _kbn.owner_profile(session_id)
     if not notifier_profile:
         from hermes_cli.profiles import current_profile_name
         notifier_profile = current_profile_name("default")
@@ -2319,7 +2312,6 @@ def subscribe_calling_session(
             target = _redirect_excluded_chat(task_id, target)
             if target is None:
                 return False
-        from hermes_cli import kanban_db_notify as _kbn
         # Inheritance and explicit subscriptions already encode the delivery policy.
         # Auto-subscribe must not turn a passive destination into an agent wake; an
         # explicit ``wake=True`` (boomerang wake implies it) does, through the same

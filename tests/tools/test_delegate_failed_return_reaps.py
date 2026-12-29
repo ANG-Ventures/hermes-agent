@@ -253,6 +253,7 @@ def test_reaped_grandchild_late_nudge_into_closed_orchestrator_is_refused(
     assert box["g"].stopped.wait(5)
     box["t"].join(5)
     assert _wait_until(lambda: not _registered("sa-0-orch", "sa-0-gc1"))
+    assert _wait_until(lambda: any(late_dir.glob("late-sa-0-orch-*.json")))   # written after it is unregistered
     orch_rec = json.loads(next(late_dir.glob("late-sa-0-orch-*.json")).read_text())
     orch_rec = orch_rec.get("entry", orch_rec)
     assert (orch_rec["status"], orch_rec["exit_reason"]) == ("failed", "error")

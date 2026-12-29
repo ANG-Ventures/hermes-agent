@@ -217,6 +217,18 @@ def test_resolving_a_path_entry_under_the_home_is_command_lookup(protected_home,
         guard.check(entry.parent, metadata=False)
 
 
+def test_resolving_a_path_is_checked_once_and_still_refused_in_the_home(protected_home, tmp_path):
+    link = tmp_path / "link"
+    link.symlink_to(protected_home / "empty")
+    for path in (protected_home / "file.txt", protected_home / "gone" / "x", link):
+        for resolve in (os.path.realpath, Path.resolve):
+            with pytest.raises(AssertionError, match="REAL hermes home"):
+                resolve(path)
+    assert os.path.realpath(tmp_path / "no" / "such") == os.path.join(os.path.realpath(tmp_path), "no", "such")
+    with pytest.raises(AssertionError, match="REAL hermes home"):  # the guard is back on after a resolve
+        os.stat(protected_home / "file.txt")
+
+
 def test_checkout_inside_a_guarded_root_is_not_hermes_state():
     """The default install checks the repo out INSIDE the home (install.sh:
     INSTALL_DIR=$HERMES_HOME/hermes-agent): the checkout, its .venv and test

@@ -48,6 +48,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from agent import execution
 from agent.error_classifier import FailoverReason
 
 logger = logging.getLogger(__name__)
@@ -98,17 +99,16 @@ def is_storage_busy(result: Any) -> bool:
 def kanban_task_id() -> Optional[str]:
     """The dispatcher-set kanban task id, or ``None`` when this is not a worker run.
 
-    Single source of truth for every kanban-worker predicate. The env value is
-    stripped exactly once, here, so a whitespace-only value can never read as
-    "worker" to one caller and "not a worker" to another (the exit-code guard and
-    the recovery gate must agree).
+    Single source of truth for every kanban-worker predicate. The execution value is
+    stripped exactly once, when the process enters it, so a whitespace-only variable can
+    never read as "worker" to one caller and "not a worker" to another (the exit-code
+    guard and the recovery gate must agree).
     """
-    task_id = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
-    return task_id or None
+    return execution.current().task_id
 
 
 def _resolve_task_id(task_id: Optional[str]) -> Optional[str]:
-    """An explicit carrier id (managed worker frame) wins; ``None`` reads the env pin."""
+    """An explicit carrier id (managed worker frame) wins; ``None`` asks the execution."""
     if task_id is None:
         return kanban_task_id()
     return task_id.strip() or None

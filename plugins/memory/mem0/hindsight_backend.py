@@ -25,6 +25,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 from tools.context import is_interrupted
 
 from . import (_FORGOTTEN_PREFIX, Mem0MemoryProvider, _DirectRestMem0Client, _error_fields, is_read_only,
@@ -47,13 +48,18 @@ _FILTER_TAGS = ("agent_id", "write_kind")   # the metadata that every write and 
 _FACTS_PER_ROW = 3      # recall returns facts; one row per document joins at most this many
 _NAMED_CAP = 50         # more facts or documents than this holding a text: it names none of them
 _SELECT_MAX = 10_000    # POST /ext/fleet/select names at most this many
-_SELECT_CHARS = (3, 500)   # the route refuses shorter and longer texts
+_SELECT_LIMITS = re.compile(r"text must be (\d+) to (\d+) storable characters")   # its 400: it alone decides how long a filter is
 _SELECT_TIMEOUT_S = 120.0   # it reads every text of the bank once
 _DELETE_WAIT_S = 30.0   # one tool call waits this long for writes of the memories it deletes (a retain takes 7 s at p50)
 _DELETE_POLL_S = 0.5
 _DELETE_CALL_S = 300.0  # one tool call starts no delete after this; the tools are given 420 s
 _QUEUED_HERE = "queued on this machine"   # the state of a save that no worker has sent to the store yet
 _HOLD_S = 300.0         # the queue drops the write that a delete held when no answer came in this time; longer than any one request to the store
+_RETIRE_MAX = 500       # POST /ext/fleet/retire takes at most this many facts
+_RETIRE_TIMEOUT_S = 120.0   # it moves them one after the other
+# Words that it refuses as a ``note``: read again without its typed row, they would mean something else.
+_NOT_A_NOTE = re.compile(r"superseded_by:|.*\[(?:SCRUBBED|secret-scrubbed)\]", re.S)
+_RETIRED_BY = re.compile(r"[\w.:+-]{1,100}")   # what it takes as a name; it refuses the whole request for any other
 _FACT = "fact:"         # what the id of one fact starts with (hindsight/ext/fleet_curate.py's own form)
 
 
@@ -78,7 +84,7 @@ def target(config: Dict[str, Any], user_id: str) -> str:
 
 def curates(config: Dict[str, Any]) -> bool:
     """mem0.json ``hindsight_curate`` (default off): needs an app with POST /ext/fleet/memory-delete."""
-    return Mem0MemoryProvider._truthy(config.get("hindsight_curate", False))
+    return config.get("hindsight_curate") is True
 
 
 class Closed(RuntimeError):
@@ -126,6 +132,10 @@ class FactGone(RuntimeError):
 
     def __init__(self):
         super().__init__("this fact id does not exist any more and nothing was changed: search again")
+
+
+class LookupFailed(RuntimeError):
+    """A batch lookup was sent and the store did not answer it, or answered with a server error. Not a refusal."""
 
 
 class NotApplied(RuntimeError):
@@ -190,6 +200,7 @@ class HindsightClient(_DirectRestMem0Client):
         self._target = target(config, user_id)
         self._bank_path = f"/v1/default/banks/{urllib.parse.quote(self.bank, safe='')}"
         self._curate = curates(config)
+        self._atomic = config.get("hindsight_atomic_delete") is True
         self._key_file = key_file if Mem0MemoryProvider._truthy(config.get("hindsight_key_refresh", False)) else None
 
     def _rotated_key(self, sent: str) -> str:
@@ -200,14 +211,21 @@ class HindsightClient(_DirectRestMem0Client):
             key = str(now.get("hindsight_api_key") or "").strip()
             if not key or key == sent or target(now, self._user_id) != self._target:
                 return ""
+            # Masked for the profile that owns the file. A save thread has no profile bound, so in a gateway that serves
+            # several this would otherwise mask the key for the profile the process was started as.
+            home = self._key_file.parent   # ty: ignore[missing-union-attribute]
+            own = set_hermes_home_override(home)  # health: allow HX016 -- one in-memory registration, which reads the home and nothing else of the profile
+            try:
+                register_credential_redaction_value("mem0.hindsight_api_key", key)
+            finally:
+                reset_hermes_home_override(own)
         except Exception:   # not there, or half written: the 401 stands, and the next one reads again
             return ""
-        register_credential_redaction_value("mem0.hindsight_api_key", key)
         return key
 
     # ---- transport ---------------------------------------------------------
     def _request(self, method, path, *, body=None, params=None, headers=None, missing_ok=False, busy_ok=False,
-                 doc="", **extra):
+                 doc="", atomic=False, **extra):
         headers = {"X-Fleet-Caller": self._agent_id, **(headers or {})}
 
         def send(key):
@@ -219,12 +237,16 @@ class HindsightClient(_DirectRestMem0Client):
                 return send(sent)
             except urllib.error.HTTPError as e:
                 # Refused before anything was done, so sending it again saves nothing twice. Once: a second 401 is the answer.
-                if e.code != 401 or self._key_file is None or not (key := self._rotated_key(sent)):
+                if (atomic and body.get("action") != "inspect") or e.code != 401 or self._key_file is None or not (key := self._rotated_key(sent)):
                     raise
                 logger.warning("hindsight: HTTP 401 and mem0.json has another key; retrying once with it")
                 self._key = key
             return send(key)
         except urllib.error.HTTPError as e:
+            if atomic:  # distinguish a definite Busy from a refusal or a lost reply; no legacy retry
+                raise
+            if e.code == 404 and path == "/ext/fleet/profile" and self._detail(e) == "Not Found":
+                return {"enabled": False}  # previous server, before the profile route
             if e.code == 404 and missing_ok and self._object_missing(e):
                 return None
             if e.code == 409 and (why := {"live": KeptLive, "changed": Changed}.get(self._answer(e).get("reason"))):
@@ -235,12 +257,21 @@ class HindsightClient(_DirectRestMem0Client):
                 raise NotApplied("not applied: Hindsight's database refused (503)") from None
             if e.code == 409 and _LOST_A_FACT.fullmatch(self._detail(e)):
                 raise Closed("HTTP 409") from None
+            if e.code == 400 and path == "/ext/fleet/select" and (limits := _SELECT_LIMITS.fullmatch(self._detail(e))):
+                refusal = Mem0MemoryProvider.FilterRefused("refused: a filter is a text of {} to {} characters.".format(*limits.groups()))
+                refusal.rejected = True   # ty: ignore[unresolved-attribute]
+                raise refusal from None
             if e.code in (401, 403, 404):
                 # A wrong key, bank or route is ours to fix, not a verdict on the payload. Worded
                 # without "HTTP <code>" and "refused": the drain gives up on a row for either.
                 error = RuntimeError(f"Hindsight {method} not accepted: auth or route problem ({e.code})")
+                error.no_route = e.code == 404   # ty: ignore[unresolved-attribute]
             else:   # No response body: a 422 echoes the text it rejected.
                 error = RuntimeError(f"Hindsight {method} failed: HTTP {e.code} {e.reason}")
+                if e.code == 503 and all(isinstance(self._answer(e).get(k), list) for k in ("changed", "unknown")):   # /ext/fleet/retire
+                    error.moved = {k: self._answer(e)[k] for k in ("changed", "unknown")}   # ty: ignore[unresolved-attribute]
+                # A version of the route from before ``note``: it did nothing.
+                error.no_route = e.code == 400 and self._detail(e).endswith(" that this route does not read")   # ty: ignore[unresolved-attribute]
             error.rejected = 300 <= e.code < 500 and e.code != 408   # answered, and nothing was done
             raise error from None
 
@@ -297,7 +328,8 @@ class HindsightClient(_DirectRestMem0Client):
                temporal_window=None, rerank_off=False, keyword_off=False, answer_by=None, shown=None, **kwargs):
         """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
         sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
-        ``rerank_off`` / ``keyword_off`` leave that leg out of this one search.
+        ``rerank_off`` / ``keyword_off`` leave that leg out of this one search; the store's other legs still
+        answer it (its ``skip_legs``; ``use_rerank`` / ``use_keywords`` would give up all of the fleet's own legs).
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
         ``answer_by`` (time.monotonic()): when the caller stops waiting. The store is told, and may then answer
@@ -314,10 +346,8 @@ class HindsightClient(_DirectRestMem0Client):
             body.update(tags=[f"{k}:{wanted[k]}" for k in _FILTER_TAGS if k in wanted], tags_match="all_strict")
         if (n := min(int(top_k or 0), _ROUTE_TOP_K_MAX)) > _ROUTE_TOP_K:
             body.update(top_k=n, max_tokens=_MAX_TOKENS * max(20, n) // 20)
-        if rerank_off:
-            body["use_rerank"] = False
-        if keyword_off:
-            body["use_keywords"] = False
+        if skip := [leg for leg, off in (("rerank", rerank_off), ("keyword", keyword_off)) if off]:
+            body["skip_legs"] = skip
         if reference_date:
             body["query_timestamp"] = str(reference_date)
         if temporal_window is not None:
@@ -347,9 +377,18 @@ class HindsightClient(_DirectRestMem0Client):
             raise ValueError(f"unsupported metadata lookup: {sorted(filters)}")
         return {"results": [_fact_rows([f])[0] for f in facts[:top_k]]}
 
+    def _profile(self, **params):
+        """One page of whole live documents. Only the store can decide which originals are safe."""
+        page = self._request("GET", "/ext/fleet/profile", params={"bank_id": self.bank, **params})
+        return None if page.get("enabled") is False else _fact_rows(page["items"])
+
     def get_all(self, filters=None, limit=None, offset=None, **kwargs):
         params = {"limit": int(limit or _PROFILE_LIMIT), "offset": int(offset or 0)}
-        if agent := (filters or {}).get("agent_id"):
+        agent = (filters or {}).get("agent_id")
+        rows = self._profile(**params, agent_id=agent)
+        if rows is not None:
+            return {"results": rows}
+        if agent:
             params.update(tags=f"agent_id:{agent}", tags_match="any_strict")
         page = self._request("GET", f"{self._bank_path}/memories/list", params=params)
         return {"results": _fact_rows(self._raw(page.get("items") or []))}
@@ -374,25 +413,41 @@ class HindsightClient(_DirectRestMem0Client):
         whole = not page.get("next_cursor") and len(docs) >= int(page.get("total") or 0)
         return list(rows.values()), complete and hidden_complete and whole
 
-    def select(self, text: str, limit: int) -> Optional[dict]:
+    def _lookup(self, path: str, body: dict, deadline: float) -> Any:
+        """One selection read of a batch: it ends after ``_SELECT_TIMEOUT_S``, or with the batch if that is earlier."""
+        now = time.monotonic()
+        if is_interrupted() or now >= deadline:
+            raise TimeoutError
+        try:
+            return self._request("POST", path, body=body, timeout=_SELECT_TIMEOUT_S, deadline=min(deadline, now + _SELECT_TIMEOUT_S))
+        except Exception as e:
+            if getattr(e, "rejected", False):
+                raise
+            raise LookupFailed(path) from e
+
+    def select(self, text: str, limit: int, *, deadline: Optional[float] = None) -> Optional[dict]:
         """``total`` facts in the bank, the ``count`` that hold ``text`` (forgotten and superseded ones too),
-        and the ``ids`` of the first ``limit``: the store searches, nothing is read here. None: switched off."""
-        if not self._curate:
+        and the ``ids`` of the first ``limit``: the store searches, nothing is read here. ``text`` is sent as given: the caller
+        trimmed it. None: switched off."""
+        if not (self._curate or self._atomic):
             return None
         if not text:
             raise Mem0MemoryProvider.FilterRefused("refused: this filter names every memory. Whole-store/mass deletion is an "
                                                    "operator-CLI action, not an agent tool.")
-        if len(text.strip()) < _SELECT_CHARS[0] or len(text) > _SELECT_CHARS[1] or "\0" in text:
-            raise Mem0MemoryProvider.FilterRefused("refused: a filter is a text of {} to {} characters.".format(*_SELECT_CHARS))
-        return self._request("POST", "/ext/fleet/select", timeout=_SELECT_TIMEOUT_S,
-                             body={"bank_id": self.bank, "text": text, "limit": min(limit, _SELECT_MAX)})
+        body = {"bank_id": self.bank, "text": text, "limit": min(limit, _SELECT_MAX)}
+        if deadline is not None:
+            return self._lookup("/ext/fleet/select", body, deadline)
+        return self._request("POST", "/ext/fleet/select", timeout=_SELECT_TIMEOUT_S, body=body)
 
     def get(self, memory_id):
         """The document as one row, {} when there is none. Forgotten = its facts are all invalidated."""
         doc = str(memory_id)
         if self._is_fact(doc):
             return self._get_fact(doc)
-        facts, _ = self._facts(document_id=doc)
+        rows = self._profile(document_id=doc)
+        if rows:
+            return rows[0]
+        facts = self._facts(document_id=doc)[0] if rows is None else []
         forgotten = False
         if not facts:
             facts, _ = self._facts(document_id=doc, state="invalidated")
@@ -496,19 +551,25 @@ class HindsightClient(_DirectRestMem0Client):
             if one is not None:
                 return [one] if one.get("state", "valid") == state else []
             return self._facts(document_id=memory_id, **({} if state == "valid" else {"state": state}))[0]
-        dropped, facts, changed = False, [], []
+        dropped, facts, changed, moved = False, [], [], None
         try:
             if meta.get("forgotten") is True:
                 # Also when nothing is live: a save that still waits would land later.
                 dropped = self._drop_queued(one["document_id"] if one else memory_id, erase=False)
                 facts = facts_in("valid")
                 change = {"state": "invalidated", "reason": text or _FORGOTTEN_PREFIX}
+                moved = self._hide(facts, note=change["reason"].removeprefix(_FORGOTTEN_PREFIX).strip())
             elif meta.get("forgotten") is False:
-                # Only what a forget hid: a fact Hindsight superseded stays superseded.
-                facts = [f for f in facts_in("invalidated") if self._forgotten_fact(f)]
+                # Only what a forget hid: a fact Hindsight superseded stays superseded. The route takes a whole document.
                 change = {"state": "valid"}
+                if one is None:
+                    moved = self._retire_route(str(memory_id), [], "restored", restore=True)
+                if moved is None:
+                    facts = [f for f in facts_in("invalidated") if self._forgotten_fact(f)]
             else:
                 raise ValueError("Hindsight update supports forget and restore only")
+            if moved is not None:
+                facts, changed = [], [{"id": i} for i in moved]
             for at, f in enumerate(facts):
                 try:
                     changed += [f] if self._set_state(f, change) else []
@@ -527,22 +588,61 @@ class HindsightClient(_DirectRestMem0Client):
         return {"id": memory_id, "facts": len(changed), **({"queued_save_dropped": True} if dropped else {}),
                 **({"facts_restored": [f"{_FACT}{f['id']}" for f in changed]} if named else {})}
 
+    def _hide(self, facts: List[dict], **why: str) -> Optional[List[str]]:
+        """Forget these facts of one document in one request, with a ``note`` or the ``successor`` that replaced them; see
+        ``_retire_route`` for the answer. Not asked for what the route refuses and one PATCH a fact can do. The store keeps
+        this agent's name with it (``retired_by``)."""
+        if not facts or len(facts) > _RETIRE_MAX or _NOT_A_NOTE.match(why.get("note", "")):
+            return None
+        if _RETIRED_BY.fullmatch(self._agent_id):
+            why["retired_by"] = self._agent_id
+        return self._retire_route(facts[0]["document_id"], facts, "retired", fact_ids=[f["id"] for f in facts],
+                                  kind="forgotten", **{k: v for k, v in why.items() if v})
+
+    def _retire_route(self, doc: str, facts: List[dict], answer: str, **body) -> Optional[List[str]]:
+        """``POST /ext/fleet/retire`` (hindsight/ext/fleet_ops.py): the ids it moved. None when it moved nothing and the facts are
+        to be changed one by one: the store has no such route now, or one that takes no ``note`` (either can change at any
+        time, so every call asks), or the document or one of the facts is gone. An error has ``facts``, as ``_split`` gives them."""
+        try:
+            done = self._request("POST", "/ext/fleet/retire", body={"bank_id": self.bank, "document_id": doc, **body},
+                                 missing_ok=True, timeout=_RETIRE_TIMEOUT_S)
+            return None if done is None else list(done[answer])
+        except Exception as e:
+            if getattr(e, "no_route", False):
+                return None
+            moved = getattr(e, "moved", None)
+            if moved is None:
+                split = self._split(facts, [], 0, e, restore=True, asked=len(facts))
+            else:
+                rest = [f["id"] for f in facts if f["id"] not in moved["changed"] + moved["unknown"]]
+                split = {k: [f"{_FACT}{i}" for i in ids] for k, ids in {**moved, "unchanged": rest}.items()}
+            if moved["unknown"] if moved else not self._never_done(e):
+                # Without the store's words: "503" or "connection reset" would be told to the caller as "was NOT applied".
+                logger.warning("hindsight: no clear answer from the retire route: %s", e)
+                e = RuntimeError("Hindsight POST failed: no clear answer")
+            e.facts = split   # ty: ignore[unresolved-attribute]
+            raise e
+
     @staticmethod
-    def _split(facts: List[dict], changed: List[dict], at: int, e: Exception, *, restore: bool) -> Dict[str, List[str]]:
+    def _never_done(e: Exception) -> bool:
+        """The store refused it, or the connection was never made."""
+        return getattr(e, "rejected", False) or isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror))
+
+    @staticmethod
+    def _split(facts: List[dict], changed: List[dict], at: int, e: Exception, *, restore: bool, asked: int = 1) -> Dict[str, List[str]]:
         """The ids of ``facts`` when the change of number ``at`` failed: those ``changed``, the ``unchanged``, and the one whose
-        state is ``unknown`` because the store may have done it before the answer was lost. For a ``restore`` only a refusal
-        by the store or a connection that was never made proves that it did not: a live fact called not restored stays live."""
+        state is ``unknown`` because the store may have done it before the answer was lost (the ``asked`` ones, when one request
+        named several). For a ``restore`` only a refusal by the store or a connection that was never made proves that it did
+        not: a live fact called not restored stays live."""
         from .capture_drain import _classify_add_error, _status_from_msg
-        refused = getattr(e, "rejected", False)
-        if restore:
-            refused = refused or isinstance(getattr(e.__cause__, "reason", None), (ConnectionRefusedError, socket.gaierror))
-        else:
+        refused = HindsightClient._never_done(e)
+        if not restore:
             refused = refused or _classify_add_error(e) == "not_sent" or _status_from_msg(str(e).lower()) == 503
 
         def ids(fs):
             return [f"{_FACT}{f['id']}" for f in fs]
-        return {"changed": ids(changed), "unchanged": ids(facts[at if refused else at + 1:]),
-                "unknown": [] if refused else ids(facts[at:at + 1])}
+        return {"changed": ids(changed), "unchanged": ids(facts[at if refused else at + asked:]),
+                "unknown": [] if refused else ids(facts[at:at + asked])}
 
     @staticmethod
     def delete_limits() -> Dict[str, float]:
@@ -657,15 +757,17 @@ class HindsightClient(_DirectRestMem0Client):
             e.queued_save_dropped = True   # for the reply and the ledger
             logger.error("hindsight: a delete may have been applied; the queued write of that memory stays dropped")
 
-    def linked(self, memory_id: str) -> Optional[dict]:
+    def linked(self, memory_id: str, *, deadline=None) -> Optional[dict]:
         """The memories this one replaced, over every step, the last link first: ``ids``, and the counts of
         what the store left alone: links it could not attribute (``ambiguous``, ``unattributed``) and memories of
         ``other_agents`` or ``untagged`` ones. ``about``: when each was last saved, whether it is live, and its version.
         None: switched off."""
+        body = {"bank_id": self.bank, "id": str(memory_id), "agent_id": self._agent_id}
+        if deadline is not None:
+            return self._lookup("/ext/fleet/linked", body, deadline) or {"ids": []}
         if not self._curate:
             return None
-        return self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=120.0, body={
-            "bank_id": self.bank, "id": str(memory_id), "agent_id": self._agent_id}) or {"ids": []}
+        return self._request("POST", "/ext/fleet/linked", missing_ok=True, timeout=120.0, body=body) or {"ids": []}
 
     def changed(self, versions: Dict[str, str]) -> List[str]:
         """The ids of these that are stored and not in the version given; all of them when that cannot be asked
@@ -698,10 +800,13 @@ class HindsightClient(_DirectRestMem0Client):
         self._require_writable()  # the queue holds other profiles' saves too
         return bool(self._on_queue(doc, "DELETE " + self._QUEUED + "status='pending' AND kind=:save RETURNING 1"))
 
-    def _on_queue(self, doc: str, sql: str, **values) -> list:
-        if not os.path.exists(path := default_queue_path()):
+    def _on_queue(self, doc: str, sql: str, *, timeout: float = 30.0, **values) -> list:
+        path = default_queue_path()
+        try:
+            os.stat(path)
+        except FileNotFoundError:
             return []
-        conn = sqlite3.connect(path, timeout=30.0, isolation_level=None)
+        conn = sqlite3.connect(path, timeout=timeout, isolation_level=None)
         try:
             return conn.execute(sql, {"doc": doc, "target": self._target, "save": KIND_CONCLUDE, **values}).fetchall()
         finally:
@@ -758,19 +863,34 @@ class HindsightClient(_DirectRestMem0Client):
 
     def retire(self, facts: List[dict], by: str) -> int:
         """Forget ``facts``, all of one document, and record the document that replaced them.
-        ``memory_forget`` restores them. All or none: raises when one could not be hidden."""
+        ``memory_forget`` restores them. All or none: raises when one could not be hidden, and the error has
+        ``maybe_hidden``, the ids of those that could not be set back either."""
         self._drop_queued(facts[0]["document_id"], erase=False)
         done: List[dict] = []
         try:
-            for f in facts:
-                if self._set_state(f, {"state": "invalidated",
-                                       "reason": f"{_FORGOTTEN_PREFIX} superseded_by:{by}"}):
-                    done.append(f)
-        except Exception:
-            for f in done:
-                self._set_state(f, {"state": "valid"})
+            hidden = self._hide(facts, successor=by)
+            if hidden is not None:
+                return len(hidden)
+            for at, f in enumerate(facts):
+                try:
+                    if self._set_state(f, {"state": "invalidated", "reason": f"{_FORGOTTEN_PREFIX} superseded_by:{by}"}):
+                        done.append(f)
+                except Exception as e:
+                    # ``restore``: only proof that this one was not hidden keeps it out of what is set back.
+                    e.facts = self._split(facts, done, at, e, restore=True)   # ty: ignore[unresolved-attribute]
+                    raise
+            return len(done)
+        except Exception as e:
+            # Not the route's own restore: that brings back whatever a forget ever hid in this document.
+            back = e.facts["changed"] + e.facts["unknown"]   # ty: ignore[unresolved-attribute]
+            try:
+                while back:
+                    self._set_state({"id": back[0].removeprefix(_FACT)}, {"state": "valid"})
+                    back.pop(0)
+            except Exception:   # the store is down: hundreds of facts would each wait for their own timeout
+                logger.exception("hindsight: these facts may stay hidden after a failed correction: %s", ", ".join(back))
+            e.maybe_hidden = back   # ty: ignore[unresolved-attribute]
             raise
-        return len(done)
 
     def _none_kept(self, doc: str) -> None:
         if self._facts(document_id=doc, state="invalidated")[0]:
@@ -795,6 +915,33 @@ class HindsightClient(_DirectRestMem0Client):
                 except Exception as e:
                     logger.error("hindsight: a fact of %s is live again after a failed delete: %s", doc, e)
             raise
+
+
+def retire_superseded(provider: Mem0MemoryProvider, client: HindsightClient, old: list, why: str, saved: list) -> Dict[str, Any]:
+    """Forget what a stored correction replaces; the reply's fields. The correction is stored by
+    now, so a failure here is reported and never raised."""
+    if old and not saved:
+        why = "no fact could be extracted from the new one"
+    elif old:
+        entry = {"op": "forget", "mode": "supersedes", "id": old[0]["document_id"], "by": saved[0]["id"]}
+        failed: Dict[str, Any] = {"outcome": "fail"}
+        try:
+            provider._ledger_append({**entry, "outcome": "pending"})
+            if n := client.retire(old, saved[0]["id"]):
+                provider._ledger_append({**entry, "rows": 1, "facts": n, "outcome": "ok"})
+                return {"result": "Fact stored. The fact it replaces is forgotten (memory_forget restores it).",
+                        "retired": {"id": entry["id"], "facts": n}}
+            why = "it was already gone"
+        except Exception as e:  # health: allow BLE001 -- the correction is stored; the reply and the ledger carry the failure
+            why = f"hiding it failed: {str(e)[:120]}"
+            if left := getattr(e, "maybe_hidden", None):
+                why += (f". The old memory {entry['id']} may be partly hidden: memory_forget with restore=true and "
+                        "that id brings it back, with any other fact of it that was ever forgotten")
+                failed = {"outcome": "partial", "rows": 1, "facts_unknown": left}
+        provider._ledger_append({**entry, **failed, "error": why})
+        if failed["outcome"] == "partial":
+            return {"result": f"Fact stored. The fact it replaces was not retired: {why}.", "not_retired": why}
+    return {"result": f"Fact stored. Nothing was retired: {why}.", "not_retired": why}
 
 
 class RecallClient(_DirectRestMem0Client):

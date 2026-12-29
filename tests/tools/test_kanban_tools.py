@@ -62,7 +62,7 @@ def test_kanban_tools_hidden_without_env_var(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
-def worker_env(monkeypatch, tmp_path):
+def worker_env(monkeypatch, tmp_path, kanban_worker):
     """Simulate being a worker: HERMES_HOME isolated, HERMES_KANBAN_TASK set
     after we've created the task."""
     home = tmp_path / ".hermes"
@@ -422,7 +422,7 @@ def test_malformed_run_id_refused_but_nonlifecycle_allowed(monkeypatch, worker_e
         assert kb.get_task(conn, worker_env).status == "running"
 
 
-def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
+def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path, kanban_worker):
     """Goal-mode tasks must pass the auxiliary judge before completion.
     Regression for #38367: workers bypassing the judge via early kanban_complete."""
     from pathlib import Path as _Path
@@ -485,7 +485,7 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
         conn2.close()
 
 
-def test_goal_complete_first_call_uses_deliverables_not_completion_receipt(monkeypatch, tmp_path):
+def test_goal_complete_first_call_uses_deliverables_not_completion_receipt(monkeypatch, tmp_path, kanban_worker):
     from hermes_cli import kanban_db as kb
     from tools import kanban_tools as kt
 
@@ -506,7 +506,7 @@ def test_goal_complete_first_call_uses_deliverables_not_completion_receipt(monke
         assert kb.get_task(conn, tid).status == "done"
 
 
-def test_goal_complete_judge_500_blocks_worker_transient(monkeypatch, tmp_path):
+def test_goal_complete_judge_500_blocks_worker_transient(monkeypatch, tmp_path, kanban_worker):
     from hermes_cli import kanban_db as kb
     from tools import kanban_tools as kt
 
@@ -674,7 +674,7 @@ def _make_goal_mode_worker_env(monkeypatch, tmp_path):
     return goal_task_id
 
 
-def test_block_goal_mode_rejects_missing_kind(monkeypatch, tmp_path):
+def test_block_goal_mode_rejects_missing_kind(monkeypatch, tmp_path, kanban_worker):
     """A goal_mode worker calling kanban_block with no kind must not be able
     to use it as an unguarded escape from the goal loop (Issue #38696,
     sibling of the kanban_complete judge gate / Issue #38367)."""
@@ -695,7 +695,7 @@ def test_block_goal_mode_rejects_missing_kind(monkeypatch, tmp_path):
         conn.close()
 
 
-def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
+def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path, kanban_worker):
     """`capability` / `transient` are valid kinds in general but must not
     let a goal_mode worker exit the loop without going through the judge."""
     from tools import kanban_tools as kt
@@ -715,7 +715,7 @@ def test_block_goal_mode_rejects_disallowed_kind(monkeypatch, tmp_path):
         conn.close()
 
 
-def test_schedule_goal_mode_refused(monkeypatch, tmp_path):
+def test_schedule_goal_mode_refused(monkeypatch, tmp_path, kanban_worker):
     """``scheduled`` ends the goal loop like ``blocked``, so a goal_mode worker
     must not use kanban_schedule to exit without the completion judge."""
     from tools import kanban_tools as kt
@@ -830,7 +830,7 @@ def test_heartbeat_extends_claim_expires(worker_env):
 
 
 def _expire_claim(conn, tid):
-    conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+    conn.execute("UPDATE task_runs SET claim_expires = 1 WHERE task_id = ? AND ended_at IS NULL", (tid,))
     conn.commit()
 
 
@@ -991,7 +991,7 @@ def test_create_operator_default_assignee_untouched(worker_env, monkeypatch):
     """Operator/CLI creates (no worker marker) may still assign 'default'."""
     from hermes_cli import kanban_worker_policy as kwp
     _pin_kanban_cfg(monkeypatch, {"default_assignee": "daedalus"})
-    monkeypatch.delenv(kwp.WORKER_ENV_MARKER, raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     from tools import kanban_tools as kt
     d = json.loads(kt._handle_create({"board": "default", "title": "mine", "assignee": "default"}))
     assert d["ok"] is True
@@ -2407,13 +2407,8 @@ def test_complete_schema_exposes_superseded_by():
 @pytest.mark.parametrize("bad", ["", "   ", 123, ["abc"]])
 def test_attach_path_rejects_invalid_supplied_digest(worker_env, tmp_path, monkeypatch, bad):
     """C7 k138: an invalid expected_sha256 is refused, never ignored."""
-    from agent.delegation_context import KANBAN_OWNER_PID_ENV
     from hermes_cli import kanban_db as kb
     from tools import kanban_tools as kt
-
-    # Run under a dispatched worker, the inherited owner stamp would refuse
-    # every mutation before the digest check is reached.
-    monkeypatch.delenv(KANBAN_OWNER_PID_ENV, raising=False)
 
     src = tmp_path / "artifact.txt"
     src.write_bytes(b"payload\n")
@@ -2594,7 +2589,7 @@ def test_show_keeps_newest_sendback_with_heading_in_summary(worker_env):
 
 @pytest.mark.parametrize("case", ["same-dir", "other-dir", "other-dir-same-profile", "omitted"])
 def test_child_filed_by_another_profile_keeps_parent_project_only_in_its_workspace(
-        monkeypatch, tmp_path, case):
+        monkeypatch, tmp_path, case, kanban_worker):
     """The filing profile's projects.db never held the parent's project (the board is shared,
     projects are per-profile). A ``dir`` child in the parent's own directory and an omitted
     workspace keep the project; a child pointed at another directory never acquires it, even

@@ -33,6 +33,8 @@ import threading
 
 import pytest
 
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
+
 
 @pytest.fixture(autouse=True)
 def _clear_kanban_detect_cache():
@@ -348,6 +350,7 @@ def test_dispatcher_grants_only_the_assigned_worker_scope(tmp_path, monkeypatch)
         # the tools directly must claim it the same way, or it is an unowned inheriting child.
         "from agent.delegation_context import claim_kanban_worker_authority\n"
         "claim_kanban_worker_authority()\n"
+        "from agent.execution import enter_process_from_env; enter_process_from_env()\n"
         "from tools.kanban_tools import _handle_complete, heartbeat_current_worker_from_env\n"
         "beat=heartbeat_current_worker_from_env()\n"
         # Fork receipt gate (kanban_receipt, t_e21aa11c): a dispatcher-owned handoff needs

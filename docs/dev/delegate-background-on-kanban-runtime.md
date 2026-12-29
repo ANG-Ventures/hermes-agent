@@ -285,9 +285,13 @@ marker and waiting results keep their names: `async-delegations.lock`, `.sweep`,
   days after its last change. Nothing reads that table back.
 - A damaged row (not the body that was written, missing) makes the database unreadable, and one with a higher schema
   version than the code knows is refused and left alone.
+- **Only a holder of the registry lock opens the database.** SQLite locks it to read, to open and to close, and a process
+  stopped there kept a writer waiting for 10 to 30 s inside the registry lock (t_ff9a1bc4). A read without the lock works
+  on a copy in memory. If a writer was stopped or killed and left its log, the read recovers a private copy of the database
+  and the log in the temporary folder, which gives the last commit.
 - A finished result then waits in `async-delegations.json.undelivered/` (step 8 above). The gateway tries again every 5 s
-  and logs `async_delegation_results_held count=N` as an ERROR, repeated every 10 minutes; a `delegate_task` call that is
-  refused with `registry_error` gets the reason and the count in its result.
+  and logs `async_delegation_results_held count=N need_database=M` as an ERROR, repeated every 10 minutes and when M
+  changes; a `delegate_task` call that is refused with `registry_error` gets the reason and the count in its result.
 
 **Import of a JSON file.** The next locked load takes in an `async-delegations.json` that lies beside the database, logs
 `delegation_units_imported`, and only after that commit renames it to `async-delegations.json.imported-<UTC time>`
@@ -296,19 +300,27 @@ files in `async-delegations.json.sidecars/` stay where they are: records name th
 `delegation_unit_bodies`, which answers when a side file is gone. Nothing deletes the renamed file or the side files.
 
 The file is the last one from before the rows, or a process of older code wrote it beside them. Older code stamped it with
-the revision of the rows it was made from, `rows_revision: {id, rev}`:
+the revision of the rows it was made from, `rows_revision: {id, rev}`, and with the switch at `shadow` also `lacks`:
 
 - Same `id`, `rev` not below the rows': the file includes the rows' last write. What differs is newer in the file, and a
-  unit it lacks was pruned: it is not run or delivered again.
+  unit it lacks was pruned: it is not run or delivered again. Except the units in `lacks`: their rows are newer.
 - Anything else: an older copy, or a file started anew. It replaces no row and removes none, except that an end only the
   file has is taken. An unfinished unit the file lacks that has not changed for 7 days becomes `set_aside`
   (`delegation_unit_set_aside`): it is not run again, a late result is still delivered, and the 30-day limit removes it.
 - No stamp, and the rows hold something the file lacks: nothing says what it dropped, so every load raises
   `RegistryError`. Ways out below.
-- A record of the file that fails its checksum never replaces an intact row.
+- A record of the file that fails its checksum never replaces an intact row. When the file is as new as the rows, an
+  unfinished unit whose damaged record does not read as the same unfinished attempt may have ended there: it comes back as
+  `set_aside`.
+- A new database gets an `id` of its own, also when it is imported from a file with a value: a running process may have read
+  other rows under the old `id`. The earlier values stay in `rows_revisions_before` (five at most), so a waiting result
+  still knows that its unit was finished with.
 
-**Ways out of a refusal.** Each delivers the results that the ERROR line has counted: by then their records are in the
-waiting files.
+**Ways out of a refusal.** Wait for `need_database=0` in the ERROR line, then take one. The process that finishes a unit puts
+the unit's record from the rows into the waiting file at the moment of the refusal, and the gateway tries again every 5 s,
+so waiting matters only for the results the line names: their records could not be saved (a full disk), the row is damaged,
+or the JSON file has the unit too, but only damaged or at an earlier attempt. Moving the database away before that sends them
+to `unclaimed/`. In the last case the count stays, and the one way that delivers them is to move the JSON file away.
 
 - Unstamped file beside rows. Move the JSON file away: the rows' units go on, and those only the file had are lost. Or move
   the database (with `-wal` and `-shm`, if there) away: the file's units go on, and a unit only the rows have that finishes

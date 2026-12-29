@@ -153,7 +153,7 @@ def test_older_snapshot_never_overwrites_newer(home):
         kb.block_task(conn, tid, reason="r", kind="needs_input")
     idx = hi._open_rw(hi.index_path())
     ev = idx.execute("SELECT ev FROM cards WHERE task_id = ?", (tid,)).fetchone()[0]
-    hi._apply_rows(idx, "default", [(tid, SID, "ready", "x", None, 1, ev - 1)])
+    hi._apply_rows(idx, "default", [(tid, SID, "ready", "x", None, None, None, 1, ev - 1)])
     assert idx.execute("SELECT status FROM cards WHERE task_id = ?", (tid,)).fetchone()[0] == "blocked"
     idx.close()
 

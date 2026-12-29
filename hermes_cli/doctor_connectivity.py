@@ -58,40 +58,37 @@ def _has_healthy_oauth_fallback_for_apikey_provider(provider_label: str) -> bool
 def _build_apikey_providers_list() -> list:
     """Build the API-key provider health-check list once and cache it.
 
-    Tuple format: (name, env_vars, default_url, base_env, supports_models_endpoint). Base list augmented
+    Tuple format: (name, env_vars, default_url, base_env, supports_models_endpoint, provider_id). Base list augmented
     with any ProviderProfile with auth_type="api_key" not already present — adding
     plugins/model-providers/<name>/ is sufficient to get into doctor.
     """
     _static = [
-        ("Z.AI / GLM",      ("GLM_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY"), "https://api.z.ai/api/paas/v4/models", "GLM_BASE_URL", True),
-        ("Kimi / Moonshot",  ("KIMI_API_KEY",),                              "https://api.moonshot.ai/v1/models",   "KIMI_BASE_URL", True),
-        ("StepFun Step Plan", ("STEPFUN_API_KEY",),                          "https://api.stepfun.ai/step_plan/v1/models", "STEPFUN_BASE_URL", True),
-        ("Kimi / Moonshot (China)", ("KIMI_CN_API_KEY",),                    "https://api.moonshot.cn/v1/models",   None, True),
-        ("Arcee AI",         ("ARCEEAI_API_KEY",),                           "https://api.arcee.ai/api/v1/models",  "ARCEE_BASE_URL", True),
-        ("GMI Cloud",        ("GMI_API_KEY",),                               "https://api.gmi-serving.com/v1/models", "GMI_BASE_URL", True),
-        ("DeepSeek",         ("DEEPSEEK_API_KEY",),                          "https://api.deepseek.com/v1/models",  "DEEPSEEK_BASE_URL", True),
-        ("Hugging Face",     ("HF_TOKEN",),                                  "https://router.huggingface.co/v1/models", "HF_BASE_URL", True),
-        ("NVIDIA NIM",       ("NVIDIA_API_KEY",),                            "https://integrate.api.nvidia.com/v1/models", "NVIDIA_BASE_URL", True),
-        ("Alibaba/DashScope", ("DASHSCOPE_API_KEY",),                        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models", "DASHSCOPE_BASE_URL", True),
+        ("Z.AI / GLM",      ("GLM_API_KEY", "ZAI_API_KEY", "Z_AI_API_KEY"), "https://api.z.ai/api/paas/v4/models", "GLM_BASE_URL", True, "zai"),
+        ("Kimi / Moonshot",  ("KIMI_API_KEY",),                              "https://api.moonshot.ai/v1/models",   "KIMI_BASE_URL", True, "kimi-coding"),
+        ("StepFun Step Plan", ("STEPFUN_API_KEY",),                          "https://api.stepfun.ai/step_plan/v1/models", "STEPFUN_BASE_URL", True, "stepfun"),
+        ("Kimi / Moonshot (China)", ("KIMI_CN_API_KEY",),                    "https://api.moonshot.cn/v1/models",   None, True, "kimi-coding-cn"),
+        ("Arcee AI",         ("ARCEEAI_API_KEY",),                           "https://api.arcee.ai/api/v1/models",  "ARCEE_BASE_URL", True, "arcee"),
+        ("GMI Cloud",        ("GMI_API_KEY",),                               "https://api.gmi-serving.com/v1/models", "GMI_BASE_URL", True, "gmi"),
+        ("DeepSeek",         ("DEEPSEEK_API_KEY",),                          "https://api.deepseek.com/v1/models",  "DEEPSEEK_BASE_URL", True, "deepseek"),
+        ("Hugging Face",     ("HF_TOKEN",),                                  "https://router.huggingface.co/v1/models", "HF_BASE_URL", True, "huggingface"),
+        ("NVIDIA NIM",       ("NVIDIA_API_KEY",),                            "https://integrate.api.nvidia.com/v1/models", "NVIDIA_BASE_URL", True, "nvidia"),
+        ("Alibaba/DashScope", ("DASHSCOPE_API_KEY",),                        "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models", "DASHSCOPE_BASE_URL", True, "alibaba"),
         # MiniMax global: /v1 endpoint supports /models.
-        ("MiniMax",          ("MINIMAX_API_KEY",),                           "https://api.minimax.io/v1/models",    "MINIMAX_BASE_URL", True),
+        ("MiniMax",          ("MINIMAX_API_KEY",),                           "https://api.minimax.io/v1/models",    "MINIMAX_BASE_URL", True, "minimax"),
         # MiniMax CN: /v1 endpoint does NOT support /models (returns 404).
-        ("MiniMax (China)",  ("MINIMAX_CN_API_KEY",),                        "https://api.minimaxi.com/v1/models",  "MINIMAX_CN_BASE_URL", False),
-        ("Vercel AI Gateway", ("AI_GATEWAY_API_KEY",),                       "https://ai-gateway.vercel.sh/v1/models", "AI_GATEWAY_BASE_URL", True),
-        ("Kilo Code",        ("KILOCODE_API_KEY",),                          "https://api.kilo.ai/api/gateway/models", "KILOCODE_BASE_URL", True),
-        ("OpenCode Zen",     ("OPENCODE_ZEN_API_KEY",),                      "https://opencode.ai/zen/v1/models",  "OPENCODE_ZEN_BASE_URL", True),
+        ("MiniMax (China)",  ("MINIMAX_CN_API_KEY",),                        "https://api.minimaxi.com/v1/models",  "MINIMAX_CN_BASE_URL", False, "minimax-cn"),
+        ("Vercel AI Gateway", ("AI_GATEWAY_API_KEY",),                       "https://ai-gateway.vercel.sh/v1/models", "AI_GATEWAY_BASE_URL", True, "ai-gateway"),
+        ("Kilo Code",        ("KILOCODE_API_KEY",),                          "https://api.kilo.ai/api/gateway/models", "KILOCODE_BASE_URL", True, "kilocode"),
+        ("OpenCode Zen",     ("OPENCODE_ZEN_API_KEY",),                      "https://opencode.ai/zen/v1/models",  "OPENCODE_ZEN_BASE_URL", True, "opencode-zen"),
         # OpenCode Go has no shared /models endpoint; skip the health check.
-        ("OpenCode Go",      ("OPENCODE_GO_API_KEY",),                       None,                                  "OPENCODE_GO_BASE_URL", False),
+        ("OpenCode Go",      ("OPENCODE_GO_API_KEY",),                       None,                                  "OPENCODE_GO_BASE_URL", False, "opencode-go"),
     ]
     _known_names = {t[0] for t in _static}
     # Providers with a dedicated health check (custom headers/auth): skip their pluggable profiles so
     # the generic Bearer loop doesn't run a duplicate, broken check (Anthropic needs x-api-key).
     _dedicated_canonical = {"anthropic", "openrouter", "bedrock"}
     # Canonical profile names of the static rows, so profiles without a display_name don't duplicate.
-    _known_canonical = {
-        "zai", "kimi-coding", "stepfun", "kimi-coding-cn", "arcee", "gmi", "deepseek", "huggingface", "nvidia",
-        "alibaba", "minimax", "minimax-cn", "ai-gateway", "kilocode", "opencode-zen", "opencode-go",
-    } | _dedicated_canonical
+    _known_canonical = {t[5] for t in _static} | _dedicated_canonical
     try:
         from providers import list_providers
         from providers.base import ProviderProfile as _PP
@@ -115,7 +112,7 @@ def _build_apikey_providers_list() -> list:
                 continue
             _base_var = next((v for v in _pp.env_vars if _is_url(v)), None)
             _models_url = (_pp.models_url or (_pp.base_url.rstrip("/") + "/models")) if _pp.base_url else None
-            _static.append((_label, _key_vars, _models_url, _base_var, getattr(_pp, "supports_health_check", True)))
+            _static.append((_label, _key_vars, _models_url, _base_var, getattr(_pp, "supports_health_check", True), _pp.name))
     except Exception:
         pass
     return _static
@@ -215,17 +212,35 @@ def _probe_anthropic() -> ProbeResult:
         headers = {"anthropic-version": "2023-06-01", **({"Authorization": f"Bearer {key}", "anthropic-beta": ",".join(_COMMON_BETAS + _OAUTH_ONLY_BETAS)}
                                                          if is_oauth else {"x-api-key": key})}
         url = "https://api.anthropic.com/v1/models"
-        r = httpx.get(url, headers=headers, timeout=10)
+        r = httpx.get(url, headers=headers, timeout=10)  # lane-door: ok -- api.anthropic.com
         # OAuth subscriptions without 1M context reject with 400 "long context beta is not yet available";
         # retry once with that beta stripped so doctor doesn't falsely report Anthropic as unreachable.
         if is_oauth and r.status_code == 400 and "long context beta" in r.text.lower() and "not yet available" in r.text.lower():
             headers["anthropic-beta"] = ",".join([b for b in _COMMON_BETAS if b != _CONTEXT_1M_BETA] + list(_OAUTH_ONLY_BETAS))
-            r = httpx.get(url, headers=headers, timeout=10)
+            r = httpx.get(url, headers=headers, timeout=10)  # lane-door: ok -- api.anthropic.com
     except Exception as e:
         return _row(name, "warn", f"({e})")
     return _row(name, *{200: ("ok",), 401: ("fail", "(invalid API key)")}.get(r.status_code, ("warn", "(couldn't verify)")))
 
 
+def _naming_its_profile(check):
+    """Name a row's route to the lane guard: by its provider id, since two profiles may share a display name. A static row
+    whose label no profile carries is known by its address. A row without an id goes by its label, and is refused when
+    that names several providers: the guard would judge one of them and the key be another's."""
+    @functools.wraps(check)
+    def named(pname, env_vars, default_url, base_env, supports_health_check, provider_id=None):
+        from agent.fork_ext.relay_headers import naming_route
+        from providers import list_providers
+        profiles = sorted({p.name for p in list_providers() if pname in (getattr(p, "display_name", ""), p.name)})
+        if provider_id is None and len(profiles) > 1 and any(os.getenv(ev) for ev in env_vars):
+            return _row(pname, "fail", f"(label of several providers: {', '.join(profiles)}; nothing sent)",
+                        [f"Give each of {', '.join(profiles)} its own display_name"], label=pname.ljust(20))
+        with naming_route((provider_id or profiles[0]) if profiles else None):
+            return check(pname, env_vars, default_url, base_env, supports_health_check)
+    return named
+
+
+@_naming_its_profile
 def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_health_check) -> ProbeResult:
     key = next((k for k in (os.getenv(ev, "") for ev in env_vars) if k), "")
     if not key:
@@ -235,6 +250,7 @@ def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_heal
         return _row(pname, "ok", "(key configured)", label=label)
     try:
         import httpx
+        from agent.fork_ext import lane_door
         base, url, headers = _apikey_request(key, base_env, default_url)
         if base.rstrip("/").endswith("/anthropic"):
             # Anthropic-only gateway (no OpenAI-compat sibling, so no /models): probe the route the runtime uses.
@@ -244,7 +260,7 @@ def _probe_apikey_provider(pname, env_vars, default_url, base_env, supports_heal
             if r.status_code == 403:
                 return _row(pname, "fail", "(access denied)", [f"Check {env_vars[0]} in .env"], label=label)
         else:
-            r = httpx.get(url, headers=headers, timeout=10)
+            r = lane_door.get(url, headers=headers, timeout=10)
         if pname == "Alibaba/DashScope" and not base and r.status_code == 401:
             r = httpx.get("https://dashscope.aliyuncs.com/compatible-mode/v1/models", headers=headers, timeout=10)
     except Exception as e:
@@ -258,8 +274,8 @@ def _anthropic_messages_probe(base: str, key: str):
     """POST ``<base>/v1/messages`` with ``max_tokens=1`` exactly as the Anthropic adapter would: same
     auth family (Bearer for Azure Foundry, else x-api-key) and the same ``api-version`` query. Azure
     Foundry's ``/anthropic`` route 404s on ``GET /models`` even when chat works (#66756)."""
-    import httpx
     from agent.anthropic_adapter import _base_client_kwargs
+    from agent.fork_ext import lane_door
     from agent.anthropic_endpoints import _requires_bearer_auth
     normalized, kwargs = _base_client_kwargs(base, None)
     auth = {"Authorization": f"Bearer {key}"} if _requires_bearer_auth(normalized) else {"x-api-key": key}
@@ -270,7 +286,7 @@ def _anthropic_messages_probe(base: str, key: str):
     headers.update(get_custom_provider_extra_headers(base))
     model = str(_model_cfg().get("default") or "").strip() or "claude-sonnet-4-5"
     body = {"model": model, "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]}
-    return httpx.post(normalized + "/v1/messages", headers=headers, params=kwargs.get("default_query"), json=body, timeout=10)
+    return lane_door.post(normalized + "/v1/messages", headers=headers, params=kwargs.get("default_query"), json=body, timeout=10)
 
 
 def _model_cfg() -> dict:
@@ -311,6 +327,8 @@ def _apikey_request(key: str, base_env, default_url) -> tuple:
     if base_url_host_matches(base, "api.kimi.com") and base.rstrip("/").endswith("/coding"):
         base = base.rstrip("/") + "/v1"
     url = (base.rstrip("/") + "/models") if base else default_url
+    from agent.fork_ext.relay_headers import require_loopback_lane
+    require_loopback_lane(url)
     headers = {"Authorization": f"Bearer {key}", "User-Agent": hermes_user_agent()}
     if base_url_host_matches(base, "api.kimi.com"):
         headers["User-Agent"] = "claude-code/0.1.0"

@@ -57,6 +57,7 @@ from .search_query import (
     AGE_DECAY_RATE,
     should_apply_directness_rank_adjustment,
 )
+from .match_rows import stored_tool_calls
 from .message_content import normalize_content_value as _normalize_content_value
 from .storage_security import RowCipher, ensure_lcm_file_permissions
 from .tokens import count_message_tokens
@@ -1470,6 +1471,11 @@ class MessageStore:
 
     # -- Search -------------------------------------------------------------
 
+    def _limit_sessions(self, where: list[str], args: list[Any], column: str, session_id: str | None) -> None:
+        if session_id is not None:
+            where.append(f"{column} = ?")
+            args.append(session_id)
+
     @_open_conn
     def _message_fts_flagged(self) -> bool:
         assert self._conn is not None  # _open_conn
@@ -1542,9 +1548,7 @@ class MessageStore:
                 # Exclude replay-dedup soft-hidden rows so a re-ingested copy
                 # never resurfaces as a duplicate search hit (v5 column).
                 where.append("m.superseded_by IS NULL")
-                if session_id is not None:
-                    where.append("m.session_id = ?")
-                    args.append(session_id)
+                self._limit_sessions(where, args, "m.session_id", session_id)
                 if source_clause:
                     where.append(source_clause)
                     args.extend(source_args)
@@ -1671,9 +1675,7 @@ class MessageStore:
             rank_sql = "NULL"
         where = ["messages_fts MATCH ?", "m.superseded_by IS NULL"]
         args: list[Any] = [match_expr]
-        if session_id is not None:
-            where.append("m.session_id = ?")
-            args.append(session_id)
+        self._limit_sessions(where, args, "m.session_id", session_id)
         source_clause, source_args = _source_filter_clause("m.source", source)
         if source_clause:
             where.append(source_clause)
@@ -1742,9 +1744,7 @@ class MessageStore:
 
         where: list[str] = ["superseded_by IS NULL"]
         args: list[Any] = []
-        if session_id is not None:
-            where.append("session_id = ?")
-            args.append(session_id)
+        self._limit_sessions(where, args, "session_id", session_id)
         source_clause, source_args = _source_filter_clause("source", source)
         if source_clause:
             where.append(source_clause)
@@ -1987,15 +1987,8 @@ class MessageStore:
         d = dict(zip(cols, row[:len(cols)]))
         d["source"] = _normalize_source_value(d.get("source"))
         d["content"] = self._cipher.decrypt_text(d.get("content"), field="content")  # sidecar-exempt: LCM store row, it has no sidecar column
-        d["tool_calls"] = self._cipher.decrypt_text(d.get("tool_calls"), field="tool_calls")
+        d["tool_calls"] = stored_tool_calls(self._cipher, d.get("tool_calls"))
         d["conversation_id"] = _normalize_conversation_id_value(d.get("conversation_id"))
-        # Deserialize tool_calls JSON
-        tool_calls_value = d.get("tool_calls")
-        if isinstance(tool_calls_value, str) and tool_calls_value:
-            try:
-                d["tool_calls"] = json.loads(tool_calls_value)
-            except (json.JSONDecodeError, TypeError):
-                pass
         return d
 
     def to_openai_msg(self, stored: Dict[str, Any]) -> Dict[str, Any]:

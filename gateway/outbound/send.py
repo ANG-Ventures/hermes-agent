@@ -12,6 +12,7 @@ import re
 logger = logging.getLogger(__name__)
 
 from agent import execution
+from gateway.outbound import attachments
 from gateway.outbound.targets import (
     _HOME_CHANNEL_ENV_OVERRIDES, resolve_send_target, unknown_platform_error,
 )
@@ -112,7 +113,8 @@ def _has_messaging_origin() -> bool:
     Fixed resolution order (fail-closed-to-home throughout):
       1. HERMES_CRON_SESSION set -> False (cron always home; a cron-spawned
          subagent must never be treated as a messaging turn).
-      2. live session platform bound -> True (real gateway main turn).
+      2. live session platform bound -> True (real gateway main turn). ``local``
+         (one-shot, CLI and desktop chats) is no messaging channel -> not an origin.
       3. routing-only send-origin bound -> True (subagent with a parent origin).
       4. else -> False.
     """
@@ -121,7 +123,7 @@ def _has_messaging_origin() -> bool:
         if is_cron_session():
             return False
         from approval.context import _get_session_platform
-        if _get_session_platform():
+        if _get_session_platform() not in ("", "local"):
             return True
         # Subagent send-origin (routing-only contextvars). Wrapped so an
         # import/lookup failure fails toward home, never an in-turn error.
@@ -215,13 +217,16 @@ def _warn_unexpected_home_fallback(platform_name):
     session_key is nonetheless resolvable — i.e. *something* says we're in a
     session yet no messaging origin is bound. This is the diagnostic for any
     remaining/unknown leak path. Observation-only: never alters routing, never
-    raises, logs NO message body or secrets. Silent on cron (expected home).
+    raises, logs NO message body or secrets. Silent on cron and in ``local``
+    chats (expected home).
     """
     try:
         from gateway.session_context import is_cron_session
         if is_cron_session():
             return  # cron legitimately homes; not a tripwire case
         from approval.context import get_current_session_key, _get_session_platform
+        if _get_session_platform() == "local":
+            return  # one-shot/CLI/desktop chat: no origin to lose
         session_key = get_current_session_key("") or ""
         if not session_key:
             return  # true CLI/no-session — home is correct, nothing to flag
@@ -378,7 +383,8 @@ def _handle_send(args):
     # Model output delivered by the gateway/cron is already scrubbed upstream
     # (``agent/turn_finalizer.py::finalize_turn``, ``gateway/run.py``).
     from agent.message_sanitization import _sanitize_surrogates
-    message = _sanitize_surrogates(message)
+    require_media = bool(args.get("require_media"))
+    message = attachments.bind_to_cwd(_sanitize_surrogates(message), required=require_media)
     platform_name, chat_id, thread_id, resolution_error = _resolve_tool_target(target)
     if resolution_error:
         return tool_error(resolution_error)
@@ -399,6 +405,9 @@ def _handle_send(args):
     media_files, cleaned_message = BasePlatformAdapter.extract_media(message)
     media_dropped: list = []
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files, dropped=media_dropped)
+    if refusal := attachments.refusal(platform_name, media_files, media_dropped, cleaned_message,
+                                      required=require_media):
+        return tool_error(refusal)
     unpinned: set[str] = set()
     used_home_channel = False
     used_origin_channel = False
@@ -469,13 +478,7 @@ def _handle_send(args):
                 )
             if mirror_text and _mirror_sent_message(platform_name, chat_id, mirror_text, thread_id):
                 result["mirrored"] = True
-            if media_dropped:
-                # The text went out but an attachment the caller asked for did not: a script reading
-                # ``success`` / exit 0 must not book a delivery that never happened (#115908).
-                result["success"] = False
-                result["partial_success"] = True
-                result["error"] = (f"Delivery incomplete: {len(media_dropped)} requested MEDIA attachment(s) "
-                                   "dropped before delivery (see media_dropped)")
+            attachments.fail_if_incomplete(result, media_files, media_dropped)
         if isinstance(result, dict) and media_dropped:
             result["media_dropped"] = media_dropped
         if isinstance(result, dict) and "error" in result:

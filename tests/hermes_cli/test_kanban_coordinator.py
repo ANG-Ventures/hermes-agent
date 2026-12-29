@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import shlex
 import shutil
@@ -18,12 +19,15 @@ from pathlib import Path
 
 import pytest
 
+from agent import execution
 from hermes_cli import kanban_coordinator as kco
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_identity
+
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("posix")      # ssh, rsync and a /bin/sh stand-in for ssh
 
@@ -399,6 +403,7 @@ def test_a_relative_or_linked_path_is_judged_by_the_home_it_lies_in(hosts, tmp_p
 
 
 @needs_rsync
+@pytest.mark.usefixtures("execution_from_env")
 def test_a_forwarded_call_keeps_the_callers_input_identity_and_limits(hosts, monkeypatch):
     import tools.kanban_tools  # registers the toolset
     from tools.registry import registry
@@ -477,7 +482,10 @@ def test_the_receiver_drops_its_own_identity(monkeypatch):
     for name in (*kco.FORWARDED_ENV, "HERMES_KANBAN_TASK"):
         monkeypatch.setenv(name, "the receiver's")
     monkeypatch.setattr(kco, "vouched_sessions", frozenset())
+    monkeypatch.setattr(execution, "_PROCESS", execution.from_process_env())     # as it started
+    assert kanban_identity.inherited_card() == "the receiver's"
     kco._as_caller({"env": {"HERMES_PROFILE": "alpha", "PATH": "/not/taken"}})
+    assert (kanban_identity.inherited_card(), execution.current().kind, execution.current().session_id) == (None, "cli", "")
     assert {n: os.environ.get(n) for n in kco.FORWARDED_ENV if os.environ.get(n)} == {"HERMES_PROFILE": "alpha"}
     assert "HERMES_KANBAN_TASK" not in os.environ and os.environ["PATH"] != "/not/taken"
 
@@ -637,12 +645,30 @@ def test_a_board_with_a_linear_checkpoint_is_writable_on_the_new_home(hosts, tmp
     assert cp.read(cp._path((b / "kanban.db").resolve())) == witness
 
 
+def test_a_slash_that_names_a_file_here_is_not_sent_to_the_boards_home(hosts, tmp_path):
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    note = tmp_path / "note.md"             # one path, both computers (they share this disk): b would open it as its own
+    note.write_text("typed on a")
+    hosts("a")
+    for rest in (f"--board default attach {task} {note}", f"--board default create 'from a file' --assignee alpha --body-file {note}",
+                 f"--board default edit {task} --body-file {note}",
+                 f"--board default request-changes {task} 'fix it' --coverage @{note}"):      # Prism 8237cba17b4a
+        answer = kco.run_slash(rest)
+        assert f"{note} is a file of this computer" in answer and "nothing was sent" in answer, answer
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        assert [t.title for t in kb.list_tasks(conn)] == ["lives on b"] and "typed on a" not in (kb.get_task(conn, task).body or "")
+        assert kb.list_attachments(conn, task) == []
+
+
 def test_only_the_argument_that_names_the_file_is_replaced():
     swap = kco._with_file
     assert swap(["create", "n.md", "--body-file", "n.md"], "--body-file", "n.md", "/t/n.md") == \
         ["create", "n.md", "--body-file", "/t/n.md"]
     assert swap(["complete", "t", "--js=@f", "--result", "@f"], "--json", "@f", "@/t/f") == \
         ["complete", "t", "--js=@/t/f", "--result", "@f"]
+    assert swap(["request-changes", "t", "@f", "--coverage", "@f"], "--coverage", "@f", "@/t/f") == \
+        ["request-changes", "t", "@f", "--coverage", "@/t/f"]
     assert swap(["attach", "t", "r.txt", "--name", "r.txt"], "", "r.txt", "/t/r.txt") == \
         ["attach", "t", "/t/r.txt", "--name", "r.txt"]
 
@@ -660,7 +686,14 @@ def test_a_card_is_created_from_the_old_home_as_it_was_before(hosts, monkeypatch
         (a.parent / home / "profiles" / "alpha" / "config.yaml").write_text("{}\n")
     monkeypatch.setenv("HERMES_SESSION_ID", "20261226_000000_chat")
     monkeypatch.setattr(kt, "_persisted_session_id", lambda sid: sid or None)      # a's state.db has the session
-    made = json.loads(create({"title": "from a chat", "assignee": "alpha", "board": "default"}))
+    from gateway import session_context
+    # the chat the turn runs in, bound as a gateway turn binds it: in this process only, not in its environment
+    session_context.set_session_vars(platform="discord", chat_id="c7", chat_type="dm", thread_id="th1",
+                                     session_id="20261226_000000_chat")
+    try:
+        made = json.loads(create({"title": "from a chat", "assignee": "alpha", "board": "default"}))
+    finally:
+        session_context.reset_session_vars()
     named = json.loads(create({"title": "for another chat", "assignee": "alpha", "board": "default",
                                "session_id": "20261225_000000_other"}))
     monkeypatch.setattr(kt, "_persisted_session_id", lambda sid: None)
@@ -685,6 +718,11 @@ def test_a_card_is_created_from_the_old_home_as_it_was_before(hosts, monkeypatch
     with kbc.connect_closing() as conn:
         assert kb.get_task(conn, made["task_id"]).session_id == "20261226_000000_chat", made
         assert kb.get_task(conn, named["task_id"]).session_id == "20261225_000000_other", named
+        from hermes_cli import kanban_db_notify as kbn
+        # the chat that asked is subscribed, as with the board here; a create from no chat subscribes none
+        assert [(s["platform"], s["chat_id"], s["thread_id"]) for s in kbn.list_notify_subs(conn, made["task_id"])] == \
+            [("discord", "c7", "th1")]
+        assert kbn.list_notify_subs(conn, named["task_id"]) == []
     kco.write_pointer(b, kco.Pointer(kco.AWAY, "c-host", "c", REMOTE_CMD, 2))
     hosts("a")
     assert "not forwarded again" in registry.get_entry("kanban_show").handler({"task_id": task})
@@ -749,11 +787,62 @@ def test_slash_typed_in_a_chat_is_answered_by_the_boards_home(hosts):
     assert "not forwarded again" in kco.run_slash("--board default list")
 
 
+OPERATOR_FLAGS = ("--requires-unknown-ok", "--studio-pin-ok", "--retired-repo-ok")
+
+
+def _cards(hosts, home: str) -> dict:
+    hosts(home)
+    with kbc.connect_closing() as conn:
+        return {t.title: t for t in kb.list_tasks(conn)}
+
+
+def test_a_chat_cannot_pass_operator_flags_through_the_boards_home(hosts, monkeypatch):
+    from hermes_cli import kanban
+    _a, task = _board_on_b_stale_copy_on_a(hosts)
+    hosts("a")
+    typed = {flag: f"--board default create 'chat {flag}' --assignee alpha {flag} why" for flag in OPERATOR_FLAGS}
+    edits = {flag: f"--board default edit {task} --body changed {flag} why" for flag in OPERATOR_FLAGS}
+    # a terminal on a: the operator's flags are the operator's
+    assert "operator CLI flag" not in kco.run_slash("--board default create 'terminal' --assignee alpha --retired-repo-ok why")
+
+    with monkeypatch.context() as gateway:      # its own context: undoing the fixture's would end the two hosts
+        gateway.setattr(kb, "_process_is_gateway", lambda: True)        # a is the running gateway; b's process is not
+        for flag in OPERATOR_FLAGS:
+            for verb, rest in (("create", typed[flag]), ("edit", edits[flag])):
+                assert f"kanban {verb}: {flag} is an operator CLI flag" in kco.run_slash(rest, chat_admin=False), rest
+        made = kco.run_slash("--board default create 'from the chat' --assignee alpha", session_id="sess-a",
+                             chat_admin=False)
+    assert kco.away() is not None                                       # still a, with the board on b
+
+    token = kanban.WEB_CHAT_SURFACE.set(True)                           # the browser web chat on a
+    try:
+        assert "kanban create: --retired-repo-ok is an operator CLI flag" in kco.run_slash(typed["--retired-repo-ok"])
+        assert "kanban edit: --retired-repo-ok is an operator CLI flag" in kco.run_slash(edits["--retired-repo-ok"])
+    finally:
+        kanban.WEB_CHAT_SURFACE.reset(token)
+
+    cards = _cards(hosts, "b")
+    assert sorted(cards) == ["from the chat", "lives on b", "terminal"]      # nothing a chat sent with a flag was made
+    assert cards["lives on b"].body != "changed"
+    with kbc.connect_closing() as conn:
+        minted = {title: next(e.payload["minted_by"]["class"] for e in kb.list_events(conn, cards[title].id)
+                              if e.kind == "created") for title in ("from the chat", "terminal")}
+    assert made.split()[1] == cards["from the chat"].id
+    assert minted == {"from the chat": "gateway", "terminal": "hand"}
+
+
+def test_the_boards_home_runs_no_slash_from_a_surface_it_does_not_know(hosts):
+    _board_on_b_stale_copy_on_a(hosts)
+    answer = kco.at_home("slash", kco.away(hosts("a")), rest="--board default create 'x' --assignee alpha", surface="tv")
+    assert "is not known on the board's home" in answer and "x" not in _cards(hosts, "b")
+
+
 # What the delivery loop decides with and only the board can say (gateway.kanban_watchers_notifier.board_facts).
 _BOARD_FACTS = ("suppressed", "home_echo_ids", "close_gates", "wake_noise", "red_state", "red_keys", "ready_state")
 
 
-def _notifier_deliveries(monkeypatch) -> list:
+def _notifier_deliveries(monkeypatch, claimed: dict) -> list:
+    """What one tick claims; ``claimed`` becomes the subscription as the claim left it."""
     from types import SimpleNamespace
     from gateway.config import Platform
     from gateway import kanban_watchers  # noqa: F401 -- the loop's module takes the adapter lookup by name: before the patch
@@ -762,6 +851,8 @@ def _notifier_deliveries(monkeypatch) -> list:
     runner = SimpleNamespace(adapters={Platform.DISCORD: object()}, _profile_adapters={}, config=None,
                              _owns_kanban_dispatcher_lock=lambda: True)
     got = kwn._notifier_collect(runner, kb, notifier_profile="default", gc_due=True, gc_retention_days=30)
+    for d in got:
+        claimed.update(d["sub"])
     return [(d["board"], d["sub"]["task_id"], d["sub"]["chat_id"], d["old_cursor"], d["cursor"],
              [(e.id, e.kind, e.payload) for e in d["events"]], d["task"],
              {key: d[key] for key in ("home", "self_event_ids", *_BOARD_FACTS)}) for d in got]
@@ -776,26 +867,31 @@ def test_the_notifier_claims_and_settles_on_the_boards_home(hosts, monkeypatch):
                            delivery_mode="notify+wake")
         waiting = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
         kb.complete_task(conn, task, summary="finished on b")
-    sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": ""}
+    key, sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": ""}, {}
 
     hosts("a")
-    away = _notifier_deliveries(monkeypatch)
+    away = _notifier_deliveries(monkeypatch, sub)
     assert len(away) == 1 and away[0][5][-1][1] == "completed" and away[0][6].title == "lives on b"
     # read from the board on its home, not from the copy here: the card the close made ready rides the wake
     assert [kid["id"] for kid in away[0][7]["ready_state"][away[0][5][-1][0]]] == [waiting]
-    assert _notifier_deliveries(monkeypatch) == []                      # claimed on the home: not claimed twice
-    kwn.sub_op("default", "rewind_notify_cursor", sub, claimed_cursor=away[0][4], old_cursor=away[0][3])
+    assert _notifier_deliveries(monkeypatch, sub) == away                    # claimed on the home and not settled: again
+    kwn.sub_op("default", "advance_notify_cursor", sub, new_cursor=away[0][4])
+    assert _notifier_deliveries(monkeypatch, sub) == []                      # settled on the home: not claimed twice
+    kwn.sub_op("default", "rewind_notify_cursor", key, claimed_cursor=away[0][4], old_cursor=away[0][3])
     hosts("b")
-    assert _notifier_deliveries(monkeypatch) == away                    # the home's own tick reads the same
+    assert _notifier_deliveries(monkeypatch, sub) == away                    # the home's own tick reads the same
     hosts("a")
     kwn.sub_op("default", "rewind_notify_cursor", sub, claimed_cursor=away[0][4], old_cursor=away[0][3])
-    assert _notifier_deliveries(monkeypatch) == away
+    assert _notifier_deliveries(monkeypatch, sub) == away
     kwn.sub_op("default", "advance_notify_cursor", sub, new_cursor=away[0][4])
     with pytest.raises(ValueError):
         kwn.sub_op("default", "add_notify_sub", sub)
     hosts("b")
     with kbc.connect_closing() as conn:
         assert kbn.list_notify_subs(conn, task)[0]["last_event_id"] == away[0][4]
+
+
+_SLEEP = __import__("asyncio").sleep
 
 
 class _Chat:
@@ -810,25 +906,28 @@ class _Chat:
         event._gateway_accepted = True
 
 
-def _one_gateway_tick(monkeypatch) -> _Chat:
-    """One tick of the gateway's own notifier loop on this computer; what its Discord adapter sent and woke."""
+def _one_gateway_tick(monkeypatch, runner=None, chat=None) -> _Chat:
+    """One tick of the gateway's own notifier loop on this computer; what its Discord adapter sent and woke. Pass the
+    ``runner`` of an earlier tick (``chat.runner``) for the next tick of the same gateway process."""
     import asyncio
     from gateway.config import Platform
     from gateway.run import GatewayRunner
-    chat = _Chat()
-    runner = GatewayRunner.__new__(GatewayRunner)
+    chat = chat or _Chat()
+    if runner is None:
+        runner = GatewayRunner.__new__(GatewayRunner)
+        runner._kanban_dispatcher_lock_handle = object()
+    chat.runner = runner
     runner._running = True
     runner.adapters = {Platform.DISCORD: chat}
-    runner._kanban_dispatcher_lock_handle = object()
-    real_sleep = asyncio.sleep
 
     async def sleep(delay):
         if delay != 5:                      # 5: the loop's wait for the adapters at start
             runner._running = False
-        await real_sleep(0)
+        await _SLEEP(0)
 
-    monkeypatch.setattr(asyncio, "sleep", sleep)
-    asyncio.run(runner._kanban_notifier_watcher(interval=1))
+    with monkeypatch.context() as tick:     # undone per tick: the next tick's stand-in must not call this one
+        tick.setattr(asyncio, "sleep", sleep)
+        asyncio.run(runner._kanban_notifier_watcher(interval=1))
     return chat
 
 
@@ -865,6 +964,443 @@ def test_the_running_gateway_tells_the_chat_about_a_card_worked_on_the_boards_ho
         receipts = [e.payload for e in kb.list_events(conn, task) if e.kind == "notify_suppressed"]
         assert [(r["kind"], r["reason"], r["path"]) for r in receipts] == [("completed", "own-session-echo", "notifier-wake")]
         assert kbn.list_notify_subs(conn, task) == []                   # a finished card's subscription ends there
+
+
+# -- the line to the board's home fails (t_283965b0, from t_15b94012) ----------------------------------------------
+
+def _review_handoff_on_b(hosts, title: str = "made on b") -> str:
+    from hermes_cli import kanban_db_notify as kbn
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title=title, assignee="alpha", session_id="sess-home")
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", chat_type="dm",
+                           notifier_profile="default", delivery_mode="notify+wake")
+        kb.claim_task(conn, task)
+        assert kb.request_review(conn, task, summary="PR ready on b", expected_run_id=kb.get_task(conn, task).current_run_id)
+    return task
+
+
+def _home_goes_quiet(monkeypatch, quiet, *, hangs: bool = False, late: list | None = None) -> None:
+    """The line to the board's home drops the answer of every forwarded call ``quiet(reader, kwargs)`` is true for.
+    The home still gets the call and runs it: what a broken connection after the request looks like from here.
+    ``hangs``: the line stays open instead and the call runs into its time limit. ``late``: the home has not begun
+    the call when the asker stops waiting; it is appended there and the test runs it when the home gets to it."""
+    send = kco._send
+
+    def lossy(pointer, serve, payload, **kw):
+        if serve != "serve-reader" or not quiet(payload["reader"], payload["kwargs"]):
+            return send(pointer, serve, payload, **kw)
+        if late is not None:
+            late.append(lambda: send(pointer, serve, payload, **kw))
+            raise subprocess.TimeoutExpired(["ssh"], kw.get("timeout", kco.CALL_S))
+        done = send(pointer, serve, payload, **kw)
+        if hangs:
+            raise subprocess.TimeoutExpired(done.args, kw.get("timeout", kco.CALL_S))
+        return subprocess.CompletedProcess(done.args, 255, "", "connection closed")
+    monkeypatch.setattr(kco, "_send", lossy)
+
+
+def _reader(name: str):
+    return lambda reader, _kwargs: reader == name
+
+
+def _sent_to(chat: _Chat) -> list:
+    return [to for to, _text in chat.sent]
+
+
+_TICKS = pytest.mark.slow_test(240, reason="several ticks of the gateway loop, each a few calls answered by the "
+                                           "other home in a child process")
+
+
+@_TICKS
+@pytest.mark.parametrize("hangs", [False, True])
+@pytest.mark.parametrize("lost", ["notify-claim", "notify-facts"])
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_call_the_home_ran_and_did_not_answer_loses_no_claimed_event(hosts, monkeypatch, lost, hangs, restarted):
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, _reader(lost), hangs=hangs)
+        first = _one_gateway_tick(line)
+    after = _one_gateway_tick(monkeypatch, None if restarted else first.runner)
+    again = _one_gateway_tick(monkeypatch, after.runner)
+    assert _sent_to(first) + _sent_to(after) == ["c1"] and task in (first.sent + after.sent)[0][1]
+    assert len(first.woken + after.woken) == 1 and (again.sent, again.woken) == ([], [])
+
+
+@_TICKS
+@pytest.mark.parametrize("lands", ["before the next tick", "after the next tick settled"])
+def test_a_claim_the_home_commits_after_the_asker_stopped_waiting_is_delivered_once(hosts, monkeypatch, lands):
+    """Prism c4b2321ef1dc. The asker stops waiting after ``NOTIFY_S``; nothing stops the handler on the home. Its
+    claim is one compare-and-set with the claim text (``kanban_db_notify._swap_claim``): it finds the row as the
+    asker left it or changes nothing, and what it does take is an ``open_claim`` the next tick takes over."""
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    late: list = []
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, _reader("notify-claim"), late=late)
+        first = _one_gateway_tick(line)
+    assert (first.sent, first.woken) == ([], []) and len(late) == 1
+    told = []
+    if lands == "before the next tick":
+        late.pop()()
+    else:
+        told.append(_one_gateway_tick(monkeypatch, first.runner))       # claimed anew, delivered, settled
+        hosts("b")
+        with kbc.connect_closing() as conn:                             # news behind the settled cursor
+            kb.complete_task(conn, task, summary="finished on b")
+        hosts("a")
+        late.pop()()                                                    # the old claim takes the news and tells nobody
+    told += [_one_gateway_tick(monkeypatch, first.runner) for _ in range(2)]
+    lines = [text for chat in told for _to, text in chat.sent]
+    assert len(lines) == (1 if lands == "before the next tick" else 2), lines
+    assert "PR ready on b" in lines[0] and ("finished on b" in lines[-1]) == (len(lines) == 2)
+    assert (told[-1].sent, told[-1].woken) == ([], [])
+
+
+@_TICKS
+@pytest.mark.parametrize("hangs", [False, True])
+def test_one_unanswered_cursor_write_costs_the_tick_no_other_delivery(hosts, monkeypatch, hangs):
+    from hermes_cli import kanban_db_notify as kbn
+    _board_on_b_stale_copy_on_a(hosts)
+    tasks = [_review_handoff_on_b(hosts, f"card {n}") for n in range(3)]
+    hosts("a")
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, _reader("notify-sub-op"), hangs=hangs)
+        chat = _one_gateway_tick(line)
+    assert _sent_to(chat) == ["c1"] * 3 and all(any(task in text for _to, text in chat.sent) for task in tasks)
+    again = _one_gateway_tick(monkeypatch, chat.runner)
+    assert (again.sent, again.woken) == ([], [])
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        for task in tasks:
+            sub = kbn.list_notify_subs(conn, task)[0]
+            assert sub["open_claim"] is None
+            assert kbn.unseen_events_for_sub(conn, task_id=task, platform="discord", chat_id="c1")[1] == []
+
+
+_WILL_NOT_OPEN = pytest.mark.parametrize("fault", [
+    sqlite3.OperationalError("unable to open database file"),
+    kbc.KanbanDbCorruptError(Path("broken/kanban.db"), None, "integrity check failed")], ids=["unopenable", "corrupt"])
+
+
+def _one_board_will_not_open(monkeypatch, fault: Exception) -> None:
+    connect = kbc.connect
+
+    def broken_board(*args, board=None, **kw):
+        if board == "broken":
+            raise fault
+        return connect(*args, board=board, **kw)
+    monkeypatch.setattr(kbc, "connect", broken_board)
+
+
+@_WILL_NOT_OPEN
+def test_one_board_that_will_not_open_does_not_cost_the_other_claims_their_answer(hosts, monkeypatch, fault):
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    key = {"task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": None}
+    _one_board_will_not_open(monkeypatch, fault)
+    got = kwn.home_claim([{"board": "broken", **key}, {"board": "default", **key}])
+    assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got["rows"]] == [(1, ["review_requested"])]
+    assert list(got["left_out"]) == ["broken"]                  # and the asker is told which board it was
+
+
+@_WILL_NOT_OPEN
+def test_one_board_that_will_not_open_does_not_stop_the_list_of_the_other_boards(hosts, monkeypatch, fault):
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    _one_board_will_not_open(monkeypatch, fault)
+    monkeypatch.setattr(kwn, "_board_slugs_once", lambda _kb: iter(["broken", "default"]))
+    listed = kwn.home_pending(["default"], True)
+    assert [(item["board"], item["sub"]["task_id"]) for item in listed["items"]] == [("default", task)]
+    assert list(listed["left_out"]) == ["broken"]
+
+
+def _handoff_on_board(board: str) -> str:
+    from hermes_cli import kanban_db_notify as kbn
+    kb.create_board(board, name=board)
+    with kbc.connect_closing(board=board) as conn:
+        task = kb.create_task(conn, title=f"made on {board}", assignee="alpha")
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", notifier_profile="default")
+        kb.claim_task(conn, task)
+        assert kb.request_review(conn, task, summary="PR ready", expected_run_id=kb.get_task(conn, task).current_run_id)
+    return task
+
+
+def _claim_items(*placed) -> list:
+    return [{"board": board, "task_id": task, "platform": "discord", "chat_id": "c1", "thread_id": None}
+            for board, task in placed]
+
+
+def _claims_tried(monkeypatch) -> list:
+    """Every claim the home tries, as ``(card, ms that claim waits for the board's write lock per try)``."""
+    from hermes_cli import kanban_db_notify as kbn
+    tried, claim = [], kbn.claim_unseen_events_for_sub
+
+    def recorded(conn, **kw):
+        tried.append((kw["task_id"], conn.execute("PRAGMA busy_timeout").fetchone()[0]))
+        return claim(conn, **kw)
+    monkeypatch.setattr(kbn, "claim_unseen_events_for_sub", recorded)
+    return tried
+
+
+def test_a_corrupt_a_busy_and_an_unreadable_board_each_cost_their_own_notices_only(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "50")
+    _board_on_b_stale_copy_on_a(hosts)
+    healthy = _review_handoff_on_b(hosts)
+    corrupt, garbled = _handoff_on_board("broken"), _handoff_on_board("garbled")
+    busy_1, busy_2 = _handoff_on_board("busy"), _handoff_on_board("busy")
+    with kbc.connect_closing(board="garbled") as conn:
+        conn.execute("UPDATE kanban_notify_subs SET last_event_id = 'bad'")
+    _one_board_will_not_open(monkeypatch, kbc.KanbanDbCorruptError(Path("broken/kanban.db"), None, "integrity check failed"))
+    monkeypatch.setattr(kwn, "_board_slugs_once", lambda _kb: iter(["broken", "garbled", "busy", "default"]))
+    tried = _claims_tried(monkeypatch)
+    with contextlib.closing(kbc.connect(board="busy")) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        listed = kwn.home_pending(["default"], True)["items"]
+        claimed = kwn.home_claim(_claim_items(("broken", corrupt), ("garbled", garbled), ("busy", busy_1),
+                                              ("busy", busy_2), ("default", healthy)))
+        got = claimed["rows"]
+        writer.execute("ROLLBACK")
+    # a reader is not kept out by the writer: the busy board is listed, and it is its claim that waits
+    assert sorted((item["board"], item["sub"]["task_id"]) for item in listed) == sorted(
+        [("busy", busy_1), ("busy", busy_2), ("default", healthy)])
+    assert [(row["i"], [ev["kind"] for ev in row["events"]]) for row in got] == [(4, ["review_requested"])]
+    assert [task for task, _wait in tried] == [garbled, busy_1, healthy]       # the busy board is not waited for twice
+    assert sorted(claimed["left_out"]) == ["broken", "busy", "garbled"]
+    later = kwn.home_claim(_claim_items(("busy", busy_1), ("busy", busy_2)))["rows"]
+    assert [row["i"] for row in later] == [0, 1]                               # the writer is done: nothing was lost
+
+
+def test_a_claim_gives_up_on_a_boards_lock_before_the_asker_stops_waiting(hosts, monkeypatch):
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    tried = _claims_tried(monkeypatch)
+    assert [row["i"] for row in kwn.home_claim(_claim_items(("default", task)))["rows"]] == [0]
+    assert tried[0][1] * (kbc._BUSY_MAX_RETRIES + 1) < kco.NOTIFY_S * 1000
+
+
+@_TICKS
+@pytest.mark.parametrize("hangs", [False, True])
+def test_a_home_that_stops_answering_is_reported_once_paged_once_and_named_when_it_is_back(
+        hosts, monkeypatch, caplog, hangs):
+    from gateway import kanban_home_link as khl
+    _board_on_b_stale_copy_on_a(hosts)
+    _review_handoff_on_b(hosts)
+    hosts("a")
+    pages: list = []
+    monkeypatch.setattr(khl, "_page", lambda *page: pages.append(page))
+    runner = None
+
+    def said(level: int) -> list:
+        return [r.getMessage() for r in caplog.records if "the board's home" in r.getMessage() and r.levelno >= level]
+    with monkeypatch.context() as line, caplog.at_level(logging.DEBUG, logger="gateway.run"):
+        _home_goes_quiet(line, lambda _reader, _kwargs: True, hangs=hangs)
+        for _ in range(khl.MISSES_FAULT - 1):
+            runner = _one_gateway_tick(line, runner).runner
+        assert said(logging.WARNING) == [] and pages == []              # a blip is not a fault
+        line.setattr(khl, "SILENT_PAGE_S", 0.0)
+        runner = _one_gateway_tick(line, runner).runner
+        runner = _one_gateway_tick(line, runner).runner
+        assert len(said(logging.ERROR)) == 1, said(logging.ERROR)
+        assert f"has not answered {khl.MISSES_FAULT} ticks in a row" in said(logging.ERROR)[0]
+        wait_until(lambda: pages, what="the page for the silent home")
+        assert [page[0] for page in pages] == ["b-host"]                # one page for one silence
+    with caplog.at_level(logging.DEBUG, logger="gateway.run"):
+        chat = _one_gateway_tick(monkeypatch, runner)
+    assert _sent_to(chat) == ["c1"]                                     # nothing was lost over the silence
+    assert f"answers again after {khl.MISSES_FAULT + 1} missed ticks" in said(logging.WARNING)[-1]
+
+
+@_TICKS
+def test_an_ssh_that_does_not_start_after_the_claim_loses_no_claimed_event(hosts, monkeypatch):
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    send = kco._send
+
+    def no_handles(pointer, serve, payload, **kw):
+        if serve == "serve-reader" and payload["reader"] == "notify-facts":
+            raise OSError(24, "Too many open files")
+        return send(pointer, serve, payload, **kw)
+    with monkeypatch.context() as line:
+        line.setattr(kco, "_send", no_handles)
+        chat = _one_gateway_tick(line)
+    assert _sent_to(chat) == ["c1"] and task in chat.sent[0][1] and len(chat.woken) == 1
+
+
+class _Killed(BaseException):
+    """The gateway process ends here."""
+
+
+@_TICKS
+def test_a_gateway_stopped_while_its_claim_is_out_delivers_it_after_the_restart(hosts, monkeypatch):
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    hosts("a")
+    send = kco._send
+
+    def killed_waiting(pointer, serve, payload, **kw):
+        done = send(pointer, serve, payload, **kw)
+        if serve == "serve-reader" and payload["reader"] == "notify-claim":
+            raise _Killed()                             # the home ran the claim; nobody is left to read the answer
+        return done
+    with monkeypatch.context() as line, pytest.raises(_Killed):
+        line.setattr(kco, "_send", killed_waiting)
+        _one_gateway_tick(line)
+    restarted = _one_gateway_tick(monkeypatch)
+    assert _sent_to(restarted) == ["c1"] and task in restarted.sent[0][1] and len(restarted.woken) == 1
+    again = _one_gateway_tick(monkeypatch, restarted.runner)
+    assert (again.sent, again.woken) == ([], [])
+
+
+@_TICKS
+def test_an_unsubscribe_the_home_runs_late_leaves_a_subscription_made_since(hosts, monkeypatch):
+    """Prism 86ec545d9f68. The unsubscribe that ends an archived card's batch names the subscription it was made
+    for; run after the chat subscribed again, it finds another one and deletes nothing."""
+    from hermes_cli import kanban_db_notify as kbn
+    _board_on_b_stale_copy_on_a(hosts)
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="archived on b", assignee="alpha")
+        sub = {"task_id": task, "platform": "discord", "chat_id": "c1", "chat_type": "dm",
+               "notifier_profile": "default", "delivery_mode": "notify"}
+        kbn.add_notify_sub(conn, **sub)
+        assert kb.archive_task(conn, task)
+    hosts("a")
+    late: list = []
+    with monkeypatch.context() as line:
+        _home_goes_quiet(line, lambda reader, kwargs: reader == "notify-sub-op" and kwargs["op"] == "remove_notify_sub",
+                         late=late)
+        _one_gateway_tick(line)
+    assert len(late) == 1                               # asked, and not begun on the home when the asker gave up
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        made = kbn.list_notify_subs(conn, task)[0]["created_at"]
+        assert kbn.remove_notify_sub(conn, task_id=task, platform="discord", chat_id="c1")     # the chat left,
+        kbn.add_notify_sub(conn, **sub)                                                        # and came back,
+        conn.execute("UPDATE kanban_notify_subs SET created_at = ? WHERE task_id = ?", (made, task))    # that second
+        conn.commit()
+    hosts("a")
+    late.pop()()
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        assert [s["chat_id"] for s in kbn.list_notify_subs(conn, task)] == ["c1"]
+
+
+def test_a_parked_wake_is_not_dropped_on_the_word_of_the_copy_the_board_left(hosts):
+    from gateway import kanban_wake_defer as kwd
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)                  # made after the board left a: a's copy has no such card
+    hosts("a")
+    assert kwd._read_drop_reason(kb, {"task_id": task, "board": None, "kinds": ["review_requested"]}) is None
+
+
+def _closed_by_its_own_home_session(hosts, monkeypatch, task: str) -> None:
+    hosts("b")
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-home")
+    with kbc.connect_closing() as conn:
+        kb.complete_task(conn, task, summary="finished on b")
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    hosts("a")
+
+
+@_TICKS
+@pytest.mark.parametrize("facts", ["answered", "unanswered"])
+def test_a_close_by_the_cards_own_chat_on_the_boards_home_still_wakes_it_for_the_children_made_ready(
+        hosts, monkeypatch, facts):
+    """And, when the board's home did not say what the close made ready, in any case (Prism 3e5bdaaec2b0)."""
+    from gateway import kanban_watchers as kw
+    task = _review_handoff_on_b(_board_on_b_stale_copy_on_a(hosts) and hosts)
+    with kbc.connect_closing() as conn:
+        child = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
+    hosts("a")
+    # this gateway's session store says: sess-home is the session of chat c1
+    monkeypatch.setattr(kw, "self_caused_event_ids", lambda _sub, events, origin_of=None: {
+        ev.id for ev in events if ev.actor_session_id == "sess-home"})
+    _one_gateway_tick(monkeypatch)                                      # the handoff: told and settled
+    _closed_by_its_own_home_session(hosts, monkeypatch, task)
+    with monkeypatch.context() as line:
+        if facts == "unanswered":
+            _home_goes_quiet(line, _reader("notify-facts"), hangs=True)
+        chat = _one_gateway_tick(line)
+    assert len(chat.woken) == 1 and (child if facts == "answered" else task) in chat.woken[0], (chat.sent, chat.woken)
+
+
+def _a_live_alerts_home(monkeypatch) -> list:
+    """This gateway's session store says: sess-home is a live session whose chat is #alerts. What it was woken with."""
+    from types import SimpleNamespace
+    from gateway import kanban_alerts_home as alh
+    woken: list = []
+
+    async def wake_home(_runner, _entry, text, **_kw):
+        woken.append(text)
+    monkeypatch.setattr(alh, "live_alerts_home", lambda _store, sid, _read: SimpleNamespace(session_id=sid) if sid else None)
+    monkeypatch.setattr(alh, "wake_home", wake_home)
+    return woken
+
+
+@_TICKS
+@pytest.mark.parametrize("facts", ["answered", "unanswered"])
+def test_a_close_by_a_live_alerts_home_on_the_boards_home_still_wakes_it(hosts, monkeypatch, facts):
+    """For the children its close made ready; and, when the board's home did not say what the close made ready, in
+    any case: a wake too many, never one too few."""
+    task = _review_handoff_on_b(_board_on_b_stale_copy_on_a(hosts) and hosts)
+    with kbc.connect_closing() as conn:
+        child = kb.create_task(conn, title="waits for it", assignee="alpha", parents=[task])
+    hosts("a")
+    woken = _a_live_alerts_home(monkeypatch)
+    _one_gateway_tick(monkeypatch)                                      # the handoff
+    del woken[:]
+    _closed_by_its_own_home_session(hosts, monkeypatch, task)
+    with monkeypatch.context() as line:
+        if facts == "unanswered":
+            _home_goes_quiet(line, _reader("notify-facts"), hangs=True)
+        chat = _one_gateway_tick(line)
+    assert len(woken) == 1 and (child if facts == "answered" else task) in woken[0], (chat.sent, chat.woken, woken)
+
+
+class _ChatWithFiles(_Chat):
+    def __init__(self):
+        super().__init__()
+        self.files = []
+
+    @staticmethod
+    def extract_local_files(text):
+        from gateway.platforms.base import BasePlatformAdapter
+        return BasePlatformAdapter.extract_local_files(text)
+
+    async def send_document(self, chat_id, file_path, metadata=None):
+        self.files.append(Path(file_path).read_text())
+
+
+@_TICKS
+@pytest.mark.parametrize("board_on", ["b", "a"])
+def test_a_file_at_a_handoffs_path_on_this_computer_is_not_sent_for_the_file_on_the_boards_home(
+        hosts, tmp_path, monkeypatch, board_on):
+    from gateway.platforms import base
+    from hermes_cli import kanban_db_notify as kbn
+    report = tmp_path / "report.csv"                    # one path, as on two computers: here it holds a's file
+    report.write_text("a's own figures")
+    monkeypatch.setattr(base, "validate_media_delivery_path", lambda raw, **_kw: raw)
+    if board_on == "b":
+        _board_on_b_stale_copy_on_a(hosts)
+    hosts(board_on)
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="the report", assignee="alpha")
+        kbn.add_notify_sub(conn, task_id=task, platform="discord", chat_id="c1", chat_type="dm",
+                           notifier_profile="default", delivery_mode="notify")
+        kb.complete_task(conn, task, summary=f"b's figures are in {report}")
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch, chat=_ChatWithFiles())
+    assert _sent_to(chat) == ["c1"] and task in chat.sent[0][1]
+    assert chat.files == ([] if board_on == "b" else ["a's own figures"])   # at home the path is this computer's
+
 
 
 def _dashboard(plugin_file: Path) -> tuple:
@@ -910,7 +1446,7 @@ def test_the_dashboard_loads_from_a_plugins_directory_outside_the_project(hosts,
     assert client.get("/api/plugins/kanban/config").status_code == 200
 
 
-def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts):
+def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts, tmp_path):
     plugin, client = _dashboard(REPO / "plugins" / "kanban" / "dashboard" / "plugin_api.py")
     _a, task = _board_on_b_stale_copy_on_a(hosts)
 
@@ -933,6 +1469,12 @@ def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts):
     assert list(tail._fetch(0)) == at_home["events"] and tail._conn is None
     # a board whose slug begins like a path of this computer ("/boards/import") is still a board: asked at its home
     assert client.patch("/api/plugins/kanban/boards/imported", json={"name": "renamed on a"}).status_code == 200
+    # an export writes its archive where it runs: neither this computer (no board) nor its home (not the asker's disk)
+    there = tmp_path / "picked-on-a.tar.gz"
+    refused = client.post("/api/plugins/kanban/boards/default/export", json={"output": str(there)})
+    assert refused.status_code == 409 and "is not sent there" in refused.json()["detail"] and not there.exists()
+    named_import = client.post("/api/plugins/kanban/boards/import/export", json={"output": str(there)})
+    assert named_import.status_code == 409 and not there.exists()       # a board named "import" is no exception
     said = client.post(f"/api/plugins/kanban/tasks/{task}/comments?board=default", json={"body": "typed on a"})
     assert said.status_code == 200, said.text
     sent = client.post(f"/api/plugins/kanban/tasks/{task}/attachments?board=default", files={"file": ("n.bin", b"\x00bytes")})
@@ -942,6 +1484,38 @@ def test_the_dashboard_shows_and_writes_the_board_on_its_home(hosts):
     with kbc.connect_closing() as conn:
         assert [(c.author, c.body) for c in kb.list_comments(conn, task)] == [("Ada", "typed on a")]
     assert kb.read_board_metadata("imported")["name"] == "renamed on a"
+
+
+def test_the_event_stream_asks_the_boards_home_which_boards_are_live(hosts, monkeypatch):
+    """Prism f48d78eb5129: the socket checked a named board against the copy the board left behind, so it closed a
+    board made on the home after the move as a stale tab (1008: the page stops), and let one removed there through."""
+    from starlette.websockets import WebSocketDisconnect
+    plugin, client = _dashboard(REPO / "plugins" / "kanban" / "dashboard" / "plugin_api.py")
+    monkeypatch.setattr(plugin, "_ws_upgrade_authorized", lambda ws: True)
+    monkeypatch.setattr(plugin, "_AWAY_POLL_SECONDS", 0.05)
+    a = hosts("a")
+    kb.create_board("left-behind", name="Only in the copy on a")
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", "b", REMOTE_CMD, 1))
+    hosts("b")
+    kb.create_board("made-after", name="Made on b after the move")
+    with kbc.connect_closing(board="made-after") as conn:
+        task = kb.create_task(conn, title="on the new board", assignee="alpha")
+    live = {slug: plugin._ws_board_live(slug) for slug in ("made-after", "left-behind", "default")}
+    assert live == {"made-after": "made-after", "left-behind": None, "default": "default"}
+
+    def closed(slug: str) -> int:
+        with pytest.raises(WebSocketDisconnect) as gone, client.websocket_connect(
+                f"/api/plugins/kanban/events?board={slug}&since=0") as ws:
+            ws.receive_json()
+        return gone.value.code
+    hosts("a")
+    assert {slug: plugin._ws_board_live(slug) for slug in live} == live     # the home's answer, not the copy's
+    with client.websocket_connect("/api/plugins/kanban/events?board=made-after&since=0") as ws:
+        assert task in {e["task_id"] for e in ws.receive_json()["events"]}
+    assert closed("left-behind") == 1008
+    assert not (a / "kanban" / "boards" / "made-after").exists()            # asked, never made here
+    kco.write_pointer(a, kco.Pointer(kco.AWAY, "b-host", "b", "false", 1))      # a home that does not answer
+    assert closed("made-after") == 1013                                     # no answer: the page tries again
 
 
 def test_a_home_the_board_moved_to_starts_no_card_on_itself(hosts, monkeypatch):
@@ -1068,6 +1642,17 @@ def test_a_home_that_died_between_its_receipt_and_its_pointer_still_answers_take
     kco.pack(b, final=True, token="two")
     kco.point(b, state=kco.AWAY, home="c-host", epoch=2, token="two")
     assert kco.settle(b, "one")["taken"] is True                # also after the board moved on
+
+
+def test_a_home_the_earlier_unpack_took_without_a_receipt_still_answers_taken(hosts):
+    # Before the receipt file, unpack wrote the HERE pointer of its move first. A home left in that state is
+    # writable; a "not taken" would put the board back on the old home as well (Prism 00ab714125ea).
+    b = hosts("b")
+    kco.write_pointer(b, kco.Pointer(kco.HERE, "b-host", "", "", 3, 1, "one"))
+    assert not kco._accepted(b).exists()
+    assert kco.settle(b, "one") == {"taken": True, "epoch": 3, "dbs": {}}
+    assert kco.settle(b, "another") == {"taken": False} and kco.settle(b, "") == {"taken": False}
+    assert kco.read_pointer(b).state == kco.HERE
 
 
 @needs_rsync

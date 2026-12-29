@@ -12,40 +12,47 @@ from typing import Any, Sequence
 from tools import async_delegation_store as store
 from tools.delegation_store import units
 from tools.delegation_store.records import RegistryError
-from tools.delegation_store.spill import _keep, spill_path
+from tools.delegation_store.spill import read_spill, refusal, spill_path
 
 logger = logging.getLogger("agent.subagents.background")
 
 #: The gateway tries again every 5 s; the error line comes back this often while results are held.
 REPEAT_SECONDS = 600.0
-_reported: dict[str, float] = {}
+#: {registry: (when the line was written, the results that need the database then)}
+_reported: dict[str, tuple[float, list[str]]] = {}
 
 
-def remember_record(registry: Path, spill: Path, spilled: dict[str, Any]) -> bool:
-    """Put the unit's row into the spill file of its result, so the result can be delivered also when the database is
-    moved away. True when it was put there now.
-    Raises ``UnitsUnavailable`` or ``TimeoutError`` while the database cannot tell."""
-    lost = units.lost_unit(registry, spilled["delegation_id"], store._ROW_RULES)
-    if lost is None:
-        return False
-    spilled["lost_unit"] = lost
-    _keep(spill, spilled)
-    return True
+def _needs_database(registry: Path, spill: Path) -> bool:
+    """Whether only the database can deliver this result, as far as can be told. Asks the file on disk."""
+    spilled = read_spill(spill)
+    if spilled is None:
+        return True
+    try:
+        if "lost_unit" not in spilled and store.remember_record(registry, spill, spilled) is False:
+            return True
+        in_file = units.file_registry(registry, store._ROW_RULES)
+        if in_file is None or "lost_unit" not in spilled:
+            return False
+        # A JSON file is imported when the database is gone. It may have the unit damaged or at an earlier attempt, and
+        # then refuse the result.
+        row_attempt = (spilled["lost_unit"]["record"].get("attempt") or {}).get("attempt_id")
+        return (refusal(in_file, registry, spilled) in ("invalid_record", "superseded")
+                and row_attempt == spilled["attempt_id"])
+    except (OSError, RegistryError):
+        logger.debug("no record for %s", spill, exc_info=True)
+        return True
 
 
 def report(registry: Path, kept: Sequence[tuple[Path, dict[str, Any], RegistryError]]) -> None:
     """These results (spill file, its content, why) stay where they are until somebody repairs the registry."""
-    for spill, spilled, _ in kept:
-        try:
-            if "lost_unit" not in spilled:
-                remember_record(registry, spill, spilled)
-        except (OSError, RegistryError):
-            logger.debug("no record for %s", spill, exc_info=True)
+    bound = [spill.name for spill, _, _ in kept if _needs_database(registry, spill)]
     last = _reported.get(str(registry))
-    if last is None or time.monotonic() - last >= REPEAT_SECONDS:
-        _reported[str(registry)] = time.monotonic()
-        logger.error("async_delegation_results_held count=%d dir=%s: the registry refused them: %s",
-                     len(kept), kept[0][0].parent, kept[0][2])
+    if last is None or time.monotonic() - last[0] >= REPEAT_SECONDS or last[1] != bound:
+        _reported[str(registry)] = time.monotonic(), bound
+        logger.error("async_delegation_results_held count=%d need_database=%d dir=%s: the registry refused them: %s%s",
+                     len(kept), len(bound), kept[0][0].parent, kept[0][2],
+                     f". Do not move {units.db_path(registry).name} away before need_database=0: "
+                     f"only it has the units of {bound[:5]}" if bound else "")
 
 
 def registry_refusal(reason: str | None, registry: Path) -> dict[str, Any]:

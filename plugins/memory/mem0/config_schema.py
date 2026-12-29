@@ -44,7 +44,8 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "hindsight_api_key": _STR,
     "hindsight_bank": _STR,  # absent = the user_id
     "hindsight_key_refresh": _BOOL + _STR,  # on a 401, read hindsight_api_key here again and retry once; absent = off
-    "hindsight_curate": _BOOL + _STR,  # forget/delete of one fact of a captured turn; absent = off
+    "hindsight_atomic_delete": _BOOL,  # keyed single-memory tools; absent = off
+    "hindsight_curate": _BOOL,  # forget/delete of one fact of a captured turn; absent = off
     # identity
     "user_id": _STR,
     "agent_id": _STR,
@@ -76,6 +77,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "dedup_cosine_threshold": _NUM,  # default 0.95; README "What a background review may save"
     "dedup_embed_model": _STR,
     "supersedes_retires": _BOOL + _STR,  # default false; backend hindsight only
+    "review_keep_new_specifics": _BOOL + _STR,  # default false; background review only
     "review_refuse_dated_status": _BOOL + _STR,  # default false; background review only
     "openai_api_key": _STR,
     "mem0_capture_router": _DICT,
@@ -118,7 +120,7 @@ BLOCKS: Dict[str, Dict[str, Tuple[type, ...]]] = {
     "mem0_gbrain": {"enabled": _BOOL + _STR, "prefetch_enabled": _BOOL + _STR,
                     "search_enabled": _BOOL + _STR, "url": _STR, "creds_path": _STR,
                     "total_deadline_s": _NUM, "mem0_budget_s": _NUM, "min_score": _NUM,
-                    "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM,
+                    "prefetch_limit": _NUM, "search_limit": _NUM, "intent_min_tokens": _NUM, "text_chars": _NUM,
                     "private_slug_prefixes": _DICT},
     "mem0_history_hint": {"enabled": _BOOL + _STR, "max_terms": _NUM},
     "graph": {"ssh_host": _STR, "container": _STR},
@@ -197,6 +199,19 @@ def _truthy(v: Any) -> bool:
     return str(v).strip().lower() in ("1", "true", "yes", "on")
 
 
+def reject_constant(value: str):
+    raise ValueError("nonstandard JSON constant")
+
+
+def route_problem(key: str, value: Any) -> str:
+    """Check explicit values before the loader drops empty settings."""
+    if key == "backend" and (not isinstance(value, str) or value.strip().lower() not in BACKEND_VALUES):
+        return "backend is not mem0 or hindsight"
+    if key in ("hindsight_atomic_delete", "hindsight_curate") and type(value) is not bool:
+        return f"{key} is not true or false"
+    return ""
+
+
 def _tname(t: Tuple[type, ...]) -> str:
     return "|".join(sorted({x.__name__ for x in t}))
 
@@ -217,6 +232,9 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
     if not isinstance(cfg, dict):
         return [("error", "", "mem0.json is not a JSON object")]
     for k, v in cfg.items():
+        if problem := route_problem(k, v):
+            out.append(("error", k, problem))
+            continue
         if k in RETIRED:
             out.append(("warn", k, "retired key (qmd leg removed); delete it"))
             continue
@@ -252,6 +270,8 @@ def validate(cfg: Any, *, env_keys: Optional[set] = None) -> List[Tuple[str, str
     hs_host = str(cfg.get("hindsight_host") or "").strip()
     bad = [(k, v) for k, v in (("backend", backend), ("recall_backend", recall)) if v not in BACKEND_VALUES]
     for key, _ in bad:
+        if key == "backend":  # already reported by route_problem
+            continue
         out.append(("error", key, f"want one of {sorted(BACKEND_VALUES)}: the provider stays on mem0"))
     if not bad and backend == "hindsight" and recall == "mem0":
         out.append(("error", "recall_backend", "mem0 would never see what backend hindsight writes: "
@@ -315,7 +335,7 @@ def scan_home(home: str) -> List[Dict[str, Any]]:
             continue
         try:
             with open(path, encoding="utf-8-sig") as f:
-                cfg = json.load(f)
+                cfg = json.load(f, parse_constant=reject_constant)
             findings = validate(cfg, env_keys=_env_keys(os.path.join(os.path.dirname(path), ".env")))
         except (OSError, ValueError) as e:
             findings = [("error", "", f"unreadable: {type(e).__name__}")]

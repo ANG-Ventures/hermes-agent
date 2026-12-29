@@ -82,7 +82,8 @@ class Rig:
         self.state = SyncState(self.tmp / name)
         self.source = Source("home", SQLiteProfileRepairAdmin(self.host.db), self.tree,
                              lock=lambda: home_lock(self.host.home), acked=lambda *a: acked(self.host.home, *a))
-        self.loop = SyncLoop([self.source], self.state, self.send, self.leases, clock=lambda: self.now, **self.options)
+        self.loop = SyncLoop([self.source], self.state, self.send, self.leases, clock=lambda: self.now,
+                             answers=self.answers, **self.options)
 
     def stop(self):
         self.loop.close()
@@ -98,6 +99,16 @@ class Rig:
         if self.fail == "answer lost" and name == "push":
             raise TimeoutError("the answer never came")
         return answer
+
+    def answers(self):
+        """The loop's ask whether a receiver that gave no answer answers again (``answering``), of this one."""
+        try:
+            self.loop._send("position", {"session_id": ""}, 0)
+        except urllib.error.HTTPError:
+            return True
+        except OSError:
+            return False
+        return True
 
     def pushes(self):
         return [(args, answer) for name, args, answer in self.calls if name == "push"]
@@ -264,6 +275,92 @@ def test_a_silent_receiver_leaves_the_writer_alone_and_gets_the_backlog_when_it_
     rig.fail = None
     rig.run(16)
     assert rig.same() and rig.same("other") and rig.central.tails() == []
+
+
+def test_a_receiver_that_answers_again_is_sent_what_waits_at_once(rig):
+    """Run 5 of card t_2e0aaeec: a computer that died within 15 s of its link coming back took what it wrote
+    since the cut with it. The copy is retried when the receiver answers, not at the next spacing."""
+    _begin(rig)
+    rig.run(1)
+    rig.fail = "down"
+    seed_messages(rig.host.store, SID, said("user", "during the cut"), said("assistant", "answered during the cut"))
+    rig.run(5)
+    assert len(rig.copy()) == 2
+    rig.fail = None                     # the link is back
+    rig.run(1)                          # and the computer is killed after one more round
+    assert rig.same()
+
+
+def test_what_is_written_after_the_receiver_answered_again_goes_without_the_old_spacing(rig):
+    """Prism 6e45f53310f7: the round the ask let through ran, and the rounds after it waited out the spacing of
+    the push that had failed. A turn that ended then was in no copy when its computer died."""
+    _begin(rig)
+    rig.run(1)
+    rig.fail = "down"
+    seed_messages(rig.host.store, SID, said("user", "during the cut"), said("assistant", "answered during the cut"))
+    rig.run(5)
+    rig.fail = None
+    rig.run(1)
+    seed_messages(rig.host.store, SID, said("user", "after the cut"), said("assistant", "answered after the cut"))
+    rig.run(2)                          # and the computer is killed, 9 s after the push that failed
+    assert rig.same()
+
+
+def test_a_receiver_that_answers_the_ask_and_not_the_push_is_not_pushed_to_each_round(rig):
+    """Prism 814ee2062fca: a push that times out on a receiver that answers the small ask was sent again at
+    once, round after round. One try on the ask's word, then the spacing."""
+    _begin(rig)
+    rig.run(1)
+    send, asked = rig.send, []
+
+    def slow(name, args, size):
+        asked.append(name)
+        if name == "push" and rig.fail:
+            raise TimeoutError("the answer never came")
+        return send(name, args, size)
+    rig.loop._send, rig.fail = slow, "slow"
+    seed_messages(rig.host.store, SID, said("user", "u2"), said("assistant", "a2"))
+    rig.run(14)
+    assert asked.count("push") == 2     # the one that timed out, and one more when the ask was answered
+    rig.fail = None
+    rig.run(3)
+    assert rig.same()
+
+
+def test_a_receiver_that_refuses_every_call_is_not_asked_each_round(rig):
+    _begin(rig)
+    rig.run(1)
+    rig.fail, asked = "refuses", []
+    send = rig.send
+
+    def refuse(name, args, size):
+        asked.append(name)
+        if rig.fail:
+            raise urllib.error.HTTPError("http://receiver", 401, "not let in", None, None)
+        return send(name, args, size)
+    rig.loop._send = refuse
+    seed_messages(rig.host.store, SID, said("user", "u2"), said("assistant", "a2"))
+    rig.run(14)
+    assert asked == ["push"]            # the one that was refused, and nothing until the spacing is over
+    rig.fail = None
+    rig.run(2)
+    assert rig.same()
+
+
+def test_the_ask_whether_the_receiver_answers(tmp_path):
+    from fabric.sync.loop import answering
+    central = CentralStore(tmp_path / "central.db", KEYS)
+    server = listen(central, "127.0.0.1", 0)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert answering(url, "test-1", KEYS["test-1"])()
+        assert answering(url, "nobody", b"a key the receiver does not hold")()      # refused: it answers
+    finally:
+        server.shutdown()
+        server.server_close()
+        central.close()
+    assert not answering(url, "test-1", KEYS["test-1"])()
 
 
 def test_a_session_the_receiver_cannot_take_does_not_hold_the_others(rig, monkeypatch, caplog):
@@ -466,7 +563,7 @@ def test_a_real_receiver_that_does_not_answer_does_not_hold_the_store_and_its_wr
     url = f"http://127.0.0.1:{server.server_address[1]}"
     state = SyncState(tmp_path / "sync.db")
     loop = SyncLoop([Source("home", SQLiteProfileRepairAdmin(host.db))], state, sender(url, "test-1", KEYS["test-1"]),
-                    single_writer("ci-box", "test-1", KEYS["test-1"]))
+                    single_writer("ci-box", "test-1", KEYS["test-1"]), answers=lambda: True)
     seed_session(host.store, SID, "cli")
     seed_messages(host.store, SID, said("user", "u1"))
     took = []
@@ -534,7 +631,7 @@ def test_a_pulled_session_goes_on_under_the_new_epoch_and_comes_back_whole(rig):
     there = Computer(rig.tmp / "there")
     state = SyncState(rig.tmp / "there.db")
     source = Source("there", SQLiteProfileRepairAdmin(there.db), pulled=lambda sid: pulled(there.home, sid))
-    loop = SyncLoop([source], state, rig.send, _granted("gpu-box", 2), clock=lambda: rig.now)
+    loop = SyncLoop([source], state, rig.send, _granted("gpu-box", 2), clock=lambda: rig.now, answers=rig.answers)
     try:
         position = pull_session(there.home, _pulled_copy(rig), profile_name="default")
         assert position == rig.central.position(SID) and there.rows() == rig.host.rows()
@@ -619,7 +716,7 @@ def test_a_pull_that_dies_pushes_nothing_over_the_copy_and_the_next_start_pulls_
     state = SyncState(rig.tmp / "there.db")
     source = Source("there", SQLiteProfileRepairAdmin(there.db), pulled=lambda sid: pulled(there.home, sid),
                     lock=lambda: home_lock(there.home), acked=lambda *a: acked(there.home, *a))
-    loop = SyncLoop([source], state, rig.send, _granted("gpu-box", 1), clock=lambda: rig.now)
+    loop = SyncLoop([source], state, rig.send, _granted("gpu-box", 1), clock=lambda: rig.now, answers=rig.answers)
     for _ in range(20):                     # its loop sent that row under the grant it held last
         loop.tick()
         rig.now += 1

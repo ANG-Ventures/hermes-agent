@@ -31,7 +31,8 @@ from persistence.sqlite._state.errors import (
 )
 from persistence import (
     AwaitableStore, CorruptStoreError, DeletedWalGeneration, DiskFull, MalformedSchema,
-    PermanentStoreError, PersistenceCapabilities, PersistenceError, ProfileScope, SearchIndexCorrupt, StoreContention,
+    PermanentStoreError, PersistenceCapabilities, PersistenceError, ProfileScope, SearchIndexCorrupt, SessionFileRefused,
+    StoreContention,
     StoreQuarantined, StoreReplaced, StoreUnavailable, TransientStoreError,
 )
 from storage_errors import is_disk_full_error, is_fts_scoped_corruption_error, is_sqlite_lock_error
@@ -40,7 +41,8 @@ from storage_user_copy import reserve_release_notice
 
 from . import _registry
 from ._holder import StoreHolder
-from ._schema_ddl import add_session_file_home, has_session_file_home
+from ._schema_ddl import SESSION_FILE_GUARD, add_session_file_home, has_session_file_home
+from .conversation._store.retirement import FILE_STORES
 
 logger = logging.getLogger("hermes_state")
 
@@ -139,6 +141,8 @@ def _store_error(exc: sqlite3.Error) -> PersistenceError:
         return CorruptStoreError(message)
     if "unable to open database file" in message.lower():
         return StoreUnavailable(message)
+    if SESSION_FILE_GUARD in message:  # a guard trigger: the session is in a file of its own
+        return SessionFileRefused("state", message)
     return PermanentStoreError(message)
 
 
@@ -281,6 +285,8 @@ class SQLiteBackend:
                 except BaseException:
                     _registry.release_or_close(fresh)
                     raise
+            if self._session_files:
+                FILE_STORES.add(fresh)
         with self._lock:
             current = self._holders.get(key)
             closed = self._closed

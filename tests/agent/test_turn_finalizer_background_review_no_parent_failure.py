@@ -28,6 +28,8 @@ import pytest
 
 from agent.turn_finalizer import finalize_turn
 
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
+
 
 class _BudgetAgent:
     """Minimal agent that lands in the budget-exhausted branch."""

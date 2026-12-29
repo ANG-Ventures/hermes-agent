@@ -339,6 +339,21 @@ class Runner:
     def _get_proxy_url(self):
         return ""
 
+    #: What the chat's adapter answers to a send (None: the chat has no adapter), and what it was sent.
+    delivers = None
+    #: Whether that adapter's send puts the text where a person reads it (``send_shows_text``).
+    shows = True
+
+    def _delivery_adapter_for(self, _source):
+        async def send(chat_id, text, **_more):
+            self.__dict__.setdefault("sent", []).append((chat_id, text))
+            return SimpleNamespace(success=self.delivers, error=None)
+        return SimpleNamespace(send=send, send_shows_text=self.shows) if self.delivers is not None else None
+
+    @staticmethod
+    def _thread_metadata_for_source(_source):
+        return None
+
 
 class Placed:
     def __init__(self, result):
@@ -349,7 +364,7 @@ class Placed:
         return {"host": "host-a", "epoch": 1, **self.result}
 
     @staticmethod
-    def gateway_only(_home, _session_id, has_history):
+    def gateway_only(_home, _session_id, has_history, _grew=None):
         return has_history
 
 
@@ -570,12 +585,14 @@ def test_the_computer_a_chat_returns_to_does_not_say_that_its_own_messages_may_b
         monkeypatch.setattr(host_pin, "admit", no_grant)
         with pytest.raises(host_pin.PinnedHostUnavailable):
             await move()
-        assert stub.was_placed(tmp_path, stub.SILENT_FILE)[SID] == "host-a" and hosts.where(SID) == "host-a"
+        assert stub.left_silent(tmp_path, SID) == ["host-a"] and hosts.where(SID) == "host-a"
         back = asyncio.ensure_future(pinned(tmp_path, monkeypatch, hosts, "host-a", there)())     # `/host host-a`
         await async_wait_until(lambda: there.sent)
         hosts._turns[there.sent[0]["turn"]]["reply"] = "from host-a"
         hosts._done({"turn": there.sent[0]["turn"], "result": {}})
-        assert (await back)["left_silent"] == "" and SID not in stub.was_placed(tmp_path, stub.SILENT_FILE)
+        # Not said by host-a, and not taken out by its reply either: a read deletes nothing. It is owed until a
+        # reply of another computer carried it, or host-a says the chat left it with every row copied.
+        assert (await back)["left_silent"] == "" and stub.left_silent(tmp_path, SID) == ["host-a"]
     asyncio.run(run())
 
 
@@ -610,7 +627,10 @@ def test_a_second_silent_leave_does_not_take_the_first_ones_line_away(tmp_path, 
         await async_wait_until(lambda: len(there.sent) == 2)
         hosts._turns[there.sent[1]["turn"]]["reply"] = "from host-b"
         hosts._done({"turn": there.sent[1]["turn"], "result": {}})
-        assert (await again)["left_silent"] == "host-a" and stub.left_silent(tmp_path, SID) == []
+        said = await again
+        assert said["left_silent"] == "host-a" and stub.left_silent(tmp_path, SID) == ["host-a", "host-b"]
+        stub.said(tmp_path, SID, said["owed"])            # the reply that carried it was delivered
+        assert stub.left_silent(tmp_path, SID) == ["host-b"]        # what that reply did not carry stays owed
     asyncio.run(run())
 
 
@@ -972,6 +992,8 @@ def test_the_grant_is_asked_for_the_pin_the_handoff_was_decided_for(tmp_path, mo
 def test_the_word_that_messages_may_be_missing_is_owed_until_a_reply_carried_it(tmp_path, monkeypatch):
     """Model `warning-forgotten` (card t_f608c341): the line was said only by the turn that asked the old computer
     to leave. When that turn did not answer, the next one saw "already there" and said nothing."""
+    from fabric.session import stub
+
     async def run():
         hosts, there = holder(tmp_path), Connection()
         there.host = "host-b"
@@ -986,7 +1008,9 @@ def test_the_word_that_messages_may_be_missing_is_owed_until_a_reply_carried_it(
         await async_wait_until(lambda: len(there.sent) == 2)
         again._turns[there.sent[1]["turn"]]["reply"] = "from host-b"
         again._done({"turn": there.sent[1]["turn"], "result": {}})
-        assert (await second)["left_silent"] == "host-a"
+        said = await second
+        assert said["left_silent"] == "host-a"
+        stub.said(tmp_path, SID, said["owed"])            # the reply that carried it was delivered
 
         third = asyncio.ensure_future(pinned(tmp_path, monkeypatch, again, "host-b", there)())
         await async_wait_until(lambda: len(there.sent) == 3)
@@ -1122,18 +1146,14 @@ def test_a_turn_the_lease_stopped_is_said_and_a_turn_the_user_stopped_records_no
     assert result["interrupted"] is True and result["messages"] == [] and result["final_response"] == ""
     _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "", "error": "the connection to host-a ended"}))
     assert "Tools may already have run" in result["final_response"]
-    _key, result = off_host(tmp_path, monkeypatch, Placed({"final_response": "ok", "left_silent": "host-b"}))
-    assert result["final_response"].endswith("ok") and "host-b did not answer" in result["final_response"]
 
 
-def test_a_channel_with_a_model_of_its_own_and_a_profile_that_rotates_session_ids_are_refused(tmp_path, monkeypatch):
-    """The operator's list, 7 and 9."""
+def test_a_channel_with_a_model_of_its_own_is_refused(tmp_path, monkeypatch):
+    """The operator's list, 7."""
     placed = Placed({"final_response": "ok"})
     _key, result = off_host(tmp_path, monkeypatch, placed, channel=SimpleNamespace(model="b", provider=""))
     assert placed.asked == [] and "channel's override" in result["final_response"]
-    _key, result = off_host(tmp_path, monkeypatch, placed, config={"compression": {"in_place": False}})
-    assert placed.asked == [] and "compression.in_place" in result["final_response"]
-    _key, result = off_host(tmp_path, monkeypatch, placed, config={"compression": {"in_place": True}})
+    _key, result = off_host(tmp_path, monkeypatch, placed)
     assert len(placed.asked) == 1 and result["final_response"] == "ok"
 
 

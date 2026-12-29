@@ -132,6 +132,18 @@ _DELETE_SCHEMA: dict[str, Any] = {
 }
 
 
-def destructive_schemas(by_fact: bool) -> list[dict[str, Any]]:
+def destructive_schemas(by_fact: bool, *, atomic: bool = False) -> list[dict[str, Any]]:
     note = _FACT_IDS_NOTE if by_fact else ""
+    if atomic:
+        note += (" Use memory_id or memory_ids, or a literal filter (3–500 characters). "
+                 "Batches stop on failure; earlier changes stand. Check each result and any unconfirmed key.")
+        def keyed(schema, description):
+            props = dict(schema["parameters"]["properties"])
+            props["filter"] = {"type": "string", "description": "Literal fact substring. Preview first, then repeat with confirm_token."}
+            return {"name": schema["name"], "description": description + note,
+                    "parameters": {"type": "object", "properties": props, "additionalProperties": False}}
+        return [keyed(_FORGET_SCHEMA, "Hide obsolete memories from recall without erasing them. Prefer this to deletion. "
+                      "Restore takes document IDs only and restores ALL eligible forgotten facts, not scrubbed facts."),
+                keyed(_DELETE_SCHEMA, "IRREVERSIBLE: erase memories including archives. Prefer memory_forget for obsolete information. "
+                      "Always preview delete_linked and repeat with confirm_token. A live inferred link stops the chain.")]
     return [{**s, "description": s["description"] + note} for s in (_FORGET_SCHEMA, _DELETE_SCHEMA)]

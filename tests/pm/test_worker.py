@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib
+import os
 from pathlib import Path
 import subprocess
 import shutil
@@ -425,6 +426,8 @@ def test_worker_receipt_is_exact_even_if_latest_is_replaced(client, tmp_path, mo
         result = receipt.last_for_update("my-update", consume=True)
     assert received and result == received[0]
     assert result["update_id"] == "my-update" and result["outcome"] == "ok"
+    # The receipt is written in the worker, and names the process that asked, not the worker.
+    assert (result["caller"]["pid"], result["caller"]["parent_pid"]) == (os.getpid(), os.getppid())
 
 
 def _patch_worker_apply(client, monkeypatch, isolated_python, body):

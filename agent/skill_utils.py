@@ -11,6 +11,7 @@ import sys
 from pathlib import Path, PurePath
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+from agent import execution, skill_folders
 from hermes_constants import (
     get_config_path,
     get_skills_dir,
@@ -134,7 +135,7 @@ def _detect_kanban() -> bool:
     # Mirror tools/kanban_tools.py: a dispatcher-spawned worker (env vars, but
     # only when this execution OWNS the task — delegate children / in-process
     # cron see the worker's vars) or a profile opted into the kanban toolset.
-    if os.getenv("HERMES_KANBAN_TASK"):
+    if execution.current().task_id:
         try:
             from agent.delegation_context import is_dispatcher_owned_worker_context
             owned = is_dispatcher_owned_worker_context()
@@ -1092,7 +1093,7 @@ def iter_skill_index_files(skills_dir: Path, filename: str, *, limit: int | None
     # Logical dir path -> real ancestor targets collected across symlink jumps along the active
     # DFS branch. Prunes self-loops, upward links, and mutual cycles without hiding sibling links.
     ancestors: dict[str, tuple[str, ...]] = {}
-    walk = (os.walk(str(skills_dir), followlinks=True) if limit is None
+    walk = (skill_folders.walk(str(skills_dir)) if limit is None
             else _bounded_skill_walk(str(skills_dir), 32 * limit, stopping))
     for root, dirs, files in walk:
         if stopping is not None and stopping():

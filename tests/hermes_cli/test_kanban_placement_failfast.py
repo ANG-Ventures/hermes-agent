@@ -27,6 +27,8 @@ from hermes_cli import kanban_placement_failfast as pff
 from hermes_cli import kanban_worker_exit as kwe
 from hermes_cli import kanban_worker_hosts as kwh
 
+pytestmark = pytest.mark.usefixtures("kanban_worker")  # the tests play a worker by its variables
+
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "kanban_placement"
 ENFORCE_BROWSER = json.dumps({"*": "warn", "browser-session": "enforce", "screen": "enforce"})
 
@@ -38,7 +40,6 @@ def board(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "kanban.db"))
     monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     monkeypatch.setattr(kwh, "BOOT_PLACED_HOST", None)
     monkeypatch.delenv(khc.CAPS_ENV, raising=False)
     fleet = home / "fleet"

@@ -72,6 +72,12 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     table: dag.py `search` now honours the flag too, and store.py `_search_like` reads `search_content` when
     encryption is on.
     Canary: tests/context_engine/test_lcm_fts_rebuild_beside.py.
+  - A deleted chat leaves lcm.db (t_2adbaa81, 2026-12-28): `forget_sessions` in __init__.py, called by the host after a
+    delete. command.py `_delete_clean_candidates_atomically` and dag.py `stage_delete_session_scope` take `keep_shared`:
+    a node that also summarizes another chat stays. Canary: tests/context_engine/test_lcm_session_delete.py.
+    Rest of it (t_6d3ad903, 2026-12-28), same canary: externalize.py `remove_externalized_payloads` removes the chat's
+    payload files; host_uid.py `_is_deleted_chat` keeps engine.py `on_session_end` from storing it again; config.py
+    `database_path_for`, used by engine.py, keeps LCM_DATABASE_PATH to the launch profile.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.
   - A refused write leaves no transaction open (t_18e89bb6): sqlite_util.py `_no_half_open_transaction`, inside
@@ -105,6 +111,24 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     engine.py `_reuse_active_replay` keeps no cached row with other ids in mode uid;
     `_continue_compression_boundary` calls `_record_compaction_child`. A refresh that drops it stores a
     replayed transcript again; canary tests/context_engine/test_lcm_host_uid_replay.py fails.
+    Binding (t_113031bd, 2026-12-27): host_uid.py `bind`, `proven_pairs`, `record_emitted`, `stored_ids` (metadata keys
+    `host_uid_bound:<session>` list the rows bound, `host_uid_unproven:<session>` the ids tried in vain) and `HostUidMixin`: `_known_after_binding` (runs
+    `_bind_stored_rows`) and `_resume_cursor`, called from engine.py `_ingest_messages_unlogged`, whose list for the text matcher moved to reconcile.py
+    `_rows_the_text_matcher_reads`; `_store_id_map_by_host_uid` in front of the text map; `_emit_row`, called where
+    engine.py `_assemble_context` and `_sanitize_tool_pairs` write a row of their own. A refresh that drops it leaves
+    old sessions on text for ever; canary tests/context_engine/test_lcm_host_uid_bind.py fails.
+    Origin (t_5204e295, 2026-12-28): compaction.py `CompactionMixin._emit_row` runs before reconcile.py's and puts the
+    host's `origin` on a user row the engine writes: `summary`, or `context_note` for a kept objective or a note. A
+    refresh that drops it leaves those rows without one; canary tests/agent/test_origin_producers.py fails.
+    Offline binding (t_7597abfa, 2026-12-28): bind_stored.py and cli.py (`hermes lcm bind-stored`, both fork-only) bind the
+    sessions a resume leaves out. engine.py `_ingest_messages_unlogged` asks `_payloads_from` where to save payload
+    files from, so a dry run saves none. Canary: tests/context_engine/test_lcm_bind_stored.py.
+  - Who is calling (t_d3e1a848, 2026-12-27): aux_session.py asks the host first, if it can answer: `in_delegated_child`
+    and `get_session_env` of the plugin API (`_delegate_child`, `_frame_limit`); on a hook thread the parent comes
+    from the owner of the child's own engine (`bind_host`, `_HOSTED_ENGINES`, `_off_stack_child_parent`).
+    Upstream only walks 32 frames, so a deeper child agent counts as the foreground. The walk stays for the
+    generation token, a background review and an older host. Canary:
+    tests/context_engine/test_lcm_aux_execution.py.
 
 FORK CODE DROPPED AS SUPERSEDED BY UPSTREAM (verified, not guessed):
   - _compacted_replay_stored_tail_overlap: ReconcileMixin's _find_reconciled_cursor_for_store_tail

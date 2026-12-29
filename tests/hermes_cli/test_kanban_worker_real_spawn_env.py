@@ -23,7 +23,9 @@ REPO = Path(__file__).resolve().parents[2]
 _STUB = """
 import json, os, sys
 sys.path.insert(0, @REPO@)  # the pinned test environment has no installed hermes_cli
+from agent.execution import enter_process_from_env
 from hermes_cli.cli_agent_setup_mixin import kanban_worker_in_process
+enter_process_from_env()  # as hermes_cli.main does
 out = sys.argv[1]
 with open(out + ".tmp", "w", encoding="utf-8") as f:
     json.dump({"argv": sys.argv[2:], "env": dict(os.environ), "in_process": kanban_worker_in_process()}, f)

@@ -175,7 +175,7 @@ def test_a_signal_after_the_signed_receipt_is_how_the_worker_ended(conn, monkeyp
     path.parent.mkdir(exist_ok=True)
     env = {**os.environ, "HERMES_KANBAN_EXIT_FILE": str(path), "HERMES_KANBAN_TASK": tid,
            "HERMES_KANBAN_RUN_ID": str(run_id), "PYTHONPATH": os.getcwd()}
-    script = ("import os, signal, sys, time; from hermes_cli.kanban_worker_exit import write_exit_status as w\n"
+    script = ("import os, signal, sys, time; os.environ['HERMES_KANBAN_OWNER_PID'] = str(os.getpid()); from hermes_cli.kanban_worker_exit import write_exit_status as w\n"
               "if sys.argv[1] == 'True': signal.signal(signal.SIGTERM, lambda s, f: "
               "(w(128 + s, exit_class='signaled'), os._exit(0)))\n"
               "w(0); print('signed', flush=True); time.sleep(60)")
@@ -232,7 +232,7 @@ def test_off_writes_no_row(home, conn, worker):
     assert _indexes(conn) == {"idx_run_workers_task", "idx_run_workers_live"}
 
 
-def test_off_leaves_the_exit_receipt_as_it_is(home, monkeypatch, tmp_path):
+def test_off_leaves_the_exit_receipt_as_it_is(home, monkeypatch, tmp_path, kanban_worker):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_11111111")
     monkeypatch.setenv("HERMES_KANBAN_EXIT_FILE", str(tmp_path / "r.json"))
     for mode, signed in (("off", False), ("shadow", True)):
@@ -346,7 +346,7 @@ def test_a_signed_receipt_goes_to_the_process_that_signed_it(conn, monkeypatch, 
     path.parent.mkdir(exist_ok=True)
     env = {**os.environ, "HERMES_KANBAN_EXIT_FILE": str(path), "HERMES_KANBAN_TASK": tid,
            "HERMES_KANBAN_RUN_ID": str(run_id), "PYTHONPATH": os.getcwd()}
-    code = ("import sys; from hermes_cli import kanban_worker_exit as x; sys.stdin.read(); "
+    code = ("import os, sys; os.environ['HERMES_KANBAN_OWNER_PID'] = str(os.getpid()); from hermes_cli import kanban_worker_exit as x; sys.stdin.read(); "
             "x.write_exit_status(int(sys.argv[1])); sys.exit(int(sys.argv[1]))")
     procs = [subprocess.Popen([sys.executable, "-c", code, str(n)], stdin=subprocess.PIPE, env=env) for n in (5, 6)]
     five, six = procs

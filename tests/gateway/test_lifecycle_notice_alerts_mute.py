@@ -16,10 +16,11 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import gateway.warning_notifications as wn
+from agent.notice_text import NoticeKind, NoticeText, notice_kind
 from gateway.config import Platform
 from gateway.fork_ext.unclean_restart_notice import PriorLifeVerdict
 from gateway.platforms.base import SendResult
-from gateway.response_filters import is_compaction_announce, lifecycle_notice_muted
+from gateway.response_filters import lifecycle_notice_muted
 from gateway.run import TurnRunner
 from gateway.session import build_session_key
 from gateway.turn_context import TurnContext
@@ -27,8 +28,8 @@ from tests.gateway.restart_test_helpers import make_restart_runner, make_restart
 
 ALERTS = "1480528231286181948"
 OTHER = "1536471262346477598"
-COMPACTED = ("🗜️ Context compacted (crossed the compaction threshold, ~650,000 tokens): 412→38 messages"
-             " · ~651K→~41K tokens · claude-dtlr/claude-fable-5-1 · engine: lcm")
+COMPACTED = NoticeText("🗜️ Context compacted (crossed the compaction threshold, ~650,000 tokens): 412→38 messages"
+                       " · ~651K→~41K tokens · claude-dtlr/claude-fable-5-1 · engine: lcm", NoticeKind.COMPACTION)
 
 
 @pytest.fixture(autouse=True)
@@ -57,25 +58,14 @@ def test_config_list_replaces_default_and_empty_disables():
     assert lifecycle_notice_muted(Platform.DISCORD, ALERTS, {"display": {"lifecycle_notice_muted_chats": []}}) is False
 
 
-def test_compaction_classifier_matches_the_formatter_only():
-    assert is_compaction_announce(COMPACTED)
-    assert is_compaction_announce("🗜️ Context compacted after model fallback: 286→34 messages")
-    assert is_compaction_announce("🗜️ lcm: nothing to compact this pass · 214 messages")
-    # in-progress status, retries and route notices are not the announce
-    assert not is_compaction_announce("🗜️ Compacting context — summarizing earlier conversation so I can continue...")
-    assert not is_compaction_announce("🗜️ Compressed 400 → 120 messages, retrying...")
-    assert not is_compaction_announce("🔄 Model fallback (relay busy): a → b")
-    assert not is_compaction_announce(None)
-
-
-def test_classifier_matches_real_formatter_output():
+def test_real_formatter_output_is_a_compaction_notice():
     from agent.fork_ext.compaction_ext import _format_compaction_announce
     line = _format_compaction_announce(
         engine_name="lcm", status="compacted", old_session_id="s1", new_session_id="s1",
         old_messages=412, new_messages=38, pre_tokens=651_000, post_tokens=41_000,
         model="claude-fable-5-1", provider="claude-dtlr", summary_snippet=None,
         trigger_reason="threshold", trigger_value=650_000)
-    assert line and is_compaction_announce(line), line
+    assert line and notice_kind(line) is NoticeKind.COMPACTION, line
 
 
 # ── in-turn compaction announce through _status_callback_sync ───────────────────────────────
@@ -207,7 +197,7 @@ async def test_hygiene_compaction_announce_skips_page_channel(monkeypatch):
 @pytest.mark.asyncio
 async def test_hygiene_compaction_announce_posts_in_other_chat(monkeypatch):
     sent = await _hygiene_announce(monkeypatch, "work-2")
-    assert len(sent) == 1 and sent[0][0] == "work-2" and is_compaction_announce(sent[0][1]), sent
+    assert len(sent) == 1 and sent[0][0] == "work-2" and sent[0][1].startswith("🗜️ Context compacted"), sent
 
 
 # ── shutdown notice ─────────────────────────────────────────────────────────────────────────

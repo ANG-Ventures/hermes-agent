@@ -33,7 +33,7 @@ from .._schema_ddl import _RESET_CHILD_SQL, _sql_json_extract
 from .._state.common import _shape_preview
 from ._store import stored_reads
 from ._store.compression import _compression_tip_on, reopen_if_explicitly_closed
-from ._store.core import is_kanban_owned_session, retag_kanban_worker_sessions
+from ._store.core import is_kanban_owned_session, retag_kanban_worker_sessions, without_unrouted_address
 from ._store.gateway import list_gateway_sessions
 from ._store.local import LOCAL_POLICY_GLOB_LITERAL, POLICY_PREFIX, local_lineage_owner, local_policy_target_expr
 from ._store.local_migration import LEGACY_PREFIX
@@ -42,6 +42,7 @@ from ._store.portability import (
     cron_run_identity, distinct_session_cwds, get_session_rich_row, list_cron_job_runs, list_skill_scaffolded_sessions,
 )
 from ._store.prompt_refresh import count_sessions_with_stored_prompt, prompt_refresh_epoch, request_prompt_refresh
+from ._store.retirement import FILE_STORES
 from ._store.search import search_sessions_by_id
 from ._store.sql_common import _sql_session_last_active
 from ._store.sessions import (
@@ -550,7 +551,7 @@ class SQLiteSessionRepository:
     def replace_session_config(self, session_id: SessionId, command: ReplaceSessionConfig) -> None:
         holder = self._store.holder()
         with refusals(holder, session_id):
-            update_session_meta(holder, session_id, json.dumps(dict(command.model_config)), command.model)
+            update_session_meta(holder, session_id, json.dumps(without_unrouted_address(command.model_config)), command.model)
 
     def patch_model_config(self, session_id: SessionId, patch: Mapping[str, Any]) -> None:
         holder = self._store.holder()
@@ -837,11 +838,13 @@ class SQLiteSessionRepository:
 
     def is_empty_candidate(self, session_id: SessionId) -> bool:
         holder = self._store.holder()
+        # A session in a file of its own has its messages there: what this store holds of it says nothing.
+        at_home = " AND file_state IS NULL" if holder in FILE_STORES else ""
         with refusals(holder, session_id), holder._read_ctx() as conn:
             empty = conn.execute(
                 "SELECT 1 FROM sessions WHERE id = ? AND title IS NULL"
                 " AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.session_id = sessions.id)"
-                " AND NOT EXISTS (SELECT 1 FROM sessions child WHERE child.parent_session_id = sessions.id)",
+                " AND NOT EXISTS (SELECT 1 FROM sessions child WHERE child.parent_session_id = sessions.id)" + at_home,
                 (session_id,)).fetchone()
         return empty is not None
 

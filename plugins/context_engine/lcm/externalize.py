@@ -17,6 +17,7 @@ import os
 import re
 import stat
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any, BinaryIO, Dict
 
@@ -24,6 +25,8 @@ DEFAULT_LARGE_OUTPUT_DIRNAME = "lcm-large-outputs"
 _EXTERNALIZED_REF_RE = re.compile(
     r"\[(?:Externalized|GC'd externalized) (?:tool output|payload):.*?;\s*ref=([^;\]\s]+)\]"
 )
+# <utc date>_<utc time>_<what>_<content digest>_<time_ns>.json, the name both writers below give a payload file.
+_PAYLOAD_FILENAME_RE = re.compile(r"\d{8}_\d{6}_.+_[0-9a-f]{12}_[0-9a-f]+\.json", re.DOTALL)
 _EXTERNALIZED_SEARCH_HEADER_BYTES = 64 * 1024
 _EXTERNALIZED_SEARCH_TAIL_BYTES = 64 * 1024
 
@@ -930,6 +933,34 @@ def reassign_externalized_payloads(
             continue
         moved += 1
     return moved
+
+
+def remove_externalized_payloads(session_ids: Collection[str], *, config, hermes_home: str = "") -> int:
+    """Delete the payload files of these sessions. Only the session named in a file can open it (``lcm_describe``,
+    ``lcm_expand``), so no other chat loses anything. Reads the head of every file in the folder.
+
+    A folder set by LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH is left alone: every profile of the process writes there, two
+    profiles can use one session id, and a file does not name its profile. So is a linked folder: a cloned profile
+    keeps the link."""
+    storage_dir = get_large_output_storage_dir(config, hermes_home=hermes_home, create=False)
+    if config.large_output_externalization_path or storage_dir.is_symlink():
+        logger.info("LCM keeps the payload files of %d deleted session(s): %s may hold other profiles' files",
+                    len(session_ids), storage_dir)
+        return 0
+    removed = 0
+    for path in storage_dir.glob("*.json"):
+        if not _PAYLOAD_FILENAME_RE.fullmatch(path.name) or not path.is_file():  # opening a pipe waits for a writer
+            continue
+        try:
+            with path.open("rb") as handle:
+                _text, fields, content_seen, _truncated = _read_externalized_payload_metadata_prefix_from_handle(
+                    handle, max_read_bytes=_EXTERNALIZED_SEARCH_HEADER_BYTES)
+            if content_seen and "kind" in fields and fields.get("session_id") in session_ids:  # a file LCM wrote
+                path.unlink()
+                removed += 1
+        except (OSError, ValueError) as exc:
+            logger.warning("LCM payload file %s was not checked or not removed: %s", path.name, exc)
+    return removed
 
 
 def find_externalized_payload_for_message(

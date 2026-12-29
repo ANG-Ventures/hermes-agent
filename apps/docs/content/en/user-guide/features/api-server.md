@@ -409,7 +409,12 @@ The same request fields are accepted on:
 
 Precedence is deterministic:
 
-1. Session `/model` override, if that session already has one
+1. Session `/model` override, if that session already has one. A request whose
+   `X-Hermes-Session-Key` is a chat's own key runs that chat's `/model` choice; if
+   the choice cannot be read or its provider has no credentials, the reply is the
+   provider error and no other model runs. When one gateway serves several profiles,
+   a key of another profile (`agent:<profile>:...`; `agent:main:...` is the default
+   profile's) gets the provider error too: send it to that profile's `/p/<profile>/` URL
 2. A static `gateway.platforms.api_server.model_routes` mapping selected when
    the request's `model` is a configured route alias
 3. Direct request `model` / `provider` when no route alias matches
@@ -529,7 +534,8 @@ behind anyone else's turn, behind a non-API turn, or for image input they fall b
 and a steer the running turn cannot take yet (it is still building its agent) stays `queued`.
 A steer hands the running turn the text only, so a run that carries something that turn lacks
 (its own `instructions`, `model`, `conversation_history`, author or options) also stays `queued`
-and runs as its own turn with them.
+and runs as its own turn with them. A run whose `X-Hermes-Session-Key` names another profile's
+chat also stays `queued`: that run fails for its key, so it does not touch the running turn.
 
 `delivery` always says where the run actually is: if the running turn ends before the steer or
 stop lands, the run reports `started` once the queue has already picked it up, and a storage
@@ -827,7 +833,7 @@ X-Hermes-Session-Id: transcript-alpha
 X-Hermes-Session-Key: agent:main:webui:dm:user-42
 ```
 
-Rules: the header is honoured only on requests authenticated with `API_SERVER_KEY` (a RoomLink room grant on `/v1/runs` that sends it gets `403`), max 256 chars, control characters (`\r`, `\n`, `\x00`) are rejected, and the value is echoed back on responses (JSON + SSE). `/v1/capabilities` advertises support via `"session_key_header": "X-Hermes-Session-Key"`. Without the key, Honcho's `per-session` strategy produces a different scope per `session_id` — exactly the behavior Hermes had before.
+Rules: the header is honoured only on requests authenticated with `API_SERVER_KEY` (a RoomLink room grant on `/v1/runs` that sends it gets `403`), max 256 chars, control characters (`\r`, `\n`, `\x00`) are rejected, and the value is echoed back on responses (JSON + SSE). On a gateway that serves several profiles, a key that starts with `agent:` must name the profile the request is sent to: use `agent:<profile>:...` under `/p/<profile>/`, and `agent:main:...` for the default profile only. `/v1/capabilities` advertises support via `"session_key_header": "X-Hermes-Session-Key"`. Without the key, Honcho's `per-session` strategy produces a different scope per `session_id` — exactly the behavior Hermes had before.
 
 Automatic recall follows the **transcript**: the memory provider is initialised once per session and kept across requests, so a continued session (`X-Hermes-Session-Id`, `previous_response_id`, or a declared `X-Hermes-Session-Key` conversation) receives the recall the provider prepared after the previous turn, exactly like a Telegram or Discord chat does. A request without any continuation starts a fresh session and, like the first turn of any new CLI session, has nothing queued yet. Idle sessions release their provider after `agent.agent_cache.idle_ttl_secs` of idling (default one hour).
 

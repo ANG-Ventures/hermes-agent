@@ -31,6 +31,8 @@ class Stack(Rig):
         self.server = listen(self.central, "127.0.0.1", 0)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        (tmp_path / "keys.json").write_text(json.dumps({"k1": KEY.hex()}))
+        self.config["fabric"]["central_copy"] = {"receiver": self.url, "keys": str(tmp_path / "keys.json")}
 
     def restarted(self, hosts):
         super().restarted(hosts)
@@ -45,15 +47,19 @@ class Stack(Rig):
             return found
         hosts._process = start
 
-    def say(self, pin, text, session_id=SID, **more):
-        """One message of the chat, pinned to *pin* ("" for none)."""
+    async def say(self, pin, text, session_id=SID, delivered=True, **more):
+        """One message of the chat, pinned to *pin* ("" for none). *delivered*: the owner got the reply and
+        what it carried, as the gateway's send of it says (``gateway.fabric_turn``)."""
         if pin:
             host_pin.set_session_pin(self.store, self.key, pin)
         else:
             host_pin.clear(self.store, self.key)
         more.setdefault("has_history", True)
-        return self.hosts.run(self.config, self.store, self.key, home=self.home, profile="default",
-                              session_id=session_id, message=text, chat=CHAT, pin=pin, wait_s=0.0, **more)
+        result = await self.hosts.run(self.config, self.store, self.key, home=self.home, profile="default",
+                                      session_id=session_id, message=text, chat=CHAT, pin=pin, wait_s=0.0, **more)
+        if delivered and result is not None and result.get("owed") and result["final_response"]:
+            stub.said(self.home, session_id, result["owed"])
+        return result
 
     def close(self):
         self.server.shutdown()

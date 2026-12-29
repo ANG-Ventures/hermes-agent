@@ -965,9 +965,9 @@ def test_an_implicit_release_is_checked_against_the_cards_own_prs(board):
 
 def _record_run(card, profile, *, metadata=None, summary=None):
     with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, metadata, summary) "
-                     "VALUES (?,?,?,?,?,?)",
-                     (card, profile, "done", 1, json.dumps(metadata) if metadata is not None else None, summary))
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, metadata, summary) "
+                     "VALUES (?,?,?,?,?,?,?)",
+                     (card, profile, "done", 1, 1, json.dumps(metadata) if metadata is not None else None, summary))
 
 
 def test_an_implicit_release_refuses_a_parent_pr_named_only_in_a_handoff_summary(board):

@@ -185,7 +185,7 @@ def test_cron_force_model_keeps_literal(cron_store):
 # the job's model, so it follows the job's slot.
 def _rungs_list_literal_ids(jobs, monkeypatch):
     real = model_registry.resolve
-    served = {lane: (SONNET,) for lane in jobs._A_LANE_DEFAULT_FALLBACK_PROVIDERS}
+    served = {lane: (SONNET,) for lane in jobs._a_lane_fallback_providers()}
 
     def resolve(lane, model, *a, **kw):
         if lane in served:
@@ -202,7 +202,7 @@ def test_a_lane_job_on_a_slot_keeps_its_fallback_chain(cron_store, monkeypatch, 
     stored = _stored(jobs, job["id"])
     assert stored["model"] == "sonnet"
     assert stored.get("fallback") == [
-        {"provider": lane, "model": "sonnet"} for lane in jobs._A_LANE_DEFAULT_FALLBACK_PROVIDERS]
+        {"provider": lane, "model": "sonnet"} for lane in jobs._a_lane_fallback_providers()]
     assert stored.get("allow_cross_provider_fallback") is True
 
 

@@ -206,8 +206,7 @@ class GatewayLoginCommandsMixin:
         ]
         failed = 0
         for key in keys:
-            overrides = self._session_model_overrides
-            override = overrides.get(key) or {}
+            override = await asyncio.to_thread(self._session_model_override, key) or {}  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             if str(override.get("model") or "") == anon_auth.GUEST_MODEL:
                 for attempt in range(2):
                     try:
@@ -218,10 +217,10 @@ class GatewayLoginCommandsMixin:
                             logger.warning(
                                 "/login: failed to clear free-tier override for %s", key, exc_info=True)
                 else:
-                    # Retain the live route while disk still pins it, including on a rebuild.
+                    # Retain the live route while the chat's pin still names it, including on a rebuild.
                     failed += 1
                     continue
-                overrides.pop(key, None)
+                self._session_model_overrides.pop(key, None)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
             try:
                 self._evict_cached_agent(key)
             except Exception:

@@ -9,6 +9,7 @@ from datetime import datetime, timezone, UTC
 from decimal import Decimal
 from typing import Any, Dict, Literal, Optional
 
+from agent.lane_facts import lane_of
 from agent.model_metadata import fetch_endpoint_model_metadata, fetch_model_metadata, strip_codex_context_variant_suffix
 from agent.reasoning_effort import GPT62_MODEL_IDS
 from utils import base_url_host_matches, base_url_hostname, base_url_origin
@@ -85,19 +86,16 @@ CostSource = Literal[
 # `provider:` keys used in ~/.hermes/config.yaml + plugins/model-providers/*
 # across the fleet.
 #
-# This is the set of EXACT BASE names. The numbered failover family
-# (claude-apx-N / claude-bpx-N, any integer N) is matched by PATTERN
-# in is_notional_anthropic_provider() below — so a NEW failover lane (-apx-11,
-# -bpx-12, …) can never again silently price as $0 the way the un-renamed lanes
-# did. Use the predicate, not bare `in` membership, at every call site.
+# Which lanes these are is the lane record's `billing` (agent/lane_facts.py): a new
+# pool or pin needs no entry here. The names and the pattern below answer only for a
+# name the record does not know: a retired spelling on an old row that is priced
+# again, or any lane while there is no lane table. So a rename never drops a price.
+# Use the predicate, not bare `in` membership, at every call site.
 #
 # 2026-07-08 rename: the api-proxy pool `claude-pool`/`claude-app` → `claude-apr`
 # and its failover lanes `claude-api-proxy-fN` → `claude-apx-N`; the bridge pool
 # → `claude-bpr` and `claude-bridge-fN` → `claude-bpx-N`. The old names are gone
-# fleet-wide (no config/session/cron references) so they are dropped here — they
-# were pricing correctly ONLY because the live traffic still carried them, which
-# it no longer does. Leaving them would have kept the LIVE pools (`claude-apr`/
-# `claude-bpr`) + their apx/bpx lanes silently UNPRICED (billing_mode=unknown).
+# fleet-wide (no config/session/cron references) so they are dropped here.
 NOTIONAL_ANTHROPIC_PROVIDERS = frozenset({
     "claude-api-proxy",
     "claude-bridge",
@@ -118,14 +116,16 @@ _NOTIONAL_ANTHROPIC_FN_RE = re.compile(r"^claude-(?:apx|bpx)-\d+$")
 def is_notional_anthropic_provider(provider_name: Optional[str]) -> bool:
     """True if a provider key should be priced at notional Anthropic rates.
 
-    Covers the exact base relays/proxies/pool AND the numbered -fN failover
-    family by pattern, so adding a new -fN lane (or a config that references
-    one) never needs a code change. Normalizes (strip/lower) defensively for
-    direct callers; resolve_billing_route already normalizes before calling.
+    A lane billed by a subscription seat is; an ``api`` lane (claude-elr) pays per
+    token and is not. A name that is no lane is matched against the retired names
+    above. Unknown is False: priced per token.
     """
     p = (provider_name or "").strip().lower()
     if not p:
         return False
+    facts = lane_of(p)
+    if facts is not None:
+        return facts.billing == "subscription"
     return p in NOTIONAL_ANTHROPIC_PROVIDERS or bool(
         _NOTIONAL_ANTHROPIC_FN_RE.match(p)
     )
@@ -1798,6 +1798,8 @@ _OFFICIAL_DOCS_PRICING: dict[tuple[str, str], PricingEntry] = {
             pricing_version="google-pricing-2027-01-01",
         ),
     ),
+    # gemini-3.5-flash: $1.50 / $9 / $0.15 cached until Google routed the id to gemini-3.6-flash on
+    # 2026-10-08 (changelog of that day); from then on that row's rates and its 2027-01-01 switch.
     (
         "google",
         "gemini-3.5-flash",
@@ -1808,6 +1810,24 @@ _OFFICIAL_DOCS_PRICING: dict[tuple[str, str], PricingEntry] = {
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/pricing",
         pricing_version="google-pricing-2026-07-07",
+        superseded_at=datetime(2026, 10, 8, tzinfo=UTC),
+        superseded_by=PricingEntry(
+            input_cost_per_million=Decimal("0.75"),
+            output_cost_per_million=Decimal("3.75"),
+            cache_read_cost_per_million=Decimal("0.075"),
+            source="official_docs_snapshot",
+            source_url="https://ai.google.dev/gemini-api/docs/changelog",
+            pricing_version="google-gemini-3.5-flash-routed-3.6-flash-2026-10-08",
+            superseded_at=datetime(2027, 1, 1, tzinfo=UTC),
+            superseded_by=PricingEntry(
+                input_cost_per_million=Decimal("1.50"),
+                output_cost_per_million=Decimal("7.50"),
+                cache_read_cost_per_million=Decimal("0.15"),
+                source="official_docs_snapshot",
+                source_url="https://ai.google.dev/gemini-api/docs/pricing",
+                pricing_version="google-pricing-2027-01-01",
+            ),
+        ),
     ),
     (
         "google",
@@ -3557,11 +3577,11 @@ def _resolve_pricing_entry(
     if bundled_entry:
         return bundled_entry
     if route.base_url:
-        entry = _pricing_entry_from_metadata(
-            fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""), route.model,
-            source_url=f"{route.base_url.rstrip('/')}/models",
-            pricing_version="openai-compatible-models-api",
-        )
+        from agent.fork_ext.relay_headers import naming_route
+        with naming_route(route.provider, base_url=route.base_url):
+            entry = _pricing_entry_from_metadata(
+                fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""), route.model,
+                source_url=f"{route.base_url.rstrip('/')}/models", pricing_version="openai-compatible-models-api")
         if entry:
             return entry
     return _trusted_models_dev_pricing_entry(route)

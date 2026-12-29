@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import logging
+import sqlite3
 import threading
 import time
 from contextlib import nullcontext, suppress
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from agent.interrupt_compat import _accepts_keyword
+from gateway.channel_pin import pin_drops
 from gateway.config import Platform
 from gateway.run_shutdown import _log_suppressed
 from gateway.run_turn_setup_guard import (
@@ -30,6 +32,7 @@ from gateway.session_prompt_pin import PROMPT_PIN_VERSION, sanitize_prompt_pin
 from hermes_cli.config import DEFAULT_CONFIG, cfg_get
 from hermes_cli.local_runtime.endpoint import LLAMACPP_ALIASES
 from hermes_cli.observability.shared_metrics_busy import observe_running_chats
+from utils.urls import is_unrouted_base_url
 
 
 def _default_pool_snapshot() -> str:
@@ -44,6 +47,11 @@ def _default_pool_snapshot() -> str:
         return f"{ex._work_queue.qsize()}/{len(ex._threads)}/{ex._max_workers}"
     except Exception:
         return "-"
+
+
+# How long /stop keeps the event loop waiting for an agent that cannot take the interrupt at once
+# (``agent.interrupt_control.interrupt_must_wait``: a compaction commit is in flight).
+_STOP_INTERRUPT_WAIT_S = 0.25
 
 
 class _StopStageClock:
@@ -204,59 +212,136 @@ class GatewayAgentCacheMixin:
         return hashlib.sha256(blob.encode()).hexdigest()[:16]
 
     def _session_model_override(self, session_key: str) -> Optional[dict]:
-        """Current in-memory /model override for ``session_key`` (None when absent)."""
-        state = self._peek_session_state(session_key)
+        """The /model choice in force for ``session_key``, None without one: the one memory holds (a one-turn
+        model, or a pick its pin cannot rebuild), else the chat's pin, ``{model, provider, api_mode}`` read
+        now. For showing and comparing; a turn resolves its route in ``_resolve_session_agent_runtime``."""
+        return self._held_model_override(session_key) or self._pinned_model_choice(session_key)
+
+    def _held_model_override(self, session_key: str) -> Optional[dict]:
+        state = self._peek_session_state(session_key)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         return state.conversation.model_override if state else None
 
-    def _rehydrate_session_model_override(
-        self, session_key: str, *, persisted_route_lookup: Optional[PersistedSessionRouteLookup] = None,
-    ) -> None:
+    def _pinned_model_choice(self, session_key: str) -> Optional[dict]:
+        """The chat's pin; None when it has none, or it cannot be read (a turn then fails closed on its own
+        read, ``_persisted_session_route_identity``)."""
+        store = getattr(self, "session_store", None)
+        # The class, not the instance: a mock store must not claim authority over the choice.
+        if getattr(type(store), "get_model_override", None) is None:
+            return None
+        try:
+            return store.get_model_override(session_key)  # ty: ignore[missing-union-attribute]  # checked store
+        except (sqlite3.Error, OSError, ValueError):
+            logger.warning("Chat model pin could not be read")  # the error can carry a path or URL
+            return None
+
+    def _session_model_choice(self, session_key: str) -> dict:
+        """:meth:`_session_model_override` with its endpoint and credentials, resolved now, for a command that
+        works from the route in force. Blank ones when they do not resolve; ``{}`` without a choice. Blocking."""
+        held = self._held_model_override(session_key)
+        pin = held if held is not None else self._pinned_model_choice(session_key)
+        if not pin:
+            return {}
+        return dict(self._resolve_model_choice(pin, held) or {**pin, "base_url": "", "api_key": ""})
+
+    def _resolve_model_choice(self, pin: dict, held: Optional[dict]) -> Optional[dict]:
+        """The route of *pin* now, None when it does not resolve. *held*, the copy in memory, is that route,
+        except that one picked on an alias's endpoint follows the alias's config: it keeps what the live
+        catalog gave it only while the endpoint is the same."""
+        if held is not None and not held.get("alias"):
+            return held
+        try:
+            resolved = self._reresolve_model_override_credentials(pin)
+        except Exception:  # health: allow BLE001 -- None stops the turn: a pin never falls back to the default
+            logger.debug("Pinned model credentials did not resolve", exc_info=True)
+            return None
+        if held and resolved and str(resolved["base_url"]).rstrip("/") == str(held.get("base_url")).rstrip("/"):
+            return {**held, "api_key": resolved["api_key"]}
+        return resolved
+
+    @staticmethod
+    def _reresolve_model_override_credentials(identity: dict) -> Optional[dict]:
+        """Resolve a pinned model choice's api_key + base_url from provider config
+        at each use (P3b/RC-3) — NEVER read from disk.
+
+        ``identity`` is a pin (``PERSISTABLE_MODEL_IDENTITY_KEYS``). Returns a full runtime
+        override dict (with re-resolved api_key/base_url) or None when the provider is
+        no longer configured, resolution yields no usable credential, or the pick's own
+        endpoint cannot be named again. Callers keep the preference persisted and fail
+        the turn closed rather than changing route.
+        """
+        model = (identity or {}).get("model")
+        provider = (identity or {}).get("provider")
+        if not model or not provider:
+            return None
+        alias = identity.get("alias")
+        from gateway.run import _load_gateway_config
+        from hermes_cli.config_providers import get_compatible_custom_providers
+        from hermes_cli.model_registry import slot_resolve
+        from hermes_cli.model_switch import direct_alias_api_key, direct_alias_for, switch_model
+        try:
+            cfg = _load_gateway_config() or {}
+        except Exception:  # health: allow BLE001 -- moved as it was: built-in providers resolve without a config
+            cfg = {}
+        user_provs = cfg.get("providers")
+        try:
+            custom_provs = get_compatible_custom_providers(cfg)
+        except Exception:  # health: allow BLE001 -- moved as it was: a malformed entry leaves the raw list
+            custom_provs = cfg.get("custom_providers")
+        try:
+            result = switch_model(
+                raw_input=alias or model,
+                current_provider=provider,
+                current_model=model,
+                explicit_provider="" if alias else provider,  # an alias names its own provider
+                user_providers=user_provs,
+                custom_providers=custom_provs,
+                # Credential re-resolution only: NO live /v1/models probe.
+                # This runs on the event loop (every /model persist and every
+                # lazy rehydrate); the probe is a sync urllib GET with a 5 s
+                # timeout that blocked Discord for 10 s on 2026-09-24.
+                probe_catalog=False,
+            )
+        except Exception:  # health: allow BLE001 -- any fault stops the turn (None), never runs another route
+            return None
+        if result is None or not getattr(result, "api_key", None):
+            return None
+        if alias and not (
+            # By name: switch_model also finds another alias by its model id.
+            result.alias_endpoint_applied and result.resolved_via_alias == alias and result.target_provider == provider
+            and slot_resolve(result.new_model)[0] == slot_resolve(model)[0]
+        ):
+            return None  # the alias or its endpoint is gone, or it means another model or provider now
+        row = direct_alias_for(alias) if alias else None
+        if row and (row.key_blank or ((row.api_key or row.key_env) and not direct_alias_api_key(row))):
+            return None  # its own key is gone or blank: another key (``key_env``'s, the provider's) is not used
+        return {
+            "model": model if alias else getattr(result, "new_model", model),
+            "provider": getattr(result, "target_provider", provider),
+            "api_key": result.api_key,
+            "base_url": getattr(result, "base_url", None),
+            "api_mode": getattr(result, "api_mode", identity.get("api_mode")),
+            # Every turn builds its route here, so it carries what the pick itself carried.
+            "owns_credentials": getattr(result, "alias_endpoint_applied", False),
+            "alias": alias or "",
+            "request_overrides": dict(getattr(result, "request_overrides", None) or {}),
+            "capabilities": dict(getattr(result, "runtime_capabilities", None) or {}),
+        }
+
+    def _rehydrate_session_model_override(self, session_key: str) -> None:
         """Lazily restore a persisted /model override after a gateway restart: non-secret parts
         (model/provider/base_url) are written through on /model and read back on first use; api_key
         is never persisted and is re-resolved. No-op when an in-memory override or nothing exists.
 
-        The persisted route identity ({model, provider, api_mode}) is durability truth: a VALID
-        identity is re-resolved through ``_reresolve_model_override_credentials`` and an
-        unresolvable one is recorded in ``_session_model_override_unavailable`` so the turn resolver
-        fails closed; UNAVAILABLE (unreadable/malformed store) raises before any provider work.
-        Only when no identity is persisted does the legacy override below apply."""
-        from gateway.run import SessionRouteUnavailableError
+        Fork: finds nothing to restore. The choice is the chat's pin, which ``_session_model_override``
+        already answers and each turn resolves itself."""
         from gateway.run_turn_prepare import resolve_override_runtime_kwargs
         store = getattr(self, "session_store", None)
-        if self._session_model_override(session_key) is not None or store is None:
+        live = self._session_model_override(session_key)
+        if live is not None:
+            self._refresh_unrouted_override(session_key, live)
             return
-        unavailable = getattr(self, "_session_model_override_unavailable", None)
-        if unavailable is None:
-            unavailable = self._session_model_override_unavailable = set()
-        lookup = (
-            persisted_route_lookup if persisted_route_lookup is not None
-            else self._persisted_session_route_identity(session_key)
-        )
-        if lookup.state == "unavailable":
-            raise SessionRouteUnavailableError(
-                "The persisted session model preference could not be read or validated."
-            )
-        identity = lookup.identity
-        if identity:
-            try:
-                resolved = self._reresolve_model_override_credentials(identity)
-            except Exception:
-                resolved = None
-            if resolved is not None:
-                self._session_model_overrides[session_key] = resolved
-                unavailable.discard(session_key)
-                logger.info(
-                    "Rehydrated persisted /model identity for session=%s: model=%s provider=%s",
-                    session_key, identity.get("model"), identity.get("provider"),
-                )
-            else:
-                unavailable.add(session_key)
-                logger.debug(
-                    "Persisted /model identity is not currently credential-resolvable for session=%s provider=%s",
-                    session_key, identity.get("provider"),
-                )
+        if store is None:
             return
-        unavailable.discard(session_key)
         try:
             persisted = store.get_model_override(session_key)
         except Exception:
@@ -299,11 +384,36 @@ class GatewayAgentCacheMixin:
             session_key, override.get("model"), provider or "",
         )
 
-    def _apply_session_model_override(self, session_key: str, model: str, runtime_kwargs: dict) -> tuple:
+    @staticmethod
+    def _refresh_unrouted_override(session_key: str, override: dict) -> None:
+        """Resolve an in-memory override again when its lane had no address at switch time (``/model`` during
+        an outage keeps the refusal address with a key, so every later turn would reuse it). While the lane
+        still has none, the override keeps the refusal address: an empty one lets the SDK use the vendor's."""
+        if not is_unrouted_base_url(override.get("base_url")) or not override.get("provider"):
+            return
+        from gateway.run_turn_prepare import resolve_override_runtime_kwargs
+        try:
+            runtime = resolve_override_runtime_kwargs(override["provider"], override.get("model"), None)
+        except Exception:
+            logger.debug("Route of session=%s provider=%s is still unresolvable",
+                         session_key, override["provider"], exc_info=True)
+            return
+        if not runtime.get("base_url") or is_unrouted_base_url(runtime["base_url"]):
+            return
+        override.update({k: runtime.get(k) for k in (
+            "base_url", "api_key", "api_mode", "credential_pool", "requested_provider", "max_tokens")})
+        override["request_overrides"] = dict(runtime.get("request_overrides") or {})
+        override["capabilities"] = dict(runtime.get("capabilities") or {})
+        logger.info("Session /model override re-resolved, its lane has an address again: session=%s provider=%s",
+                    session_key, override["provider"])
+
+    def _apply_session_model_override(self, session_key: str, model: str, runtime_kwargs: dict,
+                                      override: Optional[dict] = None) -> tuple:
         """Apply /model session overrides (precedence over config.yaml defaults; ``None`` fields skipped
-        so partial overrides don't clobber defaults), returning (model, runtime_kwargs)."""
+        so partial overrides don't clobber defaults), returning (model, runtime_kwargs). *override*: the
+        one this turn already resolved."""
         from gateway.run import _credential_pool_for_provider
-        override = self._session_model_override(session_key)
+        override = override or self._session_model_override(session_key)
         if not override:
             return model, runtime_kwargs
         model = override.get("model", model)
@@ -327,8 +437,8 @@ class GatewayAgentCacheMixin:
         return model, runtime_kwargs
 
     def _snapshot_session_model_override(self, session_key: str) -> dict:
-        """Capture a gateway session override before a one-turn switch."""
-        override = self._session_model_override(session_key)
+        """Capture what memory holds before a one-turn switch; a pinned choice needs no copy, the pin stays."""
+        override = self._held_model_override(session_key)
         return {"had_override": override is not None, "override": dict(override) if override is not None else None}
 
     def _claim_one_turn_restore(self, session_key: str, snapshot: Optional[dict] = None) -> None:
@@ -376,6 +486,8 @@ class GatewayAgentCacheMixin:
         provider = primary.get("provider", getattr(agent, "provider", "")) or ""
         # An override whose provider was unavailable this turn ran on the default route instead.
         override = self._session_model_override(session_key) or {}
+        if override and source is not None and pin_drops(self._channel_override_for(source), override):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            override = {}  # a pinned channel's turn never ran the chat's stored pick
         if override.get("model") and override.get("provider") in (None, "", provider):
             model = override["model"]
         elif policy_model:
@@ -760,12 +872,16 @@ class GatewayAgentCacheMixin:
 
     def _interrupt_running_turn(
         self, session_key: str, *, interrupt_reason: str, invalidation_reason: str, tool_reason: str | None = None,
+        wait_s: float | None = None,
     ) -> int:
         """Sync core shared by /stop, /new and eviction: request a hard interrupt on the in-flight
         agent, invalidate its run generation, and reap the tool processes that turn spawned.
         ``tool_reason`` names a system issuer (eviction); ``None`` keeps the user attribution of /stop and /new.
+        ``wait_s`` bounds the wait for an agent that cannot take the interrupt at once: past it the interrupt is
+        delivered from its own thread when the agent can take it, and the caller goes on (``None`` waits it out).
         Returns the post-bump generation."""
         from contextvars import copy_context
+        from agent.interrupt_control import deliver_off_loop
         from gateway.run import _AGENT_PENDING_SENTINEL, _reap_gateway_turn_processes, request_hard_interrupt
         state = self._peek_session_state(session_key)
         running_agent = state.turn.agent if state else None
@@ -773,9 +889,15 @@ class GatewayAgentCacheMixin:
         if running_agent and running_agent is not _AGENT_PENDING_SENTINEL:
             # A raising interrupt implementation must not leave the slot unroutable: the generation
             # bump and release below are the cleanup that matters.
-            with _log_suppressed(logging.WARNING, "Failed to interrupt running agent for %s; continuing",
-                                 session_key, exc_info=True):
-                request_hard_interrupt(running_agent, interrupt_reason, tool_reason=tool_reason)
+            def _request() -> None:
+                with _log_suppressed(logging.WARNING, "Failed to interrupt running agent for %s; continuing",
+                                     session_key, exc_info=True):
+                    request_hard_interrupt(running_agent, interrupt_reason, tool_reason=tool_reason)
+
+            if wait_s is None:
+                _request()
+            else:
+                deliver_off_loop(running_agent, _request, wait_s=wait_s)
             _process_task_id = getattr(running_agent, "_gateway_turn_process_task_id", "")
             _process_baseline = getattr(running_agent, "_gateway_turn_process_baseline", None)
         # Bump the generation BEFORE scheduling the reap thread and capture the post-bump value:
@@ -899,6 +1021,9 @@ class GatewayAgentCacheMixin:
         try:
             _generation_at_interrupt = self._interrupt_running_turn(
                 session_key, interrupt_reason=interrupt_reason, invalidation_reason=invalidation_reason,
+                # The turn lease keeps the next message behind the stopped turn, so /stop need not see the
+                # interrupt land. /new and /queue run go on to replace the session or its turn: they wait.
+                wait_s=_STOP_INTERRUPT_WAIT_S if _take_reason.startswith("stop_command") else None,
             )
             _stop_clock.mark("bump")
             _persistent = self._session_state(session_key).persistent   # every caller is a person's command

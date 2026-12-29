@@ -23,6 +23,7 @@ from typing import Any, Dict, Iterator, List, Optional
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM
+from cron import run_outcome
 from hermes_cli.observability.shared_metrics_gateway import record_cron_finish
 
 logger = logging.getLogger(__name__)
@@ -179,6 +180,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
     add_column_if_missing(conn, "executions", "script_started_at", "script_started_at INTEGER")
     add_column_if_missing(conn, "executions", "script_token_sha256", "script_token_sha256 TEXT")
     add_column_if_missing(conn, "executions", "progress_at", "progress_at TEXT")
+    # How the attempt's script ended (cron/run_outcome.py); NULL for an attempt that ran no no_agent script.
+    add_column_if_missing(conn, "executions", "outcome_kind", "outcome_kind TEXT")
+    add_column_if_missing(conn, "executions", "exit_code", "exit_code INTEGER")
+    add_column_if_missing(conn, "executions", "cut_by", "cut_by TEXT")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_executions_occurrence "
         "ON executions(job_id, scheduled_instant) WHERE status='completed'"
@@ -741,10 +746,12 @@ def finish_execution(
         cur = conn.execute(
             """UPDATE executions
                SET status=?, finished_at=?, error=?, handoff_pending=0,
-                   handoff_started_at=NULL, delivery_outcome=?
+                   handoff_started_at=NULL, delivery_outcome=?,
+                   outcome_kind=?, exit_code=?, cut_by=?
                WHERE id=? AND status IN ('claimed','running')
                  AND process_id=? AND pid=?""",
-            (status, now, detail, delivery_outcome, execution_id, *owner),
+            (status, now, detail, delivery_outcome, *run_outcome.execution_columns(execution_id),
+             execution_id, *owner),
         )
         if cur.rowcount != 1:
             return None
@@ -758,6 +765,14 @@ def finish_execution(
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
     record_cron_finish(record, delivery_outcome)
     return record
+
+
+def record_settled_outcome(execution_id: str) -> None:
+    """Add the outcome of a script that outlived its owner to the attempt's row, whose status stays what
+    recovery wrote. The row may be pruned already. Raises when the ledger cannot be written."""
+    with _transaction() as conn:
+        conn.execute("UPDATE executions SET outcome_kind=?, exit_code=?, cut_by=? WHERE id=?",
+                     (*run_outcome.execution_columns(execution_id), execution_id))
 
 
 def record_missed_occurrences(

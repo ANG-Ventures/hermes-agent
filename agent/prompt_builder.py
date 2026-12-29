@@ -23,7 +23,7 @@ from hermes_constants import (
     get_hermes_home, get_scratch_dir, get_skills_dir, is_wsl, reset_hermes_home_override, set_hermes_home_override,
 )
 
-from agent import skills_refresh
+from agent import skill_folders, skills_refresh
 from agent.cache_bounds import publish_lru
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
@@ -673,7 +673,7 @@ def steer_user_row(steer_text: str, *, agent: Any) -> dict[str, Any]:
 
     # E11: the steer is received text; relabel before the genuine steering wrapper is added.
     row = {"role": "user", "content": format_steer_marker(relabel_route_note_text(steer_text)).lstrip(),
-           "display_kind": STEER_DISPLAY_KIND}
+           "origin": "steer", "display_kind": STEER_DISPLAY_KIND}
     hook = getattr(agent, "__dict__", {}).get(STEER_ROW_DISPLAY_METADATA_ATTR) if agent is not None else None
     if callable(hook):
         try:
@@ -1276,22 +1276,22 @@ def _manifest_file_version(path: str, st: os.stat_result, known: dict, seen: dic
 
 
 @skills_refresh.once_per_pass
-def _build_skills_manifest(skills_dir: Path) -> dict[str, list[int]]:
-    """File-signature manifest of every SKILL.md and DESCRIPTION.md."""
-    manifest: dict[str, list[int]] = {}
+def _build_skills_manifest(skills_dir: Path) -> skills_refresh.SkillsManifest:
+    """File-signature manifest of every SKILL.md and DESCRIPTION.md (and, beside it, the loose Markdown)."""
+    manifest = skills_refresh.SkillsManifest()
     skills_dir_str = str(skills_dir)
     prefix_len = len(os.path.join(skills_dir_str, ""))
     with _MANIFEST_DIGESTS_LOCK:
         known: dict = _MANIFEST_DIGESTS.get(skills_dir_str, {})
     seen: dict = {}
-    for root, dirs, files in os.walk(skills_dir_str, followlinks=True):
+    for root, dirs, files in skill_folders.walk(skills_dir_str):
         has_skill_md = "SKILL.md" in files
         dirs[:] = [d for d in dirs if d not in EXCLUDED_SKILL_DIRS and not (has_skill_md and d in SKILL_SUPPORT_DIRS)]
-        for filename in ("SKILL.md", "DESCRIPTION.md"):
-            path = os.path.join(root, filename)
+        if not has_skill_md or root == skills_dir_str:
+            manifest.markdown += [os.path.join(root, n) for n in (*files, *dirs) if n.lower().endswith(".md")]
+        for path in (os.path.join(root, name) for name in ("SKILL.md", "DESCRIPTION.md") if name in files):
             try:
-                if filename in files:
-                    manifest[path[prefix_len:]] = _manifest_file_version(path, os.stat(path), known, seen)
+                manifest[path[prefix_len:]] = _manifest_file_version(path, os.stat(path), known, seen)
             except OSError:
                 pass
     with _MANIFEST_DIGESTS_LOCK:  # only files that still exist: no growth across deletes; no entry for an empty root

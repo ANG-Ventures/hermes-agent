@@ -310,7 +310,7 @@ class SessionFileDamaged(CorruptStoreError):
 
 
 class SessionFileRefused(PermanentStoreError):
-    """A session-file verb was refused before it changed anything; ``reason`` is one word for the caller to branch on (``state``: the registry row is not in the state the verb needs; ``unprepared``; ``host``; ``in_use``; ``changed``; ``differs``; ``home_written``; ``unknown``: whether the file is there could not be told; ``empty``: the file is there and holds nothing)."""
+    """A session-file verb was refused before it changed anything; ``reason`` is one word for the caller to branch on (``state``: the registry row is not in the state the verb needs, or does not name this file; ``unprepared``; ``host``; ``in_use``; ``name``; ``changed``; ``differs``; ``home_written``; ``present``; ``unknown``: whether the file is there could not be told; ``empty``: the file is there and holds nothing). A write the store's guard triggers refuse for a session in its file is raised as this class too (``state``)."""
 
     def __init__(self, reason: str, message: str) -> None:
         self.reason = reason

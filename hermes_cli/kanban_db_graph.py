@@ -4,7 +4,8 @@ import sqlite3
 import time
 from typing import Any, Optional
 from hermes_cli import kanban_db as _kb
-from hermes_cli.kanban_loop_host import BOOKED
+from hermes_cli.kanban_event_status import STATUS_CHANGING_KINDS
+from hermes_cli.kanban_loop_host import BOOKED, STOP_WAIT, stop_wait
 
 
 def inherit_creator_origin(
@@ -226,6 +227,7 @@ def decompose_triage_task(
                 'status': 'todo', 'workspace_kind': child_ws_kind,
                 'workspace_path': child_ws_path, 'tenant': tenant, 'created_at': now,
                 'created_by': (author or "decomposer"), 'session_id': root_home,
+                **_kb._kbn.inherited_home(conn, task_id),
                 'boomerang_wake': 1 if child_boomerang else 0,
             })
             write_card_boomerang_wake(conn, new_id, 1 if child_boomerang else 0)
@@ -329,3 +331,82 @@ def running_host_loops(conn: sqlite3.Connection) -> int:
     return conn.execute(
         "SELECT COUNT(DISTINCT t.id) FROM tasks t JOIN task_events e ON e.run_id = t.current_run_id WHERE t.status = "
         "'running' AND e.task_id = t.id AND e.kind IN (?, 'loop_host_started')", (BOOKED,)).fetchone()[0]
+
+
+def run_has_event(conn: sqlite3.Connection, run_id: int, kind: str) -> bool:
+    return conn.execute("SELECT 1 FROM task_events WHERE run_id = ? AND kind = ?", (run_id, kind)).fetchone() is not None
+
+
+def block_that_says(conn: sqlite3.Connection, task_id: str, begins: str) -> "tuple[Optional[int], Optional[_kb.Event]]":
+    """Id of the card's newest ``blocked`` event whose reason begins so, and the first event after it that changed the
+    card's status: what ended THAT block. Either is None when there is none."""
+    block = next((e.id for e in reversed(events_of_kind(conn, task_id, "blocked"))
+                  if str((e.payload or {}).get("reason")).startswith(begins)), None)
+    if block is None:
+        return None, None
+    kinds = STATUS_CHANGING_KINDS - {"assigned"}        # an assignee can change under a block that stands
+    after = conn.execute(f"SELECT * FROM task_events WHERE task_id = ? AND id > ? AND kind IN ({','.join('?' * len(kinds))}) "
+                         "ORDER BY id LIMIT 1", (task_id, block, *kinds)).fetchone()
+    return block, after and _kb.Event.from_row(after)
+
+
+def newest_run_event(conn: sqlite3.Connection, run_id: int, kind: str) -> dict:
+    """Payload of the run's newest event of ``kind``; empty when it has none."""
+    row = conn.execute("SELECT payload FROM task_events WHERE run_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+                       (run_id, kind)).fetchone()
+    return _kb._json_dict(row[0]) if row is not None else {}
+
+
+def fences_let_go(task_id: str, sent: str, ended: str) -> list[str]:
+    """Fences of the card's runs that the operator let its next one start beside, with no proof that they are dead
+    (``kanban_loop_host._ask_operator``). Their host still cannot prove it: untold, it refuses the start he allowed."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing(readonly=True) as conn:
+        return [newest_run_event(conn, word.run_id, sent)["fence"] for word in events_of_kind(conn, task_id, ended)
+                if word.run_id is not None and (word.payload or {}).get("how") == "operator"]
+
+
+# CROSS JOIN: the runs first, then each one's events by their index. Left to choose, the planner starts from the
+# events of one kind, which is every host start of the board for each card that is asked.
+_OPEN_HOST_RUNS = (
+    "SELECT r.id, r.task_id, r.worker_pid, r.worker_started_at, r.claim_lock, s.payload FROM task_runs r "
+    "CROSS JOIN task_events s ON s.run_id = r.id AND s.kind = ? WHERE r.ended_at IS NOT NULL "
+    "AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.run_id = r.id AND e.kind = ?) AND ")
+
+
+def open_host_runs(conn: sqlite3.Connection, sent: str, ended: str, *, card: Optional[str] = None,
+                   since: int = 0) -> list:
+    """Ended runs with a ``sent`` event (their start went to a pool host) and no ``ended`` one (nothing says they are
+    dead there), each with the ``sent`` payload, oldest first. Of ``card``: every run of it. Not its last one only: a
+    run row added since (the operator's block or schedule, a review claim) went to no host and would hide the one
+    that may still live there. Else of the board, from run id ``since`` on."""
+    if card is not None:
+        return conn.execute(_OPEN_HOST_RUNS + "r.task_id = ? ORDER BY r.id", (sent, ended, card)).fetchall()
+    return conn.execute(_OPEN_HOST_RUNS + "r.id >= ? ORDER BY r.id", (sent, ended, since)).fetchall()
+
+
+def host_runs_settled_below(conn: sqlite3.Connection, sent: str, ended: str, since: int, now: int) -> int:
+    """The run id below which :func:`open_host_runs` has nothing and never will again, given that this held for
+    ``since``: the first run from there on that is open now or can still become so (it runs, or ended within the
+    hour before ``now``: a stub writes ``sent`` while its run runs, or seconds after a reclaim ended it). One past
+    the board's last run when there is none."""
+    return conn.execute(
+        "SELECT COALESCE((SELECT r.id FROM task_runs r WHERE r.id >= ? AND (r.ended_at IS NULL OR r.ended_at > ? OR ("
+        "EXISTS (SELECT 1 FROM task_events s WHERE s.run_id = r.id AND s.kind = ?) AND NOT EXISTS "
+        "(SELECT 1 FROM task_events e WHERE e.run_id = r.id AND e.kind = ?))) ORDER BY r.id LIMIT 1), "
+        "(SELECT COALESCE(MAX(id), 0) + 1 FROM task_runs))", (since, now - 3600, sent, ended)).fetchone()[0]
+
+
+class HostRunLives(RuntimeError):
+    """A claim by hand was refused: a run of the card is not proven dead on its pool host."""
+    code = STOP_WAIT
+
+
+def claim_by_hand(conn: sqlite3.Connection, task_id: str, **kw: Any) -> Optional[Any]:
+    """``claim_task`` for ``hermes kanban claim``, behind the wait every start by the dispatcher is behind
+    (``kanban_loop_host.stop_wait``): never beside a run of the card that may still live on a pool host."""
+    detail: dict = {}
+    if stop_wait(conn, task_id, int(time.time()), detail):
+        raise HostRunLives(f"cannot claim {task_id}: {STOP_WAIT}, {detail.get('hold')}")
+    return _kb.claim_task(conn, task_id, **kw)

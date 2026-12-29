@@ -23,9 +23,12 @@ Questions live in memory only, so a restart forgets them. Off switch: ``<root>/s
 Off as well while ``gateway.owner_reach.owner_ids`` in the root config is empty (read at gateway start).
 
 With ``gateway.owner_inbox.reach`` the default profile's gateway also times the blocking asks filed in the approvals
-ledger (``<root>/scripts/approvals/approve.py``), each from its filing. The ledger is read on every tick and says which
-are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking
-ask that is still timed.
+ledger (``<root>/scripts/approvals/approve.py``), each from its filing or, when it was filed before
+this process listened, from the moment it did: after a restart an open ask gets a new silent window. Whatever he did, and
+any text or call by hand, since the filing still cancels it. One that was texted
+or that something other than an "unknown" ended (his event, a hand call) stays ended. The ledger is read on every tick
+and says which are open; ``approve.py text`` words and sends the text, and one call reads out every open blocking ask
+that is still timed.
 """
 
 from __future__ import annotations
@@ -93,9 +96,11 @@ class _Question:
     busy: bool = False
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
     called: bool = False  # a call that read out the open asks was placed before this one's text
+    heard_from: float = 0.0  # every gateway must have listened from here on: ``since``, or later after a restart
     hold_until: float = field(init=False)
 
     def __post_init__(self) -> None:
+        self.heard_from = self.heard_from or self.since
         self.hold_until = self.due + HOLD_S
 
 
@@ -146,7 +151,7 @@ class OwnerReach:
         self.listening_since: Optional[float] = None
         self.deaf = "just started"  # why it last was not listening
         self.serves = False  # a platform with an owner id has run in this process, or should have
-        self.last_event: Optional[dict] = None
+        self.last_event: Optional[dict] = self._event_before_the_start()
         self._clock_offset = clock() - monotonic()
         self._read_until = 0.0
         self._heard_until = 0.0
@@ -160,6 +165,17 @@ class OwnerReach:
         self._inbox_down = False  # the last read of the asks failed
         self._inbox_calling = False
 
+    def _event_before_the_start(self) -> Optional[dict]:
+        """His last event in the beat of the process before this one, which the first beat of this one replaces."""
+        try:
+            event = json.loads(self._beat_path(self.profile).read_text(encoding="utf-8-sig"))["owner"]
+            return event if event and event["at"] <= self.clock() else None  # later: the clock was set back
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, KeyError, TypeError):
+            logger.warning("owner reach: the last beat before the start could not be read", exc_info=True)
+            return None
+
     # ── what happened ───────────────────────────────────────────────────────────────────────────
 
     def is_owner(self, platform: str, user_id: Any) -> bool:
@@ -169,6 +185,7 @@ class OwnerReach:
         """The owner did something, ``idle`` seconds ago."""
         if platform not in self.owner_ids:
             return
+        self.serves = True  # also before the first tick: a beat without it tells the other gateways not to wait for us
         self._check_clock()
         now = self.clock()
         at = now - idle
@@ -325,16 +342,16 @@ class OwnerReach:
             if state is None:
                 if path.exists():
                     return f"unknown: {name} has an unreadable state file"
-                reported = beat and beat["at"] > q.since - BEAT_STALE_S
+                reported = beat and beat["at"] > q.heard_from - BEAT_STALE_S
                 alive = reported or live_gateway_pid_for_home(home)
                 return f"unknown: {name} runs without a state file" if alive else None
             if not runtime_status_pid_is_live(state):
                 stamp = normalize_updated_at(state.get("updated_at"))
-                down_before = stamp and datetime.fromisoformat(stamp).timestamp() < q.since - BEAT_STALE_S
+                down_before = stamp and datetime.fromisoformat(stamp).timestamp() < q.heard_from - BEAT_STALE_S
                 return None if down_before else f"unknown: {name} stopped after the question"
         if beat is None or beat["pid"] != (state["pid"] if state and not own else os.getpid()) or abs(self.clock() - beat["at"]) > BEAT_STALE_S:
             return _NotYet(f"unknown: {name} does not report")
-        if beat["listening_since"] is None or beat["listening_since"] > q.since:
+        if beat["listening_since"] is None or beat["listening_since"] > q.heard_from:
             return f"unknown: {name} was not listening the whole time ({beat['deaf']})"
         # After a stall the platform's next answer still brings what he sent meanwhile, also when the last read before
         # it had reached the due time.
@@ -376,11 +393,15 @@ class OwnerReach:
             async with asyncio.timeout(INBOX_READ_CAP_S):
                 rows = [line.split(maxsplit=2) for line in (await self._approve("list")).splitlines()]
                 open_ids = {row[0] for row in rows if row[1:2] == ["open"]}
-                for ask_id in sorted(open_ids - self._inbox_seen):  # what ``list`` leaves out never changes
-                    ask = json.loads(await self._approve("show", "--id", ask_id))
-                    self._inbox_seen.add(ask_id)
-                    if ask["blocking"]:
-                        await self._time_ask(ask)
+                listening = self.listening_since
+                new = sorted(open_ids - self._inbox_seen)  # what ``list`` leaves out never changes
+                if new and listening is not None:  # while deaf they wait for a later tick
+                    ended = await asyncio.to_thread(self._ended)
+                    for ask_id in new:
+                        ask = json.loads(await self._approve("show", "--id", ask_id))
+                        self._inbox_seen.add(ask_id)
+                        if ask["blocking"] and f"inbox-{ask_id}" not in ended:
+                            await self._time_ask(ask, listening)
         except (OSError, RuntimeError, ValueError, KeyError, TypeError):  # TimeoutError is an OSError
             if not self._inbox_down:
                 logger.warning("owner reach: the filed asks could not be read; none is sent until they can", exc_info=True)
@@ -392,11 +413,25 @@ class OwnerReach:
                 await self._drop(q, "the ask is no longer open")
         return True
 
-    async def _time_ask(self, ask: dict) -> None:
+    def _ended(self) -> set[str]:
+        """The questions that no restart times again: texted (or maybe, when the process died in the send), or cancelled
+        for a known reason."""
+        ended, sends = set(), []
+        for row in _rows(self.ledger):
+            if row["event"] == "cancelled" and not row["why"].startswith("unknown"):
+                ended.add(row["id"])
+            elif row["event"] == "would_text":
+                sends.append(row["id"])
+            elif row["event"] == "text_refused" and row["id"] in sends:
+                sends.remove(row["id"])
+        return ended.union(sends)
+
+    async def _time_ask(self, ask: dict, listening: float) -> None:
         since = float(ask["at"])
+        heard_from = max(since, listening)
         key, link = f"inbox-{ask['id']}", (ask["surfaces"].get("forum") or {}).get("url") or ""
-        q = _Question(key, ask["problem"], "the owner's inbox", link, since, since + TEXT_AFTER_S,
-                      session_key=key, ask_id=ask["id"])  # a key of its own: ``close`` is for a chat's questions
+        q = _Question(key, ask["problem"], "the owner's inbox", link, since, heard_from + TEXT_AFTER_S,
+                      session_key=key, ask_id=ask["id"], heard_from=heard_from)  # a key of its own: ``close`` is for a chat's questions
         self.questions[key] = q
         await self._log("asked", key, where=q.where, link=link)
 
@@ -604,6 +639,7 @@ class OwnerReach:
 # ── the gateway's side ──────────────────────────────────────────────────────────────────────────
 
 _active: Optional[OwnerReach] = None
+_unwatched: Optional[OwnerReach] = None  # what ``listen`` made, until ``watch`` takes it over
 _failed: set[str] = set()
 
 
@@ -643,10 +679,10 @@ def read_input(read: Callable, *args: Any) -> None:
 
 
 @_hook
-def saw(adapter: Any, user_id: Any, kind: str) -> None:
-    """A person did something on ``adapter``'s platform."""
+def saw(adapter: Any, user_id: Any, kind: str, idle: float = 0.0) -> None:
+    """A person did something on ``adapter``'s platform, ``idle`` seconds ago."""
     if _active is not None and _active.is_owner(adapter.platform.value, user_id):
-        _active.saw(adapter.platform.value, kind)
+        _active.saw(adapter.platform.value, kind, idle)
 
 
 @_hook
@@ -827,16 +863,33 @@ def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, Optional[
     return "", oldest
 
 
-async def watch(runner: Any) -> None:
-    """Supervised gateway task. A respawn starts empty, like a restart."""
+async def _create() -> Optional[OwnerReach]:
     global _active
     from hermes_constants import get_default_hermes_root, get_process_hermes_home
     ids = await asyncio.to_thread(configured_owner_ids)
     if not ids:
+        return None
+    _active = OwnerReach(get_default_hermes_root(), get_process_hermes_home(), ids,
+                         inbox=await asyncio.to_thread(inbox_reach_enabled))
+    return _active
+
+
+@_hook
+async def listen() -> None:
+    """Before the first adapter connects: what he does while the gateway still starts must cancel too. Nothing is timed
+    or sent before ``watch`` runs."""
+    global _unwatched
+    _unwatched = await _create()
+
+
+async def watch(runner: Any) -> None:
+    """Supervised gateway task. A respawn starts empty, like a restart."""
+    global _unwatched
+    reach, _unwatched = _unwatched, None
+    reach = reach or await _create()
+    if reach is None:
         return
-    reach = _active = OwnerReach(get_default_hermes_root(), get_process_hermes_home(), ids,
-                                 inbox=await asyncio.to_thread(inbox_reach_enabled))
     logger.info("owner reach: on (off switch: %s)", reach.dir / "OFF")
     while runner._running:
-        await reach.tick(*_intake(runner, ids))
+        await reach.tick(*_intake(runner, reach.owner_ids))
         await asyncio.sleep(TICK_S)

@@ -16,6 +16,7 @@ import itertools
 from scripts.code_health.py_ast import _FUNCS, Ctx, _call_name, _deferred_parts, _dotted, _eager
 from scripts.code_health.py_rules_error_predicate import private_error_predicate
 from scripts.code_health.py_rules_log_content import user_content_in_log
+from scripts.code_health.py_rules_entry_key import unpaired_entry_key
 from scripts.code_health.py_rules_model_client import unadmitted_model_client
 from scripts.code_health.py_rules_sleep import wall_clock_sleep
 from scripts.code_health.py_rules_sqlite import untracked_state_connect
@@ -929,4 +930,5 @@ CHECKERS: dict[str, Callable[[ast.Module, Ctx], Iterable[int]]] = {
     "HX017": user_content_in_log,
     "HX018": product_reach,
     "HX019": unadmitted_model_client,
+    "HX020": unpaired_entry_key,
 }

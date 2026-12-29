@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple, TYPE_CHECKING, Union
-from urllib.parse import urlparse, parse_qs, urlunparse
+from urllib.parse import urlparse
 
 from agent.served_model import install_llm_response_hook
 from agent.conversation_compression_deadline import compression_call_clock
@@ -36,6 +36,7 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
+from agent.auxiliary_chain_entry import own_route_entry, pair_entry_key
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
     fast_catalog_provider)
@@ -132,6 +133,7 @@ from agent.credential_pool_model_cooldowns import pool_failure_reason
 from agent.credential_pool_plugin import external_process_client_credentials, main_pool_row
 from agent.custom_entry_pool import builtin_pool_address, custom_header_name, entry_scoped_pool, named_custom_runtime, pool_for_aux_provider, runtime_header_name
 from agent.message_metadata import data_use_requirement, without_data_use
+from agent.message_sanitization import with_normalized_finish_reason
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
 from tools.connectors.data_use import bind_session_data_use, session_data_use
 from hermes_cli.config import get_hermes_home
@@ -146,7 +148,7 @@ from agent.auxiliary_unavailable import (
     AuxiliaryClientUnavailable, clear_nous_credential_failure, missing_provider_credentials_message,
     nous_credential_failure_detail, record_nous_credential_failure)
 from hermes_constants import OPENROUTER_BASE_URL, hermes_home_key
-from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value
+from utils import base_url_host_matches, base_url_hostname, base_url_origin, base_url_path, env_float, is_truthy_value, is_unrouted_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -177,19 +179,13 @@ _WARNED_KEEPALIVE_IMPORT_SKEW = False
 
 def _openai_http_client_kwargs(base_url: Optional[str], *, async_mode: bool = False) -> dict[str, Any]:
     """Inject keepalive httpx client with env-only proxy (not macOS system proxy)."""
-    if lane := gemini_elr_lane(base_url):
-        from agent.fork_ext.relay_headers import anote_aux_http_response, note_aux_http_response
-        return {"http_client": loopback_openai_http_client(
-            lane, base_url, async_mode=async_mode, verify=_resolve_aux_verify(base_url),
-            event_hooks={"response": [anote_aux_http_response if async_mode else note_aux_http_response]})}
     try:
-        from agent.process_bootstrap import build_keepalive_http_client
         # S7 D1 (t_ebbae2c8 / t_d5f71d8e): the aux route id is recorded from what the WIRE saw
         # (request header sent? relay x-pool-route-id?), not from kwargs intent. Inert outside
         # an aux_route_scope.
         from agent.fork_ext.relay_headers import anote_aux_http_response, note_aux_http_response
-        client = build_keepalive_http_client(
-            str(base_url or ""), async_mode=async_mode, verify=_resolve_aux_verify(base_url),
+        client = lane_door.openai_http_client(
+            base_url, async_mode=async_mode, verify=_resolve_aux_verify(base_url),
             event_hooks={"response": [anote_aux_http_response if async_mode else note_aux_http_response]},
         )
     except (ImportError, AttributeError):
@@ -216,7 +212,10 @@ def _create_openai_client(*, api_key: str, base_url: str, **kwargs: Any) -> Any:
     apply_xai_grok_proxy_headers(kwargs, base_url=base_url)
     # Hermes owns aux retry/fallback policy (#54465); disable SDK-internal retries by default.
     kwargs.setdefault("max_retries", 0)
-    return install_llm_response_hook(OpenAI(api_key=api_key, base_url=base_url, **kwargs))
+    client = install_llm_response_hook(lane_door.sdk_client(OpenAI, api_key=api_key, base_url=base_url, **kwargs))
+    with contextlib.suppress(AttributeError):  # a stub client without attributes: a rebuild goes by its address
+        client._hermes_route_name = current_route_name()  # an async rebuild outside this route's resolution still knows its lane
+    return client
 
 
 # Interrupt protection for atomic aux tasks: a compression summary killed by an ordinary
@@ -733,14 +732,6 @@ def _safe_isinstance(obj: Any, maybe_type: Any) -> bool:
         return False
 
 
-def _extract_url_query_params(url: str):
-    """Extract query params from URL, return (clean_url, default_query dict or None)."""
-    parsed = urlparse(url)
-    if parsed.query:
-        return urlunparse(parsed._replace(query="")), {k: v[0] for k, v in parse_qs(parsed.query).items()}
-    return url, None
-
-
 # Warn only once per process about stale OPENAI_BASE_URL.
 _stale_base_url_warned = False
 
@@ -1017,7 +1008,7 @@ def _fast_model_from_catalog(provider_id: str) -> str:
         base_url = base_url.rstrip("/")
         if not base_url:
             return ""
-        if gemini_elr_lane(base_url, provider_id):
+        if require_loopback_lane(base_url, provider_id) == "gemini-elr":
             return ""  # a fixed model list: no catalog request carries the caller key
         base_url = base_url.removesuffix("/v1")
         # Nous-only args must match the pickers' or the seeded cache loses sale chrome and
@@ -1268,11 +1259,13 @@ def _ai_gateway_headers() -> dict[str, str]:
 # Nous Portal attribution tags, built per call. They come from agent.portal_tags so the client=
 # marker tracks the canonical base version — never inline a literal here.
 from agent.portal_tags import nous_portal_tags as _nous_portal_tags
+from agent.fork_ext import lane_door
 from agent.fork_ext.relay_headers import (  # S7 D1 aux route id
     aux_route_headers as _aux_route_headers,
     aux_route_scope as _aux_route_scope,
-    gemini_elr_lane,
-    loopback_openai_http_client,
+    current_route_name,
+    naming_route,
+    require_loopback_lane,
 )
 
 
@@ -2509,24 +2502,30 @@ def _resolve_api_key_provider() -> tuple[Optional[OpenAI], Optional[str]]:
         logger.debug("Auxiliary text client: %s (%s)%s", pconfig.name, model, via)
         # Provider-owned native transport (e.g. Gemini), else OpenAI-wire + Anthropic rewrap.
         base_url = _to_openai_base_url(raw_base_url)
+        try:
+            require_loopback_lane(base_url, provider_id)
+        except ValueError as exc:  # discovery: this lane is out, the next provider may still serve
+            logger.warning("Auxiliary api-key chain: skipping %s: %s", provider_id, exc)
+            continue
         aux_profile_client = _api_key_profile_supplied_client(
             provider_id, api_key=api_key, base_url=base_url, auxiliary_chain=True,
         )
         if aux_profile_client is not None:
             return _tag_backend(aux_profile_client, provider_id), model
-        if base_url_host_matches(base_url, "api.kimi.com"):
-            headers = {"User-Agent": "claude-code/0.1.0"}
-        elif base_url_host_matches(base_url, "integrate.api.nvidia.com"):
-            headers = build_nvidia_nim_headers(base_url)
-        else:
-            headers = _route_client_headers(base_url, provider_id) or _profile_default_headers(provider_id)
-        extra = {"default_headers": headers} if headers else {}
-        merged = _apply_user_default_headers(extra.get("default_headers"))
-        if merged:
-            extra["default_headers"] = merged
-        client = _create_openai_client(api_key=api_key, base_url=base_url, **extra)
-        return _tag_backend(_maybe_wrap_anthropic(client, model, api_key, raw_base_url), provider_id), model
+        merged = _apply_user_default_headers(_api_key_chain_headers(base_url, provider_id) or None)
+        extra = {"default_headers": merged} if merged else {}
+        with naming_route(provider_id):
+            client = _create_openai_client(api_key=api_key, base_url=base_url, **extra)
+            return _tag_backend(_maybe_wrap_anthropic(client, model, api_key, raw_base_url), provider_id), model
     return None, None
+
+
+def _api_key_chain_headers(base_url: str, provider_id: str) -> Optional[dict]:
+    if base_url_host_matches(base_url, "api.kimi.com"):
+        return {"User-Agent": "claude-code/0.1.0"}
+    if base_url_host_matches(base_url, "integrate.api.nvidia.com"):
+        return build_nvidia_nim_headers(base_url)
+    return _route_client_headers(base_url, provider_id) or _profile_default_headers(provider_id)
 
 
 def _tag_backend(client: Any, provider: str) -> Any:
@@ -3188,7 +3187,7 @@ def _current_custom_base_url() -> str:
     return custom_base or ""
 
 
-from agent.auxiliary_url_validation import _validate_base_url, _validate_proxy_env_urls  # noqa: E402,F401 -- call sites and tests read them here
+from agent.auxiliary_url_validation import _extract_url_query_params, _validate_base_url, _validate_proxy_env_urls  # noqa: E402,F401 -- call sites and tests read them here
 
 
 def _try_custom_endpoint() -> tuple[Optional[Any], Optional[str]]:
@@ -4697,17 +4696,17 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
     """Resolve one fallback entry through the central provider router."""
     provider = str(entry.get("provider") or "").strip()
     model = str(entry.get("model") or "").strip() or None
-    if not provider or not model:
+    if not provider or not model or (route := pair_entry_key(entry, "fallback entry")) is None:
         return None, None
     client, resolved_model = resolve_provider_client(
-        provider, model=model, explicit_base_url=str(entry.get("base_url") or "").strip() or None,
-        explicit_api_key=_fallback_entry_api_key(entry),
+        provider, model=model, explicit_base_url=str(route.get("base_url") or "").strip() or None,
+        explicit_api_key=route.get("api_key"),
         api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None, **named_custom_runtime(
-            provider, entry.get("requested_provider"), entry.get("base_url"), entry.get("api_key")),
+            provider, entry.get("requested_provider"), route.get("base_url"), route.get("api_key")),
     )
     if client is not None:
         with contextlib.suppress(Exception):
-            client._hermes_fallback_destination = _fallback_destination_from_entry(entry, client, resolved_model)
+            client._hermes_fallback_destination = _fallback_destination_from_entry(route, client, resolved_model)
     return client, resolved_model
 
 
@@ -4789,14 +4788,11 @@ def resolve_task_fallback_chain(
 ) -> list[tuple[int, dict[str, Any]]]:
     """``auxiliary.<task>.fallback_chain`` as ``(index, entry)`` with ``auto`` resolved.
 
-    For readers that pin a chain route themselves instead of walking it
-    through :func:`_try_configured_fallback_chain` (compression refusal
-    re-send, compression stall retry). An ``auto`` entry becomes the
-    session's main model, and is DROPPED when there is no live main runtime
-    or when it resolves to the task's own configured primary
-    (``auxiliary.<task>.provider``/``model``): re-sending to the route that
-    just refused or stalled would only repeat the failure. Indices are the
-    configured positions, so labels stay ``fallback_chain[<i>]``.
+    For readers that pin a chain route themselves instead of walking it through
+    :func:`_try_configured_fallback_chain` (compression refusal re-send, stall retry). An ``auto`` entry becomes the
+    session's main model, and is DROPPED without a live main runtime or when it is the task's own
+    configured primary: that route just refused or stalled. Any other entry carries its own key
+    (:func:`own_route_entry`). Indices are the configured positions (``fallback_chain[<i>]``).
     """
     task_config = _get_auxiliary_task_config(task) if task else {}
     chain = task_config.get("fallback_chain")
@@ -4821,6 +4817,8 @@ def resolve_task_fallback_chain(
             if ident == primary:
                 continue
             entry = resolved
+        elif (entry := own_route_entry(entry, f"auxiliary.{task}.fallback_chain[{index}]")) is None:
+            continue
         out.append((index, entry))
     return out
 
@@ -5175,10 +5173,11 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
         async_kwargs["default_headers"] = headers
     _apply_required_codex_headers(async_kwargs, access_token=sync_client.api_key, base_url=sync_base_url)
     apply_xai_grok_proxy_headers(async_kwargs, base_url=sync_base_url)
-    async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True), **async_kwargs}
-    # Hermes owns the auxiliary retry/timeout budget (#54465); disable SDK retries.
-    async_kwargs.setdefault("max_retries", 0)
-    return install_llm_response_hook(AsyncOpenAI(**async_kwargs)), model
+    with naming_route(getattr(sync_client, "_hermes_route_name", "")):
+        async_kwargs = {**_openai_http_client_kwargs(sync_base_url, async_mode=True), **async_kwargs}
+        # Hermes owns the auxiliary retry/timeout budget (#54465); disable SDK retries.
+        async_kwargs.setdefault("max_retries", 0)
+        return install_llm_response_hook(lane_door.sdk_client(AsyncOpenAI, **async_kwargs)), model
 
 
 def _normalize_resolved_model(model_name: Optional[str], provider: str) -> Optional[str]:
@@ -5244,7 +5243,7 @@ def _build_bedrock_client(provider: str, model: Optional[str], *, raw_codex: boo
             "base_url": bedrock_openai_base_url(region),
         }
         configure_bedrock_openai_client_kwargs(client_kwargs)
-        client = install_llm_response_hook(OpenAI(**client_kwargs))
+        client = install_llm_response_hook(lane_door.sdk_client(OpenAI, **client_kwargs))
         logger.debug("resolve_provider_client: bedrock-openai (%s, %s)", final_model, region)
         return (client if raw_codex else CodexAuxiliaryClient(client, final_model)), final_model
     base_url = f"https://bedrock-runtime.{region}.amazonaws.com"
@@ -5280,7 +5279,7 @@ def _build_vertex_client(provider: str, model: Optional[str]) -> tuple[Optional[
     try:
         # Aliased import: a bare `from openai import OpenAI` would shadow the module-level lazy proxy.
         from openai import OpenAI as _VertexOpenAI
-        client = install_llm_response_hook(_VertexOpenAI(api_key=token, base_url=base_url))
+        client = install_llm_response_hook(lane_door.sdk_client(_VertexOpenAI, api_key=token, base_url=base_url))
     except Exception as exc:
         logger.warning("resolve_provider_client: cannot create Vertex client: %s", exc)
         return None, None
@@ -5536,7 +5535,9 @@ def _resolve_custom_branch(req: _ResolveRequest) -> _ResolveResult:
                            get_custom_provider_extra_headers(custom_base, provider_name=(_hname := route_name or runtime_header_name(main_runtime, req.explicit_base_url or custom_base, custom_key) or custom_header_name(provider, req.original_provider, req.explicit_base_url or custom_base, custom_key))))
         if _custom_headers:
             extra["default_headers"] = _custom_headers
-        client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
+        require_loopback_lane(_clean_base, None, _asked := (_hname if _hname and _hname != "custom" else (main_runtime or {}).get("requested_provider")), api_key=custom_key)
+        with naming_route(None, _asked, _clean_base, api_key=custom_key):  # what the runtime was asked for: ``custom`` is only a header name
+            client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
         client = _wrap_transport(req, client, final_model, wrap_base or custom_base, custom_key, _hname)  # its headers too
         return _route_client(req, client, final_model)
     # Try custom first, then API-key providers (Codex excluded here:
@@ -5605,7 +5606,16 @@ def _resolve_named_custom_branch(req: _ResolveRequest) -> Optional[_ResolveResul
     if not custom_base:
         logger.warning("resolve_provider_client: named custom provider %r has no base_url", provider)
         return None, None
-    gemini_elr_lane(custom_base, provider)
+    # The entry that matched, by its config key: the caller's spelling (an alias, a display name) may name another route.
+    matched = str(custom_entry.get("provider_key") or custom_entry.get("name") or provider)
+    require_loopback_lane(custom_base, matched)
+    with naming_route(matched):
+        return _named_custom_route(req, custom_entry, custom_base, custom_key, entry_api_mode)
+
+
+def _named_custom_route(req: _ResolveRequest, custom_entry: dict, custom_base: str, custom_key: Any, entry_api_mode: str) -> _ResolveResult:
+    """The client of a matched ``providers:`` / ``custom_providers:`` entry, built under the entry's own name."""
+    provider = req.provider
     from hermes_cli.config import normalize_extra_headers
     entry_headers, entry_name = normalize_extra_headers(custom_entry.get("extra_headers")), str(custom_entry.get("name") or provider)
     final_model = _normalize_resolved_model(
@@ -5729,7 +5739,7 @@ def _resolve_api_key_branch(req: _ResolveRequest, pconfig: Any, resolve_creds: C
     # Explicit base_url override: a fallback_model/custom_providers entry pointing a built-in name elsewhere.
     if req.explicit_base_url and provider != "actual":
         base_url = _to_openai_base_url(req.explicit_base_url.strip().rstrip("/"))
-    gemini_elr_lane(base_url, provider)
+    require_loopback_lane(base_url, provider)
     final_model = _normalize_resolved_model(req.model or _get_aux_model_for_provider(provider), provider)
     # Consulted before the built-in OpenAI ladder so a registered native transport wins (#112384).
     profile_client = _api_key_profile_supplied_client(provider, api_key=api_key, base_url=base_url)
@@ -5916,29 +5926,13 @@ def resolve_provider_client(
     # Excluded: ``auto`` (a stale main slug could pair with any picked provider) and Nous + vision (the
     # Portal's tier-aware vision recommendation must win over a text-only model).
     if not model and provider != "auto" and not (provider == "nous" and is_vision):
-        # ``auto`` is intentionally excluded: `_resolve_auto_route(main_runtime=...)` returns the model paired
-        # with the provider it actually selected. Pre-filling an auto call from `_read_main_model()` can
-        # leak a stale process-global runtime into a different provider (for example Claude model slug on
-        # Codex OAuth) and override that correctly resolved model. 1. ``model`` argument (caller knew what
-        # they wanted) 2. Provider's catalog default — cheap/fast model the provider registered via
-        # ``ProviderProfile.default_aux_model`` or the legacy ``_API_KEY_PROVIDER_AUX_MODELS_FALLBACK``
-        # dict. 3. User's main model from ``model.model`` in config.yaml. This is the load-bearing step for
-        # OAuth providers: an xai-oauth user with grok-4.3 configured gets grok-4.3 for title generation
-        # instead of silently dropping to whatever Step-2 fallback (#31845). When the main provider is MoA,
-        # ``_read_main_model_for_aux()`` substitutes the preset's aggregator model — the preset NAME is
-        # never a valid wire model id, so unset aux models default to the preset's acting model instead.
-        # Each provider branch below sees a non-empty ``model`` whenever the user has *anything* configured
-        # — no provider-specific empty-model guards needed. When the user has NOTHING configured (fresh
-        # install, main_model also empty), the branches still hit their own missing-credentials returns and
-        # ``_resolve_auto_route`` falls through to the Step-2 chain as before. Do NOT pre-fill a blank ``auto``
-        # request from the config/main default here. Claude model sent to Codex after the main lane fell
-        # back to gpt-5.5). Let _resolve_auto_route() return the actual current runtime model when the caller did
-        # not explicitly request one. (# compression-current-model) Nous + vision is the one carve-out: the
-        # branch below resolves its model from the Portal's tier-aware vision recommendation
-        # (``_try_nous(vision= True)``), and ``final_model = model or default`` means anything pre-filled
-        # here wins over that. The main chat model is routinely text-only (e.g. a ``:free`` chat SKU), so
-        # pre-filling it sends the image to a model that cannot accept one and the Portal 404s. Leave
-        # ``model`` unset and let the Portal slot through; only an explicit caller model may override it.
+        # ``auto``: `_resolve_auto_route` returns the model paired with the provider it selected; pre-filling it from
+        # `_read_main_model()` leaked a Claude slug into a Codex OAuth route (# compression-current-model). The main
+        # model is the load-bearing step for OAuth providers: an xai-oauth user with grok-4.3 configured gets it for
+        # title generation instead of dropping to the Step-2 fallback (#31845). MoA: ``_read_main_model_for_aux()``
+        # gives the preset's aggregator model, since a preset NAME is no wire model id. Nous + vision: the branch
+        # takes the Portal's vision slot (``_try_nous(vision=True)``); a pre-filled text-only main model would win
+        # over it and 404 on the image.
         model = _get_aux_model_for_provider(provider) or _read_main_model_for_aux() or model
     # Every aux / fallback / MoA client is built here: a slot name never reaches a branch or the wire.
     from hermes_cli.model_registry import slot_resolve
@@ -5947,6 +5941,13 @@ def resolve_provider_client(
         provider, original_provider, model, async_mode, raw_codex,
         explicit_base_url, explicit_api_key, api_mode, main_runtime, is_vision, task, pool_choice,
     )
+    with naming_route(provider):  # the clients built below that are handed only a URL still know their lane
+        return _resolve_request(req)
+
+
+def _resolve_request(req: _ResolveRequest) -> _ResolveResult:
+    """The configured client of a normalized request: a named entry, an explicit provider's branch, or the registry."""
+    provider, original_provider = req.provider, req.original_provider
     branch = _EXPLICIT_PROVIDER_BRANCHES.get(provider)
     alias_identity = original_provider.removeprefix("custom:")
     # A configured provider whose name collides with a local-server alias is still a named
@@ -6532,7 +6533,7 @@ def _get_cached_client(
         # next probe dies in _compat_model() on stub attribute access, so check_fns flip to
         # False and vision tools vanish for the process lifetime (#87654).
         return client, model or default_model
-    if client is not None:
+    if client is not None and not is_unrouted_base_url(getattr(client, "base_url", "")):  # else it outlives the outage
         with _client_cache_lock:
             if cache_key not in _client_cache:
                 # FIFO safety-belt eviction. Do NOT close evicted clients: another caller may be
@@ -6720,8 +6721,8 @@ def _resolve_task_provider_model(
     if provider:
         return provider, resolved_model, base_url, api_key, resolved_api_mode
     if cfg_base_url and cfg_api_key:
-        kept = cfg_provider if (cfg_provider and cfg_provider.strip().lower() in _LOCAL_SERVER_ALIASES) else "custom"
-        return kept, resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
+        own = task_config.get("provider_endpoint") or str(cfg_provider).strip().lower() in _LOCAL_SERVER_ALIASES
+        return (cfg_provider if cfg_provider and own else "custom"), resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
     if cfg_base_url and cfg_provider and cfg_provider != "auto":
         # base_url without api_key: keep the provider so it can resolve credentials from env
         # vars instead of locking into "custom".
@@ -7295,9 +7296,8 @@ def _validate_llm_response(
 
     Also the single aux-usage accounting chokepoint: every successful non-streaming response
     passes here exactly once; *provider*/*base_url* are optional hints. Async callers
-    await this off-loop because accounting may commit through synchronous worker RPC.
-
-    See #7264.
+    await this off-loop because accounting may commit through synchronous worker RPC. See #7264.
+    The returned ``finish_reason`` is the OpenAI spelling (a gateway's ``MAX_TOKENS`` is ``length``).
     Recording is best-effort and never affects validation. *provider*/*base_url* are optional accounting
     hints — fallback-path calls omit them and the row keeps the model (read from the response itself) with
     an empty route. See #23270. *client* produced *response*; only its credential's cost lookup reads it.
@@ -7342,7 +7342,7 @@ def _validate_llm_response(
     if context is not None and isinstance(model, str) and model.strip():
         context["response_model"] = model
     _complete_relay_auxiliary_call()
-    return response
+    return with_normalized_finish_reason(response)
 
 
 def _scope_client_for_task(client: Any, task: Optional[str], effective_timeout: float) -> "tuple[Any, dict[str, Any]]":
@@ -8572,22 +8572,18 @@ def _aux_recovery_ladder(
     resp, first_err = yield from _ladder_credential_rungs(first_err, route, kwargs, client_is_nous, repairs)
     if first_err is None:
         return resp
-    resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
-    if resp is not None:
-        return resp
-    # Connection/timeout errors poison the cached client (closed transport, half-read
-    # stream); evict so the next aux call rebuilds a fresh one.
-    # Reached only when no fallback answered, so the next auxiliary call rebuilds a fresh
-    # client instead of reusing the dead one. ``first_err`` is the narrowed error from the
-    # rungs above, not necessarily the original one. See issue #23432.
-    # Mirror the sync path: drop poisoned clients on connection/timeout so the next aux call rebuilds. See
-    # issue #23432.
+    # Connection/timeout errors poison the cached client (closed transport, half-read stream, or an address its
+    # provider has since replaced): evict it so the next aux call rebuilds a fresh one (#23432). Before the fallback,
+    # not after it: a fallback that answers every time kept the dead client for the life of the process (t_c448fc53).
     if first_err.verdict.error_context.get("transport"):
         try:
             _evict_cached_client_instance(client)
         except Exception:
             logger.debug("Auxiliary%s: cache eviction after connection error failed",
                          tag, exc_info=True)
+    resp = yield from _ladder_provider_fallback(first_err, route, rung_spent=bool(repairs))
+    if resp is not None:
+        return resp
     # The narrowed error is the actionable one (e.g. a 404 "requires credits" from the
     # retry after a healed 401), so surface it rather than the original.
     _note_relay_auxiliary_error(first_err.error, first_err)

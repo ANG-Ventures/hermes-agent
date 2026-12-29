@@ -75,6 +75,48 @@ def _request_agent_overrides(
     return overrides
 
 
+def foreign_chat_refusal(runner: Any, session_key: str) -> str:
+    """Why this request may not use the chat *session_key* names, "" when it may: under multiplexing the key's
+    profile must be the request's own, which both the direct and the durable path bind as the active home. A key
+    that names no profile, and a gateway that serves one, are not judged."""
+    if not getattr(getattr(runner, "config", None), "multiplex_profiles", False):
+        return ""
+    from gateway.session_authorities import served_profile_name
+    from hermes_constants import get_hermes_home
+    from session_keys import profile_from_session_key
+    owner, own = profile_from_session_key(session_key), served_profile_name(get_hermes_home())
+    if owner is None or owner == own:
+        return ""
+    return (f"The session key names a chat of profile `{owner}`, but this request is for profile `{own}`. "
+            f"No provider request was made; send it to profile `{owner}`, or use a key of `{own}`.")
+
+
+def chat_model_override(session_key: str) -> Optional[dict[str, Any]]:
+    """The route of the ``/model`` choice of the chat *session_key* names. None only without one (or after a
+    clear): a choice that cannot be read or run raises the provider error, as it stops the chat's own turn. So
+    does a key of another profile, before any of its state is read: one runner holds every served profile's chats."""
+    from gateway.channel_pin import ignores_pick
+    from gateway.platforms.api_server import _ProviderAuthResolutionError
+    from gateway.run import SessionRouteUnavailableError, _credential_pool_for_provider, _gateway_runner_ref
+    from gateway.run_turn_prepare import resolve_chat_model_route
+    runner = _gateway_runner_ref()
+    if runner is None:
+        return None
+    if refusal := foreign_chat_refusal(runner, session_key):
+        raise _ProviderAuthResolutionError(refusal) from SessionRouteUnavailableError(refusal)
+    entry = runner.session_store.entry_for(session_key)
+    if entry is not None and ignores_pick(runner, entry.origin, session_key):
+        return None  # a pinned channel's own turns never run the pick either
+    try:
+        override = resolve_chat_model_route(runner, session_key)
+    except SessionRouteUnavailableError as exc:
+        raise _ProviderAuthResolutionError(str(exc)) from exc
+    if override and override.get("api_key") and override.get("credential_pool") is None:
+        override = {**override, "credential_pool": _credential_pool_for_provider(
+            override.get("provider"), override.get("model"), override.get("base_url"))}
+    return override
+
+
 def resolve_agent_runtime(
     adapter: Any, *, session_id: Optional[str], gateway_session_key: Optional[str], requested_model: Optional[str],
     requested_provider: Optional[str], route: Optional[dict[str, Any]], session_model: Optional[str] = None,

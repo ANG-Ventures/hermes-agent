@@ -245,21 +245,6 @@ export function sessionRows(sandbox: CoreSandbox): SessionRow[] {
   )
 }
 
-/** Persisted message rows (role, content) of one session, oldest first, active rows only. */
-export function messageRows(sandbox: CoreSandbox, sessionId: string): { role: string; content: string }[] {
-  return (
-    withDb(
-      path.join(sandbox.hermesHome, 'state.db'),
-      db =>
-        db
-          .prepare(
-            "SELECT role, COALESCE(content, '') AS content FROM messages WHERE session_id = ? AND COALESCE(active, 1) = 1 ORDER BY id"
-          )
-          .all(sessionId) as unknown as { role: string; content: string }[]
-    ) ?? []
-  )
-}
-
 /** A 16x16 PNG with a unique payload chunk, so the bytes can be traced end to end. */
 export function uniquePng(tag: string): Buffer {
   const crcTable = Array.from({ length: 256 }, (_, n) => {

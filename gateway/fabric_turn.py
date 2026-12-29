@@ -11,7 +11,6 @@ import logging
 from typing import Any, Optional
 
 from gateway import host_pin
-from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
 
@@ -65,9 +64,6 @@ def _refusal(config: Any) -> str:
     as the pool login on the local terminal, behind the pool host's gate and no other hook
     (``kanban_loop_stub.derive_config``): a profile that sandboxes its terminal or gates it with hooks of its own
     would run without either."""
-    if not is_truthy_value((config.get("compression") or {}).get("in_place"), default=True):
-        return ("This profile has `compression.in_place: false`: a compaction would give the chat a new session id, "
-                "which the lease on the pool computer does not cover. Nothing ran. `/host clear` runs the chat here.")
     backend = _terminal_backend(config)
     if backend != "local":
         named = f"`{backend}`" if backend != "one that cannot be read" else backend
@@ -80,6 +76,129 @@ def _refusal(config: Any) -> str:
     return ""
 
 
+#: The line of a message that is refused because ``host_pin.placed_once`` could not look.
+PLACED_UNKNOWN = ("The record of where this profile's chats ran (`fabric-placed.json` in the profile home) cannot be "
+                  "looked at, so it cannot be told whether a pool computer still works on this chat. Nothing ran.")
+
+
+def owed_text(owed: list, host: str = "") -> str:
+    """The owner's message for *owed* (``fabric.session.stub.all_owed``); *host*: the pool computer whose reply
+    follows it, "" when the turn runs in the gateway."""
+    from fabric.session.stub import owed_line, silent_hosts
+    silent = silent_hosts(owed)
+    read = f" from what {host} read" if host else ""
+    return " ".join(part for part in (
+        f"({silent} did not answer when this chat left it: its last messages may be missing{read}.)" if silent else "",
+        owed_line(owed)) if part)
+
+
+#: How long the reply of a turn that ran waits for the line the chat is owed: the read of what is owed, the
+#: line's own send and its acknowledgement (which waits for ``host_pin.mirror_lock``) together. After it the reply
+#: goes out, what was begun goes on by itself, and a line that was not acknowledged stays owed.
+OWED_WAIT_S = 2.0
+_notices: set = set()       # the tasks of ``_within``, kept from the collector until they are done
+
+
+async def _within(deadline: float, work: Any, session_id: str) -> Any:
+    """*work*'s result, or None when it is not done at *deadline* (the loop's clock): it is not cancelled, so a
+    send that reaches the chat late is still acknowledged. *work* raises nothing."""
+    task = asyncio.ensure_future(work)
+    _notices.add(task)
+    task.add_done_callback(_notices.discard)
+    done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - asyncio.get_running_loop().time()))
+    if done:
+        return task.result()
+    logger.warning("fabric: the reply of session %s does not wait longer for the line the chat is owed", session_id)
+    return None
+
+
+async def _read_owed(home: Any, session_id: str, host: str) -> list:
+    from fabric.session import stub
+    try:
+        return await asyncio.to_thread(stub.to_say, home, session_id, host)
+    except Exception as error:      # whatever the files hold (a byte that is no text, a value of another shape)
+        logger.exception("fabric: what session %s is owed could not be read", session_id)
+        _page_notes(home, "read", error)
+        return []
+
+
+async def _acknowledge(home: Any, session_id: str, owed: list) -> None:
+    from fabric.session import stub
+    try:
+        await asyncio.to_thread(stub.said, home, session_id, owed)
+    except Exception as error:      # the owner has the line; it is said again rather than the reply withheld
+        logger.exception("fabric: what session %s is owed could not be recorded as said", session_id)
+        _page_notes(home, "recorded as said", error)
+
+
+async def _send_owed(runner: Any, adapter: Any, source: Any, home: Any, session_id: str, owed: list, host: str) -> None:
+    from gateway.run import _interim_metadata
+    try:
+        sent = await adapter.send(source.chat_id, owed_text(owed, host),
+                                  metadata=_interim_metadata(runner._thread_metadata_for_source(source)))
+    except Exception:   # whatever the adapter raised: the line stays owed, and the turn's reply still goes out
+        logger.warning("fabric: the line owed to session %s was not sent", session_id, exc_info=True)
+        return
+    if getattr(sent, "success", False):
+        await _acknowledge(home, session_id, owed)
+    else:
+        logger.warning("fabric: the line owed to session %s was not delivered: %s", session_id,
+                       getattr(sent, "error", None))
+
+
+async def _say_owed(runner: Any, source: Any, home: Any, session_id: str, still_current: Any, host: str = "", *,
+                    with_reply: bool = False) -> str:
+    """Tell the chat what it is owed, and only when a person can read it is it owed no more: what was told is
+    acknowledged by its ids. The answer is text to put before the turn's reply, "" for none.
+
+    An adapter whose send shows the text gets the line in a message of its own, acknowledged when that send
+    succeeded. One whose send shows nobody the text (``send_shows_text = False``: only a turn's reply is shown)
+    gets it in the reply of a turn that ran on a pool computer (*with_reply*), which counts as shown. A turn that
+    was stopped or superseded says nothing, and neither does a chat with no adapter, one whose route shows nobody
+    anything (``shows_nobody``), or a turn that runs in the gateway on an adapter that shows only replies: the
+    line stays for the next reply.
+
+    Nothing here replaces the turn's reply or holds it longer than ``OWED_WAIT_S``: the hand-over's files were
+    read before the turn ran (``SessionHosts.run``), and whatever fails now is logged and paged, with the line
+    still owed."""
+    deadline = asyncio.get_running_loop().time() + OWED_WAIT_S
+    owed = await _within(deadline, _read_owed(home, session_id, host), session_id)
+    adapter = runner._delivery_adapter_for(source) if owed and still_current() else None
+    if adapter is None:
+        return ""
+    nobody = getattr(adapter, "shows_nobody", None)
+    if callable(nobody) and nobody(source.chat_id) is True:
+        return ""
+    if getattr(adapter, "send_shows_text", True):
+        await _within(deadline, _send_owed(runner, adapter, source, home, session_id, owed, host), session_id)
+        return ""
+    if not with_reply:
+        return ""
+    await _within(deadline, _acknowledge(home, session_id, owed), session_id)
+    return owed_text(owed, host)
+
+
+def _shows(runner: Any, source: Any, still_current: Any) -> Any:
+    """``SessionHosts.run``'s *show*: one line to the chat while its turn waits, in a message of its own. An adapter
+    that shows only a turn's reply, a chat nobody reads and a run that is no longer current are shown nothing."""
+    async def show(line: str) -> None:
+        from gateway.run import _interim_metadata
+        adapter = runner._delivery_adapter_for(source) if still_current() else None
+        nobody = getattr(adapter, "shows_nobody", None)
+        if adapter is None or not getattr(adapter, "send_shows_text", True) or (
+                callable(nobody) and nobody(source.chat_id) is True):
+            return
+        await adapter.send(source.chat_id, line, metadata=_interim_metadata(runner._thread_metadata_for_source(source)))
+    return show
+
+
+def _page_notes(home: Any, what: str, error: Exception) -> None:
+    from gateway.turn_error_pager import page_owed_bookkeeping
+    from hermes_constants import profile_name_for_home
+    page_owed_bookkeeping(profile_name_for_home(home) or "default",
+                          f"what a chat is owed could not be {what}: {getattr(error, 'strerror', None) or error}")
+
+
 def _refused(runner: Any, line: str) -> dict[str, Any]:
     """A turn refused before anything ran: the chat gets *line*, and the admission is recorded as failed, not as a
     completed turn whose output is the refusal."""
@@ -89,46 +208,61 @@ def _refused(runner: Any, line: str) -> dict[str, Any]:
 
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
                           session_id: str, session_key: Optional[str], run_generation: Optional[int],
-                          has_history: bool) -> Optional[dict[str, Any]]:
+                          spoken_then: int) -> Optional[dict[str, Any]]:
     from gateway.run import _load_gateway_config
     from hermes_constants import get_hermes_home, profile_name_for_home
     config, home = _load_gateway_config(), get_hermes_home()
     store = getattr(runner, "session_store", None)
     on = host_pin.sessions_mode(config) == host_pin.FABRIC
-    # Off, a profile that placed a chat once still tells ``run`` of the turn: it runs here, in no copy.
-    if not session_key or store is None or not (on or host_pin.placed_once(home)):
+    if not session_key or store is None:
         return None
+    try:
+        # Off, a profile that placed a chat once still tells ``run`` of the turn: it runs here, in no copy.
+        if not (on or host_pin.placed_once(home)):
+            return None
+    except OSError as error:
+        # Whether a pool computer may be in a turn of this chat cannot be read: never "it was never placed".
+        logger.error("fabric: %s cannot be looked at: %s", home / host_pin.PLACED_FILE, error)
+        return _refused(runner, PLACED_UNKNOWN)
     from agent.secret_scope import get_secret_str
-    from fabric.session.stub import HostUnavailable
+    from fabric.session.stub import HostUnavailable, NotesUnreadable
     from gateway.config import platform_value
     from gateway.run_config_loaders import ephemeral_prompt_for_turn
     # The holder gives a chat to one session. A forum topic and each user of a group are sessions of their own in
     # one chat id, so the session key is the chat's scope here.
     chat = {"scope_id": session_key, "chat_id": str(source.chat_id)} if source.chat_id else None
     still_current = runner._run_still_current_fn(session_key, run_generation)
+    hosts, has_history = session_hosts(runner), spoken_then > 0
+
+    def grew() -> bool:
+        """The gateway's transcript of the chat holds more messages than when this turn read it: something that
+        is no turn wrote into it since."""
+        return _spoken(store.load_transcript(session_id)) > spoken_then
     try:
         pinned = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
         if pinned:      # before any refusal: a message that is refused before it ran is not history
-            has_history = await asyncio.to_thread(session_hosts(runner).gateway_only, home, session_id, has_history)
+            has_history = await asyncio.to_thread(hosts.gateway_only, home, session_id, has_history, grew)
         if pinned and _refusal(config):
             return _refused(runner, _refusal(config))
         if pinned and _has_model_choice(runner, session_key, source):
             return _refused(
                 runner, "This chat has a model of its own (a `/model` choice or its channel's override), and a chat on a pool "
                 "computer runs the profile's model. Nothing ran. Clear the model choice, or `/host clear` to run here.")
-        result = await session_hosts(runner).run(
+        result = await hosts.run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",
             session_id=session_id, message=message,
             context_prompt=ephemeral_prompt_for_turn(runner, source, context_prompt, channel_prompt) if pinned else "",
             platform=platform_value(getattr(source.platform, "value", source.platform)), chat=chat,
             token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
-            pin=pinned or "")     # the pin the checks above saw: one set since then waits for the next turn
-    except (host_pin.PinnedHostUnavailable, HostUnavailable) as unavailable:
+            pin=pinned or "", grew=grew,    # the pin the checks above saw: one set since waits for the next turn
+            show=_shows(runner, source, still_current))
+        if result is None:      # it runs here: what the chat is owed goes out before its reply
+            await _say_owed(runner, source, home, session_id, still_current)
+            return None
+    except (host_pin.PinnedHostUnavailable, HostUnavailable, NotesUnreadable) as unavailable:
         return _refused(runner, str(unavailable))
     except host_pin.PinWaitCancelled:
         return {"final_response": "", "messages": [], "api_calls": 0, "tools": [], "interrupted": True}
-    if result is None:
-        return None
     reply = result["final_response"]
     if not reply and result.get("stopped"):
         # The lease ended the turn, not the user: said, and never recorded as an empty answer.
@@ -146,11 +280,12 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             f"The turn on {result['host']} gave no reply{why}. Tools may already have run there. `/host` shows where "
             "this chat runs."),
             "failed": True, "completed": False, "error": result.get("error") or "no reply"}
-    if result.get("left_silent"):
-        reply = (f"({result['left_silent']} did not answer when this chat left it: its last messages may be missing "
-                 f"from what {result['host']} read.)\n\n" + reply)
-    if result.get("owed_line"):
-        reply = f"{result['owed_line']}\n\n{reply}"
+    # In a message of its own, before the reply: its send result says whether the owner has the line, and only
+    # then is it owed no more. A reply the gateway discards (the run is no longer current) says nothing. In the
+    # reply itself where the chat's adapter shows nothing else.
+    line = await _say_owed(runner, source, home, session_id, still_current, host=result["host"], with_reply=True)
+    if line:
+        reply = f"{line}\n\n{reply}"
     # The conversation's rows are on the host and in the central copy; these two are this gateway's own record. What
     # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer,
     # and a turn the provider refused is not written here as a message the model is sent again.
@@ -161,15 +296,19 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             **{name: result[name] for name in ("failed", "completed", "error", "failure_reason") if result.get(name) is not None}}
 
 
+def _spoken(history: Any) -> int:
+    return sum(row.get("role") in ("user", "assistant") for row in history or ())
+
+
 def spoken(history: Any) -> bool:
     """Whether the gateway's transcript of a chat holds a message of the user or the model."""
-    return any(row.get("role") in ("user", "assistant") for row in history or ())
+    return _spoken(history) > 0
 
 
 async def run_off_host(runner: Any, *, history: list, event_message_id: Optional[str], scheduled_heartbeat: bool,
                        channel_prompt: Optional[str] = None, **turn: Any) -> Optional[dict[str, Any]]:
     """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here."""
-    placed = await _on_pinned_host(runner, has_history=spoken(history), channel_prompt=channel_prompt, **turn)
+    placed = await _on_pinned_host(runner, spoken_then=_spoken(history), channel_prompt=channel_prompt, **turn)
     if placed is not None or not runner._get_proxy_url():
         return placed
     return await runner._run_agent_via_proxy(history=history, event_message_id=event_message_id,

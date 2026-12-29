@@ -267,6 +267,17 @@ stamp is more than 120 s old, `hermes gateway status` prints
 for N s …` and the dashboard badge reads **Heartbeat stale** — the "looks
 running but nothing is scheduled" case. Restart the gateway.
 
+### Event-loop lag and garbage-collection pauses in the log
+
+Once a minute the gateway logs how late its event loop ran a timer that is due
+five times a second. Each full garbage collection that stopped the process for
+more than 100 ms gets its own line, with the thread it ran on:
+
+```text
+PHASE=loop_lag window_s=60 samples=287 p50_ms=0.6 p99_ms=413.0 max_ms=1866.0 over_200ms=6
+PHASE=gc_pause generation=2 ms=425 collected=1032 thread=MainThread
+```
+
 ### Optional Linux event-loop watchdog
 
 A systemd-managed gateway can opt into process recovery when Python's asyncio
@@ -396,7 +407,7 @@ gateway:
   Only platforms with an entry in `owner_ids` count. What he types in the desktop app, web dashboard, CLI or through
   the API server cancels nothing, unless it answers the question itself.
 - The call is placed only when the text was confirmed as received. At most 8 texts go out per day. Calls have no cap of their own.
-- Open questions are kept in memory: a restart forgets them. If a gateway on the host restarted or reconnected
+- Open questions are kept in memory: a restart forgets them ([filed asks](#open-asks-in-the-owners-inbox) are timed again). If a gateway on the host restarted or reconnected
   since the question, nothing is sent. While one is starting, does not report or is behind with reading, the text or call waits, at most 15
   minutes past its time; then the question is dropped.
 - Nothing is sent either while a gateway runs a platform from `owner_ids` that is down or cannot report every inbound
@@ -445,8 +456,10 @@ were filed as blocking. After 15 silent minutes since the filing, `approve.py te
 a delivered text he gets one call that reads out every open blocking ask (`approve.py blocking-brief`). An ask that he
 has cancelled, or that an earlier call read out, is left out: the call then gives only the id and question of each other
 ask. Asks that do not block never text or call. The same rules apply: any activity from him cancels for good, at most 8 texts a day, the `OFF` file, and
-nothing for an ask that was filed before a gateway on the host last started or reconnected. Only the gateway of the
-default profile does this. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
+nothing for an ask that is being timed when a gateway on the host reconnects or another gateway restarts. Only the
+gateway of the default profile does this. When it restarts itself, the 15 minutes of each open blocking ask start again
+once it listens, unless that ask was already texted, or was cancelled by any activity from him or a text or call by hand
+since the filing, the daily limit or the `OFF` file. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
 about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
 
 ### Session continuity

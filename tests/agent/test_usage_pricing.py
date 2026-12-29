@@ -2394,6 +2394,39 @@ def test_gemini_25_pro_prices_at_gemini_38_flash_rates_after_reroute(monkeypatch
             estimate_usage_cost("gemini-3.8-flash", usage, provider="google").amount_usd, now
 
 
+def test_gemini_35_flash_prices_at_gemini_36_flash_rates_after_reroute(monkeypatch):
+    """Google routes gemini-3.5-flash to gemini-3.6-flash, so both price the same on either side of
+    the 2027-01-01 switch (t_20d54e5a)."""
+    from datetime import datetime
+
+    import agent.usage_pricing as up
+
+    usage = CanonicalUsage(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_tokens=1_000_000)
+    for now in (datetime(2026, 12, 31, 23, 59, tzinfo=UTC), datetime(2027, 1, 1, tzinfo=UTC)):
+        monkeypatch.setattr(up, "_UTC_NOW", lambda now=now: now)
+        got = estimate_usage_cost("gemini-3.5-flash", usage, provider="google").amount_usd
+        assert got is not None
+        assert got == estimate_usage_cost("gemini-3.6-flash", usage, provider="google").amount_usd, now
+
+
+def test_gemini_35_flash_keeps_its_own_rates_before_the_reroute():
+    """A backfill prices a turn at its own time: $1.50 / $9 / $0.15 until the 2026-10-08 reroute,
+    gemini-3.6-flash's rates from then on (t_b9038a73)."""
+    from datetime import datetime
+
+    from agent.usage_pricing import get_pricing_entry
+
+    def rates(model, at):
+        e = get_pricing_entry(model, provider="google", at=at)
+        return e.input_cost_per_million, e.output_cost_per_million, e.cache_read_cost_per_million
+
+    own = (Decimal("1.50"), Decimal("9.00"), Decimal("0.15"))
+    for at in (datetime(2026, 7, 15, tzinfo=UTC), datetime(2026, 10, 7, 23, 59, tzinfo=UTC)):
+        assert rates("gemini-3.5-flash", at) == own, at
+    for at in (datetime(2026, 10, 8, tzinfo=UTC), datetime(2027, 1, 1, tzinfo=UTC)):
+        assert rates("gemini-3.5-flash", at) == rates("gemini-3.6-flash", at), at
+
+
 def test_billing_provider_accepts_model_setup_spelling():
     # Prism 5def86d32cb5: model setup saves model.provider custom:gemini-bridge.
     from agent.usage_pricing import billing_provider_with_requested as b

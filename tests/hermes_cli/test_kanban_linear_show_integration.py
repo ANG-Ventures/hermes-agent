@@ -340,7 +340,7 @@ def test_worker_result_is_the_exact_projection(world, task_id, expected):
     assert_only_stage_read(events, world["stage"], world["home"])
 
 
-def test_worker_in_active_run_context_reads_only_the_stage(world, monkeypatch):
+def test_worker_in_active_run_context_reads_only_the_stage(world, monkeypatch, execution_from_env):
     with kbc.connect_closing() as conn:
         assert kb.claim_task(conn, world["real"], claimer="test-worker") is not None
         run_id = kb.get_task(conn, world["real"]).current_run_id

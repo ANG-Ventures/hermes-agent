@@ -69,12 +69,9 @@ PRIORITY_MODES = ("spawn-only", "fcfs", "classes")
 WORKER_ORDER_OFF_REL = Path("state") / "worker-loop-resources.off"
 DEMAND_REL = Path("var") / "placement" / "demand"
 DEFAULT_MAX_AGE_S = 120.0
-# t_2a7a47d6: door units whose id starts with one of these are NOT interchangeable with their workload's other units
-# (a main-train step run in the ci door, scripts/lib/main_train_door.py; t_ff7c47a5: one docker-VM of the build lane,
-# fleet-ops-scripts ci-runners/prism-docker-vm, which needs far more room than a runner): /demand/authorize starts no
-# LATER equal-urgency unit of the workload while one waits (bounded by door_hold_max_s). Every other unit stays
-# interchangeable.
-ORDERED_UNIT_PREFIXES = ("main-train-", "dockervm-")
+# Senders that do not say `ordered` yet: fleet-ops-scripts ci-runners/prism-docker-vm/vm_door.py, and a main-train tick
+# that started on the code before D6-16. Read only by unit_ordered; goes when vm_door.py says it.
+_ORDERED_UNSAID = ("main-train-", "dockervm-")
 _SAID: set = set()
 
 
@@ -937,6 +934,14 @@ class OwnershipRefused(Exception):
             raise DemandStoreUnreadable(f"ownership refusal page failed for {self.path}; retry next request")
 
 
+def unit_ordered(unit: Mapping) -> bool:
+    """Whether a door unit is NOT interchangeable with its workload's other units (t_2a7a47d6: a main-train step run;
+    t_ff7c47a5: a build VM, which needs far more room than a runner): /demand/authorize starts no LATER equal-urgency
+    unit of the workload while one waits (bounded by door_hold_max_s). The sender says so with ``ordered``."""
+    said = unit.get("ordered")
+    return said if isinstance(said, bool) else str(unit.get("id", "")).startswith(_ORDERED_UNSAID)
+
+
 class DoorConflict(Exception):
     """A well-formed door operation the current queue state refuses (HTTP 409 with ``reason``)."""
 
@@ -973,7 +978,7 @@ def validate_door(req, registry=None):
             return req
     waiting = ([{"id": req["id"], "need_cpu": req.get("need_cpu"),
                  "need_mem_gb": req.get("need_mem_gb"), "asap": req.get("asap", False),
-                 **({"at": req["at"]} if "at" in req else {})}] if op == "enqueue" else req.get("waiting"))
+                 **{k: req[k] for k in ("at", "ordered") if k in req}}] if op == "enqueue" else req.get("waiting"))
     verdict = req.get("verdict")
     if not isinstance(waiting, list) or len(waiting) > registry.door_window_units:
         raise ValueError("waiting exceeds door window")
@@ -986,6 +991,8 @@ def validate_door(req, registry=None):
         ids.add(unit["id"])
         if unit.get("asap") is not False:
             raise ValueError("remote ASAP forbidden")
+        if type(unit.get("ordered", False)) is not bool:
+            raise ValueError("boolean ordered required")
         if not (_num(unit.get("need_cpu")) and unit["need_cpu"] > 0
                 and _num(unit.get("need_mem_gb")) and unit["need_mem_gb"] >= 0):
             raise ValueError("invalid waiting footprint")
@@ -1152,13 +1159,17 @@ def store_door(req, *, owner: str, root=None, now=None):
             waiting[req["id"]] = {**unit, "asap": True}
         else:
             incoming = ([{"id": req["id"], "need_cpu": req["need_cpu"],
-                          "need_mem_gb": req["need_mem_gb"]}] if op == "enqueue" else req["waiting"])
+                          "need_mem_gb": req["need_mem_gb"],
+                          **({"ordered": req["ordered"]} if "ordered" in req else {})}]
+                        if op == "enqueue" else req["waiting"])
             for u in incoming:
                 # A re-assertion keeps first-seen arrival and any operator urgency; it never grants urgency.
                 known = waiting.get(u["id"], {})
+                said = u.get("ordered", known.get("ordered"))
                 waiting[u["id"]] = {"id": u["id"], "owner": owner, "at": min(known.get("at", now), now),
                     "seen_at": now, "need_cpu": u["need_cpu"], "need_mem_gb": u["need_mem_gb"],
-                    "asap": known.get("asap") is True}
+                    "asap": known.get("asap") is True,
+                    **({} if said is None else {"ordered": said})}
         # Consumed IDs are anti-replay/fencing records. TTL applies to the ledger charge, not to authority to start
         # again or recover retired work; a tombstone is dropped only CONSUMED_HORIZON_S after its lease is gone.
         waiting = [u for uid, u in waiting.items() if uid not in consumed]
@@ -1297,7 +1308,7 @@ def read_demand(host: str, *, root=None, now: Optional[float] = None, max_age: O
                     continue
                 seen_ids.add(u.get("id"))
                 waiting.append(admission.WaitingUnit(min(at, now), admission.Estimate(cpu, mem),
-                                                      u.get("asap") is True, str(u.get("id", ""))))
+                                                      u.get("asap") is True, str(u.get("id", "")), unit_ordered(u)))
             queued = len(waiting)
             waiting.sort(key=lambda u: (not u.asap, u.at, u.id))
             if not full_queue:

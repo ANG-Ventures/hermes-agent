@@ -70,9 +70,10 @@ def test_startup_merge_keeps_newest_session_and_older_pin(tmp_path, caplog):
     group = "agent:main:discord:group:123:456"
     channel = group.replace(":group:", ":channel:")
     pin = {"model": "pinned-model", "provider": "openrouter"}
-    older = SessionEntry(session_key=group, session_id="older", created_at=now, updated_at=now, origin=source, model_override=pin)
+    older = SessionEntry(session_key=group, session_id="older", created_at=now, updated_at=now, origin=source)
     newer = SessionEntry(session_key=channel, session_id="newer", created_at=now, updated_at=now + timedelta(seconds=1), origin=source)
-    (tmp_path / "sessions.json").write_text(json.dumps({group: older.to_dict(), channel: newer.to_dict()}))
+    rows = {group: {**older.to_dict(), "model_override": pin}, channel: newer.to_dict()}  # as an older version wrote it
+    (tmp_path / "sessions.json").write_text(json.dumps(rows))
     store = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
     store._db = None
     with caplog.at_level("INFO"):
@@ -82,14 +83,14 @@ def test_startup_merge_keeps_newest_session_and_older_pin(tmp_path, caplog):
         assert store.migrate_discord_session_keys({"123": "group"}) == 0
     assert store.entry_for(channel) is None
     assert store.entry_for(group).session_id == "newer"
-    assert store.entry_for(group).model_override == pin
+    assert store.get_model_override(group) == pin
     assert sum("Redirecting legacy session route" in record.message for record in caplog.records) == 1
     assert sum("Merged Discord session" in record.message for record in caplog.records) == 0
     restored = SessionStore(config=GatewayConfig(), sessions_dir=tmp_path)
     restored._db = None
     restored._ensure_loaded()
     assert restored.entry_for(channel) is None
-    assert restored.entry_for(group).model_override == pin
+    assert restored.get_model_override(group) == pin
 
 
 def test_migration_does_not_rekey_prospective_threads(tmp_path):
@@ -111,7 +112,7 @@ def test_migration_newer_legacy_pin_beats_older_identity(tmp_path):
     key = "agent:main:discord:group:123:456"
     old = SessionEntry(session_key=key, session_id="old", created_at=now, updated_at=now, model_override_identity={"model": "old", "provider": "openrouter"})
     alias = key.replace(":group:", ":channel:")
-    new = SessionEntry(session_key=alias, session_id="new", created_at=now, updated_at=now + timedelta(seconds=1), model_override={"model": "new", "provider": "openrouter"})
+    new = SessionEntry(session_key=alias, session_id="new", created_at=now, updated_at=now + timedelta(seconds=1), model_override_identity={"model": "new", "provider": "openrouter"})
     store._entries = {key: old, alias: new}
     store.migrate_discord_session_keys({"123": "group"})
     assert store.lookup_persisted_route_identity(key).identity["model"] == "new"

@@ -32,10 +32,18 @@ answered with the first one's result and not sent again.
 ``bufferId``; ``inbound_ack`` forgets it. A host that dials again gets what it has not acknowledged, in order.
 
 **A message its host cannot take.** With *dead_letter*, a host's ``{"type": "inbound_failed", "bufferId", "error"}``
-is one failed offer of that entry, kept in the buffer's file. The entry stays for the host's next link, and the
-chat's later messages overtake it. At the ``MAX_OFFERS``-th failure it is handed to *dead_letter* and then
-forgotten: offered no more, and never acknowledged by anyone. A link that ends with no word of an entry is no
-failed offer of it: a host that restarts five times must not cost the chats what they wait for.
+is one failed offer of that entry, kept in the buffer's file. It counts only on the link the entry was last written
+to, and once for that link: a report that arrives after its link went says nothing of the offer made since. The
+entry stays for the host's next link, and the chat's later messages overtake it. It is handed to *dead_letter* and
+then forgotten (offered no more, and never acknowledged by anyone) at a failed offer that leaves all three true:
+
+* ``MAX_OFFERS`` offers of it have failed;
+* the first and the last of them lie ``SET_DOWN_SPAN_S`` or more apart;
+* the host has acknowledged another message since the first of them.
+
+So one outage, however many links it drops, sets nothing down: its failures lie close together, or the host took
+nothing meanwhile. Until then the entry is held. A link that ends with no word of an entry is no failed offer of it:
+a host that restarts five times must not cost the chats what they wait for.
 
 **The coordinator.** ``check_coordinator`` asks the injected probe. While it fails, every hold is answered
 ``coordinator_unreachable`` ("keep what you have"), and a chat with no session gets ``COORDINATOR_DOWN_LINE`` once.
@@ -99,8 +107,10 @@ READ_ONLY_OPS = frozenset({"get_chat_info"})
 KEYED_OPS = frozenset({"send", "send_media", "prompt"})
 #: Keys remembered for the repeat check, oldest dropped first.
 MAX_KEYS = 4096
-#: Failed offers of one message after which it is set down and offered no more.
+#: Failed offers of one message before it can be set down and offered no more.
 MAX_OFFERS = 5
+#: The least time from the first of them to the last: five failures inside it are one outage's.
+SET_DOWN_SPAN_S = 600.0
 
 
 def chat_of(platform: str, where: Mapping[str, Any]) -> Chat:
@@ -141,6 +151,7 @@ class ChatOwnership:
         self._owners: dict[Chat, str] = {}  # chat -> session id
         self._heard: dict[tuple[str, str], float] = {}  # (session id, host) -> when
         self._told: set[Chat] = set()
+        self._took: dict[str, float] = {}  # host -> when (wall clock, s) it last acknowledged a message
         self._idle: set[str] = set()
         self._draining: dict[str, asyncio.Lock] = {}
         self._sent: OrderedDict[str, asyncio.Future[dict[str, Any]]] = OrderedDict()
@@ -393,6 +404,7 @@ class ChatOwnership:
             logger.warning("connector: %s acknowledged %s, which is not its chat's", link.gateway_id, entry.buffer_id)
             return
         self.buffer.ack(entry.buffer_id)
+        self._took[link.gateway_id] = self._wall_ms() / 1000
 
     async def _on_failed(self, link: Link, frame: Frame) -> None:
         entry, dead_letter = self.buffer.get(str(frame.get("bufferId"))), self._dead_letter
@@ -400,8 +412,15 @@ class ChatOwnership:
             return
         if self.owner(entry.chat) != link.gateway_id or self._unproven(entry.chat):  # as _on_ack: it was given none
             return
-        tries = self.buffer.note_failed(entry.buffer_id, str(frame.get("error") or "")[:300])
-        if len(tries) >= MAX_OFFERS:
+        if entry.sent_on is not link or entry.failed_on is link:
+            # Of an offer on a link that went, or of one already counted. The entry may be with the host again by
+            # now, on this link: counted here, that offer would be set down while it runs.
+            return
+        entry.failed_on = link
+        now = self._wall_ms() / 1000
+        tries = self.buffer.note_failed(entry.buffer_id, str(frame.get("error") or "")[:300], now, MAX_OFFERS)
+        if (len(tries) >= MAX_OFFERS and now - tries[0]["at"] >= SET_DOWN_SPAN_S
+                and self._took.get(link.gateway_id, float("-inf")) >= tries[0]["at"]):
             # The line first: a write that fails raises, and the entry is still here for its next failed offer.
             dead_letter(entry)
             self.buffer.ack(entry.buffer_id)

@@ -88,6 +88,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
+| `hindsight_atomic_delete` | off | on `backend: hindsight`, run destructive tools as single-ID calls or batches over keyed changes and typed restore (below); does not enable the tools by itself |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
 
 ### Read-only profiles, and recall by tool only
@@ -115,12 +116,13 @@ can still write with another client. The store logs every search under the profi
 Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
 fact has one. Ranking does not change.
 
-**What a background review may save.** Two `mem0.json` keys, read when a provider is built. Both leave today's behaviour
-when absent, and neither touches a foreground save or a replayed fact.
+**What a background review may save.** Three `mem0.json` keys, read when a provider is built. All leave today's behaviour
+when absent, and none touches a foreground save or a replayed fact.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `dedup_cosine_threshold` | `0.95` | `memory_remember` stores nothing when the closest stored fact scores this or more and the call names no `supersedes`. The reviewer gets the stored text back and can send only what is missing. Lower skips more repeats and more new facts: in a replay of one week (2026-12, 1,072 facts, two blind graders) the share of skipped facts whose main point the store did not hold was 3% at 0.92, 5-8% at 0.90, 17-22% at 0.85 and 38-44% at 0.80. Use 0.92; do not go below 0.90 |
+| `dedup_cosine_threshold` | `0.95` | `memory_remember` stores nothing when the closest stored fact scores this or more and the call names no `supersedes`. The reviewer gets the stored text back and can send only what is missing. Lower skips more repeats and more new facts: in a replay of one week (2026-12, 1,072 facts, two blind graders) the share of skipped facts whose main point the store did not hold was 3% at 0.92, 5-8% at 0.90, 17-22% at 0.85 and 38-44% at 0.80. Use 0.95. A reviewer whose fact was refused does not send the missing part: of the last 500 decisions to 2026-12-28 (Apollo, at 0.92) 12 were refused between 0.92 and 0.95, 7 of them with an identifier or number the stored fact lacks, and none came back |
+| `review_keep_new_specifics` | `false` | `true`: a fact with a number or identifier that the closest stored fact lacks is stored, whatever it scores. That includes a changed value sent without `supersedes`: both facts stay, the newer one with its date. Of all 368 facts refused at 0.95 or more since 2026-10-05, 102 had one |
 | `review_refuse_dated_status` | `false` | `true`: a fact that names itself a dated snapshot in its first 160 characters ("... state 2026-12-22 23:00 PT: ...", "... status as of Dec 22 ...") is refused, and the reviewer is asked for the part that lasts. "state since <date>" is stored |
 
 **Read flip.** mem0 stays the one system of record. The plugin writes nothing to Hindsight: the migration tool's catch-up
@@ -165,6 +167,71 @@ On `backend: hindsight` (`hindsight_backend.py`):
 - **Ids** are Hindsight document ids. An imported row's document id is its mem0 id, so ids from before the switch work.
 - **One captured turn is one document**: forgetting or deleting it by that id takes all of the turn's facts. Forget is
   reversible.
+- **Keyed tools** (`hindsight_atomic_delete: true`). These rules replace the legacy forget, restore, delete and
+  maintenance behavior below. `memory_forget(memory_id, reason)` hides live facts; the reason is optional, non-sensitive
+  and limited to 120 characters. `memory_delete(memory_id)` irreversibly erases the target, including archived facts.
+  Both take a document ID or one `fact:<uuid>`; `hindsight_curate` controls whether search shows fact IDs.
+  A scrubbed memory or one with no live facts cannot be hidden. Nothing is removed from the capture queue.
+  A pending or in-flight local save for the document, unfinished store save or open maintenance window means **not
+  applied**. No hold, replay or fallback. A new save after the last local check is a separate write, not fenced here.
+- **Several IDs.** Supply `memory_ids` (a list; a `memory_id` alongside it comes first). Duplicates run once.
+  Fact UUIDs are compared case-insensitively before counting or sending. Document IDs remain case-sensitive.
+  A single `memory_id` with default flags still gets a single reply; with `force=true` it runs as a list of one.
+  Restore takes document IDs only. No confirmation for explicit IDs without `delete_linked`. Each ID gets a fresh inspection, attempt and
+  result. This is **not** a transaction over the whole list: the first failure or unknown result stops the call.
+  Earlier changes stand; see `results` for each receipt, unconfirmed key or skipped ID. Each change has at most
+  30 seconds within a 300-second batch deadline. Never repeat the whole list to resolve an unknown result.
+- **By filter.** Instead of IDs, pass `filter` (literal substring, 3–500 characters). One `/ext/fleet/select`
+  per call searches facts in this bank, including archived facts. `all` and `everything` are literal, not aliases.
+  A filter is its trimmed text: the client trims it before it sends it, and a reply names it (`filter`) when that changed it.
+  Only the store decides the length. The dry-run shows up to 25 fact IDs, not text. The selector does not return liveness. In a forget batch,
+  the store's `nothing` refusal counts as `already_forgotten`, not a new change. The attempt counts toward the
+  hourly cap and the batch continues. A single forget still reports this as not applied.
+  It refuses a mass match (at least 90% of the bank or 200 facts); no token for zero matches. No filter restore.
+- **Linked delete.** `memory_delete(memory_id=..., delete_linked=true)` previews every ID, even when only the root
+  was found. In the order you named the roots, each chain finishes before the next starts. Each runs oldest
+  first, including explicitly named predecessors. Shared IDs run once. A live inferred link stops the batch
+  without an error: the result and ledger say `kept_live`. After any non-erasure the rest are `skipped`
+  (not attempted). Don't combine this with a filter. Neither selection needs `hindsight_curate`.
+- **Confirm** either preview by repeating with its single-use `confirm_token` within 300 seconds. A new selection
+  must match the operation, target, agent, roles and ordered ID/version pairs. You may repeat the same roots in
+  any order: the token retains their original order, and only the preview order can run. A changed selection
+  requires a new preview. Each write also sends the confirmed version. Select and linked reads get up to 120 s each,
+  within the batch deadline. One that fails or gets a server error counts toward the circuit breaker; a refusal does not.
+  Review/absolute limits are 25/100 deletes and 100/500 forgets or restores, counting links. `force=true` lifts only
+  the review limit. Hourly limits apply at confirmation, not preview. A refusal may consume its token; preview again.
+- **Receipts.** Inspection, hide, erase and receipt reads use only `/ext/fleet/memory-change`. With an older store a
+  missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
+  configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,
+  an unreadable or malformed `mem0.json` disables forget, restore and delete even with the environment override.
+  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete` and `hindsight_curate`
+  accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
+  Search and save still use what they can read. Repair the file and start a new session.
+  Hide and erase inspect once. Only an explicit Busy can repeat the same key and generation. After a lost
+  answer only receipt reads are sent, within the same 30 seconds. If unconfirmed, do not repeat the mutation: check
+  `bin/mem0ctl hindsight-stack receipt --host HOST --key KEY`. `memory_forget(memory_id, restore=true)` takes a **document**
+  ID only. It restores all eligible forgotten facts, not scrubbed or superseded facts, through `/ext/fleet/retire`.
+  That route commits fact by fact without a key or receipt. On an unconfirmed restore check for partial changes.
+- **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
+  agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
+  Failure stops the call. Only ledger locks are taken. Waits end with the call's 30 seconds or its cancellation, and
+  a call that ended while waiting spends no slot. Malformed old rows (including a row count that is not a non-negative
+  integer) are skipped with a warning; valid attempts still count.
+  Busy retries and the second, outcome row do not count again. A crash or stop after that
+  append can consume a slot even if no request arrived. No stored text or reason goes in either row.
+- **Enable in order.** First deploy the store with keyed receipts **and** the metadata scrub exclusion in typed restore.
+  Enable `HINDSIGHT_API_FLEET_CURATE=on` and, after record backfill and zero missing records,
+  `HINDSIGHT_API_OPERATION_VALIDATOR_FLEET_RECORDS=read`. Close and drain any legacy window first. Before upgrading
+  or rolling back the plugin, stop all agents and capture reapers that write the same ledger. Never overlap versions:
+  older writers do not take the `.lock` sidecar. Restart on one version with destructive tools off. In Aegis's `mem0.json`
+  set `backend: hindsight`, `hindsight_atomic_delete: true` and `destructive_tools_enabled: true` together. Reload the
+  profile. On a disposable document, verify forget gives a receipt and no live facts, restore brings back only eligible
+  facts, delete gives a receipt and no document or archived facts. Then repeat per authorized agent. Undo in reverse:
+  disable destructive tools and reload **before** removing the atomic flag (otherwise legacy deletion returns), then
+  restore the previous server settings. Switching off does not undo an erase.
+
+The following destructive-tool behavior applies with `hindsight_atomic_delete` **off**:
+
 - **One fact of a turn** (`hindsight_curate: true`, default off; needs an app with `HINDSIGHT_API_FLEET_CURATE: "on"`,
   so switch that on in mem0-selfhost-deploy first). A `memory_search` result is then named by its best fact, `id: "fact:<uuid>"`, with the
   `document_id` beside it and the document's other matching facts under `same_document`; count, order and the automatic
@@ -199,8 +266,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   delete by id up to the hard ceiling (100); the ledger row says `force`.
 - **By filter** (needs `hindsight_curate`): the store applies the filter, so the preview and the confirmed run work at any
   size. A match is one fact that holds the text, live, forgotten or superseded, not the turn around it, and `count`,
-  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters; a blank one, `*` and `all`
-  are refused without a request, and the store refuses them too. The token is good for the facts as they were when
+  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters without the spaces around it,
+  which are not sent; the store decides that. A blank one, `*` and `all` are refused without a request. The token is good for the facts as they were when
   previewed, also for a delete or forget that a maintenance window held (one that changed since: the held row is set aside, and
   nothing of it is done). A delete sends each version along and the store checks it as it deletes; a forget, which can be undone,
   is checked just before. The ledger row says `force` when that lifted the soft cap. Without
@@ -246,6 +313,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   `write_kind` filter scores at most 60 facts, so there documents with several facts can leave fewer than 50. Other
   filters raise an error. Reranking and keyword matching are always on, whatever `rerank` and `keyword_search` say;
   `"hindsight_kill": {"rerank": true}` (or `"keyword"`) turns one off, from the next search on, without a restart.
+  Every other leg still answers. The store must know `skip_legs` (mem0-selfhost-deploy, t_55ae0ffc); an older one ignores it.
   `retrieval_kill` does not act here: the canary sets it from mem0's results. Hindsight returns no comparable `rerank_score`, so `prefetch_rerank_gate` and
   `prefetch_rerank_gap` fail open until they are calibrated for it. This bullet holds for the read flip too.
 - **Corrections** (`memory_remember` with `supersedes`, the background reviewer's tool). By default the new fact is stored
@@ -254,8 +322,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
   text, with or without the ` | When: ...` details), or one saved statement (what was saved, or its facts joined as a
   search returns them), which goes with all its facts. Several matches, none, or the joined facts of a captured turn
   change nothing, and the reply says so (`not_retired`). The hidden fact's reason is `[FORGOTTEN] superseded_by:<id of
-  the new document>`; `memory_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
-  against `max_forget_per_hour`.
+  the new document>` (through the store's retire route also ` retired_by:<agent>`); `memory_forget` with `restore` and the id in `retired` brings it back. Each one counts as a forget
+  against `max_forget_per_hour`. When a hide fails or gets no answer, every fact that it may have hidden is set back; if that
+  fails too, `not_retired` and the ledger (`partial`) say that the old memory may be partly hidden, with its id.
 - **Saves** are acknowledged at once and extracted in the background: a new fact is not recallable in the same second.
   **Recall returns a save word for word**: the extraction still writes facts from it (`infer=false` is mem0's and does nothing
   here), but `fleet_saved_text`, on in production since 2026-12-26, shows the saved text in their place (748 of 749 saves in
@@ -341,6 +410,28 @@ Each prefix maps to a list of chat or thread ids; an empty list hides the pages 
 (CLI, cron, subagent) is on no list. The match ignores case. gbrain's own search tool is not filtered. A value of any
 other shape (`null` too) turns the whole document leg off and logs one error per session. Absent or `{}`: no filter.
 Read when the provider is built, so a change needs a gateway restart.
+
+## Note text in recall (`mem0_gbrain.text_chars`, default 0 = names only)
+
+By default recall hands over a page's slug and title, never its text, and with `prefetch_on_current_turn` the names belong
+to the message before. An agent that does not open the page misses the answer. With `text_chars` above 0:
+
+- the turn's document block (current-turn mode only) and the `docs` key of `memory_search` carry the passage gbrain
+  matched (`text`), best hit first, until `text_chars` characters are spent over all hits together. A passage that does
+  not fit ends in `[cut]`;
+  later hits stay names only. With under 200 characters left a passage goes in whole or not at all;
+- with `prefetch_on_current_turn: true` the documents are searched for this turn's own message, beside the memory
+  search and inside the same `prefetch_wait_s`. Not done by then: no document block, and one
+  `gbrain.turn_docs outcome=timeout` line. With a wait under 0.2 s no documents are searched. If the session id changes
+  before the turn reads them, the documents are dropped. Nothing is searched after the turn. A message that starts like an order
+  ("fix ...", "send ...") still searches no documents;
+- with `prefetch_on_current_turn: false` the turn's block stays names only, because it belongs to the message before and to
+  no session. Only `memory_search` gives text.
+
+`private_slug_prefixes` applies first, so a hidden page gives no text either. The text goes to the model provider and stays
+in the chat's context like any recalled memory, so 3000 costs about 750 tokens per question. Measured with 16 questions
+on 12 made-up notes of about 2,300 characters per passage, answer present in the first message's block: 0 of 16 at 0,
+6 at 600, 11 at 1500, 15 at 3000 and at 4000. Read when the provider is built, so a change needs a gateway restart.
 
 ## OSS (Self-Hosted) Mode
 
@@ -488,7 +579,7 @@ its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wai
 (query hash and length, never its text). At most 4 such searches run at once per provider; a turn
 that finds them all busy starts none and injects nothing. A search worker ends 30 s after it
 started whatever the store does (its sockets are shut down then). Only the turn that waits moves
-the circuit breaker: a search nobody waited for changes nothing. The gbrain document block is
+the circuit breaker: a search nobody waited for changes nothing. Unless `mem0_gbrain.text_chars` is set, the gbrain document block is
 searched after the turn from that turn's message, kept for that (non-empty) session id only, never
 waited on, and labelled as matching an earlier message. A query over 4,000 characters is sent as
 its first and last 2,000. `prefetch_query_chars` (default 0 = off) makes the automatic lookup send only that many leading
@@ -597,7 +688,8 @@ python3 -m plugins.memory.mem0.window close --store hindsight --dry-run     # wh
 python3 -m plugins.memory.mem0.window close --store hindsight               # replay, then end the window
 ```
 
-Without `--store hindsight` nothing here happens. While the window is open, `memory_conclude`, `memory_remember`,
+With `hindsight_atomic_delete` on, forget, restore and delete refuse during maintenance; they never enter the journal.
+Without `--store hindsight` nothing here happens. Otherwise, while the window is open, `memory_conclude`, `memory_remember`,
 `memory_forget` (restore too) and `memory_delete` on `backend: hindsight` write the call to
 `<hermes root>/state/hindsight-window-journal.jsonl` (mode 600, fsynced) and answer `held: ...`. Reads go to the store as
 always. A by-filter change needs the store for its preview; its confirmed call is held as the ids that were confirmed.

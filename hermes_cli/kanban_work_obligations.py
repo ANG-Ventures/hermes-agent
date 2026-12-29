@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from agent import execution
 from hermes_cli import kanban_db as kb
 
 # --- vocabulary ---------------------------------------------------------------------------------
@@ -828,6 +829,9 @@ def is_home_session(conn: sqlite3.Connection, task_id: str, session: Optional[st
     home = row[0] if row is not None else None
     if not home or not session:
         return False
+    typed = kb.typed_home_match(conn, task_id, [session])
+    if typed is not None:
+        return typed
     if kb.is_operator_home(home):
         return True
     return session in kb.home_ids(home)
@@ -963,7 +967,7 @@ def _dispatch(conn: sqlite3.Connection, action: str, args, t: int, board: Option
         if operator_refusal(actor) is not None:
             from hermes_cli.kanban_identity import _owns_dispatcher_run
 
-            own_card = (os.environ.get("HERMES_KANBAN_TASK") or "").strip() == ob.task_id
+            own_card = execution.current().task_id == ob.task_id
             if not (own_card and _owns_dispatcher_run(None)):
                 return _refuse("progress refused: needs operator authority, or the worker of "
                                f"{ob.task_id} itself")

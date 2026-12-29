@@ -16,7 +16,7 @@ from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 
-from hermes_cli.urllib_security import open_credentialed_url
+from agent.fork_ext import lane_door
 
 logger = logging.getLogger(__name__)
 
@@ -100,7 +100,7 @@ def _http_get_json(url: str, api_key: Any, timeout: float = 6.0, *,
     """GET with auth headers; return ``(status_code, parsed_json_or_None)``. Never raises."""
     req = _authed_request(url, api_key, token_provider)
     try:
-        with open_credentialed_url(req, timeout=timeout) as resp:
+        with lane_door.urlopen(req, timeout=timeout) as resp:
             try:
                 body = _read_limited_response_body(
                     resp, _AZURE_DETECT_JSON_BODY_MAX_BYTES, label="Azure detection JSON response body",
@@ -177,7 +177,7 @@ def _probe_anthropic_messages(base_url: str, api_key: Any, *, token_provider: To
     req.add_header("anthropic-version", "2023-06-01")
     req.add_header("content-type", "application/json")
     try:
-        with open_credentialed_url(req, timeout=6.0) as resp:
+        with lane_door.urlopen(req, timeout=6.0) as resp:
             # Should never 200 — "probe" isn't a real deployment — but if it does, it speaks Anthropic.
             return resp.status < 500
     except HTTPError as exc:

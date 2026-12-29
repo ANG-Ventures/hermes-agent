@@ -14,8 +14,7 @@ _REGISTERED_POLL_S = 0.05
 #: limit on a connect) there is none here either. Past it the delivery fails with ``RedeliveryNeeded``, and so does
 #: every delivery from the same link that is not admitted yet: their frames stay unacknowledged, the transport
 #: drops the link, and the connector gives them again, in order, on the next. A frame with no ``bufferId`` cannot
-#: come again: it names no link, is lost when it is given up on, and neither drops the link nor holds back what
-#: came after it.
+#: come again and names no link: it is not given up on, and waits for the registration as long as it takes.
 REGISTERED_WAIT_CONNECTS = 20
 
 
@@ -71,9 +70,8 @@ async def _admit_after(previous, adapter, runner, event, registered_by):
     # One that stays connected and unregistered (a boot that hangs) must not leave a polling task per message.
     while not runner._owning_profile(adapter, adapter.platform)[0]:
         _comes_again(adapter, link)
-        if asyncio.get_running_loop().time() >= registered_by:
-            if link is not None:
-                adapter._admission_lanes.gave_up_link = link
+        if link is not None and asyncio.get_running_loop().time() >= registered_by:
+            adapter._admission_lanes.gave_up_link = link
             raise RedeliveryNeeded(f"the {adapter.platform.value} adapter was not registered "
                                    f"{REGISTERED_WAIT_CONNECTS} connect timeouts after a delivery came", link)
         await asyncio.sleep(_REGISTERED_POLL_S)

@@ -24,6 +24,7 @@ import time
 import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
+from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
 from pathlib import Path
@@ -75,8 +76,7 @@ def _resolve_busy_timeout_ms() -> int:
     shared cross-profile dispatch bus, so worker stampedes are expected; a
     long timeout lets WAL serialize writers instead of surfacing transient
     ``database is locked`` failures."""
-    timeout = _kb._env_int("HERMES_KANBAN_BUSY_TIMEOUT_MS", DEFAULT_BUSY_TIMEOUT_MS, minimum=1)
-    return timeout
+    return capped_ms(_kb._env_int("HERMES_KANBAN_BUSY_TIMEOUT_MS", DEFAULT_BUSY_TIMEOUT_MS, minimum=1))
 
 
 def _sqlite_connect(path: Path) -> sqlite3.Connection:
@@ -222,7 +222,7 @@ def _cross_process_init_lock(path: Path):
                 _kb._log.warning("kanban init waiting on %s holder=%s", lock_path, holder)
             return False
 
-        acquired = poll_until(_try_lock, _INIT_LOCK_TIMEOUT_SECONDS, _INIT_LOCK_POLL_SECONDS)
+        acquired = poll_until(_try_lock, capped_seconds(_INIT_LOCK_TIMEOUT_SECONDS), _INIT_LOCK_POLL_SECONDS)
         if acquired:
             _stamp_init_holder(handle)
         if not acquired:
@@ -231,7 +231,7 @@ def _cross_process_init_lock(path: Path):
                 "without the cross-process lock (in-process lock + idempotent "
                 "init are the correctness backstop). A stuck holder is no longer "
                 "able to block this connect indefinitely (#36644).",
-                lock_path, _INIT_LOCK_TIMEOUT_SECONDS,
+                lock_path, capped_seconds(_INIT_LOCK_TIMEOUT_SECONDS),
             )
         yield
     finally:
@@ -1222,13 +1222,13 @@ _FORCE_INITIALIZATION = ContextVar("kanban_force_initialization", default=False)
 
 def _open_initialized_with_retry(path, initialize):
     """Retry transient schema/WAL lock failures within the existing init budget."""
-    deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
+    deadline = time.monotonic() + capped_seconds(_INIT_LOCK_TIMEOUT_SECONDS)
     delay = _INIT_LOCK_POLL_SECONDS
     while True:
         token = _INIT_DEADLINE.set(deadline)
         try:
             conn, result = _open_configured(path, initialize)
-            conn.execute(f"PRAGMA busy_timeout={_kb._env_int('HERMES_KANBAN_BUSY_TIMEOUT_MS', DEFAULT_BUSY_TIMEOUT_MS, minimum=1)}")
+            conn.execute(f"PRAGMA busy_timeout={_resolve_busy_timeout_ms()}")
             return conn, result
         except sqlite3.OperationalError as exc:
             if not any(word in str(exc).lower() for word in ("locked", "busy")):
@@ -1631,8 +1631,8 @@ _LATER_TASK_COLUMNS = (
     ("signature", "signature TEXT"),
 )
 _NOTIFY_SUB_COLUMNS = (
-    ("last_ping_event_id", "last_ping_event_id INTEGER NOT NULL DEFAULT 0"),
-    ("notifier_profile", "notifier_profile TEXT"),
+    ("last_ping_event_id", "last_ping_event_id INTEGER NOT NULL DEFAULT 0"), ("open_claim", "open_claim TEXT"),
+    ("notifier_profile", "notifier_profile TEXT"), ("made", "made TEXT"),   # made: NULL on a row older than the column
     ("delivery_mode", "delivery_mode TEXT NOT NULL DEFAULT 'notify'"),
     ("chat_type", "chat_type TEXT"),
     # Platform-specific stable alt ID (Signal UUID, Feishu union_id, ...)
@@ -1815,7 +1815,6 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
         for name, ddl in _TASK_RUN_COLUMNS:
             if name not in run_cols:
                 _add_column_if_missing(conn, "task_runs", name, ddl)
-        _backfill_legacy_inflight_runs(conn)
 
     # One-shot event-kind rename: old names still worked but were awkward on
     # the wire. Fires once per DB — after the UPDATE no rows match.
@@ -1867,6 +1866,7 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     _rebuild_drifted_tables(conn)
     # After the rebuild: a rebuilt kanban_notify_subs drops extra indexes.
     _kb._ensure_single_waker_index(conn)
+    _settle_open_runs(conn)   # after the rebuild too: it renumbers the runs and drops their indexes
     # Per-tick reads (t_f6296902): spawned events of the last 24 h, open runs on closed cards and
     # rate-limited closes. After the rebuild, which drops a table's indexes, and only over columns
     # a legacy table actually has (same reason as the ``tasks`` indexes above).
@@ -1950,59 +1950,57 @@ def backfill_workspace_of(conn: sqlite3.Connection) -> int:
     return n
 
 
+def _settle_open_runs(conn: sqlite3.Connection) -> None:
+    if _table_exists(conn, "task_runs"):   # not on a partial board
+        from hermes_cli import kanban_records_schema as _krs
+        _krs.end_finished_runs(conn)
+        _backfill_legacy_inflight_runs(conn)
+        _krs.enforce_one_open_run(conn, _kb._stamp_no_worker_class)
+
+
 def _backfill_legacy_inflight_runs(conn: sqlite3.Connection) -> None:
     """One-shot backfill: tasks 'running' before runs existed carried
     claim_lock / claim_expires / worker_pid on the task row; synthesize a
     matching task_runs row so end-run / heartbeat have something to write.
-    write_txn serializes against concurrent dispatchers, and the per-row
-    UPDATE uses ``current_run_id IS NULL`` as a CAS guard so a racing claim
-    can't produce an orphaned row."""
+    write_txn serializes against concurrent dispatchers."""
     with write_txn(conn, allow_nested=True):
         inflight = conn.execute(
-            "SELECT id, assignee, claim_lock, claim_expires, worker_pid, "
+            "SELECT id, assignee, claim_lock, claim_expires, worker_pid, worker_started_at, "
             "       max_runtime_seconds, last_heartbeat_at, started_at "
             "FROM tasks "
             "WHERE status = 'running' AND current_run_id IS NULL"
         ).fetchall()
         for row in inflight:
+            unlinked = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND ended_at IS NULL",
+                                    (row["id"],)).fetchone()[0]
+            if unlinked is not None:   # a second open run is refused: the card gets its pointer back
+                conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (unlinked, row["id"]))
+                continue
             started = row["started_at"] or int(time.time())
             cur = conn.execute(
                 """
                 INSERT INTO task_runs (
                     task_id, profile, status,
-                    claim_lock, claim_expires, worker_pid,
+                    claim_lock, claim_expires, worker_pid, worker_started_at,
                     max_runtime_seconds, last_heartbeat_at,
                     started_at
-                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     row["id"], row["assignee"], row["claim_lock"],
-                    row["claim_expires"], row["worker_pid"],
+                    row["claim_expires"], row["worker_pid"], row["worker_started_at"],
                     row["max_runtime_seconds"], row["last_heartbeat_at"],
                     started,
                 ),
             )
-            # CAS: only install the pointer if nothing claimed the task
-            # since our SELECT (belt-and-suspenders under write_txn). On
-            # failure mark the orphan run row reclaimed so it doesn't
-            # look in-flight.
-            upd = conn.execute(
-                "UPDATE tasks SET current_run_id = ? "
-                "WHERE id = ? AND current_run_id IS NULL",
-                (cur.lastrowid, row["id"]),
-            )
-            if upd.rowcount != 1:
-                conn.execute(
-                    "UPDATE task_runs SET status = 'reclaimed', "
-                    "    outcome = 'reclaimed', ended_at = ? "
-                    "WHERE id = ?",
-                    (int(time.time()), cur.lastrowid),
-                )
+            conn.execute("UPDATE tasks SET current_run_id = ? WHERE id = ?", (cur.lastrowid, row["id"]))
 
 # Legacy DBs used a ``TEXT PRIMARY KEY`` id (nullable ``TEXT last_event_id``
 # for ``kanban_notify_subs``); the additive migrations can't change a column
 # type, so drift requires a rebuild. Each entry pairs the canonical CREATE
-# TABLE with the indexes DROP TABLE takes down with it.
+# TABLE with the indexes DROP TABLE takes down with it. ``idx_runs_one_open`` and the claim
+# triggers of ``task_runs`` are not listed: ``enforce_one_open_run`` puts them back after the
+# rebuild, because a board with two open runs for one card must open without the index.
 # ``test_rebuilt_schema_matches_fresh`` guards this against SCHEMA_SQL drift.
 # The current schema uses ``INTEGER PRIMARY KEY AUTOINCREMENT`` / ``INTEGER NOT NULL DEFAULT 0``. ``CREATE
 # TABLE IF NOT EXISTS`` skips existing tables regardless of schema and ``_add_column_if_missing`` only adds
@@ -2056,7 +2054,7 @@ _REBUILD_SPECS = {
         " delivery_metadata TEXT, created_at INTEGER NOT NULL,"
         " last_event_id INTEGER NOT NULL DEFAULT 0,"
         " last_ping_event_id INTEGER NOT NULL DEFAULT 0,"
-        " conversation_id TEXT,"
+        " conversation_id TEXT, open_claim TEXT, made TEXT,"
         " PRIMARY KEY (task_id, platform, chat_id, thread_id))",
         ("CREATE INDEX idx_notify_task ON kanban_notify_subs(task_id)",),
     ),

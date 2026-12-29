@@ -34,6 +34,7 @@ class Execution:
     run_id: int | None
     board_id: str | None
     owns_card: bool
+    board_pin: str | None = None
     pid: int = field(default_factory=os.getpid)  # where it was made; a fork inherits the value, not this pid
 
 
@@ -156,10 +157,8 @@ def _env(name: str) -> str:
 def _owns_card(task_id: str, owner: str) -> bool:
     """The rule of ``delegation_context.owns_kanban_worker_authority``, which explains each case. Not a call to
     it: that predicate can answer from ``lineage()``, which is not set yet at boot."""
-    if not task_id:
+    if not task_id or not owner:
         return False
-    if not owner:
-        return True  # a grant with no owner stamp still counts until slice D3-18
     try:
         return int(owner) == os.getpid()
     except ValueError:
@@ -186,7 +185,7 @@ def from_process_env() -> Execution:
     except ValueError:
         run_id = None
     session_id = _env("HERMES_SESSION_ID")
-    # No variable names the parent execution, and HERMES_KANBAN_BOARD is a slug, not a board id.
+    # S7 routes workers by DB pin, not by slug or record id.
     return Execution(execution_id=f"exe_{uuid.uuid4().hex}", kind=kind, parent_id=None, session_id=session_id,
                      root_session_id=session_id, task_id=task_id or None, run_id=run_id, board_id=None,
-                     owns_card=owns_card)
+                     owns_card=owns_card, board_pin=(_env("HERMES_KANBAN_DB") or None) if task_id else None)

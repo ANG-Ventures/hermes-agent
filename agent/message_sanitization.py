@@ -597,6 +597,15 @@ def normalize_finish_reason(raw: Any) -> Any:
     return _FINISH_REASON_ALIASES.get(lowered, lowered)
 
 
+def with_normalized_finish_reason(response: Any) -> Any:
+    """Fold ``choices[0].finish_reason`` in place, for a caller that hands the wire response on; returns it."""
+    choice = response.choices[0]
+    raw = getattr(choice, "finish_reason", None)
+    if (folded := normalize_finish_reason(raw)) != raw:
+        choice.finish_reason = folded
+    return response
+
+
 def serialized_messages_bytes(messages: list) -> int:
     """Exact serialized byte size of ``messages`` (HTTP 413 is a BYTE-size error the token
     estimator, pricing images flat, cannot score). Non-serializable values fall back to

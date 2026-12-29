@@ -1233,7 +1233,7 @@ async def test_every_raw_frame_that_names_the_owner_is_reported(monkeypatch):
     monkeypatch.setattr(adapter, "_resolve_allowed_usernames", AsyncMock())
     monkeypatch.setattr("gateway.owner_reach.owner_ids", lambda platform: frozenset({"42"}))
     seen, gaps = [], []
-    monkeypatch.setattr("gateway.owner_reach.saw", lambda _adapter, user, kind: seen.append((str(user), kind)))
+    monkeypatch.setattr("gateway.owner_reach.saw", lambda _adapter, user, kind, idle: seen.append((str(user), kind)))
     monkeypatch.setattr("gateway.owner_reach.gap", gaps.append)
     assert await adapter.connect() is True
     assert options["enable_debug_events"] is True  # discord.py sends on_socket_raw_receive only with this

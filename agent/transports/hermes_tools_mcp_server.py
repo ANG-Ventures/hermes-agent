@@ -216,7 +216,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Keep Hermes' own banners off stdout (the MCP wire).
     os.environ.setdefault("HERMES_QUIET", "1")
     os.environ.setdefault("HERMES_REDACT_SECRETS", "true")
+    from agent.delegation_context import claim_kanban_worker_authority
     from agent.execution import enter_process_from_env
+    claim_kanban_worker_authority()
     enter_process_from_env()  # a Codex worker hands its card to this process (codex_app_server)
 
     try:

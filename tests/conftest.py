@@ -433,7 +433,7 @@ if not HOST_LOCK_DIR_AT_CONFTEST_IMPORT:
 # Fixtures imported here register exactly as if they were defined here.
 from tests._fixtures.bounds import addoption as _addoption_test_bounds, bounded_call, configure as _configure_test_bounds
 from tests._fixtures.env_filter import _BRIDGED_ENV_PREFIXES, _HERMES_BEHAVIORAL_VARS, _looks_like_credential
-from tests._fixtures.kanban_identity import kanban_identity, kanban_pins  # fixtures register here
+from tests._fixtures.kanban_identity import execution_from_env, isolate_process_execution, kanban_identity, kanban_pins
 from tests._fixtures.live_system_guard import (
     _GATEWAY_LOOKALIKE_MARK,
     _LIVE_SYSTEM_GUARD_BYPASS_MARK,
@@ -460,6 +460,19 @@ from tests._fixtures.pooled_state_reset import (
 
 register_seeded_version_info(_SEEDED_VERSION_INFO)
 install_importorskip_stub_guard()
+
+
+@pytest.fixture
+def worker_pid(monkeypatch):
+    """Model the owner, not a process that merely inherited the card variables."""
+    from agent.delegation_context import KANBAN_OWNER_PID_ENV
+
+    monkeypatch.setenv(KANBAN_OWNER_PID_ENV, str(os.getpid()))
+
+
+@pytest.fixture
+def kanban_worker(worker_pid, execution_from_env):
+    """Re-enter the stamped worker when a test sets its card or run."""
 
 
 @pytest.hookimpl(hookwrapper=True, trylast=True)

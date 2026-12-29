@@ -588,6 +588,7 @@ def test_a_bound_claim_is_still_reusable_as_reclamation_authority(board):
 
 
 def test_a_worker_using_the_cli_override_gains_no_reclamation_authority(
+    kanban_worker,
         board, unrelated, monkeypatch):
     """The test Argus named: a dispatched-worker CLI invocation must not buy a delete.
 
@@ -646,7 +647,7 @@ def test_the_operator_cli_renders_the_override_hint(board, unrelated, monkeypatc
 
 
 @pytest.mark.parametrize("grant", ["HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"])
-def test_the_worker_cli_withholds_the_override_hint(board, unrelated, monkeypatch, capsys, grant):
+def test_the_worker_cli_withholds_the_override_hint(board, unrelated, monkeypatch, capsys, grant, kanban_worker):
     tid = _claimed_card(board)
     # A task grant must name THIS card (upstream's ``_worker_run_id_for`` refuses
     # cross-card mutation before the survivor gate runs); the run grant is opaque.
