@@ -18,12 +18,16 @@ out; only the tracking ref of the requested branch on a remote fetching that rep
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
 from typing import Callable, Optional, Tuple
 
-_REPO_LINE_RE = re.compile(r"^[ \t]*repo:[ \t]*\S", re.IGNORECASE | re.MULTILINE)
+from hermes_cli import kanban_db_attrs as attrs, record_switch
+
+_log = logging.getLogger(__name__)
+
 _REPO_VALUE_RE = re.compile(r"^[ \t]*repo:[ \t]*(\S+)", re.IGNORECASE | re.MULTILINE)
 _BRANCH_LINE_RE = re.compile(r"^[ \t]*branch:[ \t]*`?([^\s`]+)", re.IGNORECASE | re.MULTILINE)
 NOTICE_PREFIX = "kanban: minted scratch, not worktree: "
@@ -120,7 +124,15 @@ def rewrite(workspace_kind: Optional[str], workspace_path: Optional[str], branch
     stated = _BRANCH_LINE_RE.search(text)
     if branch_name and stated and stated.group(1) != branch_name:
         return None  # the body names another branch: converting would drop the requested one
-    named = _repo_line_slugs(text)
+    mode = record_switch.mode("attrs")
+    if mode != "on":
+        named = _repo_line_slugs(text)
+    if mode != "off":
+        projected = [a.value for a in attrs.attrs_from_body(text) if a.name == "repo"]
+        if mode == "on":
+            named = projected
+        elif set(named) != set(projected):
+            _log.warning("records.attrs shadow: scratch repo declarations differ")
     if any(n != slug.lower() for n in named):
         return None  # the body's Repo: decides what the worker clones and it is not the push fork (Prism 28ff59f8c7f2)
     try:
@@ -129,7 +141,7 @@ def rewrite(workspace_kind: Optional[str], workspace_path: Optional[str], branch
     except Exception:  # noqa: BLE001 - a probe fault mints the card as asked
         return None
     add = []
-    if not _REPO_LINE_RE.search(text):
+    if not named:
         add.append(f"Repo: {slug}")
     if branch_name and not stated:
         add.append(f"Branch: {branch_name}")

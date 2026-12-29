@@ -54,6 +54,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Optional, Sequence
 
+from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
 from hermes_cli.kanban_identity import inherited_card
 
 _log = logging.getLogger(__name__)
@@ -471,14 +472,30 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
 
 
 def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
+    mode = record_switch.mode("attrs")
     try:
         from hermes_cli import kanban_db as kb
         conn = kb.connect()
         try:
             task = kb.get_task(conn, task_id)
+            if task is not None and mode != "off":
+                try:
+                    paths = [a.value for a in attrs.read_attrs(conn, task_id, "scope_path")]
+                except records.RecordsUnreadable as exc:
+                    if mode == "on":
+                        raise
+                    records.failed("attrs", exc)
+                else:
+                    scope = [] if paths == ["any"] else paths
+                    if mode == "on":
+                        return scope, task.created_at
+                    if set(scope) != set(kb.card_declared_scope(task.body)[0]):
+                        _log.warning("records.attrs shadow: scope_path differs for %s", task_id)
         finally:
             conn.close()
     except Exception as exc:  # board unreachable: measure without card context
+        if mode == "on":
+            raise
         _log.warning("branch-base: could not read card %s: %s", task_id, exc)
         return [], None
     if task is None:

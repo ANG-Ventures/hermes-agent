@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
 from hermes_cli import allocation_policy as _ap
 
 _log = logging.getLogger(__name__)
@@ -79,6 +80,25 @@ def keep_alive_reason(body: Optional[str]) -> Optional[str]:
     """The ``keep-alive: <reason>`` text from a card body, else None (an empty reason does not count)."""
     m = _KEEP_ALIVE_RE.search(body or "")
     return m.group(1).strip() if m else None
+
+
+def _keep_alive(conn, row, mode):
+    if mode == "off":
+        return keep_alive_reason(row["body"])
+    try:
+        rows = attrs.read_attrs(conn, row["task_id"], "keep_alive")
+    except records.RecordsUnreadable as exc:
+        if mode == "on":
+            raise  # abort the claim transaction before any stop
+        records.failed("attrs", exc)
+        return keep_alive_reason(row["body"])
+    reason = rows[-1].value if rows else None
+    if mode == "on":
+        return reason
+    old = keep_alive_reason(row["body"])
+    if old != reason:
+        _log.warning("records.attrs shadow: keep_alive differs for %s", row["task_id"])
+    return old
 
 
 def _this_host() -> str:
@@ -313,8 +333,9 @@ def release_finished(
         ).fetchall()
         live = _live_keys(conn) if rows else set()
         registry = fleet_hosts() if rows else frozenset()
+        mode = record_switch.mode("attrs") if rows else "off"
         for row in rows:
-            run_id, keep = int(row["run_id"]), keep_alive_reason(row["body"])
+            run_id, keep = int(row["run_id"]), _keep_alive(conn, row, mode)
             items = _load(row["resources"])
             settled: list[dict] = []
             changed = False
