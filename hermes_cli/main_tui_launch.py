@@ -29,6 +29,37 @@ def _bypass_chat_launch(args) -> bool:
         and not getattr(args, "tui", False)
 
 
+def _refuse_worker_transport(args) -> None:
+    """``--kanban-worker`` grants the card to this process, so refuse a launch that runs the turn in
+    another one: the TUI's and the gateway's sessions do not carry the grant."""
+    if not getattr(args, "kanban_worker", False):
+        return
+    flags = [flag for on, flag in (
+        (getattr(args, "output_format", "text") == "stream-json", "--format stream-json"),
+        (getattr(args, "safe_mode", False), "--safe-mode"),
+        (getattr(args, "ignore_user_config", False), "--ignore-user-config"),
+        (getattr(args, "oneshot", None), "-z/--oneshot PROMPT"),
+        (getattr(args, "tui", False), "--tui"),
+        (getattr(args, "tui_native", False), "--tui-native")) if on]
+    if flags:
+        sys.exit(f"--kanban-worker cannot be used with {', '.join(flags)}: that session runs outside this "
+                 "process and cannot hold the card. No session was started.")
+
+
+def _claim_card_for_chat(args) -> None:
+    """``hermes chat --kanban-worker``: stamp this process as the owner of its unstamped card."""
+    _refuse_worker_transport(args)
+    if not getattr(args, "kanban_worker", False):
+        return
+    from agent import delegation_context as dc, execution
+    if (not execution.from_process_env().task_id or os.environ.get(dc.KANBAN_OWNER_PID_ENV)
+            or os.environ.get(dc.DELEGATED_CHILD_ENV_MARKER) or dc.is_delegated_child_context()
+            or execution.current().kind != "nested"):
+        sys.exit("--kanban-worker requires an unstamped HERMES_KANBAN_TASK outside a delegation")
+    os.environ[dc.KANBAN_OWNER_PID_ENV] = str(os.getpid())
+    execution.enter_process_from_env()
+
+
 def _read_tui_active_session_file(path: Optional[str]) -> Optional[str]:
     if not path:
         return None
@@ -570,14 +601,14 @@ def _sync_bundled_skills_quietly() -> None:
 
 
 def _resolve_use_tui(args) -> bool:
-    """Decide whether to launch the TUI: ``--cli`` → classic; ``--tui`` → TUI; no TTY → classic;
+    """Decide whether to launch the TUI: ``--cli`` / ``--kanban-worker`` → classic; ``--tui`` → TUI; no TTY → classic;
     ``HERMES_TUI=1`` → TUI; ``display.interface`` config; default classic.
 
     The TTY gate is load-bearing: ambient preferences must never hijack a piped
     ``hermes chat -q`` (kanban workers, cron) — the Ink no-TTY bail-out exits 0 and
     the worker dies with a protocol violation. Explicit ``--tui`` still bails out.
     """
-    if getattr(args, "cli", False):
+    if getattr(args, "cli", False) or getattr(args, "kanban_worker", False):
         return False
     if getattr(args, "tui", False) or getattr(args, "tui_native", False):
         return True
