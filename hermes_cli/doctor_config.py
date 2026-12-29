@@ -193,7 +193,7 @@ def _check_env_file(should_fix: bool, f: Finding) -> None:
             check_info("Run 'hermes setup' to create one")
             f.issues.append("Run 'hermes setup' to create .env")
     with warn_on_error("secrets.inherit_env could not be checked"):
-        from hermes_cli.env_loader import inherited_env_counts
+        from hermes_cli.env_inherit import inherited_env_counts
         if (counts := inherited_env_counts(HERMES_HOME)) is not None:
             check_info("secrets.inherit_env: {} name(s) read from the root .env; {} more matched but kept back as "
                        "platform or process names".format(*counts))

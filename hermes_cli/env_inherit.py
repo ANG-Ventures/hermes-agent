@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Callable, NamedTuple
 
@@ -200,3 +201,16 @@ def never_inherited(homes: tuple[Path, ...]) -> Callable[[str], bool]:
         return folded in names or folded.startswith(prefixes)
 
     return test
+
+
+def inherited_env_counts(home: Path) -> tuple[int, int] | None:
+    """How many root names *home* inherits, and how many more its patterns match but :func:`never_inherited` keeps
+    back. None for the root profile and for one that lists no name."""
+    from hermes_cli.env_loader import _load_secrets_config, inherited_env, load_env_file, profile_layout_root
+
+    root = profile_layout_root(home)
+    patterns = () if root == home else inherit_patterns(_load_secrets_config(home), home)
+    if not patterns:
+        return None
+    matched = [name for name in load_env_file(root / ".env") if any(fnmatchcase(name, p) for p in patterns)]
+    return len(inherited_env(home)), sum(map(never_inherited((root, home)), matched))
