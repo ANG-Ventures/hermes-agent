@@ -37,6 +37,7 @@ from .ingest_protection import (
     scan_sqlite_payload_risks,
     sensitive_pattern_status,
 )
+from .config import integrity_check_off_note
 from .dag import SummaryDAG, build_nodes_fts_spec
 from .presets import (
     explicit_operator_overrides,
@@ -612,12 +613,10 @@ def _status_text(engine) -> str:
     if config_source_warnings:
         lines.append("config_source_warnings: " + "; ".join(config_source_warnings))
     if ignored_config_yaml_lcm_keys:
-        lines.append(
-            "ignored_config_yaml_lcm_keys: "
-            + ", ".join(f"lcm.{key}" for key in ignored_config_yaml_lcm_keys)
-        )
+        lines.append("ignored_config_yaml_lcm_keys: " + ", ".join(f"lcm.{key}" for key in ignored_config_yaml_lcm_keys))
     if source_stats.get("error"):
         lines.append(f"source_lineage_error: {source_stats['error']}")
+    lines.extend(integrity_check_off_note())
     return "\n".join(lines)
 
 
