@@ -107,9 +107,43 @@ def test_linear(home, monkeypatch):
     fake.person_edit(wire._rid(a, "card", tid))
     b, tx, enr = _linear(home, "b.db", fake)
     lin.rebuild(b, enr, tx)
-    assert [c.body for card in kb.list_tasks(b) for c in kb.list_comments(b, card.id)] == ["close-on: merged"]
+    for board in (a, b):
+        assert [c.body for card in kb.list_tasks(board) for c in kb.list_comments(board, card.id)] == ["close-on: merged"]
     sql = "SELECT kind FROM close_conditions"
     assert [r[0] for r in a.execute(sql)] == ["manual"]  # create flags have no Linear source
     assert list(b.execute(sql)) == []  # Linear authors are not proven operators on either board
     a.close()
     b.close()
+
+
+def test_release_grant_is_checked_at_write_and_read(conn, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    monkeypatch.setattr(grants, "enabled", lambda: True)
+    from agent.delegation_context import delegated_child_context
+    args = dict(cards=[tid], by="apollo", parent_profiles=["apollo"], child_session_ref=kb.derive_session_ref("child"),
+                parent_model="same", child_model="same")
+    wrong = grants.mint(conn, verbs=["verdict"], **args)["grant_id"]
+    gid = grants.mint(conn, verbs=["release"], **args)["grant_id"]
+    with delegated_child_context("sibling"):
+        assert _cli("records", "close", "waive", tid, "reason", "--grant", gid) != 0
+    with delegated_child_context("child"):
+        assert _cli("records", "close", "waive", tid, "reason", "--grant", wrong) != 0
+        assert _cli("records", "close", "waive", tid, "reason", "--grant", gid) == 0
+    assert close_condition(tid).state == "waived"
+    grants.revoke(conn, gid)
+    with pytest.raises(records.RecordsUnreadable):
+        close_condition(tid)
+
+
+def test_only_proven_closer(conn, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+
+    tid = kb.create_task(conn, title="live", close_when="evidence: observed")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("review-card-closer", "machine"))
+    monkeypatch.setattr(ident, "cron_comment_receipt", lambda: ("other", "run"))
+    assert _cli("records", "close", "met", tid, "checked") != 0
+    monkeypatch.setattr(ident, "cron_comment_receipt", lambda: ("1cd274c546db", "run"))
+    assert _cli("records", "close", "met", tid, "checked") == 0
+    assert close_condition(tid).proof == "machine"

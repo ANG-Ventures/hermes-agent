@@ -732,6 +732,9 @@ _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
 
 def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
     action = getattr(args, "kanban_action", None)
+    if (action == "records" and getattr(args, "records_verb", None) == "close"
+            and args.close_action in ("met", "waive") and args.grant):
+        return False  # checked under the write lock by kanban_records_close
     if action == "boards":
         if (getattr(args, "boards_action", None) or "list") not in _DELEGATED_CHILD_DENIED_BOARD_ACTIONS:
             return False

@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
 import logging
 import re
+import sqlite3
 import time
+from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
 from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
@@ -48,9 +49,11 @@ def close_condition(task_id: str) -> CloseCondition | None:
         with rec._reading(task_id):
             path = dict(rec._layout())[row.board]
             with closing(kb.connect_readonly(path)) as conn:
+                conn.row_factory = sqlite3.Row
                 signer = grants.parse_granted_author(row.settled_by)
                 if signer:
-                    live = grants.enabled() and grants._grant_live(grants.get(conn, signer[1], task_id), signer[0], int(time.time()))
+                    grant = grants.get(conn, signer[1], task_id)
+                    live = grants.enabled() and grants._grant_live(grant, signer[0], int(time.time()))
                 else:
                     live = any(c["id"] == row.comment_id for c in grants.operator_rows_with_live_grants(conn, task_id))
                 if not live:
@@ -148,7 +151,10 @@ def setup_parser(sub):
         p.add_argument("task_id", metavar="CARD")
         p.add_argument("value", metavar="CONDITION" if verb == "set" else "EVIDENCE_OR_REASON",
                        help=_CHOICES if verb == "set" else "Observation or reason for waiver")
-        p.add_argument("--grant", help="Live signing grant with release authority")
+        if verb != "set":
+            p.add_argument("--grant", help="Live signing grant with release authority")
+        else:
+            p.set_defaults(grant=None)
         p.set_defaults(records_switch="close", records_off_rc=1, records_run=_command)
 
 
@@ -163,7 +169,7 @@ def _authority(conn, args):
         grants.validate_comment(conn, args.grant, args.task_id, by, "close-on: merged", caller_session_ref=None)
         return grants.granted_author(by, args.grant), "grant"
     who, proof = rec.caller_proof()
-    if proof != "operator" and (receipt := cron_comment_receipt()) and receipt[0] in _CLOSERS:
+    if proof not in ("operator", "worker_run") and (receipt := cron_comment_receipt()) and receipt[0] in _CLOSERS:
         return receipt[0], "machine"
     if proof == "operator":
         return who, proof
@@ -176,7 +182,11 @@ def _command(args: argparse.Namespace) -> int:
     tid, verb, value = args.task_id, args.close_action, args.value.strip()
     if not value:
         raise ValueError("give a condition, observation or reason")
-    with kb.connect_closing() as conn, kb.write_txn(conn):
+    if args.grant and (not kb._is_delegated_child() or verb not in ("met", "waive")):
+        raise ValueError("only the delegate child can settle under its grant")
+    with (kb.connect_closing() as conn,
+          kb.delegated_child_write(conn) if args.grant else nullcontext(),
+          kb.write_txn(conn)):
         kb._require_task(conn, tid)
         who, proof = _authority(conn, args)
         if not proof:
