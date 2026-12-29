@@ -6852,7 +6852,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                 view = ClarifyChoiceView(
                     choices=clean_choices, clarify_id=clarify_id,
                     allowed_user_ids=self._allowed_user_ids,
-                    allowed_role_ids=self._allowed_role_ids,
+                    allowed_role_ids=self._allowed_role_ids, asks_dir=self._asks_dir,
                 )
             else:
                 hint = t("platform.discord.prompt.clarify_hint_text")
@@ -7965,10 +7965,12 @@ def _define_discord_view_classes() -> None:
         gateway clarify entry immediately; ``Other`` flips to text-capture (next message answers).
         Single-use: after the first valid click all buttons disable."""
 
-        def __init__(self, choices: list[str], clarify_id: str, allowed_user_ids: set, allowed_role_ids: Optional[set] = None):
+        def __init__(self, choices: list[str], clarify_id: str, allowed_user_ids: set, allowed_role_ids: Optional[set] = None,
+                     asks_dir: Optional[_Path] = None):
             super().__init__(allowed_user_ids, allowed_role_ids, timeout=_read_discord_prompt_timeout())
             self.choices = list(choices)[:24]
             self.clarify_id = clarify_id
+            self.asks_dir = asks_dir  # where the adapter keeps its questions; who tapped is saved beside them
             for index, choice in enumerate(self.choices):
                 button = discord.ui.Button(
                     label=self._button_label(index, choice), style=discord.ButtonStyle.primary,
@@ -8050,6 +8052,11 @@ def _define_discord_view_classes() -> None:
                 resolved_text = None
             if resolved_text is None:
                 resolved_text = choice
+            elif entry and self.asks_dir:  # before the waiting agent gets the answer
+                await ask_buttons.record_tap(
+                    self.asks_dir, interaction, ref=self.clarify_id, ask_id=self.clarify_id, number=1,
+                    question=entry.question, choice=resolved_text, choice_index=index, session_key=entry.session_key)
+            resolved = False
             try:
                 from approval.clarify_gateway import resolve_gateway_clarify
                 resolved = resolve_gateway_clarify(self.clarify_id, resolved_text)
@@ -8060,6 +8067,8 @@ def _define_discord_view_classes() -> None:
                 logger.debug("Discord clarify choice text (id=%s): %.100r", self.clarify_id, resolved_text)
             except Exception as exc:
                 logger.error("Discord clarify resolve_gateway_clarify failed (id=%s): %s", self.clarify_id, exc)
+            if not resolved and self.asks_dir:
+                await ask_buttons.void_tap(self.asks_dir, self.clarify_id)
 
         async def _on_other(self, interaction: discord.Interaction) -> None:
             """Flip the clarify entry into text-capture mode."""

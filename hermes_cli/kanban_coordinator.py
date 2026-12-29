@@ -1111,16 +1111,17 @@ def run_slash_created(rest: str, *, session_id: Optional[str] = None, chat_admin
         text, made = slash_created_here(rest, session_id=session_id, chat_admin=chat_admin,
                                         chat_admin_key=chat_admin_key)
         return text, made
+    # First: what is refused for the board's sake is refused in a terminal too, so no terminal command is named.
+    from hermes_cli.kanban_read import READ_ACTIONS
+    refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
+    if refusal:
+        return f"kanban: {refusal}", None
     # Only the text goes: a path in it would be opened on the board's home, where it is another file or none.
     files = _named_files(kanban._slash_parser()[0].parse_args(kanban._slash_tokens(rest)))
     if files:
         return (f"kanban: {action}: {', '.join(files.values())} is a file of this computer and /kanban sends only "
                 f"its text to the board's home ({pointer.home}), so nothing was sent. In a terminal here, "
                 f"`hermes kanban {action} ...` carries the file."), None
-    from hermes_cli.kanban_read import READ_ACTIONS
-    refusal = _not_forwarded(pointer, action, reads=action in READ_ACTIONS and action != "placement-holds")
-    if refusal:
-        return f"kanban: {refusal}", None
     from hermes_cli.kanban_slash_surface import WEB_CHAT, slash_surface
     surface = slash_surface()               # read where the chat is: the home's own process has no surface
     if chat_admin is None and surface == WEB_CHAT:

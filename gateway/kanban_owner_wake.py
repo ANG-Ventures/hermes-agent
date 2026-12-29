@@ -1738,7 +1738,7 @@ async def _posted_as_lines(runner, state, key, card, current, now):
     or the switch is off: then they take the owner path. A line whose send failed stays in ``card``."""
     if not key.endswith(_oph.LINE_KEY) or current.get("home_conversation_id") or not _oph.routes(card["home_sid"]):
         return False
-    owed = await _oph.post_lines(runner, card, current)
+    owed = await _oph.post_lines(runner, card, current, now)
     for i in card["items"]:
         if i["trigger"] == TRIGGER_HOME_MOVED and i not in owed:
             state.moves_woken[f"{card['board']}|{i['event_id']}"] = now

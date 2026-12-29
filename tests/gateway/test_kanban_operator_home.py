@@ -2,9 +2,16 @@
 subscribed chat, and a handback is a turn there, also while it is parked on the review-hold lane."""
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
+
 import pytest
 
 from gateway import kanban_operator_home as oph
+from gateway import kanban_owner_wake as ow
+from gateway.config import GatewayConfig
+from gateway.platforms.base import SendResult
 from tests.gateway.test_kanban_hold_wake import BUSY, _operator_card, gate  # noqa: F401
 from tests.gateway.test_kanban_owner_wake import (
     CHAT, FOREIGN, OTHER_CHAT, SENDER, _cfg, _comment, _home_moved, _parked, _tick, env,  # noqa: F401
@@ -110,3 +117,67 @@ def test_the_switch_file_is_read_per_event(env, gate):  # health: allow F811 -- 
     _comment(env, tid, "after the switch came back")
     _tick(env)
     assert ["after the switch came back" in s["text"] for s in _lines(env)] == [True]
+
+
+def test_the_gateway_of_another_profile_leaves_the_card_to_the_one_it_names(env, gate):  # health: allow F811 -- a pytest fixture
+    """t_1ca9d727: ``hermes -p aegis gateway`` took "default" for its own bot, and 403'd on Apollo's channels."""
+    env["runner"]._active_profile_name = lambda: "aegis"
+    tid = _parked_card(env)
+    _comment(env, tid, "ruling")
+    assert _tick(env) == [] and _lines(env) == []
+    _hand_back(tid)
+    assert _tick(env) == [] and _lines(env) == []
+
+
+def test_the_multiplexing_default_gateway_posts_the_line(env, gate):  # health: allow F811 -- a pytest fixture
+    env["runner"].config = GatewayConfig(multiplex_profiles=True)
+    tid = _parked_card(env)
+    _comment(env, tid, "ruling")
+    _tick(env)
+    [line] = _lines(env)
+    assert tid in line["text"] and line["chat_id"] == CHAT
+
+
+def _refusing(env, monkeypatch, answer):  # health: allow F811 -- a pytest fixture
+    tried = []
+
+    async def send(*a, **k):
+        tried.append(a)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(env["adapter"], "send", send)
+    return tried
+
+
+@pytest.mark.parametrize("answer", [
+    SendResult(success=False, error="403 Forbidden (error code: 50001): Missing Access"),
+    SendResult(success=False, error="404 Not Found (error code: 10003): Unknown Channel", error_kind="not_found"),
+    RuntimeError("403 Forbidden (error code: 50001): Missing Access"),
+])
+def test_a_chat_that_refuses_the_bot_is_tried_once(env, gate, monkeypatch, caplog, answer):  # health: allow F811 -- a pytest fixture
+    tid = _parked_card(env)
+    tried = _refusing(env, monkeypatch, answer)
+    _comment(env, tid, "ruling")
+    _comment(env, tid, "second ruling")
+    with caplog.at_level(logging.WARNING, logger=oph.logger.name):
+        for _ in range(3):
+            _tick(env)
+    [warning] = [r.getMessage() for r in caplog.records if r.name == oph.logger.name]
+    assert tid in warning and CHAT in warning and "error code: " in warning and "2 event(s)" in warning
+    assert len(tried) == 1 and env["runner"]._kanban_owner_wake_state.pending == {}
+
+
+def test_a_send_that_keeps_failing_is_tried_a_few_times_an_hour(env, gate, monkeypatch):  # health: allow F811 -- a pytest fixture
+    tid = _parked_card(env)
+    tried = _refusing(env, monkeypatch, SendResult(success=False, error="503 Service Unavailable"))
+    _comment(env, tid, "ruling")
+    start = time.time()
+
+    async def an_hour():
+        for at in range(0, 3600, 5):   # the notifier's interval
+            await ow.tick(env["runner"], now=start + at, use_default_pr_health=False)
+
+    asyncio.run(an_hour())
+    assert 3 <= len(tried) <= 15

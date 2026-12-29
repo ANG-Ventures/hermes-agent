@@ -11,7 +11,9 @@ dispatcher like Telegram — the auth + resolution path is the same:
   · already-resolved or unauthorized → ephemeral "this prompt..." reply
 """
 
+import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -72,10 +74,11 @@ def _make_interaction(*, user_id="42", display_name="Tester", roles=None,
         embed = MagicMock()
         embed.color = None
         embed.set_footer = MagicMock()
-        message = SimpleNamespace(embeds=[embed])
+        message = SimpleNamespace(id=123456, embeds=[embed])
     else:
         message = None
-    return SimpleNamespace(user=user, response=response, message=message)
+    return SimpleNamespace(user=user, response=response, message=message, id=777, channel_id=9001,
+                           created_at=datetime(2026, 12, 29, tzinfo=timezone.utc))
 
 
 # ===========================================================================
@@ -162,6 +165,40 @@ class TestClarifyChoiceResolve:
             entry = cm._entries.get("cidC")
         assert entry is not None
         assert not entry.event.is_set()
+
+
+    @pytest.mark.asyncio
+    async def test_who_tapped_is_saved_before_the_waiting_agent_gets_the_answer(self, monkeypatch):
+        """Through the card ``send_clarify`` posts. An answer nobody waits for any more leaves no record."""
+        from approval import clarify_gateway as cm
+
+        adapter = _make_adapter(allowed_users={"42"})
+        channel = MagicMock(send=AsyncMock(return_value=MagicMock(id=123456)))
+        adapter._client.get_channel = MagicMock(return_value=channel)
+        answers = adapter._asks_dir.parent / "ask-answers"
+        seen = []
+        resolve = cm.resolve_gateway_clarify
+
+        async def tap(clarify_id, outcome):
+            def spy(*args):
+                seen.append(json.loads((answers / f"{clarify_id}.json").read_text()))
+                return outcome(*args)
+
+            monkeypatch.setattr(cm, "resolve_gateway_clarify", spy)
+            entry = cm.register(clarify_id, "sk-T", "Restart?", ["Yes", "No"])
+            await adapter.send_clarify(chat_id="9001", question="Restart?", choices=["Yes", "No"],
+                                       clarify_id=clarify_id, session_key="sk-T")
+            await channel.send.await_args.kwargs["view"]._resolve_choice(_make_interaction(user_id="42"), 1, "No")
+            return entry
+
+        entry = await tap("cidT", resolve)
+        assert entry.response == "No"
+        assert seen == [{
+            "platform": "discord", "ref": "cidT", "ask_id": "cidT", "question_number": 1, "question": "Restart?",
+            "choice": "No", "choice_index": 1, "tapped_by": "42", "tapped_at": 1798502400.0, "interaction_id": "777",
+            "channel_id": "9001", "message_id": "123456", "session_key": "sk-T"}]
+        await tap("cidU", lambda *_args: False)  # timed out as he tapped
+        assert len(seen) == 2 and [path.stem for path in answers.glob("*.json")] == ["cidT"]
 
 
 # ===========================================================================
