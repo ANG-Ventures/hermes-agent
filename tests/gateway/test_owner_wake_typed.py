@@ -84,3 +84,32 @@ def test_comment_by_id_not_display_label_or_latest_row(board, caplog):
     assert 'record_mismatch name=actors' in caplog.text
     conn.execute('ALTER TABLE task_comments RENAME COLUMN actor_kind TO old_kind')
     assert scan('on') == before
+
+
+def test_unverified_operator_claim_preserves_machine_filter(board):
+    conn, task, event, scan = board
+    event('commented', status='blocked', author='unverified:default', comment_id=conn.execute(
+        "INSERT INTO task_comments(task_id,author,body,created_at,actor_kind,actor_proof) "
+        "VALUES (?, 'unverified:default', 'update', ?, 'operator_agent', 'none')", (task, int(time.time())),
+    ).lastrowid)
+    assert scan('on') == []
+
+
+def test_initial_hold_does_not_name_a_precondition(board):
+    conn, task, event, scan = board
+    eid = event('blocked', source='initial_status', reason='created with initial_status=blocked')
+    waits.open_wait(conn, task, scope='park', kind='start_hold', event_id=eid)
+    assert scan('on') == []
+
+
+@pytest.mark.parametrize('decision', [True, False])
+def test_deferred_block_with_optional_decision(board, decision, caplog):
+    conn, task, _, scan = board
+    assert scan('on') == []
+    reason = 'unblock_when: ruling:pick-host' if decision else 'until tomorrow'
+    assert kb.block_task(conn, task, kind='deferred', until=int(time.time()) + 3600, reason=reason)
+    eid = conn.execute("SELECT id FROM task_events WHERE kind='scheduled' AND task_id=?", (task,)).fetchone()[0]
+    assert {w.kind for w in waits.open_waits(conn, task, scope='park')} == ({'time', 'ruling'} if decision else {'time'})
+    assert scan('off') == scan('shadow') == []
+    assert scan('on') == ([(eid, wake.TRIGGER_NEEDS_INPUT)] if decision else [])
+    assert ('record_mismatch name=waits' in caplog.text) == decision
