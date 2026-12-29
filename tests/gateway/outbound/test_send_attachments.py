@@ -142,8 +142,21 @@ def test_a_line_tag_never_sends_a_shorter_file_for_a_missing_name(folder, monkey
     assert "Nothing was sent" in result["error"] and "not found" in result["error"]
 
 
+@pytest.mark.parametrize("exists", [False, True])
+@pytest.mark.parametrize("tag", ["MEDIA: ", "Your report\n  MEDIA:{folder}/"])
+def test_a_line_tag_no_quote_can_go_around_is_refused(folder, monkeypatch, exists, tag):
+    name = "report.pdf \"Bob's draft\" `v2`"
+    for file in ("report.pdf", *([name] if exists else [])):
+        (folder / file).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", tag.format(folder=folder) + name, require_media=True)
+    send.assert_not_awaited()
+    assert f"Nothing was sent: cannot attach {folder}/{name} (" in result["error"]
+
+
 @pytest.mark.parametrize("message, sent, text", [
     ('MEDIA: "chart.png" for you', ["chart.png"], "for you"), ("MEDIA: my notes.pdf.", ["my notes.pdf"], ""),
+    ("MEDIA: my notes.pdf。", ["my notes.pdf"], "。"),
     ("MEDIA:chart.png MEDIA: my notes.pdf", ["chart.png", "my notes.pdf"], ""),
     ("see MEDIA: Makefile for report.pdf", ["Makefile"], "see  for report.pdf"),
 ])
