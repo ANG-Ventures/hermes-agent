@@ -260,12 +260,11 @@ def card_turn(conn: sqlite3.Connection, task_id: str) -> Optional[Wait]:
 
 
 def _review_prs(conn, args):
-    # Only open PRs are indexed by card. Read merged history once per repair pass.
     first = {}
     for tid, repo, number, ended in conn.execute(
             "SELECT task_id,repo,number,ended_at FROM card_prs WHERE role='implements' "
             "AND (ended_at IS NULL OR end_reason='merged') "
-            "AND (?1 IS NULL OR task_id IN (SELECT value FROM json_each(?1))) "
+            "AND task_id IN (SELECT value FROM json_each(?)) "
             "ORDER BY ended_at IS NOT NULL,id", args):
         first.setdefault(tid, (repo, number, ended))
     return first

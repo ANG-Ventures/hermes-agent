@@ -61,6 +61,24 @@ def test_approval_sendback_and_new_episode(c, home, mode):
     assert waits.card_turn(c, tid) is None
 
 
+def test_review_lookup_skips_unrelated_merged_history(c):
+    tid = review(c, pr_url=[f"https://github.com/ANG-Ventures/hermes-home/pull/{n}" for n in (21, 22)])
+    c.execute(
+        "INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
+        "SELECT 'other','o/r',value,'implements','verb',1,2,'merged' FROM json_each(?)",
+        (json.dumps(list(range(1, 10001))),),
+    )
+    # Count VM work, not elapsed time: a scan costs over 1,000 callbacks.
+    callbacks = []
+    c.set_progress_handler(lambda: callbacks.append(1) or 0, 100)
+    try:
+        prs = waits._review_prs(c, (json.dumps([tid]),))
+    finally:
+        c.set_progress_handler(None, 0)
+    assert prs == {tid: ("ang-ventures/hermes-home", 21, None)}
+    assert len(callbacks) < 20
+
+
 def test_hold_assignment_and_review_claim_return(c, monkeypatch):
     monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "_review-hold")
     tid = review(c, "_review-hold")
