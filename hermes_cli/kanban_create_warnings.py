@@ -3,8 +3,8 @@
 ``scope_warning``: prose paths silently became the handback scope (``kanban_db.inferred_scope_warning``).
 ``skill_warning``: the assignee runs without the skills index (``agent.prompt_trim``, agent/prompt_trim.py), so the card
 is where its worker learns which skill it needs, and this one names none.
-``operator_read_warning``: the body says ``operator-read: required`` with no reason, which holds only a PR that changes a
-kept path; with a reason, the line says that every PR of the card is held (t_768e456e).
+``operator_read_warning``: the body says ``operator-read: required``, which holds only a PR that changes a kept path, with
+or without a reason (t_04971c38).
 ``output_warning``: a scratch card asks for files and names no place to keep them (t_0aab7067).
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ from agent.prompt_trim import profile_prompt_trim
 from agent.skill_utils import iter_skill_index_files
 from tools.delegation_output_check import missing_output_location
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_operator_read import NAMED_RE, REQUIRED_RE
+from hermes_cli.kanban_operator_read import REQUIRED_RE
 from hermes_cli.kanban_skill_resolve import profile_skill_dirs
 from hermes_cli.profiles import get_profile_dir, profile_exists
 
@@ -27,13 +27,10 @@ _SKILLS_LINE_RE = re.compile(r"(?im)^[ \t>*-]*skills?\**:[ \t*]*[^\s*]")
 _BACKTICKED_RE = re.compile(r"`([\w./-]+)`")
 # Every worker loads it already, so naming it says nothing about the task.
 _ALWAYS_LOADED = "kanban-worker"
-# hermes-home rules t_83e7abaf (a bare line leaves the PR to its changed paths) and t_79b50dbb (a reason holds it).
-OPERATOR_READ_WARNING = ("`operator-read: required` without a reason holds only a PR that changes a kept-class path "
-                         "(hermes-home config/kept-classes.json); any other PR lands without your read. To hold it "
-                         "whatever it changes, give the reason: `operator-read: required -- <why>`")
-# hermes-home#20858 (t_dba874db): the derived-approve tick holds the PR the first time it sees it open and not draft.
-OPERATOR_READ_HELD = ("`operator-read: required` with a reason: every PR of this card is held at first sight, whatever it "
-                      "changes, until an operator approves it")
+# hermes-home rules t_83e7abaf and t_04971c38: the PR's changed paths decide, not the line or its reason.
+OPERATOR_READ_WARNING = ("`operator-read: required` holds only a PR that changes a kept-class path (hermes-home "
+                         "config/kept-classes.json), with or without a reason; any other PR lands without your read. To "
+                         "hold one: scripts/lib/pr_hold.py set <owner/repo> <n> --why .. --by .. --until ..")
 
 
 def _names_a_skill(body: str, skills: Iterable[str], home) -> bool:
@@ -82,8 +79,7 @@ def brief_warnings(workspace_kind: Optional[str], title: Optional[str], body: Op
 def create_warnings(task: Any) -> dict[str, str]:
     """``{key: warning}`` for ``task``, only the ones that apply."""
     body = task.body or ""
-    operator_read = OPERATOR_READ_HELD if NAMED_RE.search(body) else OPERATOR_READ_WARNING
     found = {"scope_warning": kb.inferred_scope_warning(task.body),
-             "operator_read_warning": operator_read if REQUIRED_RE.search(body) else None}
+             "operator_read_warning": OPERATOR_READ_WARNING if REQUIRED_RE.search(body) else None}
     return {**{key: text for key, text in found.items() if text},
             **brief_warnings(task.workspace_kind, task.title, task.body, task.assignee, task.skills)}
