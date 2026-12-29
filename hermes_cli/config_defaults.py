@@ -2299,6 +2299,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "board_refs": "off",
         "card_homes": "off",
         "changes": "off",
+        "close": "off",
         "conversations": "off",
         "cron_occurrences": "off",
         "decisions": "off",

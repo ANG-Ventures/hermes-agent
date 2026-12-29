@@ -525,6 +525,8 @@ def test_what_a_rebuild_has_to_name_of_a_board_with_refused_texts():
      ["pending t_02: link t_00>t_01: egress:field_unapproved:title"]),
     (3, [*QUIET, "pending t_01: link t_00>t_01: egress:field_unapproved:title"], REFUSED | BEHIND, []),   # its other end
     (3, QUIET[:3], REFUSED | BEHIND, ["no confirmed checkpoint"]),
+    (3, [*QUIET[:3], "checkpoint: unavailable: comment 9: why"], REFUSED | BEHIND,
+     ["no confirmed checkpoint: unavailable: comment 9: why"]),
     (0, QUIET, REFUSED | BEHIND, ["exit 0"]),
 ])
 def test_a_quiet_sync_may_leave_the_refused_texts_and_nothing_else(rc, out, after, fault):
@@ -621,6 +623,7 @@ def test_a_rolled_back_copy_whose_closed_card_is_out_of_scope_fails_and_is_named
     done, report = _rehearse(home, "--board", "side-board")
     (board,) = report["boards"]
     assert done.returncode == 1 and board["checkpoint"] == "pending" and board["left_behind"] == [child], done.stdout
+    assert "checkpoint=not confirmed (unavailable: local changes, pause or conflicts remain)\n" in done.stdout
     assert f"issues that no longer follow their card: 1: {child}" in done.stdout and MARK not in done.stdout + done.stderr
     assert not board["checks"]["readback exact"]
 
@@ -721,6 +724,18 @@ def test_a_confirmed_comment_of_a_card_that_was_sent_and_never_confirmed(home, m
     earlier = board["earlier"]
     assert (earlier["cards"], earlier["comments"], earlier["not_made"]) == (2, comments, []) and comments == 3, done.stdout
     assert done.returncode == 0 and all(board["checks"].values()), done.stdout + done.stderr
+
+
+def test_a_rolled_back_copy_that_lacks_a_sent_comment_fails_at_once(home, monkeypatch):
+    """t_48f28107: 14 syncs ran before, none confirmed, and the reason was in none of the lines."""
+    _rolled_back(home, monkeypatch, lambda parent, child: parent)
+    with contextlib.closing(kb.connect(board="side-board")) as conn, kb.write_txn(conn):
+        gone, = conn.execute("SELECT MAX(id) FROM task_comments").fetchone()
+        conn.execute("DELETE FROM task_comments WHERE id = ?", (gone,))
+    done, report = _rehearse(home, "--board", "side-board")
+    (board,) = report["boards"]
+    assert done.returncode == 1 and board["syncs"] == [], done.stdout + done.stderr
+    assert f"STOPPED: 1 record(s) of the earlier enrolment could not be made: comment {gone}\n" in done.stdout
 
 
 def test_refuses_an_enrolled_copy_and_a_linked_file(home):
