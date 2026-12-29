@@ -2538,10 +2538,10 @@ def _board_delivered(board: Optional[str], task_id: str, delegation_id: str) -> 
 def _mark_delivered(board: Optional[str], task_id: str, delegation_id: str, part: str) -> None:
     """The delivered marker; written from a send receipt and nowhere else."""
     from hermes_cli import kanban_db as kb
-
     conn = kb.connect(board=board)
     try:
-        with kb.mutation_actor(session_ids=[], profile="default", surface="gateway"), kb.write_txn(conn):
+        with (kb.mutation_actor(session_ids=[], profile="default", surface="gateway"),
+              kb.write_txn(conn, journals=True)):
             kb._append_event(conn, task_id, DELIVERED_KIND,  # noqa: SLF001 -- the one event writer
                              {"delegation_id": delegation_id, "part": part, "via": VIA})
     finally:

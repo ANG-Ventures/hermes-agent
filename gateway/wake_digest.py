@@ -75,3 +75,15 @@ def line_text(event: Any) -> str:
     """The text of *event*'s card line in a digest."""
     meta = getattr(event, "metadata", None) or {}
     return meta.get(DIGEST_LINE_KEY) or _clip(_first_line(event.text), _LINE_MAX)
+
+
+def merge_card_line(cards: dict, card: str, line: dict) -> None:
+    """Fold another digest's *line* for *card* into *cards*. ``full`` is a child's read, the only full copy: the
+    merge never drops or replaces one (Prism 4fbb1ac36284)."""
+    mine = cards.setdefault(card, {"text": line["text"], "kinds": []})
+    mine["kinds"].extend(line["kinds"])
+    full = line.get("full")
+    if full and not mine.get("full"):
+        mine.update(text=line["text"], full=full)
+    elif full and full != mine["full"]:
+        mine["full"] += f"\n\n{full}"

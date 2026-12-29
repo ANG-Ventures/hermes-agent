@@ -83,7 +83,7 @@ from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
-from hermes_cli.kanban_identity import ask_once, audit_author, harness_made, harness_of
+from hermes_cli.kanban_identity import ask_once, audit_author, comments_inside as _comments_inside, harness_made, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
 from hermes_cli.kanban_comment_archive import bring_back, bring_back_parents
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
@@ -5535,7 +5535,8 @@ def _home_session_guarded(action: str, task_param: str = "task_id"):
             token = _MUTATION_ACTOR.set(None)
             pending_token = _PENDING_HOME_CHECK.set(pending)
             try:
-                result = fn(conn, *args, **kwargs)
+                with _comments_inside(override):    # an accepted override's comment is in the mutator's transaction
+                    result = fn(conn, *args, **kwargs)
             finally:
                 _PENDING_HOME_CHECK.reset(pending_token)
                 _MUTATION_ACTOR.reset(token)
@@ -7012,7 +7013,7 @@ def create_task(
             # ``allow_nested=True``: graph builders (kanban_swarm.create_swarm)
             # compose create_task calls under one outer commit so the
             # dispatcher can never observe a partially constructed graph.
-            with write_txn(conn, allow_nested=True):
+            with write_txn(conn, allow_nested=True, journals=True):
                 if _fixed_id is not None and (occupant := _fixed_id_occupant(conn, task_id)):
                     raise FixedTaskIdOccupiedError(task_id, occupant)
                 # C5 #44 (PR #987): a parent re-homed between the birth
@@ -8024,6 +8025,7 @@ def set_no_worker(
 
 
 @_home_session_guarded("assign")
+@ask_once()
 def assign_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8154,6 +8156,7 @@ def assign_task(
     return True
 
 
+@ask_once()
 def set_model_override(
     conn: sqlite3.Connection,
     task_id: str,
@@ -8658,6 +8661,7 @@ def _batch_write_mismatch(conn: sqlite3.Connection, write: BatchRouteWrite) -> O
     return None
 
 
+@ask_once()
 def apply_batch_route_writes(
     conn: sqlite3.Connection,
     writes: Sequence[BatchRouteWrite],
@@ -9102,7 +9106,7 @@ def _validate_comment_provenance(
 
 
 def _validate_comment_args(
-    author: str, body: str, *, kernel_approve: bool = False, conn=None, task_id: Optional[str] = None,
+    author: str, body: str, *, kernel_approve: bool = False, conn=None, task_id: Optional[str] = None, answers_on=None,
 ) -> None:
     """:func:`add_comment`'s author/body refusals (read-only with ``conn``), so a
     batch can judge every comment it will insert before its first write
@@ -9113,10 +9117,10 @@ def _validate_comment_args(
         raise ValueError("comment body is required")
     if not author or not author.strip():
         raise ValueError("comment author is required")
-    # The one place every comment writer shares, so the body is exact (t_ebc8eb87).
+    # The one place every comment writer shares, so the body is exact (t_ebc8eb87). answers_on: the plain comment's card.
     from hermes_cli.kanban_close_on_guard import check_approve_stamp, check_comment
 
-    check_comment(author, body)
+    check_comment(author, body, conn, answers_on)
     if not kernel_approve:
         check_approve_stamp(author, body)
     _check_flagship_override_body(author, body)
@@ -9185,7 +9189,7 @@ def add_comment(
     card, author, verb and session inside the insert's transaction; else
     :class:`~hermes_cli.kanban_sign_grants.GrantRefused` and nothing is written.
     """
-    _validate_comment_args(author, body, kernel_approve=_kernel_approve, conn=conn)
+    _validate_comment_args(author, body, kernel_approve=_kernel_approve, conn=conn, answers_on=task_id)
     if claimed_author is not None:
         if not isinstance(claimed_author, str) or not claimed_author.strip():
             raise ValueError("claimed_author must be a non-empty string")
@@ -9214,9 +9218,8 @@ def add_comment(
                 claimed_author, if_latest_release,
             )
     if os.environ.get("HERMES_CRON_JOB_ID"):
-        # A scheduled script's first comment can race the scheduler recording its child
-        # (Prism dc3374f870f1): wait for that, bounded, before taking the write lock. Grants
-        # nothing; the proof still runs inside the transaction.
+        # A scheduled script's first comment can race the scheduler recording its child (Prism dc3374f870f1): wait
+        # for that, bounded, before taking the write lock. Grants nothing; the proof runs inside the transaction.
         from hermes_cli.kanban_identity import await_cron_comment_receipt
 
         await_cron_comment_receipt()
@@ -9298,7 +9301,7 @@ def _add_comment_txn(
     # compose comment writes under one outer commit.
     signer = author.strip()
     said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
-    with write_txn(conn, allow_nested=True):
+    with write_txn(conn, allow_nested=True, journals=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
             # (Prism 4b338b50d765).
@@ -9699,11 +9702,10 @@ _NO_JOURNAL_BOARD = object()
 def _journal_board_slug(conn: Optional[sqlite3.Connection] = None):
     """Board slug for a journal record of a write on ``conn``.
 
-    With a connection: :func:`board_for_conn`, the one resolver revoke uses too, so every record
-    of one board lands in ONE journal, a pinned off-layout board included (Prism 826db72bcf2d).
-    A connection no board owns (snapshot, forensics copy) returns :data:`_NO_JOURNAL_BOARD` and
-    the caller journals nothing (Prism 77b7e56c0d2c). Without one: the ambient board. Never
-    raises; an error degrades to ``None`` (the ``default`` journal).
+    With a connection: :func:`board_for_conn`, the one resolver revoke uses too, so every record of one board lands
+    in ONE journal, a pinned off-layout board included (Prism 826db72bcf2d). A connection no board owns (snapshot,
+    forensics copy) returns :data:`_NO_JOURNAL_BOARD` and the caller journals nothing (Prism 77b7e56c0d2c). Without
+    one: the ambient board. Never raises; an error degrades to ``None`` (the ``default`` journal).
     """
     try:
         if conn is not None:
@@ -9717,11 +9719,9 @@ def _journal_board_slug(conn: Optional[sqlite3.Connection] = None):
 def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> None:
     """Best-effort journal append under ``conn``'s board; skipped for an unowned connection."""
     try:
-        board = _journal_board_slug(conn)
-        if board is _NO_JOURNAL_BOARD:
-            return
         from hermes_cli import kanban_lock_time as klt
-
+        if (board := klt.journal_board(conn)) is _NO_JOURNAL_BOARD:
+            return
         _krec.journal(conn, lambda: klt.append_journal_line(conn, board, task_id, kind, payload, **kw))
     except Exception:  # pragma: no cover - the journal is a net, never a gate
         pass
@@ -10975,7 +10975,7 @@ def claim_task(
     now = int(time.time())
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
-    with write_txn(conn):
+    with write_txn(conn, journals=True):
         if linear_out is not None and (refusal := linear_out.claim_refusal(conn, task_id)):
             _append_event(conn, task_id, "claim_rejected", linear_out.rejection(refusal))
             return None
@@ -17460,7 +17460,7 @@ def unblock_task(
     state) holds for the rest of this function's lifetime.
     """
     now = int(time.time())
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _comments_inside(comment), _krec.journal_at_commit(conn), write_txn(conn):
         if expect_card_text is not None:
             row = conn.execute("SELECT title, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if row is None or tuple(row) != expect_card_text:
@@ -18076,7 +18076,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
     # it was never signalled, and its workspace was reaped. Inside the txn a
     # later stamp is fenced by _set_worker_pid's run check (the run is ended
     # below) and the spawner terminates that orphan.
-    with _krec.journal_at_commit(conn), write_txn(conn):
+    with _krec.journal_at_commit(conn), write_txn(conn, journals=True):
         if reparent:
             _reparent_children(conn, task_id, reparent)
         elif not release_children:
@@ -22931,7 +22931,7 @@ def _record_dispatch_collision_warning(
             for other_id, paths in collisions
         ]
     }
-    with write_txn(conn):
+    with write_txn(conn, journals=True):
         if _dispatch_event_payload_seen(
             conn, task_id, "dispatch_collision_warning", payload
         ):

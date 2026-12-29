@@ -1460,13 +1460,13 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if not isinstance(live_status, str) or type(live_priority) is not int or live_priority not in _PRIORITY_IN:
                 raise TransportRefused("native_workflow_unreadable")
             self._put_meta(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {},
-                                         "native": iid, "native_kept": {"status": live_status, "priority": live_priority},
+                                         "native": iid, "native_kept": self._first_values(rev, live_status, live_priority),
                                          "card": {"id": st["id"], "title": title, "body": body,
                                                   "status": st["status"], "priority": st["priority"]}})
             return
         self.setup()
         state_id = self._states.get(str(st["status"]).capitalize())
-        kept = previous.get("native_kept", {}) if native and previous else {}
+        kept = self._retained(previous, rev.key) if native and previous else {}
         if state_id is None and "status" not in kept:
             raise TransportRefused(f"workflow_state_missing:{st['status']}")
         fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
@@ -1773,7 +1773,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 status = card.get("status")
             if type(kept.get("priority")) is int:
                 initial = kept["priority"]
-                facts["initial_priority"] = str(initial)
+                facts.update({"initial_priority": str(initial)} if "priority" in self._retained(meta, key) else {})
                 if lin != initial and lin == out_priority(card.get("priority")):
                     facts["record_stale"] = True   # the old initial-bucket exception must be retired
         live_title = issue.get("title") if self.large else self._live_title(issue, card, native)
@@ -2151,7 +2151,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         lin = n.get("priority")
         # B3: a bucket off the confirmed one is a person's even when this app wrote the issue last (a send that left
         # Linear's priority alone), unless it is the local value's bucket (the exact local value stands)
-        kept = meta.get("native_kept") if native else None
+        kept = self._retained(meta, task) if native else None
         initial_priority = kept.get("priority") if isinstance(kept, dict) else None
         confirmed = (str(initial_priority) if type(initial_priority) is int else
                      lo.confirmed_guard(self.conn, task, "priority"))

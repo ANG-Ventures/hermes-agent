@@ -26,8 +26,9 @@ def b(tmp_path, monkeypatch, all_assignees_spawnable):
     return Board(tmp_path, monkeypatch)
 
 
-def _native_card(tmp_path, monkeypatch, on=True):
-    """A confirmed card of an issue a person created."""
+def _native_card(tmp_path, monkeypatch, on=True, first=None):
+    """A confirmed card of an issue a person created. ``first`` breaks its first send, which only binds it, returns what
+    ends that, and leaves the card at that."""
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     _native_board(tmp_path, monkeypatch, creators=[PERSON])
@@ -35,11 +36,16 @@ def _native_card(tmp_path, monkeypatch, on=True):
     cfg = kb.kanban_home() / "config.yaml"
     cfg.write_text(cfg.read_text() + REAL_TEXT + "        send: deferred\n" + (KEY if on else ""))
     _native(fake, title=OLD, description="alpha note")
-    assert cli("linear-sync")["exit"] == 0
-    with contextlib.closing(kb.connect()) as conn:
-        card = _candidate(conn)
     b = Board.__new__(Board)
-    b.fake, b.card, b.iid, b.start, b.real, b.monkeypatch = fake, card, NATIVE, 0, False, monkeypatch
+    b.fake, b.iid, b.start, b.real, b.monkeypatch = fake, NATIVE, 0, False, monkeypatch
+    up = first(b) if first else None
+    assert b.sync()["exit"] == (3 if first else 0)
+    with contextlib.closing(kb.connect()) as conn:
+        b.card = card = _candidate(conn)
+    if up:
+        up()
+        assert b.state == lo.PENDING
+        return b
     b.run("assign", card, "lane-a")
     b.run("triage-resolve", card, "--to", "todo", "--reason", "alpha bravo")
     assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED

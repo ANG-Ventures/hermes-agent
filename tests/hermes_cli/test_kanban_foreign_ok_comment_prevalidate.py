@@ -45,7 +45,7 @@ def _release_line_guard_on(monkeypatch):
     """The fleet release-line guard, on: any comment naming the token is refused."""
     from hermes_cli import kanban_close_on_guard as guard
 
-    def check(author, body):
+    def check(author, body, *_):
         if "close-on" in (body or ""):
             raise guard.CloseOnLineRefused("close-on token in prose")
 
