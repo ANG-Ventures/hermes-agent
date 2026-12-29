@@ -8,6 +8,16 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 
+def billing_provider_with_requested(provider: Optional[str], requested_provider: Optional[str]) -> Optional[str]:
+    """A ``providers.gemini-bridge`` config dispatches as runtime provider ``custom`` and keeps the
+    name only as ``requested_provider`` (``gemini-bridge``, or ``custom:gemini-bridge`` as model setup
+    saves it); price that route as ``gemini-bridge``. Only those exact
+    requested names on a ``custom`` dispatch, never base_url, so other custom endpoints are untouched."""
+    if (provider or "").strip().lower() == "custom" and (requested_provider or "").strip().lower() in ("gemini-bridge", "custom:gemini-bridge"):
+        return "gemini-bridge"
+    return provider
+
+
 def _named_entry(agent: Any) -> str:
     """The named custom entry the live route runs on (``dispatched_entry_key``), else "". Looked up once
     per route, so a config edit mid-session cannot rename a route already in use. Never raises: a route
@@ -15,17 +25,19 @@ def _named_entry(agent: Any) -> str:
     route = tuple(str(getattr(agent, attr, "") or "") for attr in ("provider", "requested_provider", "base_url"))
     if route[0] != "custom":
         return ""
-    known = getattr(agent, "_named_entry_route", None)
-    if isinstance(known, tuple) and known[0] == route:
-        return known[1]
+    known = getattr(agent, "_named_entry_routes", None)
+    if not isinstance(known, dict):
+        known = agent._named_entry_routes = {}
+    if route in known:
+        return known[route]
     from hermes_cli.config_backend import ConfigBackendUnavailable
     from hermes_cli.runtime_provider_custom import dispatched_entry_key
     try:
-        name = dispatched_entry_key(*route) or ""
+        name = dispatched_entry_key(*route[1:]) or ""
     except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- the outage is a SystemExit; billing never ends a turn
         logger.debug("named custom entry lookup failed; billing the route as custom", exc_info=True)
         return ""
-    agent._named_entry_route = (route, name)
+    known[route] = name
     return name
 
 

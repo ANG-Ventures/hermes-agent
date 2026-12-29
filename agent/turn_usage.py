@@ -15,13 +15,14 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any, Optional
 
+from agent.dispatch_route import billing_provider_with_requested
 from agent.duet_receipt import receipt_for_response
 from agent.image_token_cost import calibrate_from_usage
 from agent.message_metadata import take_answered_call_id
 from agent.stream_diag import api_timing_field
 from agent.usage_anchor import implausible_prompt_reading, set_usage_anchor
 from agent.usage_pricing import (
-    CanonicalUsage, CostResult, USAGE_UNKNOWN_FIELDS, billing_provider_with_requested, cache_stats_line,
+    CanonicalUsage, CostResult, USAGE_UNKNOWN_FIELDS, cache_stats_line,
     estimate_usage_cost, normalize_usage, positive_finite_usd, prompt_tokens_unknown, verbose_token_usage_log_args,
     with_served_service_tier,
 )

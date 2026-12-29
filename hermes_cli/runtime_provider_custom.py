@@ -478,21 +478,29 @@ def codex_model_provider_id(requested_provider: str) -> Optional[str]:
     return custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1] or None
 
 
-def dispatched_entry_key(provider: Any, requested_provider: Any, base_url: Any) -> Optional[str]:
+def _dialled_address(url: Any) -> str:
+    """An entry's address without its ``/v1``: the runtime drops or adds that suffix to fit the API mode."""
+    return _route_key(url).removesuffix("/v1")
+
+
+def dispatched_entry_key(requested_provider: Any, base_url: Any) -> Optional[str]:
     """The configured entry a bare ``custom`` dispatch runs on, by the name it was requested under: its
     ``providers:`` key (a legacy ``custom_providers:`` entry has only its name). None when nothing proves
     it: no name was requested, no entry has it, or the route dials another address than the entry's.
-    Never looked up by URL. None too for a key that is a built-in provider's id: usage readers take a
-    recorded ``openrouter`` for the built-in, so that entry stays ``custom``. Reads no credential."""
+    Never looked up by URL. None too for a key that is a built-in provider's id or a vendor's price name:
+    ``openrouter`` or ``openai`` would be read and priced as that vendor, so the entry stays ``custom``.
+    Reads no credential."""
+    from agent.usage_pricing import _GOOGLE_PROVIDER_NAMES, _SNAPSHOT_PROVIDER_ALIASES, _XAI_PROVIDER_NAMES
     requested = _clean(requested_provider).lower()
-    if _clean(provider).lower() != "custom" or requested in {"", "custom", "auto"}:
+    if requested in {"", "custom", "auto"}:
         return None
     rp = _rp()
     entry = rp._get_named_custom_provider(requested, config=rp._FROZEN_RUNTIME_CONFIG.get(), resolve_credentials=False)
-    if not entry or _route_key(_entry_url(entry)) != _route_key(base_url):
+    if not entry or _dialled_address(_entry_url(entry)) != _dialled_address(base_url):
         return None
     key = custom_provider_slug(str(entry.get("name") or ""), str(entry.get("provider_key") or "")).split(":", 1)[1]
-    return None if not key or key == "custom" or _shadowed_by_builtin(key) else key
+    vendors = {*_SNAPSHOT_PROVIDER_ALIASES, *_GOOGLE_PROVIDER_NAMES, *_XAI_PROVIDER_NAMES}
+    return None if not key or key == "custom" or key in vendors or _shadowed_by_builtin(key) else key
 
 
 # ── identity recovery (bare "custom" -> durable ``custom:<name>``) ─────────────────────────

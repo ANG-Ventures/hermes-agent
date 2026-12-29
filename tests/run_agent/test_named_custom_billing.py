@@ -52,15 +52,15 @@ def _configure(home, providers=None, model=None, **extra):
         "model": model or {}, **extra}), encoding="utf-8")
 
 
-def _agent(requested, **resolve):
+def _agent(requested, model=MODEL, **resolve):
     from hermes_cli.runtime_provider import resolve_runtime_provider
     from run_agent import AIAgent
 
-    rt = resolve_runtime_provider(requested=requested, target_model=MODEL, **resolve)
+    rt = resolve_runtime_provider(requested=requested, target_model=model, **resolve)
     assert rt["provider"] == "custom"  # the dispatch provider is what it was: only billing changes
     with patch("tools.schemas.get_tool_definitions", return_value=[]), patch("run_agent.OpenAI"):
         agent = AIAgent(
-            model=MODEL, quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s", platform="cli",
+            model=model, quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s", platform="cli",
             **{k: rt.get(k) for k in ("api_key", "base_url", "provider", "requested_provider", "api_mode")})
     agent.client = MagicMock()
     agent.client.chat.completions.create.side_effect = lambda *a, **k: _response()
@@ -98,7 +98,7 @@ def test_a_named_entry_without_a_price_keeps_its_name_and_an_unknown_cost(home):
     assert turn == ("my-box", None, "my-box") and calls == ["my-box"]
 
 
-@pytest.mark.parametrize("case", ["bare block on the entry's URL", "alias URL", "another address", "built-in's name"])
+@pytest.mark.parametrize("case", ["bare block on the entry's URL", "alias URL", "another address", "openrouter", "openai"])
 def test_a_route_no_entry_name_proves_stays_custom(home, case):
     """The first two dial the entry's URL without naming it: a URL is never evidence."""
     if case == "bare block on the entry's URL":
@@ -111,11 +111,47 @@ def test_a_route_no_entry_name_proves_stays_custom(home, case):
         _configure(home, SPARK)
         agent = _agent("spark-ds41f", explicit_base_url="http://10.0.0.9:8010/v1")
     else:
-        _configure(home, {"openrouter": {"base_url": URL, "api_key": "k-spark-1234"}})
-        agent = _agent("custom:openrouter")
+        _configure(home, {case: {"base_url": URL, "api_key": "k-spark-1234"}})
+        agent = _agent(f"custom:{case}")
     agent.run_conversation("hello")
     (turn,), calls = _rows(home)
     assert turn == ("custom", None, "custom") and calls == ["custom"]
+
+
+def test_a_namespaced_model_keeps_the_price_its_endpoint_lists(home, monkeypatch):
+    """The endpoint's /models names ``acct/private-v7``; as bare ``custom`` the turn was priced from it."""
+    listed = {"acct/private-v7": {"pricing": {"prompt": "0.00000025", "completion": "0.0000015"}}}
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: listed)
+    _configure(home, {"team-box": {"base_url": URL, "api_key": "k-box-1234"}})
+    agent = _agent("team-box", model="acct/private-v7")
+    agent.run_conversation("hello")
+    assert agent.session_estimated_cost_usd == pytest.approx(WANT)
+    (turn,), calls = _rows(home)
+    assert turn == ("team-box", pytest.approx(WANT), "team-box") and calls == ["team-box"]
+
+
+def test_an_entry_whose_v1_the_runtime_drops_is_still_named(home, monkeypatch):
+    """An OpenCode-family entry on an Anthropic-wire model dials its address without ``/v1``."""
+    from agent.dispatch_route import recorded_provider
+
+    monkeypatch.setenv("GO_BRIDGE_KEY", "k-go-1234")
+    _configure(home, {"opencode-go-bridge": {"base_url": "https://opencode.ai/zen/go/v1", "key_env": "GO_BRIDGE_KEY"}})
+    agent = _agent("opencode-go-bridge", model="minimax-m2.7")
+    assert not agent.base_url.rstrip("/").endswith("/v1")
+    assert recorded_provider(agent) == "opencode-go-bridge"
+
+
+def test_a_route_returned_to_after_a_switch_keeps_its_name(home):
+    from agent.dispatch_route import recorded_provider
+
+    _configure(home, {**SPARK, "other": {"base_url": "http://10.0.0.8:8010/v1", "api_key": "k-other-1234"}})
+    agent = _agent("spark-ds41f")
+    assert recorded_provider(agent) == "spark-ds41f"
+    agent.requested_provider, agent.base_url = "other", "http://10.0.0.8:8010/v1"
+    assert recorded_provider(agent) == "other"
+    _configure(home)  # both entries are gone when the first route comes back
+    agent.requested_provider, agent.base_url = "spark-ds41f", URL
+    assert recorded_provider(agent) == "spark-ds41f"
 
 
 def test_two_entries_on_one_url_are_told_apart_by_the_requested_name(home):
