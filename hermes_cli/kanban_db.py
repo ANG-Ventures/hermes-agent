@@ -12668,6 +12668,27 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
     ``routed_only`` (the contract bind, t_160bc2cf): per run, only own PRs that also triggered the route
     (``own_prs`` ∩ ``auto_routed_open_prs``), so an already-merged own PR is not a way past an open one.
     """
+    from hermes_cli import kanban_open_pr as op
+
+    def rows():
+        refs = op.implementing_refs(task_id)
+        if routed_only:
+            # Ownership alone does not prove a route. Keep the contract bound
+            # to PRs which actually triggered review, not a merged sibling.
+            routed = set()
+            for run in list_runs(conn, task_id):
+                md = run.metadata if isinstance(run.metadata, dict) else {}
+                urls = md.get("auto_routed_open_prs")
+                if isinstance(urls, list) and all(isinstance(url, str) for url in urls):
+                    routed.update(str(ref).lower() for ref in op.extract_pr_refs(*urls))
+            refs = [ref for ref in refs if str(ref).lower() in routed]
+        return [str(ref) for ref in refs]
+
+    return op.read_prs(task_id, "contract" if routed_only else "survivor",
+                       lambda: _legacy_routed_prs(conn, task_id, routed_only), rows)
+
+
+def _legacy_routed_prs(conn, task_id, routed_only):
     def _strs(value):
         # t_db947ef8 D-3: a stored value that is not a list of strings is no PR list (and must not raise).
         return value if isinstance(value, list) and all(isinstance(pr, str) for pr in value) else None
@@ -18227,6 +18248,9 @@ def _card_recorded_pr_refs(conn: sqlite3.Connection, task_id: str, runs=None) ->
     once the successor merges (Prism e9ba3e150e29)."""
     from hermes_cli import kanban_open_pr as _open_pr
     from hermes_cli import kanban_superseded_open as _sopen
+    # honour_successors owns the switch. Do not collect legacy inputs in on.
+    if _open_pr.record_switch.mode("prs") == "on":
+        return [str(ref) for ref in _open_pr.implementing_refs(task_id)]
     out: list = []
     for run in (list_runs(conn, task_id) if runs is None else runs):
         out.extend(_open_pr.recorded_pr_refs(run.metadata))

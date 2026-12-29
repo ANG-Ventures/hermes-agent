@@ -1580,35 +1580,55 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
     own date is never read. Returns ``{"pr": "o/r#n", "sha": <head>, "url": ...}`` or None.
     Lookup errors return None, so the run retries exactly as before.
     """
-    from hermes_cli.kanban_open_pr import branch_names_card
+    from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs
 
     repo = _card_repo(conn, task_id)
-    if not repo:
-        return None
     start = _run_start_head(conn, task_id)
-    try:
-        for page in range(1, _HANDBACK_PR_MAX_PAGES + 1):
-            pulls = _gh_json(f"repos/{repo}/pulls?state=open&per_page=100"
-                             f"&sort=updated&direction=desc&page={page}") or []
-            for pr in pulls:
-                head = pr.get("head") or {}
-                if not branch_names_card(head.get("ref"), task_id) or not head.get("sha"):
-                    continue
-                head_repo = ((head.get("repo") or {}).get("full_name")) or repo
-                # Prism e3d4632ea5e3: start_head was read from the BASE repo's branch; it only answers for a
-                # same-repo PR. A fork head with a same-named branch takes the push-time path instead.
-                if start is not None and start["branch"] == head["ref"] and head_repo == repo:
-                    produced = head["sha"] != start.get("sha")
-                else:
-                    produced = _pushed_during_run(repo, head, run_started_at)
-                if produced:
-                    return {"pr": f"{repo}#{pr['number']}", "sha": head["sha"],
-                            "url": pr.get("html_url")}
-            if len(pulls) < 100:
-                break
-    except Exception as exc:
-        _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
-    return None
+
+    def proven(base, pr):
+        head = pr.get("head") or {}
+        if not head.get("ref") or not head.get("sha"):
+            return None
+        # The spawn baseline proves a push only for the same repo and branch,
+        # never for a fork or another repository linked to the card.
+        head_repo = (head.get("repo") or {}).get("full_name") or base
+        if start and start["branch"] == head["ref"] and head_repo == repo and base == repo:
+            produced = head["sha"] != start.get("sha")
+        else:
+            produced = _pushed_during_run(base, head, run_started_at)
+        if produced:
+            return {"pr": f"{base}#{pr['number']}", "sha": head["sha"], "url": pr.get("html_url")}
+        return None
+
+    @functools.cache
+    def walk():
+        if not repo:
+            return None
+        try:
+            for page in range(1, _HANDBACK_PR_MAX_PAGES + 1):
+                pulls = _gh_json(f"repos/{repo}/pulls?state=open&per_page=100"
+                                 f"&sort=updated&direction=desc&page={page}") or []
+                for pr in pulls:
+                    if op.branch_names_card((pr.get("head") or {}).get("ref"), task_id):
+                        if answer := proven(repo, pr):
+                            return answer
+                if len(pulls) < 100:
+                    break
+        except Exception as exc:
+            _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
+        return None
+
+    def rows():
+        for link in prs.prs_for_card(task_id):
+            if link.role != prs.IMPLEMENTS:
+                continue
+            base = repo if repo and repo.lower() == link.repo else link.repo
+            pr = _gh_json(f"repos/{base}/pulls/{link.number}")
+            if pr["state"] == "open" and (answer := proven(base, pr)):
+                return answer
+        return walk()
+
+    return op.read_prs(task_id, "timeout", walk, rows)
 
 
 # Test hook for the spawn-time start-head read; None = the real read outside pytest.
