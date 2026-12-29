@@ -423,8 +423,9 @@ _CORE_SMOKE_TESTS = (
 # tests/test_request_composition.py — a cross-tree blackbox consumer the
 # scoped matrix never selected. A plugin with more consumers than this is
 # effectively core, so its scope fails open to the full matrix instead of
-# packing hundreds of files into one slice.
-_MAX_PLUGIN_DEPENDENT_TESTS = 60
+# packing hundreds of files into one slice. 120 is about 7 minutes: blackbox's
+# 61 took 216 s with 4 workers (2026-12-29; it had 11 in September).
+_MAX_PLUGIN_DEPENDENT_TESTS = 120
 
 
 def _plugin_dependent_tests(plugin_name: str, repo_root: Path) -> list[Path]:
