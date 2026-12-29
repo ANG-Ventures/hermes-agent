@@ -28,6 +28,8 @@
     {"text": "yunwu/gpt-6.2-sol", "provider": null, "expect": {"lane": "yunwu", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
     {"text": "redpill/gpt-6.2-sol", "provider": null, "expect": {"lane": "redpill", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
     {"text": "refuseless/gpt-6.2-sol", "provider": null, "expect": {"lane": "refuseless", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
+    {"text": "chutes/gpt-6.2-sol", "provider": null, "expect": {"lane": "chutes", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
+    {"text": "spark-ds41f/gpt-6.2-sol", "provider": null, "expect": {"lane": "spark-ds41f", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
     {"text": "spark-glm53/gpt-6.2-sol", "provider": null, "expect": {"lane": "spark-glm53", "kind": "id", "name": "gpt-6.2-sol", "window": null}},
     {"text": "new-lane/sol", "provider": "new-lane", "expect": {"lane": "new-lane", "kind": "slot", "name": "sol", "window": null}},
     {"text": "openai/gpt-5.5", "provider": "openai", "expect": {"lane": "openai", "kind": "id", "name": "gpt-5.5", "window": null}},

@@ -188,7 +188,8 @@ def _held_progress(edit_results):
     loop._ctx = SimpleNamespace(
         source=SimpleNamespace(chat_id="-1001"), _progress_metadata={}, _progress_reply_to=None, _cleanup_progress=False,
         _run_still_current=lambda: True, agent_holder=[SimpleNamespace(is_interrupted=False)],
-        progress_queue=queue.Queue(), last_progress_msg=[None], repeat_count=[0])
+        progress_queue=queue.Queue(), last_progress_msg=[None], repeat_count=[0],
+        status_thread_closed=lambda edit=None: False)
     adapter = SimpleNamespace(
         name="fake", REQUIRES_EDIT_FINALIZE=False, edit_message=AsyncMock(side_effect=edit_results),
         send=AsyncMock(return_value=SendResult(success=True, message_id="m2")))

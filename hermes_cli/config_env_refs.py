@@ -8,12 +8,14 @@ refs read ``os.environ`` without importing it.
 from __future__ import annotations
 
 import functools
+import logging
 import os
 import sys
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from typing import Any, Callable, Iterator, Mapping, Optional, TypeVar, cast
 from hermes_cli.profile_env import is_global_env
+from hermes_constants import display_hermes_home
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 _STAGED_ENVIRON: ContextVar[Optional[Mapping[str, str]]] = ContextVar("hermes_staged_environ", default=None)
@@ -55,6 +57,20 @@ def _env_ref_lookup(name: str) -> Optional[str]:
         staged = _STAGED_ENVIRON.get()
         return os.environ.get(name) if staged is None else staged.get(process_env_key(name))
     return ss.get_secret(name)
+
+
+_REPORTED_UNSET: set[tuple[str, str]] = set()
+
+
+def report_unset_ref(logger: logging.Logger, raw: str, name: str) -> None:
+    """Warn that *name* has no value for the profile reading the config, once per process for each profile and name:
+    a worker re-reads the root config all through its run and logged the same line up to 160 times in one session."""
+    home = display_hermes_home()
+    if (home, name) in _REPORTED_UNSET:
+        return
+    _REPORTED_UNSET.add((home, name))
+    logger.warning("Config ref %r: %s is not set for the profile reading it (check %s/.env); keeping the literal "
+                   "placeholder. Reported once per process.", raw, name, home)
 
 
 def env_snapshot_current(snapshot: Mapping[str, Any]) -> bool:

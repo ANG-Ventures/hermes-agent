@@ -276,6 +276,8 @@
   "hermes_cli/kanban_artifact_pointer.py::collect": {"approved": "legacy-baseline", "findings": {"read:task_attachments": 1, "read:task_comments": 1, "read:task_runs": 1, "read:tasks": 1}},
   "hermes_cli/kanban_artifact_pointer.py::main": {"approved": "legacy-baseline", "findings": {"connect:connect_closing": 1, "escape:backfill": 1}},
   "hermes_cli/kanban_artifact_pointer.py::stamp": {"approved": "legacy-baseline", "findings": {"read:tasks": 1, "write:tasks": 1}},
+  "hermes_cli/kanban_attr_backfill.py::main": {"approved": "t_4176010f", "findings": {"connect:connect": 1, "connect:connect_readonly": 1, "escape:reconcile": 2, "exec": 1}},
+  "hermes_cli/kanban_attr_backfill.py::reconcile": {"approved": "t_4176010f", "findings": {"read:tasks": 1}},
   "hermes_cli/kanban_board_anchor.py::BoardAnchor.refresh": {"approved": "legacy-baseline", "findings": {"connect:_open_idle": 1}},
   "hermes_cli/kanban_board_anchor.py::_open_idle": {"approved": "legacy-baseline", "findings": {"connect:connect_tracked": 1, "escape:return": 1, "exec": 1}},
   "hermes_cli/kanban_board_anchor.py::_truncate_wal": {"approved": "legacy-baseline", "findings": {"connect:connect_tracked": 1, "exec": 2}},

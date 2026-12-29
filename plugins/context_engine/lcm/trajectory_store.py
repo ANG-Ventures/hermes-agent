@@ -625,7 +625,7 @@ class TrajectoryStore:
             configure_connection(conn)
         conn.execute("PRAGMA foreign_keys=ON")
         conn.row_factory = sqlite3.Row
-        return guard_connection(conn)
+        return guard_connection(conn, checkpoints_aside=not self.read_only)
 
     def _validate_existing_schema_version(self) -> None:
         try:
