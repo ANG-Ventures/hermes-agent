@@ -1,0 +1,118 @@
+"""Ready spawn holds on a scratch board, including migration from event-only holds."""
+import time
+
+import pytest
+
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_waits as waits
+from hermes_cli import kanban_overlap as overlap
+from hermes_cli import kanban_pr_owner as owner
+from hermes_cli.kanban_db_dispatch import check_respawn_guard as guard
+from tests.hermes_cli import kanban_records_board as rec
+
+
+@pytest.fixture
+def board(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    rec.switch(home, waits='on')
+    kb.init_db()
+    with kb.connect_closing() as c:
+        yield c, kb.create_task(c, title='new incident'), kb.create_task(c, title='existing work'), home
+
+
+def hold(c, t, other):
+    now = int(time.time())
+    with kb.write_txn(c):
+        overlap.record_overlaps(c, t, [dict(id=other, score=9, reasons=['same'])], now=now,
+                                append_event=kb._append_event, add_comment=kb.add_comment)
+    return now + overlap.OVERLAP_HOLD_SECONDS
+
+
+def spawn(c, t):
+    return waits.open_waits(c, t, scope='spawn')
+
+
+def requeue(c, t):
+    assert kb.requeue_task(c, t, actor='operator', reason='split work') == (True, None)
+    assert not spawn(c, t)
+    assert guard(c, t) is None
+
+
+def test_pruned_hold(board):
+    c, t, other, _ = board
+    end = hold(c, t, other)
+    row, = spawn(c, t)
+    assert (row.kind, row.target, row.due_at) == ('overlap', other, end)
+    assert not spawn(c, other)
+    assert c.execute('DELETE FROM task_events WHERE id=? AND kind=?',
+                     (row.opened_event_id, overlap.OVERLAP_EVENT)).rowcount == 1
+    detail = {}
+    assert guard(c, t, detail=detail) == 'overlap_hold'
+    assert detail == {'eligible_at': end}
+    requeue(c, t)
+
+
+def test_cutover_newest_hold_not_older_released_row(board):
+    c, t, other, home = board
+    hold(c, t, other)
+    requeue(c, t)
+    rec.switch(home, waits='off')
+    hold(c, t, other)
+    event = c.execute('SELECT max(id) FROM task_events WHERE task_id=? AND kind=?',
+                      (t, overlap.OVERLAP_EVENT)).fetchone()[0]
+    kb._append_event(c, t, overlap.OVERLAP_EVENT, {'newer': other})
+    assert guard(c, t) == 'overlap_hold' and not spawn(c, t)
+    rec.switch(home, waits='on')
+    c.execute('PRAGMA query_only=ON')
+    assert guard(c, t) == 'overlap_hold' and not spawn(c, t)
+    c.execute('PRAGMA query_only=OFF')
+    assert guard(c, t) == 'overlap_hold'
+    row, = spawn(c, t)
+    assert row.opened_event_id == event
+    requeue(c, t)
+    c.execute("DELETE FROM task_events WHERE kind='requeued'")
+    assert guard(c, t) is None
+
+
+@pytest.mark.parametrize('outcome,reason', [('rate_limited', 'rate_limit_cooldown'),
+                                            ('spawn_failed', 'infrastructure_cooldown')])
+def test_cooldown(board, monkeypatch, outcome, reason):
+    c, t, _, _ = board
+    now = int(time.time())
+    run = c.execute('INSERT INTO task_runs(task_id,status,outcome,started_at,ended_at,metadata) '
+                    "VALUES (?, 'failed', ?, ?, ?, ?)", (t, outcome, now-5, now, '{"infrastructure":true}')).lastrowid
+    monkeypatch.setattr(kb, '_resolve_rate_limit_cooldown_seconds', lambda: 300)
+    c.execute('PRAGMA query_only=ON')
+    assert guard(c, t) == reason and not spawn(c, t)
+    c.execute('PRAGMA query_only=OFF')
+    for _ in range(10):
+        assert guard(c, t) == reason
+    row, = spawn(c, t)
+    assert (row.kind, row.target, row.opened_run_id) == ('cooldown', str(run), run)
+    assert c.execute('SELECT count(*) FROM task_waits WHERE task_id=?', (t,)).fetchone()[0] == 1
+    monkeypatch.setattr(time, 'time', lambda: row.due_at)
+    assert guard(c, t) is None and not spawn(c, t)
+
+
+def test_owner(board, monkeypatch):
+    c, t, other, _ = board
+    busy = [dict(task_id=other, stale=False, pr='o/r#1', pr_owner='worker')]
+    monkeypatch.setattr(owner, 'spawn_owners', lambda *a, **k: busy)
+    assert guard(c, t) == 'pr_owner_busy'
+    row, = spawn(c, t)
+    assert (row.kind, row.target) == ('pr_owner', other)
+    busy.clear()
+    assert guard(c, t) is None and not spawn(c, t)
+
+
+def test_shadow_difference_and_failed_read(board, caplog):
+    c, t, other, home = board
+    rec.switch(home, waits='shadow')
+    hold(c, t, other)
+    c.execute('DELETE FROM task_events WHERE kind=?', (overlap.OVERLAP_EVENT,))
+    assert guard(c, t) is None
+    assert 'overlap' in caplog.text and spawn(c, t)
+    c.execute('DROP TABLE task_waits')
+    assert guard(c, t) is None
+    rec.switch(home, waits='on')
+    assert guard(c, t) is not None
