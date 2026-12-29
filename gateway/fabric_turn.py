@@ -64,16 +64,18 @@ def _refusal(config: Any) -> str:
     """Why no chat of this profile can run on a pool computer, or "". The session process runs the profile's shell
     as the pool login on the local terminal, behind the pool host's gate and no other hook
     (``kanban_loop_stub.derive_config``): a profile that sandboxes its terminal or gates it with hooks of its own
-    would run without either."""
+    would run without either. The fleet's own tool gate is not such a hook: the pool host's gate takes its place
+    there, as it does for a worker loop (``kanban_loop_stub.only_fleet_gate``)."""
+    from hermes_cli.kanban_loop_stub import only_fleet_gate
     backend = _terminal_backend(config)
     if backend != "local":
         named = f"`{backend}`" if backend != "one that cannot be read" else backend
         return (f"This profile's terminal backend is {named}, not `local`, and a chat on a pool computer runs its "
                 "commands there as the pool's login, outside that sandbox. Nothing ran. `/host clear` runs the chat "
                 "here.")
-    if config.get("hooks"):
-        return ("This profile has `hooks` of its own, and a chat on a pool computer runs behind the pool computer's "
-                "gate only. Nothing ran. `/host clear` runs the chat here.")
+    if config.get("hooks") and not only_fleet_gate(config["hooks"]):
+        return ("This profile has `hooks` other than the fleet's tool gate, and a chat on a pool computer runs "
+                "behind the pool computer's gate only. Nothing ran. `/host clear` runs the chat here.")
     return ""
 
 

@@ -221,6 +221,34 @@ def _keeps(value: Any) -> bool:
     return not isinstance(value, str) or "/Users/" not in _SKILLS.sub("", value)
 
 
+def is_fleet_gate(hook: Any) -> bool:
+    """Whether *hook*, one entry of a config's ``hooks.pre_tool_call``, runs the fleet's own tool gate and nothing
+    else: ``hooks/gate.py`` of a hook tree under the Hermes root, or the pool host's (``HOST_GATE``), by a Python
+    interpreter. :func:`derive_config` puts the pool host's gate in its place."""
+    from hermes_constants import get_default_hermes_root
+    try:
+        argv = shlex.split(str(hook.get("command") or "")) if isinstance(hook, dict) else []
+    except ValueError:
+        return False
+    scripts = [arg for arg in argv[1:] if not arg.startswith("-")]
+    if len(scripts) != 1 or not Path(argv[0]).name.startswith("python"):
+        return False
+    script = Path(scripts[0])
+    if str(script) == HOST_GATE:
+        return True
+    return (script.name == "gate.py" and script.parent.name == "hooks" and ".." not in script.parts
+            and script.is_relative_to(get_default_hermes_root()))
+
+
+def only_fleet_gate(hooks: Any) -> bool:
+    """Whether a config's ``hooks`` block holds the fleet's own tool gate and no other hook."""
+    if not isinstance(hooks, dict):
+        return False
+    named = {event: entries for event, entries in hooks.items() if entries}
+    entries = named.get("pre_tool_call")
+    return set(named) == {"pre_tool_call"} and isinstance(entries, list) and all(map(is_fleet_gate, entries))
+
+
 def derive_config(cfg: dict) -> dict:
     """The loop's config: the profile's without cron, gateway and platform blocks, on the local terminal, behind the
     host's gate. That gate judges every call but the board's, whatever the profile's own hooks match: the Studio's

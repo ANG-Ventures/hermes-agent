@@ -1175,6 +1175,50 @@ def test_a_profile_with_hooks_of_its_own_is_refused(tmp_path, monkeypatch):
     assert len(placed.asked) == 1 and result["final_response"] == "ok"
 
 
+def _gate(script, **more):
+    return {"command": f"/usr/bin/python3 {script}", "matcher": "terminal|write_file", "timeout": 10, "fail_closed": True,
+            **more}
+
+
+@pytest.mark.parametrize("where", ["hooks-installed/current/hooks/gate.py", "hooks/gate.py", "the pool host's"])
+def test_a_profile_whose_only_hook_is_the_fleets_gate_is_placed(tmp_path, monkeypatch, where):
+    """The operator's ruling on card t_0147a99f (B1): the pool host's gate replaces the fleet's own, as for a
+    worker loop (``kanban_loop_stub.derive_config``), so that hook does not keep a profile's chats off pool
+    computers. The Studio's `daedalus-fable` carries exactly the first of these."""
+    from hermes_cli.kanban_loop_stub import HOST_GATE, derive_config
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: tmp_path / "root")
+    gate = _gate(HOST_GATE) if "pool" in where else _gate(tmp_path / "root" / where)
+    if "pool" in where:
+        gate["command"] = f"/usr/bin/python3 -I {HOST_GATE}"
+    placed = Placed({"final_response": "ok"})
+    _key, result = off_host(tmp_path, monkeypatch, placed, config={"hooks": {"pre_tool_call": [gate], "post_tool_call": []}})
+    assert len(placed.asked) == 1 and result["final_response"] == "ok"
+    sent = derive_config({"hooks": {"pre_tool_call": [gate]}})["hooks"]["pre_tool_call"]
+    assert [hook["command"] for hook in sent] == [f"/usr/bin/python3 -I {HOST_GATE}"] and sent[0]["fail_closed"] is True
+
+
+@pytest.mark.parametrize("hooks", [
+    lambda gate: {"pre_tool_call": [gate, {"command": "/usr/local/bin/guard"}]},        # a second gate of its own
+    lambda gate: {"pre_tool_call": [gate], "post_tool_call": [{"command": "/usr/bin/python3 /x/hooks/ledger.py"}]},
+    lambda gate: {"pre_tool_call": [gate], "on_session_start": [gate]},                 # the gate, on another event
+    lambda gate: {"pre_tool_call": [{**gate, "command": "/usr/bin/python3 /elsewhere/hooks/gate.py"}]},
+    lambda gate: {"pre_tool_call": [{**gate, "command": gate["command"] + " /usr/local/bin/guard"}]},
+    lambda gate: {"pre_tool_call": [{**gate, "command": gate["command"].replace("/hooks/gate.py", "/hooks/../x/hooks/gate.py")}]},
+    lambda gate: {"pre_tool_call": [{**gate, "command": "/bin/sh " + gate["command"].split()[-1]}]},
+    lambda gate: {"pre_tool_call": [{**gate, "command": "/usr/bin/python3 'unclosed"}]},
+    lambda gate: {"post_tool_call": [gate]},
+], ids=["and a second hook", "and a post_tool_call hook", "and on another event", "a gate.py outside the root",
+        "two scripts in one command", "a path with ..", "not run by python", "a command that cannot be read",
+        "only on another event"])
+def test_a_profile_with_any_hook_but_the_fleets_gate_is_still_refused(tmp_path, monkeypatch, hooks):
+    """B1, the other half of the ruling: any other hook still refuses. Nothing of it would run on a pool computer."""
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: tmp_path / "root")
+    placed = Placed({"final_response": "ok"})
+    config = {"hooks": hooks(_gate(tmp_path / "root" / "hooks-installed/current/hooks/gate.py"))}
+    _key, result = off_host(tmp_path, monkeypatch, placed, config=config)
+    assert placed.asked == [] and "other than the fleet's tool gate" in result["final_response"]
+
+
 @pytest.mark.parametrize("terminal, named", [
     ({"backend": "docker"}, "`docker`"),
     ({"env_type": "docker"}, "`docker`"),           # the legacy key, read when `backend` is absent
