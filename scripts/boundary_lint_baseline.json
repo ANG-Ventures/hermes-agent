@@ -111,6 +111,8 @@
     "plugins/context_engine/lcm/parallel_summary.py agent.auxiliary_client.raise_if_aux_cancel_requested": 1,
     "plugins/context_engine/lcm/reconcile.py agent.conversation_compression_deadline.note_local_progress": 1,
     "plugins/context_engine/lcm/reconcile.py agent.message_content.stamp_message_uid": 1,
+    "plugins/context_engine/lcm/sanitize.py agent.preserved_thinking.preserve_thinking_enabled": 1,
+    "plugins/context_engine/lcm/sanitize.py agent.preserved_thinking.strip_thinking_at_boundary": 1,
     "plugins/context_engine/lcm/sanitize.py agent.turn_context.drop_stale_api_content": 1,
     "plugins/context_engine/lcm/secret_mask.py agent.redact._CFG_ANCHORED_RE": 1,
     "plugins/context_engine/lcm/secret_mask.py agent.redact._CFG_DOTTED_RE": 1,

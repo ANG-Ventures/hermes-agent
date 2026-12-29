@@ -53,3 +53,8 @@ def test_a_cap_spent_on_thinking_is_reported_as_the_cap_not_only_as_empty(ask):
 def test_a_refused_answer_is_degraded(ask):
     out, _ = ask("The owner", "content_filter")
     assert out["degraded"] is True and "refused" in out["error"] and "answer" not in out
+
+
+def test_a_schema_failed_answer_is_degraded(ask):
+    out, _ = ask("The owner", "schema_enforcement_failed")
+    assert out["degraded"] is True and "schema_enforcement_failed" in out["error"] and "answer" not in out

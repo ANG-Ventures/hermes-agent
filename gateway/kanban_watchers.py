@@ -4488,15 +4488,15 @@ class GatewayKanbanWatchersMixin:
                     guard_stuck = []
                     bad_ticks = 0
                 else:
-                    # Re-read the auto-decompose toggle live each tick so a user
-                    # flipping kanban.auto_decompose=false to STOP runaway fan-out
-                    # takes effect on the next tick, not on gateway restart (#49638).
+                    # Re-read the toggle live each tick: kanban.auto_decompose=false must
+                    # STOP runaway fan-out on the next tick, not on gateway restart (#49638).
                     _ad_enabled, _ad_per_tick = _read_auto_decompose_settings()
                     # Same agreement for the concurrency caps: an edit to
                     # kanban.max_in_progress must apply without a restart, which
                     # is what strands in-flight workers.
                     await service(_caps.refresh_caps, _load_config)
                     if _ad_enabled:
+                        # Cost when on: slow model calls here delay the lease renewal, so live leases can lapse.
                         await service(_auto_decompose_tick, _ad_per_tick)
                     results = await service(_tick_once_scoped)
                     # Notification is off-loop. One page per (card, reason)
