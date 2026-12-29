@@ -81,8 +81,9 @@ def relay_platform_ready(adapter, platform):
     return not callable(ready) or ready(platform.value)
 
 
-async def resolve_obligation_adapter(runner, row: dict, *, relay_adapter=None):
-    """Resolve the adapter for a claimed ledger row, or None when it cannot be delivered now."""
+async def resolve_obligation_adapter(runner, row: dict):
+    """Resolve the adapter for a claimed ledger row, or None when it cannot be delivered now. The live one, not
+    the one whose handshake started the pass: a replacement's own sweep may have run while the row was claimed."""
     try:
         platform = Platform(row["platform"])
     except (KeyError, ValueError):
@@ -99,8 +100,6 @@ async def resolve_obligation_adapter(runner, row: dict, *, relay_adapter=None):
         adapter = runner.adapters.get(platform)
     if adapter is None:
         adapter = relay_obligation_adapter(runner, platform, row.get("profile"))
-    if relay_adapter is not None and adapter is not relay_adapter:
-        adapter = None
     relay_unready = (
         getattr(adapter, "platform", None) is Platform.RELAY
         and platform is not Platform.RELAY
