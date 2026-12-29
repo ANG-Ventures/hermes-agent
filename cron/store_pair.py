@@ -578,7 +578,7 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                         swapped = True
                     # Don't let the new generation displace a retirement the old file committed.
                     unreadable = _settle_live(cj, db_file, rollback, recover=replaces_rows and not has_db)
-                    gen = None
+                    gen = ""
                     if old_mirror is not None or damaged:
                         # Before invalidating this cache or replacing jobs.json, preserve history the old store
                         # can recover only from them. Never import mirror definitions or overwrite a database row.
