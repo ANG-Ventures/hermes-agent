@@ -273,14 +273,24 @@ class TestFetchMessages:
         ({"message_reference": {"message_id": "900"}, "referenced_message": None},
          {"message_id": "900", "deleted": True}),
         ({"message_reference": {"message_id": "900"}}, {"message_id": "900"}),   # Discord did not look it up
-        ({"message_reference": {"type": 1, "message_id": "900"}}, {"message_id": "900", "forwarded": True}),
+        ({"type": 0, "message_reference": {"type": 1, "message_id": "900"}}, {"message_id": "900", "forwarded": True}),
     ])
     @patch("tools.discord_tool._discord_request")
     def test_fetch_messages_shows_what_a_message_replies_to(self, mock_req, extra, expected, monkeypatch):
         monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
-        mock_req.return_value = [{"id": "1001", "content": "fix this", "author": {"id": "42"}, **extra}]
+        mock_req.return_value = [{"id": "1001", "type": 19, "content": "fix this", "author": {"id": "42"}, **extra}]
         result = json.loads(discord_core(action="fetch_messages", channel_id="11"))
         assert result["messages"][0]["reply_to"] == expected
+
+    @pytest.mark.parametrize("message_type", [0, 6, 12, 18, 21, 46])
+    @patch("tools.discord_tool._discord_request")
+    def test_a_reference_that_is_no_reply_is_not_shown_as_one(self, mock_req, message_type, monkeypatch):
+        """A crosspost, pin notice, channel follow, thread notice, thread starter and poll result name a message too."""
+        monkeypatch.setenv("DISCORD_BOT_TOKEN", "test-token")
+        mock_req.return_value = [{"id": "1001", "type": message_type, "content": "", "author": {"id": "42"},
+                                  "message_reference": {"type": 0, "message_id": "900"}, "referenced_message": None}]
+        result = json.loads(discord_core(action="fetch_messages", channel_id="11"))
+        assert "reply_to" not in result["messages"][0]
 
     @patch("tools.discord_tool._discord_request")
     def test_fetch_by_message_id_returns_that_message(self, mock_req, monkeypatch):
