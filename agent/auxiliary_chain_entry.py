@@ -70,6 +70,36 @@ def pair_entry_key(entry: dict[str, Any], label: str) -> Optional[dict[str, Any]
     return _pair(entry, aux._fallback_entry_api_key(entry), label)
 
 
+class _NoEndpointKey(str):
+    """Stands in for a task block's key that must not be sent; ``resolve_provider_client`` builds no client for it."""
+
+
+NO_ENDPOINT_KEY = _NoEndpointKey("no-endpoint-known-for-this-key")
+
+
+def pair_task_key(task: Optional[str], provider: str, model: Optional[str], base_url: Optional[str],
+                  key: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """``(base_url, api_key)`` of an ``auxiliary.<task>`` block by the rule of :func:`pair_entry_key`; the key is
+    :data:`NO_ENDPOINT_KEY` when the block must be skipped.
+
+    Only for the block's OWN key. Stored, pool and main-runtime keys also reach the routers without the URL of their
+    row; pairing one of those here would send a relay's key to the provider's public address. ``vision`` is left
+    alone: its resolver drops a key that has no URL.
+    """
+    if not key or base_url or task == "vision":
+        return base_url, key
+    route = pair_entry_key({"provider": provider, "model": model, "api_key": key}, f"auxiliary.{task}")
+    return (None, NO_ENDPOINT_KEY) if route is None else (route.get("base_url"), route["api_key"])
+
+
+def no_endpoint_message(task: Optional[str], provider: str, key: Any) -> str:
+    """Why a skipped task block has no client; empty for any other key."""
+    if key is not NO_ENDPOINT_KEY:
+        return ""
+    return (f"auxiliary.{task} has its own key for '{provider}' and no base_url, and no endpoint is known for that key. "
+            f"Fix: add base_url, or add a fallback_chain entry on another provider.")
+
+
 def own_route_entry(entry: dict[str, Any], label: str) -> Optional[dict[str, Any]]:
     """:func:`pair_entry_key` for a summary fallback, which is also skipped when it gives a built-in provider a
     ``base_url`` without a key: that provider's stored credential would go to the entry's URL. Keyless ``custom``

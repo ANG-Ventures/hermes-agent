@@ -36,7 +36,7 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
-from agent.auxiliary_chain_entry import own_route_entry, pair_entry_key
+from agent.auxiliary_chain_entry import NO_ENDPOINT_KEY, no_endpoint_message, own_route_entry, pair_entry_key, pair_task_key
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
     fast_catalog_provider)
@@ -5896,6 +5896,8 @@ def resolve_provider_client(
     "anthropic_messages" instead of auto-detect. ``pool_choice`` (a ``PoolChoice``): a registry API-key
     provider takes its key from its credential pool the way a direct pick does, and the pick is left
     on it. Returns (client, resolved_model) or (None, None)."""
+    if explicit_api_key is NO_ENDPOINT_KEY:
+        return None, None  # a skipped task block ends as one with no credential
     _validate_proxy_env_urls()
     # Keep the pre-alias name so a custom_providers entry named like a built-in alias
     # (e.g. "kimi" → "kimi-coding") is still reachable via the named-custom branch.
@@ -6723,11 +6725,9 @@ def _resolve_task_provider_model(
     if cfg_base_url and cfg_api_key:
         own = task_config.get("provider_endpoint") or str(cfg_provider).strip().lower() in _LOCAL_SERVER_ALIASES
         return (cfg_provider if cfg_provider and own else "custom"), resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
-    if cfg_base_url and cfg_provider and cfg_provider != "auto":
-        # base_url without api_key: keep the provider so it can resolve credentials from env
-        # vars instead of locking into "custom".
-        return cfg_provider, resolved_model, cfg_base_url, None, resolved_api_mode
     if cfg_provider and cfg_provider != "auto":
+        # base_url without api_key: keep the provider, which resolves credentials from env vars; "custom" cannot.
+        cfg_base_url, cfg_api_key = pair_task_key(task, cfg_provider, resolved_model, cfg_base_url, cfg_api_key)
         return cfg_provider, resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
     return "auto", resolved_model, None, None, resolved_api_mode
 
@@ -7977,7 +7977,7 @@ def _resolve_call_client(
                 if fb_client is None:
                     nous_detail = nous_credential_failure_detail() if _explicit == "nous" else None
                     raise AuxiliaryClientUnavailable(
-                        nous_detail or missing_provider_credentials_message(_explicit))
+                        nous_detail or no_endpoint_message(task, _explicit, resolved_api_key) or missing_provider_credentials_message(_explicit))
                 client, final_model = fb_client, fb_model
                 if async_mode:
                     client, final_model = _to_async_client(
@@ -8099,8 +8099,8 @@ def _prepare_aux_request(
     _prepare_aux_media(kwargs, request_provider, client_base)
     return _PreparedAuxRequest(
         client, final_model, kwargs, resolved_provider, request_provider, resolved_model,
-        resolved_base_url, resolved_api_key, resolved_api_mode, effective_timeout,
-        effective_extra_body, base_info)
+        resolved_base_url, None if resolved_api_key is NO_ENDPOINT_KEY else resolved_api_key, resolved_api_mode,
+        effective_timeout, effective_extra_body, base_info)
 
 
 def _outcome(call: Callable[..., Any], *args: Any, **kwargs: Any) -> tuple[Any, Optional[Exception]]:

@@ -24,6 +24,7 @@ MAIN_RELAY = "https://main-relay.example"
 POOL_PROXY = "https://pool-proxy.example/v1"
 ANTHROPIC_PROXY = "https://pool-proxy.example/anthropic"
 STORED, BACKUP = "made-up-stored-key-0001", "made-up-backup-key-0001"
+REVOKED = "made-up-revoked-key-0001"  # refused everywhere
 
 
 def _answer(request, body):
@@ -71,6 +72,8 @@ def wire(monkeypatch):
         sent.append((url, key, probe))
         if url.startswith(PRIMARY_URL) or (url.startswith(MAIN_RELAY) and key != BACKUP):
             return httpx.Response(503, json={"error": {"message": "down"}}, request=request)
+        if key == REVOKED:
+            return httpx.Response(401, json={"error": {"message": "revoked"}}, request=request)
         own = {STORED: ZAI_STORED_URL, BACKUP: ZAI_BACKUP_URL}.get(key)
         if ("z.ai" in url or "bigmodel" in url) and own and not url.startswith(own):
             return httpx.Response(401, json={"error": {"message": "no"}}, request=request)
@@ -270,6 +273,8 @@ NO_PRIMARY_KEY = "Provider 'minimax' is set in config.yaml but no API key was fo
 ENDS_WHEN_SKIPPED = {
     _error_ladder: PRIMARY_DOWN, _error_ladder_async: PRIMARY_DOWN, _top_level_chain_aux: PRIMARY_DOWN,
     _primary_without_a_client: f"AuxiliaryClientUnavailable: {NO_PRIMARY_KEY}",
+    _task_primary: f"AuxiliaryClientUnavailable: auxiliary.{TASK} has its own key",
+    _task_primary_async: f"AuxiliaryClientUnavailable: auxiliary.{TASK} has its own key",
     _agent_init_walk: f"ProviderNotConfiguredError: {NO_PRIMARY_KEY}",
     _resolution_time_walk: "RuntimeError: No usable credentials found for provider 'minimax'",
 }
@@ -277,15 +282,10 @@ ENDS_WHEN_SKIPPED = {
 
 # Rows still wrong. Strict: a fix has to delete its line here.
 STORED_KEY_ON_FIRST_TURN = "t_d48779d2: the first turn swaps the stored key in for the entry's"
-TASK_ROUTE = ("t_20d3f1c5 handback: _resolve_task_provider_model does not pair a task's key; a task it must skip"
-              " has no way into its fallback_chain yet")
 VISION_KEY = "t_20d3f1c5 handback: the vision resolver drops a task key that has no base_url and sends the stored key"
 KNOWN_WRONG = {
     (_agent_init_walk, "anthropic-main-relay"): STORED_KEY_ON_FIRST_TURN,
-    **{(path, case): TASK_ROUTE for path in (_task_primary, _task_primary_async) for case in CASES
-       if case not in ("deepseek", "openrouter-main-relay")},
-    **{(_task_vision, case): VISION_KEY for case in CASES if case != "zai"},
-    (_task_vision, "zai"): TASK_ROUTE,
+    **{(_task_vision, case): VISION_KEY for case in CASES},
 }
 
 
@@ -374,3 +374,118 @@ def test_a_keyed_judge_rung_is_still_sent_as_its_own_provider(wire, monkeypatch)
     _goal_judge_rung({"provider": "openrouter", "model": "some/model", "api_key": BACKUP})
     assert [(str(r.url), r.headers.get("x-openrouter-cache")) for r in sent] == [
         ("https://openrouter.ai/api/v1/chat/completions", "true")]
+
+
+def _call(wants_async, **kwargs):
+    if wants_async:
+        return asyncio.run(aux.async_call_llm(task=TASK, messages=MESSAGES, **kwargs))
+    return aux.call_llm(task=TASK, messages=MESSAGES, **kwargs)
+
+
+both_wires = pytest.mark.parametrize("wants_async", [False, True], ids=["sync", "async"])
+OPENROUTER_BLOCK = {"provider": "openrouter", "model": "some/model"}
+ANTHROPIC_BLOCK = {"provider": "anthropic", "model": "claude-sonnet-4-6"}
+ZAI_BLOCK = {"provider": "zai", "model": "glm-5"}
+RELAY_KEY = "made-up-relay-key-0001"
+
+
+def _main_relay(provider, model, path):
+    return {"provider": provider, "model": model, "base_url": MAIN_RELAY + path, "api_key": BACKUP}
+
+
+# id: (block, env, auth.json, other config sections, call arguments, (URL, key) of the one request).
+# No block here has its own key, so the pairing must not run: each row is what the router did before it existed.
+NOT_THE_BLOCKS_KEY = {
+    "anthropic-main-relay": ({"provider": "auto"}, {"ANTHROPIC_API_KEY": STORED}, {}, {},
+                             {"main_runtime": _main_relay("anthropic", "claude-opus-4-6", "/anthropic")},
+                             (MAIN_RELAY + "/anthropic", BACKUP)),
+    "openrouter-main-relay": ({"provider": "auto"}, {"OPENROUTER_API_KEY": STORED}, {}, {},
+                              {"main_runtime": _main_relay("openrouter", "main/model", "/v1")},
+                              (MAIN_RELAY + "/v1", BACKUP)),
+    "openrouter-pool-row": (OPENROUTER_BLOCK, {}, _pool("openrouter", POOL_PROXY), {}, {}, (POOL_PROXY, STORED)),
+    "anthropic-pool-row": (ANTHROPIC_BLOCK, {}, _pool("anthropic", ANTHROPIC_PROXY), {}, {},
+                           (ANTHROPIC_PROXY, STORED)),
+    # A caller hands the pool row's key over without the row's URL.
+    "openrouter-pool-key-from-the-caller": ({}, {}, _pool("openrouter", POOL_PROXY), {},
+                                            {**OPENROUTER_BLOCK, "api_key": STORED}, (POOL_PROXY, STORED)),
+    "anthropic-pool-key-from-the-caller": ({}, {}, _pool("anthropic", ANTHROPIC_PROXY), {},
+                                           {**ANTHROPIC_BLOCK, "api_key": STORED}, (ANTHROPIC_PROXY, STORED)),
+    "zai-stored-key": (ZAI_BLOCK, {"GLM_API_KEY": STORED}, _zai_state(), {}, {}, (ZAI_STORED_URL, STORED)),
+    "providers-entry": ({"provider": "my-relay", "model": "some/model"}, {}, {},
+                        {"providers": {"my-relay": {"base_url": POOL_PROXY, "api_key": RELAY_KEY}}}, {},
+                        (POOL_PROXY, RELAY_KEY)),
+    "providers-entry-named-like-a-built-in": (
+        ANTHROPIC_BLOCK, {}, {}, {"providers": {"anthropic": {"base_url": POOL_PROXY, "api_key": RELAY_KEY}}}, {},
+        (POOL_PROXY, RELAY_KEY)),
+}
+
+
+@both_wires
+@pytest.mark.parametrize("case", NOT_THE_BLOCKS_KEY)
+def test_a_key_that_is_not_the_blocks_own_keeps_its_route(wire, monkeypatch, case, wants_async):
+    block, env, auth, sections, call, (url, key) = NOT_THE_BLOCKS_KEY[case]
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    (get_hermes_home() / "auth.json").write_text(json.dumps({"version": 1, **auth}), encoding="utf-8")
+    _configure(auxiliary={TASK: block}, **sections)
+    _call(wants_async, **call)
+    assert len(wire) == 1 and wire[0][0].startswith(url + "/") and wire[0][1] == key, wire
+
+
+@both_wires
+def test_a_blocks_own_key_uses_the_url_of_its_providers_entry(wire, wants_async):
+    _configure(auxiliary={TASK: {"provider": "my-relay", "model": "some/model", "api_key": BACKUP}},
+               providers={"my-relay": {"base_url": POOL_PROXY, "api_key": RELAY_KEY}})
+    _call(wants_async)
+    assert [(url.startswith(POOL_PROXY + "/"), key) for url, key, _probe in wire] == [(True, BACKUP)]
+
+
+def _skipped_block(monkeypatch, *chain):
+    """A Z.AI block with its own key, no URL and no known endpoint. A stored Z.AI key and the main model could answer."""
+    monkeypatch.setenv("GLM_API_KEY", STORED)
+    (get_hermes_home() / "auth.json").write_text(json.dumps({"version": 1, **_zai_state()}), encoding="utf-8")
+    CONFIG_OVERRIDE["model"] = {"provider": "deepseek", "default": "deepseek-chat", "api_key": "KEY-MAIN"}
+    _configure(auxiliary={TASK: {**ZAI_BLOCK, "api_key": BACKUP, "fallback_chain": list(chain)}})
+
+
+@both_wires
+def test_a_skipped_block_without_a_chain_sends_nothing_and_names_the_fix(wire, monkeypatch, wants_async):
+    _skipped_block(monkeypatch)
+    with pytest.raises(aux.AuxiliaryClientUnavailable) as raised:
+        _call(wants_async)
+    assert "add base_url, or add a fallback_chain entry on another provider" in str(raised.value)
+    assert BACKUP not in str(raised.value) and wire == []
+
+
+@both_wires
+def test_a_skipped_block_goes_straight_to_its_chain(wire, monkeypatch, wants_async):
+    _skipped_block(monkeypatch, {"provider": "deepseek", "model": "deepseek-chat", "api_key": "KEY-CHAIN"})
+    _call(wants_async)
+    assert [(url.startswith("https://api.deepseek.com/"), key) for url, key, _probe in wire] == [(True, "KEY-CHAIN")]
+
+
+@both_wires
+def test_a_nous_chain_entry_refreshes_as_after_a_missing_credential(wire, monkeypatch, wants_async):
+    """The refresh after the entry's 401 is told the task's key is stale: a skipped block has none to tell, or the
+    revoked login would look already replaced and be used again."""
+    portal, told = "https://inference-api.nousresearch.com/v1", []
+
+    def login(*_args, force_refresh=False, stale_access_token=None, **_kwargs):
+        if force_refresh:
+            told.append(stale_access_token)
+        return (STORED if force_refresh else REVOKED), portal
+
+    monkeypatch.setattr(aux, "_resolve_nous_runtime_api", login)
+    _skipped_block(monkeypatch, {"provider": "nous", "model": "some/model"})
+    _call(wants_async)
+    assert [(url.startswith(portal + "/"), key) for url, key, _probe in wire] == [(True, REVOKED), (True, STORED)]
+    assert told == [None]
+
+
+def test_a_skipped_block_gives_the_startup_checks_no_client(wire, monkeypatch):
+    """``get_text_auxiliary_client`` builds without the client cache."""
+    _skipped_block(monkeypatch)
+    assert aux.get_text_auxiliary_client(TASK) == (None, None)
+    _configure(auxiliary={TASK: {**OPENROUTER_BLOCK, "api_key": BACKUP}})
+    client, _model = aux.get_text_auxiliary_client(TASK)
+    assert (str(client.base_url).rstrip("/"), client.api_key) == ("https://openrouter.ai/api/v1", BACKUP)

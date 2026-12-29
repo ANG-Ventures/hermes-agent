@@ -13,7 +13,7 @@ rotation, redaction, the context-length probe, and a route already resolved by a
 
 Known limit: the rule matches these names inside one function. A caller that copies the key to a variable first, or
 hands the entry to a helper that reads ``api_key`` under another name, gets past it. ``_resolve_task_provider_model``
-does (an ``auxiliary.<task>`` block's own key, still unpaired), and so did the goal judge's rungs, which reach it.
+does: it pairs an ``auxiliary.<task>`` block's own key with ``pair_task_key``, except for ``vision``, still unpaired.
 The path-by-provider matrix in ``tests/agent/test_keyed_fallback_entry_endpoint.py`` covers behaviour, for the paths
 listed there.
 """
