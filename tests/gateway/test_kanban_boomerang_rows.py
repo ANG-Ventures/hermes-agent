@@ -78,9 +78,11 @@ def test_import_once_after_crash(rig):
     assert type(session_ask.new_state()) is bw.BoomerangWakeState
 
 
-def test_deferred_release_and_conversation_handback(rig, monkeypatch):
+@pytest.mark.parametrize('has_child', [False, True])
+def test_deferred_release_and_conversation_handback(rig, monkeypatch, has_child):
     e = entry(rig, state='deferred')
-    e.pop('delegation_id')
+    if not has_child:
+        e.pop('delegation_id')
     e.update(row=bw.ROW_REVIEW_DEADMAN, route={'platform': 'telegram', 'chat_id': 'chat-1'}, home_sid='')
     state = bw.BoomerangWakeState()
     assert state.claim(e['key'], e)
@@ -131,3 +133,106 @@ def test_old_profile_lock_excludes_import(rig):
     finally:
         other.close()
     assert not rig.states()
+
+
+def test_no_subscriber_as_blocked_owner(rig, monkeypatch):
+    from types import SimpleNamespace
+    route = dict(platform='telegram', chat_id='chat-1')
+    e = dict(task_id=rig.tid, board='default', kind='blocked', route=route)
+    assert bw._entry_home(rig.store, e, '') is None
+    monkeypatch.setattr(bw, 'dispatch', lambda *a, **kw: pytest.fail('subscriber claimed as owner'))
+    assert not asyncio.run(bw.dispatch_or_warn(rig.runner(), route, task={'id': rig.tid},
+                                              disposition=SimpleNamespace(row='blocked_assess'), path='notifier'))
+    monkeypatch.setattr(bw, '_conversation', lambda row: SimpleNamespace(state='dead'))
+    assert bw._ended_home(rig.store, e) is None
+
+
+def test_batch_rechecks_all_destinations(rig):
+    first = entry(rig)
+    other = dict(first, task_id='no-longer-homed')
+    runner = rig.runner()
+    runner._adapter_for_source = lambda source: rig.adapter
+    assert not asyncio.run(bw.resurface(runner, first, 'both reports', batch=[first, other]))
+    assert not rig.adapter.handled
+
+
+def test_ask_still_resolves_target(rig, monkeypatch):
+    agent = object()
+    monkeypatch.setattr(bw, '_live_agent', lambda runner, key: (agent, False))
+    ask = dict(key='ask-1', home_sid=rig.entry.session_key, target_key=rig.entry.session_key, route={})
+    assert asyncio.run(bw.parent_resolver(rig.runner(), ask)) == (agent, 'fork')
+
+
+def test_shadow_does_not_claim_live_debt(rig):
+    from tests.hermes_cli.kanban_records_board import switch
+    from hermes_cli import kanban_db_connect as db
+    e = entry(rig)
+    with db.connect_closing() as conn:
+        wakes.owe(conn, task_id=rig.tid, cause_event_id=1, recipient=rig.cid, trigger=e['kind'])
+    switch(rig.home, owed_wakes='shadow')
+    assert bw.BoomerangWakeState().claim(e['key'], e)
+    assert rig.states() == [('owed',)]
+    assert bw.BoomerangWakeState().get_claim(e['key'])['state'] == 'running'
+    assert rig.sql('SELECT count(*) FROM boomerang_shadow') == [(1,)]
+
+
+def test_import_respects_settled_notifier(rig):
+    e = entry(rig, state='terminal')
+    ref = wakes.gateway_op('owner', 'default', task_id=rig.tid, recipient=rig.cid,
+                           events=[[1, e['kind']]], boot_id=claimant_id())['1']
+    wakes.gateway_op('finish', 'default', refs=[ref], state='handled')
+    other = entry(rig, 2)
+    s = bw.BoomerangWakeState()
+    s.path.parent.mkdir(exist_ok=True)
+    s.path.write_text(json.dumps({'claims': {r['key']: r for r in (e, other)}}))
+    assert other['key'] in s.claims()
+    assert rig.sql('SELECT holder,state FROM owed_wakes WHERE cause_event_id=1') == [('owner_wake', 'handled')]
+
+
+def test_deleted_card_preserves_report(rig):
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    e = entry(rig)
+    s = bw.BoomerangWakeState()
+    assert s.claim(e['key'], e)
+    s.update_claim(e['key'], state='terminal', handback=('d', dict(claim_key=e['key'], parts=['turn'], turn='report')))
+    with db.connect_closing() as conn:
+        assert kb.delete_task(conn, rig.tid)
+    assert not s.handbacks()
+    assert bw.BoomerangWakeState().dead_letters()['d']['turn'] == 'report'
+
+
+def test_archived_board_does_not_block_default(rig):
+    from hermes_cli import kanban_db as kb
+    e = entry(rig)
+    s = bw.BoomerangWakeState()
+    assert s.claim(e['key'], e)
+    kb.create_board('old')
+    rig.sql("UPDATE boomerang_imports SET boards='[\"default\",\"old\"]'")
+    kb.remove_board('old')
+    assert e['key'] in s.claims()
+
+
+def test_repair_closure_after_crash(rig, monkeypatch):
+    e = entry(rig)
+    s = bw.BoomerangWakeState()
+    assert s.claim(e['key'], e)
+    with monkeypatch.context() as m:
+        def crash(records):
+            if records:
+                raise OSError('crash')
+        m.setattr(s, '_append_archive', crash)
+        with pytest.raises(OSError, match='crash'):
+            s.update_claim(e['key'], state='terminal', outcome='approve')
+    assert not bw.BoomerangWakeState().claims()
+    assert json.loads(s.archive_path.read_text())['outcome'] == 'approve'
+
+
+def test_in_place_edit(rig):
+    e = entry(rig)
+    s = bw.BoomerangWakeState()
+    assert s.claim(e['key'], e)
+    with bw._LOCK:
+        data = s._read()
+        data['claims'][e['key']]['status'] = 'changed'
+        s._write(data)
+    assert s.get_claim(e['key'])['status'] == 'changed'

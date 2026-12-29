@@ -136,6 +136,8 @@ def gateway_op(action, board=None, **args):
         with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_recipient(conn, args['task_id'], args)
     if action == "boom_read":
+        if board and board != kb.DEFAULT_BOARD and kb.board_archived(board, kb.read_board_metadata(board)):
+            return None  # explicit tombstone only; transient read errors must propagate
         with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_read(conn, **args)
     if action == "scan":
@@ -276,11 +278,17 @@ def _import_pending(conn, *, row, profile):
 
 
 def _boom_read(conn, *, profile, event=None, shadow=False):
+    if shadow:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_shadow'").fetchone():
+            return None
+        row = conn.execute('SELECT detail FROM boomerang_shadow WHERE profile=? AND task=? AND event=?',
+                           (profile, *event)).fetchone()
+        return [[], [[None, None, 0, json.loads(row[0])]]] if row else None
     # Read only the hot set on a tick. Closed claims are fetched by event, never by archive scan.
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='boomerang_imports'").fetchone():
         return None
     marker = conn.execute("SELECT boards FROM boomerang_imports WHERE profile=?", (profile,)).fetchone()
-    if not marker and not shadow:
+    if not marker:
         return None
     where = "task_id=? AND cause_event_id=?" if event else "state IN ('claimed','deferred','delivered','dead')"
     rows = conn.execute("SELECT id,gen,attempts,detail FROM owed_wakes WHERE holder='boomerang' AND "
@@ -300,6 +308,13 @@ def _boom_recipient(conn, task, entry):
 
 
 def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, shadow=False):
+    if shadow:
+        # A comparison must never acquire a lease or fence a notifier/owner claim.
+        conn.execute('CREATE TABLE IF NOT EXISTS boomerang_shadow (profile TEXT, task TEXT, event INTEGER, '
+                     'detail TEXT, PRIMARY KEY(profile, task, event))')
+        conn.executemany('INSERT OR REPLACE INTO boomerang_shadow VALUES (?,?,?,?)',
+                         [(profile, task, event, _json(detail)) for task, event, _, detail in changes])
+        return
     # Per board, the marker and the last imported delegation commit together. A partially
     # completed multi-board import resumes at the first unmarked board, before dispatch.
     conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
@@ -339,8 +354,10 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, s
                              trigger=sample.get('kind') or 'boomerang')
                 gen, state, holder, owner, old = conn.execute(
                     'SELECT gen,state,holder,holder_boot_id,detail FROM owed_wakes WHERE id=?', (wid,)).fetchone()
+                if importing and status == 'handled' and state in SETTLED_STATES:
+                    continue  # history cannot reopen or replace a settled delivery
                 if not (state == 'owed' or (state == 'claimed' and owner == boot and holder in ('owner_wake','notifier'))
-                        or ((importing or shadow) and holder == 'boomerang' and
+                        or (importing and holder == 'boomerang' and
                             json.loads(old)['gateway_profile'] == profile)):
                     raise RuntimeError(f'boomerang wake already owned: {wid}')
         detail['gateway_profile'] = profile
@@ -355,7 +372,6 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, s
                     (boot, status, attempt, 9223372036854775807 if status == 'claimed' else None,
                      due, sample.get('delegation_id'), sample.get('outcome'), _json(detail)), '1'):
             raise RuntimeError('stale boomerang generation')
-    if not shadow:
-        conn.execute("INSERT INTO boomerang_imports VALUES (?,?,?) ON CONFLICT(profile) DO UPDATE "
-                     "SET boards=excluded.boards WHERE excluded.boards IS NOT NULL",
-                     (profile, _json(boards), _json(counts)))
+    conn.execute("INSERT INTO boomerang_imports VALUES (?,?,?) ON CONFLICT(profile) DO UPDATE "
+                 "SET boards=excluded.boards WHERE excluded.boards IS NOT NULL",
+                 (profile, _json(boards), _json(counts)))
