@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import tempfile
 import threading
 from pathlib import Path
@@ -36,6 +37,7 @@ from typing import Optional
 from gateway import kanban_wake_queue as wake_queue
 from gateway.kanban_wake_live_parent import ParentStillBusy, _live_agent
 from utils.jsonl import read_keyed_jsonl
+from hermes_cli.sqlite_util import is_busy_error
 
 logger = logging.getLogger(__name__)
 
@@ -1210,8 +1212,6 @@ def _now_iso() -> str:
 
 
 def _readonly(kb: Any, board: Optional[str]) -> Any:
-    import sqlite3
-
     conn = kb.connect_readonly(board=board)
     conn.row_factory = sqlite3.Row
     return conn
@@ -1746,7 +1746,7 @@ def _moved_noise(row: Any, episode: Optional[int], *, action: Optional[str] = No
     own review episode; a boomerang delivery marker; kernel bookkeeping (:data:`_KERNEL_NOISE_KINDS`); for a
     ``request_changes`` verdict only, a pipeline-derived APPROVE record (a reader's send-back is not refused by a
     derived approval). Anything carrying a session (owner, worker, another child) and every other kind still counts."""
-    from hermes_cli.kanban_close_on_guard import MACHINE_AUTHORS
+    from hermes_cli.kanban_identity import is_machine_author
 
     if row[0]:
         return False
@@ -1762,7 +1762,7 @@ def _moved_noise(row: Any, episode: Optional[int], *, action: Optional[str] = No
         return False
     if row[1] == "commented":
         author = str(payload.get("author") or "").strip().lower()
-        if author in MACHINE_AUTHORS or author.startswith("unverified:"):
+        if author.startswith("unverified:") or is_machine_author(author):
             return True
         return (action == "request_changes" and conn is not None and bool(task_id)
                 and _derived_approve(conn, task_id, payload, row[3] if len(row) > 3 else None))
@@ -1785,7 +1785,9 @@ def _moved(entry: dict, kb: Any, conn: Any, action: Optional[str] = None) -> Opt
         rows = [r for r in rows if r[1] != "commented"]
     if rows and _moved_noise_filter_on():
         episode = _review_entry_id(kb, conn, entry["task_id"], cursor)
-        rows = [r for r in rows if not _moved_noise(r, episode, action=action, conn=conn, task_id=entry["task_id"])]
+        from hermes_cli.kanban_identity import actor_evaluation
+        with actor_evaluation():
+            rows = [r for r in rows if not _moved_noise(r, episode, action=action, conn=conn, task_id=entry["task_id"])]
     if any(not child or (r[0] or "") != child for r in rows):
         return "state moved"
     task = kb.get_task(conn, entry["task_id"])
@@ -1836,7 +1838,7 @@ def _owner_notice_event(conn: Any, entry: dict) -> bool:
 
 
 def _closed_news(entry: dict) -> bool:
-    """:func:`_owner_notice_event` for a handback row (it carries the claimed ``event_id``); False when unreadable."""
+    """:func:`_owner_notice_event` for a handback row. Unreadable: a mechanical wake may be it, and False drops it."""
     if entry.get("event_id") is None:
         return False
     from hermes_cli import kanban_db as kb
@@ -1849,7 +1851,7 @@ def _closed_news(entry: dict) -> bool:
             conn.close()
     except Exception as exc:
         logger.debug("kanban boomerang-wake: owner-notice read for %s failed: %s", entry.get("task_id"), exc)
-        return False
+        return entry.get("kind") == "mechanical_wake"
 
 
 class _YesRefused(RuntimeError):
@@ -2686,11 +2688,9 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
     entry = dict(row, delegation_id=delegation_id)
     now = _time.time()
     failures: dict = {}
-    try:
-        done = await asyncio.to_thread(_board_delivered, row.get("board"), row["task_id"], delegation_id)
-    except Exception as exc:   # unreadable board: send; the state row still dedupes
-        logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
-        done = set()
+    done = await asyncio.to_thread(wake_queue.done_parts, row, delegation_id)
+    if done is None:
+        return 0
     left = [p for p in row.get("parts") or [] if p not in done]
     sent = 0
     ended = None
@@ -2927,11 +2927,9 @@ async def _flush_batch(runner: Any, state: BoomerangWakeState, chunk: list, now:
             row = live.get(did)
             if not isinstance(row, dict) or not coalescible(row):
                 continue   # flushed, retried or dropped since the caller's snapshot
-            try:
-                done = await asyncio.to_thread(_board_delivered, row.get("board"), row["task_id"], did)
-            except Exception as exc:   # unreadable board: send; the state row still dedupes
-                logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
-                done = set()
+            done = await asyncio.to_thread(wake_queue.done_parts, row, did)
+            if done is None:
+                continue
             if PART_TURN in done:   # receipted before a stop: settle, never resend
                 owed[did] = {"parts": [p for p in row.get("parts") or [] if p != PART_TURN], TURN_RECEIPT: True}
             else:
@@ -4788,9 +4786,9 @@ async def _release_deferred(runner: Any, claims: dict, state: BoomerangWakeState
             waiting = (now - float(entry.get("claimed_at") or now) < DEADMAN_WAIT_MAX_S
                        and await asyncio.to_thread(review_episode_running, state, board, tid, eid))
             answered = not waiting and await asyncio.to_thread(review_episode_answered, state, board, tid, eid)
-        except Exception as exc:   # unreadable board: the page dispatches as today
-            logger.warning("kanban boomerang-wake: deferred deadman page %s unread (%s); dispatching", key, exc)
-            waiting = answered = False
+        except Exception as exc:   # unreadable board: the page dispatches as today; a busy one is asked next tick
+            waiting, answered = is_busy_error(exc), False
+            logger.warning("kanban boomerang-wake: deferred deadman page %s unread (%s); waits=%s", key, exc, waiting)
         if waiting:
             continue
         released += 1
@@ -4851,15 +4849,15 @@ def _closed_verdict(entry: dict) -> Optional[tuple]:
 
 
 async def _superseded_by_terminal(runner: Any, entry: dict, reason: str, state: BoomerangWakeState) -> bool:
-    """True = the claim was closed without a ⚠️ line (verdict on the board); False = take the
+    """True = nothing more to do now (closed without a ⚠️ line, or the board was busy); False = take the
     redispatch/lost path."""
     if entry.get("kind") not in _CLOSED_NOTICE_KINDS or not entry.get("delegation_id"):
         return False
     try:
         found = await asyncio.to_thread(_closed_verdict, entry)
-    except Exception as exc:   # unreadable board: keep today's visible path
+    except Exception as exc:   # unreadable board: keep today's visible path; a busy one: the claim stays for next tick
         logger.debug("kanban boomerang-wake: verdict read for %s failed (%s)", entry["task_id"], exc)
-        return False
+        return is_busy_error(exc)
     if found is None:
         return False
     status, how, summary = found

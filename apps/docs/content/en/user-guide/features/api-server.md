@@ -126,18 +126,21 @@ recorded by an older release) but no answer, so whether the first attempt ran is
 unknown. It is not permission to resend the work under a new key; the first attempt may
 already have run.
 
-After a session is deleted (`DELETE /api/sessions/{id}`), its admissions are kept as
-tombstones. Seven days after the delete they become eligible for pruning; they are
-removed only when a prune pass runs, and until then the key behaves as below.
+After a session is deleted (`DELETE /api/sessions/{id}`), its answers are gone from the
+session store at once, and its admissions are kept as tombstones without any chat text.
+Seven days after the delete the gateway's maintenance removes them (it runs at startup and
+hourly, also with `sessions.auto_prune` off); until then the key behaves as below.
 
-- **Chat Completions:** an exact retry replays the original answer without recreating
-  the session, and the key sent to any other session is refused as a conflict.
-  Once the tombstones are pruned, the key can name new work on a valid new target.
-- **Responses:** replay also needs the response store to keep the key's identity, so
-  it can end before the seven days: settled identities are retained in a bounded
+- **Chat Completions:** an exact retry is refused with 409 `session_deleted` (a streaming
+  retry gets the same code in its error event): nothing runs again and the session is
+  not recreated. The key sent to any other session is refused as
+  a conflict. Once the tombstones are removed, the key can name new work on a valid new target.
+- **Responses:** an exact retry replays the answer while the response store still holds
+  its replay record, and is refused with 409 `session_deleted` after that. The response
+  store also has to keep the key's identity: settled identities are retained in a bounded
   number, and `DELETE /v1/responses/{id}` removes one at once. A key whose identity is
   gone answers 409 `admission_conflict`, even on a live session. Once its identity is
-  gone and its tombstones are pruned, the key can name new work.
+  gone and its tombstones are removed, the key can name new work.
 
 :::note
 By default the response store retains the 1,000 most recently settled identities per
@@ -147,8 +150,8 @@ current default, not a replay guarantee.
 :::
 
 An explicit `X-Hermes-Session-Id` is never remapped. The deleted session's id stays
-retired even after pruning. An exact keyed retry whose identity is still retained there
-replays, and a changed one is refused as a conflict. A request with no retained
+retired even after that. An exact keyed retry whose identity is still retained there
+is answered as above, and a changed one is refused as a conflict. A request with no retained
 identity there, such as a fresh request or a retry whose identity was pruned, is refused
 with `not_found`.
 
@@ -156,7 +159,7 @@ A Chat Completions request without `X-Hermes-Session-Id` derives its session fro
 system prompt and first user message. A deleted session's id is never reused, so a new
 conversation that opens like a deleted one gets a new session, and its later turns land
 on that same session, including after a restart. An exact keyed retry of a turn from the
-deleted conversation is not moved; it replays as described above.
+deleted conversation is not moved; it is answered as described above.
 
 ## Endpoints
 

@@ -28,8 +28,8 @@ from .db_bootstrap import (
     is_migration_step_complete,
     mark_migration_step_complete,
     refuse_schema_version_too_new,
-    run_versioned_migrations,
 )
+from .migrate_once import migrate_once
 from .config import LCMConfig
 from .host_uid_columns import ensure_host_uid_columns, host_uid_values
 from .tail_check import maybe_check_store_tail
@@ -456,11 +456,11 @@ class MessageStore:
             self._conn,
             build_message_fts_spec(),
         )
-        run_versioned_migrations(self._conn)
+        assert self._conn is not None
+        migrate_once(self._conn)
         self._ensure_source_column()
         self._ensure_conversation_id_column()
         self._ensure_time_contract_columns()
-        assert self._conn is not None
         ensure_host_uid_columns(self._conn)
         self._conn.commit()
         ensure_lcm_file_permissions(self.db_path)

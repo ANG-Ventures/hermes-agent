@@ -338,7 +338,8 @@ def _skills_prompt(agent: Any, *, kept: bool = False) -> Optional[str]:
     """Skills index (empty without skills tools).  Focus mode demotes non-coding
     categories to names-only — never hidden, every name stays visible.
     ``kept=True`` (every turn) reads the index the background refresh keeps and never touches the
-    skill folders: None until there is one."""
+    skill folders: None until there is one. A prompt build takes the kept index too, and works one out
+    only when there is none or this process wrote a skill since (``skills_refresh.settled``)."""
     if not any(name in agent.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage']):
         return ""
     # The pointer only replaces the index where the tools it names exist.
@@ -374,7 +375,7 @@ def _skills_prompt(agent: Any, *, kept: bool = False) -> Optional[str]:
     # config.yaml is not in the key: a change there arrives with the next background pass.
     key = ("index", skill_roots_identity(skills_dir), can_read_skills(), _pb._current_session_platform_hint(),
            _pb._oneshot_prompt_variant(), frozenset(tools), frozenset(avail_toolsets), _compact_cats, _promoted, guides)
-    return skills_refresh.read(key, build) if kept else skills_refresh.fresh(key, build)
+    return skills_refresh.read(key, build) if kept else skills_refresh.settled(key, build)
 
 
 def _auto_load_parts(agent: Any) -> list[str]:

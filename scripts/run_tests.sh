@@ -70,6 +70,9 @@ _has_pytest() { [ -n "$1" ] && [ -x "$1" ] && "$1" -c 'import pytest' 2>/dev/nul
 # HERMES_RUNTIME_DIR, a custom HERMES_HOME, a home that already holds a store,
 # or an account without a usable store keep today's per-home layout, unless
 # what they name is the account's store (_avoid_account_stores).
+# On a pool host the worker account's store is ~/.hermes-worker/tools, and an
+# agent's shell exports a card's run home below it (pm.environments.host_root):
+# that inherited HERMES_HOME is not a custom one.
 # Prints the OS account's home when HOME is faked (it is not that home).
 _account_home() {
   local account
@@ -78,16 +81,23 @@ _account_home() {
   [ -n "$account" ] && [ -d "$account" ] && [ ! "$account" -ef "$HOME" ] || return 1
   printf '%s\n' "$account"
 }
-# Prints the account home, then the pinned Python minor.
+# Prints the account home, the first of its stores at this checkout's pins, then the pinned Python minor.
 _account_tool_store() {
-  local account py_minor
+  local account store py_minor
   [ -z "${HERMES_RUNTIME_DIR:-}" ] || return 1
-  case "${HERMES_HOME:-}" in "" | "$HOME/.hermes" | "$HOME/.hermes/"*) ;; *) return 1 ;; esac
-  [ ! -f "$HOME/.hermes/tools/facts.json" ] || return 1
   account="$(_account_home)" || return 1
-  [ -f "$account/.hermes/tools/facts.json" ] && [ -w "$account/.hermes/tools" ] || return 1
-  py_minor="$(_store_has_pins "$account/.hermes/tools")" || return 1
-  printf '%s\n%s\n' "$account" "$py_minor"
+  case "${HERMES_HOME:-}" in
+    "" | "$HOME/.hermes" | "$HOME/.hermes/"* | "$account/.hermes-worker/runs/"*/profiles/*) ;;
+    *) return 1 ;;
+  esac
+  [ ! -f "$HOME/.hermes/tools/facts.json" ] || return 1
+  for store in "$account/.hermes/tools" "$account/.hermes-worker/tools"; do
+    [ -f "$store/facts.json" ] && [ -w "$store" ] || continue
+    py_minor="$(_store_has_pins "$store")" || continue
+    printf '%s\n%s\n%s\n' "$account" "$store" "$py_minor"
+    return 0
+  done
+  return 1
 }
 # The pin rule covers a faked-HOME run that names the account's store itself.
 # An explicit HERMES_RUNTIME_DIR (the recipe lanes used before this runner
@@ -99,12 +109,12 @@ _account_tool_store() {
 # that store is a link into the account's, or when no interpreter can tell
 # which store pm would pick: setup fetches its own Python and would provision
 # whatever that turns out to be.
-# Prints the account's stores: its default home's, and the one
-# HERMES_DATA_DIR_SUFFIX selects (hermes_constants._platform_default_hermes_home).
+# Prints the account's stores: its default home's, the one HERMES_DATA_DIR_SUFFIX
+# selects (hermes_constants._platform_default_hermes_home), and a pool host's worker store.
 _account_stores() {
   local account suffix
   account="$(_account_home)" || return 0
-  for suffix in "" ${HERMES_DATA_DIR_SUFFIX:+"$HERMES_DATA_DIR_SUFFIX"}; do
+  for suffix in "" ${HERMES_DATA_DIR_SUFFIX:+"$HERMES_DATA_DIR_SUFFIX"} -worker; do
     if [ -f "$account/.hermes$suffix/tools/facts.json" ]; then
       printf '%s\n' "$account/.hermes$suffix/tools"
     fi
@@ -219,7 +229,8 @@ _choose_tool_store() {
   local shared account
   shared="$(_account_tool_store)" || { _avoid_account_stores; return; }
   account="${shared%%$'\n'*}"
-  export HERMES_RUNTIME_DIR="$account/.hermes/tools"
+  shared="${shared#*$'\n'}"
+  export HERMES_RUNTIME_DIR="${shared%%$'\n'*}"
   # setup-hermes.sh's uv-managed bootstrap interpreter is the same kind of
   # cache, but only reused: a missing pinned minor would download into it.
   if [ -z "${UV_PYTHON_INSTALL_DIR:-}" ] && [ -w "$account/.local/share/uv/python" ] \
@@ -381,9 +392,13 @@ for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_WORKERS_FORCE
 done
 # Our CI runners preload libeatmydata (fsync does nothing) so throwaway test databases stay in the page cache and
 # never reach the SSD. Dropped here, every test process synced them to disk (t_8a98fb9c). Only that library passes.
-case "${LD_PRELOAD:-}" in
+# A run outside CI gets the same when the library is installed: one agent's test loop did 545,000 fsyncs in ten minutes
+# and was two thirds of its host's drive writes (t_1fef1853). LD_PRELOAD= (set, empty) keeps real fsyncs.
+_no_fsync="${LD_PRELOAD-/usr/lib/$(uname -m)-linux-gnu/libeatmydata.so}"
+[ -n "${LD_PRELOAD+set}" ] || [ -f "$_no_fsync" ] || _no_fsync=""
+case "$_no_fsync" in
   *[[:space:]:]*) ;;
-  */libeatmydata.so | */libeatmydata.so.*) TEST_ENV+=("LD_PRELOAD=$LD_PRELOAD") ;;
+  */libeatmydata.so | */libeatmydata.so.*) TEST_ENV+=("LD_PRELOAD=$_no_fsync") ;;
 esac
 
 # ── Run in hermetic env ──────────────────────────────────────────────────────

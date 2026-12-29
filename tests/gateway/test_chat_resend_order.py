@@ -1091,6 +1091,61 @@ async def test_an_attempt_is_saved_before_its_request_starts(rig, tells, spent):
     assert [row["obligation_id"] for row in sweep_recoverable()] == ([] if spent == 2 else ["X1"])
 
 
+def owed_file(oid, path, *, gone=False):
+    """A reply's file of chat X that failed on its first attempt."""
+    from gateway.delivery_ledger import mark_attempting, mark_failed, record_obligation
+    if not gone:
+        path.write_bytes(b"content")
+    record_obligation(obligation_id=oid, session_key="k-X", platform="telegram", chat_id="X", thread_id=None,
+                      content=f"MEDIA:{path.name}", routing_metadata={
+                          "attachment": {"path": str(path), "voice": False, "media_tag": True}})
+    mark_attempting(oid)
+    mark_failed(oid, "send_path_degraded")
+    set_attempts(oid, 1)
+
+
+@pytest.mark.asyncio
+@TELLS
+@pytest.mark.parametrize("gone", [False, True], ids=["uploaded", "file-gone"])
+async def test_a_files_attempt_is_saved_once_before_its_upload(rig, monkeypatch, tmp_path, tells, gone):
+    """Only ``send()`` tells when its request starts. A file goes out through another method, which may fall back
+    to ``send()``; a file that is gone is a text from the start."""
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    wire, saved = telling(rig) if tells else rig.wire, []
+
+    async def upload(chat_id, file_path, caption=None, metadata=None, **_kwargs):
+        saved.append(attempts("X1"))
+        return await wire.send(chat_id, "as text", metadata=metadata)
+    wire.send_document = upload
+    wire.at_start = lambda _text: saved.append(attempts("X1"))
+    owed_file("X1", tmp_path / "one.pdf", gone=gone)
+    rig.sweep()
+    await rig.state("X1", "delivered")
+    assert saved == ([2] if gone else [2, 2])
+    assert attempts("X1") == 2
+
+
+@pytest.mark.asyncio
+async def test_a_file_whose_fallback_waits_for_the_lock_counts_as_sent(rig, pass_time, monkeypatch, tmp_path):
+    """The upload may have landed, so the row must not stay queued as one that made no request: it would be sent
+    again at every deadline, without end."""
+    monkeypatch.setenv("HERMES_MEDIA_ALLOW_DIRS", str(tmp_path))
+    wire, uploads = telling(rig), []
+    wire.locked["X"] = asyncio.Event()
+
+    async def upload(chat_id, file_path, caption=None, metadata=None, **_kwargs):
+        uploads.append(file_path)
+        return await wire.send(chat_id, "as text", metadata=metadata)
+    wire.send_document = upload
+    owed_file("X1", tmp_path / "one.pdf")
+    rig.sweep()
+    await async_wait_until(lambda: uploads)
+    await rig.quiet()
+    await pass_time(DEADLINE + 1)
+    await rig.state("X1", "failed")
+    assert (len(uploads), attempts("X1")) == (1, 2)
+
+
 @pytest.mark.asyncio
 @TELLS
 async def test_no_request_starts_when_its_attempt_cannot_be_saved(rig, monkeypatch, tells):

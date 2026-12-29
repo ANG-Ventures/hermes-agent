@@ -6,14 +6,12 @@ import pytest
 from gateway.session_api_turn import _settled_api_result
 from gateway.session_authority import admission_row
 from gateway.session_bot import _admission_outcome
-from gateway.session_ingress_media import native_inputs_root
 from gateway.session_persistence import authority_persistence
 from gateway.session_results import _redacted, admission_result, finish_result, retain_result
-from persistence.authority.runtime import parse_mutation
 from persistence.core.canonical import canonical_json
 from session_rules.results import compact_result
 from tests.fixtures.storage_holder import (
-    admission_result_key, encode_result, load_result, raw_holder, retired_result_fields)
+    admission_result_key, encode_result, load_result, raw_holder)
 from tests.fixtures.storage_seed import seed_session
 
 REPLY = 'x' * 2000
@@ -91,26 +89,6 @@ def test_an_old_shape_result_committed_before_the_upgrade_replays_exactly(owner)
         assert conn.execute('SELECT value FROM state_meta WHERE key=?', (admission_result_key(admission_id),)).fetchone()[0] == old
 
 
-def test_a_deleted_session_keeps_the_exact_retry_reply(owner):
-    """Retirement drops the transcript copies; the reply itself must survive the new format."""
-    seed_session(owner.persistence, 'gone', 'api_server')
-    row, expected = _turn(owner, 'gone', 1, [])
-    snap = owner.persistence.sessions.get('gone')
-    owner.persistence.runtime.mutate(owner.epoch, principal_id='human', session_id='gone', request_id='del',
-                                     command=parse_mutation('delete', {}), expected_revision=snap.runtime_revision,
-                                     expected_generation=snap.runtime_generation, media_root=str(native_inputs_root()), owner=None)
-    retired = admission_result(authority_persistence(owner), row['admission_id'])
-    assert retired['result']['final_response'] == REPLY and retired['result']['messages'] == []
-    assert retired['usage'] == expected['usage']
-    # Retirement decodes before compacting: its row is what it kept from a pre-LC-9 row, byte for byte.
-    transcript_fields = retired_result_fields()
-    kept = {**expected, 'result': {**{k: v for k, v in expected['result'].items() if k not in transcript_fields},
-                                   'messages': []}}
-    with raw_holder(owner.persistence)._read_ctx() as conn:
-        raw = conn.execute('SELECT value FROM state_meta WHERE key=?', (admission_result_key(row['admission_id']),)).fetchone()[0]
-    assert raw == canonical_json(kept)
-
-
 def _stored_round_trip(owner, result, request_id='r'):
     seed_session(owner.persistence, request_id, 'api_server')
     owner.persistence.admissions.admit(epoch=owner.epoch, principal_id='api', session_id=request_id,
@@ -146,7 +124,7 @@ _LEGACY = {'result': {'final_response': REPLY, '_messages_are_turn_suffix': True
 ])
 def test_any_stored_row_reads_back_as_the_pre_change_shape(owner, result, copies):
     """Every row, new or written by an earlier release, decodes to the identical dict, key order
-    included, before and after its session is deleted. Message fields are not format metadata,
+    included. Message fields are not format metadata,
     and a producer-built ``_stored`` is never taken for the envelope."""
     admission_id, expected = _stored_round_trip(owner, result)
     if copies is None:  # the row as an earlier release wrote it
@@ -158,12 +136,3 @@ def test_any_stored_row_reads_back_as_the_pre_change_shape(owner, result, copies
     assert copies is None or raw.count(REPLY) == copies
     assert json.dumps(admission_result(authority_persistence(owner), admission_id)) == json.dumps(expected)
     assert json.dumps(load_result(json.dumps(encode_result(expected)))) == json.dumps(expected)
-    # Retirement rewrites the row (keys sorted) without its transcript copies; nothing else changes.
-    snap = owner.persistence.sessions.get('r')
-    owner.persistence.runtime.mutate(owner.epoch, principal_id='human', session_id='r', request_id='del',
-                                     command=parse_mutation('delete', {}), expected_revision=snap.runtime_revision,
-                                     expected_generation=snap.runtime_generation, media_root=str(native_inputs_root()), owner=None)
-    transcript_fields = retired_result_fields()
-    kept = json.loads(canonical_json({**expected, 'result': {
-        **{k: v for k, v in expected['result'].items() if k not in transcript_fields}, 'messages': []}}))
-    assert json.dumps(admission_result(authority_persistence(owner), admission_id)) == json.dumps(kept)

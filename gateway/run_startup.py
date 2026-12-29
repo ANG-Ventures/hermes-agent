@@ -1033,6 +1033,9 @@ class GatewayStartupMixin:
             await count_crash_left_turns(self, max_age)
         with _log_suppressed(logging.WARNING, "Exact active-turn recovery on startup failed: %s"):
             resumed = await self.async_session_store.recover_interrupted_turns(max_age_seconds=max_age)
+        with _log_suppressed(logging.WARNING, "Interrupted progress accounting failed: %s"):
+            from gateway.stuck_loop_counts import credit_interrupted_progress
+            await credit_interrupted_progress(self)
         return resumed, ledgered
 
     async def _ledger_crash_left_replies(self, max_age_seconds: int) -> int:

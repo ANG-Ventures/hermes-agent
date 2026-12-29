@@ -12,7 +12,7 @@ from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 from tests.hermes_cli.linear_fake import PERSON, FakeLinear
 from tests.hermes_cli.test_kanban_linear_masked_texts import LINE, VALUE
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board as _native_board, _candidate, _native
-from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, KEY, LONG, OLD, Board
+from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, KEY, LONG, OLD, Board, lift
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -148,6 +148,7 @@ def test_a_move_beside_a_recorded_collision_does_not_end_it(tmp_path, monkeypatc
 @pytest.mark.parametrize("waits", [False, True], ids=["nothing_unsent", "agent_unsent"])
 def test_a_refused_description_on_an_issue_a_person_created_is_held_until_it_is_corrected(tmp_path, monkeypatch,
                                                                                          all_assignees_spawnable, text, waits):
+    lift(monkeypatch)
     fake = FakeLinear()
     _inject(monkeypatch, fake)
     _native_board(tmp_path, monkeypatch, creators=[PERSON])

@@ -336,15 +336,25 @@ class ChatResends:
     async def _send(self, adapter, row: dict, relay: bool, progress: "SendProgress") -> Any:
         from gateway.delivery_ledger import RECOVERED_MARKER
         from gateway.platforms._shared import request_starts, send_progress
+        item = (row.get("routing_metadata") or {}).get("attachment")
         send_progress.set(progress)  # this task's own context
-        if getattr(adapter, "tells_request_start", False) is not True:
+        if item or getattr(adapter, "tells_request_start", False) is not True:
             await request_starts()
-        content = row["content"]
-        if row.get("needs_marker"):
-            content = row.get("marker", RECOVERED_MARKER) + content
+            send_progress.set(None)  # a file that falls back to ``send()`` is not back to "nothing sent"
+        marker = row.get("marker", RECOVERED_MARKER) if row.get("needs_marker") else ""
+        content, send_file = marker + row["content"], None
         metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
-        send = (send_relay_obligation(self.runner, adapter, row, content, metadata) if relay else
-                adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata))
+        if item:
+            from gateway.platforms.base import _media_failure_text
+            from gateway.platforms.base_attachment_ledger import attachment_name, attachment_resend
+            send_file = await attachment_resend(self.runner, adapter, row, item, marker)
+            content = _media_failure_text("file", attachment_name(item))  # said when the file is gone
+        if relay:
+            send = send_relay_obligation(self.runner, adapter, row, content, metadata, send_file)
+        elif send_file is not None:
+            send = send_file(metadata)
+        else:
+            send = adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
         if (row.get("session_key") or "").startswith("cron:"):
             send = recording_cron_delivery(send, partial(record_replayed_cron, row))
         return await send

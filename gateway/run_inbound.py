@@ -1691,8 +1691,8 @@ class GatewayInboundMixin(
                 return None
             # External-drain new-turn gate: when NAS engaged an external drain (.drain_request.json,
             # seen by _drain_control_watcher), refuse to START new turns so the in-flight set can
-            # only fall to zero. Reversible.
-            if self._external_drain_active:
+            # only fall to zero. Reversible. The durable queue keeps a person's message queued instead.
+            if self._external_drain_active and getattr(event, "_claimed_before_external_drain", False) is not True:
                 logger.info("Refusing new turn for session %s — external drain active.", _quick_key)
                 return t("gateway.busy.draining_maintenance")
 
@@ -2336,11 +2336,11 @@ class GatewayInboundMixin(
         _msg_custom_providers = []
         with suppress(Exception):
             _msg_cfg = _load_gateway_config()
-            _msg_model_cfg = _msg_cfg.get("model", {})
+            from hermes_cli.runtime_provider_custom import default_model_block
+            _msg_model_cfg = default_model_block(_msg_cfg) or {}
             if isinstance(_msg_model_cfg, dict):
-                _msg_raw_ctx = _msg_model_cfg.get("context_length")
-                if _msg_raw_ctx is not None:
-                    _msg_config_ctx = int(_msg_raw_ctx)
+                if _msg_model_cfg.get("context_length") is not None:
+                    _msg_config_ctx = int(_msg_model_cfg["context_length"])
             try:
                 from hermes_cli.config import get_compatible_custom_providers
 

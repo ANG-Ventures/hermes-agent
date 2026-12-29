@@ -383,13 +383,17 @@ def _spend_claim(store, obligation_id: str) -> None:
         _unspent_claims.discard(obligation_id)
 
 
-def _routing_snapshot(metadata: Optional[dict]) -> dict[str, str]:
-    """Persist only the routing discriminators, never arbitrary outbound metadata."""
-    return {key: value for key in ("scope_id", "user_id", "profile")
-            if isinstance(value := (metadata or {}).get(key), str) and value.strip()}
+def _routing_snapshot(metadata: Optional[dict]) -> dict[str, Any]:
+    """Persist only the routing discriminators and, for an attachment's row, which file it is
+    (``base_attachment_ledger``), never arbitrary outbound metadata."""
+    snapshot: dict[str, Any] = {key: value for key in ("scope_id", "user_id", "profile")
+                                if isinstance(value := (metadata or {}).get(key), str) and value.strip()}
+    if isinstance(attachment := (metadata or {}).get("attachment"), dict):
+        snapshot["attachment"] = attachment
+    return snapshot
 
 
-def _decode_routing_snapshot(raw: Optional[str]) -> dict[str, str]:
+def _decode_routing_snapshot(raw: Optional[str]) -> dict[str, Any]:
     try:
         value = json.loads(raw) if raw else None
     except (TypeError, ValueError):

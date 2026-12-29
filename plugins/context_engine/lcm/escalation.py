@@ -28,6 +28,13 @@ from .tokens import count_tokens
 logger = logging.getLogger(__name__)
 
 
+# Smallest output cap sent on a summary or condensation call. Thinking counts toward the cap, and Anthropic's
+# guidance for Claude 5.6 asks for at least 16,000 on a summary. Measured on claude-sonnet-5-6 (the
+# ``compression`` route), 2026-12-28 15:26 to 12-29 10:15 PST: 5 summaries were cut off, at caps of 9,536 to
+# 14,154. It is a cap, not a target: the prompt still asks for ``token_budget`` tokens.
+SUMMARY_MIN_MAX_TOKENS = 16_000
+
+
 # Strip inline reasoning blocks emitted by thinking models (MiniMax-M2.7,
 # GLM-5.1, Qwen QwQ, DeepSeek R1, etc.) before persisting summary text.
 # Without this, the reasoning content — which often quotes the summarizer
@@ -537,6 +544,10 @@ def _summary_refusal_reason(response, max_tokens: int) -> Optional[str]:
     return None
 
 
+def _summary_schema_failed(response) -> bool:
+    return getattr(response.choices[0], "finish_reason", None) == "schema_enforcement_failed"
+
+
 def _summary_cut_off(response) -> bool:
     """True when the reply holds summary text that stopped at the output cap."""
     finish_reason = getattr(response.choices[0], "finish_reason", None)
@@ -548,9 +559,13 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
                            route: dict | None = None) -> Optional[str]:
     """Call the Hermes auxiliary LLM for summarization.
 
+    ``max_tokens`` is the summary's own budget; the call never sends less than
+    ``SUMMARY_MIN_MAX_TOKENS``. Refusal detection keeps reading the budget.
+
     ``route`` pins ``call_llm`` kwargs (provider/model/base_url/...) from an
     ``auxiliary.compression.fallback_chain`` entry instead of ``model``.
     """
+    output_cap = max(max_tokens, SUMMARY_MIN_MAX_TOKENS)
     try:
         from agent.auxiliary_client import call_llm
         from agent.conversation_compression_deadline import waiting_for_summary_model
@@ -560,12 +575,13 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
             "route_info": route_info,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.3,
-            "max_tokens": max_tokens,
+            "max_tokens": output_cap,
             # t_3494b652: the same classification labels call_llm's attempt row
             # outcome=refusal, so it agrees with the outcome=refusal line below.
             "response_validator": lambda r: (
                 "refusal" if _summary_refusal_reason(r, max_tokens)
-                else "truncated" if _summary_cut_off(r) else None
+                else "truncated" if _summary_cut_off(r)
+                else "schema_enforcement_failed" if _summary_schema_failed(r) else None
             ),
         }
         if route:
@@ -582,7 +598,9 @@ def _call_llm_for_summary(prompt: str, max_tokens: int,
         if refusal:
             raise SummaryRefusedError(refusal)
         if _summary_cut_off(response):
-            raise SummaryTruncatedError(f"finish_reason=length at max_tokens={max_tokens}")
+            raise SummaryTruncatedError(f"finish_reason=length at max_tokens={output_cap}")
+        if _summary_schema_failed(response):
+            raise RuntimeError("finish_reason=schema_enforcement_failed")  # handled below like any failed call
         content = _summary_content(response)
         sanitized = _sanitize_reasoning_summary(content)
         if content.strip() and not sanitized:

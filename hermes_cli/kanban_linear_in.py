@@ -37,6 +37,7 @@ own events (``edited``, ``reprioritized``, ``commented``) on an existing card, n
 """
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from dataclasses import dataclass, field
@@ -47,6 +48,7 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_mask as km
+from hermes_cli import kanban_linear_quota as lq
 from hermes_cli.kanban_backend_setting import LIVE_PANEL_KEY
 
 _DDL = (
@@ -63,6 +65,9 @@ _DDL = (
 )
 RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
 CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read the card's own texts back
+UNDATED = "undated"       # likewise, no revision: "<when first seen> <hash>" of the text :func:`waits_for_date` lets a card wait for
+WAITS = "linear_text_undated"   # why it is pending then
+DATED_WITHIN = 30         # seconds. Linear took up to 1.1 s; one linear-sync may flush a card twice within less (after_verb)
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 
@@ -258,6 +263,7 @@ def mark_confirmed(conn, iid: str, at: str) -> None:
     """Outbound may confirm a card before the first poll of its board, and by a read older than its last one."""
     conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
     _mark(conn, iid, [CONFIRMED], max(at, _watermark(conn, iid, CONFIRMED)))
+    conn.execute("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", (iid, UNDATED))
 
 
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
@@ -317,7 +323,7 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
                                lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
     except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
-        if merges:   # one that ``person.takeable`` does not ask: the flush holds the text and says so in Linear
+        if merges and changes.keys() & set(lo.TEXT_FIELDS):   # not asked by ``person.takeable``: the flush holds it and says so
             person.leave_to_flush(conn, task.id)
             raise _Pending() from None
         report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
@@ -339,29 +345,63 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
                            enrollment_id=enr.capture_enrollment_id)
         accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text
-        if merges and "priority" in given:
-            person.agree(conn, task.id, given["priority"])
     report.applied.append((task.id, sorted(changes)))
 
 
-def saved_again(conn, transport: Any, rev: Any, remote: Optional[dict]) -> str:
+def _save_dates(conn, transport: Any, rev: Any, remote: Optional[dict]) -> tuple:
     """t_608c7a7b: a person saved a title or description that collides with nothing: the card ``rev`` is unsent, but only
     for our record of its last import or for a status, while its title, description and priority are the confirmed ones.
-    When ``remote``, its issue, was last changed; '' if that is not so, or the read may only be behind. A send of ours that
-    was taken back here and may have landed counts as unsent text."""
+    ``(when remote, its issue, was last changed, the latest such date of what the card has)``; two '' if that is not so, or
+    nothing dates what the card has. A send of ours that was taken back here and may have landed counts as unsent text."""
     from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_person as person
     if rev.kind != "card" or not remote or remote.get("ack_issue") or not person.edits(conn, rev, remote):
-        return ""
+        return "", ""
     if lo.unsent_fields(conn, rev.key, rev.payload["state"]) != set(lo.GUARDED) or any(
             sent not in (None, confirmed) for confirmed, sent in lo._rows(conn, rev.key).values()):
-        return ""
+        return "", ""
     # A save differs from our record there. If it does not, the person took the save back that the board has.
     if not (remote.get("record_stale") or cp.last_proven(conn, rev.key, remote)):
-        return ""
+        return "", ""
     iid, at = transport._card_iid(rev.key), getattr(remote, "updated_at", "")   # of the read that has the text
     if not _watermark(conn, iid, CONFIRMED):   # its last confirmation was not dated: the read may be older than that
-        return ""
-    return at if at > max(_watermark(conn, iid, f) for f in (*lo.TEXT_FIELDS, CONFIRMED)) else ""
+        return "", ""
+    return at, max(_watermark(conn, iid, f) for f in (*lo.TEXT_FIELDS, CONFIRMED))
+
+
+def saved_again(conn, transport: Any, rev: Any, remote: Optional[dict]) -> str:
+    """The date of a save as :func:`_save_dates` says, '' if there is none or the read may only be behind."""
+    at, last = _save_dates(conn, transport, rev, remote)
+    return at if at > last else ""
+
+
+def _importable(conn, transport: Any, rev: Any, remote: Optional[dict]) -> Optional[dict]:
+    """The title and description of ``remote`` as they go into the card ``rev``. None: they do not, whatever their date."""
+    from hermes_cli import kanban_linear_out as lo
+    live, state = lo._texts(remote), rev.payload["state"]
+    if live is None:
+        return None
+    if native := getattr(remote, "native", None):   # a person's own issue: the poll does not take each text of it
+        from hermes_cli.kanban_linear_transport import _native_egress
+        if _native_egress(native.get("title"), native.get("description"), real_text=transport.real_text, large=transport.large):
+            return None
+    return None if lo.origin_in_linear(live["body"], state["body"]) else km.imported(conn, rev.key, live, state["body"])
+
+
+def waits_for_date(conn, transport: Any, rev: Any, remote: Optional[dict]) -> bool:
+    """t_181c3f2d: ``remote`` has a save as :func:`_save_dates` says under the very date of what the card has. Linear shows a
+    new text before its new ``updatedAt`` at times, for about a second. Never imported: the card waits for a later read.
+    False, and the card is held, when one :data:`DATED_WITHIN` later still has the same text so. Caller holds the lock."""
+    from hermes_cli import kanban_linear_out as lo
+    at, last = _save_dates(conn, transport, rev, remote)
+    if not at or at != last or _importable(conn, transport, rev, remote) is None:
+        return False
+    iid, text, now = transport._card_iid(rev.key), lo.text_hash(json.dumps(lo._texts(remote))), int(lq.now())
+    first, _, seen = _watermark(conn, iid, UNDATED).partition(" ")
+    if seen == text:
+        return 0 <= now - int(first) < DATED_WITHIN
+    with kb.write_txn(conn):
+        _mark(conn, iid, [UNDATED], f"{now} {text}")
+    return True
 
 
 def second_import(conn, transport: Any, rev: Any, remote: Optional[dict]) -> tuple:
@@ -369,15 +409,10 @@ def second_import(conn, transport: Any, rev: Any, remote: Optional[dict]) -> tup
     decision)``; no decision: the flush goes on, and holds a text that the card cannot take. Who saved it is unknown: only
     the poll reads that. Caller holds the board sync lock."""
     from hermes_cli import kanban_linear_out as lo, kanban_linear_person as person
-    at, live = saved_again(conn, transport, rev, remote), lo._texts(remote)
-    if not at or live is None:
-        return rev, remote, None
-    if native := getattr(remote, "native", None):   # a person's own issue: the poll does not take each text of it
-        from hermes_cli.kanban_linear_transport import _native_egress
-        if _native_egress(native.get("title"), native.get("description"), real_text=transport.real_text, large=transport.large):
-            return rev, remote, None
-    state = rev.payload["state"]
-    given = None if lo.origin_in_linear(live["body"], state["body"]) else km.imported(conn, rev.key, live, state["body"])
+    at = saved_again(conn, transport, rev, remote)
+    if not at:
+        return rev, remote, (lo.PENDING, WAITS) if waits_for_date(conn, transport, rev, remote) else None
+    given, state = _importable(conn, transport, rev, remote), rev.payload["state"]
     if given is None:
         return rev, remote, None
     changes = {f: v for f, v in given.items() if v != state[f]}
@@ -399,7 +434,12 @@ def second_import(conn, transport: Any, rev: Any, remote: Optional[dict]) -> tup
     except Exception:   # health: allow BLE001 -- as every read of a flush: whatever stopped it, the card waits
         return now, remote, (lo.PENDING, "read_failed")
     older = getattr(remote, "updated_at", at) < at   # than the save just taken in: it says nothing of the card
-    return now, remote, (lo.PENDING, person.MOVED) if older or saved_again(conn, transport, now, remote) else None
+    return now, remote, (lo.PENDING, person.MOVED) if older or later_save(conn, transport, now, remote) else None
+
+
+def later_save(conn, transport: Any, rev: Any, remote: Optional[dict]) -> bool:
+    """``remote``, read after a send without a text or after an import, has a person's save that the next flush takes."""
+    return bool(saved_again(conn, transport, rev, remote)) or waits_for_date(conn, transport, rev, remote)
 
 
 def _ack_current(conn, enr: InEnrollment, kind: str, key: str) -> None:
@@ -612,7 +652,7 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport, t
             # before workflow reconciliation can retire a previous status-only hold.
             from hermes_cli import kanban_linear_out as lo
             if getattr(transport, "person_edits", False):
-                try:   # a text the board cannot take is held, the other one and a priority are not
+                try:   # a text the board cannot take is held, the other one is not
                     _apply_fields(conn, enr, it, iid, task, report, transport)
                 except _Pending:   # its flush judges the texts, or sends what a release let stand over them
                     report.skipped_pending.append(task.id)

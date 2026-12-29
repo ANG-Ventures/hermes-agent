@@ -120,14 +120,19 @@ async def _answered(chat, *texts):
     assert of_a() == list(texts)
 
 
-def _ledger_states():
+def _stored(table, column):
+    """*column* of every row of *table* on disk, oldest first (a stopped gateway has closed its handles)."""
     from hermes_constants import get_hermes_home
-    states = []
+    values = []
     for path in get_hermes_home().rglob('*.db'):
         with sqlite3.connect(f'file:{path}?mode=ro', uri=True) as db:
-            if db.execute("select 1 from sqlite_master where name = 'delivery_obligations'").fetchone():
-                states += [row[0] for row in db.execute('select state from delivery_obligations order by rowid')]
-    return states
+            if db.execute('select 1 from sqlite_master where name = ?', (table,)).fetchone():
+                values += [row[0] for row in db.execute(f'select {column} from {table} order by rowid')]
+    return values
+
+
+def _ledger_states():
+    return _stored('delivery_obligations', 'state')
 
 
 @pytest.mark.asyncio
@@ -371,3 +376,117 @@ async def test_a_reply_handed_over_during_a_restart_wait_is_waited_for(monkeypat
     assert 'three' not in chat.ran
     _reopen_after_restart(chat.runner, 'test')
     await _answered(chat, 'one', 'two', 'three')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
+@pytest.mark.parametrize('ended_by', ['/stop', '/new', 'teardown'])
+async def test_only_a_reply_the_user_did_not_stop_is_still_owed_at_the_next_boot(monkeypatch, queue, ended_by, held):
+    from gateway import delivery_ledger
+    chat = await _chat(monkeypatch)
+    await _sending(chat, held)
+    if ended_by == 'teardown':
+        await chat.adapter.cancel_background_tasks()
+    else:
+        await chat.say(ended_by)
+        await async_wait_until(lambda: not chat.adapter._background_tasks, what='every sender to end')
+    assert 'reply to ' + held not in chat.adapter.sent
+    pid, _started = delivery_ledger._owner_stamp()
+    monkeypatch.setattr(delivery_ledger, '_owner_stamp', lambda: (pid + 1, 1))  # the next boot
+    monkeypatch.setattr(delivery_ledger, '_owner_alive', lambda pid, started: False)
+    resent = [row['content'] for row in delivery_ledger.sweep_recoverable()]
+    assert ('reply to ' + held in resent) is (ended_by == 'teardown')
+
+
+@pytest.mark.asyncio
+async def test_an_external_drain_keeps_messages_queued_and_answers_them_when_it_lifts(monkeypatch, durable_chat_queue):
+    chat = await _chat(monkeypatch)
+    await _sending(chat, 'one')
+    monkeypatch.setattr(chat.runner, '_running', True)
+    chat.runner._enter_external_drain()
+    chat.adapter.release('reply to one')
+    await _drain_exited(chat)
+    await chat.say('three')  # one that arrives during it
+    await async_wait_until(lambda: 'three' in _statuses(chat.authority), what='message 3 saved')
+    await _drain_exited(chat)
+    assert _statuses(chat.authority) == {'one': 'terminal', 'two': 'queued', 'three': 'queued'}
+    await async_wait_until(lambda: any('saved' in text for text in chat.adapter.sent), what='the notice')
+    assert not any('resend' in text for text in chat.adapter.sent)
+    chat.runner._exit_external_drain()
+    await _answered(chat, 'one', 'two', 'three')
+
+
+@pytest.mark.asyncio
+async def test_an_external_drain_that_begins_during_the_claims_checks_keeps_the_message(monkeypatch, durable_chat_queue):
+    import gateway.session_queue_batch as batching
+    chat = await _chat(monkeypatch)
+    monkeypatch.setattr(chat.runner, '_running', True)
+    ready_batch = batching.ready_batch
+
+    async def drain_begins(*args):
+        chat.runner._enter_external_drain()
+        return await ready_batch(*args)
+    monkeypatch.setattr(batching, 'ready_batch', drain_begins)
+    await chat.say('one')
+    await async_wait_until(lambda: any('saved' in text for text in chat.adapter.sent), what='the notice')
+    assert _statuses(chat.authority) == {'one': 'queued'} and not chat.ran
+    monkeypatch.setattr(batching, 'ready_batch', ready_batch)
+    chat.runner._exit_external_drain()
+    await _answered(chat, 'one')
+
+
+@pytest.mark.asyncio
+async def test_a_turn_claimed_as_an_external_drain_begins_runs(monkeypatch, durable_chat_queue):
+    import gateway.session_ingress_context as context
+    chat = await _chat(monkeypatch)
+    monkeypatch.setattr(chat.runner, '_running', True)
+
+    async def drain_begins(runner, provenance):  # awaited between the claim and the turn's own gate
+        runner._enter_external_drain()
+    monkeypatch.setattr(context, 'relay_link_ready', drain_begins)
+    await chat.say('one')
+    await _answered(chat, 'one')
+
+
+async def _stopped(runner):
+    """The real stop, whose drain budget the hung send uses up. Main's settle then waited 45 s more for it."""
+    runner._running, runner._restart_drain_timeout, runner._cron_drain_timeout = True, 0.2, 0.2
+    await asyncio.wait_for(runner.stop(restart=True), 20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
+async def test_a_hung_send_does_not_hold_a_restart_past_its_drain_budget(monkeypatch, durable_chat_queue, held):
+    chat = await _chat(monkeypatch)
+    await _sending(chat, held, ('one', 'two', 'three'))
+    await _stopped(chat.runner)
+    assert _stored('session_admissions', 'status')[-1] == 'queued'
+    assert 'three' not in chat.ran
+    assert 'attempting' in _ledger_states(), 'the cut reply is not owed to the next boot'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ended_by', ['/stop', 'teardown'])
+async def test_a_file_cut_after_its_text_is_owed_unless_the_user_stopped_it(monkeypatch, tmp_path, queue, ended_by):
+    from gateway import delivery_ledger
+    monkeypatch.setenv('HERMES_MEDIA_ALLOW_DIRS', str(tmp_path))
+    file, uploading = tmp_path / 'report.pdf', asyncio.Event()
+    file.write_bytes(b'content')
+
+    class Uploading(HeldAdapter):
+        async def send_document(self, *_args, **_kwargs):
+            uploading.set()
+            await asyncio.Event().wait()
+    chat = await _chat(monkeypatch, adapter=Uploading())
+    await chat.say(f'here MEDIA:{file}')
+    await asyncio.wait_for(uploading.wait(), 15)
+    if ended_by == 'teardown':
+        await chat.adapter.cancel_background_tasks()
+    else:
+        await chat.say(ended_by)
+        await async_wait_until(lambda: not chat.adapter._background_tasks, what='every sender to end')
+    pid, _started = delivery_ledger._owner_stamp()
+    monkeypatch.setattr(delivery_ledger, '_owner_stamp', lambda: (pid + 1, 1))  # the next boot
+    monkeypatch.setattr(delivery_ledger, '_owner_alive', lambda pid, started: False)
+    owed = [row['routing_metadata']['attachment']['path'] for row in delivery_ledger.sweep_recoverable()]
+    assert owed == ([str(file)] if ended_by == 'teardown' else [])

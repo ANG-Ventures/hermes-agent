@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from hermes_cli import kanban_records as records, record_switch
@@ -36,6 +36,7 @@ class Requirements:
     host: Optional[str]
     reach: tuple[str, ...]
     none_declared: bool
+    host_from_body: bool = field(default=False, compare=False, repr=False)
 
 
 class AttrRefused(ValueError):
@@ -123,17 +124,24 @@ def attrs_from_body(body: Optional[str], *, aliases: Iterable[str] = (),
 
 
 def board_attrs(body):
-    from hermes_cli import kanban_db as kb, kanban_worker_pool as pool
+    from hermes_cli import kanban_worker_pool as pool
 
     if not (pool.PIN_LINE_RE.search(body or "") or pool.REACH_LINE_RE.search(body or "")):
         return attrs_from_body(body)
+    cfg, hosts, aliases = pin_registry()
+    pin, ignored = pool.resolve_pin(body, hosts, aliases)
+    return attrs_from_body(body, aliases=(*cfg.reach_aliases, *cfg.hosts), pin=pin or ignored)
+
+
+def pin_registry():
+    from hermes_cli import kanban_db as kb, kanban_worker_pool as pool
+
     fleet = kb.kanban_home() / "fleet"
     cfg = pool.read_pool(fleet, kanban_cfg=kb._board_home_kanban_cfg())
     # No-plan placement still knows registry pins when pool validation fails.
     hosts = cfg.hosts or pool.known_host_ids(fleet)
     aliases = cfg.pin_aliases or pool.pin_aliases(fleet)
-    pin, ignored = pool.resolve_pin(body, hosts, aliases)
-    return attrs_from_body(body, aliases=(*cfg.reach_aliases, *cfg.hosts), pin=pin or ignored)
+    return cfg, hosts, aliases
 
 
 def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Attr, ...]:
@@ -150,7 +158,34 @@ def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Att
 
 
 def requirements(conn: sqlite3.Connection, task_id: str) -> Requirements:
-    rows = read_attrs(conn, task_id, "requires", "host", "reach")
+    return from_attrs(read_attrs(conn, task_id, "requires", "host", "reach"))
+
+
+def batch_requirements(conn, ids):
+    grouped = {tid: [] for tid in ids}
+    if not grouped:
+        return {}
+    marks = ','.join('?' * len(grouped))
+    for tid, *values in conn.execute(
+        "SELECT task_id,name,value,strength,source,reason,set_by,set_at FROM task_attrs "
+        f"WHERE task_id IN ({marks}) AND removed_at IS NULL AND name IN ('requires','host','reach') "
+        "ORDER BY id", tuple(grouped)
+    ):
+        grouped[tid].append(Attr(*values))
+    return {tid: from_attrs(rows) for tid, rows in grouped.items()}
+
+
+def placement_lines(req: Requirements, *, include_host: bool = True) -> str:
+    """Read-only view for legacy parsers. Body writes delegate the pin to pin_body."""
+    fields = (
+        ("host", (req.host,) if include_host and req.host else ()),
+        ("requires", req.hard + (("none",) if req.none_declared else ())),
+        ("reach", req.reach),
+    )
+    return "\n".join(f"{name}: {', '.join(values)}" for name, values in fields if values)
+
+
+def from_attrs(rows) -> Requirements:
     need = [a for a in rows if a.name == "requires" and a.value != "none"]
     hosts = [a.value for a in rows if a.name == "host" and a.source != "body"] or [
         a.value for a in rows if a.name == "host"]
@@ -158,6 +193,7 @@ def requirements(conn: sqlite3.Connection, task_id: str) -> Requirements:
         hard=tuple(a.value for a in need if a.strength == "hard"),
         soft=tuple(a.value for a in need if a.strength == "soft"),
         host=hosts[-1] if hosts else None,
+        host_from_body=bool(hosts) and not any(a.name == "host" and a.source != "body" for a in rows),
         reach=tuple(a.value for a in rows if a.name == "reach"),
         none_declared=any(a.name == "requires" and a.value == "none" for a in rows))
 
@@ -221,6 +257,6 @@ def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str]) -> No
             if actual != wanted:
                 replace_body(conn, task_id, wanted)
     except Exception as exc:
-        if mode == "on" or not conn.in_transaction:  # SQLite may have aborted the outer write
+        if mode == "on" or record_switch.mode("placement") == "on" or not conn.in_transaction:  # SQLite may have aborted the outer write
             raise
         records.failed("attrs", exc)

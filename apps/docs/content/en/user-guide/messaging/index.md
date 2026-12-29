@@ -426,8 +426,9 @@ gateway:
   a text or call. A gateway that runs no platform with an id is ignored as a whole.
 - iMessages and SMS from him count when the host keeps a text store (`var/text-portal/text.db` under the root home).
   `imessage` then needs his phone number with country code and the e-mail address of his Apple account. Nothing is sent
-  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind. A text can take a minute to
-  reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
+  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind with the Mac's own Messages.
+  Another phone line that is behind stops nothing: the text's ledger line names it under `unread_lines`, and an answer
+  he sent there may be missed. A text can take a minute to reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
   texts on to the Mac.
 - Texts and calls go through `skills-shared/communication/get-ace-attention` under the root home. Without that script
   nothing is sent.
@@ -469,7 +470,8 @@ ask. Asks that do not block never text or call. The same rules apply: any activi
 nothing for an ask that is being timed when a gateway on the host reconnects or another gateway restarts. Only the
 gateway of the default profile does this. When it restarts itself, the 15 minutes of each open blocking ask start again
 once it listens, unless that ask was already texted, or was cancelled by any activity from him or a text or call by hand
-since the filing, the daily limit or the `OFF` file. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
+since the filing, the daily limit or the `OFF` file. An ask that a call read out
+before its text gets only the text. It reads the ledger every 15 seconds for at most 2 seconds; while that fails, nothing is sent
 about filed asks. `reach` is read from the root `config.yaml` when the gateway starts, and needs `owner_ids`.
 
 ### Session continuity

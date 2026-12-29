@@ -76,30 +76,48 @@ def _prune_unlocked(conn, now: float) -> None:
     conn.execute(
         """DELETE FROM delivery_obligations
            WHERE state IN ('delivered', 'abandoned') AND updated_at < ?""", (now - OBLIGATION_RETENTION_SECONDS,))
-    # Own bound for rows that will never be resent: abandoned rows (oldest first), then failed rows whose
-    # chat is dead or whose retries are spent (oldest first). Any other failed row is still owed (reconnect,
-    # flood, backoff, boot sweep) and is neither counted nor evicted; pending/attempting rows are in flight.
+    # Runs in every reply's transaction, so the usual cases below read no rows: fetching one hands the GIL
+    # over, and with many turns running a scan of the full table held the write lock for seconds.
+    total, undelivered = conn.execute(
+        "SELECT COUNT(*), COUNT(CASE WHEN state IN ('failed', 'abandoned') THEN 1 END) FROM delivery_obligations"
+    ).fetchone()
+    if undelivered > OBLIGATION_MAX_UNDELIVERED_ROWS:
+        total -= _evict_unresendable(conn)
+    excess = total - OBLIGATION_MAX_ROWS
+    if excess > 0:  # Shared cap: delivered first, then rows no resend will deliver, then the owed/in-flight rest.
+        excess -= conn.execute(
+            """DELETE FROM delivery_obligations WHERE obligation_id IN (
+                   SELECT obligation_id FROM delivery_obligations WHERE state='delivered'
+                   ORDER BY updated_at, rowid LIMIT ?)""", (excess,)).rowcount
+    if excess > 0:
+        _evict_undelivered(conn, excess)
+
+
+def _evict_unresendable(conn) -> int:
+    """Own bound for rows that will never be resent: abandoned rows (oldest first), then failed rows whose
+    chat is dead or whose retries are spent (oldest first). Any other failed row is still owed (reconnect,
+    flood, backoff, boot sweep) and is neither counted nor evicted; pending/attempting rows are in flight."""
     terminal = [oid for oid, state, platform, err, attempts, kind in conn.execute(
         """SELECT obligation_id, state, platform, last_error, attempts, error_kind FROM delivery_obligations
            WHERE state IN ('failed', 'abandoned')
            ORDER BY CASE state WHEN 'abandoned' THEN 0 ELSE 1 END, created_at ASC""").fetchall()
         if state == "abandoned" or is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS, error_kind=kind)]
-    excess = len(terminal) - OBLIGATION_MAX_UNDELIVERED_ROWS
-    if excess > 0:
-        conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?", [(oid,) for oid in terminal[:excess]])
-    total = conn.execute("SELECT COUNT(*) FROM delivery_obligations").fetchone()[0]
-    if total > OBLIGATION_MAX_ROWS:
-        # Shared cap: delivered first, then rows no resend will deliver, then the owed/in-flight rest.
-        def _rank(state, platform, err, attempts, kind):
-            if state in ("delivered", "abandoned"):
-                return 0 if state == "delivered" else 1
-            dead = state == "failed" and is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS, error_kind=kind)
-            return 2 if dead else 3
-        rows = sorted(conn.execute(
-            "SELECT obligation_id, state, platform, last_error, attempts, error_kind, updated_at FROM delivery_obligations"
-        ).fetchall(), key=lambda r: (_rank(*r[1:6]), r[6]))
-        conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?",
-                         [(r[0],) for r in rows[:total - OBLIGATION_MAX_ROWS]])
+    evicted = terminal[:max(len(terminal) - OBLIGATION_MAX_UNDELIVERED_ROWS, 0)]
+    conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?", [(oid,) for oid in evicted])
+    return len(evicted)
+
+
+def _evict_undelivered(conn, excess: int) -> None:
+    """Drop *excess* rows of a table with no delivered row left: abandoned, then dead failures, then the rest."""
+    def _rank(state, platform, err, attempts, kind):
+        if state == "abandoned":
+            return 1
+        dead = state == "failed" and is_unresendable(platform, err, attempts, max_attempts=OBLIGATION_MAX_ATTEMPTS, error_kind=kind)
+        return 2 if dead else 3
+    rows = sorted(conn.execute(
+        "SELECT obligation_id, state, platform, last_error, attempts, error_kind, updated_at FROM delivery_obligations"
+    ).fetchall(), key=lambda r: (_rank(*r[1:6]), r[6]))
+    conn.executemany("DELETE FROM delivery_obligations WHERE obligation_id=?", [(r[0],) for r in rows[:excess]])
 
 
 def _claimed_row(oid, session_key, platform, chat_id, thread_id, content, attempts, profile, *,

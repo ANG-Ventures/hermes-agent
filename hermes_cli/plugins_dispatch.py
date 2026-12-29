@@ -269,11 +269,14 @@ def _hook_call_identity(kwargs: dict[str, Any], hook_name: str = "") -> Optional
     hook as if a callback had timed out (upstream #98382). The identity is already in the
     payload; nothing new is plumbed. Deliberately not ``api_request_id`` — one API request
     carries many tool calls, which would re-collapse the keys.
+
+    An exit's ``provisional`` end of a turn and the turn's own end are two calls: the second carries the
+    final record, and must run while a slow callback still works on the first.
     """
     for field in _HOOK_CALL_IDENTITY_FIELDS.get(hook_name, ("tool_call_id", "turn_id")):
         value = kwargs.get(field)
         if isinstance(value, str) and value:
-            return value
+            return f"{value}:provisional" if kwargs.get("provisional") is True else value
     return None
 
 

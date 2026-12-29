@@ -154,9 +154,10 @@ def load_cards(root: Path, sids: list[str]) -> tuple[list[dict], list[str]]:
                     blocked[r["task_id"]] = str(payload.get("reason") or "")
                 elif payload.get("parent"):
                     waits[r["task_id"]].add(str(payload["parent"]))
+            from hermes_cli import kanban_db as kb
             parents = collections.defaultdict(list)
             for r in _chunked(conn, "SELECT l.child_id AS task_id, l.parent_id, p.status FROM task_links l "
-                                    "LEFT JOIN tasks p ON p.id = l.parent_id WHERE l.kind IN ('blocks','after-merge') "
+                                    f"LEFT JOIN tasks p ON p.id = l.parent_id WHERE l.kind IN ('blocks','after-merge'){kb.unreleased_sql(conn)} "
                                     "AND l.child_id IN ({}) ORDER BY l.parent_id", ids, order="parent_id"):
                 if (r["status"] or "") not in TERMINAL:
                     parents[r["task_id"]].append(r["parent_id"])
@@ -638,7 +639,7 @@ def gates(r: dict) -> list[dict]:
     g("6b'", "No fleet PR closed-unmerged without a close record on its card", not closed and not unread,
       f"unrecorded closed-unmerged={len(closed)} {' '.join(closed[:12])}; unreadable={unread} "
       "(audit each with ang-git §5)")
-    g("7", "mem0 fact hygiene", False, "not derivable from the board")
+    g("7", "Memory fact hygiene", False, "not derivable from the board")
     g("8", "Cron/alerts committed", False, "not derivable from the board; check cron/jobs.json on origin")
     noflip = r["flips"].get("no flip named", [])
     g("9", "Loose ends triaged (every open card names what flips it)", not noflip,

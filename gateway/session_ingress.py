@@ -133,14 +133,36 @@ async def admit_message(authority, event):
             del adopters[receipt.admission_id]
 
 
-def owe_reply(authority, event):
+async def reply_sent(authority, event):
     """The task waiting on *event* now sends its reply: until it is out no drain claims a turn of that chat
-    (``previous_reply_out``). Kept per chat, not per session: /new and a reopened restart start another drain."""
-    route, sender = event._reply_sender
+    (``previous_reply_out``), and the settlement that calls this waits. Kept per chat, not per session: /new and a
+    reopened restart start another drain."""
     released = event._gateway_marker_released = asyncio.Event()  # set by the adapter's ``_release_turn_marker``
-    sender.add_done_callback(lambda _task: released.set())
-    _registry(authority, 'replies_owed').setdefault(route, []).append((released, sender, event.source))
-    return released
+    _owe(authority, *event._reply_sender, event.source, released)
+    while not released.is_set():
+        with suppress(TimeoutError):
+            await asyncio.wait_for(released.wait(), 1.0)
+        if reply_waits_over(authority):
+            return
+
+
+def _owe(authority, route, sender, source, released):
+    owed, reply = _registry(authority, 'replies_owed'), (released, sender, source)
+    owed.setdefault(route, []).append(reply)
+
+    def ended(_task):
+        released.set()
+        if reply in (replies := owed.get(route, [])):
+            replies.remove(reply)
+            if not replies:
+                del owed[route]
+    sender.add_done_callback(ended)
+
+
+def reply_waits_over(authority):
+    """No settlement waits for a reply any longer: the profile retires, or a stop has spent its drain budget
+    (``stop_managed_turns``). The send goes on until its adapter is torn down; the ledger still owes it."""
+    return authority.retiring or getattr(authority, 'drain_budget_spent', False)
 
 
 async def previous_reply_out(authority, ref, live):
@@ -157,9 +179,32 @@ async def previous_reply_out(authority, ref, live):
     return True
 
 
+def waits_out_external_drain(authority, ref, row):
+    """A person's message, which an operator's external drain keeps queued: claimed, the turn gate in
+    ``_handle_message`` would answer it with the maintenance notice and settle it. That gate lets internal and API
+    turns run, and managed workers never reach it. A finite prompt (``chat -q``) still gets the notice: its caller
+    waits for a verdict."""
+    payload = row['payload']
+    if 'native_text_v1' in payload:
+        return True
+    from gateway.config import Platform
+    from gateway.session_managed_worker import managed_policy
+    from gateway.session_operator import is_viewer_input
+    return (is_viewer_input(row) and payload.get('finite') is not True
+            and authority.sessions[ref.session_id].source.platform != Platform.API_SERVER
+            and managed_policy(authority, ref) is None)
+
+
+def require_no_external_drain(authority, ref, first):
+    """The claim's gate: the head stays queued during an external drain (``resume_paused_drains`` wakes it)."""
+    if (first is not None and getattr(getattr(authority, 'runner', None), '_external_drain_active', False)
+            and waits_out_external_drain(authority, ref, first)):
+        raise AuthorityRefusal('runtime_draining')
+
+
 def resume_paused_drains(runner):
-    """A restart was called off and no external drain is on: messages whose drain exited for it are answered now,
-    not at the chat's next message. No-op for a profile that is being retired."""
+    """A restart was called off or an external drain lifted, and the other is not on: messages whose drain exited
+    for it are answered now, not at the chat's next message. No-op for a profile that is being retired."""
     from gateway.session_authorities import serving_authorities
     for authority in serving_authorities(runner):
         paused, authority.paused_by_drain = authority.paused_by_drain, {}
@@ -363,6 +408,9 @@ def pause_notice(authority, ref, reason):
     live.pause_notified_at = now
     if reason == 'runtime_draining':
         # Transient: the row runs when the restarted owner drains it, so /reset would be wrong advice.
+        runner = getattr(authority, 'runner', None)
+        if getattr(runner, '_external_drain_active', False) and not getattr(runner, '_draining', False):
+            return '⏳ Hermes is paused for maintenance — your message is saved and will be answered when it is back.'
         return '⏳ Hermes is restarting — your message is saved and will be answered when it is back.'
     if reason == 'session_busy':
         # Transient: queued behind work already running on this conversation (a worker execution).
@@ -442,6 +490,9 @@ async def _execute_claimed(authority, ref, row):
     # Only an adapter task awaiting a native waiter drains the adapter's pending slot after this turn;
     # a relay or restart-recovered row has none, so nothing may be parked there for it (#137565).
     event._adapter_drains_after = native
+    # Claimed before any external drain began (the claim refuses it during one), so one that begins now runs it.
+    event._claimed_before_external_drain = waits_out_external_drain(authority, ref, row)
+    event._reply_route = route  # the chat its no-waiter reply goes to: a /new moves the session off it meanwhile
     event._admission_raw = raw  # its own owner (or none) for its turn and its no-waiter reply
     if event.internal and 'gateway_session_id' in event.metadata:
         # Main's ownership proof (802fd5782f3): the session the pre-claim check just validated, so the
@@ -695,26 +746,51 @@ async def deliver_settled(authority, admission_id):
         # Settled with nothing (left) to send: its reply streamed, or it had none.
         await close_settled_turn(authority, admission_id)
         return
+    # Its own task, which /stop and /new can cancel (``cancel_owed_reply``) without cancelling this settlement.
+    send = asyncio.create_task(_send_settled(authority, admission_id, delivery))
+    while not send.done():
+        await asyncio.wait({send}, timeout=1.0)
+        if reply_waits_over(authority):
+            return
+    if not send.cancelled():
+        send.result()
+
+
+async def _send_settled(authority, admission_id, delivery):
     adapter, event, session_key, response, home = delivery
-    delivered = False
+    # Registered by the task itself: a cancel before its first step would skip the ``finally`` below.
+    send = asyncio.current_task()
+    assert send is not None  # deliver_settled runs this as a task
+    _owe(authority, getattr(event, '_reply_route', None) or session_key, send,
+         getattr(event, 'source', None), asyncio.Event())
+    if (sends := getattr(adapter, '_background_tasks', None)) is not None:
+        sends.add(send)  # ended with the adapter, as an adapter task's own send is
+        send.add_done_callback(sends.discard)
+    outcome, owed = ProcessingOutcome.FAILURE, False
     try:
         with await _execution_scope(authority, home), _adapter_turn(adapter, event):
-            delivered = await deliver_response(adapter, event, session_key, response)
+            if await deliver_response(adapter, event, session_key, response):
+                outcome = ProcessingOutcome.SUCCESS
+    except asyncio.CancelledError as cut:
+        outcome, owed = ProcessingOutcome.CANCELLED, USER_STOP not in cut.args
+        raise
     except Exception:
         logger.exception('Delivery of settled admission %s failed', admission_id)
     finally:
         # Held until the send returns: an empty map means every settled reply was handed over.
         authority.pending_deliveries.pop(admission_id, None)
-        # The ledgered send already released the marker; an empty or failed send owes no more.
-        await _release_turn_marker(authority, event)
-        await close_producer_turn(
-            authority, admission_id, ProcessingOutcome.SUCCESS if delivered else ProcessingOutcome.FAILURE)
+        # The ledgered send already released the marker; an empty, failed or stopped send owes no more. A reply cut
+        # by a teardown before it was ledgered keeps it, for the next boot.
+        if not owed:
+            await _release_turn_marker(authority, event)
+        await close_producer_turn(authority, admission_id, outcome)
 
 
 async def deliver_response(adapter, event, session_key, response):
     """Send a turn's reply; whether it was delivered (``_process_message_background``'s verdict:
     nothing to send, or at least one send that succeeded)."""
     from gateway.platforms.base import _thread_metadata_for_event, _mark_notify_metadata
+    from gateway.platforms.base_attachment_ledger import owing_attachments
     from gateway.profile_scope_prefetch import prefetched_delivery_scopes
     text, ttl = adapter._unwrap_ephemeral(response)
     if not text:
@@ -726,11 +802,12 @@ async def deliver_response(adapter, event, session_key, response):
     async with prefetched_delivery_scopes(adapter, event), AsyncExitStack() as cleanup:
         extracted = await adapter._extract_response_content(text, event, session_key, is_ephemeral_response=ttl > 0, cleanup=cleanup)
         metadata = _mark_notify_metadata(_thread_metadata_for_event(event))
-        if extracted.text_content and not voice_only:
-            await adapter._send_final_text(event, session_key, extracted.text_content,
-                                           metadata, ttl > 0, ttl, results.append)
-        await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results) or voice_only,
-                                           record_delivery=results.append)
+        async with owing_attachments(adapter, event, session_key, extracted, metadata, ephemeral=ttl > 0):
+            if extracted.text_content and not voice_only:
+                await adapter._send_final_text(event, session_key, extracted.text_content,
+                                               metadata, ttl > 0, ttl, results.append)
+            await adapter._deliver_attachments(event, extracted, metadata, anything_sent=bool(results) or voice_only,
+                                               record_delivery=results.append)
     if voice_only and not results:
         return True  # the voice delivered it
     return any(getattr(result, 'success', False) for result in results if result is not None)

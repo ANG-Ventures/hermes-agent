@@ -2861,7 +2861,6 @@ def cache_stats_line(canonical_usage: Any, prompt_tokens: Any) -> Optional[str]:
     )
 
 
-
 def _is_named_endpoint(provider_name: str) -> bool:
     """A provider name that is no built-in's id: the key of a configured custom entry. A built-in's alias
     (``solar``) counts as one, as at dispatch: only the id shadows an entry. Reads no config."""
@@ -3390,14 +3389,15 @@ def _external_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
 
 
 def _pricing_entry_from_metadata(
-    metadata: dict[str, dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str
+    metadata: dict[str, dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str,
+    rejected: Optional[set[str]] = None,  # filled with the rates the listing declares as varying
 ) -> Optional[PricingEntry]:
     if model_id not in metadata:
         return None
     pricing = metadata[model_id].get("pricing")
     if not isinstance(pricing, Mapping):  # catalogs cache ``pricing`` verbatim; a non-object is no price
         pricing = {}
-    rejected: set[str] = set()
+    rejected = set() if rejected is None else rejected
 
     def rate(key: str, *aliases: str) -> Optional[Decimal]:
         raw = pricing.get(key)
@@ -3432,7 +3432,6 @@ def _pricing_entry_from_metadata(
         request_cost=request, source="provider_models_api", source_url=source_url,
         pricing_version=pricing_version, fetched_at=_UTC_NOW(),
     )
-
 
 
 def _trusted_models_dev_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
@@ -3516,6 +3515,20 @@ def _registry_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     )
 
 
+def _vendor_named_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
+    """The vendor's rate for a ``vendor/model`` id (``moonshotai/Kimi-K2.7-Code``) on a remote named custom endpoint
+    that lists no price. ``acct/claude-...`` names no vendor; a route with no address (a reprice) may be localhost."""
+    from hermes_cli.model_normalize import detect_vendor
+
+    prefix, _, bare = route.model.partition("/")
+    vendor = _infer_vendor_from_model(bare) or detect_vendor(bare)  # the first spells it as the snapshot is keyed
+    local = route.provider in {"custom", "local"} or not (host := base_url_hostname(route.base_url)) or is_loopback_host(host)
+    if route.billing_mode != "unknown" or local or "/" in bare or {"x-ai": "xai"}.get(prefix.lower(), prefix.lower()) != vendor:
+        return None
+    route = replace(route, provider=vendor, model=_normalize_kimi_membership_model(bare) if vendor == "moonshotai" else bare)
+    return _registry_pricing_entry(route) or _lookup_official_docs_pricing(route)
+
+
 def get_pricing_entry(
     model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None,
     api_key: Optional[str] = None, at: Optional[datetime] = None,
@@ -3527,10 +3540,7 @@ def get_pricing_entry(
 
 
 def _resolve_pricing_entry(
-    model_name: str,
-    provider: Optional[str] = None,
-    base_url: Optional[str] = None,
-    api_key: Optional[str] = None,
+    model_name: str, provider: Optional[str] = None, base_url: Optional[str] = None, api_key: Optional[str] = None,
 ) -> Optional[PricingEntry]:
     route = resolve_billing_route(model_name, provider=provider, base_url=base_url)
     if _is_unpriced_proxy_route(route):
@@ -3544,18 +3554,8 @@ def _resolve_pricing_entry(
     if route.provider == "openrouter":
         if registry_entry is not None:
             return _external_pricing_entry(route) or registry_entry
-        # Notional relays (openai-codex, provider: openrouter routes) and any
-        # model absent from the curated snapshot price from the configured
-        # external catalog — models.dev by default, OpenRouter as fallback
-        # (config.yaml `pricing.external_source`). See _external_pricing_entry.
-        #
-        # Curated snapshot FIRST for the OpenAI family: a freshly-launched
-        # model (gpt-6-astra, 2026-09-04) reached the fleet's codex lane the
-        # same day and was priced in _OFFICIAL_DOCS_PRICING in the same PR —
-        # but models.dev/OpenRouter lagged, so every astra turn resolved to
-        # source="none"/$0 while a correct entry sat unused. The docstring
-        # above (external is consulted only AFTER the snapshot misses) is the
-        # contract; this makes the notional route honor it.
+        # Curated snapshot before the external catalog (_external_pricing_entry): catalogs lag a launch, and
+        # gpt-6-astra (2026-09-04) booked $0 on every turn while its snapshot row sat unused.
         snapshot = _OFFICIAL_DOCS_PRICING.get(("openrouter", route.model.lower()))
         if snapshot is not None:
             return snapshot
@@ -3576,15 +3576,16 @@ def _resolve_pricing_entry(
     bundled_entry = _lookup_official_docs_pricing(route)
     if bundled_entry:
         return bundled_entry
+    varies: set[str] = set()
     if route.base_url:
         from agent.fork_ext.relay_headers import naming_route
         with naming_route(route.provider, base_url=route.base_url):
             entry = _pricing_entry_from_metadata(
                 fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""), route.model,
-                source_url=f"{route.base_url.rstrip('/')}/models", pricing_version="openai-compatible-models-api")
+                source_url=f"{route.base_url.rstrip('/')}/models", pricing_version="openai-compatible-models-api", rejected=varies)
         if entry:
             return entry
-    return _trusted_models_dev_pricing_entry(route)
+    return _trusted_models_dev_pricing_entry(route) or (None if varies else _vendor_named_pricing_entry(route))
 
 
 # Usage-field candidate paths per API shape: (input/prompt total, output, cache
@@ -3663,10 +3664,8 @@ def is_known_model(
     _via_proxy = (_resolve_notional_custom_lane(_prov, base_url) or _prov) in NOTIONAL_PROXY_PROVIDERS
     if route.provider == "openrouter" or (route.base_url and not _via_proxy):
         return True
-    # The registry row (config/model-meta.json) prices the id on the record path ahead of the
-    # snapshot (_resolve_pricing_entry), so it is a rate here too: a local file read, no network,
-    # probed only on routes that would otherwise be decided by the snapshot (every return above is True).
-    # Without it a registry-priced id (glm-5.3-cyber) read as unpriced to the fleet-variant gate.
+    # The registry row (config/model-meta.json) prices the id on the record path ahead of the snapshot, so it is
+    # a rate here too (a local read, no network): without it glm-5.3-cyber read as unpriced to the fleet-variant gate.
     try:
         if _registry_pricing_entry(route) is not None:
             return True

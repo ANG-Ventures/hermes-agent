@@ -246,8 +246,8 @@ def restart_codec_mutations() -> list[Mutation]:
             "branch-classification: force compact encoding for armed entries",
             lambda p: replace_once(
                 p,
-                "if replay_marks or replay_request_ids or armed or strike:",
-                "if replay_marks or replay_request_ids or strike:",
+                "if replay_marks or replay_request_ids or armed or strike or checkpoint:",
+                "if replay_marks or replay_request_ids or strike or checkpoint:",
             ),
         ),
     ]

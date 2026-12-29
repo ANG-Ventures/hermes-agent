@@ -57,7 +57,6 @@ async def test_deleted_session_idempotency_key_does_not_run_again(api, owner):
     async with TestClient(TestServer(_app(api))) as client:
         status, first = await _post(client, 'session-a')
         assert status == 200, first
-        original = _content(first)
         status, conflict = await _post(client, 'session-b')
         assert status == 409 and conflict['error']['code'] == 'admission_conflict', conflict
 
@@ -68,7 +67,7 @@ async def test_deleted_session_idempotency_key_does_not_run_again(api, owner):
         assert calls == ['same body']
 
         status, same = await _post(client, 'session-a')
-        assert status == 200 and _content(same) == original, same
+        assert status == 409 and same['error']['code'] == 'session_deleted', same
         assert owner.persistence.sessions.get('session-a') is None
 
         status, fresh = await _post(client, 'session-b', key='fresh-key', content='new body')
