@@ -9371,7 +9371,7 @@ def _add_comment_txn(
         if grant_id is None and not _is_delegated_child():
             receipt = _persist_cron_receipt(
                 conn, task_id, int(cur.lastrowid or 0), author.strip(), body.strip(), now)
-        _actors.stamp_comment(conn, cur.lastrowid, author=author.strip(), run_id=run_id, session_ref=session_ref,
+        _actors.stamp_comment(conn, cur.lastrowid, author=author.strip(), run_id=run_id,
                               grant_id=grant_id, cron_job=receipt[0] if receipt else None)
         _append_event(
             conn,
@@ -9715,7 +9715,7 @@ def _insert_comment(
         "INSERT INTO task_comments (task_id, author, body, run_id, session_ref, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)", (task_id, author, body, run_id, session_ref, created_at),
     )
-    _actors.stamp_comment(conn, cur.lastrowid, author=author, run_id=run_id, session_ref=session_ref)
+    _actors.stamp_comment(conn, cur.lastrowid, author=author, run_id=run_id)
     _krp.record_comment(conn, task_id, body, run_id=run_id)
     _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
 
@@ -17923,7 +17923,7 @@ def triage_resolve_task(
                     _run_id, _sess_ref, now,
                 ),
             )
-            _actors.stamp_comment(conn, cur.lastrowid, author=actor.strip(), run_id=_run_id, session_ref=_sess_ref)
+            _actors.stamp_comment(conn, cur.lastrowid, author=actor.strip(), run_id=_run_id)
             _krp.record_comment(conn, task_id, reason, run_id=_run_id)
             _krv.record_comment(conn, task_id, said, cur.lastrowid)
         _append_event(

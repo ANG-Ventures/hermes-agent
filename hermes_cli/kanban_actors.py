@@ -156,30 +156,38 @@ def may_rule(actor: Actor, proof: str) -> bool:
     return actor.operator and proof in RULING_PROOFS
 
 
-def _proof(author, run_id, grant_id, cron_job):
-    from hermes_cli import kanban_db as kb
+def _proof(author, actor, run_id, grant_id, cron_job):
+    from hermes_cli import kanban_db as kb, kanban_identity as ident
 
     if cron_job:
         return "cron"
-    if not grant_id and author.lower().endswith(_SUBAGENT):
+    if grant_id:
+        return "grant"
+    if author.lower().endswith(_SUBAGENT):
         return "run" if run_id else "none"
-    # A session fingerprint alone is not evidence of a gateway. Reuse the kernel's
-    # worker fence and operator check, not the spelling of a label or grant prefix.
-    source = records.comment_proof(author, run_id=run_id, grant_id=grant_id)
-    if source == "operator":
-        return "token" if kb._operator_token_state() == "ok" else "gateway"
-    return {"worker_run": "run", "grant": "grant"}.get(source, "none")
+    if run_id is not None or ident.worker_ancestor_profile():
+        return "run"
+    if author.lower().startswith(_UNVERIFIED) or _GRANT.match(author.lower()):
+        return "none"
+    # Same two checks as operator_label_proven, kept separate so token rotation
+    # cannot relabel a token as gateway. The CLI accepts a token for any alias;
+    # only the kernel's operator labels qualify for gateway ancestry.
+    operator_label = ident.is_operator_label(author)
+    if (operator_label or actor.operator) and kb._operator_token_state() == "ok":
+        return "token"
+    if operator_label and ident._runs_under_operator_gateway(author):
+        return "gateway"
+    return "none"
 
 
-def _fields(author, proof):
-    actor = resolve(author)
+def _fields(author, actor, proof):
     return actor.id, actor.kind, proof, int(author.strip().lower().endswith(_SUBAGENT))
 
 
 _UPDATE = "UPDATE task_comments SET actor_id=?, actor_kind=?, actor_proof=?, via_child=? WHERE id=?"
 
 
-def stamp_comment(conn, comment_id, *, author, run_id=None, session_ref=None, grant_id=None,
+def stamp_comment(conn, comment_id, *, author, run_id=None, grant_id=None,
                   cron_job=None, proof=None):
     """Stamp this INSERT, including savepoint probes. Replay passes an explicit 'none'.
 
@@ -190,7 +198,8 @@ def stamp_comment(conn, comment_id, *, author, run_id=None, session_ref=None, gr
     if mode == "off":
         return
     try:
-        fields = _fields(author, proof or _proof(author, run_id, grant_id, cron_job))
+        actor = resolve(author)
+        fields = _fields(author, actor, proof or _proof(author, actor, run_id, grant_id, cron_job))
         conn.execute(_UPDATE, (*fields, comment_id))
     except Exception as exc:
         if mode == "on" or not conn.in_transaction:
@@ -218,14 +227,26 @@ def backfill(conn, *, apply=False):
         raise ValueError("enable records.actors before applying")
     counts = Counter()
     with records._reading("comment attribution"), kb.write_txn(conn) if apply else nullcontext():
-        for table in ("tasks", "task_comments", "task_events"):
+        for table in ("tasks", "task_comments", "task_events", "board_identity"):
             if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
                 raise records.RecordsAbsent(table)
         events = {}
-        for tid, run, raw in conn.execute(
-                "SELECT e.task_id,e.run_id,e.payload FROM task_events e JOIN tasks t ON t.id=e.task_id "
-                "WHERE e.kind='commented' AND t.status NOT IN ('done','archived')"):
+        # Import appends a boundary per card after copying all its events. Trust
+        # only later events. If the boundary was pruned, fail closed on copies.
+        copied = conn.execute("SELECT source_board_id FROM board_identity").fetchone()
+        for tid, run, raw, session, eid, boundary in conn.execute(
+                "SELECT e.task_id,e.run_id,e.payload,e.actor_session_id,e.id,"
+                "MAX(CASE WHEN e.kind='imported' THEN e.id END) OVER (PARTITION BY e.task_id) "
+                "FROM task_events e JOIN tasks t ON t.id=e.task_id "
+                "WHERE e.kind IN ('commented','imported') AND t.status NOT IN ('done','archived')"):
+            if boundary is not None and eid <= boundary:
+                continue
+            if copied and copied[0] and boundary is None:
+                continue
             payload = kb._json_dict(raw)
+            # Older journal replay copied payloads but never the event actor.
+            if payload.get("replayed") or (payload.get("grant_id") and not session):
+                continue
             cid = payload.get("comment_id")
             if type(cid) is int:
                 events[tid, cid] = payload, run
@@ -234,7 +255,7 @@ def backfill(conn, *, apply=False):
                 "WHERE t.status NOT IN ('done','archived') AND c.actor_proof IS NULL"):
             payload, run = events.get((tid, cid), ({}, None))
             proof = _historical_proof(payload, run, author, grant, job)
-            fields = _fields(author, proof)
+            fields = _fields(author, resolve(author), proof)
             counts[f"{fields[1]}/{proof}"] += 1
             if apply:
                 conn.execute(_UPDATE, (*fields, cid))
