@@ -1490,9 +1490,18 @@ def test_the_wait_and_the_time_of_one_call_are_shared_by_its_ids(stores, make, q
         hs.retain({"document_id": doc, "content": f"text of {doc}"})
     hs.writing = set(docs)
 
+    asked, real = threading.Event(), hs.handle
+
+    def handle(method, path, *a):
+        if path == "/ext/fleet/memory-delete":
+            asked.set()
+        return real(method, path, *a)
+    monkeypatch.setattr(hs, "handle", handle)
+
     def one_after_another():   # each is free 0.2 s after the one before it: past 0.3 s in all, within it for each
+        asked.wait(30)         # from the first delete on: a slow start of the provider is not part of the wait
         while hs.writing:
-            time.sleep(0.2)
+            time.sleep(0.2 if len(hs.writing) < 4 else 0.05)
             hs.writing.discard(min(hs.writing))
     freed = threading.Thread(target=one_after_another)
     freed.start()
