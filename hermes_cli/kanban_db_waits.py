@@ -285,13 +285,14 @@ def _repair(conn, task_id, status, body, waits, *, apply, source):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
-    for wid, name, origin, opened, state, target, due in waits:
+    for wid, name, origin, opened, state, target, due, writer, closer in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
-            if not stale and (origin is not None or (eid is None and audit)):
+            if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
-        elif stale or (known and name == 'unknown' and ('unknown', None, None) not in specs):
+        elif stale or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
+                       and (name, target, due) not in specs):
             replace.append(wid)
         elif not known:
             missing.clear()
@@ -299,7 +300,8 @@ def _repair(conn, task_id, status, body, waits, *, apply, source):
             missing.discard((name, target, due))
     if apply:
         if replace:
-            close_waits(conn, task_id, state='withdrawn', ids=replace)
+            # An edited body can later restore the same predicate. This isn't a manual close.
+            close_waits(conn, task_id, state='withdrawn', ids=replace, closed_by='wait_reconcile')
         if missing:
             _open(conn, task_id, [spec for spec in specs if spec in missing], data, eid, run, source)
     return bool(missing or replace)
@@ -317,7 +319,7 @@ def reconcile(conn, *, apply=True, source='event'):
     # Only open waits are indexed. Group history once rather than scan it for each card.
     by_card = {}
     for tid, *wait in conn.execute(
-            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at "
+            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"):
         by_card.setdefault(tid, []).append(wait)

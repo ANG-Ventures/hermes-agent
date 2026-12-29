@@ -271,6 +271,20 @@ def test_markdown_gate(c, reason):
     assert rows(c) == [('pr_merged', 'o/r#1', event(c))]
 
 
+def test_body_predicate_changes_in_same_park(c, recover):
+    from hermes_cli import kanban_wait_backfill as bf
+    t = card(c, body='unblock_when: event:foo')
+    assert kb.block_task(c, t, kind='needs_input', reason='pending')
+    eid = event(c)
+    assert rows(c) == [('event', 'foo', eid)]
+    for target in ('bar', 'foo'):
+        assert kb.edit_task(c, t, body='unblock_when: event:' + target)
+        assert bf.main(['--check']) == 1
+        recover()
+        assert rows(c) == [('event', target, eid)]
+        assert bf.main(['--check']) == 0
+
+
 def test_undo_replacement(c, recover):
     from hermes_cli import kanban_wait_backfill as bf
     t = card(c)
