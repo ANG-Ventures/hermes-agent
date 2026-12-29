@@ -17,9 +17,6 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
 
 ROOT = Path(__file__).resolve().parents[2]
-OLD_SID = "20261201_100000_old"
-LIVE_SID = "20261208_100000_live"
-KEY = "agent:main:discord:group:chat-op:u1"
 _IDENTITY = ("HERMES_SESSION_", "HERMES_KANBAN_", "HERMES_PROFILE", "HERMES_CRON_")
 
 
@@ -30,32 +27,28 @@ def _actor(aid, label, kind="operator_agent", aliases=()):
 
 @pytest.fixture
 def board(tmp_path, monkeypatch):
-    """A board whose operator chat rotated from OLD_SID (ended) to LIVE_SID."""
-    from hermes_state import SessionDB
+    """A board whose operator chat was moved off its configured session by ``/resume`` (no parent link)."""
+    from gateway.config import GatewayConfig, Platform
+    from gateway.session import SessionSource, SessionStore
 
     home = Path(os.environ["HERMES_HOME"])
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     for name in [k for k in os.environ if k.startswith(_IDENTITY)]:
         monkeypatch.delenv(name)
     kb.init_db()
-    origin = json.dumps({"platform": "discord", "chat_id": "chat-op", "chat_type": "group",
-                         "user_id": "u1", "scope_id": "g1"})
-    db = SessionDB()
-    try:
-        db.create_session(session_id=OLD_SID, source="discord", session_key=KEY, origin_json=origin)
-        db.end_session(OLD_SID, "session_switch")
-        db.create_session(session_id=LIVE_SID, source="discord", session_key=KEY, origin_json=origin,
-                          parent_session_id=OLD_SID)
-    finally:
-        db.close()
+    store = SessionStore(home / "sessions", GatewayConfig(sessions_dir=home / "sessions"))
+    resumed, named = (store.get_or_create_session(SessionSource(
+        platform=Platform.DISCORD, chat_id=chat, chat_type="group", user_id="u1", scope_id="g1"))
+        for chat in ("chat-before", "chat-op"))
+    store.switch_session(named.session_key, resumed.session_id)
     (home / "config").mkdir(exist_ok=True)
     (home / "config" / "actors.json").write_text(json.dumps({
         "schema": 1, "external_prefixes": [], "actors": [
             _actor("apollo", "human:apollo", aliases=("human:apollo", "default", "user")),
             _actor("agora", None),
             _actor("some-cron", None, kind="automation")]}))
-    (home / "config" / "pipeline-owner.json").write_text(json.dumps({"session": OLD_SID}))
-    return home
+    (home / "config" / "pipeline-owner.json").write_text(json.dumps({"session": named.session_id}))
+    return home, resumed.session_id
 
 
 def _create(*args):
@@ -69,8 +62,9 @@ def _create(*args):
 
 
 def test_remote_operator_agent_card_is_homed_and_wakes_the_live_session(board):
+    _, live_sid = board
     card = _create("--created-by", "agora", "--home", "operator")
-    assert card["home"] == LIVE_SID
+    assert card["home"] == live_sid
     with kb.connect_closing() as conn:
         assert [(s["chat_id"], s["delivery_mode"]) for s in kbn.list_notify_subs(conn, card["id"])] == [
             ("chat-op", "notify+wake")]
@@ -81,6 +75,10 @@ def test_other_creators_keep_the_operator_pseudo_home(board, creator):
     assert _create(*creator, "--home", "operator")["home"] == kb.OPERATOR_HOME_SESSION
 
 
+def test_an_explicit_pseudo_home_is_kept(board):
+    assert _create("--created-by", "agora", "--home", "operator:apollo")["home"] == kb.OPERATOR_HOME_SESSION
+
+
 def test_no_live_operator_session_still_mints_on_the_pseudo_home(board):
-    (board / "config" / "pipeline-owner.json").write_text(json.dumps({"session": "20260101_000000_gone"}))
+    (board[0] / "config" / "pipeline-owner.json").write_text(json.dumps({"session": "20260101_000000_gone"}))
     assert _create("--created-by", "agora", "--home", "operator")["home"] == kb.OPERATOR_HOME_SESSION
