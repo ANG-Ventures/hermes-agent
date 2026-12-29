@@ -145,7 +145,8 @@ def owe_reply(authority, event):
 async def previous_reply_out(authority, ref, live):
     """Hold the drain until the chat's previous reply is sent or its sender has ended, with no time limit (as
     on the in-process queue). False: the drain must exit; the reply stays owed to the next drain."""
-    owed = _registry(authority, 'replies_owed')
+    if not (owed := _registry(authority, 'replies_owed')):
+        return True
     while sending := [released for released, *_ in owed.get(live.route, ()) if not released.is_set()]:
         if authority._drain_stopping(ref, live):
             return False
