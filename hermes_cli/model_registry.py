@@ -603,10 +603,12 @@ def _ignore_pricing(model: Optional[str], reason: str) -> None:
 
 #: (billing provider, served name) -> the row that prices it. The DGX Spark DeepSeek serve's name is a built-in id
 #: (a context-window key), so a row under it is never read and its price has a row of its own (hermes-home
-#: ``scripts/subs_data/pricing.py`` SPARK_SERVED_ALIASES). A turn recorded as bare ``custom`` stores no URL.
+#: ``scripts/subs_data/pricing.py`` SPARK_SERVED_ALIASES). Bare ``custom`` names no endpoint, so it is not a key: the
+#: cost of such a turn stays unknown rather than be ours for another endpoint. A vendor-prefixed id on these two routes
+#: is priced too: ``resolve_billing_route`` drops the prefix on a named route (not at a loopback URL) first.
 _SERVED_NAME_PRICE_ROWS = {
     (lane, "deepseek-v4.1-flash"): "deepseek-v4.1-flash-peak"
-    for lane in ("spark-ds41f", "custom:spark-ds41f", "custom")
+    for lane in ("spark-ds41f", "custom:spark-ds41f")
 }
 
 
