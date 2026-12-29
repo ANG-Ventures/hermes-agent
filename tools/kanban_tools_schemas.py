@@ -570,6 +570,7 @@ KANBAN_CREATE_SCHEMA = _schema(
             "it, a create that resolves no home (no session, no homed "
             "parent) is refused."
         )),
+        "close_when": _prop("string", "Close on merge, manual, or evidence: <observation>."),
         "completion_contract": {**_prop("string", (
             "Declare at creation: local-only, OWNER/REPO for PR publication, or an exact GitHub PR URL. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
