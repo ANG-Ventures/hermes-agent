@@ -569,11 +569,7 @@ def prepare(conn, board, settings, enrollment):
                 conn.executemany(f"INSERT INTO {REMOVALS} VALUES (?, ?, ?)", _proven_removals(conn, old))
             # Requeue mapped retained comments for actual provider readback, not inherited proof.
             for name in retained_before(conn):
-                conn.execute("INSERT OR IGNORE INTO kanban_capture_retained SELECT r.* "
-                             f'FROM "{name}" r '
-                             "JOIN kanban_linear_out_sent s ON s.kind='comment' AND s.key=CAST(r.comment_id AS TEXT) "
-                             "WHERE NOT EXISTS (SELECT 1 FROM kanban_capture_dirty d "
-                             "WHERE d.kind='comment' AND d.key=s.key)")
+                cap.linear_take_over_retained(conn, name)
             conn.execute("INSERT OR IGNORE INTO kanban_capture_dirty(kind,key,generation) "
                          "SELECT 'comment',CAST(comment_id AS TEXT),? FROM kanban_capture_retained", (now.revision,))
             for sql in TRIGGERS.values():

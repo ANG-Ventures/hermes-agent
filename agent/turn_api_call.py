@@ -116,13 +116,13 @@ def perform_api_call(
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
     from agent.chat_completion_helpers import _dispatch_route_snapshot
-    from agent.dispatch_route import sent_route
+    from agent.dispatch_route import built_request, sent_route
     from agent.conversation_loop import _settle_unaccepted_billed_responses
 
     # Price at the route that SERVES this call: captured at dispatch, never read back from the
     # agent after the call returns (a mid-turn switch would misprice it, t_0c5c3822). The sent
     # ``model`` wins over the agent's when the request carries one.
-    _built = (agent.model, _original_api_kwargs.get("model") if isinstance(_original_api_kwargs, dict) else None)
+    _built = built_request(agent, _original_api_kwargs)
     _call_route = sent_route(agent, api_kwargs, _built)
     # A response this dispatch edge does not serve (middleware short-circuit, a cached reply, a raised
     # dispatch) leaves no model a sign grant could bind: never an earlier call's (Prism e306c1d110a0).

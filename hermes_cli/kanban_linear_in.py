@@ -323,7 +323,7 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             ok, rev = _guarded(conn, task.id, iid, given, it.updated_at,
                                lambda: kb.edit_task(conn, task.id, **changes), metadata_only=metadata_only)
     except ValueError as exc:  # a local rule refused the person's text: report, consume (any other error propagates)
-        if merges:   # one that ``person.takeable`` does not ask: the flush holds the text and says so in Linear
+        if merges and changes.keys() & set(lo.TEXT_FIELDS):   # not asked by ``person.takeable``: the flush holds it and says so
             person.leave_to_flush(conn, task.id)
             raise _Pending() from None
         report.rejected.append((task.id, f"edit_refused:{type(exc).__name__}"))
@@ -345,8 +345,6 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
             cap.ack_in_txn(conn, [("card", task.id, rev + 1)], namespace=enr.capture_namespace,
                            enrollment_id=enr.capture_enrollment_id)
         accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text
-        if merges and "priority" in given:
-            person.agree(conn, task.id, given["priority"])
     report.applied.append((task.id, sorted(changes)))
 
 
@@ -654,7 +652,7 @@ def _apply_issue(conn, enr: InEnrollment, it: RemoteIssue, report: PollReport, t
             # before workflow reconciliation can retire a previous status-only hold.
             from hermes_cli import kanban_linear_out as lo
             if getattr(transport, "person_edits", False):
-                try:   # a text the board cannot take is held, the other one and a priority are not
+                try:   # a text the board cannot take is held, the other one is not
                     _apply_fields(conn, enr, it, iid, task, report, transport)
                 except _Pending:   # its flush judges the texts, or sends what a release let stand over them
                     report.skipped_pending.append(task.id)

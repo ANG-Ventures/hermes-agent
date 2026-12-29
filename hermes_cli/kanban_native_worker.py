@@ -248,6 +248,11 @@ def run() -> int:
     if refusal := real_start_refusal("kanban worker"):  # the lane is a foreign program: it would not read the switch
         return 0 if _block(f"native worker: {refusal}") else 1
 
+    from hermes_cli.kanban_board_ref import start_refusal
+    if refusal := start_refusal():      # not ``_block``: the card is not on this board
+        _log(refusal)
+        return 1
+
     template = worker_command(os.environ.get("HERMES_HOME"))
     from hermes_cli import kanban_db as kb
 

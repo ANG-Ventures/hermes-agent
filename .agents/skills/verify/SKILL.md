@@ -17,12 +17,13 @@ from either, and four of the eight entrypoints then fail with `Refusing to start
 ```bash
 D=$(mktemp -d "$(dirname "$PWD")/hermes-verify.XXXXXX"); mkdir "$D/home" "$D/tmp"
 env -i HOME="$D/home" USER="$USER" LANG=C.UTF-8 TMPDIR="$D/tmp" PATH=/usr/local/bin:/usr/bin:/bin \
-  HERMES_HOME="$D/hermes" HERMES_RUNTIME_DIR="$D/hermes/tools" \
+  HERMES_HOME="$D/home/.hermes" \
   scripts/run_tests.sh tests/e2e/core/parity/test_entrypoint_parity.py; echo "rc=$?"
 ```
 
-The first run downloads the pinned tools into `$D`. `env -i` matters: variables left by `source ./activate` or a
-wrapped `hermes` select another environment.
+The run uses the account's tool store when that holds this checkout's pins, and otherwise downloads the tools into
+`$D`; do not name a `HERMES_RUNTIME_DIR` of its own, that forces the 1.6 GB download. `env -i` matters: variables
+left by `source ./activate` or a wrapped `hermes` select another environment.
 
 If the suite does not reach your change, run the directory under `tests/e2e/core/` that does with the same command
 (`providers/`, `compaction/`, `cli_tmux/`, `mcp_plugins/`, `kanban/`), or add a case there.

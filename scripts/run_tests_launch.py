@@ -9,6 +9,8 @@ on a timeout. The process has the subprocess.Popen surface the runner uses:
   fork server, which imports pytest and the common third-party modules once
   for the whole run (see run_tests_fork_child for what each child resets).
 
+``runner_scratch_root`` is the directory every such process's temp root is made in.
+
 Stdlib only, like the runner: it runs before any test environment exists.
 """
 
@@ -16,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -145,6 +148,79 @@ class _ForkedPytest:
             os.kill(self.pid, _signal.SIGKILL)  # windows-footgun: ok (Linux only)
         except (ProcessLookupError, OSError):
             pass
+
+
+# A fleet worker's own temp area: TMPDIR=/wtmp/<4 hex>, a size-capped tmpfs whose sweep removes
+# the folder once the worker's runs have ended.
+_WORKER_RAM_MOUNT = "/wtmp"
+# Room the RAM area must have, both of them; with less, temp roots go to disk.
+_RAM_MIN_FREE_BYTES = 8 * 1024**3
+_RAM_MIN_FREE_SHARE = 0.25
+
+
+def _is_tmpfs_mount(mount: str) -> bool:
+    """Whether *mount* is itself a tmpfs mount point (Linux; False where there is no mountinfo)."""
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            rows = [line.split() for line in fh]
+    except OSError:
+        return False
+    # Field 5 is the mount point; the type follows the "-" separator. The last row is the top mount.
+    types = [row[row.index("-") + 1] for row in rows if row[4] == mount]
+    return bool(types) and types[-1] == "tmpfs"
+
+
+def _worker_ram_root() -> str | None:
+    """``/wtmp/<hex>/hermes-pytest`` when TMPDIR is in a worker's RAM area with room, else None.
+
+    Always directly under the worker's folder: a runner nested in a test inherits that test's
+    TMPDIR, and roots stacked inside roots would push AF_UNIX test sockets past sun_path. The
+    subfolder is the runner's alone, because the sweep of idle roots deletes what it finds there.
+    """
+    mount = _WORKER_RAM_MOUNT
+    tmpdir = os.path.realpath(os.environ.get("TMPDIR") or os.sep)
+    if not tmpdir.startswith(mount + os.sep) or not _is_tmpfs_mount(mount):
+        return None
+    worker_dir = os.path.join(mount, tmpdir[len(mount) + 1:].split(os.sep, 1)[0])
+    try:
+        usage = shutil.disk_usage(worker_dir)
+        if usage.free < max(_RAM_MIN_FREE_BYTES, usage.total * _RAM_MIN_FREE_SHARE):
+            return None
+        root = os.path.join(worker_dir, "hermes-pytest")
+        os.makedirs(root, exist_ok=True)
+    except OSError:  # the worker's folder is gone or not ours
+        return None
+    return root
+
+
+def runner_scratch_root() -> str:
+    """The directory per-run temp roots are made in, chosen anew for each one.
+
+    A worker's RAM area when it has room (``_worker_ram_root``): a file's temp root is small and
+    gone in seconds, and on disk those writes only wear the drive.
+
+    Else DISK, never the system temp dir: a full-suite run writes
+    gigabytes of tmp_path fixtures and /tmp is RAM-backed tmpfs on many Linux hosts. /var/tmp is
+    the FHS disk-backed temp root and is used because the alternatives fail tests that assume
+    the root's shape: under the Hermes home conftest relocates the basetemp; under a dot-dir
+    (~/.cache) the hidden-dir search tests see every fixture as hidden; anything longer than
+    the old /tmp root pushes AF_UNIX test sockets past sun_path.
+
+    The name is per-USER because a fixed literal in a world-writable sticky dir belongs to
+    whoever created it first: a root-owned root (a container or system-service run) makes every
+    later makedirs/mkdtemp here fail with EPERM for every other user on the host, with no way
+    back that does not need root. Keying by uid means no run is blocked by another's leftovers.
+    """
+    ram_root = _worker_ram_root()
+    if ram_root is not None:
+        return ram_root
+    name = "hermes-pytest" + (f"-{os.getuid()}" if hasattr(os, "getuid") else "")
+    if os.name == "nt" or not os.path.isdir("/var/tmp"):  # no-tmp: ok — probing the disk-backed FHS root
+        root = os.path.join(tempfile.gettempdir(), name)
+    else:
+        root = f"/var/tmp/{name}"  # no-tmp: ok — /var/tmp is disk-backed by FHS, never tmpfs
+    os.makedirs(root, exist_ok=True)
+    return root
 
 
 def start_pytest(

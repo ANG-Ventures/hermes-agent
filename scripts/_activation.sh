@@ -33,12 +33,14 @@ hermes_sync() {
 # hermes_bootstrap_python REPO: print the interpreter that can run pm before
 # any dependency is importable. It only emits the environment; it installs nothing.
 hermes_bootstrap_python() {
-    local repo="$1" store candidate
+    local repo="$1" store candidate host=""
+    # A card's run home on a pool host uses the host's store (pm.environments.host_root).
+    case "${HERMES_HOME:-}" in "$HOME"/.hermes-worker/runs/*/profiles/*) host="$HOME/.hermes-worker/tools" ;; esac
     for candidate in "$repo/.venv/bin/python" "$repo/.venv/Scripts/python.exe" \
                      "$repo/venv/bin/python" "$repo/venv/Scripts/python.exe"; do
         [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
     done
-    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "${HERMES_HOME:-$HOME/.hermes}/tools"; do
+    for store in "${HERMES_RUNTIME_DIR:-}" "$repo/../tools" "$host" "${HERMES_HOME:-$HOME/.hermes}/tools"; do
         [ -n "$store" ] || continue
         for candidate in "$store"/python-*/bin/python3 "$store"/python-*/python.exe \
                          "$store"/python-*/bin/python "$store"/python-*/bin/python.exe; do
