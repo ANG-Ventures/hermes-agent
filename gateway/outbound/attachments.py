@@ -6,9 +6,8 @@ the text, because a model's relative path has no known base. A command has one, 
 
 import os
 import re
-from itertools import chain
 
-from gateway.platforms.base import _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
+from gateway.platforms.base import BasePlatformAdapter, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
 from gateway.platforms.media_tag_names import MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path
 
 # A tag may be glued to the file name before it, as ``extract_media`` allows: "a.pdfMEDIA:b.pdf".
@@ -37,7 +36,7 @@ _UNDELIVERED_WARNINGS = (
 
 
 class UnquotablePath(ValueError):
-    """A tag's path has every quote character, so no quoted form can say where it ends."""
+    """``extract_media`` does not read a tag's path back as written, because of the quotes or backticks in it."""
 
 
 def _is_file(name: str, base_dir: str) -> bool:
@@ -92,9 +91,9 @@ def _requested(text: str, base_dir: str) -> list[re.Match]:
 def _bind_line_tags(message: str, base_dir: str) -> str:
     """``message`` with the path of every tag that begins a line in quotes, absolute under ``base_dir``. Unquoted, the
     path is the whole rest of the line: ``quarterly`` is not sent for a missing ``quarterly report.pdf``.
-    ``extract_media`` takes any quoted path, so a missing one is reported. A path no quote can go around raises
-    ``UnquotablePath``: unquoted, ``extract_media`` would send a shorter file."""
-    code = _code_spans(message)
+    ``extract_media`` takes any quoted path, so a missing one is reported. It also blanks code spans and guesses where
+    a path without quotes ends, so a path it does not give back raises ``UnquotablePath``: it would send a shorter file."""
+    code, paths = _code_spans(message), []
     for line in reversed(list(_LINE_TAG_RE.finditer(message))):
         if any(start <= line.start("tag") < end for start, end in code):
             continue
@@ -102,18 +101,22 @@ def _bind_line_tags(message: str, base_dir: str) -> str:
         quote = raw[0] if raw[:1] in ("`", '"', "'") else ""
         if not quote or _is_file(raw, base_dir):
             written = _LINE_PATH_END_RE.split(raw, maxsplit=1)[0].rstrip()
-            readings = chain([raw], media_path_readings(written), media_path_readings(written.rstrip(MEDIA_CJK_TERMINATORS)))
-            name = next((name for name in readings if name and _is_file(name, base_dir)), written)
+            shortest = len(written.rstrip(MEDIA_CJK_TERMINATORS))
+            readings = (name for end in range(len(written), shortest - 1, -1) for name in media_path_readings(written[:end]))
+            name = raw if raw and _is_file(raw, base_dir) else next((name for name in readings if _is_file(name, base_dir)), written)
             end = line.start("path") + len(name)
         else:
             tag, inside = _TAG_RE.match(message, line.start("tag")), raw[1:].partition(quote)[0]
             name = tag and _existing_name(tag, base_dir) or inside
             end = min(line.start("path") + len(inside) + 2, line.end())
         path = name if _ABSOLUTE_RE.match(name) or _URL_RE.match(name) else os.path.join(base_dir, name)
-        if all(mark in path for mark in "\"'`"):
-            raise UnquotablePath(f"Nothing was sent: cannot attach {path} (a path cannot contain all three of \" ' `). "
-                                 "Rename the file, or put a caption on another line.")
         message = message[:line.end("tag")] + _quoted(path) + message[end:]
+        paths.append(path)
+    read = {path for path, _ in BasePlatformAdapter.extract_media(message)[0]} if paths else set()
+    for path in paths:
+        if not read & {os.path.expanduser(name) for name in (path, normalize_media_tag_path(_quoted(path)))}:
+            raise UnquotablePath(f"Nothing was sent: cannot attach {path} (the quotes or backticks on its line hide where "
+                                 "it ends). Rename the file, or put a caption on another line.")
     return message
 
 

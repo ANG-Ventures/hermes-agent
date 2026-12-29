@@ -154,6 +154,28 @@ def test_a_line_tag_no_quote_can_go_around_is_refused(folder, monkeypatch, exist
     assert f"Nothing was sent: cannot attach {folder}/{name} (" in result["error"]
 
 
+@pytest.mark.parametrize("message, path", [
+    ("MEDIA: report.pdf `draft`", "report.pdf `draft`"), ('MEDIA: "report.pdf `draft`" for you', "report.pdf `draft`"),
+    ("MEDIA: report.pdf ```\nsome code\n```", "report.pdf ```"), ("MEDIA: report.pdf `a MEDIA: chart.png b`", "report.pdf `a")])
+def test_a_line_tag_the_extractor_reads_as_another_file_is_refused(folder, monkeypatch, message, path):
+    (folder / "report.pdf").write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", message, require_media=True)
+    send.assert_not_awaited()
+    assert f"Nothing was sent: cannot attach {folder}/{path}" in result["error"]
+
+
+@pytest.mark.parametrize("name, written", [
+    ("it`s.pdf", "it`s.pdf"), ("a\"b'c`d.pdf", "a\"b'c`d.pdf"), ("report.pdf。", "report.pdf。。")])
+def test_a_line_tag_sends_the_odd_name_that_exists_not_its_neighbour(folder, monkeypatch, name, written):
+    for file in ("report.pdf", name):
+        (folder / file).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", "MEDIA: " + written, require_media=True)
+    assert result["success"] is True
+    assert [sent for sent, _ in send.await_args.kwargs["media_files"]] == [str((folder / name).resolve())]
+
+
 @pytest.mark.parametrize("message, sent, text", [
     ('MEDIA: "chart.png" for you', ["chart.png"], "for you"), ("MEDIA: my notes.pdf.", ["my notes.pdf"], ""),
     ("MEDIA: my notes.pdf。", ["my notes.pdf"], "。"),
