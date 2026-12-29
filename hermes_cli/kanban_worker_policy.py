@@ -12,9 +12,9 @@ The brake: a card created by a *dispatched worker* lands in
 ``triage`` is the one status no automation ever clears, so a human promotes the
 card. Setting the knob to ``ready`` restores the legacy behaviour exactly.
 
-**The worker marker is ``HERMES_KANBAN_TASK``, not the profile name.** The
-dispatcher injects that env var (the worker's OWN card id) into every worker it
-spawns, and only into workers. Keying on the profile name would be wrong in both
+**The worker marker is the card this process runs under, not the profile name.**
+The dispatcher gives every worker it spawns its OWN card id, and only workers
+(``kanban_identity.inherited_card``). Keying on the profile name would be wrong in both
 directions: an orchestrator profile can also be dispatched as a worker, and a
 worker profile can legitimately be driven interactively by a human.
 """
@@ -22,9 +22,10 @@ worker profile can legitimately be driven interactively by a human.
 from __future__ import annotations
 
 import json
-import os
 import re
 from typing import Optional
+
+from hermes_cli.kanban_identity import inherited_card
 
 # Statuses whose creation intent is "queue this for work". Only these are
 # overridden — an explicit ``blocked`` (the human-ops/R3 gate) or an already
@@ -32,8 +33,6 @@ from typing import Optional
 _DEFAULT_CREATE_STATUSES = {"running", "ready", "todo"}
 
 DEFAULT_WORKER_CREATED_STATUS = "triage"
-
-WORKER_ENV_MARKER = "HERMES_KANBAN_TASK"
 
 
 def _load_config() -> dict:
@@ -44,12 +43,11 @@ def _load_config() -> dict:
 
 
 def is_dispatched_worker() -> bool:
-    """True when this process is a dispatcher-spawned Kanban worker.
+    """True when this process is a dispatcher-spawned Kanban worker, or runs under one.
 
-    Keyed on ``HERMES_KANBAN_TASK`` — see the module docstring for why the
-    profile name is the wrong signal.
+    See the module docstring for why the profile name is the wrong signal.
     """
-    return bool((os.environ.get(WORKER_ENV_MARKER) or "").strip())
+    return inherited_card() is not None
 
 
 def configured_worker_created_status() -> str:
@@ -107,7 +105,7 @@ def park_event_payload(status: str) -> dict:
             f"parked_by_policy: worker-created cards start in {status} "
             "(kanban.worker_created_status)"
         ),
-        "worker_task_id": (os.environ.get(WORKER_ENV_MARKER) or "").strip() or None,
+        "worker_task_id": inherited_card(),
     }
 
 
@@ -158,7 +156,7 @@ def resolve_worker_assignee(
                 f"worker-created card asked for placeholder assignee="
                 f"{requested!r}; remapped to the ruled parent's lane {lane!r}"
             ),
-            "worker_task_id": (os.environ.get(WORKER_ENV_MARKER) or "").strip() or None,
+            "worker_task_id": inherited_card(),
         }, None
     configured = configured_default_assignee()
     if not configured or is_placeholder_assignee(configured):
@@ -176,7 +174,7 @@ def resolve_worker_assignee(
             f"worker-created card asked for assignee={requested!r}; remapped to "
             f"kanban.default_assignee={configured!r}"
         ),
-        "worker_task_id": (os.environ.get(WORKER_ENV_MARKER) or "").strip() or None,
+        "worker_task_id": inherited_card(),
     }, None
 
 
@@ -263,7 +261,7 @@ def find_ruled_parent(conn, parents) -> Optional[dict]:
        dispatch to one generation per human ruling (the 2026-09-22 fan-out
        brake stays intact for recursive worker trees).
     """
-    worker = (os.environ.get(WORKER_ENV_MARKER) or "").strip()
+    worker = inherited_card()
     authors = sorted(RULING_AUTHORS)
     for pid in parents or ():
         row = conn.execute(
@@ -323,7 +321,7 @@ def ruled_mint_event_payload(ruled: dict) -> dict:
         "status": "todo",
         "rule": "r16 K: child of a ruled parent -> todo on the parent lane; "
                 "only an explicit 'NEEDS RULING:' line parks in triage",
-        "worker_task_id": (os.environ.get(WORKER_ENV_MARKER) or "").strip() or None,
+        "worker_task_id": inherited_card(),
     }
 
 

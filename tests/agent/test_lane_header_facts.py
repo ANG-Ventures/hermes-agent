@@ -259,6 +259,21 @@ def test_a_table_only_pool_may_dial_only_this_machine(registry, home, monkeypatc
     assert rh.require_loopback_lane(url, "claude-dplx-7") == ""      # a pin may dial its own box
 
 
+@pytest.mark.parametrize("moved_by", ["variable", "config entry"])
+def test_an_unnamed_route_to_a_table_only_pools_moved_address_is_that_lane(registry, home, monkeypatch, moved_by):
+    from agent.fork_ext import lane_settings
+
+    _add_pool(home, monkeypatch, ["session_affinity", "seat_receipt"])
+    url = "http://10.0.0.7:18899/v1"
+    assert rh.require_loopback_lane(url, "custom") == ""
+    if moved_by == "variable":
+        monkeypatch.setenv("CLAUDE_DPLR_BASE_URL", url)
+    else:
+        monkeypatch.setattr(lane_settings, "_config_endpoints", lambda: iter([("k", _NEW, "http://10.0.0.7:18899")]))
+    with pytest.raises(rh.LoopbackLaneRefused, match=_NEW):
+        rh.require_loopback_lane(url, "custom")
+
+
 def test_a_table_only_pool_stays_on_this_machine_after_its_table_is_gone(registry, lf, home, monkeypatch):
     """The gateway still has the lane registered, with its address and its key."""
     _add_pool(home, monkeypatch, ["session_affinity", "seat_receipt"])

@@ -26,6 +26,8 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
 
+pytestmark = pytest.mark.usefixtures("execution_from_env")  # the tests play a worker by its variables
+
 
 @pytest.fixture
 def kanban_home(tmp_path, monkeypatch):
@@ -655,7 +657,7 @@ def _r16_worker(monkeypatch, worker_tid, *, default_assignee=""):
     monkeypatch.setattr(kwp, "_load_config", lambda: {"kanban": {
         "worker_created_status": "triage", "default_assignee": default_assignee,
     }})
-    monkeypatch.setenv(kwp.WORKER_ENV_MARKER, worker_tid)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", worker_tid)
     return kwp
 
 
@@ -775,7 +777,7 @@ def test_r16_bypass_born_card_children_park_again(kanban_home, monkeypatch):
                           parents_kind="derived-from")
         conn.execute("UPDATE tasks SET status='running' WHERE id=?", (child,))
         conn.commit()
-        monkeypatch.setenv(kwp.WORKER_ENV_MARKER, child)  # gen1's worker runs
+        monkeypatch.setenv("HERMES_KANBAN_TASK", child)  # gen1's worker runs
         grand = _r16_mint(conn, kwp, title="gen2", parents=(child,))
         assert kb.get_task(conn, grand).status == "triage"
         # ...unless Apollo/Ace records a ruling on gen1.
@@ -805,7 +807,7 @@ def test_r16_operator_creates_untouched(kanban_home, monkeypatch):
     """No worker marker: 'apollo' assignee + running parent behave as before."""
     from hermes_cli import kanban_worker_policy as kwp
 
-    monkeypatch.delenv(kwp.WORKER_ENV_MARKER, raising=False)
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
     conn = kb.connect()
     try:
         parent = _r16_parent(conn)

@@ -89,7 +89,7 @@ def holds_key_of(lane, name, api_key) -> bool:
 
 def lane_set_to(origin) -> str:
     """The loopback-only lane whose variable or config entry points at ``origin`` right now, else ``""``."""
-    for lane in sorted(rh._LOOPBACK_ONLY_LANES):
+    for lane in sorted(rh._loopback_only_lanes()):
         if _variable_origin(lane) == origin:
             return lane
     return next((lane for _key, name, at in _config_endpoints() if at == origin and (lane := rh._guarded_lane(name))), "")
