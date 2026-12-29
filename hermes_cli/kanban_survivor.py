@@ -28,6 +28,7 @@ import time
 from urllib.parse import unquote, urlsplit
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
 from hermes_cli import kanban_external_survivor as _ext, kanban_workspaces
 from hermes_cli.cli_hint import hint_arg
 from hermes_cli.kanban_identity import inherited_card
@@ -3281,17 +3282,57 @@ _NO_PR_RE = re.compile(r"\bno[- ]pr\b", re.IGNORECASE)
 _WORKER_UPLOADERS = frozenset({"worker", "agent"})
 
 
+def _declared_no_pr(rows, body):
+    # A body row may have been projected from a fenced example. Typed
+    # declarations need no corroboration. Match card_declared_scope fences.
+    if not rows or any(row.source != "body" for row in rows):
+        return bool(rows)
+    fence = None
+    for line in (body or "").splitlines():
+        # List markers can open a fence; only whitespace precedes its close.
+        candidate = line.lstrip() if fence else re.sub(
+            r"^\s*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*", "", line)
+        marker = kb._FENCE_RE.match(candidate)
+        if fence is None:
+            if marker:
+                fence = marker[1]
+            elif attrs._NO_PR.fullmatch(line):
+                return True
+        elif marker and marker[1].startswith(fence) and not candidate[marker.end():].strip():
+            fence = None
+    return False
+
+
+def _no_pr(conn, task, metadata):
+    mode = record_switch.mode("attrs")
+    explicit = bool((metadata or {}).get("no_pr"))
+    if mode != "off":
+        try:
+            rows = attrs.read_attrs(conn, task.id, "no_pr")
+            declared = explicit or _declared_no_pr(rows, task.body)
+        except records.RecordsUnreadable as exc:
+            if mode == "on":
+                raise SurvivorUnavailable(f"survivor_unavailable: cannot read no_pr for {task.id}") from exc
+            records.failed("attrs", exc)
+        else:
+            if mode == "on":
+                return declared
+            if declared != (explicit or bool(_NO_PR_RE.search(task.body or ""))):
+                _log.warning("records.attrs shadow: no_pr differs for %s", task.id)
+    return explicit or bool(_NO_PR_RE.search(task.body or ""))
+
+
 def _artifact_survivor(conn, task, metadata, workspace, bases, previous):
     """A no-PR dir/scratch card's attached artifact is its survivor (t_c061a2a7).
 
     A/B matrix cells are no-PR by design and forbid git; their result is an
-    attachment. Only when the card declares no-PR (body or ``metadata.no_pr``),
+    attachment. Only when the card declares no-PR (declaration or ``metadata.no_pr``),
     the workspace holds no repository and none was recorded at dispatch, and a
     worker-uploaded attachment exists. A repo workspace keeps the git refusal.
     """
     if task.workspace_kind not in ("dir", "scratch") or bases:
         return None
-    if not ((metadata or {}).get("no_pr") or _NO_PR_RE.search(task.body or "")):
+    if not _no_pr(conn, task, metadata):
         return None
     if previous and previous.get("kind") not in (None, "artifact"):
         return None

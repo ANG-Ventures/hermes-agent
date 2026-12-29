@@ -947,7 +947,8 @@ def add_comment(task_id: str, payload: CommentBody, request: Request, board: Opt
         mark = _linear_mark(conn)
         kanban_db.add_comment(
             conn, task_id, author=_dashboard_author(request, payload.author), body=payload.body,
-            run_id=run_id, session_ref=session_ref)
+            # A display name does not carry the server process’s operator proof.
+            run_id=run_id, session_ref=session_ref, unproven_author=True)
         receipt = _linear_receipt(conn, mark, [task_id])
         return {"ok": True, **({"linear": receipt} if receipt else {})}
 

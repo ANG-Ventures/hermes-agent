@@ -32,6 +32,7 @@ class TestAnthropicTransport:
         assert transport.map_finish_reason("stop_sequence") == "stop"
         assert transport.map_finish_reason("refusal") == "content_filter"
         assert transport.map_finish_reason("model_context_window_exceeded") == "length"
+        assert transport.map_finish_reason("schema_enforcement_failed") == "schema_enforcement_failed"
         assert transport.map_finish_reason("unknown") == "stop"
 
 
