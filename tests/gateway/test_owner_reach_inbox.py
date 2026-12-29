@@ -418,6 +418,30 @@ async def test_a_call_that_fails_covers_the_others_only_once_it_was_dialled(flee
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("call,calls", [
+    ("placed", ["A47: Which disk? A48: Which plan?"]),
+    ("died in the call", ["A47: Which disk? A48: Which plan?"]),
+    ("refused", ["A47: Which disk? A48: Which plan?", "A48: Which plan?"])])
+async def test_after_a_restart_an_ask_that_a_call_read_out_gets_its_text_but_no_second_call(fleet, call, calls):
+    reach = await _listening(fleet)
+    fleet.file("A47")
+    await fleet.run(TEXT_AFTER_S + 300)
+    fleet.file("A48", "Which plan?")  # not texted yet when the call about A47 reads it out
+    if call == "refused":
+        fleet.reply["call"] = (2, "")
+    elif call == "died in the call":
+        append = reach._append
+        reach._append = lambda event, *args, **kw: None if event == "called" else append(event, *args, **kw)
+    await fleet.run(CALL_AFTER_TEXT_S - 240)
+    assert _calls(fleet) == calls[:1] and ("text", "A48") not in fleet.sent
+    fleet.reply["call"] = NOT_ANSWERED
+    fleet.start()
+    await fleet.run(3 * 3600)
+    assert [what for kind, what in fleet.sent if kind == "text"] == ["A47", "A48"]
+    assert _calls(fleet) == calls
+
+
+@pytest.mark.asyncio
 async def test_a_ledger_that_does_not_answer_means_no_reach_until_it_does(fleet):
     await _listening(fleet)
     fleet.file("A47")

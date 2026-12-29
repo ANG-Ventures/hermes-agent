@@ -381,9 +381,13 @@ for _test_var in HERMES_TEST_IMAGE HERMES_TEST_WORKERS HERMES_TEST_WORKERS_FORCE
 done
 # Our CI runners preload libeatmydata (fsync does nothing) so throwaway test databases stay in the page cache and
 # never reach the SSD. Dropped here, every test process synced them to disk (t_8a98fb9c). Only that library passes.
-case "${LD_PRELOAD:-}" in
+# A run outside CI gets the same when the library is installed: one agent's test loop did 545,000 fsyncs in ten minutes
+# and was two thirds of its host's drive writes (t_1fef1853). LD_PRELOAD= (set, empty) keeps real fsyncs.
+_no_fsync="${LD_PRELOAD-/usr/lib/$(uname -m)-linux-gnu/libeatmydata.so}"
+[ -n "${LD_PRELOAD+set}" ] || [ -f "$_no_fsync" ] || _no_fsync=""
+case "$_no_fsync" in
   *[[:space:]:]*) ;;
-  */libeatmydata.so | */libeatmydata.so.*) TEST_ENV+=("LD_PRELOAD=$LD_PRELOAD") ;;
+  */libeatmydata.so | */libeatmydata.so.*) TEST_ENV+=("LD_PRELOAD=$_no_fsync") ;;
 esac
 
 # ── Run in hermetic env ──────────────────────────────────────────────────────

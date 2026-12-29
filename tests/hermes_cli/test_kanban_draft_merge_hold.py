@@ -534,7 +534,7 @@ def test_a_hold_nobody_owes_a_read_is_refused_until_the_reason_names_its_end(rea
     says("'%s#%d is not a kept class: it lands itself' % (repo, pr)")
     with kb.connect() as conn:
         tid, run = _claimed(conn)
-        with monkeypatch.context() as m, pytest.raises(fr.DraftPrError, match="o/r#5 is not a kept class: it lands itself.*until: <condition>"):
+        with monkeypatch.context() as m, pytest.raises(fr.DraftPrError, match="o/r#5 is not a kept class: it lands itself.*until: <event>"):
             # Prism 364cf841a102: refused before the gate writes the PR's Intent block
             m.setattr(fr, "_owns_draft", lambda *a: True)
             m.setattr(kanban_pr_intent, "applier_for_task", lambda *a: lambda repo, n: writes.append((repo, n)))
@@ -557,3 +557,58 @@ def test_an_owed_or_unread_pr_or_an_old_pr_hold_is_held_as_before(real_writer, m
         tid, run = _claimed(conn)
         assert _complete(conn, tid, run) is True
     assert [r["why"] for r in _ledger(root)] == [REASON] and flips == [("o/r", 5)]
+
+
+# pr_hold.py as of t_757cb74c: `refusal` judges the end a hold names, `event_only` reads the one off switch.
+_EVENT_REFUSAL = """
+def event_only():
+    return not os.path.exists(os.path.join(_root(), "state", "pr-hold-event-only.off"))
+def refusal(repo, pr, gh=None, card=None, why="", until=""):
+    asked = os.path.join(_root(), "asked.jsonl")
+    with open(asked, "a", encoding="utf-8") as f:
+        f.write(json.dumps([repo, pr, why, until]) + "\\n")
+    return @REFUSAL@
+"""
+_LANDS = "None if until in ('o/r#6 is merged', 't_11111111 is done', '+6h') else 'o/r#5 lands itself'"
+
+
+def _event_pr_hold(root, install, answer):
+    install(root, root)
+    with open(root / "scripts" / "lib" / "pr_hold.py", "a", encoding="utf-8") as f:
+        f.write(_EVENT_REFUSAL.replace("@REFUSAL@", answer))
+
+
+def _hand_back(reason):
+    """-> the card's status after a merge-hold completion with ``reason``, or the refusal's text."""
+    with kb.connect() as conn:
+        tid, run = _claimed(conn)
+        try:
+            kb.complete_task(conn, tid, summary=f"done {PR_URL}", metadata={"pr_url": PR_URL}, expected_run_id=run,
+                             draft_ok=reason)
+        except mh.HoldNotOwed as exc:
+            assert _row(conn, tid)["status"] == "running"
+            return str(exc)
+        return _row(conn, tid)["status"]
+
+
+def test_until_text_is_judged_by_pr_hold_and_the_off_switch_restores_any_text(real_writer):
+    """t_757cb74c: 42 worker holds in a day ended with `until: the operator has read it` and were never asked about."""
+    root, install, flips = real_writer
+    _event_pr_hold(root, install, _LANDS)
+    read = "The card asks for a read. until: the operator has read PR 5"
+    assert "o/r#5 lands itself" in _hand_back(read)
+    assert _ledger(root) == [] and flips == []
+    assert json.loads((root / "asked.jsonl").read_text()) == ["o/r", 5, read, "the operator has read PR 5"]
+    (root / "state").mkdir(exist_ok=True)
+    (root / "state" / "pr-hold-event-only.off").touch()
+    assert _hand_back(read) == "review"
+    assert [r["why"] for r in _ledger(root)] == [read] and flips == [("o/r", 5)]
+
+
+@pytest.mark.parametrize("answer,until", [(_LANDS, "o/r#6 is merged"), (_LANDS, "t_11111111 is done"), (_LANDS, "+6h"),
+                                          ("None", "the operator has read PR 5")])   # the last: a kept class
+def test_an_until_pr_hold_accepts_is_held(real_writer, answer, until):
+    root, install, flips = real_writer
+    _event_pr_hold(root, install, answer)
+    assert _hand_back(f"waits. until: {until}") == "review"
+    assert len(_ledger(root)) == 1 and flips == [("o/r", 5)]
