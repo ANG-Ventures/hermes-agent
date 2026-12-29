@@ -79,6 +79,9 @@ def test_keep_alive_empty_body_and_failed_read(board, monkeypatch):
     assert kb.complete_task(board, tid, summary='registered container')
     attrs.set_attr(board, tid, 'keep_alive', 'still needed', source='operator')
     mode(monkeypatch, 'on')
+    # Create can append standing instructions; exercise an actually empty body.
+    board.execute("UPDATE tasks SET body='' WHERE id=?", (tid,))
+    assert not kb.get_task(board, tid).body
     assert resources.release_finished(board, dry_run=True)[0]['reason'] == 'still needed'
     board.execute('DROP TABLE task_attrs')
     with pytest.raises(records.RecordsUnreadable):
