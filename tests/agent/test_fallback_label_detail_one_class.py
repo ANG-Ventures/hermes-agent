@@ -148,6 +148,31 @@ def test_a_402_says_out_of_credits_in_the_vendors_own_words(request, monkeypatch
     assert row["trigger_class"] == "unclassified", "the notice names it; routing is unchanged"
 
 
+@pytest.mark.parametrize("wrap", [False, True])
+def test_a_spent_plan_window_is_a_plan_limit_not_out_of_credits(request, monkeypatch, wrap):
+    # Purchased credits can remain when included usage runs out (Prism 1308673e330d).
+    from agent.chat_completion_helpers import try_activate_fallback
+    from agent.error_classifier import classify_api_error
+    from tests.agent.test_fallback_dead_letter_cause import _alr_agent
+    from tests.agent.test_fallback_events_ledger import _patch_resolver
+    from tests.agent.test_fallback_rider_truth import _Err
+
+    home = request.getfixturevalue("_home")
+    _patch_resolver(monkeypatch)
+    body = {"code": "usage_window_and_credits_exhausted", "message": "Your included Hermes usage for today is used up."}
+    err = _Err({"error": body} if wrap else body, 402, {})
+    a = _alr_agent()
+    a.provider, a.base_url = "nous", "https://inference-api.nousresearch.com/v1"
+    a._fallback_chain = [{"provider": "claude-dtlr", "model": "claude-opus-5-5"}]
+    fbe.stash_api_error(a, err, 402)
+    assert try_activate_fallback(a, reason=classify_api_error(err, provider="nous").reason) is True
+    row = _rows(home)[0]
+    label, detail = _label_detail(row["notice_text"])
+    assert label == "plan limit" and detail.startswith("plan limit"), row["notice_text"]
+    assert "out of credits" not in detail and "included Hermes usage" in detail, row["notice_text"]
+    assert row["trigger_class"] == "unclassified"
+
+
 def test_a_402_the_classifier_reads_as_a_passing_limit_is_not_called_out_of_credits():
     row = {"trigger_class": "unclassified", "reason": "rate_limit", "http_status": 402, "err_head": "zzz"}
     assert fp._cause_phrase(row) == fp.UNCLASSIFIED_CAUSE

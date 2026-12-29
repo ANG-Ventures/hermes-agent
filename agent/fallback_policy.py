@@ -1618,7 +1618,7 @@ def _budget_cut_body(row: Mapping[str, Any], seat_names: bool) -> str:
     return f"{what}{took} on {lane}{seat_seg}"
 
 
-CREDITS_CAUSE = "out of credits"
+CREDITS_CAUSE, PLAN_LIMIT_CAUSE = "out of credits", "plan limit"
 _CREDIT_NEEDLES = ("run out of credits", "out of credits", "spending-limit", "spending limit",
                    "insufficient credits", "credit balance")
 _WINDOW_WORDS = {"5h": "5h limit", "7d": "weekly limit", "7d_oi": "weekly (7d_oi) limit",
@@ -1689,8 +1689,8 @@ def _confirmed_reason_cause(row: Mapping[str, Any]) -> Optional[str]:
     """The reason's own label when the classifier read it off the error itself
     (``_EVIDENCE_CONFIRMED_REASONS``), ``out of credits`` for a billing 402; None otherwise."""
     reason = row.get("display_reason") or row.get("reason")
-    if row.get("reason") == "billing" and row.get("http_status") == 402:
-        return CREDITS_CAUSE  # vendors word it freely ("Balance too low for this request")
+    if row.get("reason") == "billing" and row.get("http_status") == 402:  # vendors word it freely
+        return PLAN_LIMIT_CAUSE if row.get("usage_window") else CREDITS_CAUSE  # a spent plan may still hold credits
     if getattr(reason, "value", reason) not in _EVIDENCE_CONFIRMED_REASONS:
         return None
     from agent.chat_completion_helpers import _fallback_reason_label
@@ -2361,7 +2361,7 @@ def head_label_override(row: Mapping[str, Any]) -> Optional[str]:
     relay_sourced = (row.get("class_source") in ("relay_header", "relay_stream", "relay_probe")
                      or bool(row.get("relay_synthetic")))
     cause = _cause_phrase(row)
-    if (cause in ("relay unavailable", "relay quota exhausted", "relay transport unavailable")
+    if (cause in ("relay unavailable", "relay quota exhausted", "relay transport unavailable", PLAN_LIMIT_CAUSE)
             or (cause == "relay busy" and cls in ("quota_model", "quota_seat"))):
         return cause
     bcode = _bridge_code(row)
