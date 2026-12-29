@@ -168,6 +168,25 @@ def replace_source(source: SessionSource, **changes: Any) -> SessionSource:
     return copied
 
 
+def warn_missing_scope(source: SessionSource, seen: Optional[set] = None) -> None:
+    """Report a scoped-chat source without scope_id: a relay connector's tenant guard may decline the reply.
+    Warn, don't fail (native adapters need no scope_id). ``seen`` limits it to one line per chat, for a
+    caller that resolves the same chat on a timer."""
+    if source.scope_id or source.chat_type in ("dm", "thread"):
+        return
+    chat = (source.platform, source.chat_id)
+    if seen is not None:
+        if chat in seen:
+            return
+        seen.add(chat)
+    logger.warning(
+        "Synthetic event source for %s chat=%s (%s) reconstructed "
+        "without scope_id; scoped relay egress may be declined by "
+        "the connector's tenant guard (user_id fallback only).",
+        source.platform.value, source.chat_id, source.chat_type,
+    )
+
+
 def _name(value: Any) -> Optional[str]:
     text = value.strip() if isinstance(value, str) else ""
     return text or None
