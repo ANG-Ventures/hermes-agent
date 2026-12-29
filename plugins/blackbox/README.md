@@ -50,7 +50,13 @@ was sent on. A route that was only live when the turn ended (a primary the
 session was put back on, and which then failed) does not name the turn. A turn
 with no accepted call names the live route. When a turn's billed calls ran on
 more than one route, `lane_family`, `vendor` and `served_provider` read `mixed`
-where the calls disagree. `reasoning_effort` is still the live route's.
+where the calls disagree. `reasoning_effort` is the effort that same accepted
+call carried (after any clamp to a level its route takes); when the request names
+none, the effort the session was set to at that call.
+
+A turn cut short by an exit (quit, session close, a signal) is stored under its
+own id as interrupted, until the turn's own row replaces it. A session closed
+between turns stores nothing.
 
 ## Seat history of a conversation
 

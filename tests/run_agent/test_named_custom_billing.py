@@ -547,12 +547,14 @@ def test_a_held_stream_receipt_is_priced_on_the_entry_it_was_dispatched_on(home)
 
 
 OTHER = {"other": {"base_url": "http://10.0.0.8:8010/v1", "api_key": "k-other-1234"}}
+EFFORT = {"spark-ds41f": "low", "other": "high"}
 
 
 def _use(agent, name, model=MODEL, slot=""):
     """What a reroute, a fallback and its restore do to the live route."""
     entry = {**SPARK, **OTHER}[name]
     agent.requested_provider, agent.base_url, agent.model, agent._model_slot = name, entry["base_url"], model, slot
+    agent.reasoning_config = {"enabled": True, "effort": EFFORT[name]}
 
 
 def _turn_row(home):
@@ -563,23 +565,114 @@ def _turn_row(home):
     return row
 
 
-def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(home, monkeypatch):
-    """Prism 3931f89e7f03: execution middleware reroutes the one call and restores the route after it."""
+def _turn_effort(home):
+    import sqlite3
+
+    with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
+        ((effort,),) = conn.execute("SELECT reasoning_effort FROM turns").fetchall()
+    return effort
+
+
+@pytest.mark.parametrize("put, sent", [({}, "low"), ({"reasoning_effort": "high"}, "high"),
+                                       ({"reasoning_effort": "xhigh"}, "xhigh"), ({"reasoning_effort": "none"}, "none")])
+def test_the_turn_row_names_the_route_of_the_accepted_call_not_the_restored_one(home, monkeypatch, put, sent):
+    """Prism 3931f89e7f03: execution middleware reroutes the one call and restores the route after it.
+    Prism af81170661e2: the effort is the one the request carries. Row 1 was built on the primary and keeps
+    its effort, whatever the rerouted agent is set to."""
     _configure(home, {**SPARK, **OTHER})
     agent = _agent("spark-ds41f")
-    agent._model_slot = "spark"
+    _use(agent, "spark-ds41f", slot="spark")
 
     def _reroute(api_kwargs, dispatch, **_k):
         _use(agent, "other", "other-model", "rung")
         try:
-            return dispatch({**api_kwargs, "model": "other-model"})
+            return dispatch({**api_kwargs, "model": "other-model", **put})
         finally:
             _use(agent, "spark-ds41f", slot="spark")
 
     monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", _reroute)
     agent.run_conversation("hello")
     assert _turn_row(home) == ("other", "other-model", "rung", "other")
+    (call,) = agent.client.chat.completions.create.call_args_list
+    assert (call.kwargs["model"], call.kwargs["reasoning_effort"]) == ("other-model", sent)
+    assert _turn_effort(home) == sent
     assert _rows(home)[1] == ["other"]
+
+
+def test_a_configured_off_sent_on_a_reroute_is_recorded_as_off(home, monkeypatch):
+    """Prism d28f0456a254: the request says ``none``; the agent it was rerouted to is set to ``high``."""
+    _configure(home, {**SPARK, **OTHER})
+    agent = _agent("spark-ds41f")
+    agent.reasoning_config = {"enabled": False}
+
+    def _reroute(api_kwargs, dispatch, **_k):
+        _use(agent, "other", "other-model")
+        return dispatch({**api_kwargs, "model": "other-model"})
+
+    monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware", _reroute)
+    agent.run_conversation("hello")
+    (call,) = agent.client.chat.completions.create.call_args_list
+    assert call.kwargs["reasoning_effort"] == _turn_effort(home) == "none"
+
+
+@pytest.mark.parametrize("put, want", [({}, "high"), ({"output_config": {"effort": "max"}}, "max")])
+def test_a_one_shot_off_sent_as_low_does_not_name_the_turns_effort(put, want):
+    """Prism d28f0456a254: Opus 5.6 takes no off, so the one-shot continuation goes out at ``low``."""
+    from agent.anthropic_adapter import build_anthropic_kwargs
+    from agent.chat_completion_helpers import _reasoning_config_for_wire
+    from agent.dispatch_route import built_request, sent_route
+
+    agent = SimpleNamespace(provider="anthropic", model="claude-opus-5-6", base_url="", api_mode="anthropic_messages",
+                            reasoning_config={"enabled": True, "effort": "high"}, _ephemeral_reasoning_off=True)
+
+    def _build():
+        return build_anthropic_kwargs(model=agent.model, messages=[{"role": "user", "content": "hi"}], tools=None,
+                                      max_tokens=4096, reasoning_config=_reasoning_config_for_wire(agent))
+
+    request = _build()
+    assert request["output_config"]["effort"] == "low"
+    assert sent_route(agent, {**request, **put}, built_request(agent, request))["reasoning_effort"] == want
+    agent.reasoning_config = {"enabled": True, "effort": "low"}
+    request = _build()  # the next request is an ordinary one: its ``low`` is the turn's, whatever the agent is set to now
+    agent.reasoning_config = {"enabled": True, "effort": "high"}
+    assert sent_route(agent, request, built_request(agent, request))["reasoning_effort"] == "low"
+
+
+def test_a_one_shot_answer_without_thinking_does_not_name_the_turns_effort(home):
+    """The length continuation turns reasoning off for one request; the turn still ran at its own effort."""
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    _use(agent, "spark-ds41f")
+    sent = []
+
+    def _create(*_a, **request):
+        sent.append(request["reasoning_effort"])
+        agent._ephemeral_reasoning_off = len(sent) == 1
+        return _response(tool=len(sent) == 1)
+
+    agent.client.chat.completions.create.side_effect = _create
+    agent.run_conversation("hello")
+    assert sent == [EFFORT["spark-ds41f"], "none"]
+    assert _turn_effort(home) == EFFORT["spark-ds41f"]
+
+
+@pytest.mark.parametrize("request_, want", [
+    ({"reasoning_effort": "High "}, "high"),
+    ({"reasoning_effort": "low", "extra_body": {"reasoning_effort": "max"}}, "max"),
+    ({"extra_body": {"reasoning": {"enabled": True, "effort": "xhigh"}}}, "xhigh"),
+    ({"extra_body": {"reasoning": {"enabled": False}}}, "none"),
+    ({"reasoning": {"effort": "medium", "summary": "auto"}}, "medium"),
+    ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}, "max"),
+    ({"thinking": {"type": "disabled"}}, "none"),
+    ({"thinking": {"type": "enabled", "budget_tokens": 8000}}, ""),
+    ({"reasoning_effort": "default"}, ""),  # Groq's word for "on": not a level
+    ({"output_config": {"format": {}}, "extra_body": None}, ""),
+    (None, ""),
+])
+def test_the_effort_a_request_carries_is_read_in_every_wire_shape(request_, want):
+    from agent.dispatch_route import request_reasoning_effort
+
+    assert request_reasoning_effort(request_) == want
 
 
 @pytest.mark.parametrize("sent, slot", [("other-model", ""), ("wire/" + MODEL, "spark")])
@@ -608,6 +701,7 @@ def test_a_route_that_answered_nothing_does_not_name_the_turn(home, ending):
 
     _configure(home, {**SPARK, **OTHER})
     agent = _agent("other", model="other-model")
+    _use(agent, "other", "other-model")
     seen = []
 
     def _create(*_a, **_k):
@@ -620,14 +714,14 @@ def test_a_route_that_answered_nothing_does_not_name_the_turn(home, ending):
                 emit_abandoned_session_ends([agent], "shutdown")
             else:  # SIGTERM to a kanban worker
                 cli_mod._emit_interrupted_session_end(SimpleNamespace(agent=agent), reason="signal_15")
-            seen.append(_turn_row(home))
+            seen.append((*_turn_row(home), _turn_effort(home)))
         agent._interrupt_requested = True
         raise RuntimeError("primary is down")
 
     agent.client.chat.completions.create.side_effect = _create
     agent.run_conversation("hello")
-    want = ("other", "other-model", "", "other")
-    assert _turn_row(home) == want
+    want = ("other", "other-model", "", "other", EFFORT["other"])
+    assert (*_turn_row(home), _turn_effort(home)) == want
     assert seen[1:] == ([] if ending == "fails" else [want])
 
 
