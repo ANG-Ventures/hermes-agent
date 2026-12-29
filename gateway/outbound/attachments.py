@@ -22,7 +22,7 @@ _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _PATH_LIKE_RE = re.compile(rf"\.\.?\\|(?:(?!MEDIA:)[^`\"])*?(?:/|\.(?:{_MEDIA_EXT_ALTERNATION})(?:(?!\w)|(?=(?-i:MEDIA:))))", re.IGNORECASE)
 _KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\.?\w)", re.IGNORECASE)
-_GLUED_NAME_RE = re.compile(rf"(?:(?!MEDIA:).)*\.(?i:{_MEDIA_EXT_ALTERNATION})(?=MEDIA:)")
+_GLUED_NAME_RE = re.compile(r"(?:(?!MEDIA:).)*\.\w{1,10}(?=MEDIA:)")
 _WORD_END_RE = re.compile(rf"\S(?=[\s{MEDIA_CJK_TERMINATORS}]|$)")
 _MAX_PATH_CHARS = 4096
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")

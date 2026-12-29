@@ -138,6 +138,9 @@ def test_a_line_tag_attaches_the_exact_name_not_a_shorter_namesake(folder, monke
     (["run.log"], "MEDIA:run.logMEDIA:second.pdf", None),
     (["quarterly", "quarterly report.pdf", "second.pdf"], "MEDIA:quarterly report.pdfMEDIA:second.pdf",
      ["quarterly report.pdf", "second.pdf"]),
+    (["quarterly", "second.pdf"], "MEDIA:quarterly report.logMEDIA:second.pdf", None),
+    (["quarterly", "quarterly report.log", "second.pdf"], "MEDIA:quarterly report.logMEDIA:second.pdf",
+     ["quarterly report.log", "second.pdf"]),
 ])
 def test_glued_tags_attach_every_file_or_nothing(folder, monkeypatch, start, gap, files, tags, sent):
     for name in files:
