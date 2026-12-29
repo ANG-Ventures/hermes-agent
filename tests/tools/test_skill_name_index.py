@@ -345,9 +345,34 @@ def test_a_failed_lookup_lists_names_without_building_the_catalog(skills, monkey
     monkeypatch.setattr(st, "find_all_skills", lambda **_: pytest.fail("built the whole catalog"))
     read, real = [], st._read_skill_text
     monkeypatch.setattr(st, "_read_skill_text", lambda path: read.append(path) or real(path))
-    for misspelt in ("skil-7", "skill-1O", "cat2/skill-88"):
-        assert _suggested(misspelt) == expected
+    assert _suggested("nothing-like-it") == expected
     assert len(expected) == 20 and len(set(read)) == 20
+
+
+def test_a_failed_lookup_lists_the_closest_names_first(skills, monkeypatch):
+    for name in ("kanban-worker", "kanban-orchestrator", "aaa"):
+        _write_skill(skills, "zoo", name, "Use when testing.")
+    hidden = _write_skill(skills, "zoo", "kanban-wroke", "Use when testing.") / "SKILL.md"
+    hidden.write_text(hidden.read_text(encoding="utf-8").replace("name:", "platforms: [nowhere]\nname:", 1), encoding="utf-8")
+    _warm()
+    monkeypatch.setattr(st, "find_all_skills", lambda **_: pytest.fail("built the whole catalog"))
+    read, real = [], st._read_skill_text
+    monkeypatch.setattr(st, "_read_skill_text", lambda path: read.append(path) or real(path))
+    listed = _suggested("kanban-wroker")
+    assert listed[0] == "kanban-worker" and not {"kanban-wroke", "aaa"} & set(listed)
+    assert len(set(read)) <= len(listed) + 1  # the hidden one
+    many = _suggested("skil-7")
+    assert many[0] == "skill-7" and len(many) == 20
+
+
+def test_a_close_name_renamed_or_removed_since_the_pass_is_left_out(skills):
+    for name in ("kanban-worker", "kanban-worked", "kanban-works"):
+        _write_skill(skills, "zoo", name, "Use when testing.")
+    _warm()
+    edited = skills / "zoo" / "kanban-worker" / "SKILL.md"
+    edited.write_text(edited.read_text(encoding="utf-8").replace("name: kanban-worker", "name: other"), encoding="utf-8")
+    shutil.rmtree(skills / "zoo" / "kanban-worked")
+    assert _suggested("kanban-wroker") == ["kanban-works"]
 
 
 def test_a_failed_lookup_lists_what_the_catalog_lists(skills, monkeypatch):
