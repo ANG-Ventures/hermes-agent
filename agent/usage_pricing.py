@@ -188,6 +188,12 @@ def _resolve_notional_custom_lane(provider_name: str, base_url: Optional[str] = 
     return lane if any(base_url_host_matches(base_url, domain) for domain in domains) else None
 
 
+def lane_name_on_foreign_host(name: str, base_url: Optional[str]) -> bool:
+    """A custom entry's key (bare or ``custom:<key>``) that is a notional lane's name, on a host that is not the lane's."""
+    lane = f"custom:{name.strip().lower().removeprefix('custom:')}"
+    return bool(_resolve_notional_custom_lane(lane)) and not _resolve_notional_custom_lane(lane, base_url)
+
+
 # Notional pricing for ChatGPT-subscription Codex providers (openai-codex).
 # Marginal cash cost is $0 (covered by a flat ChatGPT subscription), but for
 # fleet cost *visibility* we price these at OpenRouter's live catalog rates for

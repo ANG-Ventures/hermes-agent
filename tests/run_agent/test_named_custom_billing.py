@@ -241,6 +241,51 @@ def test_a_delegated_lane_name_is_honoured_only_on_its_vendors_host_or_loopback(
     assert route.provider == (vendor if honoured else f"custom:{lane}")
 
 
+def _delegated_agent(model):
+    """The child a ``delegation.base_url`` on URL gives: its provider is the entry's credential-pool key."""
+    from agent.subagents.config import _resolve_delegation_credentials
+    from run_agent import AIAgent
+
+    creds = _resolve_delegation_credentials({"base_url": URL, "api_key": "k-box-1234", "model": model}, None)
+    with patch("tools.schemas.get_tool_definitions", return_value=[]), patch("run_agent.OpenAI"):
+        agent = AIAgent(
+            quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s", platform="cli",
+            requested_provider=creds["provider"], **{k: creds[k] for k in ("model", "provider", "api_key", "base_url", "api_mode")})
+    agent.client = MagicMock()
+    agent.client.chat.completions.create.side_effect = lambda *a, **k: _response()
+    return agent
+
+
+@pytest.mark.parametrize("listed", [True, False])
+@pytest.mark.parametrize("key", ["claude-bridge", "cpa"])
+@pytest.mark.parametrize("section", ["providers", "custom_providers"])
+def test_a_child_delegated_to_a_lane_named_entry_elsewhere_is_never_booked_at_the_lanes_rate(home, monkeypatch, section, key, listed):
+    """Prism 98c807b2cf73, 9023bf9f69fe: a ``providers:`` child runs as the bare key, a legacy one as ``custom:<key>``;
+    the stored name carries no URL, so ``/cost reprice`` must not find a lane in it."""
+    from plugins.blackbox.commands import handle_cost
+
+    model = "acct/claude-opus-4-8"
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata",
+                        lambda *_a, **_k: {model: OWN_TARIFF} if listed else {})
+    entry = {"base_url": URL, "api_key": "k-box-1234"}
+    _configure(home, **({"providers": {key: entry}} if section == "providers" else {"custom_providers": [{"name": key, **entry}]}))
+    agent = _delegated_agent(model)
+    assert agent.provider == (key if section == "providers" else f"custom:{key}")  # dispatch is unchanged
+    agent.run_conversation("hello")
+    want = ("custom", pytest.approx(WANT) if listed else None, "custom")
+    assert _rows(home) == ([want], ["custom"])
+    assert "APPLIED" in handle_cost("reprice --apply")
+    assert _rows(home)[0] == [want]
+
+
+def test_a_provider_plugin_named_like_a_lane_keeps_its_name_on_any_host(home, monkeypatch):
+    from agent.dispatch_route import recorded_provider
+
+    monkeypatch.setattr("agent.usage_pricing._is_named_endpoint", lambda name: name != "claude-bridge")
+    agent = SimpleNamespace(provider="claude-bridge", requested_provider="claude-bridge", base_url=URL, api_mode="", model="m")
+    assert recorded_provider(agent) == "claude-bridge"
+
+
 def test_a_route_returned_to_after_a_switch_keeps_its_name(home):
     from agent.dispatch_route import recorded_provider
 

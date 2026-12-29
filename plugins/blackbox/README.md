@@ -40,7 +40,8 @@ entry name proves stays `custom`: a bare `custom` block, an alias, an entry
 dialled at another address, an entry named like a built-in provider, an entry
 named like a vendor (`openai`, `refuseless`) on a host that is not that vendor's,
 and an entry named like a subscription lane (`claude-bridge`, `cpa`) on a host that
-is neither its vendor's nor this machine.
+is neither its vendor's nor this machine. A child delegated to such an entry is
+recorded as `custom` too.
 
 ## Which route a turn row names
 

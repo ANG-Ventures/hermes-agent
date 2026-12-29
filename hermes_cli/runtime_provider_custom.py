@@ -515,10 +515,7 @@ def dispatched_entry_key(requested_provider: Any, base_url: Any, api_mode: Any) 
                *(provider for provider, _model in up._OFFICIAL_DOCS_PRICING)}
     if key in vendors and up.resolve_billing_route("", "custom", _clean(base_url)).provider != key:
         return None
-    lane = f"custom:{key}"
-    if up._resolve_notional_custom_lane(lane) and not up._resolve_notional_custom_lane(lane, _clean(base_url)):
-        return None
-    return key
+    return None if up.lane_name_on_foreign_host(key, _clean(base_url)) else key
 
 
 # ── identity recovery (bare "custom" -> durable ``custom:<name>``) ─────────────────────────
