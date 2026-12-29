@@ -283,10 +283,28 @@ def load_platform_config_strict():
     """The live reconcile's ONE config read: the startup loader's fallback to ``.env`` /
     ``gateway.json`` on a YAML failure would read as "every YAML-only platform is gone"."""
     from gateway.config import load_gateway_config
+    from hermes_cli.config_unavailable import refuse_unavailable_settings
     try:
+        refuse_unavailable_settings()
         return load_gateway_config(strict=True)
     except Exception as exc:  # any read failure keeps the last good config
         raise PlatformConfigUnreadable(f"{type(exc).__name__}: {' '.join(str(exc).split())}") from exc
+
+
+def load_served_profile_config(profile_name: str, *, rescan: bool):
+    """The bound served profile's gateway config. A rescan keeps the last good one when this read is refused;
+    the first load has none, so a setting this version refuses is a config refusal of the profile."""
+    from gateway.config import load_gateway_config
+    from gateway.run import MultiplexConfigError
+    from hermes_cli.config import InvalidUserConfigError
+    from hermes_cli.config_unavailable import refuse_unavailable_settings
+    if rescan:
+        return load_platform_config_strict()
+    try:
+        refuse_unavailable_settings()
+    except InvalidUserConfigError as exc:
+        raise MultiplexConfigError(f"Profile '{profile_name}': {exc}") from exc
+    return load_gateway_config()
 
 
 @contextlib.contextmanager
