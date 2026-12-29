@@ -119,13 +119,16 @@ class CodexAppServerClient:
         # environment (the entry the runtime migration registers), never by granting
         # the whole executor process ownership.
         task_id = execution.current().task_id
-        owned_task = task_id and task_id == os.environ.get("HERMES_KANBAN_TASK") and is_dispatcher_owned_worker_context()
-        if owned_task:
+        worker_env = {}
+        if task_id and is_dispatcher_owned_worker_context():
             for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB"):
                 if key in os.environ:
                     # The endpoint boots in its own process, not the worker's PID.
-                    value = KANBAN_OWNER_PID_PENDING if key == KANBAN_OWNER_PID_ENV else os.environ[key]
-                    cmd += ["-c", f"mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{key}={json.dumps(value)}"]
+                    worker_env[key] = KANBAN_OWNER_PID_PENDING if key == KANBAN_OWNER_PID_ENV else os.environ[key]
+        owned_task = task_id and task_id == worker_env.get("HERMES_KANBAN_TASK")
+        if owned_task:
+            for key, value in worker_env.items():
+                cmd += ["-c", f"mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{key}={json.dumps(value)}"]
             cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{DELEGATED_CHILD_ENV_MARKER}=""']
         spawn_env = delegated_child_subprocess_env(spawn_env)
         # Kanban workers must write handoff/status to the board DB outside the
