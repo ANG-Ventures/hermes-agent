@@ -6,15 +6,21 @@ event loop: no platform message was read or sent for 40 s.
 """
 
 import asyncio
+from concurrent.futures import Future
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from agent.conversation_compression import CompressionCommitFence
 from agent.interrupt_control import InterruptControlMixin
 from gateway import run_agent_cache
+from gateway.kanban_boomerang_wake import _interrupt_for_shutdown
+from gateway.platforms.api_server import APIServerAdapter
+from gateway.session_runtime_workers import interrupt_for_stop
 from gateway.turn_lease import SessionTurnLeaseRegistry
+from tests.gateway.restart_test_helpers import make_restart_runner
 from tests.gateway.test_stop_zombie_turn_lease import ROUTING_KEY, STOPPED_GENERATION, _bare_runner, _run, _stop_the_turn
 
 
@@ -130,3 +136,61 @@ async def test_the_authority_stop_before_it_does_not_hold_the_loop_either(tmp_pa
         monkeypatch.undo()
         settle.set()
         await asyncio.wait_for(authority.sessions["s"].task, 10)
+
+
+def _stop_running(agent):
+    runner, _adapter = make_restart_runner()
+    runner._running_agents = {"k": agent}
+    return lambda: runner._interrupt_running_agents("Gateway shutting down")
+
+
+def _stop_deferred(agent):
+    runner, _adapter = make_restart_runner()
+    runner._deferred_agent_workers = {Future(): agent}
+    return lambda: runner._interrupt_running_agents("Gateway shutting down")
+
+
+def _stop_api_run(agent):
+    api = SimpleNamespace(_active_run_tasks={}, _active_run_agents={}, _shutdown_interruptible_agents={"r": agent})
+    return lambda: APIServerAdapter.interrupt_active_runs(api, "Gateway shutting down")
+
+
+def _stop_wake_child(agent):
+    return lambda: _interrupt_for_shutdown(agent, "Gateway shutting down")
+
+
+def _stop_authority_agent(agent):
+    return lambda: interrupt_for_stop(SimpleNamespace(), agent, "Profile stopping", tool_reason="gateway shutdown")
+
+
+@pytest.mark.parametrize("stop_of", [
+    _stop_running, _stop_deferred, _stop_api_run, _stop_wake_child, _stop_authority_agent])
+def test_the_gateway_stop_goes_on_during_a_commit(monkeypatch, stop_of):
+    """2026-12-27 09:16:55 (t_332e97ea): it waited here on the event loop until its watchdog ended the process.
+    The stop's joins repeat the request every 50 ms: one delivery waits, not one per repeat."""
+    monkeypatch.setattr("gateway.platforms.api_server_runs._mark_shutdown_interrupted_runs", lambda *_a: None)
+    agent = _CommittingAgent()
+    fence = agent._active_compression_commit_fence
+    assert fence.begin_commit()
+    committed = threading.Event()
+
+    def _finish() -> None:
+        if not committed.is_set():
+            committed.set()
+            fence.finish_commit()
+
+    stop = stop_of(agent)
+    before = set(threading.enumerate())
+    timer = threading.Timer(5, _finish)  # without the fix the stop returns only once the commit ends
+    timer.start()
+    try:
+        for _ in range(3):
+            stop()
+        assert not committed.is_set(), "the stop waited for the compaction commit"
+        assert not agent._interrupt_requested  # never published into a running commit
+        assert len([t for t in threading.enumerate() if t not in before and t is not timer]) == 1
+    finally:
+        timer.cancel()
+        _finish()
+    _wait_for(lambda: agent._interrupt_requested and agent._hard_interrupt_requested.is_set())
+    assert agent._tool_interrupt_reason == "gateway shutdown"
