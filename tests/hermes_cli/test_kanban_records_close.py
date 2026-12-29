@@ -1,0 +1,115 @@
+"""Close records do not change card state or take a worker's word for a release."""
+import json
+import sqlite3
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_identity as ident, kanban_records as records
+from hermes_cli import kanban_linear_in as lin, kanban_linear_out as lo
+from hermes_cli import kanban_sign_grants as grants
+from tests.hermes_cli import kanban_records_board as rec, test_kanban_linear_transport as wire
+from tests.hermes_cli.test_kanban_records_prs import _cli
+from tests.hermes_cli.test_kanban_records_reviews import _linear
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    path = rec.isolate(tmp_path, monkeypatch)
+    rec.switch(path, close="on")
+    kb.init_db()
+    return path
+
+
+@pytest.fixture
+def conn(home):
+    with kb.connect_closing() as c:
+        yield c
+
+
+def test_done_when(home, conn, caplog):
+    args = dict(title="first", body="intro\n## Done when\nendpoint answers")
+    with pytest.raises(ValueError, match="--close-when.*merge.*manual.*evidence"):
+        kb.create_task(conn, **args)
+    assert not kb.list_tasks(conn)
+    rec.switch(home, close="shadow")
+    tid = kb.create_task(conn, **args)
+    assert tid in caplog.text and "--close-when" in caplog.text
+    rec.switch(home, close="off")
+    caplog.clear()
+    kb.create_task(conn, **args)
+    assert "--close-when" not in caplog.text
+
+
+def test_tool(conn):
+    from tools.kanban_tools import _handle_create
+
+    args = dict(title="check", assignee="worker", unhomed=True, board="default")
+    bad = _handle_create(dict(args, close_when="later"))
+    assert all(word in bad for word in ("merge", "manual", "evidence")), bad
+    assert not kb.list_tasks(conn)
+    out = json.loads(_handle_create(dict(args, close_when="evidence: page loads")))
+    assert out.get("task_id"), out
+    from hermes_cli.kanban_records_close import close_condition
+    assert close_condition(out["task_id"]).detail == "page loads"
+
+
+def test_comments(conn, monkeypatch):
+    tid = kb.create_task(conn, title="close")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    for gate, kind, detail in [("manual: read", "manual", "read"), ("watcher ready", "evidence", "watcher ready"),
+                               ("merged", "merge", None)]:
+        cid = kb.add_comment(conn, tid, "apollo", "approved\nclose-on: " + gate)
+        row = conn.execute("SELECT kind, detail, proof, comment_id FROM close_conditions").fetchone()
+        assert row and tuple(row) == (kind, detail, "operator", cid)
+    monkeypatch.setattr(ident, "worker_ancestor_profile", lambda: "worker")
+    kb.add_comment(conn, tid, "apollo", "close-on: manual: ignore")
+    assert conn.execute("SELECT comment_id FROM close_conditions").fetchone()[0] == cid
+
+
+def test_worker_offers_but_cannot_release(conn, monkeypatch):
+    tid = kb.create_task(conn, title="check", close_when="evidence: observe")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("worker", "worker_run"))
+    monkeypatch.setattr(records, "own_run", lambda c, t: 10)
+    assert _cli("records", "close", "met", tid, "observed") != 0
+    assert _cli("records", "close", "waive", tid, "ignore") != 0
+    assert _cli("records", "close", "set", tid, "merge") != 0
+    from hermes_cli.kanban_records_close import close_condition
+    row = close_condition(tid)
+    assert row.state == "open" and row.evidence == "observed" and row.settled_by is None
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "met", tid, "checked") == 0
+    assert close_condition(tid).state == "met"
+    assert _cli("records", "close", "set", tid, "manual") == 0
+    assert close_condition(tid).evidence is None
+    assert _cli("records", "close", "waive", tid, "cancelled") == 0
+    assert close_condition(tid).state == "waived"
+    assert kb.get_task(conn, tid).status != "done"
+
+
+def test_transaction(conn, home, caplog):
+    conn.execute("DROP TABLE close_conditions")
+    with pytest.raises(sqlite3.OperationalError):
+        kb.create_task(conn, title="rollback", close_when="manual")
+    assert not kb.list_tasks(conn)
+    rec.switch(home, close="shadow")
+    tid = kb.create_task(conn, title="survive", close_when="manual")
+    assert kb.get_task(conn, tid) and "close failed in shadow" in caplog.text
+
+
+def test_linear(home, monkeypatch):
+    monkeypatch.setattr(wire.lt, "READ_DELAYS", (0.0,))
+    fake = wire.FakeLinear()
+    a, tx, enr = _linear(home, "a.db", fake)
+    tid = kb.create_task(a, title="alpha card", assignee="worker", close_when="manual")
+    assert lo.flush(a, tid, tx).status == lo.CONFIRMED
+    fake.person_comment(wire._rid(a, "card", tid), "8192a3b4-c5d6-4be2-93a4-7f8091a2b3c4", "close-on: merged")
+    lin.poll(a, enr, tx)
+    fake.person_edit(wire._rid(a, "card", tid))
+    b, tx, enr = _linear(home, "b.db", fake)
+    lin.rebuild(b, enr, tx)
+    assert [c.body for card in kb.list_tasks(b) for c in kb.list_comments(b, card.id)] == ["close-on: merged"]
+    sql = "SELECT kind FROM close_conditions"
+    assert [r[0] for r in a.execute(sql)] == ["manual"]  # create flags have no Linear source
+    assert list(b.execute(sql)) == []  # Linear authors are not proven operators on either board
+    a.close()
+    b.close()

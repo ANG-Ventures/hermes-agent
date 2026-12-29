@@ -383,9 +383,11 @@ def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]
 # --- hermes kanban records ... ------------------------------------------------------------------
 
 def setup_parser(p: argparse.ArgumentParser) -> None:
-    from hermes_cli import kanban_records_prs
+    from hermes_cli import kanban_records_close, kanban_records_prs
 
-    kanban_records_prs.setup_parser(p.add_subparsers(dest="records_verb", required=True))
+    sub = p.add_subparsers(dest="records_verb", required=True)
+    kanban_records_prs.setup_parser(sub)
+    kanban_records_close.setup_parser(sub)
 
 
 def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
