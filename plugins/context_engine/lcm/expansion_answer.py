@@ -15,7 +15,7 @@ DEFAULT_MAX_TOKENS = 16_000
 
 
 class ExpansionSynthesisError(RuntimeError):
-    """The reply holds no usable answer: error-shaped, malformed (no usable choices) or refused.
+    """The reply holds no usable answer: error-shaped, malformed (no usable choices), refused or schema-failed.
     Caught at the call site and turned into a degraded payload, never propagated as an opaque TypeError."""
 
 
@@ -57,6 +57,8 @@ def read_expansion_answer(response: Any) -> ExpansionAnswer:
     finish_reason = getattr(first, "finish_reason", None)
     if finish_reason in ("content_filter", "refusal"):
         raise ExpansionSynthesisError(f"the model refused the request (finish_reason={finish_reason})")
+    if finish_reason == "schema_enforcement_failed":
+        raise ExpansionSynthesisError(f"the model's reply failed (finish_reason={finish_reason})")
     content = getattr(getattr(first, "message", None), "content", None)
     if not isinstance(content, str):
         content = str(content) if content else ""

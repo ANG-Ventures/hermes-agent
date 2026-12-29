@@ -42,21 +42,19 @@ def _load(path: Path) -> dict[str, dict]:
 
 
 def _breaker_state(entry: dict) -> bool:
-    return bool(entry.get("replay_marks") or entry.get("replay_request_ids") or entry.get("armed"))
+    return bool(entry.get("replay_marks") or entry.get("replay_request_ids") or entry.get("armed")
+                or entry.get("progress_rowid"))
 
 
-def _write_entries(path: Path, entries: dict[str, dict]) -> None:
+def _write_entries(path: Path, entries: dict[str, dict], *, fsync_dir: bool = False) -> None:
     from gateway.fork_ext.restart_codec import encode_restart_failure_entry
     from utils import atomic_json_write
     payload = {key: encode_restart_failure_entry(entry) for key, entry in entries.items()
                if entry["count"] > 0 or _breaker_state(entry)}
-    try:
-        if payload:
-            atomic_json_write(path, payload, indent=None)
-        else:
-            path.unlink(missing_ok=True)
-    except Exception:
-        logger.debug("Could not write restart-failure counters to %s", path, exc_info=True)
+    if payload:
+        atomic_json_write(path, payload, indent=None, fsync_dir=fsync_dir)
+    else:
+        path.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -70,7 +68,10 @@ def _entries_rmw(path: Path):
         before = {key: dict(entry) for key, entry in entries.items()}
         yield entries
         if entries != before:
-            _write_entries(path, entries)
+            try:
+                _write_entries(path, entries)
+            except Exception:
+                logger.debug("Could not write restart-failure counters to %s", path, exc_info=True)
 
 
 def _reset_count(entries: dict[str, dict], key: str) -> None:
@@ -146,6 +147,69 @@ async def count_crash_left_turns(runner: Any, max_age_seconds: int) -> None:
     struck = await runner.async_session_store.turn_strikes(max_age_seconds)
     if struck:
         await asyncio.to_thread(add_restart_failure_counts, runner._stuck_loop_counts_path(), struck)
+
+
+async def credit_interrupted_progress(runner: Any, *, draining: set[str] | None = None) -> None:
+    """Break the streak before the drain replay mark, or on boot if shutdown never saw the receipt."""
+    from gateway.auto_resume import resume_progress_checkpoint
+    from gateway.run import _is_messaging_resume_source
+
+    path = runner._stuck_loop_counts_path()
+    if draining is None:
+        entries = await asyncio.to_thread(_load, path)
+        keys = {key for key, entry in entries.items()
+                if entry.get("count") or entry.get("progress_rowid") or entry.get("replay_marks")}
+    else:
+        keys = draining
+    if not keys:
+        return
+    for entry in await runner.async_session_store.snapshot_entries():
+        key = entry.session_key
+        if (key not in keys or (draining is None and not entry.resume_pending)
+                or entry.suspended or entry.user_stopped_at is not None
+                or entry.resume_kind == "self" or entry.resume_reason in ("restart_consumed", "restart_consumed_interrupted")
+                or getattr(runner, "_session_initiated_restart", {}).get(key)
+                or not _is_messaging_resume_source(entry.origin)):
+            continue
+        try:
+            rows = await runner._stored_message_rows(entry.session_id, session_key=key)
+            checkpoint = resume_progress_checkpoint(rows)
+            if checkpoint:
+                await asyncio.to_thread(_credit_progress, path, runner._get_auto_resume_attempt_store(),
+                                        key, checkpoint, draining is not None)
+        except Exception:
+            logger.debug("Cannot verify interrupted progress for %s", key, exc_info=True)
+
+
+def _credit_progress(path: Path, store: Any, key: str, checkpoint: int, draining: bool) -> None:
+    from gateway.run import _restart_failure_counts_lock
+
+    with _COUNTS_LOCK, _restart_failure_counts_lock(path):
+        entries = _load(path)
+        entry = entries.get(key)
+        if not entry or entry.get("armed"):
+            return
+
+        applied = entry.get("progress_rowid", 0)
+        if checkpoint < applied or not (entry.get("strike") or entry.get("replay_marks") or applied == checkpoint):
+            return
+
+        def apply_breaker_credit(count: int) -> int:
+            if applied == checkpoint:
+                return entry.get("covered_attempts", 0)
+            entry["covered_attempts"] = count
+            # Never forget request-id deduplication. At boot the current cut has
+            # already been counted, so retain its token and one strike.
+            entry["progress_rowid"] = checkpoint
+            entry["replay_marks"] = []
+            if draining:
+                _reset_count(entries, key)
+            elif entry.get("strike"):
+                entry["count"] = 1
+            _write_entries(path, entries, fsync_dir=True)
+            return count
+
+        store.credit_progress(key, checkpoint, apply_breaker_credit)
 
 
 def suspend_stuck_loop_sessions(path: Path, store: Any, threshold: int) -> int:

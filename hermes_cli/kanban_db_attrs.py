@@ -175,14 +175,14 @@ def batch_requirements(conn, ids):
     return {tid: from_attrs(rows) for tid, rows in grouped.items()}
 
 
-def placement_lines(req: Requirements) -> str:
-    lines = [f"host: {req.host}"] if req.host else []
-    words = req.hard + (("none",) if req.none_declared else ())
-    if words:
-        lines.append("requires: " + ", ".join(words))
-    if req.reach:
-        lines.append("reach: " + ", ".join(req.reach))
-    return "\n".join(lines)
+def placement_lines(req: Requirements, *, include_host: bool = True) -> str:
+    """Read-only view for legacy parsers. Body writes delegate the pin to pin_body."""
+    fields = (
+        ("host", (req.host,) if include_host and req.host else ()),
+        ("requires", req.hard + (("none",) if req.none_declared else ())),
+        ("reach", req.reach),
+    )
+    return "\n".join(f"{name}: {', '.join(values)}" for name, values in fields if values)
 
 
 def from_attrs(rows) -> Requirements:

@@ -9,6 +9,7 @@ registry names (relay_headers.receipt_relay_class):
   the value is the proxy's 16-lowercase-hex credential token, which has no safe
   sub-key mapping: ``sub_key`` stays NULL and the raw value is kept in
   ``served_by_receipt`` (``none`` = no attempt served, distinct from NULL = no receipt).
+* gemini-bridge (``seat``): on its registered loopback endpoint only, and only a Google seat (t_a744ad4d).
 * anything else (external API, cpa name pointed elsewhere): the headers are ignored.
 
 A present-but-conflicting/invalid receipt records NULL, never a harness id as wire.
@@ -29,6 +30,8 @@ from agent.fork_ext import relay_headers as rh
 
 CPA_URL = "http://127.0.0.1:8317/v1"
 APR_URL = "http://127.0.0.1:18810"
+GEMINI_REGISTERED = "http://127.0.0.1:18813"
+GEMINI_URL = GEMINI_REGISTERED + "/v1"
 IDX_A, IDX_B = "0123456789abcdef", "fedcba9876543210"
 RID_A, RID_B = "a" * 32, "b" * 32
 HARNESS_RID = "h" + "c" * 32
@@ -82,12 +85,12 @@ def _agent(provider="cpa", base_url=CPA_URL):
 
 @pytest.fixture(autouse=True)
 def cpa_profile(monkeypatch):
-    """The registered cpa provider profile (a user plugin in production)."""
+    """The registered cpa and gemini-bridge provider profiles (user plugins in production)."""
     import providers
 
-    real = providers.get_provider_profile
+    real, plugins = providers.get_provider_profile, {"cpa": CPA_URL, "gemini-bridge": GEMINI_REGISTERED}
     monkeypatch.setattr(providers, "get_provider_profile",
-                        lambda n: SimpleNamespace(base_url=CPA_URL) if n == "cpa" else real(n))
+                        lambda n: SimpleNamespace(base_url=plugins[n]) if n in plugins else real(n))
     rh.reset_affinity_relay_origins()
     yield
     rh.reset_affinity_relay_origins()
@@ -367,6 +370,97 @@ def test_duet_trust_and_session_headers_share_one_rule():
         agent = SimpleNamespace(provider="claude-duet", base_url=url, api_mode="chat_completions")
         assert rh._on_duet_shim(agent) == (rh.receipt_relay_class("claude-duet", url) == rh.RECEIPT_SEAT)
     assert rh.DUET_PROVIDER == __import__("agent.duet_receipt", fromlist=["PROVIDER"]).PROVIDER
+
+
+# ---- gemini-bridge: the Google seat receipt (gemini-bridge #113, lane door :18813) --------------------
+# t_a744ad4d: the bridge names its seat, the call's route id and the upstream attempt id on every answer.
+# Trusted only on the endpoint the lane's provider profile registers, on this machine.
+
+GEMINI_RECEIPT = {"x-pool-served-by": "gemini", "x-pool-route-id": RID_A, "x-pool-attempt-id": RID_B}
+
+
+def _streamed(agent, client, monkeypatch):
+    monkeypatch.setattr(cch, "claim_stream_writer", lambda _agent: None)
+    for name in ("_capture_rate_limits", "_capture_credits", "_capture_nous_model_switch",
+                 "_stream_diag_capture_response", "_check_openrouter_cache_status"):
+        setattr(agent, name, lambda *a, **k: None)
+    stream = client.chat.completions.create(stream=True, **_kwargs())
+    call = cch._StreamingCall.__new__(cch._StreamingCall)
+    call.agent, call.clients, call._attempt_pool_headers = agent, SimpleNamespace(diag=None), {}
+    call._reabort_if_cancelled = lambda _r: None
+    call._chat_stream_created(stream)
+    usage = None
+    for chunk in stream:
+        usage = chunk.usage or usage
+    cch._record_successful_api_call(
+        agent, cch._stamp_pool_headers(SimpleNamespace(usage=usage), call._attempt_pool_headers))
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_gemini_bridge_receipt_is_seat_and_route_id(recorded, monkeypatch, streaming):
+    agent = _agent("gemini-bridge", GEMINI_URL)
+    client = _sdk_client([(200, GEMINI_RECEIPT, _sse_body() if streaming else _completion_body(420, 2))],
+                         base_url=GEMINI_URL)
+    if streaming:
+        _streamed(agent, client, monkeypatch)
+    else:
+        _nonstream(agent, client)
+    assert _row(recorded[0]) == ("gemini-bridge", "gemini", "wire", RID_A, None)
+    assert rh.route_id_origin(recorded[0]["route_id"]) == "relay"
+
+
+def test_gemini_bridge_answer_without_a_seat_keeps_the_pinned_key(recorded):
+    """An unbound bridge omits the seat on a served 200; the route id is still its own."""
+    _nonstream(_agent("gemini-bridge", GEMINI_URL),
+               _sdk_client([(200, {"x-pool-route-id": RID_A}, _completion_body(10, 1))], base_url=GEMINI_URL))
+    assert _row(recorded[0]) == ("gemini-bridge", "gemini", "pinned", RID_A, None)
+
+
+@pytest.mark.parametrize("seat", ["sub-vps-3", "geminix", "openai-credit:x", "gemini, sub-vps-3"])
+def test_gemini_bridge_receipt_naming_no_google_seat_is_null_and_counted(recorded, seat):
+    """Never the lane-name guess: the answer itself named something else."""
+    agent = _agent("gemini-bridge", GEMINI_URL)
+    _nonstream(agent, _sdk_client([(200, {**GEMINI_RECEIPT, "x-pool-served-by": seat}, _completion_body(10, 1))],
+                                  base_url=GEMINI_URL))
+    assert _row(recorded[0]) == ("gemini-bridge", None, "wire", RID_A, None)
+    assert agent._api_call_recording_failures == 1
+
+
+@pytest.mark.parametrize("provider,base_url", [
+    ("gemini-bridge", "http://127.0.0.1:9999/v1"),       # this machine, another port
+    ("gemini-bridge", "http://192.168.1.20:18813/v1"),   # the door's port on another host
+    ("gemini-bridge", "https://gemini.example/v1"),
+    ("gemini-bridge", None),                             # no dial known: not a receipt
+    ("custom:foo", GEMINI_URL),                          # another name on the bridge's own port
+])
+def test_gemini_bridge_receipt_refused_off_its_registered_endpoint(provider, base_url):
+    receipt_class = rh.receipt_relay_class(provider, base_url)
+    assert receipt_class == ""
+    assert cch._route_identity(provider, GEMINI_RECEIPT, base_url=base_url)[1] == (
+        "pinned" if provider == "gemini-bridge" else "wire")
+    assert cch._receipt_route_id(GEMINI_RECEIPT, receipt_class) is None
+
+
+def test_gemini_bridge_registered_off_this_machine_is_not_trusted(monkeypatch):
+    """GEMINI_BRIDGE_BASE_URL moves the registered endpoint, so matching it is not enough."""
+    import providers
+
+    url = "https://gemini.example/v1"
+    monkeypatch.setattr(providers, "get_provider_profile", lambda _n: SimpleNamespace(base_url=url))
+    assert rh.receipt_relay_class("gemini-bridge", url) == ""
+
+
+@pytest.mark.parametrize("url,seat,route_id", [
+    (GEMINI_URL, "gemini", RID_A),
+    ("http://127.0.0.1:9999/v1", None, None),   # a forged receipt: neither its seat nor its id
+])
+def test_gemini_bridge_aux_receipt_only_from_its_registered_endpoint(url, seat, route_id):
+    with rh.aux_route_scope() as route:
+        sent = rh.aux_route_headers("gemini-bridge", url)
+        rh.note_aux_http_response(httpx.Response(
+            200, headers=GEMINI_RECEIPT, request=httpx.Request("POST", url + "/chat/completions", headers=sent)))
+    assert route.pool_headers("gemini-bridge").get("x-pool-served-by") == seat
+    assert route.id_for("gemini-bridge") == (route_id or route.route_id)
 
 
 @pytest.mark.parametrize("provider,base_url,expected", [

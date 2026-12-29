@@ -172,6 +172,13 @@ def test_a_configured_name_or_an_address_is_not_shown_as_a_seat(home, provider, 
     assert "example.com" not in commands.handle_cost("seats")
 
 
+def test_a_gemini_bridge_receipt_is_a_proven_seat_and_its_pinned_key_is_not(home):
+    _turn("s1:t1")
+    _call("s1:t1", 1, 1, provider="gemini-bridge", sub_key="gemini", attribution="pinned")
+    _call("s1:t1", 2, 2, provider="gemini-bridge", sub_key="gemini", attribution="wire")
+    assert _seen(_history()) == [("s1:t1", 1, None, "no receipt"), ("s1:t1", 2, "gemini", "receipt")]
+
+
 def test_children_are_marked_and_keep_their_own_line(home):
     _turn("s1:t1", ts=1)
     _turn("k1:sa-0-x", ts=2, platform="subagent", chat_id="", parent="s1")
