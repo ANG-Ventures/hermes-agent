@@ -436,14 +436,16 @@ def test_a_board_that_cannot_be_read_still_keeps_its_archive(tmp_path, state):
     with contextlib.closing(sqlite3.connect(archive)) as conn, conn:
         conn.execute("CREATE TABLE here (x)")
     assert ca._served_board(archive) is None
-    lock = os.open(tmp_path / "gateway.lock", os.O_RDWR | os.O_CREAT)   # held: SQLITE_BUSY on macOS, and no board
-    try:
-        if fcntl:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        assert ca._served_board(archive) is None
-    finally:
-        os.close(lock)
-    (tmp_path / "gateway.lock").unlink()
+    for name in ("gateway.lock", "kanban.db.linear-sync.lock.claims"):   # held: SQLITE_BUSY on macOS, and no board
+        (tmp_path / name).write_text('{"pid": 1, "argv": "' + "x" * 900 + '"}')
+        lock = os.open(tmp_path / name, os.O_RDWR)
+        try:
+            if fcntl:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            assert ca._served_board(archive) is None
+        finally:
+            os.close(lock)
+        (tmp_path / name).unlink()
     with contextlib.closing(sqlite3.connect(board)) as conn, conn:
         conn.execute("CREATE TABLE t (a)")
         conn.executemany("INSERT INTO t VALUES (?)", [("x" * 500,)] * 200)

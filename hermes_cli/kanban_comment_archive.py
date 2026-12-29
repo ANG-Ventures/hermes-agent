@@ -216,16 +216,16 @@ def _served_board(archive: Path) -> Optional[Path]:
     not its name: ``kanban.db`` can be a link to it."""
     from hermes_cli import kanban_linear_checkpoint as cp
 
-    for path in sorted(p for p in archive.parent.iterdir() if p.is_file() and p != archive):
+    # A lock file is never the board, and is not opened: held, it reads through sqlite as SQLITE_BUSY on macOS (NOTADB on
+    # Linux), which is what a locked board gives too.
+    for path in sorted(p for p in archive.parent.iterdir() if p.is_file() and p != archive and ".lock" not in p.name):
         try:   # through sqlite only: closing a raw descriptor of a database drops this process's locks on it
             with contextlib.closing(connect_tracked(f"{path.as_uri()}?mode=ro", tracking_path=path, uri=True)) as conn:
                 if cp._present(conn) or moved(conn):
                     return path
         except sqlite3.DatabaseError as exc:
-            # A locked or damaged database may be that board: the archive stays. A file under one page (512 bytes, the
-            # smallest database) holds no board: on macOS a flock-held lock file reads as SQLITE_BUSY, not NOTADB.
-            if exc.sqlite_errorcode != sqlite3.SQLITE_NOTADB and path.stat().st_size >= 512:
-                return path
+            if exc.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
+                return path   # a locked or damaged database may be that board: the archive stays
     return None
 
 
