@@ -14,13 +14,15 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.config import Platform
 from gateway.inbound_reply_context import record_replayed_cron, recording_cron_delivery
-from gateway.platforms._shared import SendProgress, request_starts, send_progress
 from gateway.relay.obligation_replay import (
     record_delivered, relay_refused_before_sending, resolve_obligation_adapter, send_relay_obligation)
+
+if TYPE_CHECKING:  # never at import: gateway.platforms imports this module while it is being imported itself
+    from gateway.platforms._shared import SendProgress
 
 logger = logging.getLogger("gateway.run")
 
@@ -268,6 +270,7 @@ class ChatResends:
         """True: delivered. False: not, and the ledger knows why. None: no request was made; the row stays queued.
         ``cut_by`` is the adapter whose teardown ended the send before this one."""
         from gateway.delivery_ledger import MAX_ATTEMPTS, is_flood_error
+        from gateway.platforms._shared import SendProgress
         row, runner = owed.row, self.runner
         adapter = await resolve_obligation_adapter(runner, row)
         if adapter is None:
@@ -330,8 +333,9 @@ class ChatResends:
                                 retry_after=getattr(result, "retry_after", None))
         return False
 
-    async def _send(self, adapter, row: dict, relay: bool, progress: SendProgress) -> Any:
+    async def _send(self, adapter, row: dict, relay: bool, progress: "SendProgress") -> Any:
         from gateway.delivery_ledger import RECOVERED_MARKER
+        from gateway.platforms._shared import request_starts, send_progress
         send_progress.set(progress)  # this task's own context
         if getattr(adapter, "tells_request_start", False) is not True:
             await request_starts()

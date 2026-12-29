@@ -7,6 +7,9 @@ The real runner, delivery ledger and SQLite; the adapter is a stub whose sends b
 
 import asyncio
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1139,3 +1142,15 @@ async def test_a_refusal_before_the_request_spends_one_attempt(rig):
     rig.sweep()
     await rig.state("X1", "failed")
     await attempts_are(1, "X1")
+
+
+@pytest.mark.parametrize("module", ["gateway.platforms", "gateway.obligation_resend"])
+def test_importing_the_resends_leaves_the_adapters_shared_helpers_alone(module):
+    """The platforms package imports the resends while it is still being imported itself. When they ask it for
+    ``_shared`` then, plugin discovery's thread, which imports that module too, deadlocks with it; and whoever
+    imports the resends first gets a circular import."""
+    code = f"import sys, {module}; print('gateway.platforms._shared' in sys.modules)"
+    run = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2],
+                         capture_output=True, text=True, timeout=120)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.split() == ["False"]
