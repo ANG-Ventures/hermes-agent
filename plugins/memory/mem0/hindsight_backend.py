@@ -48,7 +48,7 @@ _FILTER_TAGS = ("agent_id", "write_kind")   # the metadata that every write and 
 _FACTS_PER_ROW = 3      # recall returns facts; one row per document joins at most this many
 _NAMED_CAP = 50         # more facts or documents than this holding a text: it names none of them
 _SELECT_MAX = 10_000    # POST /ext/fleet/select names at most this many
-_SELECT_CHARS = (3, 500)   # the route refuses shorter and longer texts
+_SELECT_LIMITS = re.compile(r"text must be (\d+) to (\d+) storable characters")   # its 400: it alone decides how long a filter is
 _SELECT_TIMEOUT_S = 120.0   # it reads every text of the bank once
 _DELETE_WAIT_S = 30.0   # one tool call waits this long for writes of the memories it deletes (a retain takes 7 s at p50)
 _DELETE_POLL_S = 0.5
@@ -257,6 +257,10 @@ class HindsightClient(_DirectRestMem0Client):
                 raise NotApplied("not applied: Hindsight's database refused (503)") from None
             if e.code == 409 and _LOST_A_FACT.fullmatch(self._detail(e)):
                 raise Closed("HTTP 409") from None
+            if e.code == 400 and path == "/ext/fleet/select" and (limits := _SELECT_LIMITS.fullmatch(self._detail(e))):
+                refusal = Mem0MemoryProvider.FilterRefused("refused: a filter is a text of {} to {} characters.".format(*limits.groups()))
+                refusal.rejected = True   # ty: ignore[unresolved-attribute]
+                raise refusal from None
             if e.code in (401, 403, 404):
                 # A wrong key, bank or route is ours to fix, not a verdict on the payload. Worded
                 # without "HTTP <code>" and "refused": the drain gives up on a row for either.
@@ -423,15 +427,13 @@ class HindsightClient(_DirectRestMem0Client):
 
     def select(self, text: str, limit: int, *, deadline: Optional[float] = None) -> Optional[dict]:
         """``total`` facts in the bank, the ``count`` that hold ``text`` (forgotten and superseded ones too),
-        and the ``ids`` of the first ``limit``: the store searches, nothing is read here. None: switched off."""
+        and the ``ids`` of the first ``limit``: the store searches, nothing is read here. ``text`` is sent as given: the caller
+        trimmed it. None: switched off."""
         if not (self._curate or self._atomic):
             return None
         if not text:
             raise Mem0MemoryProvider.FilterRefused("refused: this filter names every memory. Whole-store/mass deletion is an "
                                                    "operator-CLI action, not an agent tool.")
-        length = len(text) if self._atomic else len(text.strip())
-        if not text.strip() or length < _SELECT_CHARS[0] or len(text) > _SELECT_CHARS[1] or "\0" in text:
-            raise Mem0MemoryProvider.FilterRefused("refused: a filter is a text of {} to {} characters.".format(*_SELECT_CHARS))
         body = {"bank_id": self.bank, "text": text, "limit": min(limit, _SELECT_MAX)}
         if deadline is not None:
             return self._lookup("/ext/fleet/select", body, deadline)
