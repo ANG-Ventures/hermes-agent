@@ -53,7 +53,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, is_session_file, is_session_own_file, whole_store_copy,
+    _is_store_file, _snapshot_epochs_restorable, is_session_file, is_session_own_file, restorable_store_copy, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json,
     _restore_snapshot_entry,
@@ -1963,7 +1963,7 @@ def create_quick_snapshot(
 
 def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str]) -> bool:
     """:func:`_snapshot_db`, a failure named in *failed_dbs*, which stops the rotation. True when there is a copy to keep."""
-    if _snapshot_db(src, dst):
+    if _snapshot_db(src, dst) and restorable_store_copy(src, dst):
         return True
     failed_dbs.append(rel)
     if dst.exists():

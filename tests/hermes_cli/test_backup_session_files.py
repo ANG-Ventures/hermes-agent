@@ -6,17 +6,19 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import tarfile
 import time
 import zipfile
 from argparse import Namespace
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
 import persistence_assembly
-from hermes_cli import backup_restore, profile_transfer, profiles
+from hermes_cli import backup_restore, profile_transfer, profiles, profiles_export_scrub
 from hermes_cli.backup import _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup
 from hermes_constants import get_default_hermes_root
 from persistence.sqlite.admin import session_file
@@ -233,6 +235,7 @@ def test_a_full_backup_that_cannot_make_state_db_whole_is_incomplete_without_it_
     complete, archive = _backup(root, tmp_path)
     said = capsys.readouterr().out
     assert complete is False and "state.db" not in archive.namelist() and "config.yaml" in archive.namelist()
+    assert _rel(root) not in archive.namelist()  # a registry that cannot be read is not one that names none
     assert "Backup incomplete" in said and "NOT captured" in said and ("session 'one'" in said) is (fault == "not at its place")
 
 
@@ -292,6 +295,70 @@ def test_a_transfer_pack_holds_every_message_and_no_session_file(home, tmp_path)
         profile_transfer.stage_profile("snapshots", tmp_path / "refused")
 
 
+# ── a session's file state.db does not name is carried; a raw copy of state.db is not trusted to name one ──
+
+
+def _left_unnamed(home) -> str:
+    """A restore of a snapshot from before a heat that could not set the file aside (as one killed before it did)
+    leaves the file in its shard, named by no registry, with the only copy of the turns since. Where it lies,
+    relative to the home."""
+    snapshot = create_quick_snapshot(hermes_home=home)
+    _heated(home, "only in the file")
+    trash = home / "sessions" / ".trash"
+    trash.rename(trash.with_name(".trash-gone"))
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    trash.with_name(".trash-gone").rename(trash)
+    persistence_assembly.close_all_stores()
+    assert _opened(home)[1].sessions_in_files() == [] and _texts(home) == ["before the heat"]
+    persistence_assembly.close_all_stores()
+    return _rel(home)
+
+
+def test_a_full_backup_carries_a_session_file_state_db_does_not_name(root, tmp_path):
+    """Prism 55949a8794e9, 80d357ccadec, c1a1e7db7e1f: left out, its turns were in no copy at all."""
+    rel = _left_unnamed(root)
+    complete, archive = _backup(root, tmp_path)
+    assert complete and rel in archive.namelist() and _member_texts(archive, tmp_path) == (["before the heat"], [])
+    archive.extract(rel, tmp_path / "carried")
+    assert _file_texts(tmp_path / "carried") == ["before the heat", "only in the file"]
+
+
+def test_an_export_and_a_pack_carry_a_session_file_state_db_does_not_name(home, tmp_path):
+    rel = _left_unnamed(home)
+    with tarfile.open(profiles.export_profile("snapshots", str(tmp_path / "export"))) as archive:
+        archive.extract(f"snapshots/{rel}", tmp_path / "carried", filter="data")
+    assert _file_texts(tmp_path / "carried" / "snapshots") == ["before the heat", "only in the file"]
+    profile_transfer.stage_profile("snapshots", tmp_path / "staged")
+    assert _file_texts(tmp_path / "staged") == ["before the heat", "only in the file"]
+
+
+def test_an_export_whose_raw_copy_of_state_db_lacks_the_commit_that_names_a_file_takes_a_fresh_copy(home, tmp_path, monkeypatch):
+    """Prism 6be43703c1e9: a raw copy of a store in use can open without the registry commit (its WAL was
+    checkpointed between the two file copies). It named none, so the export left the file out and kept the copy."""
+    before_the_heat = (home / "state.db").read_bytes()
+    _heated(home, "in the file")
+    def torn(src, dst, **kwargs):
+        shutil.copytree(src, dst, **kwargs)
+        for side in ("-wal", "-shm"):
+            (dst / f"state.db{side}").unlink(missing_ok=True)
+        (dst / "state.db").write_bytes(before_the_heat)
+
+    monkeypatch.setattr(profiles_export_scrub, "shutil", SimpleNamespace(copytree=torn))
+    archive = profiles.export_profile("snapshots", str(tmp_path / "export"))
+    names, texts = _tar_state(archive, "snapshots/state.db", tmp_path)
+    assert texts == (ALL, []) and not [name for name in names if "/sessions/" in name and ".db" in name]
+
+
+def test_an_export_of_a_linked_state_db_that_names_a_session_file_is_refused(home, tmp_path):
+    """Prism 9fc2cbd6d12b: the link was archived, the file it names was left out, and nothing was folded."""
+    _heated(home, "in the file")
+    (home / "state.db").rename(home / "chat-store.db")
+    (home / "state.db").symlink_to("chat-store.db")
+    with pytest.raises(ValueError, match="refusing export"):
+        profiles.export_profile("snapshots", str(tmp_path / "refused"))
+    assert not list(tmp_path.glob("refused*"))
+
+
 # ── a home with no session file: nothing but the read of the copy ──
 
 
@@ -305,6 +372,36 @@ def test_a_home_with_no_session_file_is_copied_as_before(home, tmp_path, monkeyp
     assert _copy_texts(folder / "state.db") == (["before the heat"], [])
     archive = profiles.export_profile("snapshots", str(tmp_path / "export"))
     assert _tar_state(archive, "snapshots/state.db", tmp_path)[1] == (["before the heat"], [])
+
+
+def test_a_snapshot_whose_copy_of_state_db_no_restore_could_read_is_not_a_capture_and_rotates_nothing_out(monkeypatch, capsys):
+    """Prism 0cba5aa93fe0, 259ad0e198fa, ba0270e07a91, 8858008b1fc4, 8f8a7a70884c: the backup API copies damaged
+    pages without an error. With no registry to fold, the copy was kept as a capture, and a rotation that keeps one
+    snapshot deleted the last readable one. No session file is involved: the store was never prepared for them."""
+    plain = profile_home("plain")
+    (plain / "config.yaml").write_text("model: {default: x/y}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(plain))
+    store = persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=plain))
+    seed_session(store, "one", "telegram")
+    seed_messages(store, "one", {"role": "user", "content": "before the damage"})
+    persistence_assembly.close_all_stores()
+    with closing(sqlite3.connect(plain / "state.db")) as conn:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    readable = create_quick_snapshot(label="pre-update", keep=1, hermes_home=plain)
+    assert _manifest(plain, readable)["failed_dbs"] == []
+    persistence_assembly.close_all_stores()
+    damaged = bytearray((plain / "state.db").read_bytes())
+    middle = len(damaged) // 2 // 4096 * 4096
+    damaged[middle:middle + 8192] = b"\xff" * 8192
+    (plain / "state.db").write_bytes(damaged)
+    capsys.readouterr()
+    snapshot = create_quick_snapshot(label="pre-update", keep=1, hermes_home=plain)
+    manifest, said = _manifest(plain, snapshot), capsys.readouterr().out
+    assert "state.db" not in manifest["files"] and manifest["failed_dbs"] == ["state.db"]
+    assert "SQLite safe copy FAILED for state.db" in said and "CRITICAL" in said
+    assert not list((plain / "state-snapshots" / snapshot).glob("state.db*"))
+    with closing(sqlite3.connect(plain / "state-snapshots" / readable / "state.db")) as conn:
+        assert conn.execute("SELECT content FROM messages").fetchall() == [("before the damage",)]
 
 
 def _file_texts(home) -> list[str]:
