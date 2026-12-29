@@ -3,6 +3,7 @@ profile is this process's own (``load_hermes_dotenv``) or one of several a gatew
 import asyncio
 import logging
 import os
+import threading
 
 import pytest
 
@@ -487,3 +488,47 @@ def test_a_plugin_change_protects_its_names(root, monkeypatch):
 
     manifest.write_text("name: acme\nkind: platform\n")
     assert set(_scope(home).values) == set(names)  # off the loop: at once
+
+
+@pytest.mark.parametrize("first_to_start", ["the stale look", "the fresh look"])
+def test_a_look_that_ends_late_never_undoes_a_protection(root, monkeypatch, first_to_start):
+    """Two looks at one home overlap, and the one that read the manifest before the edit ends last."""
+    from hermes_cli import config
+
+    (root / ".env").write_text("ODD_TWO_KEY=root-secret\n")
+    manifest = _platform_plugin(root, "acme", "ODD_ONE_KEY")
+    home = _profile(root, "a", '["ODD_*"]')
+    assert set(_scope(home).values) == {"ODD_TWO_KEY"}
+    manifest.write_text(manifest.read_text() + "label: Acme\n")  # both looks have a changed manifest to read
+    real, stale_thread, reads = config.platform_manifest_secret_envs, threading.current_thread(), []
+    fresh_started, edited, fresh = threading.Event(), threading.Event(), []
+    other = threading.Thread(target=lambda: fresh.append(set(_scope(home).values)), daemon=True)
+
+    def secret_envs(of, *args):
+        if of != root:
+            return real(of, *args)
+        if threading.current_thread() is not stale_thread:
+            fresh_started.set()
+            assert edited.wait(10)
+            return real(of, *args)
+        read = real(of, *args)
+        reads.append(read)
+        if len(reads) == 1:
+            manifest.write_text(manifest.read_text().replace("ODD_ONE_KEY", "ODD_ONE_KEY, ODD_TWO_KEY"))
+            edited.set()
+            if not other.ident:
+                other.start()
+            other.join(10)
+            monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 3600.0)  # no later look repairs the record
+        return read
+
+    monkeypatch.setattr(config, "platform_manifest_secret_envs", secret_envs)
+    monkeypatch.setattr(env_inherit, "_MANIFEST_RECHECK_S", 0.0)
+    if first_to_start == "the fresh look":
+        other.start()
+        assert fresh_started.wait(10)
+    late = set(_scope(home).values)
+
+    assert fresh == [set()]
+    assert late == set()
+    assert set(_scope(home).values) == set()

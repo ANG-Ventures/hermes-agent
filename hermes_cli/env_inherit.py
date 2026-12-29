@@ -10,6 +10,7 @@ import functools
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Callable, NamedTuple
@@ -32,6 +33,7 @@ class _UserPlatformEnv(NamedTuple):
 
 
 _USER_PLATFORM_ENV: dict[str, _UserPlatformEnv] = {}  # by home key
+_RECORDING = threading.Lock()  # held to swap one entry above, never during a look
 _LOOKING: set[str] = set()  # home keys whose manifests a worker is looking at for an event loop
 
 
@@ -107,18 +109,30 @@ def _user_platform_env(home: Path) -> tuple[frozenset[str], tuple[str, ...]]:
 
 
 def _look_at_manifests(home: Path, key: str) -> _UserPlatformEnv:
-    """Stat every plugin manifest of *home*, read them again if one changed, and record the result."""
+    """Stat every plugin manifest of *home*, read them again if one changed, and record the result.
+
+    A look is recorded only when no other was since it began, so one that read a manifest before an edit never
+    replaces one that read it after. Looks take no lock: reading a manifest can run provider discovery."""
     from hermes_cli.config import _platform_plugin_manifests, platform_manifest_secret_envs, platform_manifest_stamp
     from hermes_cli.profile_channels import platform_env_prefixes
 
-    dirs, now, stamp = _plugin_dirs_stamp(home), time.monotonic(), platform_manifest_stamp(home)
-    cached = _USER_PLATFORM_ENV.get(key)
-    if cached is None or cached.stamp != stamp:
-        ids = {name for name, _manifest in _platform_plugin_manifests(home, "user")}
-        prefixes = tuple(sorted({prefix for pid in ids for prefix in platform_env_prefixes(pid)}))
-        cached = _UserPlatformEnv(dirs, now, stamp, platform_manifest_secret_envs(home, "user"), prefixes)
-    cached = _USER_PLATFORM_ENV[key] = cached._replace(dirs=dirs, checked=now)
-    return cached
+    asked = time.monotonic()
+    while True:
+        cached = _USER_PLATFORM_ENV.get(key)
+        dirs, now, stamp = _plugin_dirs_stamp(home), time.monotonic(), platform_manifest_stamp(home)
+        if cached is not None and cached.stamp == stamp:
+            found = cached._replace(dirs=dirs, checked=now)
+        else:
+            ids = {name for name, _manifest in _platform_plugin_manifests(home, "user")}
+            prefixes = tuple(sorted({prefix for pid in ids for prefix in platform_env_prefixes(pid)}))
+            found = _UserPlatformEnv(dirs, now, stamp, platform_manifest_secret_envs(home, "user"), prefixes)
+        with _RECORDING:
+            latest = _USER_PLATFORM_ENV.get(key)
+            if latest is cached:
+                _USER_PLATFORM_ENV[key] = found
+                return found
+        if latest is not None and latest.checked > asked:  # that look began after this call: as good as one of its own
+            return latest
 
 
 @functools.lru_cache(maxsize=1)
