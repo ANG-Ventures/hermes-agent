@@ -60,7 +60,7 @@ def _run():
     session = "aegis-drill-" + uuid.uuid4().hex
     p.initialize(session)
     _check(p._agent_id == "aegis" and p._pin_user_id and p._atomic_delete() and p._curates()
-           and p._destructive_enabled and p._config.get("destructive_tools_enabled") is True
+           and p._destructive_enabled and (p._config or {}).get("destructive_tools_enabled") is True
            and not p._window_open(), "need writable pinned Aegis, both keyed flags and no maintenance")
     client = p._get_client()
     status = client._request("GET", "/ext/fleet/status")
@@ -110,7 +110,7 @@ def main(argv=None):
         return 0
     try:
         _run()
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- operator output must not include a response body or stored text
         print("STOP:", str(exc) if isinstance(exc, _Stop) else type(exc).__name__, "— reconcile before cleanup")
         return 1
     return 0
