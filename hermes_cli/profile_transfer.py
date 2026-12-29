@@ -10,8 +10,8 @@ Added to that:
 
 - every SQLite store of the agent (its chats in ``state.db``, :data:`AGENT_ROOT_DBS`, and any other
   SQLite ``*.db`` the copy would carry), each taken with SQLite's online backup API: a raw copy of a
-  live WAL database can be torn. A session's own file (``sessions/<2 hex>/<id>.db``) is not carried:
-  the copy of ``state.db`` is brought to hold what it holds, or the pack fails;
+  live WAL database can be torn. A file ``state.db`` says a session is in (``sessions/<2 hex>/<id>.db``)
+  is not carried: the copy of ``state.db`` is brought to hold what it holds, or the pack fails;
 - its projects, ids kept, out of this host's shared project store
   (:func:`~hermes_cli.projects_db.clone_profile_projects`): the other agents' projects stay here;
 - its chat media (:func:`media_dirs`), which saved messages point at by path; the receiver
@@ -232,7 +232,7 @@ def stage_profile(name: str, staged: Path) -> Path:
     ignore = _default_export_ignore(profile_dir) if canon == "default" else _named_ignore(profile_dir)
     found: list[Path] = []
     shutil.copytree(profile_dir, staged, symlinks=True, ignore=_without_databases(ignore, found))
-    # No archive holds a session's own file: what state.db names of them is folded into its copy (_snapshot_db).
+    # No archive holds a file state.db says a session is in: it is folded into the copy of state.db (_snapshot_db).
     found = [path for path in found if not is_session_own_file(profile_dir, path)]
     _copy_media(profile_dir, staged)
     env = profile_dir / ".env"

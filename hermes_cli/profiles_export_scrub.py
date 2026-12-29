@@ -86,19 +86,24 @@ def scrub_export_secrets(staged: Path) -> None:
 
 def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
     """Copy a profile to ``staged`` for an archive, links kept, without what ``ignore`` names. No archive holds a
-    session's own file (``sessions/<2 hex>/<id>.db``): each is left out with what SQLite keeps beside it, and a
-    ``state.db`` the copy carries is brought to hold what the files it names hold
-    (``backup_restore.whole_store_copy``, which only reads the profile). ValueError when it cannot be: an
-    archive whose ``state.db`` lacks the turns that are only in a session's file is not written."""
+    file ``state.db`` says a session is in (``sessions/<2 hex>/<id>.db``): each is left out with what SQLite keeps
+    beside it, and a ``state.db`` the copy carries is brought to hold what the files it names hold
+    (``backup_restore.whole_store_copy``, which only reads the profile). When a file was left out, ``state.db`` is
+    copied anew with the backup API first: the raw copy of a store in use can lack the commit that names the file.
+    ValueError when it cannot be: an archive whose ``state.db`` lacks the turns that are only in a session's file
+    is not written."""
     from persistence.core.admin import AdminUnsupported
     from persistence_assembly import open_store_admin
     from hermes_cli.backup_restore import is_session_own_file, whole_store_copy  # heavy: not at CLI start
+
+    left_out: list[str] = []
 
     def without_session_files(directory: str, contents: list) -> set:
         ignored, folder = set(ignore(directory, contents)), Path(directory)
         if folder.parent.name == "sessions" and folder.parent.parent == profile_dir:
             own = {entry for entry in contents if entry not in ignored and is_session_own_file(profile_dir, folder / entry)}
             ignored |= own | {entry + side for entry in own for side in ("-wal", "-shm", "-journal")}
+            left_out.extend(own)
         return ignored
 
     shutil.copytree(profile_dir, staged, symlinks=True, ignore=without_session_files)
@@ -108,7 +113,13 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
         admin = open_store_admin(source)
         return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
 
+    if left_out and copy.is_symlink():  # archived as a link: there is no copy to fold the files into
+        raise ValueError(f"refusing export: {source} is a link and says {len(left_out)} session(s) are in files of "
+                         "their own, which no archive holds; run `hermes sessions fold --all` first")
     if copy.is_file() and not copy.is_symlink():  # a link is archived as a link: nothing of the store is copied
-        if not whole_store_copy(fresh_copy, source, copy, staged=True):
+        if left_out:
+            for side in ("", "-wal", "-shm", "-journal"):
+                copy.with_name(copy.name + side).unlink(missing_ok=True)
+        if not whole_store_copy(fresh_copy, source, copy, staged=not left_out):
             raise ValueError(f"refusing export: the copy of {source} does not hold every message of the sessions "
                              "that are in files of their own (the reason is printed above)")
