@@ -335,6 +335,13 @@ class GateTickBuilder:
         return GateTick(band=gate.band, spill_reason=gate.spill_reason,
                         local_allowance=allowance, spawn_paused=paused, remote_plan=plan)
 
+    def open_tick(self, boards) -> GateTick:
+        """The gateway's :meth:`build`, then the lease renewal: before the boards' slow work, because the first tick
+        after a restart can outlast the leases. Not in build(): one-shot CLI dispatches call that too."""
+        tick = self.build(boards)
+        self.renew_reservations()
+        return tick
+
     def _tick_connect(self, board=None):
         """``self._connect`` that remembers a board whose open raised, so the demand read does not re-open it."""
         try:
