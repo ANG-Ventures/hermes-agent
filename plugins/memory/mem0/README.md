@@ -1,6 +1,14 @@
-# Mem0 Memory Provider
+# Fleet memory provider (plugin `mem0`)
 
-Server-side LLM fact extraction with semantic search and hybrid multi-signal retrieval via the Mem0 Platform v3 API.
+**The fleet's memory store is Hindsight** (`https://hindsight.ace`, bank `ace`) for reads and writes since 2026-12-24:
+`"backend": "hindsight"` in `mem0.json` ("Backends" below). Our mem0 server is stopped since 2026-12-25 and kept for a
+rollback only. The plugin folder, `mem0.json` and the `MEM0_*` variables keep their historical names. The store itself is
+documented in `ANG-Ventures/mem0-selfhost-deploy`: `docs/HINDSIGHT-OPS.md` and `hindsight/README.md`.
+
+The tools are named `memory_*`. The old `mem0_*` names still work as hidden aliases for one release.
+
+Without a `backend` key the plugin talks to Mem0: the Platform v3 API, a self-hosted server, or the in-process SDK. The next
+sections, up to "Backends", and "OSS (Self-Hosted) Mode" are about that.
 
 ## Requirements
 
@@ -570,7 +578,7 @@ not done; the boundary is the label.
 
 ## Troubleshooting
 
-### "mem0 memory store is DOWN"
+### "memory store is DOWN"
 
 The tool reply says DOWN when the store cannot be reached (connection refused, timeout, DNS,
 5xx) or the circuit breaker is open. It is never an empty result, and the model is told to say
@@ -625,7 +633,7 @@ whose agent tree predates the module: `ssh host 'python3 - --home ~/.hermes' < p
 Self-hosted mode: the store was unreachable (connection refused, timeout, 5xx, or the
 circuit breaker was open), so the fact went into the durable capture queue
 (`<home>/state/mem0-capture/capture_queue.db`, row `kind='conclude'`) and the tool returned
-`{"result": "queued (store unreachable); will land when mem0 is back", "queued": true}`.
+`{"result": "queued (store unreachable); will land when the store is back", "queued": true}`.
 The drain worker lands it with an `infer=false` POST once the store answers again. On `backend: mem0`
 extraction never runs on these rows; on `hindsight` it does ("Saves" above). They drain even when `capture` is off. Before each
 write it looks the fact up by `dedup_hash`, so a retried or re-issued conclude is written once.
