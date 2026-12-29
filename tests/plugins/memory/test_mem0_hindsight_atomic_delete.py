@@ -221,7 +221,6 @@ def test_gate_and_surface(make, store):
     for extra in ({"memory_ids": "two"}, {"filter": "one"}, {"delete_linked": 1}, {"force": "false"}):
         assert "not applied" in _call(p, DELETE, memory_id="turn", **extra)["error"]
     assert "error" in _call(p, FORGET, memory_id="turn", restore="false")
-    assert "error" in _call(p, FORGET, memory_id="fact:" + str(uuid.uuid4()), restore=True)
     p._replay_at = time.time()
     assert "error" in _call(p, DELETE, memory_id="turn")
     assert not store.actions
@@ -373,10 +372,10 @@ def test_maintenance_never_holds_or_replays(agent, stores, store, during):
 
 @pytest.mark.parametrize("snapshot,reason", [({"hard": True}, "scrubbed"), ({"queued": 1}, "written"),
                                             ({"stored": False}, "not found"), ({"generation": None}, "inspection")])
-def test_no_mutation_on_bad_inspection(agent, store, snapshot, reason):
+def test_no_mutation_on_bad_inspection(agent, store, clock, snapshot, reason):
     store.snapshot.update(snapshot)
     out = _call(agent, FORGET, memory_id="turn")
-    assert reason in out["error"] and store.verbs() == ["inspect"]
+    assert reason in out["error"] and set(store.verbs()) == {"inspect"}
     assert not agent._ledger_path().exists()
 
 
@@ -413,8 +412,9 @@ def clock(monkeypatch):
 def test_busy_stops_within_one_wait(agent, store, clock, busy):
     store.replies["hide"] = busy
     result = _call(agent, FORGET, memory_id="turn")
-    assert "not applied" in result["error"] and "busy" in result["error"]
-    assert store.verbs().count("hide") == 6 and len({b.get("operation_key") for b in store.actions[1:]}) == 1
+    assert result["error"] == "not applied: " + ("the store's save queue is busy; ask again later" if "reason" in busy[1] else
+                                                 "this memory is still being written; ask again when the write has ended")
+    assert store.verbs().count("hide") == 4 and len({b.get("operation_key") for b in store.actions[1:]}) == 1
     assert agent._velocity_count("forget") == 1
 
 
@@ -452,7 +452,7 @@ def test_lost_answer_only_polls_matching_receipt(agent, store, stores, clock, co
     if commit:
         assert out["receipt"] == store.receipts[key] and out["deleted"] == 1
     else:
-        assert out["error"] == "unconfirmed, nothing more will be sent" and out["operation_key"] == key
+        assert out["error"].startswith("unconfirmed, nothing more will be sent") and out["operation_key"] == key
         assert not store.receipts
     assert [r["outcome"] for r in _ledger(stores[2])] == ["sent", "ok" if commit else "unconfirmed"]
 

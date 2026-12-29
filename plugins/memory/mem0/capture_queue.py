@@ -194,6 +194,33 @@ def _append_locked(path: Any, record: dict[str, Any]) -> None:
             os.close(directory)
 
 
+def count_attempts(path: Any, op: str, agent_id: str) -> tuple[int, int]:
+    """(attempts of ``op`` by this agent in the last hour, records that could not be read) in a destructive ledger. A restore
+    that found the store's restore switched off (``restore_off``) gives its attempt back."""
+    cutoff, n, malformed, attempts = time.time() - 3600.0, 0, 0, {}
+    # A crash can split even a UTF-8 character. Decode one record at a time.
+    with open(path, "rb") as fh:
+        for line in filter(bytes.strip, fh):
+            try:
+                rec = json.loads(line.decode("utf-8-sig"))
+                if not isinstance(rec, dict):
+                    raise ValueError("expected a ledger record")
+                rows, outcome = rec.get("rows", 1), rec.get("outcome")
+                if type(rows) is not int or rows < 0:
+                    raise ValueError("invalid ledger count")
+                if rec.get("budget", rec.get("op")) != op or rec.get("agent_id") != agent_id or float(rec.get("ts", 0)) < cutoff:
+                    continue
+                if outcome == "restore_off":
+                    n -= attempts.pop(rec["attempt"], 0)
+                elif outcome in ("sent", "ok", "partial"):
+                    if "attempt" in rec:
+                        attempts[rec["attempt"]] = rows + attempts.get(rec["attempt"], 0)
+                    n += rows
+            except (LookupError, ValueError, TypeError, OverflowError, RecursionError):
+                malformed += 1
+    return n, malformed
+
+
 class CaptureQueue:
     def __init__(self, db_path: str):
         self.db_path = db_path
