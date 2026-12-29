@@ -1578,12 +1578,13 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
     does not). For any other branch, or no recorded start head, the server-side push time of
     that exact head must be at or after the run start (:func:`_pushed_during_run`); a commit's
     own date is never read. Returns ``{"pr": "o/r#n", "sha": <head>, "url": ...}`` or None.
-    Lookup errors return None, so the run retries exactly as before.
+    In row mode an active implementation supplies the branch identity before
+    the walk. Record errors propagate; legacy GitHub walk failures still retry.
     """
     from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs
 
     repo = _card_repo(conn, task_id)
-    start = _run_start_head(conn, task_id)
+    start = _run_start_head(conn, task_id) if repo else None
 
     def proven(base, pr):
         head = pr.get("head") or {}
@@ -1860,6 +1861,8 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None, handback_fn
                 and _kb._retry_status_for_run(conn, tid) == "ready"):
             try:
                 handback = handback_fn(conn, tid, int(row["active_started_at"]))
+            except _krec.RecordsUnreadable:
+                raise
             except Exception as exc:
                 _kb._log.warning("timed-out handback lookup for %s raised (retrying): %s", tid, exc)
                 handback = None

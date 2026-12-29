@@ -371,9 +371,11 @@ def check_respawn_guard(
 
     mode = record_switch.mode("prs")
     owned = {}
+    last_link = 0
     if mode != "off":
         for link in prs.prs_for_card(task_id):
             if link.role == prs.IMPLEMENTS:
+                last_link = max(last_link, link.created_at)
                 owned[(link.repo, link.number)] = f"https://github.com/{link.repo}/pull/{link.number}"
     pr_urls: list[str] = []
     newest_pr_comment_at = 0
@@ -401,9 +403,14 @@ def check_respawn_guard(
             if c["author"] in {assignee, "kanban"} - {""}:
                 newest_pr_comment_at = max(newest_pr_comment_at, commented_at)
     if mode == "on":
+        newest_pr_comment_at = max(newest_pr_comment_at, last_link)
         pr_urls = list(owned.values())
     elif mode == "shadow":
-        op.compare_prs(task_id, "respawn_candidates", sorted(set(pr_urls)), sorted(owned.values()))
+        legacy = set()
+        for url in pr_urls:
+            key = _kb._parse_github_pr_url(url)
+            legacy.add(f"https://github.com/{key[0].lower()}/pull/{key[1]}" if key else "unparseable")
+        op.compare_prs(task_id, "respawn_candidates", sorted(legacy), sorted(owned.values()))
     if pr_urls:
         if _kb._unused_operator_intent_after_pr(conn, task_id):
             return finish(None)
