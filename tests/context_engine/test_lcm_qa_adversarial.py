@@ -457,7 +457,7 @@ def test_expansion_synthesis_degrades_on_malformed_llm_response(monkeypatch, bad
         lambda **kw: bad_response,
     )
     # Must raise the CLEAN, catchable error — never a raw TypeError/AttributeError.
-    with _pytest.raises(lcm_tools._ExpansionSynthesisError):
+    with _pytest.raises(lcm_tools.ExpansionSynthesisError):
         lcm_tools._synthesize_expansion_answer(
             prompt="who is the recovery owner?",
             context_blocks=[{"node_id": 1, "summary": "owner is Ada Lovelace"}],
@@ -479,4 +479,4 @@ def test_expansion_synthesis_ok_on_well_formed_response(monkeypatch):
         prompt="who?", context_blocks=[{"node_id": 1, "summary": "x"}],
         model="claude-haiku-4-5", max_tokens=256, timeout=30.0,
     )
-    assert "Ada Lovelace" in out
+    assert out.text == "Ada Lovelace is the recovery owner." and not out.truncated

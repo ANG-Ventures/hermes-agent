@@ -54,6 +54,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Optional, Sequence
 
+from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
 from hermes_cli.kanban_identity import inherited_card
 
 _log = logging.getLogger(__name__)
@@ -462,23 +463,39 @@ def add_arguments(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("path", nargs="?", default=".", help="checkout or workspace dir (default: .)")
     ap.add_argument("--base", default=None, help="trunk ref to compare against (default: fetched remote trunk)")
     ap.add_argument("--scope", action="append", default=[],
-                    help="declared scope path/glob (repeatable); default: paths named in --task's body")
+                    help="declared scope path/glob (repeatable); default: scope declared by --task")
     ap.add_argument("--task", default=inherited_card(),
-                    help="card id: scope from its body, foreign-commit cutoff from its creation time")
+                    help="card id: declared scope, foreign-commit cutoff from its creation time")
     ap.add_argument("--max-behind", type=int, default=MAX_BEHIND)
     ap.add_argument("--no-fetch", action="store_true")
     ap.add_argument("--json", action="store_true")
 
 
 def _task_scope(task_id: str) -> tuple[list[str], Optional[float]]:
+    mode = record_switch.mode("attrs")
     try:
         from hermes_cli import kanban_db as kb
         conn = kb.connect()
         try:
             task = kb.get_task(conn, task_id)
+            if task is not None and mode != "off":
+                try:
+                    paths = [a.value for a in attrs.read_attrs(conn, task_id, "scope_path")]
+                except records.RecordsUnreadable as exc:
+                    if mode == "on":
+                        raise
+                    records.failed("attrs", exc)
+                else:
+                    scope = [] if paths == ["any"] else paths
+                    if mode == "on":
+                        return scope, task.created_at
+                    if set(scope) != set(kb.card_declared_scope(task.body)[0]):
+                        _log.warning("records.attrs shadow: scope_path differs for %s", task_id)
         finally:
             conn.close()
     except Exception as exc:  # board unreachable: measure without card context
+        if mode == "on":
+            raise
         _log.warning("branch-base: could not read card %s: %s", task_id, exc)
         return [], None
     if task is None:
