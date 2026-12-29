@@ -8,7 +8,7 @@ import os
 import re
 
 from gateway.platforms.base import (
-    _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text, _normalize_media_tag_path,
+    _MEDIA_CJK_TERMINATORS, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text, _normalize_media_tag_path,
 )
 
 # Upper case only, as documented: "media: see a.png" is prose.
@@ -19,7 +19,7 @@ _DOT_PATH_RE = re.compile(r"\.\.?[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _KNOWN_FILE_RE = re.compile(rf"(?:(?!MEDIA:)[^`\"])+?\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
 _KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
-_WORD_END_RE = re.compile(r"\S(?=\s|$)")
+_WORD_END_RE = re.compile(rf"\S(?=[\s{_MEDIA_CJK_TERMINATORS}]|$)")
 _MAX_PATH_CHARS = 4096
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
 
@@ -31,11 +31,12 @@ _UNDELIVERED_WARNINGS = (
 
 def _existing_name(match: re.Match, base_dir: str) -> str:
     """The longest text from the tag's path on that names a file on disk, "" when none does. Unquoted, the name may
-    have spaces and a caption may follow it, so every place it can end is tried."""
+    have spaces and a caption may follow it, so every place it can end is tried. A name is tried as written before
+    its closing punctuation is dropped: the delivery check drops it too, so ``plan [final]`` is refused, not lost."""
     line = (match["token"] + match["rest"])[:_MAX_PATH_CHARS]
     ends = [len(line.partition(match["quote"])[0])] if match["quote"] else sorted(
         {end.end() for pattern in (_KNOWN_EXT_RE, _WORD_END_RE) for end in pattern.finditer(line)}, reverse=True)
-    names = (_normalize_media_tag_path(line[:end]) for end in ends)
+    names = (name for end in ends for name in (line[:end], _normalize_media_tag_path(line[:end])))
     return next((name for name in names if name and os.path.isfile(os.path.join(base_dir, name))), "")
 
 
@@ -79,7 +80,7 @@ def bind_relative_media_tags(message: str, base_dir: str) -> str:
             start = match.start("token")
             name = "" if match["quote"] else _existing_name(match, base_dir)
             path = os.path.join(base_dir, name)
-            quote = next((mark for mark in "\"'" if name and mark not in path), "")
+            quote = next((mark for mark in "\"'`" if name and mark not in path), "")
             message = message[:start] + quote + path + quote + message[start + len(name):]
     return message
 

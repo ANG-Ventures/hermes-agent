@@ -60,6 +60,8 @@ def test_a_tag_left_in_the_text_is_reported(tag):
     (["build output nightly.log", "build output"], "MEDIA: build output nightly.log", ""),
     (["my draft.pdf final.pdf", "my draft.pdf"], "MEDIA: my draft.pdf final.pdf", ""),
     (['the "new" plan.log'], 'MEDIA: the "new" plan.log', ""),
+    (["build output.log"], "MEDIA: build output.log（详见 report.pdf）", "（详见 report.pdf）"),
+    (['the plan Bob\'s "new".log', "the plan"], 'MEDIA: the plan Bob\'s "new".log', ""),
 ])
 def test_an_unquoted_spaced_name_attaches_exactly_the_longest_existing_file(folder, files, tag, caption):
     from gateway.platforms.base import BasePlatformAdapter
@@ -68,6 +70,14 @@ def test_an_unquoted_spaced_name_attaches_exactly_the_longest_existing_file(fold
     media, cleaned = BasePlatformAdapter.extract_media(bind_relative_media_tags(f"see {tag}", str(folder)))
     assert [path for path, _ in BasePlatformAdapter.filter_media_delivery_paths(media)] == [str((folder / files[0]).resolve())]
     assert cleaned.split() == ["see", *caption.split()]
+
+
+def test_a_file_whose_name_ends_in_a_bracket_is_refused_not_dropped(folder):
+    (folder / "Build checklist [final]").write_bytes(b"x")
+    message = bind_relative_media_tags("Ready MEDIA: Build checklist [final]", str(folder))
+    result, send = _tool_send("telegram:123", message, require_media=True)
+    assert "Build checklist [final" in result["error"]
+    send.assert_not_awaited()
 
 
 def _tool_send(target, message, *, send_result=None, **args):
