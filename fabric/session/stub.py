@@ -1067,7 +1067,8 @@ class SessionHosts:
                   chat: Optional[Mapping[str, str]] = None, token: str = "", has_history: bool = False,
                   cancelled: Callable[[], bool] = lambda: False, wait_s: float = host_pin.PIN_WAIT_S,
                   pin: Optional[str] = None, grew: Callable[[], bool] = lambda: False,
-                  show: Optional[Callable[[str], Awaitable[Any]]] = None) -> Optional[dict[str, Any]]:
+                  show: Optional[Callable[[str], Awaitable[Any]]] = None,
+                  sent: Optional[Callable[[], Awaitable[Any]]] = None) -> Optional[dict[str, Any]]:
         """Run one turn on the session's pinned computer. None when the turn is not placed (the switch is off, or no
         pin is in force): the caller runs it here, as today. Raises ``host_pin.PinnedHostUnavailable`` or
         ``HostUnavailable`` when the pinned computer cannot take it, and ``NotesUnreadable`` when the hand-over's
@@ -1075,7 +1076,8 @@ class SessionHosts:
         against ("" for none); without it the pin is read here. *grew*: whether the gateway's transcript of the
         chat holds more messages now than when *has_history* was read. What the reply owes the owner is in
         ``owed``, and stays owed until a message that carried it was delivered (``said``). *show*: shows the chat
-        a line while the turn waits (``_waits_for``)."""
+        a line while the turn waits (``_waits_for``). *sent*: awaited once the turn was sent, before its end is
+        waited for: from then on the computer may hold the message, whatever becomes of this gateway."""
         on = host_pin.sessions_mode(config) == host_pin.FABRIC
         if pin is None:
             pin = await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host) if on else ""
@@ -1178,6 +1180,8 @@ class SessionHosts:
                 "grant_age_s": self._clock() - asked_at[0], "message": message, "context_prompt": context_prompt,
                 "platform": platform, "chat": dict(chat) if chat is not None else None,
                 "has_history": has_history})
+            if sent is not None:
+                await sent()
             while not done.done():
                 await asyncio.wait({done}, timeout=1.0)
                 if stop and not done.done() and cancelled():    # the run is no longer current: /stop, /new

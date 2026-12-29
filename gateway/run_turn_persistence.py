@@ -703,6 +703,8 @@ class GatewayTurnPersistenceMixin:
         async def _append(row: dict[str, Any]) -> None:
             # Every user row that went through here is durable: written below, or (``skip_db``) the
             # agent's own live dict, which it flushed itself.
+            if row is _user_row and agent_result.get("user_row_written"):
+                return  # a turn on a pool computer: its message was written when it was sent (fabric_turn)
             await store.append_to_transcript(sid, row, skip_db=agent_persisted)
             if row.get("role") == "user":
                 appended_user_rows.append(row)
