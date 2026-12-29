@@ -140,3 +140,55 @@ def test_unreadable(subject):
     assert browser.record_override(conn, tid, "requires: studio-host", "no fallback") is None
     assert studio.justify(rule="host_studio", affinity=None, body="requires: studio-host", skills=(),
                           assignee="alpha", cmap=caps.cmap, conn=conn, task_id=tid) is None
+
+def test_review_replay_without_connection_never_guesses(subject):
+    from hermes_cli import kanban_db_dispatch as dispatch
+    conn, row, caps = subject
+    row["body"] = "requires: studio-host"
+    attrs.remove_attr(conn, row["id"], "requires")
+    why = dispatch._review_studio_capability(row, None, caps, {})
+    assert why == {"capability": None, "source": "dispatch", "evidence": "attrs_unreadable"}
+    view = dispatch._PlacementRow(row, attrs.requirements(conn, row["id"]))
+    assert dispatch._review_studio_capability(view, None, caps, {})["capability"] == allow.REVIEW_CAP
+
+
+def test_edit_checks_operator_pin_before_body_write(subject, monkeypatch, capsys):
+    from hermes_cli import kanban as cli
+    from tests.hermes_cli.test_kanban_studio_browser_pin import _parse
+    conn, row, _ = subject
+    tid = row["id"]
+    monkeypatch.setattr(browser, "enabled", lambda: True)
+    attrs.remove_attr(conn, tid, "requires")
+    attrs.set_attr(conn, tid, "host", "studio", source="operator")
+    body = "requires: browser-session"
+    assert cli._cmd_edit(_parse("edit", tid, "--body", body)) == 2
+    assert "studio-pin:" in capsys.readouterr().err
+    assert not kb.get_task(conn, tid).body
+    assert cli._cmd_edit(_parse("edit", tid, "--body", body, "--studio-pin-ok", "local tools")) == 0
+    assert conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind=?",
+                        (tid, browser.OVERRIDE_EVENT)).fetchone()
+
+
+def test_off_uses_body_in_all_readers(subject, board, monkeypatch):
+    conn, row, caps = subject
+    board[1].update(attrs="off", placement="off")
+    tid = row["id"]
+    conn.execute("DROP TABLE task_attrs")
+    row["skills"] = '["desktop"]'
+    monkeypatch.setattr(pool, "read_pool", lambda *_: SimpleNamespace(
+        hosts=("ci-a",), pin_aliases={}, studio_bound_skills=("desktop",)))
+    for body in ("", "host: ci-a\nrequires: studio-host"):
+        row["body"] = body
+        conn.execute("UPDATE tasks SET body=? WHERE id=?", (body, tid))
+        assert bool(pause.hard_need(body, "ci-a", {}, conn, tid)) == bool(body)
+        assert gate.any_remote_pin([{}], kb.connect, ("ci-a",)) == bool(body)
+        result = SimpleNamespace(placement_affinity={})
+        affinity.studio_affinity_unplanned([row], None, result)
+        assert bool(result.placement_affinity) != bool(body)
+        assert bool(origin(*subject)) == bool(body)
+        assert bool(port.hard_missing(row, caps, "ci-a")) == bool(body)
+        assert bool(hold(*subject)) == bool(body)
+        assert bool(studio.justify(rule="host_studio", affinity=None, body=body, skills=(),
+                                   assignee="alpha", cmap=caps.cmap)) == bool(body)
+        assert bool(browser.record_override(conn, tid, body, "local tools")) == bool(body)
+        assert gap._body_needs(conn, tid) == ("requires: studio-host" if body else "no requires: line")

@@ -49,6 +49,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from hermes_cli import record_switch
 from hermes_cli.kanban_studio_capability import placement_requirements
 from hermes_cli.kanban_records import RecordsUnreadable
 
@@ -290,6 +291,10 @@ def resolved_capability(row, caps, stand_in: str, *, conn=None) -> dict:
         skills = tuple(s for s in (json.loads(row["skills"] or "[]") or []) if isinstance(s, str))
     except (TypeError, ValueError):
         skills = ()
+    # Post-spawn review replay has neither a board handle nor a routing view.
+    # Mark evidence unknown rather than inventing a capability from stale prose.
+    if conn is None and getattr(row, "requirements", None) is None and record_switch.mode("placement") == "on":
+        return {"capability": None, "source": "dispatch", "evidence": "attrs_unreadable"}
     req = placement_requirements(conn, row=row)
     words = req.hard if req is not None else _khc.declared_words(row["body"])
     why = _ksc.studio_capability(words, skills, getattr(caps, "cmap", None))

@@ -111,12 +111,28 @@ def verdict(body: Optional[str], *, requirements=None) -> Optional[str]:
     return None
 
 
-def refusal(body: Optional[str]) -> Optional[str]:
+def edit_refusal(conn, task_id, body, old_body):
+    """An edit replaces body-owned rows but retains operator requirements."""
+    from hermes_cli import kanban_db_attrs as attrs, record_switch
+    old = proposed = None
+    if record_switch.mode("placement") == "on":
+        rows = attrs.read_attrs(conn, task_id, "requires", "host", "reach")
+        old = attrs.from_attrs(rows)
+        retained = [r for r in rows if r.source != "body"]
+        owned = {(r.name, r.value) for r in retained}
+        proposed = attrs.from_attrs(retained + [r for r in attrs.board_attrs(body)
+                                                 if (r.name, r.value) not in owned])
+    if verdict(old_body, requirements=old) is not None:
+        return None
+    return refusal(body, requirements=proposed)
+
+
+def refusal(body: Optional[str], *, requirements=None) -> Optional[str]:
     """The refusal text for this create body, or None (allowed, or the switch is off)."""
-    rule = verdict(body)
+    rule = verdict(body, requirements=requirements)
     if rule is None or not enabled():
         return None
-    pins = ", ".join(studio_pins(body))
+    pins = ", ".join(studio_pins(body, requirements=requirements))
     override = (f"Override (operator, recorded on the card): `hermes kanban create ... {OVERRIDE_FLAG} "
                 "\"<why this card needs the Studio>\"`.")
     if rule == "browser":
