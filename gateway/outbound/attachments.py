@@ -7,7 +7,9 @@ the text, because a model's relative path has no known base. A command has one, 
 import os
 import re
 
-from gateway.platforms.base import _MEDIA_EXT_ALTERNATION, _mask_media_scan_text, _normalize_media_tag_path
+from gateway.platforms.base import (
+    _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text, _normalize_media_tag_path,
+)
 
 # Upper case only, as documented: "media: see a.png" is prose.
 _TAG_RE = re.compile(r"""(?<![\w/])MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
@@ -15,7 +17,7 @@ _TAG_RE = re.compile(r"""(?<![\w/])MEDIA:(?P<gap>[^\S\n]*)(?P<quote>[`"']?)"""
 _ABSOLUTE_RE = re.compile(r"~?/|[A-Za-z]:[/\\]")
 _DOT_PATH_RE = re.compile(r"\.\.?[/\\]")
 _URL_RE = re.compile(r"\w+://")
-_KNOWN_FILE_RE = re.compile(rf"(?:(?!MEDIA:).)+?\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
+_KNOWN_FILE_RE = re.compile(rf"(?:(?!MEDIA:)[^`\"])+?\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
 
 # How the bundled senders word an attachment they did not deliver beside text that they did.
@@ -26,20 +28,26 @@ _UNDELIVERED_WARNINGS = (
 
 def _names_file(match: re.Match, base_dir: str) -> bool:
     """True when the tag names a file, False for text such as ``/mnt/MEDIA:92% full``."""
-    token, name = match["token"], _normalize_media_tag_path(match["token"])
+    token, line = match["token"], match["token"] + match["rest"]
+    name = _normalize_media_tag_path(line.partition(match["quote"])[0] if match["quote"] else token)
     absolute, has_ext = _ABSOLUTE_RE.match(token) is not None, _ANY_EXT_RE.search(name) is not None
     if _DOT_PATH_RE.match(token) or _KNOWN_FILE_RE.fullmatch(name):
         return True
+    known = _KNOWN_FILE_RE.match(line)
     if match["gap"]:  # "MEDIA: /mnt/media 92%" is a label
-        return absolute and has_ext
+        on_disk = (os.path.join(base_dir, _normalize_media_tag_path(text)) for text in (name, known and known[0]) if text)
+        return absolute and has_ext or any(map(os.path.isfile, on_disk))
     return bool(absolute or has_ext or match["quote"] or _URL_RE.match(token)
-                or _KNOWN_FILE_RE.match(token + match["rest"]) or os.path.isfile(os.path.join(base_dir, name)))
+                or known or os.path.isfile(os.path.join(base_dir, name)))
 
 
 def _requested(text: str, base_dir: str) -> list[re.Match]:
     """The tags in ``text`` that ask for a file. One in code, a quote or a JSON string is an example: the masks
-    judge that on absolute paths, so they are asked about the text with every tag under ``base_dir``."""
-    tags = [match for match in _TAG_RE.finditer(text) if _names_file(match, base_dir)]
+    judge that on absolute paths, so they are asked about the text with every tag under ``base_dir``. They let a
+    code span that is one deliverable tag through, a habit of models; a relative one there stays text."""
+    code = _code_spans(text)
+    tags = [match for match in _TAG_RE.finditer(text) if _names_file(match, base_dir) and (
+        _ABSOLUTE_RE.match(match["token"]) or not any(start <= match.start() < end for start, end in code))]
     probe, last, starts = "", 0, []
     for match in tags:
         probe += text[last:match.start("token")]
@@ -94,7 +102,7 @@ def fail_if_incomplete(result: dict, media_files: list, dropped: list[dict]) -> 
     that may still arrive is no failure, because the caller would send it twice."""
     if dropped:
         lost = f"{len(dropped)} requested MEDIA attachment(s) dropped before delivery (see media_dropped)"
-    elif media_files and any(str(warning).startswith(_UNDELIVERED_WARNINGS) and "do not resend" not in str(warning)
+    elif media_files and any(str(warning).startswith(_UNDELIVERED_WARNINGS) and not str(warning).endswith("do not resend)")
                              for warning in result.get("warnings") or ()):
         lost = "an attachment was not delivered (see warnings)"
     else:

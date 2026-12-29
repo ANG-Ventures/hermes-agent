@@ -23,7 +23,8 @@ def folder(tmp_path, monkeypatch):
 @pytest.mark.parametrize("text", [
     "NAS /mnt/MEDIA:92% full", "MEDIA:92% full", "MEDIA: /mnt/media 92% full", "check MEDIA:OK", "MEDIA: the new chart is up",
     "Social Media: see https://example.com/a.png", "use MEDIA:<path> to attach", "no tag, ./chart.png",
-    "write `MEDIA:./nope.png` in the text", "> MEDIA:./chart.png", '{"out": "MEDIA:./chart.png"}',
+    "write `MEDIA:./nope.png` in the text", "write `MEDIA:./chart.png` in the text", "```\nMEDIA:chart.png\n```",
+    'MEDIA: "Dune" is playing', "MEDIA: https://example.com is down", "check MEDIA:OK; see `report.pdf`", "> MEDIA:./chart.png", '{"out": "MEDIA:./chart.png"}',
 ])
 def test_text_that_names_no_attachment_is_left_alone(folder, text):
     assert bind_relative_media_tags(text, str(folder)) == text
@@ -33,7 +34,8 @@ def test_text_that_names_no_attachment_is_left_alone(folder, text):
 @pytest.mark.parametrize("tag, name", [
     ("MEDIA:./chart.png", "chart.png"), ("MEDIA:chart.png", "chart.png"), ("MEDIA: chart.png", "chart.png"),
     ("MEDIA:./my notes.pdf", "my notes.pdf"), ("MEDIA:my notes.pdf", "my notes.pdf"),
-    ('MEDIA:"my notes.pdf"', "my notes.pdf"), ("MEDIA:Makefile", "Makefile"), ("`MEDIA:./chart.png`", "chart.png"),
+    ('MEDIA:"my notes.pdf"', "my notes.pdf"), ("MEDIA:Makefile", "Makefile"), ("MEDIA:`./chart.png`", "chart.png"),
+    ('MEDIA: "my notes.pdf"', "my notes.pdf"), ("MEDIA: my notes.pdf", "my notes.pdf"), ('MEDIA: "Makefile"', "Makefile"),
 ])
 def test_a_relative_tag_becomes_a_deliverable_absolute_one(folder, tag, name):
     from gateway.platforms.base import BasePlatformAdapter
@@ -44,7 +46,7 @@ def test_a_relative_tag_becomes_a_deliverable_absolute_one(folder, tag, name):
 
 
 @pytest.mark.parametrize("tag", ["MEDIA:https://example.com/a.png", "MEDIA:/nowhere/run.log", "MEDIA:gone.pdf",
-                                 "MEDIA:my gone file.pdf"])
+                                 "MEDIA:my gone file.pdf", 'MEDIA: "my gone file.pdf"'])
 def test_a_tag_left_in_the_text_is_reported(tag):
     assert len(unsent_media_tags(f"see {tag}")) == 1
 
@@ -70,6 +72,7 @@ def test_a_text_only_platform_refuses_before_sending(folder, target):
 
 @pytest.mark.parametrize("warning, delivered", [
     ("Failed to send media /x.pdf: Request Entity Too Large", False),
+    ("Failed to send media /do not resend.pdf: Request Entity Too Large", False),
     ("MEDIA attachments were omitted for teams; ...", False),
     ("Failed to send media /x.pdf: Timed out (Telegram may still deliver it; do not resend)", True),
     ("Telegram never confirmed a photo album; it may already be in the chat, so it was not resent", True),

@@ -28,6 +28,7 @@ def rig(tmp_path_factory):
     gw = GatewayUnderTest(tmp_path_factory.mktemp("send") / "rig", llm_base_url=llm.base_url,
                           config=drv.gateway_config(), env=drv.gateway_env(), ready=drv.connected)
     (gw.home / "report.pdf").write_bytes(b"%PDF-1.4 report")  # run_cli's working directory
+    (gw.home / "my report.pdf").write_bytes(b"%PDF-1.4 my report")
     (gw.home / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     try:
         yield drv, gw
@@ -58,7 +59,13 @@ def test_an_attachment_that_cannot_be_sent_fails_and_sends_nothing(rig, argv, na
     assert named in result.stderr
 
 
-@pytest.mark.parametrize("tag", ["MEDIA:./report.pdf", "MEDIA:report.pdf"])
+def test_a_relative_tag_in_backticks_is_sent_as_text(rig) -> None:
+    result, sent = _send(rig, "Use `MEDIA:./report.pdf` to attach a report")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(sent) == 1 and sent[0] in ("sendMessage", "sendRichMessage")
+
+
+@pytest.mark.parametrize("tag", ["MEDIA:./report.pdf", "MEDIA:report.pdf", 'MEDIA: "my report.pdf"'])
 def test_a_relative_path_is_read_from_the_working_directory(rig, tag) -> None:
     result, sent = _send(rig, f"Your report {tag}")
     assert result.returncode == 0, result.stdout + result.stderr

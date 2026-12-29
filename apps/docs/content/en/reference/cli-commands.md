@@ -552,7 +552,7 @@ hermes send --to discord:#ops "MEDIA:~/.hermes/cache/scratch/report.pdf"
 hermes send --to telegram "MEDIA:./chart.png"                             # relative to the current directory
 ```
 
-If an attachment cannot be sent (the file is missing or not allowed, the path is a URL, or the platform's sends are text only, like SMS and email), the command sends nothing, names the file on stderr and exits `1`. If the platform refuses the upload after the text went out, it also exits `1`. To write about a `MEDIA:` tag without sending a file, put the tag in backticks.
+If an attachment cannot be sent (the file is missing or not allowed, the path is a URL, or the platform's sends are text only, like SMS and email), the command sends nothing, names the file on stderr and exits `1`. If the platform refuses the upload after the text went out, it also exits `1`. To write about a `MEDIA:` tag without sending a file, put the tag in backticks with a relative path; an absolute path to an existing file is attached even there.
 
 By default, image files are sent as photos (platforms like Telegram recompress these). Add `[[as_document]]` to the message to deliver them as uncompressed file attachments instead:
 
