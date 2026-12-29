@@ -35,6 +35,7 @@ from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Literal, Optional
 
 from gateway.kanban_watchers_common import _run_in_fresh_context
+from hermes_cli.kanban_identity import actor_evaluation
 
 logger = logging.getLogger(__name__)
 
@@ -426,6 +427,7 @@ class StartCheck:
     fields: dict = field(default_factory=dict)
 
 
+@actor_evaluation()
 def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
     """The one place that decides what a wake that waited does, from what is true now (blocking): the emergency
     stop, the card's home, whether the wake still applies, and its class. The claim only says which wake it is,

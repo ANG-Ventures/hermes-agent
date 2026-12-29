@@ -638,7 +638,7 @@ def gates(r: dict) -> list[dict]:
     g("6b'", "No fleet PR closed-unmerged without a close record on its card", not closed and not unread,
       f"unrecorded closed-unmerged={len(closed)} {' '.join(closed[:12])}; unreadable={unread} "
       "(audit each with ang-git §5)")
-    g("7", "mem0 fact hygiene", False, "not derivable from the board")
+    g("7", "Memory fact hygiene", False, "not derivable from the board")
     g("8", "Cron/alerts committed", False, "not derivable from the board; check cron/jobs.json on origin")
     noflip = r["flips"].get("no flip named", [])
     g("9", "Loose ends triaged (every open card names what flips it)", not noflip,

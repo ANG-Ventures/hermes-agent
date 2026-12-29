@@ -1,5 +1,7 @@
 # mem0 conflict resolution decision (Task 6, INV-1/INV-6)
 
+> Superseded 2026-12-24: fleet memory moved to Hindsight, see [the plugin README](../../../plugins/memory/mem0/README.md).
+
 ## The situation
 **Two architecturally INCOMPATIBLE mem0 implementations** were built independently:
 

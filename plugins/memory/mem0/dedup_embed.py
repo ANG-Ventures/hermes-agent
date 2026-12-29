@@ -1,4 +1,4 @@
-"""Embeddings for mem0_remember's duplicate check."""
+"""Embeddings for memory_remember's duplicate check."""
 from __future__ import annotations
 
 import json

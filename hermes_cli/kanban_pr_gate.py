@@ -1,53 +1,11 @@
 """Re-evaluate kanban blocks whose premise is an external GitHub PR.
 
-A worker that finishes its code and needs a sibling PR merged before it can
-continue blocks with a reason like ``"merge PR #787 then unblock me"``. Nothing
-in the dispatcher ever re-read that reason, so the card sat ``blocked`` until a
-human board sweep noticed — measured 2026-09-21: six ``needs_input`` cards held
-up to **12 hours** on gates whose referenced PRs had already merged.
-
-This module makes that mechanical. Each dispatcher tick:
-
-1. parse the LAST ``blocked``-family event's reason for PR references,
-2. resolve each reference's state through ``gh`` (bounded + cached),
-3. drop HISTORY refs — a PR that had already merged when the card blocked (or
-   that this gate already resolved for this card) cannot be what the card is
-   waiting on; it is context the worker cited, not the gate,
-4. when EVERY remaining referenced PR is MERGED, unblock the card, post the
-   evidence as a comment, and write one ``gate_auto_resolved`` event so a
-   sweep can count it. A reason whose refs are ALL history is left alone.
-
-Step 3 exists because of t_20b94ef5 (2026-09-24): blocked twice with
-``kind=dependency`` on an unmerged sibling CARD, both reasons mentioning the
-long-merged PR #953 as background. Both times the gate read #953 as the gate
-condition, unblocked the card within minutes, and respawned a worker for
-nothing (runs 8911, 8934).
-
-Deliberate non-actions, each one a fail-safe:
-
-* only ``needs_input`` / ``capability`` / ``dependency`` block kinds — a
-  ``transient`` or un-typed block is not a "waiting on an external object" claim;
-* a reason naming no PR is never touched, and burns no lookup budget;
-* a bare ``#N`` with no unambiguous repo context is dropped rather than guessed;
-* CLOSED-unmerged posts ONE advisory comment and never unblocks;
-* any lookup failure is a no-op plus one WARN — never a page, never an unblock;
-* MERGED is not DEPLOYED: when the card's reason or body names a deploy tree
-  (``~/.hermes`` or ``~/.hermes/runtime/hermes-agent``) and the PR's repo
-  maps to one (:data:`DEPLOY_TREES`), the merge commit must also be an
-  ancestor of that tree's HEAD. Until it is, the card stays blocked and gets
-  ONE ``MERGED, awaiting deploy`` comment (t_289e8020: t_2789cbae was
-  re-unblocked twice into the same wall while ``~/.hermes`` sat 195 commits
-  behind origin/main).
-* a block reason that SAYS the gate is a deploy (``merged but NOT deployed``,
-  ``gate = #401 DEPLOYED``) is a deploy premise even without naming a tree. A
-  mapped repo gets the ancestry check above; an unmapped repo has no provable
-  live SHA, so the card is held with ONE ``awaiting deploy (unverifiable)``
-  comment and a human unblocks it (t_a7287385: t_213f5d63 was re-unblocked
-  three times on the merge of Kyzcreig/pipecat-house-voice#401, which is
-  deployed by Apollo, not into a local tree);
-* a reason that reserves the unblock for an owner (``Apollo owns the
-  unblock``, ``only Apollo should unblock``, ``do not auto-unblock``) is never
-  a gate candidate at all.
+With records.waits on, only automatic PR park rows count. A merge satisfies
+pr_merged; pr_deployed additionally requires ancestry in the mapped tree.
+Shadow compares decisions without changing the legacy answer. Off and shadow
+use the last block reason, excluding owner holds, unrelated predicates and
+historical references. Both paths share the bounded cache, deploy probes,
+closed-without-merge advisory and gate_auto_resolved evidence.
 
 Harness safety
 --------------
@@ -84,6 +42,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+
+from hermes_cli import kanban_db_waits as waits
 
 _log = logging.getLogger(__name__)
 
@@ -1689,6 +1649,27 @@ def _blocked_gate_refs(
     return candidates
 
 
+def _prefetch_refs(conn, contexts, deploy_checks):
+    mode = waits.mode()
+    if mode != 'on':
+        for tid, fingerprint, path, body, reason, _ in _gate_candidates(conn):
+            repo = repo_context(workspace_path=path, body=body)
+            contexts[tid] = (fingerprint, repo)
+            refs = parse_pr_refs(_gate_ref_text(reason), default_repo=repo)
+            deploy_checks.extend(_deploy_checks(refs, reason=reason, body=body))
+            yield from refs
+    # Legacy requests always have first claim on both budgets in shadow.
+    if mode != 'off':
+        for tid, (rows, refs) in waits.pr_cards(conn).items():
+            if mode == 'on':
+                contexts[tid] = (rows, None)
+            for row in rows:
+                if row.id in refs and row.kind == 'pr_deployed':
+                    ref = refs[row.id]
+                    deploy_checks.append((ref, deploy_tree_for(ref.repo)))
+            yield from refs.values()
+
+
 def prefetch_pr_gate_states(
     conn: sqlite3.Connection,
     *,
@@ -1713,25 +1694,12 @@ def prefetch_pr_gate_states(
     unique: dict[tuple[str, int], PrRef] = {}
     contexts: dict[str, tuple[tuple, Optional[str]]] = {}
     deploy_checks: list[tuple[PrRef, Optional[str]]] = []
-    # Resolve repo context HERE, outside the writer lock: this is the seam that
-    # shells out to ``git remote -v`` (same 5 s timeout as ``gh``), and a
-    # degraded workspace would otherwise hold the board's single-writer lock
-    # for seconds per card.
-    for (
-        task_id, fingerprint, workspace_path, body, reason, _blocked_at,
-    ) in _gate_candidates(conn):
-        default_repo = repo_context(workspace_path=workspace_path, body=body)
-        contexts[task_id] = (fingerprint, default_repo)
-        card_refs = parse_pr_refs(_gate_ref_text(reason), default_repo=default_repo)
-        deploy_checks.extend(_deploy_checks(card_refs, reason=reason, body=body))
-        for ref in card_refs:
-            key = (ref.repo.lower(), ref.number)
-            entry = _CACHE.get(key)
-            if entry is not None and (
-                entry.terminal or now - entry.fetched_at < CACHE_TTL_SECONDS
-            ):
-                continue
-            unique.setdefault(key, ref)
+    for ref in _prefetch_refs(conn, contexts, deploy_checks):
+        key = (ref.repo.lower(), ref.number)
+        entry = _CACHE.get(key)
+        if entry is not None and (entry.terminal or now - entry.fetched_at < CACHE_TTL_SECONDS):
+            continue
+        unique.setdefault(key, ref)
 
     keys = list(unique)
     selected = keys[:max(0, max_lookups)]
@@ -1857,6 +1825,18 @@ def _prefetch_deploys(
 # ---------------------------------------------------------------------------
 
 
+def _deployment(tree, sha, prefetched, deploy_fn):
+    if not tree or not sha:
+        return False
+    if prefetched is not None:
+        return prefetched.deployed.get((tree, sha))
+    try:
+        return bool(deploy_fn(tree, sha))
+    except Exception:
+        logging.getLogger(__name__).exception("kanban PR-gate: deploy probe failed")
+        return False
+
+
 def reevaluate_pr_gates(
     conn: sqlite3.Connection,
     *,
@@ -1868,9 +1848,8 @@ def reevaluate_pr_gates(
 ) -> list[GateOutcome]:
     """Re-evaluate every in-scope blocked card against its referenced PRs.
 
-    Returns one :class:`GateOutcome` per card that actually named a PR — cards
-    whose block reason mentions none are skipped entirely and never appear in
-    the result (nor consume any lookup budget).
+    Return one GateOutcome per candidate. With records.waits on, an automatic
+    PR wait is required; otherwise use the legacy block reason.
 
     Safe to call on every dispatcher tick: bounded lookups, cached results, and
     every uncertain path degrades to no action.
@@ -1891,6 +1870,13 @@ def reevaluate_pr_gates(
         prefetched=prefetched,
     )
 
+    mode = waits.mode()
+    contexts = prefetched.contexts if prefetched is not None and mode == 'on' else None
+    cards = waits.pr_cards(conn, contexts) if mode != 'off' else {}
+    warned = set()
+    if mode == 'on':
+        return [waits.pr_outcome(conn, tid, rows, refs, resolver, prefetched, deploy_fn, True, warned)
+                for tid, (rows, refs) in cards.items()]
     outcomes: list[GateOutcome] = []
     warned_failures: set[tuple[str, int]] = set()
     # Re-read and re-parse under the caller's dispatch lock. This is the state
@@ -1997,16 +1983,7 @@ def reevaluate_pr_gates(
                 # Filtered out above as history: it is not the gate, so its
                 # deploy state cannot hold the card either.
                 continue
-            if tree is None or not entry.sha:
-                pending.append((ref, entry, tree))
-                continue
-            if prefetched is not None:
-                live = prefetched.deployed.get((tree, entry.sha))
-            else:
-                try:
-                    live = bool(deploy_fn(tree, entry.sha))
-                except Exception:
-                    live = False
+            live = _deployment(tree, entry.sha, prefetched, deploy_fn)
             if live is None:
                 unverified = True
             elif not live:
@@ -2033,6 +2010,8 @@ def reevaluate_pr_gates(
         detail = _satisfied_sentence(resolved)
         outcomes.append(_apply_satisfied(conn, task_id, names, detail))
 
+    if mode == 'shadow':
+        waits.compare_pr_outcomes(conn, cards, outcomes, resolver, prefetched, deploy_fn)
     return outcomes
 
 

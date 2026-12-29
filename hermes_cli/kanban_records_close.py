@@ -1,0 +1,255 @@
+"""Card close conditions (D1). No row means merge; these writers never close the card."""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import re
+import sqlite3
+import time
+from contextlib import closing, nullcontext
+from dataclasses import dataclass, replace
+
+from gateway.session_context import is_cron_session
+from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
+from hermes_cli import kanban_close_on_guard as guard
+
+_CHOICES = '--close-when merge, manual, or "evidence: <observation>"'
+_DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
+# Scheduler job ids, not caller-supplied actor names (review-merge-pass and review-card-closer).
+_CLOSERS = {"c6c86efd0ac8", "1cd274c546db"}
+
+
+@dataclass(frozen=True)
+class CloseCondition:
+    task_id: str
+    kind: str
+    detail: str | None
+    state: str
+    evidence: str | None
+    set_by: str
+    proof: str
+    set_at: int
+    settled_by: str | None
+    settled_at: int | None
+    comment_id: int | None
+    board: str
+
+
+def close_condition(task_id: str) -> CloseCondition | None:
+    from hermes_cli import kanban_db as kb
+
+    rows = rec.read_everywhere(CloseCondition, "close_conditions", "WHERE task_id = ?", (task_id,))
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise rec.RecordsUnreadable(f"multiple boards have a condition for {task_id}")
+    row = rows[0]
+    if row.proof in {"imported", "rebuilt"}:
+        return replace(row, state="open", settled_by=None, settled_at=None)
+    if row.proof == "grant":
+        with rec._reading(task_id):
+            path = dict(rec._layout())[row.board]
+            with closing(kb.connect_readonly(path)) as conn:
+                conn.row_factory = sqlite3.Row
+                signer = grants.parse_granted_author(row.settled_by)
+                if signer:
+                    grant = grants.get(conn, signer[1], task_id)
+                    live = grants.enabled() and grants._grant_live(grant, signer[0], int(time.time()))
+                else:
+                    live = any(c["id"] == row.comment_id for c in grants.operator_rows_with_live_grants(conn, task_id))
+                if not live:
+                    raise rec.RecordsUnreadable(f"{task_id}: close grant no longer live")
+    return row
+
+
+@dataclass(frozen=True)
+class _Gate:
+    kind: str
+    detail: str | None
+    who: str
+    proof: str
+    review_run: int | None = None
+
+
+def _parse(value: str) -> tuple[str, str | None]:
+    if isinstance(value, str):
+        if value in ("manual", "merge"):
+            return value, None
+        if value.startswith("evidence:") and (detail := value.partition(":")[2].strip()):
+            return "evidence", detail
+    raise ValueError(f"choose {_CHOICES}")
+
+
+def for_create(body: str | None, value: str | None) -> _Gate | None:
+    choice = _parse(value) if value is not None else None
+
+    def read():
+        if choice:
+            return _Gate(*choice, *rec.caller_proof())
+        if _DONE.search(body or ""):
+            if rec.record_switch.mode("close") == "on":
+                raise ValueError(f"Done when requires {_CHOICES}")
+            return _Gate("", None, "", "")
+        return None
+    return rec.prepare("close", read)
+
+
+def for_comment(conn, tid, author: str, body: str, run_id: int | None, grant_id: str | None = None) -> _Gate | None:
+    def read():
+        if "close-on" not in body.lower() and "close_on" not in body:
+            return None
+        # A run may be the operator's own CLI review claim. Verify the binding
+        # under the comment write lock before accepting any such gate.
+        from hermes_cli.kanban_identity import CRON_JOB_ID_ENV
+
+        proof = rec.comment_proof(author, run_id=None, grant_id=grant_id)
+        if proof != "operator" or os.environ.get(CRON_JOB_ID_ENV) or is_cron_session():
+            return None
+        authors = guard._load("our_authors")
+        machine = authors.is_machine(body) if authors else body.lstrip().startswith("[review-merge-pass]")
+        if machine:
+            return None
+        posted, _ = rec.coverage_lines(body)
+        if any(p.record.get("operator_kind") == "machine" for p in posted):
+            return None
+        gates = [str(p.record["close_on"]).strip() for p in posted if p.prose and p.record.get("close_on")]
+        if not gates:
+            lines = guard.without_followup_answers(conn, tid, body).split("\n")
+            gates = [m["gate"].strip() for i in sorted(rec._prose(lines))
+                     if (m := guard._LINE_RE_FALLBACK.fullmatch(lines[i]))]
+        # The release reader keeps the first directive at equal timestamps.
+        if not gates or not (gate := gates[0]):
+            return None
+        if re.fullmatch(r"merged\.?", gate.strip(" *_`"), re.I):
+            return _Gate("merge", None, author, proof, run_id)
+        if gate.lower().startswith("manual:"):
+            return _Gate("manual", gate.partition(":")[2].strip(), author, proof, run_id)
+        return _Gate("evidence", gate, author, proof, run_id)
+    return rec.prepare("close", read)
+
+
+def _set(conn, tid, gate, now, cid=None):
+    conn.execute("INSERT INTO close_conditions(task_id, kind, detail, state, set_by, proof, set_at, comment_id) "
+                 "VALUES(?,?,?,'open',?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET kind=excluded.kind, "
+                 "detail=excluded.detail, state='open', evidence=NULL, set_by=excluded.set_by, proof=excluded.proof, "
+                 "set_at=excluded.set_at, settled_by=NULL, settled_at=NULL, comment_id=excluded.comment_id "
+                 "WHERE excluded.comment_id IS NULL OR close_conditions.comment_id IS NULL "
+                 "OR excluded.comment_id > close_conditions.comment_id",
+                 (tid, gate.kind, gate.detail, gate.who, gate.proof, now, cid))
+
+
+def created(conn, tid, gate, now):
+    if gate is None:
+        return
+
+    def write():
+        if not gate.kind:
+            logging.getLogger(__name__).warning("%s: would refuse Done when without %s", tid, _CHOICES)
+        elif not conn.execute("SELECT 1 FROM close_conditions WHERE task_id=?", (tid,)).fetchone():
+            _set(conn, tid, gate, now)
+    rec.write(conn, "close", write)
+
+
+def commented(conn, tid, gate, cid, now):
+    if gate is None:
+        return
+    if gate.review_run is not None:
+        from hermes_cli.kanban import _operator_review_run_id
+
+        if rec.prepare("close", lambda: _operator_review_run_id(conn, tid)) != gate.review_run:
+            return
+
+    def write():
+        # Shadow callbacks can arrive after an explicit set or settlement.
+        # Use the comment sequence, not timestamps (same-second writes).
+        latest = conn.execute("SELECT json_extract(payload, '$.through_comment') FROM task_events "
+                              "WHERE task_id=? AND kind='close_record' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        if latest and cid <= latest[0]:
+            return
+        # A restatement advances the watermark without losing an offer or settlement.
+        if not conn.execute("UPDATE close_conditions SET comment_id=? WHERE task_id=? AND kind=? "
+                            "AND detail IS ? AND (comment_id IS NULL OR comment_id<?)",
+                            (cid, tid, gate.kind, gate.detail, cid)).rowcount:
+            _set(conn, tid, gate, now, cid)
+    rec.write(conn, "close", write)
+
+
+def setup_parser(sub):
+    close = sub.add_parser("close", help="Record what closes a card, not a change of status")
+    verbs = close.add_subparsers(dest="close_action", required=True)
+    for verb in ("set", "met", "waive"):
+        p = verbs.add_parser(verb)
+        p.add_argument("task_id", metavar="CARD")
+        p.add_argument("value", metavar="CONDITION" if verb == "set" else "EVIDENCE_OR_REASON",
+                       help=_CHOICES if verb == "set" else "Observation or reason for waiver")
+        if verb != "set":
+            p.add_argument("--grant", help="Live signing grant with release authority")
+        else:
+            p.set_defaults(grant=None)
+        p.set_defaults(records_switch="close", records_off_rc=1, records_run=_command)
+
+
+def _authority(conn, args):
+    from hermes_cli.kanban_identity import CRON_JOB_ID_ENV, cron_comment_receipt
+
+    if args.grant:
+        row = grants.get(conn, args.grant, args.task_id)
+        if row is None:
+            raise ValueError("no such grant for this card")
+        by = row["by_author"]
+        condition = conn.execute("SELECT kind, detail FROM close_conditions WHERE task_id=? AND state='open'",
+                                 (args.task_id,)).fetchone()
+        if not condition:
+            raise ValueError(f"{args.task_id}: no open condition")
+        gate = " ".join((condition[1] or condition[0]).splitlines())
+        grants.validate_comment(conn, args.grant, args.task_id, by, f"close-on: {gate}", caller_session_ref=None)
+        return grants.granted_author(by, args.grant), "grant"
+    who, proof = rec.caller_proof()
+    # Gateway ancestry alone also covers scheduled scripts. Only a receipt can authorize those.
+    if proof != "worker_run":
+        receipt = cron_comment_receipt()
+        if receipt and receipt[0] in _CLOSERS:
+            return receipt[0], "machine"
+        if receipt or os.environ.get(CRON_JOB_ID_ENV) or is_cron_session():
+            return who, None
+    if proof == "operator":
+        return who, proof
+    return who, None
+
+
+def _command(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_db as kb
+
+    tid, verb, value = args.task_id, args.close_action, args.value.strip()
+    if not value:
+        raise ValueError("give a condition, observation or reason")
+    if args.grant and (not kb._is_delegated_child() or verb not in ("met", "waive")):
+        raise ValueError("only the delegate child can settle under its grant")
+    with (kb.connect_closing() as conn,
+          kb.delegated_child_write(conn) if args.grant else nullcontext(),
+          kb.write_txn(conn)):
+        kb._require_task(conn, tid)
+        who, proof = _authority(conn, args)
+        if not proof:
+            if verb == "met" and rec.own_run(conn, tid) and conn.execute(
+                    "UPDATE close_conditions SET evidence=? WHERE task_id=? AND state='open' AND kind='evidence'",
+                    (value, tid)).rowcount:
+                print(f"{tid}: evidence offered; condition still open")
+                return 1
+            raise ValueError("only an operator, live release grant or verified closer can change a condition")
+        now = int(time.time())
+        if verb == "set":
+            if proof != "operator":
+                raise ValueError("only an operator can replace a condition")
+            _set(conn, tid, _Gate(*_parse(value), who, proof), now)
+            state = "open"
+        else:
+            state = "met" if verb == "met" else "waived"
+            if not conn.execute("UPDATE close_conditions SET state=?, evidence=?, settled_by=?, settled_at=?, proof=? "
+                                "WHERE task_id=? AND state='open'", (state, value, who, now, proof, tid)).rowcount:
+                raise ValueError(f"{tid}: no open condition")
+        through = conn.execute("SELECT coalesce(max(id), 0) FROM task_comments WHERE task_id=?", (tid,)).fetchone()[0]
+        kb._append_event(conn, tid, "close_record", {"action": verb, "through_comment": through})
+    print(f"{tid}: {state}")
+    return 0
