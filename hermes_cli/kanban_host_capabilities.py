@@ -43,7 +43,10 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Collection, Dict, Iterable, List, Mapping, Optional, Tuple
+
+if TYPE_CHECKING:
+    from hermes_cli.kanban_db_attrs import Requirements
 
 from hermes_cli.kanban_placement_reasons import ACCESS_CONTROL_PLANE_READ as _ACCESS_CONTROL_PLANE_READ
 
@@ -671,7 +674,8 @@ def served_ssh_root(ctx: Optional[CapabilityTick]) -> frozenset:
                      if ctx.mode_of(cap) == ENFORCE or _satisfied(cap, ctx, None))
 
 
-def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap
+def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap, *,
+           requirements: Optional[Requirements] = None
            ) -> Tuple[List[Requirement], bool]:
     """``(requirements, none_declared)`` for one card, every source.
 
@@ -689,8 +693,8 @@ def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap
         return cmap.canonical(word) if word in known else UNKNOWN_PREFIX + word
 
     reqs: List[Requirement] = []
-    words = declared_words(body)
-    none = NONE_WORD in words
+    words = declared_words(body) if requirements is None else requirements.hard
+    none = NONE_WORD in words if requirements is None else requirements.none_declared
     for w in words:
         # ``requires: control-plane-read`` is the access-bound declaration
         # (spec §2.6), owned by portable(), not a capability of the map.
@@ -702,6 +706,11 @@ def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap
         for s in attached:
             for c in cmap.index.get(skill_key(s), ()):
                 reqs.append(Requirement(cap_of(c), HARD, SKILL, s))
+    if requirements is not None:
+        # Named skills are soft; attached skills above always use this tick's index.
+        reqs.extend(Requirement(cap_of(w), SOFT, NAMED_SKILL, w) for w in requirements.soft)
+        return reqs, none
+    if cmap.index_error is None:
         # Skill names are case-insensitive everywhere in the fleet: the cheap
         # prefilter must not drop "use the Browser-Access skill" (Prism eac2f2e68fe7).
         text = body or ""
@@ -784,12 +793,13 @@ def _first(reqs: List[Requirement]) -> Optional[Requirement]:
 
 
 def evaluate(body: Optional[str], skills: Iterable[str], ctx: Optional[CapabilityTick], *,
-             pin_host: Optional[str] = None, any_pin: bool = False) -> Verdict:
+             pin_host: Optional[str] = None, any_pin: bool = False,
+             requirements: Optional[Requirements] = None) -> Verdict:
     """The card's verdict under this tick's map and modes. ``pin_host`` is a
     resolved ``host:<pool-id>`` pin (never ``any``/``studio``)."""
     if ctx is None:
         return Verdict()
-    reqs, none = derive(body, skills, ctx.cmap)
+    reqs, none = derive(body, skills, ctx.cmap, requirements=requirements)
     narrow: List[Requirement] = []
     if none or any(r.matched_by == DECLARED for r in reqs):
         # F12: ``none`` overrides soft only. Any explicit ``requires:`` line
