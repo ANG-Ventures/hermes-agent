@@ -6756,7 +6756,8 @@ def create_task(
     _close_on_main(body, "create")
     from hermes_cli.kanban_studio_pin import prepare_body, report_notices
     pin_notices = []
-    body = prepare_body(body, pin_notices)
+    pending_pin = []
+    body = prepare_body(body, pin_notices, pending=pending_pin)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
         raise ValueError("title is required")
@@ -6872,10 +6873,7 @@ def create_task(
     )
     # Only hard parent declarations inherit; body sniffs and Studio-only words never do (t_1aea9763).
     from hermes_cli import kanban_requires_inherit as _kri
-    _inherited_line, _not_inherited = _kri.inherited_line(
-        conn, parents, kanban_home() / 'fleet', continues=continues)
-    if _inherited_line:
-        body = (body or '') + '\n' + _inherited_line
+    birth_body = body
 
     # Inherit the board's scoped project when the caller didn't name one, so a
     # project-scoped board anchors every new task to that project's repo
@@ -7031,14 +7029,13 @@ def create_task(
                 if rebirth != birth:
                     birth = rebirth
                     session_id, inherited_origin, home_from = rebirth
-                    body = stamp_origin_body(
+                    birth_body = stamp_origin_body(
                         unstamped_body,
                         inherited_origin
                         or format_origin_line(session_id, created_by=created_by),
                     )
-                    # The rebuild starts from the caller's body; keep the inherited line (t_41763e36).
-                    if _inherited_line:
-                        body = (body or '') + '\n' + _inherited_line
+                body, pending_attrs, _not_inherited = _kri.prepare_create(
+                    conn, birth_body, parents, kanban_home() / 'fleet', continues, pending_pin)
                 ruled_mint = None
                 # Determine task status from parent status, unless the caller
                 # parks it directly in blocked for human-ops review or in
@@ -7256,6 +7253,8 @@ def create_task(
                     'card_origin': card_origin,
                     'next_eligible_at': int(until) if until is not None else None,
                 })
+                for word, source, reason in pending_attrs:
+                    _kri.attrs.set_attr(conn, task_id, 'requires', word, source=source, reason=reason)
                 bring_back_parents(conn, parents, parents_kind)
                 for pid in parents:
                     conn.execute("INSERT OR IGNORE INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?)",

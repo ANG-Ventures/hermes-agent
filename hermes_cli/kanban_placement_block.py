@@ -104,7 +104,7 @@ def _reason_pin(reason: str, pool) -> Optional[str]:
 def classify(*, kind: Optional[str], reason: str, placed_host: Optional[str], body: Optional[str],
              pool, rerouted_before: bool, assignee: Optional[str] = None,
              workspace_kind: Optional[str] = None, studio_reasons: Optional[frozenset] = None,
-             strict: Optional[bool] = None) -> Optional[Tuple[str, Optional[str]]]:
+             strict: Optional[bool] = None, declarations=None) -> Optional[Tuple[str, Optional[str]]]:
     """``("reroute", host)``, ``("clone", None)``, ``("unroutable", why)``, ``("owner", reason)`` or None (not a
     placement block).
 
@@ -125,7 +125,7 @@ def classify(*, kind: Optional[str], reason: str, placed_host: Optional[str], bo
         return "unroutable", f"re-routed once already and blocked again: {(reason or '')[:160]}"
     if placed_host is None and not PLACEMENT_REASON_RE.search(reason or ""):
         return None
-    card_pin, _ign = _kwp.resolve_pin(body, getattr(pool, "hosts", ()) or (),
+    card_pin, _ign = _kwp.resolve_pin(body if declarations is None else declarations, getattr(pool, "hosts", ()) or (),
                                       getattr(pool, "pin_aliases", None))
     if card_pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO):
         return "unroutable", f"operator pin host:{card_pin} lacks the capability; the pin is not overridden"
@@ -298,7 +298,10 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
     for row in _latest_blocks(conn):
         blk = _json(row["blk"])
         placed_host = row["placed"]
-        verdict = classify(kind=blk.get("kind"), reason=str(blk.get("reason") or ""), placed_host=placed_host,
+        from hermes_cli import kanban_db_attrs as attrs, record_switch
+        rows_only = record_switch.mode("placement") == "on"
+        text = attrs.placement_lines(attrs.requirements(conn, row["id"])) if rows_only else row["body"]
+        verdict = classify(declarations=text, kind=blk.get("kind"), reason=str(blk.get("reason") or ""), placed_host=placed_host,
                            body=row["body"], pool=pool, rerouted_before=bool(row["rerouted"]),
                            assignee=row["assignee"], workspace_kind=row["workspace_kind"],
                            studio_reasons=studio_reasons, strict=strict)
@@ -352,7 +355,7 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
             unroutable.append(tid)
             continue
         reason = str(blk.get("reason") or "")
-        new_body = pin_body(row["body"], arg, reason=reason, studio_reasons=studio_reasons, pool=pool,
+        new_body = pin_body(text, arg, reason=reason, studio_reasons=studio_reasons, pool=pool,
                             strict=strict)
         if new_body is None:
             # t_9392860c: no word the reason supports; never invent one.
@@ -375,18 +378,45 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
         # compare-and-swap on the body read above (a concurrent edit is never overwritten), then the unblock,
         # and the placement_rerouted marker ONLY after the unblock landed. A failed unblock reverts the pin
         # under the same CAS, so the card stays blocked, unmarked, and is retried next tick, never escalated.
+        written = []
         with _kb.write_txn(conn):
-            cur = conn.execute("UPDATE tasks SET body = ? WHERE id = ? AND status = 'blocked' AND body IS ?",
-                               (new_body, tid, row["body"]))
-            if cur.rowcount != 1:
+            if rows_only != (record_switch.mode("placement") == "on"):
+                continue  # retry next tick with a consistent placement view
+            if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='blocked' AND body IS ?",
+                                (tid, row["body"])).fetchone():
                 continue
-            _kb.sync_body(conn, tid, new_body)
-        if not _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None)):
-            with _kb.write_txn(conn):
-                cur = conn.execute("UPDATE tasks SET body = ? WHERE id = ? AND status = 'blocked' AND body IS ?",
-                                   (row["body"], tid, new_body))
-                if cur.rowcount == 1:
-                    _kb.sync_body(conn, tid, row["body"])
+            if rows_only and attrs.placement_lines(attrs.requirements(conn, tid)) != text:
+                continue
+            if rows_only or record_switch.mode("attrs") != "off":
+                changes = [("host", arg)]
+                changes.extend(("requires", w) for w in words if w not in _khc.declared_words(text))
+                for name, value in changes:
+                    attrs.set_attr(conn, tid, name, value, source="reroute", reason=reroute_note(reason))
+                    written.append(conn.execute(
+                        "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
+                        (tid, name, value)).fetchone()[0])
+                if rows_only:
+                    note += " Undo with " + " and ".join(
+                        f"`kanban attr rm {tid} {name} {value}`" for name, value in changes) + "."
+            if not rows_only:
+                conn.execute("UPDATE tasks SET body=? WHERE id=?", (new_body, tid))
+                _kb.sync_body(conn, tid, new_body)
+        try:
+            unblocked = False
+            unblocked = _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None))
+        finally:
+            if not unblocked:
+                with _kb.write_txn(conn):
+                    # A replacement, even for the same value, has a fresh id.
+                    conn.executemany("UPDATE task_attrs SET removed_at=? WHERE id=? AND removed_at IS NULL",
+                                     [(now, rid) for rid in written])
+                    if not rows_only:
+                        conn.execute("UPDATE tasks SET body=? WHERE id=? AND status='blocked' AND body IS ?",
+                                     (row["body"], tid, new_body))
+                        current = conn.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()
+                        if current:
+                            _kb.sync_body(conn, tid, current[0])
+        if not unblocked:
             continue
         with _kb.write_txn(conn):
             _kb._append_event(conn, tid, REROUTED_EVENT,

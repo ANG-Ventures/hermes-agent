@@ -1,0 +1,102 @@
+"""D2 P4: dispatcher recovery, inheritance and P3 rollback on a scratch board."""
+from types import SimpleNamespace
+
+import pytest
+
+from hermes_cli import kanban_attr_backfill as backfill, kanban_db as kb, kanban_db_attrs as attrs
+from hermes_cli import kanban_create_placement as preview, kanban_requires_words as words
+from hermes_cli import kanban_placement_block as blocks, kanban_placement_failfast as failfast
+from hermes_cli import kanban_worker_pool as pool, kanban_worker_hosts as hosts
+from tests.hermes_cli.test_dispatch_from_rows import board, home, card, tick, _host
+from tests.hermes_cli.test_kanban_placement_block import _placed_block
+
+
+@pytest.fixture
+def cfg(monkeypatch):
+    config = pool.PoolConfig(hosts=('ci-a', 'ci-b'), profiles=('alpha',),
+                             pool_hosts=(_host('ci-a'), _host('ci-b')))
+    monkeypatch.setattr(preview, '_pool_config', lambda: config)
+    return config
+
+
+def route(conn, cfg):
+    plan = pool.plan(cfg.pool_hosts, {}, probe=lambda h: (1., 16), config=cfg)
+    plan.band, plan.spill_reason = 'spilling', 'load'
+    return tick(conn, plan).routes[0]['host']
+
+
+def test_reroute_and_child_rollback(board, cfg):
+    conn, modes = board
+    body = 'keep this\r\nverbatim  \n'
+    tid = _placed_block(conn, body, 'needs host: ci-b', host='ci-a')
+    assert blocks.reroute_placement_blocks(conn, cfg) == ([(tid, 'ci-b')], [])
+    assert kb.get_task(conn, tid).body == body
+    pin, = attrs.read_attrs(conn, tid, 'host')
+    assert pin.source == 'reroute' and pin.reason
+    assert 'kanban attr rm' in kb.list_comments(conn, tid)[-1].body
+    assert route(conn, cfg) == 'ci-b'
+    assert 'decided by: `host: ci-b`' in preview.preview_line(conn, tid)
+    attrs.set_attr(conn, tid, 'requires', 'docker', source='flag')
+    child = kb.create_task(conn, title='child', body='child prose', parents=[tid])
+    assert 'requires:' not in kb.get_task(conn, child).body
+    req, = attrs.read_attrs(conn, child, 'requires')
+    assert (req.value, req.source) == ('docker', 'inherited') and tid in req.reason
+    assert backfill.main(['--to-body', '--apply', '--db', str(kb.kanban_db_path())]) == 0
+    modes['placement'] = 'off'
+    assert route(conn, cfg) == 'ci-b'
+    assert 'requires: docker' in kb.get_task(conn, child).body
+
+
+def test_failed_unblock_keeps_edit(board, cfg, monkeypatch):
+    conn, _ = board
+    tid = _placed_block(conn, 'before', 'needs host: ci-b', host='ci-a')
+
+    def fail(*args, **kwargs):
+        assert attrs.requirements(conn, tid).host == 'ci-b'
+        assert kb.edit_task(conn, tid, body='person edit')
+        return False
+
+    monkeypatch.setattr(kb, 'unblock_task', fail)
+    assert blocks.reroute_placement_blocks(conn, cfg) == ([], [])
+    assert not attrs.read_attrs(conn, tid)
+    assert kb.get_task(conn, tid).body == 'person edit'
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+def test_failfast_and_inherit(board, monkeypatch, mode):
+    conn, modes = board
+    modes['placement'] = mode
+    monkeypatch.setattr(hosts, 'remote_workspace_has_content', lambda raw: False)
+    tid = card(conn, 'cart')
+    before = kb.get_task(conn, tid).body
+    kb.claim_task(conn, tid, claimer='alpha')
+    run = kb.get_task(conn, tid).current_run_id
+    assert failfast.reroute_or_park(conn, tid, run, failfast.absent_line('docker', 'ci-a'),
+                                    placed_host='ci-a') == 'rerouted'
+    assert failfast.prior_reroutes(conn, tid) == 1
+    assert (kb.get_task(conn, tid).body == before) == (mode == 'on')
+    assert ('kanban attr rm' in kb.list_comments(conn, tid)[-1].body) == (mode == 'on')
+    child = kb.create_task(conn, title='child', body='details', parents=[tid])
+    for task, source in [(tid, 'reroute'), (child, 'inherited')]:
+        row, = attrs.read_attrs(conn, task, 'requires')
+        assert row.source == source and row.reason and row.value == 'docker'
+        assert ('requires: docker' in kb.get_task(conn, task).body) == (mode == 'shadow')
+
+
+def test_flag_refusal(board, monkeypatch):
+    conn, _ = board
+    tid = card(conn, 'cart')
+    attrs.set_attr(conn, tid, 'requires', 'typo', source='flag')
+    monkeypatch.setattr(words, 'enabled', lambda: True)
+    monkeypatch.setattr(words, '_load', lambda _: SimpleNamespace(valid=True, capabilities=['docker']))
+    expected = words.refusal('requires: typo')
+    assert expected and words.refusal('cart', conn=conn, task_id=tid) == expected
+
+
+def test_studio_create(board, monkeypatch):
+    conn, _ = board
+    monkeypatch.setattr('hermes_cli.kanban_studio_capability.create_reasons', lambda _: {'studio-state'})
+    tid = card(conn, 'host: studio\nlaunchctl print gui/501')
+    assert 'requires:' not in kb.get_task(conn, tid).body
+    row, = attrs.read_attrs(conn, tid, 'requires')
+    assert row.value == 'studio-state' and row.source == 'reroute' and 'studio_launchd' in row.reason

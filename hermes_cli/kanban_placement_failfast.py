@@ -170,14 +170,21 @@ def reroute_or_park(conn, task_id: str, run_id: int, message: str, *,
             if row is None or row["status"] != "running" or row["current_run_id"] != int(run_id):
                 return None
             if prior_reroutes(conn, task_id) == 0:
-                body = _with_requires_line(row["body"], cap, f"re-routed after {token} on {host or 'a pool host'}")
+                from hermes_cli import kanban_db_attrs as attrs, record_switch
+                reason = f"re-routed after {token} on {host or 'a pool host'}"
+                rows_only = record_switch.mode("placement") == "on"
+                body = row["body"] if rows_only else _with_requires_line(row["body"], cap, reason)
+                if rows_only or record_switch.mode("attrs") != "off":
+                    if cap not in attrs.requirements(conn, task_id).hard:
+                        attrs.set_attr(conn, task_id, "requires", cap, source="reroute", reason=reason)
                 # A reviewer run goes back to the review queue, never to ready (#1963 Prism).
                 back_to = kb._retry_status_for_run(conn, task_id, int(run_id))
                 conn.execute(
                     "UPDATE tasks SET status = ?, body = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL WHERE id = ? AND current_run_id = ?",
                     (back_to, body, task_id, int(run_id)))
-                kb.sync_body(conn, task_id, body)
+                if not rows_only:
+                    kb.sync_body(conn, task_id, body)
                 kb._end_run(conn, task_id, outcome=REROUTE_OUTCOME, status=REROUTE_OUTCOME,
                             summary=message.split("\n", 1)[0])
                 kb._append_event(conn, task_id, REROUTE_EVENT,
@@ -185,9 +192,9 @@ def reroute_or_park(conn, task_id: str, run_id: int, message: str, *,
                                   "to": back_to,
                                   **({"cause": absent_cause(message)} if absent_cause(message) else {})},
                                  run_id=int(run_id))
-                kb.add_comment(conn, task_id, "dispatcher",
-                               f're-routed: {cap}, ran on {host}; I added a "requires: {cap} (...)" line to the body. '
-                               f"Delete that line to undo.")
+                undo = (f"undo with `kanban attr rm {task_id} requires {cap}`." if rows_only else
+                        f'I added a "requires: {cap} (...)" line to the body. Delete that line to undo.')
+                kb.add_comment(conn, task_id, "dispatcher", f"re-routed: {cap}, ran on {host}; {undo}")
                 decided = "rerouted"
         if decided:
             return decided
