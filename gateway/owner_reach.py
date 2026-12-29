@@ -46,7 +46,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -838,17 +838,16 @@ def inbox_reach_enabled() -> bool:
     return is_truthy_value(((read_host_root_config().get("gateway") or {}).get("owner_inbox") or {}).get("reach"))
 
 
-def _intake(runner: Any, ids: dict[str, frozenset[str]]) -> tuple[str, Optional[float]]:
+def _intake(runner: Any, ids: dict[str, frozenset[str]], secondaries: Sequence[dict] = ()) -> tuple[str, Optional[float]]:
     """``(why this gateway may be missing something the owner does or "", seconds since all its input was read)``.
-    Only platforms with an owner id count; without one the seconds are None."""
+    Only platforms with an owner id count; without one the seconds are None. *secondaries* are the platform states of
+    the other profiles it serves; ``watch`` reads them first, because that opens files."""
     primary = runner._primary_profile_name or "default"
     for name in runner._served_profile_homes or {}:
         if name != primary and (name not in runner._profile_configs or runner._profile_configs[name].yaml_unreadable
                                 or name in (runner._unreadable_signatures or {})):
             return f"the config of profile {name} did not load", 0.0
-    states = [runner._primary_platform_states()]
-    states += [runner._secondary_platform_states(name) for name in runner._profile_adapters.keys() | runner._profile_failed_platforms.keys()]
-    for name, state in (item for s in states for item in s.items()):
+    for name, state in (item for s in (runner._primary_platform_states(), *secondaries) for item in s.items()):
         if name in ids and state in ("retrying", "unavailable"):
             return f"{name} is {state}", 0.0
     oldest = None
@@ -891,5 +890,7 @@ async def watch(runner: Any) -> None:
         return
     logger.info("owner reach: on (off switch: %s)", reach.dir / "OFF")
     while runner._running:
-        await reach.tick(*_intake(runner, reach.owner_ids))
+        names = runner._profile_adapters.keys() | runner._profile_failed_platforms.keys()
+        secondaries = await runner._secondary_states_off_loop(names, reach.owner_ids.keys()) if names else ()
+        await reach.tick(*_intake(runner, reach.owner_ids, secondaries))
         await asyncio.sleep(TICK_S)
