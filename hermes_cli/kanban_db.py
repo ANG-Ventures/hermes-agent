@@ -5746,6 +5746,8 @@ def _has_ruling(conn, task_id, n, *, typed):
             return True
         # A missing registry may describe a claim via FALLBACK, but cannot
         # authorize it. Check the stamp still agrees with the author.
+        if registry is None:
+            return False
         actor = registry.by_label.get(author.lower())
         if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
                 and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
