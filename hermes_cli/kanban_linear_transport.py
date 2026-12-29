@@ -1466,7 +1466,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             return
         self.setup()
         state_id = self._states.get(str(st["status"]).capitalize())
-        kept = previous.get("native_kept", {}) if native and previous else {}
+        kept = self._retained(previous, rev.key) if native and previous else {}
         if state_id is None and "status" not in kept:
             raise TransportRefused(f"workflow_state_missing:{st['status']}")
         fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
@@ -1773,7 +1773,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 status = card.get("status")
             if type(kept.get("priority")) is int:
                 initial = kept["priority"]
-                facts["initial_priority"] = str(initial)
+                facts.update({"initial_priority": str(initial)} if "priority" in self._retained(meta, key) else {})
                 if lin != initial and lin == out_priority(card.get("priority")):
                     facts["record_stale"] = True   # the old initial-bucket exception must be retired
         live_title = issue.get("title") if self.large else self._live_title(issue, card, native)

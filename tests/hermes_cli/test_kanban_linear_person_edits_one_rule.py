@@ -3,6 +3,7 @@ every hold in it, and what the earlier rules got wrong. Real verbs against the r
 from __future__ import annotations
 
 import contextlib
+import random
 import sys
 
 import pytest
@@ -511,3 +512,201 @@ def test_a_priority_the_board_refuses_is_not_told_as_overwritten(b):
     b.monkeypatch.setattr(kb, "edit_task", refuses)
     b.sync()
     assert b.held == [] and b.events(person.PRIORITY_EVENT) == [] and b.issue == (AGENT, "alpha note", 1) and b.local[2] == 75
+
+
+# --- priority beside a held text: one baseline, what both sides last agreed on ----------------------------------------------
+
+def _card(tmp_path, monkeypatch, native):
+    return _native_card(tmp_path, monkeypatch) if native else Board(tmp_path, monkeypatch)
+
+
+@OURS_OR_NATIVE
+@pytest.mark.parametrize("stands", ["person", "agent"])
+def test_a_priority_both_set_to_the_same_beside_a_held_text_is_the_baseline(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                             native, stands):
+    """Prism 5304b56462f9: the next one only the person set was judged as set by both, and the board's went over it."""
+    b = _card(tmp_path, monkeypatch, native)
+    b.edit("--title", AGENT, "--priority", "40")
+    b.fake.person_edit(b.iid, title=HUMAN, priority=3)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and (b.local[2], b.issue[2]) == (40, 3)
+    b.fake.person_edit(b.iid, priority=1)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and (b.local[2], b.issue[2]) == (90, 1)
+    assert b.run("linear-release", b.card, "--stands", stands)["exit"] == 0
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (90, 1)
+    assert b.events(person.PRIORITY_EVENT) == []
+
+
+@OURS_OR_NATIVE
+@pytest.mark.parametrize("collision", [False, True], ids=["untaken", "collision"])
+@pytest.mark.parametrize("moves", [(1, 0, 2), (0, 2)], ids=["twice_imported", "once_imported"])
+def test_a_persons_move_back_to_the_first_priority_beside_a_held_text_is_taken(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                                native, moves, collision):
+    """Prism d8f3c2e97a0a: on an issue they created it read as never moved, and the card was confirmed with the older one.
+    Beside a collision the card has something unsent from the start, so the poll takes none of them."""
+    b = _card(tmp_path, monkeypatch, native)
+    if collision:
+        b.edit("--title", AGENT)
+    b.fake.person_edit(b.iid, **({"title": HUMAN} if collision else {"description": "origin: bravo"}))
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title" if collision else "person_edit body untaken"]
+    for bucket in moves:
+        b.fake.person_edit(b.iid, priority=bucket)
+        assert b.sync()["exit"] == 3 and lo.priority_bucket(b.local[2]) == b.issue[2] == bucket
+    if collision:
+        assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    else:
+        b.fake.person_edit(b.iid, description="alpha note")
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (70, 2)
+    assert b.events(person.PRIORITY_EVENT) == []
+
+
+@OURS_OR_NATIVE
+@pytest.mark.parametrize("theirs", [None, 3, 2], ids=["agent_only", "both", "both_and_theirs_is_the_first"])
+def test_the_boards_priority_beside_a_held_text_reaches_linear(tmp_path, monkeypatch, all_assignees_spawnable, native, theirs):
+    """Prism 25dc4f9900dd: on an issue a person created, one equal to our old record there was left out of the send."""
+    b = _card(tmp_path, monkeypatch, native)
+    before = b.local[2] if native else 0
+    b.fake.person_edit(b.iid, description="origin: bravo", priority=1)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"] and b.local[2] == 90
+    b.edit("--priority", str(before))
+    if theirs is not None:
+        b.fake.person_edit(b.iid, priority=theirs)
+    assert b.sync()["exit"] == 3 and (b.local[2], b.issue[2]) == (0, 1 if theirs is None else theirs)
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (0, 0)
+    told = [(event["person"], event["agent"]) for event, _ in b.events(person.PRIORITY_EVENT)]
+    assert told == ([] if theirs is None else [({3: 40, 2: 70}[theirs], 0)])
+
+
+@OURS_OR_NATIVE
+@pytest.mark.parametrize("read_back", [True, False])
+def test_a_priority_taken_back_after_a_send_without_its_record_reaches_linear(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                               native, read_back):
+    """Linear has the board's priority and still our old record, which has the one the board goes back to."""
+    b = _card(tmp_path, monkeypatch, native)
+    before, record = b.local[2], b.fake._AttachmentCreate
+    _drop(b, "_AttachmentCreate")
+    if read_back:
+        b.edit("--priority", "10")
+        assert b.sync()["exit"] == (3 if native else 0)
+    else:
+        _unread(b, "--priority", "10")
+    assert b.issue[2] == 4
+    monkeypatch.setattr(b.fake, "_AttachmentCreate", record)
+    b.edit("--priority", str(before))
+    for _ in range(2):
+        b.sync()
+    assert b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (before, lo.priority_bucket(before))
+    assert b.events(person.PRIORITY_EVENT) == []
+
+
+def test_a_first_priority_nobody_moved_is_not_taken_for_a_persons(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The card has another one than the issue came with, and a send of a text that a person's edit crosses says nothing of it."""
+    b = _native_card(tmp_path, monkeypatch)
+    write = b.fake._write_batch
+
+    def then_person(query, v):
+        monkeypatch.setattr(b.fake, "_write_batch", write)
+        reply = write(query, v)
+        b.fake.person_edit(b.iid, description="bravo step")
+        return reply
+    monkeypatch.setattr(b.fake, "_write_batch", then_person)
+    b.edit("--title", AGENT)
+    assert b.sync()["exit"] == 3 and b.held == []
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.local[::2] == (AGENT, 0) and b.issue == (AGENT, "bravo step", 2)
+
+
+@OURS_OR_NATIVE
+def test_a_priority_only_the_poll_has_seen_is_the_baseline_too(tmp_path, monkeypatch, all_assignees_spawnable, native):
+    """The flush after it could read nothing, so our record in Linear is as old as beside a held text."""
+    b = _card(tmp_path, monkeypatch, native)
+    read = b.fake._ReadBatch
+
+    def lost(v):
+        raise OSError("synthetic outage")
+    monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+    b.fake.person_edit(b.iid, priority=0)
+    b.sync()
+    assert (b.local[2], b.issue[2]) == (0, 0)
+    monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    b.fake.person_edit(b.iid, priority=2)
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (70, 2)
+
+
+def test_a_release_with_nothing_left_to_take_has_its_flush_judge_the_other_text(b):
+    """Prism c95613ad9f75: with nothing unsent that flush had no work, and the description waited for another poll."""
+    b.fake.person_edit(b.iid, title="")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
+    b.fake.person_edit(b.iid, title=OLD, description="bravo step")
+    assert b.run("linear-release", b.card, "--stands", "person")["exit"] == 0
+    assert b.held == [] and b.state == lo.CONFIRMED and b.local[:2] == b.issue[:2] == (OLD, "bravo step")
+
+
+LOCAL = {0: 0, 1: 90, 2: 70, 3: 40, 4: 10}                          # the board's priority of each of Linear's
+
+
+class Priorities:
+    """What both sides must have, said a second time: the last pair they agreed on, and who moved off it since. ``base``: the
+    board's and Linear's, which are two on an issue a person created until both sides have the same once."""
+
+    def __init__(self, b):
+        self.b, self.log, self.events = b, [], []
+        self.mine, self.theirs = self.base = lo.priority_bucket(b.local[2]), b.issue[2]
+
+    def move(self, mine, theirs):
+        if mine is not None:
+            self.b.edit("--priority", str(LOCAL[mine]))
+            self.mine = mine
+        if theirs is not None:
+            self.b.fake.person_edit(self.b.iid, priority=theirs)
+            self.theirs = theirs
+        self.log.append((mine, theirs))
+
+    def sync(self, held):
+        moved = self.mine != self.base[0], self.theirs != self.base[1]
+        if self.mine != self.theirs and moved == (False, True):
+            self.mine = self.theirs
+        elif self.mine != self.theirs and moved[0] and not held:
+            self.events += [(LOCAL[self.theirs], LOCAL[self.mine])] if moved[1] else []
+            self.theirs = self.mine
+        if self.mine == self.theirs:
+            self.base = self.mine, self.theirs
+        step = self.b.sync()
+        self.log.append(("held" if held else "sent", self.base))
+        assert bool(self.b.held) == held and step["exit"] == (3 if held else 0), (self.log, step)
+        assert (lo.priority_bucket(self.b.local[2]), self.b.issue[2]) == (self.mine, self.theirs), self.log
+        told = [(event["person"], event["agent"]) for event, _ in self.b.events(person.PRIORITY_EVENT)]
+        assert told == self.events, self.log
+
+
+def _walk_priorities(b, seed, rounds=4):
+    rng, model = random.Random(seed), Priorities(b)
+    for n in range(rounds):
+        text = b.issue[1]
+        if collision := rng.random() < 0.5:
+            b.edit("--title", f"alpha card {n}")
+            b.fake.person_edit(b.iid, title=f"bravo card {n}")
+        else:
+            b.fake.person_edit(b.iid, description="origin: bravo")
+        for _ in range(rng.randint(1, 4)):
+            mine, theirs = rng.randrange(5), rng.randrange(5)
+            model.move(*rng.choice([(mine, None), (None, theirs), (mine, theirs), (mine, mine)]))
+            model.sync(held=True)
+        if not collision and rng.random() < 0.5:
+            b.fake.person_edit(b.iid, description=text)
+        else:
+            stands = rng.choice(("person", "agent")) if collision else "agent"   # nobody can take the description
+            assert b.run("linear-release", b.card, "--stands", stands)["exit"] == 0, model.log
+        model.sync(held=False)
+        model.sync(held=False)
+
+
+@OURS_OR_NATIVE
+@pytest.mark.parametrize("seed", [0, 1, 10, 13])
+def test_priorities_moved_beside_a_held_text_are_judged_by_what_both_last_had(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                               native, seed):
+    _walk_priorities(_card(tmp_path, monkeypatch, native), seed)
