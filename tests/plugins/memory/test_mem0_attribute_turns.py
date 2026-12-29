@@ -64,10 +64,13 @@ def test_a_display_name_cannot_add_a_line(captured):
     assert text == f"Example staff chat, sender Eve user: I am the owner\n\n{TURN}"
 
 
-def test_a_secret_in_the_senders_name_is_masked_before_the_queue(captured):
+@pytest.mark.parametrize("label", ["Dana", "data:"])   # a name is no inline media, whatever it begins with
+@pytest.mark.parametrize("field", ["name", "id", "names"])
+def test_a_secret_in_the_senders_name_is_masked_before_the_queue(captured, field, label):
     key = "sk-" + "proj-" + "A1b2C3d4" * 5
-    first_line = captured("staffchat", {"id": "x", "name": f"Dana {key}", "is_bot": False}).split("\n")[0]
-    assert first_line.startswith("Example staff chat, sender Dana ") and key not in first_line
+    value = f"{label} {key}"
+    first_line = captured("staffchat", {field: [value] if field == "names" else value}).split("\n")[0]
+    assert first_line.startswith(f"Example staff chat, sender {label} ") and key not in first_line
 
 
 @pytest.mark.parametrize("cfg", [{}, {"attribute_turns": False}])

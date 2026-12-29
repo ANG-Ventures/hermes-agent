@@ -1,20 +1,24 @@
 """``inbound_record.turn_author``: whose words the turn this context runs holds. Names and ids are invented."""
 
+import json
 from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
+from agent.turn_author import parse_turn_author
 from gateway.config import Platform
 from gateway.inbound_record import turn_author
 from gateway.platforms.event import MessageEvent
 from gateway.queue_mgmt import merge_user_events
 from gateway.run_turn_runner import TurnRunner
 from gateway.session import SessionSource
-from gateway.session_api_turn import api_execution
+from gateway.session_api_turn import api_execution, prepare_api_execution
 from gateway.session_context import scoped_turn_actor
 from gateway.session_ingress import admission_author
 from gateway.turn_context import TurnContext
+from plugins.memory.mem0.attribution import header
 
 DANA = {"id": "U1", "name": "Dana Example", "is_bot": False}
 
@@ -50,14 +54,25 @@ def test_a_notice_is_not_authored():
     assert _handed_to_agent(_event(internal=True))[1] is False
 
 
+def _prepared(api_turn):
+    """What the real API preparation binds for an admission with this ``api_turn_v1`` (None: a queued notice)."""
+    ref = SimpleNamespace(session_id="s")
+    payload = {"text": "hello", **({"api_turn_v1": api_turn} if api_turn else {})}
+    authority = SimpleNamespace(sessions={"s": None})
+    with (patch("gateway.session_api_turn.check_api_turn", return_value=None),
+          patch("gateway.session_api_turn.api_settings", return_value={})):
+        return prepare_api_execution(authority, ref, payload)
+
+
+@pytest.mark.parametrize("history", [[], None])   # None: the request runs on the session's stored history
 @pytest.mark.parametrize("author", [DANA, None])
-def test_an_api_request_is_authored_although_internal(author):
-    api = {"history": [], "turn_author": author, "content": "hello"}
+def test_an_api_request_is_authored_although_internal(author, history):
+    api = _prepared({"history": history, "settings": {}, "turn_author": author})
     assert _handed_to_agent(_event(internal=True), api=api) == (author, True)
 
 
 def test_a_notice_queued_on_an_api_session_is_not_authored():
-    api = {"history": None, "turn_author": None, "content": "hello"}
+    api = _prepared(None)
     assert _handed_to_agent(_event(internal=True), api=api) == (None, False)
 
 
@@ -75,9 +90,24 @@ def test_an_observed_group_keeps_the_sender_the_event_knows():
 
 def test_a_merged_queue_release_names_every_sender_and_no_single_id():
     merged = merge_user_events([_event(), _event("U2", "Lee"), _event()])
-    assert _handed_to_agent(merged)[0] == {"id": None, "name": "Dana Example and Lee", "is_bot": False}
+    assert _handed_to_agent(merged)[0] == {
+        "id": None, "name": "Dana Example and Lee", "names": ["Dana Example", "Lee"], "is_bot": False}
     assert _handed_to_agent(merge_user_events([_event(), _event()]))[0] == DANA
 
 
 def test_no_bound_event_reads_the_source():
     assert turn_author(None, _event().source) == (DANA, False)
+
+
+def test_a_large_merged_group_keeps_every_name_past_the_field_cap():
+    names = [f"Example Person Number {n:02d} Of Staff" for n in range(7)]
+    author, _ = _handed_to_agent(merge_user_events([_event(f"U{n}", name) for n, name in enumerate(names)]))
+    line = header("telegram", parse_turn_author(author))   # build_turn_context parses what the runner hands over
+    assert line == f"Telegram, sender {' and '.join(names)}"
+
+
+def test_a_batch_replayed_after_a_restart_still_names_everyone_when_it_merges_again():
+    replayed = merge_user_events([_event(), _event("U2", "Lee")])
+    replayed._senders = json.loads(json.dumps(replayed._senders))
+    merged = merge_user_events([replayed, _event("U3", "Kim")])
+    assert _handed_to_agent(merged)[0]["names"] == ["Dana Example", "Lee", "Kim"]

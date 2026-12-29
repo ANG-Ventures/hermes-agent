@@ -1096,6 +1096,8 @@ class AIAgent(
         response_text = _summarize_user_message_for_log(final_response, sep="\n")
         if not (user_text and response_text):
             return
+        # Stashed by build_turn_context() for this turn, None on a human turn.
+        turn_author = getattr(self, "_turn_author", None)
         # t_0171c33b: card numbers never reach a memory provider, its capture queue or the prefetch search.
         try:
             from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep
@@ -1103,13 +1105,11 @@ class AIAgent(
                 user_text, response_text = mask_card_numbers(user_text), mask_card_numbers(response_text)
                 # Providers get a masked copy of the transcript; the stored rows stay as they are. The texts and the
                 # rows are masked alike, so a provider that finds the turn by matching the reply still finds it.
-                messages = mask_card_numbers_deep(messages)
+                messages, turn_author = mask_card_numbers_deep(messages), mask_card_numbers_deep(turn_author)
         except Exception:
             return
         try:
             sync_kwargs = {"session_id": self.session_id or "", **({"messages": messages} if messages is not None else {})}
-            # Stashed by build_turn_context() for this turn, None on a human turn.
-            turn_author = getattr(self, "_turn_author", None)
             if turn_author is not None:
                 sync_kwargs["turn_author"] = turn_author
             # When this turn's user message arrived (its own timestamp, staged by build_turn_context()).

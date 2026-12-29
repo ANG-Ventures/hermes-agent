@@ -95,6 +95,16 @@ class TestSyncExternalMemoryForTurn:
         )
         assert "turn_is_machinery" not in agent._memory_manager.sync_all.call_args.kwargs
 
+    def test_a_card_number_in_the_authors_name_is_masked(self):
+        from tests.agent.test_redact_cards_memory import VISA
+        agent = _bare_agent()
+        agent._turn_author = {"id": VISA, "name": f"Dana {VISA}", "is_bot": False}
+        agent._sync_external_memory_for_turn(
+            original_user_message="I ordered gloves", final_response="Good.", interrupted=False,
+        )
+        sent = agent._memory_manager.sync_all.call_args.kwargs["turn_author"]
+        assert VISA not in str(sent) and sent["name"].startswith("Dana ")
+
     def test_no_turn_user_at_sends_no_kwarg(self):
         agent = _bare_agent()
         agent._sync_external_memory_for_turn(

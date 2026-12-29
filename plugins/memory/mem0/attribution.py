@@ -35,7 +35,8 @@ def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = Fal
     session has several senders. An unknown one is said to be unknown."""
     author = author or {}
     # A display name is the sender's own text: on one line it cannot pass for a turn line.
-    name, sender_id = (" ".join(str(author.get(k) or "").split()) for k in ("name", "id"))
+    name, sender_id = (" ".join(str(v or "").split())
+                       for v in (" and ".join(author.get("names") or ()) or author.get("name"), author.get("id")))
     if machinery:
         who = "automatic notice, not a person's words"
     elif author.get("is_bot"):

@@ -114,6 +114,16 @@ def _scrub(text: str, *, urls: bool = True) -> str:
     return redact_for_egress(text, urls=urls, keep_phone_numbers=True)
 
 
+def _scrub_data_labels(value: Any) -> Any:
+    """A turn author's name or id that begins with ``data:`` is a label, not the inline media
+    ``_redact_for_provider`` lets through, so it is scrubbed here."""
+    if isinstance(value, dict):
+        return {k: _scrub_data_labels(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub_data_labels(v) for v in value]
+    return _scrub(value) if isinstance(value, str) and value.startswith("data:") else value
+
+
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_\-./+]{16,}")
 # Searching the outgoing tokens for each transcript token costs more the longer they are. On a 3.9M-character
 # transcript with 52k distinct tokens it took 390 ms at 31k characters and 600 ms at 48k; scrubbing it all took 648 ms.
@@ -626,6 +636,7 @@ class MemoryManager:
         clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn") or self._group_chat_kept_out():
             return
+        turn_author = _scrub_data_labels(turn_author)
         redacted_messages = None  # never the raw transcript
         if messages is not None and any(self._may_take_messages(p) for p in providers):
             clean_user_content, assistant_content, turn_author, redacted_messages = _redact_for_provider(
