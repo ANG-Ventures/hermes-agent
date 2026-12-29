@@ -179,6 +179,30 @@ def test_review_replay_without_connection_never_guesses(subject):
     assert dispatch._review_studio_capability(view, None, caps, {})["capability"] == allow.REVIEW_CAP
 
 
+def test_placement_board_access():
+    import json
+    from scripts import check_kanban_board_access as lint
+
+    _, core, sites = lint.load_exceptions(json.loads((lint.ROOT / lint.EXCEPTIONS_REL).read_text()))
+    paths = ["hermes_cli/kanban.py", "hermes_cli/kanban_studio_browser_pin.py", "gateway/kanban_gate_tick.py"]
+    findings = lint.Scanner(lint.ROOT, paths, core).scan()
+    assert not lint.grade(findings, sites)
+
+
+def test_edit_rows_keep_source(subject):
+    from hermes_cli.kanban_records import placement_attrs_for_edit
+
+    conn, row, _ = subject
+    tid = row["id"]
+    attrs.remove_attr(conn, tid, "requires")
+    attrs.set_attr(conn, tid, "requires", "browser-session", source="body")
+    before = conn.total_changes
+    rows = placement_attrs_for_edit(conn, tid)
+    assert conn.total_changes == before
+    assert {(r.name, r.value, r.source) for r in rows} == {
+        ("host", "ci-a", "operator"), ("requires", "browser-session", "body")}
+
+
 def test_edit_checks_operator_pin_before_body_write(subject, monkeypatch, capsys):
     from hermes_cli import kanban as cli
     from tests.hermes_cli.test_kanban_studio_browser_pin import _parse

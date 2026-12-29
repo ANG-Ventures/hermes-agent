@@ -111,12 +111,11 @@ def verdict(body: Optional[str], *, requirements=None) -> Optional[str]:
     return None
 
 
-def edit_refusal(conn, task_id, body, old_body):
+def edit_refusal(rows, body, old_body):
     """An edit replaces body-owned rows but retains operator requirements."""
-    from hermes_cli import kanban_db_attrs as attrs, record_switch
+    from hermes_cli import kanban_db_attrs as attrs
     old = proposed = None
-    if record_switch.mode("placement") == "on":
-        rows = attrs.read_attrs(conn, task_id, "requires", "host", "reach")
+    if rows is not None:
         old = attrs.from_attrs(rows)
         retained = [r for r in rows if r.source != "body"]
         owned = {(r.name, r.value) for r in retained}

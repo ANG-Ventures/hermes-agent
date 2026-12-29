@@ -350,6 +350,14 @@ def _layout() -> list:
     return [(slug, path) for slug, path in boards if slug == kb.DEFAULT_BOARD or path.exists()]
 
 
+def placement_attrs_for_edit(conn: sqlite3.Connection, task_id: str):
+    """Keep row ownership for edit preflight. None means legacy body mode, not empty rows."""
+    if record_switch.mode("placement") != "on":
+        return None
+    from hermes_cli.kanban_db_attrs import read_attrs
+    return read_attrs(conn, task_id, "requires", "host", "reach")
+
+
 def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
     """What a dispatcher turn is decided on: the card's row, its newest comment that is not the dispatcher's own (the turn
     itself may have written one) and the board's newest run. None for a card that is gone."""

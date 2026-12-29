@@ -4123,7 +4123,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
     if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as on create
         return _err("kanban edit: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
-    from hermes_cli.kanban_records import RecordsUnreadable
+    from hermes_cli.kanban_records import RecordsUnreadable, placement_attrs_for_edit
     studio_pin = None
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
@@ -4146,7 +4146,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
             old = kb.SqliteRecordStore(conn).get_task(args.task_id)
             if old is not None:
                 try:
-                    studio_pin = _ksbp.edit_refusal(conn, args.task_id, body, old.body)
+                    rows = placement_attrs_for_edit(conn, args.task_id)
+                    studio_pin = _ksbp.edit_refusal(rows, body, old.body)
                 except RecordsUnreadable:
                     return _err("kanban edit: attrs_unreadable", 2)
             if studio_pin and not studio_pin_ok:
