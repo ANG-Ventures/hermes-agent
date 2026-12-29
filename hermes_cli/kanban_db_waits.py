@@ -259,14 +259,6 @@ def card_turn(conn: sqlite3.Connection, task_id: str) -> Optional[Wait]:
     return next(iter(open_waits(conn, task_id, scope='review')), None)
 
 
-def _review_claim(conn, task_id):
-    # A reviewer temporarily owns a running card. Only its current claim counts.
-    return conn.execute(
-        "SELECT 1 FROM tasks t JOIN task_events e ON e.task_id=t.id AND e.run_id=t.current_run_id "
-        "WHERE t.id=? AND e.kind='claimed' AND CASE WHEN json_valid(e.payload) "
-        "THEN json_extract(e.payload,'$.source_status')='review' END LIMIT 1", (task_id,)).fetchone()
-
-
 def _review_prs(conn, args):
     # Only open PRs are indexed by card. Read merged history once per repair pass.
     first = {}
@@ -318,15 +310,21 @@ def _review_spec(conn, task_id, reviewer, prs):
 
 
 def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None, prs=None):
+    from hermes_cli import kanban_db as kb
+
     current = open_waits(conn, task_id, scope='review')
-    if status != 'review' and not (status == 'running' and _review_claim(conn, task_id)):
+    if status != 'review' and not (status == 'running' and kb._retry_status_for_run(conn, task_id) == 'review'):
+        # An operator can declare a verdict before review. Absence of a review
+        # episode is not an exit; only release the projection on ordinary repair.
+        if status is not None:
+            current = [w for w in current if w.source != 'declared']
         if not current:
             return False
         if apply:
-            close_waits(conn, task_id, scope='review', state='released')
+            close_waits(conn, task_id, ids=[w.id for w in current], state='released')
         return True
     if reviewer is None:
-        reviewer = conn.execute('SELECT assignee FROM tasks WHERE id=?', (task_id,)).fetchone()[0]
+        reviewer = kb.get_task(conn, task_id).assignee
     if prs is None:
         prs = _review_prs(conn, (json.dumps([task_id]),))
     spec = _review_spec(conn, task_id, reviewer, prs)
@@ -341,13 +339,20 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
     return True
 
 
-def _repair_reviews(conn, args, apply):
-    cards = conn.execute(
-        "SELECT id,status FROM tasks WHERE (status IN ('review','running') OR id IN "
-        "(SELECT task_id FROM task_waits WHERE scope='review' AND state='open')) "
-        "AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args).fetchall()
-    prs = _review_prs(conn, (json.dumps([tid for tid, _ in cards]),)) if cards else {}
-    return [tid for tid, status in cards if _review(conn, tid, status, apply=apply, prs=prs)]
+def _repair_reviews(conn, candidates, apply):
+    from hermes_cli import kanban_db as kb
+
+    if candidates is None:
+        cards = {task.id: task for status in ('review', 'running') for task in kb.list_tasks(conn, status=status)}
+        candidates = {w.task_id for w in find_open(conn, scope='review') if w.source != 'declared'} - cards.keys()
+    else:
+        cards = {}
+    for tid in candidates:
+        if task := kb.get_task(conn, tid):
+            cards[tid] = task
+    prs = _review_prs(conn, (json.dumps(list(cards)),)) if cards else {}
+    return [tid for tid, task in sorted(cards.items())
+            if _review(conn, tid, task.status, apply=apply, reviewer=task.assignee, prs=prs)]
 
 
 def _project(conn, fn, *args):
@@ -523,7 +528,7 @@ def reconcile(conn, candidates=None, *, apply=True):
         "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled')"
         " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
         if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
-    return list(dict.fromkeys(parked + _repair_reviews(conn, args, apply)))
+    return list(dict.fromkeys(parked + _repair_reviews(conn, candidates, apply)))
 
 
 def pending_repairs(conn):

@@ -156,6 +156,18 @@ def test_blocking_comment_cannot_approve_its_own_target(c, monkeypatch):
     turn(c, tid, "verdict", "human:one")
 
 
+def test_review_reconcile_preserves_declared_verdict(c):
+    tid = kb.create_task(c, title="turn")
+    waits.open_wait(c, tid, scope="review", kind="verdict", target="o/r#1", on_actor="apollo")
+    before = waits.card_turn(c, tid)
+    assert before
+    waits.reconcile(c, [tid])
+    assert waits.card_turn(c, tid) == before
+    kb.add_comment(c, tid, "worker", "unrelated")
+    assert not waits.pending_repairs(c)
+    assert waits.card_turn(c, tid) == before
+
+
 def test_backfill_during_review_claim(c, home):
     rec.switch(home, waits="off")
     tid = review(c)
