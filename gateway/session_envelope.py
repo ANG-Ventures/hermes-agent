@@ -381,6 +381,8 @@ def restore_native(payload, runner=None):
         from gateway.session_automation import automation_display_metadata, automation_notification_metadata
         event.metadata.update(automation_notification_metadata(envelope['automation']))
         event.metadata.update(automation_display_metadata(envelope['automation']))
+        if envelope['automation'].get('turn_author') is not None:
+            event.metadata['turn_author'] = deepcopy(envelope['automation']['turn_author'])
         from gateway.session_automation import restore_origin
         restore_origin(event, envelope['automation'])
     event._restored_native_input = not event.internal and not event.inherit_channel_pin

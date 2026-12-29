@@ -116,6 +116,19 @@ can still write with another client. The store logs every search under the profi
 Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
 fact has one. Ranking does not change.
 
+### Whose words a captured turn holds
+
+| key | default | |
+|---|---|---|
+| `attribute_turns` | `false` | `true`: the text of each captured turn starts with a line that names the surface and the sender of that turn, then the `user:` and `assistant:` lines follow as before |
+
+The surface is the platform's label. The sender is the display name the platform gives, else the id; a turn
+merged from several people's messages names them all. Examples:
+`Telegram, sender Dana`, `Slack, sender U0123`, `Slack, bot Relay`, `Local session at the machine, the owner`,
+`Telegram, sender not known`. A turn the gateway started itself (a finished process, a scheduled wake) reads
+`Telegram, automatic notice, not a person's words`. Read when a provider is built (a new session). Turns stored before keep
+their text, and `memory_conclude` saves get no such line.
+
 **What a background review may save.** Three `mem0.json` keys, read when a provider is built. All leave today's behaviour
 when absent, and none touches a foreground save or a replayed fact.
 

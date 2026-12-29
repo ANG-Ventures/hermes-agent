@@ -40,7 +40,7 @@ from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
 from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import conclude_gate, config_schema, confirmation
+from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall
 from .turn_search import _TurnSearch
@@ -867,6 +867,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_overfetch = _TEMPORAL_DEFAULT_OVERFETCH
         self._capture = "auto"
         self._capture_provenance = False
+        self._attribute_lane = None
         self._session_id = ""
         self._prefetch_result = ""
         self._prefetch_docs = ""
@@ -1437,20 +1438,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
 
 
-    @staticmethod
-    def _resolve_orig_lane(kwargs: Dict[str, Any]) -> str:
-        """Best-effort lane/source label for pin-window provenance.
-
-        Gateway sessions pass platform (discord/telegram/etc.). CLI/cron/subagent
-        paths may not have a raw sender id, so lane is required for reversible
-        provenance of pin-on writes where orig_sender_id is absent.
-        """
-        for key in ("platform", "source", "agent_context"):
-            value = str(kwargs.get(key) or "").strip()
-            if value:
-                return value
-        return "unknown"
-
     def initialize(self, session_id: str, **kwargs) -> None:
         # Pin the file the key is loaded from, under the caller-bound profile scope of THIS
         # initialize(): a 401 re-read must come from the same profile's mem0.json, never from
@@ -1502,7 +1489,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 raise RuntimeError("mem0 pin_user_id=true but no canonical user_id is configured")
             self._user_id = configured_user_id
             self._orig_sender_id = raw_gateway_user_id
-            self._orig_lane = self._resolve_orig_lane(kwargs)
+            self._orig_lane = attribution.lane_of(kwargs)
         else:
             # Existing behavior: gateway-provided user_id wins; config/env is only
             # a fallback for CLI/single-user sessions.
@@ -1628,6 +1615,9 @@ class Mem0MemoryProvider(MemoryProvider):
         # source_session_id on memory_conclude writes. Metadata only (the server refuses
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
+        # attribute_turns (default OFF): a captured turn's text starts with its surface and sender.
+        self._attribute_lane = (attribution.lane_of(kwargs)
+                                if self._truthy(self._config.get("attribute_turns", False)) else None)
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -2755,7 +2745,8 @@ class Mem0MemoryProvider(MemoryProvider):
         return metadata
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
-                  turn_user_at: Optional[float] = None) -> None:
+                  turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
+                  turn_is_machinery: bool = False) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2797,17 +2788,20 @@ class Mem0MemoryProvider(MemoryProvider):
             except Exception as e:  # provenance never costs a capture: enqueue exactly as without it
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
+            attributed = {}
+            if self._attribute_lane:
+                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",
-                                  turn_ordinal=self._capture_turn_ordinal)
+                                  turn_ordinal=self._capture_turn_ordinal, **attributed)
             else:
                 if session_id:
                     self._session_id = session_id
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",
                                   turn_ordinal=self._capture_turn_ordinal,
-                                  provenance=provenance)
+                                  provenance=provenance, **attributed)
         except Exception as e:
             logger.warning("mem0 sync_turn enqueue failed (turn not captured): %s", e)
 
