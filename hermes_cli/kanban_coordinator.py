@@ -215,34 +215,41 @@ def guest_home(root: Optional[Path] = None) -> str:
     return f"the board's home is {socket.gethostname()}, not {pointer.origin}"
 
 
+def _registry_id(name: str, aliases: dict) -> str:
+    """The fleet registry's id for a host name, or "": the name as the registry has it. A name with a domain is
+    also known by its first label (``Mac-Studio.lan`` for a registered ``mac-studio``), unless the registry learned
+    that label from another full name: ``node.stage.example`` is not the registered ``node.prod.example``."""
+    full = str(name).strip().lower()
+    short = full.split(".", 1)[0]
+    if full in aliases or full == short:
+        return aliases.get(full, "")
+    if any(alias != short and alias.split(".", 1)[0] == short for alias in aliases):
+        return ""
+    return aliases.get(short, "")
+
+
 def same_host(one: str, other: str, root: Optional[Path] = None) -> bool:
-    """Whether two host names are one computer. A computer's name changes with the network it is on
-    (``Mac-Studio.local``, ``Mac-Studio.lan``) and the fleet's host registry (``kanban_worker_pool.pin_aliases``:
-    pool ids, ssh aliases, host labels, declared aliases) may know it by an alias, so one spelling is never compared
-    with another as text. Two names the registry has an id for are compared by that id alone. Otherwise the name
-    without its domain decides, unless two registered hosts share it: ``node.prod.example`` and
-    ``node.stage.example`` are two computers, and ``node.lan`` is not known to be either."""
+    """Whether two host names are one computer. A name the fleet's host registry does not know
+    (``kanban_worker_pool.pin_aliases``: pool ids, ssh aliases, host labels, declared aliases) is the same host as
+    its exact self and nothing else: two computers may share a short name (``node.prod.example``,
+    ``node.stage.example``), and a card that names the first home's files must not start on the other. Two names the
+    registry knows are compared by its id. So a computer whose name changes with its network (``Mac-Studio.local``,
+    ``Mac-Studio.lan``) is known again only through the registry; unregistered it is a guest, and its cards wait."""
     from hermes_cli import kanban_worker_pool as kwp
     aliases = kwp.pin_aliases((root if root is not None else _home()) / "fleet")
     names = [str(name).strip().lower() for name in (one, other)]
-    shorts = [name.split(".", 1)[0] for name in names]
-    ids = [aliases.get(name) or aliases.get(short) for name, short in zip(names, shorts)]
-    if all(ids):
-        return ids[0] == ids[1]
     if names[0] == names[1]:
         return bool(names[0])
-    sharing = {canon for alias, canon in aliases.items() if alias.split(".", 1)[0] == shorts[0]}
-    return bool(shorts[0]) and shorts[0] == shorts[1] and len(sharing) < 2
+    ids = [_registry_id(name, aliases) for name in names]
+    return all(ids) and ids[0] == ids[1]
 
 
 def own_pool_host(root: Optional[Path] = None) -> str:
-    """The id of the pool host that is this computer, or "": this host name, with or without its domain, as the
-    fleet's host registry knows it (:func:`same_host`). On a home the board moved to that entry is no destination
-    for a loop, and no worker the move can count on: a loop placed on it runs here."""
+    """The id of the pool host that is this computer, or "": this host name as the fleet's host registry knows it
+    (:func:`same_host`). On a home the board moved to that entry is no destination for a loop, and no worker the
+    move can count on: a loop placed on it runs here."""
     from hermes_cli import kanban_worker_pool as kwp
-    aliases = kwp.pin_aliases((root if root is not None else _home()) / "fleet")
-    full = socket.gethostname().strip().lower()
-    canon = aliases.get(full) or aliases.get(full.split(".", 1)[0], "")
+    canon = _registry_id(socket.gethostname(), kwp.pin_aliases((root if root is not None else _home()) / "fleet"))
     return "" if canon == kwp.PIN_STUDIO else canon
 
 

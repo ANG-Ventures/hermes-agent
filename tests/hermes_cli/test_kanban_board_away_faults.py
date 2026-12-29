@@ -55,25 +55,25 @@ def test_a_card_that_cannot_be_read_takes_no_claim_and_its_batch_is_delivered_wh
         broken.setattr(kb, "get_task", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad row")))
         for _ in range(kwn.MAX_CLAIMS + 1):
             got = kwn.home_claim([item])
-            assert got["rows"] == [] and "bad row" in got["left_out"]["default"]
+            assert got["rows"] == [] and "bad row" in got["left_out"][f"default: card {task}"]
     assert _open_claim("default", task) == dead                 # no try was counted: the claim is as it was
     again = kwn.home_claim([item])
     assert [(row["i"], row["task"]["id"], [ev["kind"] for ev in row["events"]]) for row in again["rows"]] == [
         (0, task, ["review_requested"])] and again["left_out"] == {}
 
 
-def test_a_value_that_cannot_be_sent_costs_its_board_only(hosts, monkeypatch):
+def test_a_value_that_cannot_be_sent_costs_its_subscription_only(hosts, monkeypatch):
     """Prism 465c0cb6f61f. A BLOB in one row made the whole answer fail to encode: every board's part was lost."""
     from gateway import kanban_watchers_notifier as kwn
     _board_on_b_stale_copy_on_a(hosts)
     healthy = _review_handoff_on_b(hosts)
-    _handoff_on_board("garbled")
+    garbled = _handoff_on_board("garbled")
     with kbc.connect_closing(board="garbled") as conn:
         conn.execute("UPDATE kanban_notify_subs SET user_id = X'FF'")
     monkeypatch.setattr(kwn, "_board_slugs_once", lambda _kb: iter(["garbled", "default"]))
     listed = json.loads(json.dumps(kwn.home_pending(["default"], True)))        # what serve-reader prints
     assert [(item["board"], item["sub"]["task_id"]) for item in listed["items"]] == [("default", healthy)]
-    assert list(listed["left_out"]) == ["garbled"]
+    assert list(listed["left_out"]) == [f"garbled: card {garbled}"]
 
 
 def test_a_first_open_keeps_to_the_short_wait_too(hosts, monkeypatch):
@@ -170,7 +170,7 @@ def test_a_board_the_home_leaves_out_is_reported_paged_and_named_when_it_is_back
         chat = _one_gateway_tick(monkeypatch, chat.runner)
         assert len(said(logging.ERROR)) == 1 and "out of 2 answers in a row" in said(logging.ERROR)[0]
         wait_until(lambda: pages, what="the page for the board left out")
-        assert [(page[0], page[3]) for page in pages] == [("b-host", "sick")]
+        assert [(page[0], page[3]) for page in pages] == [("b-host", f"sick: card {sick}")]
         assert chat.runner._kanban_home_link.misses == 0
         hosts("b")
         with kbc.connect_closing(board="sick") as conn:
@@ -362,7 +362,7 @@ def test_a_block_for_input_on_the_boards_home_wakes_the_cards_owner_without_a_su
 
 
 @_TICKS
-def test_a_card_the_scan_cannot_send_costs_its_board_only_and_the_gateway_is_told(hosts, monkeypatch, tmp_path):
+def test_a_card_the_scan_cannot_send_costs_its_row_only_and_the_gateway_is_told(hosts, monkeypatch, tmp_path):
     """Prism 0cf05adca0ec. A BLOB in one card's title made the whole scan answer fail to encode: no owner on any
     board was woken, at every tick."""
     from gateway import kanban_home_link as khl
@@ -382,15 +382,16 @@ def test_a_card_the_scan_cannot_send_costs_its_board_only_and_the_gateway_is_tol
     chat = _one_gateway_tick(monkeypatch, runner)
     assert len(chat.woken) == 1 and task in chat.woken[0]
     link = runner._kanban_home_link
-    assert list(link.scans) == ["garbled"] and link.boards == {} and link.misses == 0
-    wait_until(lambda: pages, what="the page for the board the scan leaves out")
-    assert [(page[0], page[3], page[5]) for page in pages] == [("b-host", "garbled", True)]
+    row, = link.scans
+    assert row.startswith("garbled: event ") and link.boards == {} and link.misses == 0
+    wait_until(lambda: pages, what="the page for the row the scan leaves out")
+    assert [(page[0], page[3], page[5]) for page in pages] == [("b-host", row, True)]
     hosts("b")
     with kbc.connect_closing(board="garbled") as conn:
         conn.execute("UPDATE tasks SET title = 'readable again' WHERE id = ?", (bad,))
     hosts("a")
     chat = _one_gateway_tick(monkeypatch, runner)
-    assert len(chat.woken) == 1 and bad in chat.woken[0]                    # its scan state had not moved
+    assert len(chat.woken) == 1 and bad in chat.woken[0]                    # the row was read again
     assert link.scans == {}
 
 
@@ -422,12 +423,15 @@ def test_a_scan_the_home_does_not_answer_is_counted_though_the_notifier_is_answe
 
 def test_the_first_home_knows_itself_under_another_spelling_of_its_name(tmp_path, monkeypatch):
     kco.write_pointer(tmp_path, kco.Pointer(kco.HERE, "Mac-Studio.local", epoch=2, origin="Mac-Studio.local"))
+    monkeypatch.setattr(socket, "gethostname", lambda: "ci-box.lan")        # another computer is a guest
+    assert "not Mac-Studio.local" in kco.guest_home(tmp_path)
+    (tmp_path / "fleet").mkdir()
+    (tmp_path / "fleet" / "ci-hosts.json").write_text(json.dumps(
+        {"hosts": {"studio": {"transport": "local", "ssh_alias": "mac-studio", "host_label": "ci-box.lan"}}}))
     monkeypatch.setattr(socket, "gethostname", lambda: "Mac-Studio.lan")    # the network it is on changed
     assert kco.guest_home(tmp_path) == ""
-    monkeypatch.setattr(socket, "gethostname", lambda: "ci-box.lan")        # another computer is still a guest
-    assert "not Mac-Studio.local" in kco.guest_home(tmp_path)
     # known to the fleet's registry by an alias only
-    (tmp_path / "fleet").mkdir()
+    monkeypatch.setattr(socket, "gethostname", lambda: "ci-box.lan")
     (tmp_path / "fleet" / "ci-hosts.json").write_text(json.dumps(
         {"hosts": {"studio": {"transport": "local", "ssh_alias": "the-studio", "host_label": "ci-box.lan"}}}))
     kco.write_pointer(tmp_path, kco.Pointer(kco.HERE, "the-studio", epoch=2, origin="the-studio"))
@@ -451,3 +455,260 @@ def test_two_registered_computers_that_share_a_first_label_are_never_one(tmp_pat
     assert "not node.prod.example" in kco.guest_home(tmp_path)
     monkeypatch.setattr(socket, "gethostname", lambda: "pool-prod")         # the first home under its registry id
     assert kco.guest_home(tmp_path) == ""
+
+
+def test_the_rows_one_board_leaves_out_are_one_page_and_another_board_is_its_own(monkeypatch):
+    """t_1c7cdcee F5/F6. A row left out is paged once; many rows of one board at once (a table gone bad) must not
+    be as many pages."""
+    from types import SimpleNamespace
+    from gateway import kanban_home_link as khl
+    clock, pages = [0.0], []
+    monkeypatch.setattr(khl, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(khl, "_start_page", lambda *page: pages.append(page))
+    link, there = khl.HomeLink(), kco.Pointer(kco.AWAY, "b-host", "b", "", 1)
+    out = {"default: event 4": "bad", "default: event 9": "bad", "other: event 2": "bad", "third": "will not open"}
+    link.scanned(there, out)
+    clock[0] = khl.SILENT_PAGE_S + 60
+    link.scanned(there, out)
+    link.scanned(there, out)
+    assert [page[3] for page in pages] == ["default: event 4", "other: event 2", "third"]
+    assert "1 more row(s)" in pages[0][2] and "more row" not in pages[1][2]
+    text = khl._message(*pages[0])
+    assert "event 4 on board `default`" in text and "It alone is skipped" in text
+
+
+@pytest.mark.parametrize("registry", [{}, {"pool-prod": "node.prod.example"}, {"pool-stage": "node.stage.example"}],
+                         ids=["neither registered", "only the first home", "only the new home"])
+def test_a_name_the_registry_does_not_know_is_no_other_computer(tmp_path, monkeypatch, registry):
+    """t_1c7cdcee F1. The name without its domain decided unless BOTH computers were registered, and an unregistered
+    one was even given the other's registry id through it: the new home started the cards meant for the first."""
+    (tmp_path / "fleet").mkdir()
+    (tmp_path / "fleet" / "fleet-roles.json").write_text(json.dumps(
+        {"hosts": {host: {"roles": {"kanban-worker": {}}} for host in registry}}))
+    (tmp_path / "fleet" / "ci-hosts.json").write_text(json.dumps(
+        {"hosts": {host: {"host_label": label} for host, label in registry.items()}}))
+    kco.write_pointer(tmp_path, kco.Pointer(kco.HERE, "node.stage.example", epoch=2, origin="node.prod.example"))
+    monkeypatch.setattr(socket, "gethostname", lambda: "node.stage.example")
+    assert "not node.prod.example" in kco.guest_home(tmp_path)
+    assert kco.own_pool_host(tmp_path) == ("pool-stage" if "pool-stage" in registry else "")
+    assert kco.same_host("node.stage.example", "NODE.stage.example", tmp_path)      # its exact self
+    assert not kco.same_host("Mac-Studio.local", "Mac-Studio.lan", tmp_path)        # unregistered: a guest, cards wait
+
+
+# -- the card as the claim found it ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("when", ["reopened before the claim", "ended after the claim"])
+def test_the_card_a_claim_answers_with_is_the_card_as_the_claim_found_it(hosts, monkeypatch, when):
+    """t_1c7cdcee F2. The card was read, then the claim waited for the writer that reopened it: the gateway got a
+    finished card with the claim, delivered, and removed the subscription of a card that was live again. The read
+    stays before the commit, so a card ended right after the claim is still told (the race the old order had)."""
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    if when.startswith("reopened"):
+        with kbc.connect_closing() as conn:
+            assert kb.complete_task(conn, task, summary="first completion")
+    real = kbn.claim_unseen_events_for_sub
+
+    def writer() -> None:
+        with kbc.connect_closing() as conn:
+            if when.startswith("reopened"):
+                assert kb.reopen_task(conn, task, actor="op", reason="not done")[0]
+            else:
+                assert kb.complete_task(conn, task, summary="first completion")
+
+    def claim(conn, **kwargs):
+        if when.startswith("reopened"):
+            writer()                # the writer the claim waited for
+        out = real(conn, **kwargs)
+        if when.startswith("ended"):
+            writer()
+        return out
+    monkeypatch.setattr(kbn, "claim_unseen_events_for_sub", claim)
+    row, = kwn.home_claim([{**_claim_items(("default", task))[0], "how": {"stamp": kwn._stamp()}}])["rows"]
+    assert row["task"]["status"] not in kb.NOTIFY_SUB_FINAL_STATUSES
+
+
+def test_an_event_that_cannot_be_sent_takes_no_claim(hosts):
+    """t_1c7cdcee F7, the part that falls out of F2: the events are encoded in the claim's transaction too, so a
+    batch no gateway can get counts no try and is never given up."""
+    from gateway import kanban_watchers_notifier as kwn
+    _board_on_b_stale_copy_on_a(hosts)
+    task = _review_handoff_on_b(hosts)
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE task_events SET actor_profile = X'FF' WHERE task_id = ? AND kind = 'review_requested'", (task,))
+    got = kwn.home_claim([{**_claim_items(("default", task))[0], "how": {"stamp": kwn._stamp()}}])
+    assert got["rows"] == [] and list(got["left_out"]) == [f"default: card {task}"]
+    assert _open_claim("default", task) is None
+
+
+# -- one bad row costs that row ----------------------------------------------------------------------------------------
+
+@_TICKS
+def test_an_event_row_that_cannot_be_read_stops_no_other_card_of_its_board(hosts, monkeypatch):
+    """t_1c7cdcee F6. One event with an unreadable ``run_id`` left its whole board out of the notifier's answer:
+    the healthy cards of the board, which is most cards, were told nothing."""
+    _board_on_b_stale_copy_on_a(hosts)
+    bad, good = _review_handoff_on_b(hosts, "bad row"), _review_handoff_on_b(hosts, "healthy")
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE task_events SET run_id = X'FF' WHERE task_id = ? AND kind = 'review_requested'", (bad,))
+    hosts("a")
+    chat = _one_gateway_tick(monkeypatch)
+    assert len(chat.sent) == 1 and good in chat.sent[0][1]
+    assert list(chat.runner._kanban_home_link.boards) == [f"default: card {bad}"]
+
+
+def _scan_state() -> dict:
+    from gateway import kanban_owner_wake as ow
+    return {name: {} for name in ow._SCAN_STATE}
+
+
+def _held_cards(answer: dict) -> set:
+    return {card["task_id"] for card in answer["pending"].values()}
+
+
+def test_a_title_that_is_not_utf8_costs_its_row_and_is_named_and_read_again(hosts, monkeypatch, tmp_path):
+    """t_1c7cdcee F5. The scan caught the decode error itself: no owner on the board was woken, and the answer named
+    nothing, so the gateway logged and paged nothing."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    bad, good = _blocked_for_input("s1", title="bad"), _blocked_for_input("s1", title="good")
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET title = CAST(X'FF41' AS TEXT) WHERE id = ?", (bad,))
+    one = json.loads(json.dumps(ow.home_scan(_scan_state(), time.time())))
+    row, = one["left_out"]
+    assert _held_cards(one) == {good} and row.startswith("default: event ") and "decode" in one["left_out"][row]
+    assert one["row_failures"] == {row.replace(": event ", "|"): 1}                 # counted
+    with kbc.connect_closing() as conn:
+        conn.execute("UPDATE tasks SET title = 'readable again' WHERE id = ?", (bad,))
+    two = ow.home_scan({name: one[name] for name in ow._SCAN_STATE}, time.time())
+    assert _held_cards(two) == {good, bad} and two["left_out"] == {} and two["row_failures"] == {}
+
+
+def test_a_scan_that_runs_out_of_time_answers_with_the_cursors_it_reached(hosts, monkeypatch):
+    """t_1c7cdcee F4. The scan answered only when every board was read, GitHub reads included; a scan the asker
+    stopped waiting for moved no cursor, so the next one began again, for good, and no board's owner was woken."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    reads: list = []
+
+    def health(repo, number):
+        reads.append(number)
+        time.sleep(0.2)  # health: allow HX013 -- the slow GitHub read is the behaviour under test
+        return {"state": "open", "mergeable_state": "clean", "failing": [], "labels": [], "head": "h"}
+    monkeypatch.setattr(ow, "default_pr_health", lambda: health)
+    with kbc.connect_closing() as conn:
+        for n in range(6):
+            card = kb.create_task(conn, title=f"c{n}", assignee="alpha", session_id="s1")
+            kb.claim_task(conn, card)
+            kb.request_review(conn, card, summary=f"https://github.com/ANG-Ventures/hermes-agent/pull/{n + 1}",
+                              expected_run_id=kb.get_task(conn, card).current_run_id)
+    kb.create_board("other", name="other")
+    elsewhere = _blocked_for_input("s1", "other")
+    state, answers = _scan_state(), []
+    for _ in range(8):
+        began = time.monotonic()
+        state = ow.home_scan({name: state[name] for name in ow._SCAN_STATE}, time.time(), within=0.6)
+        assert time.monotonic() - began < 1.5                   # it stops; the asker (NOTIFY_S) is answered
+        answers.append(dict(state["cursors"]))
+        if len(reads) == 6:
+            break
+    assert len(answers) > 1 and answers[0]["default"] < answers[-1]["default"]      # it went on, not back
+    assert sorted(reads) == [1, 2, 3, 4, 5, 6]                                      # each PR read once
+    assert elsewhere in _held_cards(state) and "other" in answers[0]                # the other board had its part
+
+
+def test_a_pr_github_does_not_answer_for_holds_up_no_other_card_and_is_named_when_it_stays_unknown(hosts, monkeypatch):
+    """t_1c7cdcee F5's rule for a row that is not bad, only not known yet: the scan goes past it and reads it again.
+    It is not named, so a GitHub outage is not one page per handback, until it has stayed unknown for ten scans."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    monkeypatch.setattr(ow, "default_pr_health", lambda: lambda repo, number: None)
+    with kbc.connect_closing() as conn:
+        handback = kb.create_task(conn, title="handback", assignee="alpha", session_id="s1")
+        kb.claim_task(conn, handback)
+        kb.request_review(conn, handback, summary="https://github.com/ANG-Ventures/hermes-agent/pull/7",
+                          expected_run_id=kb.get_task(conn, handback).current_run_id)
+    behind = _blocked_for_input("s1")
+    state = ow.home_scan(_scan_state(), time.time())
+    assert _held_cards(state) == {behind} and state["left_out"] == {} and list(state["row_failures"].values()) == [1]
+    for _ in range(ow.ROW_RETRY_LIMIT - 1):
+        state = ow.home_scan({name: state[name] for name in ow._SCAN_STATE}, time.time())
+    row, = state["left_out"]
+    assert row.startswith("default: event ") and "PrHealthUnknown" in state["left_out"][row]
+
+
+def test_a_board_not_readable_when_first_seen_keeps_what_it_got_until_it_is_read(hosts, monkeypatch):
+    """t_1c7cdcee F8. The first cursor looked back 10 minutes from the first scan that could read the board: a
+    board whose repair took longer lost the wakes of the time it could not be read."""
+    from gateway import kanban_owner_wake as ow
+    _board_on_b_stale_copy_on_a(hosts)
+    hosts("b")
+    kb.create_board("fresh", name="fresh")
+    card = _blocked_for_input("s1", "fresh")
+    began = time.time()
+    real = kb.connect_readonly
+    with monkeypatch.context() as broken:
+        broken.setattr(kb, "connect_readonly", lambda db_path=None, **kw: (_ for _ in ()).throw(
+            OSError("cannot open")) if "fresh" in str(db_path) else real(db_path=db_path, **kw))
+        one = json.loads(json.dumps(ow.home_scan(_scan_state(), began)))
+    two = ow.home_scan({name: one[name] for name in ow._SCAN_STATE}, began + 12 * 60)
+    assert card in _held_cards(two)
+    assert "fresh" in one["left_out"] and one["unread"] == {"fresh": began} and two["unread"] == {}
+
+
+# -- held wakes --------------------------------------------------------------------------------------------------------
+
+@_TICKS
+@pytest.mark.parametrize("silence", ["the home is silent", "the board is moving"])
+def test_a_held_owner_wake_is_kept_through_a_long_silence_and_the_page_says_what_is_held(
+        hosts, monkeypatch, tmp_path, silence):
+    """t_1c7cdcee F3. A second question on a card waits for the 10-minute window; with the home silent or the board
+    moving for over an hour no tick tried the wake, and the first answered tick dropped it as too old, while the
+    page for that silence said nothing was lost."""
+    import asyncio
+    from gateway import kanban_home_link as khl
+    from gateway import kanban_owner_wake as ow
+    from gateway.config import Platform
+    a, _b = _board_on_b_stale_copy_on_a(hosts)
+    hosts("a")
+    runner, owner = _gateway_with_an_owner_session(monkeypatch, tmp_path)
+    pages: list = []
+    monkeypatch.setattr(khl, "_start_page", lambda *page: pages.append(page))
+    monkeypatch.setattr(khl, "SILENT_PAGE_S", 0.0)
+
+    def tick(now: float) -> list:
+        chat = _rig._Chat()
+        runner.adapters, runner._running = {Platform.DISCORD: chat}, True
+        asyncio.run(ow.tick(runner, now=now))
+        return chat.woken
+    hosts("b")
+    task = _blocked_for_input(owner)
+    hosts("a")
+    began = time.time()
+    assert len(tick(began)) == 1
+    hosts("b")
+    with kbc.connect_closing() as conn:
+        kb.unblock_task(conn, task)
+        kb.claim_task(conn, task)
+        assert kb.block_task(conn, task, reason="SECOND question", kind="needs_input")
+    hosts("a")
+    assert tick(began + 60) == []                               # held by the window
+    there = kco.read_pointer(a)
+    with monkeypatch.context() as line:
+        if silence.startswith("the home"):
+            _home_goes_quiet(line, lambda reader, _kw: reader == "notify-owner-scan")
+        else:
+            kco.write_pointer(a, kco.Pointer(kco.MOVING, "b-host", "", "", 1))
+        assert tick(began + 120) == []
+    kco.write_pointer(a, there)
+    woken = tick(began + 65 * 60)
+    assert len(woken) == 1 and "SECOND question" in woken[0]
+    held = runner._kanban_home_link.held
+    assert held.startswith("1 owner wake event(s) of 1 card(s)") and task in held
+    if silence.startswith("the home"):
+        assert [page[6] for page in pages] == [held]
+        assert "Held here until then: 1 owner wake event(s)" in khl._message(*pages[0])
