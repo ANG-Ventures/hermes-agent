@@ -837,6 +837,7 @@ if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
 from gateway.config import Platform, PlatformConfig
 from gateway import ask_store, inbound_record, inbox_log
 from gateway.inbound_reply_context import defuse_pasted_origin
+from gateway.obligation_resend import TEARDOWN
 from gateway.platform_registry import registered_trait as _registered_trait
 from gateway.platforms.helpers import (
     append_text as _append_text, consume_detached_handler_exception as _consume_detached_handler_exception, defer_turn_cleanup,
@@ -5703,8 +5704,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             self._requeue_counts.pop(session_key, None)
 
     async def cancel_background_tasks(self) -> None:
-        """Cancel in-flight background tasks (shutdown/replacement); 5s bound each,
-        stragglers are untracked and left to unwind."""
+        """Cancel in-flight background tasks (shutdown/replacement); 5s bound each, stragglers unwind untracked."""
         # Re-drain (max 5 rounds): a message arriving mid-gather spawns a task clear() would
         # untrack.
         for _ in range(5):
@@ -5713,7 +5713,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                 break
             for task in tasks:
                 self._expected_cancelled_tasks.add(task)
-                task.cancel()
+                task.cancel(TEARDOWN)
             try:
                 await asyncio.wait_for(
                     asyncio.gather(*(asyncio.shield(t) for t in tasks), return_exceptions=True),
