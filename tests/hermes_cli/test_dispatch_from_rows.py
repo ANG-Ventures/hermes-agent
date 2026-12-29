@@ -5,7 +5,7 @@ import pytest
 from hermes_cli import kanban_attr_backfill as backfill, kanban_db as kb
 from hermes_cli import kanban_db_attrs as attrs, kanban_db_dispatch as dispatch
 from hermes_cli import kanban_worker_pool as pool, record_switch
-from tests.hermes_cli.test_kanban_prose_pins_advisory import home, _plan  # noqa: F401
+from tests.hermes_cli.test_kanban_prose_pins_advisory import home, _plan, _host
 
 
 @pytest.fixture
@@ -27,7 +27,7 @@ def card(conn, body):
 
 
 def test_quoted_and_missing_table(board):
-    conn, modes = board
+    conn, _ = board
     tid = card(conn, 'Example:\n```\nhost: studio\n```')
     attrs.remove_attr(conn, tid, 'host')
     statements = []
@@ -50,6 +50,18 @@ def test_b32437862a55(board, capsys, old, new):
         attrs.set_attr(conn, tid, 'host', new, source='reroute')
     else:
         attrs.remove_attr(conn, tid, 'host')
+    hosts = [_host('ci-a'), _host('ci-b')]
+    cfg = pool.PoolConfig(hosts=('ci-a', 'ci-b'), profiles=('alpha',), pool_hosts=tuple(hosts))
+
+    def answer():
+        plan = pool.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg)
+        plan.band, plan.spill_reason = 'spilling', 'load'
+        route = tick(conn, plan).routes[0]
+        if new:
+            assert route['host'] == new
+        return route['route'], route['host']
+
+    routed = answer()
     before = attrs.requirements(conn, tid)
     args = ['--to-body', '--db', str(kb.kanban_db_path())]
     backfill.main(args)
@@ -62,6 +74,7 @@ def test_b32437862a55(board, capsys, old, new):
     body = kb.get_task(conn, tid).body
     assert 'keep this.' in body and 'other prose' in body
     assert pool.card_pin(body) == new
+    assert answer() == routed
     assert tick(conn).placement_waits.get(tid) == ('pool_unavailable' if new else None)
 
 

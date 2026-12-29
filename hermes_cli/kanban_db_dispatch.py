@@ -7346,7 +7346,8 @@ def _dispatch_once_locked(
     _pause_cache: dict = {}
     _mode, _batch, _unreadable = _placement_inputs(conn, ready_rows)
     _originals = ready_rows
-    _typed = [_PlacementRow(r, _batch[r["id"]]) for r in ready_rows] if _batch else []
+    _views = {r["id"]: _PlacementRow(r, _batch[r["id"]]) for r in ready_rows} if _batch else {}
+    _typed = list(_views.values())
     if _mode == "on":
         ready_rows = _typed
     _pause_held = _kph.held_routes(ready_rows, _pause_cache, conn)
@@ -7410,15 +7411,23 @@ def _dispatch_once_locked(
             from copy import copy
             preview = copy(spillover)
             preview.continuation_dry_run = True
-            for candidate in _typed:
+            for original, candidate in zip(ready_rows, _typed):
                 tid = candidate["id"]
-                shadow_caps = {}
+                shadow_caps, shadow_ports, shadow_rules = {}, {}, {}
                 answer = _route_row(conn, candidate, preview, _eff_default, _native, _linked, _lineage,
                                     caps=_caps, caps_out=shadow_caps, binds=_binds, held=_pause_held,
-                                    worktree_out={}, board=board, carry_out={}, pause_cache=dict(_pause_cache),
+                                    worktree_out=shadow_ports, board=board, carry_out={}, rules_out=shadow_rules,
+                                    pause_cache=dict(_pause_cache),
                                     carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
-                _placement_diff(conn, tid, (row_route[tid], _caps_out.get("only", {}).get(tid)),
-                                (answer, shadow_caps.get("only", {}).get(tid)))
+                def compared(card, route, rules, limits, ports):
+                    only = limits.get("only", {}).get(tid)
+                    if route[0] == "portable":
+                        only, _ = _portable_only(conn, card, card["assignee"] or _eff_default, preview,
+                                                 _caps, only, ports.get(tid))
+                    return route, rules.get(tid), only
+
+                _placement_diff(conn, tid, compared(original, row_route[tid], row_rules, _caps_out, _worktree_ports),
+                                compared(candidate, answer, shadow_rules, shadow_caps, shadow_ports))
         result.route_ms += (time.monotonic() - _route_t0) * 1000.0
         _kts.add("route/route_rows", (time.monotonic() - _route_t0) * 1000.0)
         result.carry_scan_ms += _carry_budget.spent_s * 1000.0
@@ -7433,7 +7442,6 @@ def _dispatch_once_locked(
         # locally (I-11). It waits until a plan can place it.
         # A pin is only a host the pool files name: with no pool configured
         # a ``host: <word>`` line is prose and the card runs locally.
-        from hermes_cli import kanban_worker_pool as _kwp
         row_route = _unplanned_routes(conn, ready_rows, result.unknown_pins)
         if _mode == "shadow" and not dry_run and _typed:
             other = _unplanned_routes(conn, _typed, {})
@@ -7572,7 +7580,8 @@ def _dispatch_once_locked(
     if not dry_run and not _admit and _door.enabled():
         try:
             _waiting = _priority.waiting_by_host(
-                [r for r in [*ready_rows, *review_rows] if r["id"] not in _door_prev], spillover,
+                [_views.get(r["id"], r) if _mode == "on" else r
+                 for r in [*ready_rows, *review_rows] if r["id"] not in _door_prev], spillover,
                 routes=row_route, local_host="local", board=board,
                 default_assignee=default_assignee, conn=conn, caps=_caps,
                 cap_only=_caps_out.get("only"), worktree_ports=_worktree_ports,
@@ -8507,7 +8516,7 @@ def _dispatch_once_locked(
             _job = None
             _excluded = None
             if route == "portable":
-                _input = _PlacementRow(row, _batch[row["id"]]) if _mode == "on" else row
+                _input = _views[row["id"]] if _mode == "on" else row
                 _only, _job = _portable_only(conn, _input, row_assignee, spillover, _caps, _cap_only,
                                              _worktree_ports.get(row["id"]))
                 if _cap_excl_on and not _forced_remote:
@@ -8521,7 +8530,7 @@ def _dispatch_once_locked(
             _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection, conn=conn,
                                          route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board,
                                          left_out=lambda n: _khl.left_out(_host_limits(
-                                             row, row_assignee, spillover, _caps, _cap_only, _worktree_ports.get(row["id"]))[0], _excluded, n))
+                                             _input, row_assignee, spillover, _caps, _cap_only, _worktree_ports.get(row["id"]))[0], _excluded, n))
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
