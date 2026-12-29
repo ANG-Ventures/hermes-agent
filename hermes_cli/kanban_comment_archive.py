@@ -216,7 +216,9 @@ def _served_board(archive: Path) -> Optional[Path]:
     not its name: ``kanban.db`` can be a link to it."""
     from hermes_cli import kanban_linear_checkpoint as cp
 
-    for path in sorted(p for p in archive.parent.iterdir() if p.is_file() and p != archive):
+    # Lock files are no boards. On macOS a held one (``gateway.lock``) would answer "locked", not "no database": there an
+    # flock and SQLite's own lock exclude each other.
+    for path in sorted(p for p in archive.parent.iterdir() if p.is_file() and p != archive and p.suffix != ".lock"):
         try:   # through sqlite only: closing a raw descriptor of a database drops this process's locks on it
             with contextlib.closing(connect_tracked(f"{path.as_uri()}?mode=ro", tracking_path=path, uri=True)) as conn:
                 if cp._present(conn) or moved(conn):
