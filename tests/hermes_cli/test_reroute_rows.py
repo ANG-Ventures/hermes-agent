@@ -159,9 +159,27 @@ def test_boot_rechecks_row_even_with_fresh_body_stamp(board):
     assert failfast.boot_check(tid, env, conn=conn, fleet_dir=FIXTURES).startswith('BROWSER_RAIL_ABSENT')
 
 
+def test_boot_preserves_access_requirement(board, tmp_path):
+    import json
+    from hermes_cli import kanban_host_capabilities as caps
+    from tests.hermes_cli.test_kanban_access_bound import NAS, NAS_MAP
+    conn, modes = board
+    (tmp_path / caps.MAP_FILE).write_text(json.dumps(NAS_MAP))
+    (tmp_path / caps.INDEX_FILE).write_text('{}')
+    tid = card(conn, NAS)
+    record = failfast.placement_record(kb.get_task(conn, tid), tmp_path)
+    env = {hosts.PLACEMENT_ENV: json.dumps({'host': 'ace-ai', **record}),
+           caps.CAPS_ENV: json.dumps({'nas-admin': 'enforce'})}
+    for mode in ('off', 'on'):
+        modes['placement'] = mode
+        assert failfast.boot_check(tid, env, conn=conn, fleet_dir=tmp_path) == failfast.absent_line('nas-admin', 'ace-ai')
+
+
 def test_inherited_provenance(board):
     conn, _ = board
     one, two = card(conn, 'requires: docker'), card(conn, 'requires: screen')
+    with pytest.raises(ValueError, match='cannot be combined with different explicit parents'):
+        kb.create_task(conn, title='invalid', parents=[one, two], continues=one)
     child = kb.create_task(conn, title='child', parents=[one, two])
     assert {r.value: r.reason for r in attrs.read_attrs(conn, child, 'requires')} == {
         'docker': f'inherited from {one}', 'screen': f'inherited from {two}'}

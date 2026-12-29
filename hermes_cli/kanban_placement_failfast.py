@@ -350,7 +350,12 @@ def hard_requirements(cmap, body: Optional[str], skills: Iterable[str], *, requi
     if cmap is None or not cmap.valid:
         return []
     reqs, _none = khc.derive(body, skills, cmap, requirements=requirements)
-    return sorted({r.cap for r in reqs if r.strength == khc.HARD})
+    hard = {r.cap for r in reqs if r.strength == khc.HARD}
+    if requirements is not None:
+        # Row derivation returns before structural SSH access checks. These are
+        # hard constraints from the command, not declarations a row replaces.
+        hard.update(cmap.canonical(cap) for _, cap in khc.ssh_root_hits(body, cmap))
+    return sorted(hard)
 
 
 def decide(cmap, host: str, requirements: Iterable[str], modes: Mapping[str, str]) -> Optional[str]:
