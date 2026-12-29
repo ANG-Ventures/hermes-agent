@@ -42,6 +42,8 @@ import re
 import sqlite3
 from typing import Any, Iterable, Optional
 
+from hermes_cli.kanban_identity import actor_evaluation, is_root_profile
+
 logger = logging.getLogger(__name__)
 
 EVENT_KIND = "notify_suppressed"
@@ -62,9 +64,6 @@ NEVER_SUPPRESS = frozenset({
 # Owner-wake triggers that are never suppressed (the last blocker of open
 # children going done is a decision for the owner, not an echo).
 NEVER_SUPPRESS_TRIGGERS = frozenset({"last_blocker_done"})
-
-# Apollo runs as the root ``default`` profile; its review records say ``apollo``.
-_ROOT_OPERATOR_LABELS = frozenset({"default", "apollo"})
 
 _SUMMARY_TAG_RE = re.compile(r"\(([^()]{1,80})\)")
 _COVERAGE_RE = re.compile(r"review_coverage:\s*(\{.*)", re.S)
@@ -226,6 +225,7 @@ def own_echo_line_muted(event: Any, home_session_id: Optional[str], self_event_i
     return g("id") in set(self_event_ids or ()) or is_own_echo(event, home_session_id, True)
 
 
+@actor_evaluation()
 def is_operator_own_echo(event: Any, home_session_id: Optional[str], receiver_profile: Optional[str]) -> bool:
     """:func:`is_own_echo` for an ``operator:<name>`` home (t_fa08b93d).
 
@@ -325,9 +325,10 @@ def _operator_label(name: Any) -> str:
     v = _s(name).lower()
     if v.startswith("human:"):
         v = v[len("human:"):]
-    return "default" if v in _ROOT_OPERATOR_LABELS else v
+    return "default" if is_root_profile(v) else v
 
 
+@actor_evaluation()
 def same_operator(a: Any, b: Any) -> bool:
     """``default`` / ``apollo`` / ``human:apollo`` name one operator."""
     la, lb = _operator_label(a), _operator_label(b)
@@ -412,6 +413,7 @@ def card_context(conn: sqlite3.Connection, task_id: str, home_session_id: Option
 # --- the predicate -----------------------------------------------------------
 
 
+@actor_evaluation()
 def is_redundant(event: Any, card: Optional[dict], subscription: Optional[dict],
                  cfg: SuppressConfig, *, trigger: Optional[str] = None) -> tuple[bool, str]:
     """``(redundant, reason)`` for one event about to wake the receiving side.

@@ -53,6 +53,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
+from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.kanban_db import HUMAN_REVIEWER_SENTINEL, SUBAGENT_AUTHOR_MARKER
 
 logger = logging.getLogger(__name__)
@@ -308,6 +309,7 @@ def _session_is_owner(conn: sqlite3.Connection, sid: Any, profile: Any, owner: s
     return cache[key]
 
 
+@actor_evaluation()
 def verified_home_sid(conn: sqlite3.Connection, owner: str, home_sid: Any) -> Optional[str]:
     """Sync: ``home_sid`` when it is verified to belong to ``owner``, else None.
 
@@ -332,6 +334,7 @@ def verified_home_sid(conn: sqlite3.Connection, owner: str, home_sid: Any) -> Op
     return None
 
 
+@actor_evaluation()
 def owner_acted(conn: sqlite3.Connection, row: dict,
                 skip: Optional[Callable[[sqlite3.Row], bool]] = None) -> Optional[str]:
     """Why the owner has already acted on the card since the deferred cursor, else None.
