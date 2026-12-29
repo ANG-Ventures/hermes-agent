@@ -14,6 +14,8 @@ not tokens. The turn's spend rides the 200 (plain and streamed) as response head
 
 An answer the shim streams while Duet writes it (native transport) sends its head before its message and spend are known:
 the head has only the seat and channel, and the closing chunk carries the same names in ``duet_receipt`` (from_chunk).
+Its serving receipt (``x-pool-route-id``, ``x-pool-served-by``) is on both, the head's seat only if named by then. The
+closing chunk's seat is the one that answered: a re-ask can move the turn to another seat and room after the head left.
 
 A native-transport amount is an estimate (owner ruling, t_14b3878d): the shim computes it from the Duet session's own
 cost, so its receipt is recorded with basis ``derived`` and the ratio, and no reader may call it actual (has_derived).
@@ -35,6 +37,7 @@ SOURCE = "x-duet-spent-usd"
 SPENT, SEAT, CHANNEL, MESSAGE, REPEAT, BASIS = (
     "x-duet-spent-usd", "x-duet-seat", "x-duet-channel", "x-duet-message", "x-duet-repeat", "x-duet-spent-basis")
 HEADER_NAMES = (SPENT, SEAT, CHANNEL, MESSAGE, REPEAT, BASIS)
+SERVED_BY, ROUTE_ID = "x-pool-served-by", "x-pool-route-id"   # recorded from the call's pool headers, not from here
 CARRIED = "carried_by_final"   # the reason of a step whose amount the turn's final receipt has
 # One Duet turn spends about $1 of seat credit (shim done rows: $1.11-$1.17). A receipt above this is
 # not a turn's spend, and huge values (1e1000000) overflow the turn sum and SQLite REAL.
@@ -105,14 +108,22 @@ def snapshot(http_response: Any) -> dict[str, str]:
     return out
 
 
-def from_chunk(chunk: Any, head: Optional[dict[str, str]]) -> Optional[dict[str, str]]:
+def from_chunk(chunk: Any, head: Optional[dict[str, str]], pool: dict[str, str]) -> Optional[dict[str, str]]:
     """The receipt on a streamed answer's closing chunk, or None. Read only when the response's head named no message,
-    so an answer has one receipt; one of another seat or channel than the head's is not this answer's."""
+    so an answer has one receipt. It is this answer's when it has the attempt id of the head's pool headers (``pool``);
+    when either has no id, when it names the head's seat and channel.
+
+    Its serving seat and attempt id are put into ``pool``, over the head's. A seat it does not name is left alone."""
     late = getattr(chunk, "duet_receipt", None)
     if not isinstance(late, dict) or not head or head.get(MESSAGE):
         return None
-    if any(late.get(name) != head.get(name) for name in (SEAT, CHANNEL)):
+    if late.get(ROUTE_ID) and pool.get(ROUTE_ID):
+        ours = late[ROUTE_ID] == pool[ROUTE_ID]
+    else:
+        ours = all(late.get(name) == head.get(name) for name in (SEAT, CHANNEL))
+    if not ours:
         return None
+    pool.update({name: str(late[name]) for name in (SERVED_BY, ROUTE_ID) if late.get(name)})
     return {name: str(late[name]) for name in HEADER_NAMES if late.get(name) is not None}
 
 
