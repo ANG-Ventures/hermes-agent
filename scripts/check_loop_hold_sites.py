@@ -52,6 +52,8 @@ SITES: dict[Key, str] = {
     ("plugins/memory/mem0/aegis_probe.py", "_change"): "free: an operator's command, no loop runs it",
     ("plugins/memory/mem0/aegis_probe.py", "_run"): "free: an operator's command, no loop runs it",
     ("plugins/memory/mem0/hindsight_hold.py", "_apply"): "free: an operator's command, no loop runs it",
+    ("plugins/memory/mem0/aegis_probe.py", "_change"): "free: an operator's drill, no loop runs it",
+    ("plugins/memory/mem0/aegis_probe.py", "_run"): "free: an operator's drill, no loop runs it",
     ("hermes_cli/kanban_loop_stub.py", "on_tool"): _STUDIO,
     ("hermes_cli/kanban_coordinator.py", "_serve_tool"): _STUDIO,
 }
