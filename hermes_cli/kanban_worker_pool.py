@@ -53,7 +53,10 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+if TYPE_CHECKING:
+    from hermes_cli.kanban_db_attrs import Requirements
 
 from hermes_cli import kanban_placement_reasons as _reasons
 from hermes_cli import placement_ledger as _ledger
@@ -604,6 +607,7 @@ def declares_requirements(body: Optional[str]) -> bool:
 
 
 def needs_allowed_hosts(body: Optional[str], pool, *,
+                        requirements: Optional[Requirements] = None,
                         honor_declared: bool = False,
                         prose_advisory: bool = False,
                         absent: Collection[str] = ()) -> Optional[Tuple[str, ...]]:
@@ -620,7 +624,8 @@ def needs_allowed_hosts(body: Optional[str], pool, *,
     take to itself while present hosts have room. A host whose fleet-roles
     state is not ``active`` (draining, drained) takes no new work and is never
     probed, so it covers nothing either (t_82dd9b0f)."""
-    if prose_advisory or (honor_declared and declares_requirements(body)):
+    # CARD_NEEDS is prose only. Declared capabilities use evaluate(), not reach-matrix caps.
+    if requirements is not None or prose_advisory or (honor_declared and declares_requirements(body)):
         return None
     needs = card_needs(body)
     if not needs:
@@ -1272,6 +1277,12 @@ def resolve_pin(body: Optional[str], known_hosts: Iterable[str],
     other ``host: <word>`` line is not a pin: ``pin`` None, the word
     returned as ``ignored``. A caller treats ``(None, word)`` as an UNKNOWN
     pin (t_cb2b888d): held local, never portable."""
+    words = (m.group(1).rstrip(".").lower() for m in PIN_LINE_RE.finditer(body or ""))
+    return _resolve_pin_words(words, known_hosts, aliases)
+
+
+def _resolve_pin_words(words: Iterable[str], known_hosts: Iterable[str],
+                       aliases: Optional[Mapping[str, str]]) -> tuple[Optional[str], Optional[str]]:
     known = {h.lower() for h in (known_hosts or ())}
     alias_map = {k.lower(): v for k, v in (aliases or {}).items()}
     studio = _studio_words()
@@ -1279,8 +1290,7 @@ def resolve_pin(body: Optional[str], known_hosts: Iterable[str],
     # Every line-anchored host: line, in order: prose lines (an HTTP header
     # pasted above the real pin) are skipped, the first REAL pin wins
     # (Prism r8 "skip prose host lines before choosing the effective pin").
-    for m in PIN_LINE_RE.finditer(body or ""):
-        raw = m.group(1).rstrip(".").lower()
+    for raw in words:
         if raw == PIN_ANY or raw in known:
             return raw, ignored
         if raw in studio:
@@ -1335,12 +1345,20 @@ def skills_need_studio(skills: Optional[Iterable[Any]], cmap, reasons: Optional[
 
 def effective_pin(body: Optional[str], known_hosts: Iterable[str],
                   aliases: Optional[Mapping[str, str]] = None,
-                  studio_reasons: Optional[frozenset] = None) -> Tuple[Optional[str], Optional[str], bool]:
+                  studio_reasons: Optional[frozenset] = None, *,
+                  requirements: Optional[Requirements] = None) -> Tuple[Optional[str], Optional[str], bool]:
     """:func:`resolve_pin` plus the Studio last-resort rule (Ace 2026-11-08 16:38, t_e604c0f9): a bare
     ``host: studio`` line with no ``requires:`` reason the Studio serves is DROPPED (not a pin, not an unknown
     word: the card is placed by FWA like any unpinned card). ``(pin, ignored, dropped)``."""
-    pin, ignored = resolve_pin(body, known_hosts, aliases)
-    if pin == PIN_STUDIO and not studio_pin_justified(body, studio_reasons):
+    if requirements is None:
+        pin, ignored = resolve_pin(body, known_hosts, aliases)
+        drop = pin == PIN_STUDIO and not studio_pin_justified(body, studio_reasons)
+    else:
+        words = (requirements.host,) if requirements.host else ()
+        pin, ignored = _resolve_pin_words(words, known_hosts, aliases)
+        drop = (pin == PIN_STUDIO and studio_reasons is not None
+                and not studio_reasons.intersection(requirements.hard))
+    if drop:
         return None, None, True
     return pin, ignored, False
 
@@ -1526,7 +1544,8 @@ def portable(*, workspace_kind: Optional[str], workspace_has_content: bool,
              worktree_hosts: Optional[Tuple[str, ...]] = None,
              studio_reasons: Optional[frozenset] = None,
              prose_advisory: bool = False,
-             access_served: Collection[str] = ()) -> Tuple[bool, Optional[str], Optional[str]]:
+             access_served: Collection[str] = (),
+             requirements: Optional[Requirements] = None) -> Tuple[bool, Optional[str], Optional[str]]:
     """``(portable, not_portable_rule, route_class)``; route_class in
     {'pin', 'any', 'policy'} when portable, else None.
 
@@ -1539,6 +1558,9 @@ def portable(*, workspace_kind: Optional[str], workspace_has_content: bool,
     different host contradicts the bind and holds the card). ``has_links``
     is only the ``lineage_pins: legacy | kinds`` kill switch; under ``none``
     the dispatcher passes False.
+
+    ``requirements`` replaces the body, even when empty. Callers still pass
+    the evaluated capability verdict separately as ``requires``.
 
     ``requires`` is ``(hard_rule, soft_rule)`` from
     :mod:`kanban_host_capabilities` (t_8c474c2e): the ``requires:<cap>``
@@ -1602,11 +1624,15 @@ def portable(*, workspace_kind: Optional[str], workspace_has_content: bool,
     # branch (a pool pin is a contradiction the dispatcher parks needs_input).
     # ``access_served`` (t_79c2259b): ssh-root aliases a pool capability serves; ``requires`` above
     # already carries that capability as a HARD requirement when no candidate host has it.
-    access = access_bound_for(body, pool, served=access_served)
+    if requirements is None:
+        access = access_bound_for(body, pool, served=access_served)
+    else:
+        access = (_reasons.ACCESS_CONTROL_PLANE_READ
+                  if _reasons.ACCESS_CONTROL_PLANE_READ in requirements.hard else None)
     if access is not None:
         return False, _reasons.access_bound(access), None
     pin, ignored, _dropped = effective_pin(body, pool.hosts or (), getattr(pool, "pin_aliases", None),
-                                           studio_reasons)
+                                           studio_reasons, requirements=requirements)
     if bind_rule:
         # The bind is the pin; a body pin may only agree with it (spec §5).
         if pin not in (None, PIN_ANY, bind_host.lower()):
@@ -1624,14 +1650,15 @@ def portable(*, workspace_kind: Optional[str], workspace_has_content: bool,
     # worker host with a PROVEN route (fresh reach matrix row, rc 0 to every
     # target) may take it. No such host, or no fresh matrix: it stays local
     # (a remote pin to a non-reaching host waits, never runs locally, I-11).
-    allowed = reach_allowed_hosts(body=body, skills=skills, pool=pool, targets=targets)
+    allowed = reach_allowed_hosts(body=body, skills=skills, pool=pool, targets=targets,
+                                  requirements=requirements)
     if allowed is not None:
         if pin is not None and pin != PIN_ANY and pin not in allowed:
             return False, _reasons.HOST_REACH, None
         if pin in (None, PIN_ANY) and not allowed:
             return False, _reasons.HOST_REACH, None
     need_hosts = needs_allowed_hosts(body, pool, honor_declared=not body_signals,
-                                     prose_advisory=prose_advisory)
+                                     prose_advisory=prose_advisory, requirements=requirements)
     if need_hosts is not None:
         if pin not in (None, PIN_ANY) and pin not in need_hosts:
             return False, STUDIO_NEEDS_RULE, None
@@ -1649,7 +1676,7 @@ def portable(*, workspace_kind: Optional[str], workspace_has_content: bool,
     if soft_rule:
         return False, soft_rule, None
     affinity = studio_affinity(body, skills, pool, manifest=manifest, body_signals=body_signals,
-                               prose_advisory=prose_advisory)
+                               prose_advisory=prose_advisory, requirements=requirements)
     if affinity is not None:
         return False, affinity[0], None
     return True, None, "policy"
@@ -1667,6 +1694,7 @@ def access_bound_for(body: Optional[str], pool, *, served: Collection[str] = ())
 
 
 def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
+                        requirements: Optional[Requirements] = None,
                         targets: Optional[Mapping[str, str]] = None) -> Optional[Tuple[str, ...]]:
     """None when the card is not host-bound (any pool host may take it);
     else the worker hosts the reach matrix proves can ssh to every target
@@ -1689,8 +1717,8 @@ def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
     # host-bound skill already binds still reads its ssh-shaped targets: without them an alias nobody reaches
     # would drop out of the fallback and the card would spill to a host with no route (Prism ac47bd4b21d9).
     skill_bound = skill_host_bound(skills, getattr(pool, "ssh_skills", None))
-    named = declared_reach(body, aliases)
-    if skill_bound:
+    named = declared_reach(body, aliases) if requirements is None else requirements.reach
+    if skill_bound and requirements is None:
         # The ``reach:`` line (and its note) is a declaration, not ssh prose (Prism ac47bd4b21d9).
         _b, prose = host_bound_targets(REACH_LINE_RE.sub("", body or ""), (), aliases, pin_hosts=pool_hosts,
                                        ssh_hosts=getattr(pool, "ssh_hosts", None))
@@ -1706,12 +1734,21 @@ def reach_allowed_hosts(*, body: Optional[str], skills: Iterable[str], pool,
         # ("on ACE-AI", ``host: ace-ai``) is the target; only with none, every
         # alias SOME pool host reaches. An alias nobody reaches (haos, unifi at
         # rc 255 everywhere) would hold every such card forever.
-        base = body_host_targets(body, pool) or reached_aliases(reach, aliases, pool_hosts)
+        if requirements is None:
+            base = body_host_targets(body, pool)
+        else:
+            pin, _, _ = effective_pin(None, pool_hosts, getattr(pool, "pin_aliases", None),
+                                      requirements=requirements)
+            base = (pin,) if pin in pool_hosts else ()
+        base = base or reached_aliases(reach, aliases, pool_hosts)
         if not base:
             return ()
     # Manifest targets always join (an unprobed one still fails closed,
     # Prism bf503f94e81a).
     named = tuple(dict.fromkeys([*base, *wanted]))
+    if requirements is not None:
+        return reaching_hosts(reach, named, aliases, getattr(pool, "pin_aliases", None),
+                              host_users=worker_logins(pool), config_logins=getattr(pool, "reach_logins", None))
     _b, prose = host_bound_targets(REACH_LINE_RE.sub("", body or ""), (), aliases, pin_hosts=pool_hosts,
                                    ssh_hosts=getattr(pool, "ssh_hosts", None))
     return reaching_hosts(reach, named, aliases, getattr(pool, "pin_aliases", None),
@@ -1785,6 +1822,7 @@ def reached_aliases(reach: Mapping[str, Mapping[str, int]], aliases: Iterable[st
 
 
 def studio_affinity(body: Optional[str], skills: Iterable[str], pool, *,
+                    requirements: Optional[Requirements] = None,
                     manifest: Optional[Mapping[str, str]] = None,
                     body_signals: bool = True,
                     prose_advisory: bool = False) -> Optional[Tuple[str, str]]:
@@ -1809,6 +1847,8 @@ def studio_affinity(body: Optional[str], skills: Iterable[str], pool, *,
         why = (manifest or {}).get(s)
         if why:
             return "studio_manifest", f"skill:{s} ({why})"
+    if requirements is not None:
+        return None
     if not body_signals and declares_requirements(body):
         # The capability layer enforces this tick (``body_signals`` False) and
         # judges the card's explicit ``requires:`` line; prose words never
