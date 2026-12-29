@@ -349,7 +349,7 @@ def test_typed_breaker(c, recover):
     from hermes_cli.kanban_db_dispatch import _record_task_failure
     t = card(c)
     assert _record_task_failure(c, t, 'provider denied access', outcome='provider_rejected',
-                                force_trip=True, block_kind='needs_input')
+                                force_trip=True, block_kind='capability')
     assert rows(c) == [('breaker', 'provider_rejected', event(c))]
     c.execute('DELETE FROM task_waits')
     recover()

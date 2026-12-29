@@ -223,18 +223,31 @@ def _predicate(spec, at):
     raise WaitRefused('invalid park predicate')
 
 
+def creation_hold(data):
+    # The reason alone is caller-controlled. Only pre-tag creation events
+    # lack every explicit block provenance field.
+    explicit = {'kind', 'source_status', 'recurrences', 'classified_in_place',
+                'requested_kind', 'rekind_reason'}
+    return data.get('source') == 'initial_status' or (
+        data.get('reason') == 'created with initial_status=blocked' and explicit.isdisjoint(data)
+    )
+
+
 def _specs(kind, data, body, at):
     if data.get('waits'):
         return [(name, _target(name, target), None) for name, target in data['waits']]
     if kind == 'block_loop_detected':
         questions = [spec for spec in _text_specs(at, data.get('reason')) if spec[0] in ('ruling', 'person_step')]
         return questions or ([('person_step', 'triage', None)] if data.get('kind') == 'needs_input' else [])
-    if data.get('source') == 'initial_status':
+    if kind == 'blocked' and creation_hold(data):
         return [('start_hold', None, None)]
     if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
         return [('host_load', None, None), *_text_specs(at, data.get('reason'), body)]
     if kind == 'gave_up':
-        return [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
+        specs = [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
+        if data.get('block_kind') == 'needs_input':
+            specs.append(('person_step', 'needs_input', None))
+        return specs
     wake = {'scheduled': 'until', 'schedule_wake_set': 'wake_at'}.get(kind)
     if wake and type(data.get(wake)) is int:
         timer = [('time', None, data[wake])]
@@ -277,9 +290,12 @@ def _counter_only(data):
 
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
+        # Untyped trips release automatically on reassignment. A typed trip
+        # carries an explicit operator gate even after event retention.
+        operator = name in _OPERATOR and not (name == 'breaker' and not data.get('block_kind'))
         wid = open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
-                  reason=data.get('reason'), resume_status=data.get('source_status'),
-                  release_by='operator' if name in _OPERATOR else 'auto',
+                  reason=data.get('reason', data.get('error')), resume_status=data.get('source_status'),
+                  release_by='operator' if operator else 'auto',
                   source=source, event_id=event_id, run_id=run_id)
         # Keep provenance across pruning without imposing a second, sticky limit.
         if name == 'breaker' and _counter_only(data):
@@ -319,9 +335,10 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             return
         status = status or row[0]
     if kind == 'assigned' and data.get('assignee') and data.get('assignee') != data.get('from'):
-        # The paired explicit block of a typed failure still requires an unblock.
-        if not conn.execute('SELECT block_kind FROM tasks WHERE id=?', (task_id,)).fetchone()[0]:
-            close_waits(conn, task_id, scope='park', kind='breaker', state='released', closed_by='assigned')
+        # tasks.block_kind persists across unblocks for recurrence tracking.
+        automatic = [w.id for w in park(conn, task_id) if w.kind == 'breaker' and w.release_by == 'auto']
+        if automatic:
+            close_waits(conn, task_id, ids=automatic, state='released', closed_by='assigned')
     if status not in PARKED and status != 'triage':
         close_waits(conn, task_id, scope='park', state='released')
     elif kind in OPENERS:
@@ -390,14 +407,14 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
-    for wid, name, origin, opened, state, target, due, writer, closer in waits:
+    for wid, name, origin, opened, state, target, due, writer, closer, release_by in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
             if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
         elif (name == 'breaker' and writer in ('event', 'backfill') and kind == 'gave_up'
-              and _counter_only(data)):
+              and (_counter_only(data) or (not data.get('block_kind') and release_by != 'auto'))):
             replace.append(wid)
         elif stale or (status == 'triage' and not specs) or ((name == 'unknown' or (eid and writer in ('event', 'backfill')))
                        and (name, target, due) not in specs):
@@ -429,7 +446,7 @@ def reconcile(conn, candidates=None, *, apply=True):
     # Only open waits are indexed. Group history once rather than scan it for each card.
     by_card = {}
     for tid, *wait in conn.execute(
-            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by "
+            "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,w.closed_by,w.release_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled','triage')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):

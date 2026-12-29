@@ -69,6 +69,54 @@ def test_shadow(c, home, caplog):
     assert 'shadow' in caplog.text and t in caplog.text
 
 
+def test_pre_tag_creation(c):
+    parent = card(c)
+    child = card(c, initial_status='blocked', parents=[parent])
+    explicit = card(c)
+    reason = 'created with initial_status=blocked'
+    assert kb.block_task(c, explicit, kind='capability', reason=reason)
+    kb.link_tasks(c, parent, explicit)
+    c.execute("UPDATE task_events SET payload=json_object('reason',?) WHERE task_id=? AND kind='blocked'",
+              (reason, child))
+    c.execute('DELETE FROM task_waits')
+    waits.reconcile(c)
+    prune(c)
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+    kb.recompute_ready(c)
+    assert kb.get_task(c, child).status == 'ready'
+    assert kb.get_task(c, explicit).status == 'blocked'
+
+
+def test_reassign_after_old_label(c):
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    t = card(c)
+    assert kb.block_task(c, t, kind='capability', reason='old')
+    assert kb.unblock_task(c, t)
+    assert _record_task_failure(c, t, 'crash', outcome='crashed', force_trip=True)
+    # Existing W1 projections marked every breaker as operator-only.
+    c.execute("UPDATE task_waits SET release_by='operator' WHERE kind='breaker'")
+    waits.reconcile(c)
+    prune(c)
+    assert kb.assign_task(c, t, 'coder')
+    assert kb.recompute_ready(c) == 1
+
+
+def test_automatic_question(c):
+    from hermes_cli.kanban_db_dispatch import _record_task_failure
+    t = card(c)
+    reason = 'Choose a valid model pin'
+    assert _record_task_failure(c, t, reason, outcome='spawn_failed', force_trip=True, block_kind='needs_input')
+    for _ in range(2):
+        assert [(r['task_id'], r['reason']) for r in kb.needs_input_page_candidates(c)] == [(t, reason)]
+        c.execute('DELETE FROM task_waits')
+        waits.reconcile(c)
+    prune(c)
+    assert kb.assign_task(c, t, 'coder')
+    assert not kb.recompute_ready(c)
+    kb.add_comment(c, t, 'apollo', 'APOLLO RULED yes')
+    assert not kb.needs_input_page_candidates(c)
+
+
 def test_breaker(c):
     from hermes_cli.kanban_db_dispatch import _record_task_failure
     t = card(c)
