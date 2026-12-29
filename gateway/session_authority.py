@@ -1606,6 +1606,10 @@ class SessionAuthority:
             if first is not None and live.source.platform == Platform.LOCAL:
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
+            if first is not None and getattr(self.runner, '_external_drain_active', False):
+                from gateway.session_ingress import waits_out_external_drain
+                if waits_out_external_drain(self, ref, first):
+                    raise AuthorityRefusal('runtime_draining')  # stays queued: resume_paused_drains wakes it
             from gateway.session_queue_batch import claim_ready, compile_claim, ready_batch
             batch = await ready_batch(self, ref, live, pending)
             prepared = compile_claim(first, batch)

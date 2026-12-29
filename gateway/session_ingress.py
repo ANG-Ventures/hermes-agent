@@ -174,9 +174,25 @@ async def previous_reply_out(authority, ref, live):
     return True
 
 
+def waits_out_external_drain(authority, ref, row):
+    """A person's message, which an operator's external drain keeps queued: claimed, the turn gate in
+    ``_handle_message`` would answer it with the maintenance notice and settle it. That gate lets internal and API
+    turns run, and managed workers never reach it. A finite prompt (``chat -q``) still gets the notice: its caller
+    waits for a verdict."""
+    payload = row['payload']
+    if 'native_text_v1' in payload:
+        return True
+    from gateway.config import Platform
+    from gateway.session_managed_worker import managed_policy
+    from gateway.session_operator import is_viewer_input
+    return (is_viewer_input(row) and payload.get('finite') is not True
+            and authority.sessions[ref.session_id].source.platform != Platform.API_SERVER
+            and managed_policy(authority, ref) is None)
+
+
 def resume_paused_drains(runner):
-    """A restart was called off and no external drain is on: messages whose drain exited for it are answered now,
-    not at the chat's next message. No-op for a profile that is being retired."""
+    """A restart was called off or an external drain lifted, and the other is not on: messages whose drain exited
+    for it are answered now, not at the chat's next message. No-op for a profile that is being retired."""
     from gateway.session_authorities import serving_authorities
     for authority in serving_authorities(runner):
         paused, authority.paused_by_drain = authority.paused_by_drain, {}
@@ -377,6 +393,8 @@ def pause_notice(authority, ref, reason):
     live.pause_notified_at = now
     if reason == 'runtime_draining':
         # Transient: the row runs when the restarted owner drains it, so /reset would be wrong advice.
+        if getattr(authority.runner, '_external_drain_active', False) and not authority.runner._draining:
+            return '⏳ Hermes is paused for maintenance — your message is saved and will be answered when it is back.'
         return '⏳ Hermes is restarting — your message is saved and will be answered when it is back.'
     if reason == 'session_busy':
         # Transient: queued behind work already running on this conversation (a worker execution).
@@ -456,6 +474,8 @@ async def _execute_claimed(authority, ref, row):
     # Only an adapter task awaiting a native waiter drains the adapter's pending slot after this turn;
     # a relay or restart-recovered row has none, so nothing may be parked there for it (#137565).
     event._adapter_drains_after = native
+    # Claimed before any external drain began (the claim refuses it during one), so one that begins now runs it.
+    event._claimed_before_external_drain = waits_out_external_drain(authority, ref, row)
     event._reply_route = route  # the chat its no-waiter reply goes to: a /new moves the session off it meanwhile
     event._admission_raw = raw  # its own owner (or none) for its turn and its no-waiter reply
     if event.internal and 'gateway_session_id' in event.metadata:

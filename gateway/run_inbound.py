@@ -1691,8 +1691,8 @@ class GatewayInboundMixin(
                 return None
             # External-drain new-turn gate: when NAS engaged an external drain (.drain_request.json,
             # seen by _drain_control_watcher), refuse to START new turns so the in-flight set can
-            # only fall to zero. Reversible.
-            if self._external_drain_active:
+            # only fall to zero. Reversible. The durable queue keeps a person's message queued instead.
+            if self._external_drain_active and getattr(event, "_claimed_before_external_drain", False) is not True:
                 logger.info("Refusing new turn for session %s — external drain active.", _quick_key)
                 return t("gateway.busy.draining_maintenance")
 
