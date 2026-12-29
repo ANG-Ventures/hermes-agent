@@ -64,7 +64,7 @@ def clear_skills_cache() -> None:
         _PARSE_MEMO_GEN += 1
         _PARSE_MEMO.clear()
         _DECLARED_NAMES.clear()
-    skills_refresh.drop_names()
+    skills_refresh.expire()  # the next new session's index too
 
 
 def _walk_dir_tree_signature(
