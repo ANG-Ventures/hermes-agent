@@ -2528,6 +2528,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
     return auto_blocked
 
 
+@_klh.around_crash_sweep
 def detect_crashed_workers(
     conn: sqlite3.Connection,
     *,
@@ -2585,7 +2586,6 @@ def detect_crashed_workers(
     # Worker-exit observer payloads (RFC #58548), collected inside the main
     # txn and fired only after every reclaim/accounting txn has committed.
     exited_hook_payloads: list[dict] = []
-    _klh.requeue_refused(conn)
     with _krec.journal_at_commit(conn), _kbc.write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, claim_lock, started_at, assignee, current_run_id, "
