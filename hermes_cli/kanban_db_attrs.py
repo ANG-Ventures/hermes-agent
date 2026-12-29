@@ -75,7 +75,7 @@ def _check(name: str, value: str) -> str:
     return value
 
 
-def _declarations(text, aliases):
+def _declarations(text, aliases, pin):
     from hermes_cli import kanban_db as kb, kanban_worker_pool as pool, kanban_host_capabilities as caps
     from hermes_cli import kanban_publish_line as publish, kanban_resources, kanban_studio_gap
 
@@ -90,14 +90,10 @@ def _declarations(text, aliases):
         for path in paths:
             yield "scope_path", path
     for m in publish._KIND_LINE.finditer(text):
-        kinds = [v.strip().lower() for v in m[1].split(",")]
-        if kb._FACTORY_NONCODE_KIND_RE.fullmatch(m[0]):
-            for kind in kinds:
-                yield "work_kind", kind.replace("-", "_")
-        else:
-            for kind in kinds:
-                if kind in publish._KINDS or kind in ("code", "research", "other"):
-                    yield "work_kind", kind
+        for token in m[1].split(","):
+            kind = token.strip().lower().replace("-", "_")
+            if kind in _KINDS:
+                yield "work_kind", kind
     for m in kb._FACTORY_FALLBACK_RE.finditer(text):
         if len(m[1].strip()) >= kb.FACTORY_FALLBACK_MIN_CHARS:
             yield "factory_fallback", m[1].strip()
@@ -109,30 +105,35 @@ def _declarations(text, aliases):
         yield "capability_gap", m[1].strip()
     if reason := kanban_resources.keep_alive_reason(text):
         yield "keep_alive", reason
-    if pin := pool.card_pin(text):
+    if pin:
         yield "host", pin
     for word in caps.declared_words(text):
         yield "requires", word
-    if aliases is None:  # standalone parser: raw declarations, without a fleet filter
-        aliases = re.findall(r"[\w.-]+", text)
     for host in pool.declared_reach(text, aliases):
         yield "reach", host
 
 
-def attrs_from_body(body: Optional[str], *, aliases: Optional[Iterable[str]] = None) -> tuple[Attr, ...]:
+def attrs_from_body(body: Optional[str], *, aliases: Iterable[str] = (),
+                    pin: Optional[str] = None) -> tuple[Attr, ...]:
     """Pure; supply the pool vocabulary to filter reach exactly as placement does."""
+    from hermes_cli import kanban_worker_pool as pool
+
     return tuple(Attr(k, v, "hard", "body", None, None, 0)
-                 for k, v in dict.fromkeys(_declarations(body or "", aliases)))
+                 for k, v in dict.fromkeys(_declarations(body or "", aliases, pin or pool.card_pin(body))))
 
 
 def board_attrs(body):
     from hermes_cli import kanban_db as kb, kanban_worker_pool as pool
 
-    aliases = ()
-    if pool.REACH_LINE_RE.search(body or ""):
-        cfg = pool.read_pool(kb.kanban_home() / "fleet")
-        aliases = (*cfg.reach_aliases, *cfg.hosts)
-    return attrs_from_body(body, aliases=aliases)
+    if not (pool.PIN_LINE_RE.search(body or "") or pool.REACH_LINE_RE.search(body or "")):
+        return attrs_from_body(body)
+    fleet = kb.kanban_home() / "fleet"
+    cfg = pool.read_pool(fleet, kanban_cfg=kb._board_home_kanban_cfg())
+    # No-plan placement still knows registry pins when pool validation fails.
+    hosts = cfg.hosts or pool.known_host_ids(fleet)
+    aliases = cfg.pin_aliases or pool.pin_aliases(fleet)
+    pin, ignored = pool.resolve_pin(body, hosts, aliases)
+    return attrs_from_body(body, aliases=(*cfg.reach_aliases, *cfg.hosts), pin=pin or ignored)
 
 
 def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Attr, ...]:
@@ -170,6 +171,9 @@ def set_attr(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, s
     from hermes_cli import kanban_db as kb
 
     with kb.write_txn(conn, allow_nested=True):
+        if source == "body" and any(row.value == value and row.source != "body"
+                                    for row in read_attrs(conn, task_id, name)):
+            return
         remove_attr(conn, task_id, name, value)
         _insert(conn, task_id, name, value, strength, source, reason)
 

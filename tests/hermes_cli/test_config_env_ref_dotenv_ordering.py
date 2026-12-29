@@ -222,6 +222,21 @@ def test_unresolved_ref_warns_when_no_dotenv_exists_at_all(
     assert "NO_DOTENV_REF is not set" in caplog.text
 
 
+def test_an_unset_ref_is_reported_once_per_profile(monkeypatch, tmp_path, caplog):
+    """A worker re-reads the root config all through its run: one line per reading profile, and the ref stays as is."""
+    monkeypatch.delenv("REREAD_REF", raising=False)
+    for home in ("a", "b"):
+        (tmp_path / home).mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / home))
+        for _ in range(3):
+            assert _expand_env_vars("${env:REREAD_REF}") == "${env:REREAD_REF}"
+    lines = [r.getMessage() for r in caplog.records if "REREAD_REF is not set" in r.getMessage()]
+    assert len(lines) == 2
+    assert str(tmp_path / "a") in lines[0] and str(tmp_path / "b") in lines[1]
+    monkeypatch.setenv("REREAD_REF", "now-set")
+    assert _expand_env_vars("${env:REREAD_REF}") == "now-set", "the report changes no read"
+
+
 # ---------------------------------------------------------------------------
 # End-to-end: a FRESH process on the real CLI import ordering
 # ---------------------------------------------------------------------------
