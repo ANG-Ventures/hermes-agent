@@ -1297,8 +1297,8 @@ class GatewayPlatformReconcileMixin:
         its config) are the ones only the profile's own secrets can tell (:func:`_credential_states`)."""
         from gateway.config import SHARED_LISTENER_MIRROR_PLATFORMS, Platform
         cfg = (getattr(self, "_profile_configs", None) or {}).get(profile_name)
-        home = (self._served_profile_homes or {}).get(profile_name)
-        live = self._profile_adapters.get(profile_name) or {}
+        home = (self._served_profile_homes or {}).get(profile_name)  # ty: ignore[missing-attribute]
+        live = self._profile_adapters.get(profile_name) or {}  # ty: ignore[missing-attribute]
         queued = (getattr(self, "_profile_failed_platforms", None) or {}).get(profile_name) or {}
         states, undecided = {}, {}
         if cfg is None or home is None:
@@ -1316,7 +1316,7 @@ class GatewayPlatformReconcileMixin:
     def _secondary_platform_states(self, profile_name: str) -> dict:
         states, undecided = self._secondary_states_in_memory(profile_name)
         if undecided:
-            states |= _credential_states(self._served_profile_homes[profile_name], undecided)
+            states |= _credential_states(self._served_profile_homes[profile_name], undecided)  # ty: ignore[missing-attribute]
         return states
 
     async def _secondary_states_off_loop(self, profile_names: Collection[str], only: Collection[str]) -> list[dict]:
@@ -1327,7 +1327,7 @@ class GatewayPlatformReconcileMixin:
         for name in profile_names:
             undecided = {p: c for p, c in self._secondary_states_in_memory(name)[1].items() if p.value in only}
             if undecided:
-                asked[name] = (self._served_profile_homes[name], undecided)
+                asked[name] = (self._served_profile_homes[name], undecided)  # ty: ignore[missing-attribute]
         answers = await asyncio.to_thread(
             lambda: {name: _credential_states(*ask) for name, ask in asked.items()}) if asked else {}
         result = []
