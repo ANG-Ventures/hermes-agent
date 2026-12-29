@@ -570,3 +570,12 @@ def test_backfill_does_not_report_failed_reads_as_empty(home):
     c.close()
     with pytest.raises(records.RecordsUnreadable):
         actors.backfill(c)
+
+
+def test_registry_file_with_a_bom_is_read(tmp_path):
+    from hermes_cli import kanban_actors as actors
+    path = tmp_path / 'actors.json'
+    path.write_text(json.dumps({'schema': actors.SCHEMA, 'external_prefixes': [], 'actors': [
+        {'id': 'ace', 'kind': 'person', 'operator': True, 'spawnable': False, 'aliases': [], 'assignee_label': None},
+    ]}), encoding='utf-8-sig')
+    assert actors.load(path)
