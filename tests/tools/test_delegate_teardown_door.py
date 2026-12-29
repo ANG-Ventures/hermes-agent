@@ -23,6 +23,7 @@ import ast
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+CHILDREN = "_active_children"
 DOOR = {"_teardown", "_release_hold"}
 CLOSERS = {"close", "release_clients"}
 # Modules that hold AIAgent instances and could close a child.
@@ -82,12 +83,14 @@ def delegate_close_offenders(src: str):
 
 def _reads_active_children(expr) -> bool:
     return any(
-        isinstance(x, ast.Attribute) and x.attr == "_active_children" for x in ast.walk(expr)
+        isinstance(x, ast.Attribute) and x.attr == CHILDREN for x in ast.walk(expr)
     )
 
 
 def child_loop_offenders(src: str, label: str):
     """(loops that close children, offenders) for one module's source."""
+    if CHILDREN not in src:
+        return [], []  # no loop below can read it: skip the parse
     tree = ast.parse(src)
     loops, bad = [], []
     scopes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
