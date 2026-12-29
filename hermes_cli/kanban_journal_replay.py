@@ -15,7 +15,8 @@ What replay restores, and what it deliberately does not:
 * **Comment bodies -- the reason this exists.** ``comment_body`` records carry
   the full text, so threads written after the snapshot come back. On
   2026-09-21 the subs-ace comment threads were the ONLY unrecoverable part of
-  the wipe (card t_357330bf); everything else could be reconstructed.
+  the wipe (card t_357330bf); everything else could be reconstructed. A comment
+  keeps its id, which events and records refer to.
 * **Status / lifecycle events** are replayed into ``task_events`` so the
   audit trail is continuous across the restore seam.
 * **Close conditions** come back from ``close_condition`` records, each the whole
@@ -176,6 +177,7 @@ def replay_into(
             payload = record.get("payload") or {}
             if not isinstance(payload, dict):
                 payload = {}
+            closes.saw(kind, payload)
 
             if task_id and task_id not in known:
                 # An event for a task the snapshot never had. Reported, not
@@ -214,7 +216,6 @@ def replay_into(
                     dupe_args.append(grant_id)
                 dupe = conn.execute(dupe_sql, dupe_args).fetchone()
                 if dupe:
-                    closes.comment(payload, dupe[0])
                     result.comments_already_present += 1
                     continue
                 if has_grant_col and grant_id and (ksg.parse_granted_author(author) or (None, None))[1] == grant_id:
@@ -235,8 +236,8 @@ def replay_into(
                         continue
                 # grant_id survives the restore into a migrated board; into a
                 # pre-migration board the marked author still carries the grant id.
-                cols = ["task_id", "author", "body", "run_id", "session_ref", "created_at"]
-                vals = [task_id, author, body, record.get("run_id"),
+                cols = ["id", "task_id", "author", "body", "run_id", "session_ref", "created_at"]
+                vals = [closes.comment_id(payload), task_id, author, body, record.get("run_id"),
                         payload.get("session_ref"), created]
                 if has_grant_col:
                     cols.append("grant_id")
@@ -253,7 +254,6 @@ def replay_into(
                     + ", ".join("?" * len(cols)) + ")",
                     vals,
                 )
-                closes.comment(payload, cur.lastrowid)
                 if has_actors:  # a snapshot can predate the actor columns
                     from hermes_cli.kanban_actors import stamp_comment
 
@@ -327,15 +327,14 @@ def replay_into(
                 "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? "
                 "AND created_at = ?",
                 (task_id, kind, int(ts)),
-            ).fetchone()
+            ).fetchone() if kind != kanban_records_close.EVENT_KIND else closes.had_event(task_id, payload, int(ts))
             if dupe:
                 continue
-            cur = conn.execute(
+            conn.execute(
                 "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
                 (task_id, record.get("run_id"), kind, pl, int(ts)),
             )
-            closes.event(kind, cur.lastrowid, task_id, payload)
             result.events_restored += 1
 
         result.closes_restored, result.closes_dropped = closes.finish()

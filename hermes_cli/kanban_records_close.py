@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import time
+from collections import Counter
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
@@ -19,6 +20,7 @@ _DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
 # Scheduler job ids, not caller-supplied actor names (review-merge-pass and review-card-closer).
 _CLOSERS = {"c6c86efd0ac8", "1cd274c546db"}
 JOURNAL_KIND = "close_condition"
+EVENT_KIND = "close_record"
 
 
 @dataclass(frozen=True)
@@ -155,23 +157,33 @@ def _journal(conn, tid):
 
 
 class Replay:
-    """Puts the journaled rows back on a restored board, for :mod:`hermes_cli.kanban_journal_replay`. A comment can get
-    another id there, and a gate is ordered by comment id, so the rows are written once every comment is back."""
+    """Puts the journaled rows back on a restored board, for :mod:`hermes_cli.kanban_journal_replay`. A gate is ordered
+    by comment id and a close event covers comments up to an id, so ids keep their meaning: a comment comes back under
+    its own, and the id of one that stays lost is never given out again."""
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
         self._columns = [r[1] for r in conn.execute("PRAGMA table_info(close_conditions)")]
-        self._kept = conn.execute("SELECT coalesce(max(id), 0) FROM task_comments").fetchone()[0]
-        self._ids: dict[int, int] = {}   # journaled comment id -> id on this board
+        self._last_id = 0
         self._rows: dict[str, dict] = {}
-        self._events: list[tuple[int, str, int]] = []
         # Read before the replay adds anything: a line is compared with what the snapshot had.
         self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
                          if "seq" in self._columns else ())
+        self._had_events = Counter(tuple(r) for r in conn.execute(
+            "SELECT task_id, created_at, json_extract(payload, '$.action'), json_extract(payload, '$.through_comment') "
+            "FROM task_events WHERE kind=?", (EVENT_KIND,)))
 
-    def comment(self, payload: dict, cid: int | None) -> None:
-        if cid and payload.get("comment_id"):
-            self._ids[payload["comment_id"]] = cid
+    def saw(self, kind: str, payload: dict) -> None:
+        """Every line, also one of a card the snapshot never had."""
+        field = {"commented": "comment_id", "comment_body": "comment_id", JOURNAL_KIND: "comment_id",
+                 EVENT_KIND: "through_comment"}.get(kind)
+        self._last_id = max(self._last_id, payload.get(field) or 0)
+
+    def comment_id(self, payload: dict) -> int | None:
+        """The id to restore a comment under. None, the next free one, when another comment has it: two histories of
+        one board, the first of them restored without its journal."""
+        cid = payload.get("comment_id") or None
+        return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
 
     def took(self, kind: str, tid: str | None, payload: dict) -> bool:
         if kind != JOURNAL_KIND:
@@ -180,21 +192,17 @@ class Replay:
             self._rows[tid] = payload   # a line has the whole row: the last one is what was lost
         return True
 
-    def event(self, kind: str, eid: int | None, tid: str, payload: dict) -> None:
-        if eid and kind == "close_record" and isinstance(payload.get("through_comment"), int):
-            self._events.append((eid, tid, payload["through_comment"]))
-
-    def _translate_events(self) -> None:
-        """A comment id of the lost board would outrank the comments still to come."""
-        was = {new: old for old, new in self._ids.items()}
-        for eid, tid, through in self._events:
-            ids = [r[0] for r in self._conn.execute("SELECT id FROM task_comments WHERE task_id=?", (tid,))]
-            self._conn.execute("UPDATE task_events SET payload=json_set(payload, '$.through_comment', ?) WHERE id=?",
-                               (max((i for i in ids if was.get(i, i) <= through), default=0), eid))
+    def had_event(self, tid: str, payload: dict, second: int) -> bool:
+        """One line for one event of the snapshot: two closes of a card in one second are two events."""
+        key = (tid, second, payload.get("action"), payload.get("through_comment"))
+        self._had_events[key] -= 1
+        return self._had_events[key] >= 0
 
     def finish(self) -> tuple[int, int]:
         """``(restored, dropped)``. A snapshot from before the table has no place for the rows."""
-        self._translate_events()
+        if not self._conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'",
+                                  (self._last_id,)).rowcount:
+            self._conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (self._last_id,))
         if not self._columns:
             if self._rows:
                 logging.getLogger(__name__).warning(
@@ -202,12 +210,9 @@ class Replay:
             return 0, len(self._rows)
         newer = {tid: row for tid, row in self._rows.items() if tid not in self._had or row["seq"] > self._had[tid]}
         for tid, row in newer.items():
-            cid = row.get("comment_id")
-            # A comment that did not come back leaves no id: a later one must not lose to a number of the lost board.
-            cid = self._ids.get(cid, cid if cid and cid <= self._kept else None)
             self._conn.execute(f"INSERT OR REPLACE INTO close_conditions({', '.join(self._columns)}) "
                                f"VALUES({', '.join('?' * len(self._columns))})",
-                               [{**row, "task_id": tid, "comment_id": cid}.get(c) for c in self._columns])
+                               [{**row, "task_id": tid}.get(c) for c in self._columns])
         return len(newer), 0
 
 
@@ -326,7 +331,7 @@ def _command(args: argparse.Namespace) -> int:
                                 "WHERE task_id=? AND state='open'", (state, value, who, now, proof, tid)).rowcount:
                 raise ValueError(f"{tid}: no open condition")
         through = conn.execute("SELECT coalesce(max(id), 0) FROM task_comments WHERE task_id=?", (tid,)).fetchone()[0]
-        kb._append_event(conn, tid, "close_record", {"action": verb, "through_comment": through})
+        kb._append_event(conn, tid, EVENT_KIND, {"action": verb, "through_comment": through})
         _journal(conn, tid)
     print(f"{tid}: {state}")
     return 0
