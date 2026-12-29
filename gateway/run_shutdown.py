@@ -750,15 +750,13 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         self._external_drain_active = False
         if self._draining or not self._running:
             logger.info(
-                "External drain marker cleared during shutdown — not reverting "
-                "to running (shutdown takes precedence)."
-            )
+                "External drain marker cleared during shutdown — not reverting to running (shutdown takes precedence).")
             return
-        logger.info(
-            "External drain RELEASED (.drain_request.json removed) — "
-            "re-accepting new turns; gateway_state -> %s.", self._serving_state(),
-        )
+        logger.info("External drain RELEASED (.drain_request.json removed) — "
+                    "re-accepting new turns; gateway_state -> %s.", self._serving_state())
         self._update_runtime_status(self._serving_state())
+        from gateway.session_ingress import resume_paused_drains
+        resume_paused_drains(self)  # a restart called off during this drain left them to it
 
     async def _drain_control_watcher(self, interval: float = 1.0) -> None:
         """Poll ``.drain_request.json`` at 1s: present -> enter drain, absent -> exit; a stale epoch = absent."""

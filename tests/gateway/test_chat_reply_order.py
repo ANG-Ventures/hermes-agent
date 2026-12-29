@@ -325,6 +325,28 @@ async def test_a_restart_waits_for_the_send_and_a_cancelled_one_strands_nothing(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('lifted_first', ['restart', 'external drain'])
+async def test_a_cancelled_restart_leaves_the_queue_to_an_operators_drain(monkeypatch, durable_chat_queue, lifted_first):
+    """Under an external drain a claimed message is answered with the maintenance notice and is gone."""
+    from gateway.restart_when_idle import _reopen_after_restart
+    chat = await _chat(monkeypatch)
+    await _sending(chat, 'one')
+    chat.runner._draining = True
+    monkeypatch.setattr(chat.runner, '_running', True)
+    chat.runner._enter_external_drain()
+    chat.adapter.release('reply to one')
+    await _drain_exited(chat)
+    lifts = [lambda: _reopen_after_restart(chat.runner, 'test'), chat.runner._exit_external_drain]
+    first, last = lifts if lifted_first == 'restart' else reversed(lifts)
+    first()
+    [live] = chat.authority.sessions.values()
+    assert live.task.done(), 'a drain woke while the gateway still refuses turns'
+    assert _statuses(chat.authority) == {'one': 'terminal', 'two': 'queued'}
+    last()
+    await _answered(chat, 'one', 'two')
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
 async def test_a_reply_handed_over_during_a_restart_wait_is_waited_for(monkeypatch, durable_chat_queue, held):
     """The turn ends after the restart was requested: its send is still work the restart waits for."""

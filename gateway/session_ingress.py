@@ -157,8 +157,8 @@ async def previous_reply_out(authority, ref, live):
 
 
 def resume_paused_drains(runner):
-    """A restart was called off: messages whose drain exited for it are answered now, not at the chat's next
-    message. No-op for a profile that is being retired."""
+    """A restart was called off and no external drain is on: messages whose drain exited for it are answered now,
+    not at the chat's next message. No-op for a profile that is being retired."""
     from gateway.session_authorities import serving_authorities
     for authority in serving_authorities(runner):
         paused, authority.paused_by_drain = authority.paused_by_drain, {}
