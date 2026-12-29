@@ -140,7 +140,20 @@ Path("prompts.jsonl").write_text('{"prompt": "x"}\\n', encoding="utf-8")
 sys.argv = [runner, "--dataset_file=prompts.jsonl", "--batch_size=1", "--run_name=x", "--num_workers=1"]
 runpy.run_path(runner, run_name="__main__")
 """
+# The TUI's stdio backend and its slash worker, as ``python -m`` starts them. Each is stopped after its heavy imports.
+_TUI = "from tui_gateway import entry as m; m._claim_launch_home = report; m.main()"
+_SLASH = """
+from tui_gateway import slash_worker as m
+def stop():
+    sys.argv = ["x", "nested"]
+    report()
+m._prepare_slash_worker_runtime = stop
+sys.argv = ["x", "--session-key", "s"]
+m.main()
+"""
 _UNSTAMPED = [
+    pytest.param(_TUI, id="tui"),
+    pytest.param(_SLASH, id="slash-worker"),
     pytest.param("from agent.transports import hermes_tools_mcp_server as m; m._build_server = report; m.main()",
                  id="codex-tools-server"),  # codex_app_server hands the card to this process alone
     pytest.param("from agent import legacy_cli as m; m.main(['-q', 'x'], run=report)", id="hermes-agent"),
@@ -148,6 +161,17 @@ _UNSTAMPED = [
                  id="compute-host"),  # HostSupervisor starts it with this process's environment, unsealed
     pytest.param("import fire, runpy; fire.Fire = report; runpy.run_path('cli.py', run_name='__main__')", id="cli.py"),
 ]
+
+
+# Stamped with its own pid where asked, then: does a profile limited to the file tools still get the kanban ones?
+_FORCED = f"""
+if os.environ.pop("STAMP", ""):
+    os.environ[{dc.KANBAN_OWNER_PID_ENV!r}] = str(os.getpid())
+def report(*_a, **_k):
+    from tools.toolsets import _select_tool_names
+    print("FORCED", "kanban_complete" in _select_tool_names(["file"], None, True), flush=True)
+    os._exit(0)
+"""
 
 
 _DISPATCHED = {"HERMES_KANBAN_TASK": "t_1", "HERMES_KANBAN_RUN_ID": "7", dc.KANBAN_OWNER_PID_ENV: dc.KANBAN_OWNER_PID_PENDING}
@@ -184,6 +208,16 @@ def _state(start: str, *, mark: str = "REPORT ", **card: str) -> str:
 @pytest.mark.parametrize("start", _UNSTAMPED)
 def test_a_process_given_a_card_without_an_owner_stamp_does_not_own_it(clean, start):
     assert _state(start, HERMES_KANBAN_TASK="t_1") == 'REPORT ["nested", false, "t_1", null]'
+
+
+@pytest.mark.parametrize("start", [pytest.param(_TUI, id="tui"), pytest.param(_SLASH, id="slash-worker")])
+@pytest.mark.parametrize(("card", "forced"), [
+    pytest.param({}, False, id="no-card"),
+    pytest.param({"HERMES_KANBAN_TASK": "t_1"}, False, id="unstamped"),  # D3-18: the variable alone is no grant
+    pytest.param({"HERMES_KANBAN_TASK": "t_1", "STAMP": "own"}, True, id="stamped"),
+])
+def test_a_tui_process_is_forced_to_carry_the_kanban_tools_only_for_a_card_it_owns(clean, start, card, forced):
+    assert _state(f"{_FORCED}\n{start}", mark="FORCED ", **card) == f"FORCED {forced}"
 
 
 @pytest.mark.parametrize("start", [pytest.param(_ACP, id="hermes-acp"), pytest.param(_BATCH, id="batch-runner")])
