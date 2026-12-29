@@ -145,7 +145,7 @@ def test_two_homes_in_one_process_do_not_share_an_answer(home, tmp_path, monkeyp
         for h, mode in ((home, "shadow"), (other, "on")):
             monkeypatch.setenv("HERMES_HOME", str(h))
             assert record_switch.mode("prs") == mode
-        monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)   # it ignores the next one
+        monkeypatch.delenv("HERMES_KANBAN_SANDBOX", raising=False)  # kanban-sandbox: off — it ignores HERMES_KANBAN_HOME, which the next line pins under tmp_path
         monkeypatch.setenv("HERMES_KANBAN_HOME", str(home))
         assert record_switch.mode("prs") == "shadow"
         monkeypatch.delenv("HERMES_KANBAN_HOME")

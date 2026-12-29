@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""Refuse a branch push whose commit fails a lint CI blocks on (t_ea44d752).
+
+The pool's git pre-push hook (hermes-home ``scripts/worker-pre-push.sh``, on every worker host) runs the pushed
+checkout's own ``scripts/prepush-lints.py`` and refuses the push when it exits non-zero. This is that file for
+hermes-agent: ``scripts/check --blocking`` on the pushed commit, against its merge-base with main. CI does not hold a
+merge here, so between 2026-12-26 and 12-29 ten pull requests merged with findings their own lint job had not
+reported yet. ``scripts/pre_push.py`` is another thing: the opt-in hook of a contributor's clone
+(``scripts/check --install-hook pre-push``).
+
+Exit 1 refuses, and only for a finding the push adds. A failed check runs again on the merge-base; when every line it
+prints was printed there too (line numbers aside), the finding is main's: it is named and the push goes on.
+Anything else (no merge-base, no Python 3.11, a crash, the time limit) prints why nothing was judged and lets the push
+go on: CI still judges it.
+
+Not judged: a push to main or a tag, a delete, a commit older than ``--blocking``, a lane push (HERMES_GH_LANE without
+HERMES_PROFILE).
+
+Off: ``PREPUSH_LINTS=0``, as in hermes-home. From a kanban worker (HERMES_KANBAN_TASK or HERMES_KANBAN_WORKSPACE, or a
+checkout path that names a card) it also needs ``PREPUSH_LINTS_WHY`` with at least 20 characters; the bypass is written
+to ``<git dir>/prepush-lints-bypass.jsonl`` and printed, for the handback to quote.
+
+argv: ``<remote name> <remote url>``; stdin: git's pre-push ref lines. Runs on Python 3.9 (macOS) and starts
+scripts/check with a newer one.
+"""
+
+import collections
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+TAG = "pre-push lints:"
+TIME_LIMIT_S = 240  # limit-reason: a loaded pool host took 60 s; past this the push is not worth holding
+WHY_MIN = 20  # limit-reason: hermes-home scripts/prepush-lints.py WHY_MIN
+WORKER_ENV = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE")
+_CARD = re.compile(r"(?:^|/)(?:kb-)?(t_[0-9a-f]{8})(?=/|$|[-_.])")
+_BLOCK = re.compile(r"^=== (\S+) \((failed|ok)\) ===$")
+_SNAPSHOT = re.compile(r"\S*hermes-check-tree-[^/\\\s]+[/\\]tree[/\\]?")
+_NEW_ENOUGH = "import sys; raise SystemExit(sys.version_info < (3, 11))"
+
+
+def say(message):
+    print("%s %s" % (TAG, message), file=sys.stderr, flush=True)
+
+
+def clean_env():
+    """Git exports its own GIT_DIR and friends to a hook; a check that runs git elsewhere must not inherit them."""
+    keep = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM")
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in keep}
+
+
+def git(top, *args):
+    """stdout of a git command, "" when it fails."""
+    done = subprocess.run(["git", "-C", top] + list(args), capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", env=clean_env(), stdin=subprocess.DEVNULL, timeout=60, check=False)
+    return done.stdout.strip() if done.returncode == 0 else ""
+
+
+def switched_off(top, refs):
+    """None when the check is on, else the exit code of a push that turned it off."""
+    if os.environ.get("PREPUSH_LINTS", "1").strip() != "0":
+        return None
+    workspace = os.environ.get(WORKER_ENV[1], "")
+    cards = _CARD.findall(workspace + "/" + top)
+    if not cards and not any(os.environ.get(name, "").strip() for name in WORKER_ENV):
+        say("off (PREPUSH_LINTS=0)")
+        return 0
+    why = os.environ.get("PREPUSH_LINTS_WHY", "").strip()
+    if len(why) < WHY_MIN:
+        say('REFUSED: PREPUSH_LINTS=0 from a kanban worker needs PREPUSH_LINTS_WHY="<why, at least %d characters>".'
+            " A finding main already has does not refuse, so push without PREPUSH_LINTS=0 first." % WHY_MIN)
+        return 1
+    row = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                      "card": os.environ.get(WORKER_ENV[0], "").strip() or (cards[-1] if cards else ""),
+                      "refs": [{"ref": ref[2], "sha": ref[1]} for ref in refs], "why": why}, sort_keys=True)
+    path = os.path.join(git(top, "rev-parse", "--path-format=absolute", "--git-common-dir"), "prepush-lints-bypass.jsonl")
+    try:
+        with open(path, "a", encoding="utf-8") as ledger:
+            ledger.write(row + "\n")
+    except OSError as exc:
+        say("REFUSED: PREPUSH_LINTS=0 could not be recorded in %s (%s)" % (path, exc))
+        return 1
+    say("off (PREPUSH_LINTS=0), recorded in %s. Quote this row in the handback:\n  %s" % (path, row))
+    return 0
+
+
+def python(top):
+    """A Python 3.11+ for scripts/check: the checkout's own, ours, else a newer one on PATH; "" when there is none."""
+    names = ["python3.%d" % minor for minor in (14, 13, 12, 11)] + ["python3"]
+    paths = [os.path.join(top, ".venv", "bin", "python"), sys.executable] + [shutil.which(name) for name in names]
+    for path in paths:
+        if path and os.access(path, os.X_OK):
+            if subprocess.run([path, "-c", _NEW_ENOUGH], stdin=subprocess.DEVNULL, timeout=30, check=False).returncode == 0:
+                return path
+    return ""
+
+
+def merge_base(top, remote, sha):
+    for ref in ("refs/remotes/%s/main" % remote, "refs/remotes/origin/main"):
+        base = git(top, "merge-base", sha, ref)
+        if base:
+            return base
+    return ""
+
+
+def failures(report):
+    """{check: its output lines} for each failed check in a scripts/check report."""
+    out, name = {}, None
+    for line in report.splitlines():
+        block = _BLOCK.match(line)
+        if block or line.startswith("scripts/check: "):
+            name = block.group(1) if block and block.group(2) == "failed" else None
+            if name:
+                out[name] = []
+        elif name:
+            out[name].append(line)
+    return out
+
+
+def _comparable(lines):
+    """Finding lines without what moves when nothing about them changed: the snapshot's path and every number."""
+    return collections.Counter(re.sub(r"\d+", "N", _SNAPSHOT.sub("", line)).strip() for line in lines if line.strip())
+
+
+def added(head, base):
+    """The failed checks that print a line at the pushed commit they do not print, as often, at the merge-base."""
+    return [name for name, lines in head.items()
+            if name not in base or _comparable(lines) - _comparable(base[name]) or not _comparable(lines)]
+
+
+def check(py, top, deadline, *args):
+    """(exit code, report) of the checkout's scripts/check."""
+    done = subprocess.run([py, os.path.join(top, "scripts", "check"), "--blocking"] + list(args), cwd=top,
+                          env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, encoding="utf-8", errors="replace", timeout=max(1.0, deadline - time.monotonic()),
+                          check=False)
+    return done.returncode, done.stdout
+
+
+def judge(py, top, remote, ref):
+    """True when the push of this ref is refused."""
+    start = time.monotonic()
+    local, sha, target = ref[0], ref[1], ref[2]
+    if not sha.strip("0") or target == "refs/heads/main" or target.startswith("refs/tags/"):
+        return False
+    if '"--blocking"' not in git(top, "show", sha + ":scripts/check"):
+        say("%s not judged: its scripts/check has no --blocking (rebase on main to get it)" % local)
+        return False
+    base = merge_base(top, remote, sha)
+    if not base:
+        say("%s not judged: no merge-base with origin/main here (git fetch origin main); CI judges it" % local)
+        return False
+    if base == sha:
+        return False
+    deadline = start + TIME_LIMIT_S
+    code, report = check(py, top, deadline, "--commit", sha, "--base", base)
+    head = failures(report)
+    if code != 0 and not head:
+        say("%s not judged: scripts/check exited %d; CI judges it\n%s" % (local, code, report[-2000:].strip()))
+        return False
+    mine = []
+    if head:
+        _, at_base = check(py, top, deadline, "--full", "--only", ",".join(head), "--commit", base, "--base", base)
+        mine = added(head, failures(at_base))
+        inherited = [name for name in head if name not in mine]
+        if inherited:
+            say("red before this push too, at the merge-base %s: %s" % (base[:12], ", ".join(inherited)))
+    took = time.monotonic() - start
+    if not mine:
+        say("scripts/check --blocking on %s: nothing new red (%.0f s)" % (sha[:12], took))
+        return False
+    for name in mine:
+        print("\n=== %s ===\n%s" % (name, "\n".join(head[name]).strip()), file=sys.stderr)
+    say("REFUSED %s (%s): %s failed (%.0f s). CI's Python lints job blocks on the same." % (
+        local, sha[:12], ", ".join(mine), took))
+    say("  fix, commit, then: python3 scripts/check --only %s   and push again" % ",".join(mine))
+    say('  off for one push: PREPUSH_LINTS=0 PREPUSH_LINTS_WHY="<why, at least %d characters>"' % WHY_MIN)
+    return True
+
+
+def main(argv):
+    remote = argv[0] if argv else "origin"
+    refs = [line.split() for line in sys.stdin.read().splitlines() if len(line.split()) == 4]
+    top = git(".", "rev-parse", "--show-toplevel") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if not refs or os.environ.get("PREPUSH_LINTS_RAN") == "1":
+        return 0
+    if os.environ.get("HERMES_GH_LANE", "").strip() and not os.environ.get("HERMES_PROFILE", "").strip():
+        say("not judged: lane push (HERMES_GH_LANE)")
+        return 0
+    off = switched_off(top, refs)
+    if off is not None:
+        return off
+    py = python(top)
+    if not py:
+        say("not judged: scripts/check needs Python 3.11 and this host has none on PATH; CI judges the push")
+        return 0
+    try:
+        return int(any([judge(py, top, remote, ref) for ref in refs]))
+    except (OSError, subprocess.SubprocessError) as exc:
+        say("not judged: %s; CI judges the push" % exc)
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
