@@ -138,10 +138,11 @@ _OVERRIDE_SCOPE_MEMO: ContextVar[Optional[dict[str, dict[str, str]]]] = ContextV
 
 
 @contextmanager
-def override_scope_read():
+def override_scope_read(*, fresh: bool = False):
     """Within this block (also usable as a decorator) ``unbound_home_scope`` builds each
-    home's scope at most once; nested blocks share the outermost memo."""
-    token = _OVERRIDE_SCOPE_MEMO.set({}) if _OVERRIDE_SCOPE_MEMO.get() is None else None
+    home's scope at most once; nested blocks share the outermost memo. *fresh* starts an empty
+    one instead, for a block that must not see what was read before it."""
+    token = _OVERRIDE_SCOPE_MEMO.set({}) if fresh or _OVERRIDE_SCOPE_MEMO.get() is None else None
     try:
         yield
     finally:

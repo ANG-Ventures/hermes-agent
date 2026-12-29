@@ -8,6 +8,7 @@ builds must resolve exactly as it would under a standalone ``hermes -p <name> ga
 
 from datetime import timedelta
 from pathlib import Path
+from threading import Thread
 
 import pytest
 
@@ -173,3 +174,37 @@ def test_a_store_section_on_the_tick_thread_builds_the_profiles_secrets_once(two
     with jobs._jobs_lock():
         held.append(jobs.cron_env_setting("HERMES_CRON_TIMEOUT"))
     assert held == ["222", "333"]
+
+
+def test_a_queued_mirror_flush_reads_the_overrides_mode_after_it_has_the_lock(two_homes, monkeypatch):
+    """The due check runs before the flush has the lock. With its settings reused under the lock, a flush that waited
+    while the profile switched overrides on folded the pause just saved into jobs.json and deleted its record."""
+    from cron import jobs, runtime_state
+
+    _root, alpha = two_homes
+    env = "HERMES_CRON_DEFINITIONS_ONLY=1\nHERMES_CRON_MIRROR_INTERVAL_S=0\nHERMES_CRON_OVERRIDES="
+    (alpha / ".env").write_text(env + "0\n")
+    jid = jobs.create_job(prompt="p", schedule="every 5m", name="j")["id"]
+    flush, paused = jobs._flush_runtime_mirror_locked, []
+
+    def pause_elsewhere():
+        token = set_hermes_home_override(str(alpha))
+        try:
+            paused.append(jobs.pause_job(jid, reason="hold"))
+        finally:
+            reset_hermes_home_override(token)
+
+    def queued_flush(store):
+        if not paused:
+            (alpha / ".env").write_text(env + "only\n")
+            other = Thread(target=pause_elsewhere)
+            other.start()
+            other.join(60)
+        return flush(store)
+
+    monkeypatch.setattr(jobs, "_flush_runtime_mirror_locked", queued_flush)
+    assert jobs.claim_job_for_fire(jid)  # dirties the mirror; its section exit runs the flush
+    assert paused and paused[0]["state"] == "paused"
+    with runtime_state.connect(alpha / "cron", create=False) as conn:
+        assert conn.execute('SELECT job_id, "group" FROM job_override').fetchall() == [(jid, "pause")]
+    assert jobs.get_job(jid)["state"] == "paused"

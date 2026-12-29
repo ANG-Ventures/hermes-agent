@@ -436,7 +436,7 @@ def _jobs_lock():
         return
 
     _lock_wait_started = time.monotonic()
-    with override_scope_read(), _jobs_file_lock:
+    with _jobs_file_lock:
         _jobs_lock_state.depth = 1
         # jobs.json stamp as of this section's load_jobs(): lets _save_jobs_unlocked skip the
         # shrink-merge parse when the file provably hasn't changed. Reset on entry/exit so stale
@@ -483,7 +483,10 @@ def _jobs_lock():
                 record_lock_wait(caller_section_label(sys._getframe(1)),
                                  time.monotonic() - _lock_wait_started)
             try:
-                yield
+                # Fresh, and only now that both locks are held: a setting read before the wait
+                # (the flush's due check) may be one a sibling has changed since.
+                with override_scope_read(fresh=True):
+                    yield
             finally:
                 if lock_fd is not None:
                     _release_flock(lock_fd)
