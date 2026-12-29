@@ -15,7 +15,8 @@ one guard per call in source order (a second call in the same function needs its
   * a guard is a NAME that must appear in a test (``if`` / ``elif`` / conditional expression /
     comprehension ``if``) of an ancestor of the call inside the same function, OR in the test of an earlier
     top-level ``if <guard ...>: return ...`` of that function (an early exit for held rows): the call is reached
-    only after that held-set or pin-set was consulted.
+    only after that held-set or pin-set was consulted. In a loop body, an earlier ``if <row> in <guard>: continue``
+    is the same early exit.
   * a guard written ``kw=NAME`` instead means the call itself must pass ``kw=NAME`` (the callee decides first:
     ``_route_row(..., held=_pause_held)`` returns the hold before its own ``origin_route``). The ready-lane
     comprehension stays unconditional, as Router Core §4.2 / lint-queue-loops D1 require. ``_pause_held`` is the ready lane's pre-route held set
@@ -47,9 +48,11 @@ SCAN = "hermes_cli"
 
 Key = Tuple[str, str, str]  # (repo-relative file, enclosing function, callee)
 SITES: Dict[Key, Tuple[Optional[str], ...]] = {
-    ("hermes_cli/kanban_db_dispatch.py", "_dispatch_once_locked", "_route_row"): ("held=_pause_held",),
-    # ready-lane no-plan continuation branch, then the review loop
-    ("hermes_cli/kanban_db_dispatch.py", "_dispatch_once_locked", "origin_route"): ("_pause_held",
+    # the ready lane, then the records.placement shadow preview of the same rows (#2236)
+    ("hermes_cli/kanban_db_dispatch.py", "_dispatch_once_locked", "_route_row"): ("held=_pause_held",
+                                                                                   "held=_pause_held"),
+    # ready-lane no-plan continuation branch, its shadow preview (#2236), then the review loop
+    ("hermes_cli/kanban_db_dispatch.py", "_dispatch_once_locked", "origin_route"): ("_pause_held", "_pause_held",
                                                                                      "_review_pause_pins"),
     ("hermes_cli/kanban_db_dispatch.py", "_route_row", "_route_row_base"): ("held=held",),
     ("hermes_cli/kanban_db_dispatch.py", "_route_row_base", "origin_route"): ("held",),
@@ -115,6 +118,18 @@ def _early_exit_before(func: ast.AST, call: ast.Call, guard: str) -> bool:
     return False
 
 
+def _loop_skip_before(loop: ast.AST, child: ast.AST, guard: str) -> bool:
+    """An ``if <row> in <guard>: ... continue`` directly in ``loop``'s body, before the statement ``child``."""
+    if not isinstance(loop, (ast.For, ast.While)) or child not in loop.body:
+        return False
+    for st in loop.body[:loop.body.index(child)]:
+        if isinstance(st, ast.If) and isinstance(st.body[-1], ast.Continue) and isinstance(st.test, ast.Compare) \
+                and len(st.test.ops) == 1 and isinstance(st.test.ops[0], ast.In) \
+                and isinstance(st.test.comparators[0], ast.Name) and st.test.comparators[0].id == guard:
+            return True
+    return False
+
+
 def _guarded(call: ast.Call, chain: List[ast.AST], guard: str, func: ast.AST = None) -> bool:
     if "=" in guard:
         return _passes_kw(call, guard)
@@ -123,6 +138,8 @@ def _guarded(call: ast.Call, chain: List[ast.AST], guard: str, func: ast.AST = N
     nodes = chain + [call]
     for i, anc in enumerate(chain):
         nxt = nodes[i + 1]
+        if _loop_skip_before(anc, nxt, guard):
+            return True
         for test in _tests_of(anc, nxt):
             if guard in _names(test):
                 return True
@@ -176,6 +193,12 @@ def _dispatch_once_locked(conn, rows, plan):
     for r in rows:
         if r["origin_host"] and r["id"] not in _pause_held:
             origin_route(conn, r)
+    for r in rows:
+        _route_row(conn, r, plan, held=_pause_held)
+        if r["id"] in _pause_held:
+            continue
+        if r["origin_host"]:
+            origin_route(conn, r)
     for row in rows:
         if row["id"] in _review_pause_pins:
             pass
@@ -190,6 +213,8 @@ def _route_row_base(conn, row, plan, held=None):
         return held[row["id"]]
     return origin_route(conn, row)
 '''
+_FIX_SKIP = '        if r["id"] in _pause_held:\n            continue\n'
+_FIX_SHADOW = '        if r["origin_host"]:\n            origin_route(conn, r)\n'
 _FIX_CONT = '''
 def origin_route(conn, row):
     clear_lost_state(conn, row["id"], "h")
@@ -239,6 +264,12 @@ def _selftest() -> int:
             '    x = origin_route(conn, row)\n    if held and row["id"] in held:\n        return held[row["id"]]\n'
             '    return x'), 1),
         "unguarded no-plan loop": (_FIX_OK.replace(' and r["id"] not in _pause_held', ""), 1),
+        # #2236: the shadow preview skips held rows with a loop `continue`; it must come first and test membership
+        "shadow loop without the skip": (_FIX_OK.replace(_FIX_SKIP, ""), 1),
+        "shadow loop skips after the call": (_FIX_OK.replace(_FIX_SKIP, "").replace(
+            _FIX_SHADOW, _FIX_SHADOW + _FIX_SKIP), 1),
+        "shadow loop skips the rows NOT held": (_FIX_OK.replace(
+            _FIX_SKIP, _FIX_SKIP.replace(" in _pause_held", " not in _pause_held")), 1),
         "new route entry": (_FIX_OK + "\ndef other(conn, r):\n    origin_route(conn, r)\n", 1),
         "stale row": (_FIX_OK.replace("    return origin_route(conn, row)\n", "    return None\n"), 1),
         # t_9965b8d5: the wrapper must hand the held set through, or _route_row_base's early exit never fires

@@ -271,10 +271,11 @@ REENROL_KEY = "reenrol_continues"
 def reenrol_continues(entry: Any) -> bool:
     """t_3d8f660f: enrolling a board file that was enrolled before goes on with everything the earlier enrollment put in
     Linear: a card closed meanwhile stays in scope, so its issue is closed too, and a link removed meanwhile is removed
-    there. Without it those keep the state they had, no checkpoint is certified, and ``linear-sync`` names the cards.
-    Read when the enrollment is made; it changes nothing on an enrolled board. With ``person_moves`` on as well, a kept
-    closed card whose issue a listed person moved back to Ready while the board was off is reopened by the first sync:
-    that is the person's move, applied by the dashboard's rules like any other."""
+    there. A comment with a Linear id that is no longer on the board refuses the enrolment by name (t_48f28107).
+    Without the switch those cards and links keep the state they had, no checkpoint is certified, and ``linear-sync``
+    names the cards. Read when the enrollment is made; it changes nothing on an enrolled board. With ``person_moves``
+    on as well, a kept closed card whose issue a listed person moved back to Ready while the board was off is reopened
+    by the first sync: that is the person's move, applied by the dashboard's rules like any other."""
     return _switch(entry, REENROL_KEY)
 
 
