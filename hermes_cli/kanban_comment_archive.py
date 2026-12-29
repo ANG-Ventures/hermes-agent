@@ -222,8 +222,10 @@ def _served_board(archive: Path) -> Optional[Path]:
                 if cp._present(conn) or moved(conn):
                     return path
         except sqlite3.DatabaseError as exc:
-            if exc.sqlite_errorcode != sqlite3.SQLITE_NOTADB:
-                return path   # a locked or damaged database may be that board: the archive stays
+            # A locked or damaged database may be that board: the archive stays. A file under one page (512 bytes, the
+            # smallest database) holds no board: on macOS a flock-held lock file reads as SQLITE_BUSY, not NOTADB.
+            if exc.sqlite_errorcode != sqlite3.SQLITE_NOTADB and path.stat().st_size >= 512:
+                return path
     return None
 
 
