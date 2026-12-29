@@ -218,12 +218,12 @@ def _write_ledger(home: Path, profile: str, rows) -> Path:
     conn = sqlite3.connect(db)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS turns "
-        "(ts_start INTEGER, cost_usd REAL, user_text TEXT, model TEXT, platform TEXT)"
+        "(ts_start INTEGER, cost_usd REAL, user_text TEXT, model TEXT, platform TEXT, chat_id TEXT)"
     )
     conn.executemany(
-        "INSERT INTO turns (ts_start, cost_usd, user_text, model, platform) "
-        "VALUES (?, ?, ?, ?, ?)",
-        [(ts, cost, text, "m", "cli") for (ts, cost, text) in rows],
+        "INSERT INTO turns (ts_start, cost_usd, user_text, chat_id, model, platform) "
+        "VALUES (?, ?, ?, ?, 'm', 'cli')",
+        [(*row, None)[:4] for row in rows],  # (ts, cost, user_text[, chat_id])
     )
     conn.commit()
     conn.close()
@@ -257,6 +257,33 @@ def test_board_spend_sums_only_in_window_cards_of_this_board(kanban_home):
         kb.kanban_db_path(), window_hours=24, home=kanban_home,
     )
     assert spend == pytest.approx(6.5)
+
+
+def test_board_spend_finds_the_card_by_chat_id_and_reads_text_only_without_one(kanban_home):
+    """A pool-host run's row, sent home without text, still names its card in ``chat_id``."""
+    from hermes_cli import kanban_budget
+
+    now = int(time.time())
+    with kb.connect_closing() as conn:
+        mine = kb.create_task(conn, title="a", assignee="argus")
+    _write_ledger(
+        kanban_home,
+        "daedalus-opus",
+        [
+            (now - 60, 3.0, None, mine),
+            (now - 60, 2.0, "", mine),
+            # A later turn of the same run: its text is not the kickoff.
+            (now - 60, 1.0, "Review the conversation above", mine),
+            # No chat id: the kickoff text still names the card.
+            (now - 60, 0.5, f"work kanban task {mine}", ""),
+            # chat_id wins: a chat that quotes the kickoff is not that card's run.
+            (now - 60, 50.0, f"work kanban task {mine}", "1480525090331561984"),
+            (now - 60, 70.0, f"work kanban task {mine}", "t_ffffffff"),
+        ],
+    )
+    assert kanban_budget.board_spend_usd(
+        kb.kanban_db_path(), window_hours=24, home=kanban_home,
+    ) == pytest.approx(6.5)
 
 
 def test_board_spend_tolerates_missing_and_broken_ledgers(kanban_home):
