@@ -765,6 +765,15 @@ def confirm(conn, kind, key, generation, record, state=None):
                          [(k, key, generation, projection_proof(r)) for k, r in ((kind, record), ("record", state)) if r])
 
 
+def last_proven(conn, card, remote):
+    """Linear shows ``card``, its texts and our record alike, exactly as its last confirmation read it."""
+    record = getattr(remote, "checkpoint_record", None)
+    if not record or not _present(conn):
+        return False
+    row = conn.execute(f"SELECT digest FROM {PROOF} WHERE kind='card' AND key=?", (card,)).fetchone()
+    return row is not None and row[0] == projection_proof(record)
+
+
 def _stored_form(conn, iid, body):
     """sha256 of the description form Linear returned for our exact write (W7), else of the exact source.
 

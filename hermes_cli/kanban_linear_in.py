@@ -27,7 +27,8 @@ Workflow drift is a request, never a transition. A matching native state retires
 Native incoming blockers are checked at claim, not imported as local edges by this poll.
 
 A PENDING card (a ``card`` row in ``kanban_capture_dirty``) is skipped and reported, watermarks unchanged, and the
-stored cursor stops before its page so the next poll re-reads it.
+stored cursor stops before its page so the next poll re-reads it. With a recovery checkpoint an import leaves its card
+pending until our record on the issue is written. What the person saves by then, the flush takes in (:func:`second_import`).
 
 Limits: every verb opens its own ``write_txn`` and refuses an outer one, so a verb call, not a card or page, is the
 transaction unit (a crash replays the page; watermarks and the comment map make that a no-op). Priority on the local
@@ -246,14 +247,18 @@ def _guarded(conn, task_id: str, iid: str, fields, at: str, verb, *, metadata_on
         conn.execute("DELETE FROM temp.linear_in_guard")
 
 
+def _mark(conn, iid: str, fields, at: str) -> None:
+    for f in fields:
+        conn.execute("INSERT INTO linear_in_watermarks (issue_id, field, updated_at) VALUES (?, ?, ?) ON CONFLICT"
+                     " (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at", (iid, f, at))
+
+
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
     """Advance watermarks with no card write, in one transaction that re-checks pending. False = pending."""
     with kb.write_txn(conn):
         if _pending(conn, task_id):
             return False
-        for f in fields:
-            conn.execute("INSERT INTO linear_in_watermarks (issue_id, field, updated_at) VALUES (?, ?, ?) ON CONFLICT"
-                         " (issue_id, field) DO UPDATE SET updated_at = excluded.updated_at", (iid, f, at))
+        _mark(conn, iid, fields, at)
     return True
 
 
@@ -328,6 +333,58 @@ def _apply_text(conn, enr: InEnrollment, it: RemoteIssue, iid: str, task, report
                            enrollment_id=enr.capture_enrollment_id)
         accept_inbound(conn, task.id, given, prior_body=task.body)   # H1: the header the read put on Linear's text
     report.applied.append((task.id, sorted(changes)))
+
+
+def saved_again(conn, transport: Any, rev: Any, remote: Optional[dict]) -> str:
+    """t_608c7a7b: a person saved a title or description that collides with nothing: the card ``rev`` is unsent, but only
+    for our record of its last import or for a status, while its title, description and priority are the confirmed ones.
+    When ``remote``, its issue, was last changed; '' if that is not so, or the read may only be behind. A send of ours that
+    was taken back here and may have landed counts as unsent text."""
+    from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_person as person
+    if rev.kind != "card" or not remote or remote.get("ack_issue") or not person.edits(conn, rev, remote):
+        return ""
+    if lo.unsent_fields(conn, rev.key, rev.payload["state"]) != set(lo.GUARDED) or any(
+            sent not in (None, confirmed) for confirmed, sent in lo._rows(conn, rev.key).values()):
+        return ""
+    # A save differs from our record there. If it does not, the person took the save back that the board has.
+    if not (remote.get("record_stale") or cp.last_proven(conn, rev.key, remote)):
+        return ""
+    iid = transport._card_iid(rev.key)
+    at = (transport._issue(iid) or {}).get("updatedAt") or ""   # in a batch no request
+    return at if at > max(_watermark(conn, iid, f) for f in lo.TEXT_FIELDS) else ""
+
+
+def second_import(conn, transport: Any, rev: Any, remote: Optional[dict]) -> tuple:
+    """Before a flush decides on ``rev``: what :func:`saved_again` finds goes into the card. ``(revision, its pre-read,
+    decision)``; no decision: the flush goes on, and holds a text that the card cannot take. Who saved it is unknown: only
+    the poll reads that. Caller holds the board sync lock."""
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_person as person
+    at, live = saved_again(conn, transport, rev, remote), lo._texts(remote)
+    if not at or live is None:
+        return rev, remote, None
+    state = rev.payload["state"]
+    given = None if lo.origin_in_linear(live["body"], state["body"]) else km.imported(conn, rev.key, live, state["body"])
+    if given is None:
+        return rev, remote, None
+    changes = {f: v for f, v in given.items() if v != state[f]}
+    try:
+        if changes and not person._take(conn, rev.key, state, changes, "unknown"):
+            return rev, remote, (lo.PENDING, person.MOVED)
+    except ValueError:   # a local rule refuses it
+        return rev, remote, None
+    with kb.write_txn(conn):
+        lo.accept_inbound(conn, rev.key, given, prior_body=state["body"])
+        _mark(conn, transport._card_iid(rev.key), given, at)
+    now = person._revision(conn, rev.key, rev.remote_id)
+    if now is None:
+        return rev, remote, (lo.PENDING, person.MOVED)
+    if refused := lo._refusal(conn, transport, now):   # our record would carry it
+        return now, remote, (lo.PENDING, refused)
+    try:
+        remote = transport.read(now.kind, now.remote_id)   # in a batch the same reply, against the card as it is now
+    except Exception:   # health: allow BLE001 -- as every read of a flush: whatever stopped it, the card waits
+        return now, remote, (lo.PENDING, "read_failed")
+    return now, remote, (lo.PENDING, person.MOVED) if saved_again(conn, transport, now, remote) else None
 
 
 def _ack_current(conn, enr: InEnrollment, kind: str, key: str) -> None:

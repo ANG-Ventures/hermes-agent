@@ -1017,15 +1017,15 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return CONFIRMED, ""
     if rev.kind == "comment" and remote and remote.get("comment_refusal"):
         return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
+    from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
     if rev.kind == "card" and remote and getattr(transport, "person_edits", False):
-        from hermes_cli import kanban_linear_person as person
         return person.after_send(conn, transport, rev, before, remote, raised)
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"
     if remote is None or (raised and (remote == before or remote.get("ack_issue") or _incomplete_record(remote, rev.payload))):
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
-    if rev.kind != "card":
+    if rev.kind != "card" or li.saved_again(conn, transport, rev, remote):   # t_608c7a7b: a person did, during a send without a text
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
     _hold(conn, rev, remote, "readback_mismatch", comments)
     return CONFLICT, "readback_mismatch"
