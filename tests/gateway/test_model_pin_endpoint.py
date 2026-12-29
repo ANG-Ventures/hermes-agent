@@ -135,6 +135,46 @@ class TestAliasEndpoint:
         with pytest.raises(gateway_run.SessionRouteUnavailableError, match="currently unavailable.*alias `second`"):
             _route(runner)
 
+    @pytest.mark.parametrize("top_key, nested_key, stops", [("", "${T1B8F_KEY}", True), ("${T1B8F_KEY}", "", False)])
+    def test_the_row_the_turn_uses_says_whether_a_key_was_declared(
+            self, tmp_path, aliases, monkeypatch, top_key, nested_key, stops):
+        """Its name is in both alias tables, and the other row wins only as written (Prism 7cd0bcb08e4a)."""
+        monkeypatch.setenv("T1B8F_KEY", "sk-own")
+        monkeypatch.setenv("T1B8F_MODEL", "")
+        row = {"model": "adhoc-model", "provider": "openrouter", "base_url": "https://openrouter.ai/api/v1"}
+        (get_hermes_home() / "config.yaml").write_text(yaml.safe_dump({
+            "model": {"default": "openai/gpt-4o", "provider": "openrouter",
+                      "aliases": {"Second": {**row, "api_key": nested_key}}},
+            "model_aliases": {"second": {**row, "model": "${T1B8F_MODEL}", "api_key": top_key}}}))
+        runner = _boot(tmp_path)
+        _pick(runner, "second")
+        own = "sk-own" if stops else "sk-or"  # a row that declares no key runs on the provider's, on its host
+        assert _route(runner) == ("adhoc-model", row["base_url"], own)
+        monkeypatch.setenv("T1B8F_KEY", "")
+        if not stops:
+            assert _route(runner) == ("adhoc-model", row["base_url"], own)
+            return
+        with pytest.raises(gateway_run.SessionRouteUnavailableError, match="currently unavailable.*alias `second`"):
+            _route(runner)
+
+    @pytest.mark.parametrize("url", [SECOND["base_url"], "https://openrouter.ai/api/v1"])
+    @pytest.mark.parametrize("current", ["openrouter", "anthropic"])
+    def test_a_pick_of_an_alias_whose_own_key_is_blank_is_refused(self, aliases, monkeypatch, url, current):
+        """Outside a pinned chat too, e.g. a CLI ``/model``: it ran on the provider's key."""
+        monkeypatch.setenv("T1B8F_KEY", "")
+        monkeypatch.setenv("T1B8F_ALT", "sk-secondary")
+        row = {"model": "adhoc-model", "provider": "openrouter", "base_url": url}
+        _config(second={**row, "api_key": "${T1B8F_KEY}", "key_env": "T1B8F_ALT"}, keyless=row)
+
+        def pick(name):
+            return switch_model(name, current, "openai/gpt-4o", current_base_url="https://openrouter.ai/api/v1",
+                                current_api_key="sk-or", probe_catalog=False)
+        res = pick("second")
+        assert not res.success and "`second`" in res.error_message and not res.api_key
+        assert pick("keyless").success  # declares no key: as before
+        monkeypatch.setenv("T1B8F_KEY", "sk-own")
+        assert pick("second").api_key == "sk-own"
+
     def test_an_alias_whose_key_field_is_written_blank_declares_none(self, tmp_path, aliases):
         _config(second={**SECOND, "base_url": "http://127.0.0.1:9/v1", "api_key": ""})
         runner = _boot(tmp_path)
@@ -186,6 +226,8 @@ class TestAliasEndpoint:
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     """``(adapter, boot(pinned))``: an API server beside a gateway whose chat is pinned as given."""
+    # Each turn reloads the launch home's .env; that home is the one the process had when gateway.run was imported.
+    monkeypatch.setattr(gateway_run, "_hermes_home", get_hermes_home())
     monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda *_: dict(DEFAULT))
     monkeypatch.setattr(gateway_run, "_resolve_gateway_model", lambda *_: "global-model")
     monkeypatch.setattr(gateway_run, "_credential_pool_for_provider", lambda *_: None)

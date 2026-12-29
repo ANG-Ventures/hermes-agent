@@ -11,7 +11,8 @@ A run aimed at a session whose turn is still running has always waited in that s
 Steer and interrupt only act on a running turn the same caller started (the same run owner scope
 ``POST /v1/runs/{id}/stop`` and ``/steer`` already require); any other busy session stays queued. A
 steer is also only taken when the running turn already carries everything the run's own turn would
-(``_steers_losslessly``). The 202 names what happened in ``delivery``; when the action is refused or
+(``_steers_losslessly``), and a run whose session key names another profile's chat stays queued: its
+own turn is refused for that key. The 202 names what happened in ``delivery``; when the action is refused or
 raced, the durable row decides it, so the answer is where the run actually is.
 """
 import asyncio
@@ -19,6 +20,7 @@ import hmac
 import logging
 
 from gateway.platforms.api_server_authority_runs import _authority, interrupt_claim, run_admission, run_projection
+from gateway.platforms.api_server_request_options import foreign_chat_refusal
 from gateway.platforms.api_server_store import authority_store
 from gateway.session_authority import admission_row
 from gateway.session_contract import SessionActor, SessionRef
@@ -139,7 +141,9 @@ async def _decide(launch, if_busy, chosen):
     action = _BUSY_ACTIONS.get(if_busy)
     if (action is None or not head or head["principal_id"] != "api" or not isinstance(launch.user_message, str)
             or not _owner_scope(row) or not hmac.compare_digest(_owner_scope(head), _owner_scope(row))
-            or (if_busy == "steer" and not _steers_losslessly(row, head))):
+            or (if_busy == "steer" and not _steers_losslessly(row, head))
+            or (launch.gateway_session_key
+                and foreign_chat_refusal(launch.owner.gateway_runner, launch.gateway_session_key))):
         return "queued"
     return await action(launch.owner, authority, ref, row, head, launch)
 

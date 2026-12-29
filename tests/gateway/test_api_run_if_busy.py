@@ -150,6 +150,26 @@ async def test_if_busy_interrupt_stops_the_running_turn_and_runs_next(tmp_path, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("key, delivery", [
+    ("agent:beta:discord:c1:c1", "queued"), ("agent:main:discord:c1:c1", "interrupted"),
+    ("my-memory-scope", "interrupted")])
+async def test_a_run_that_names_another_profiles_chat_does_not_stop_the_running_turn(
+        tmp_path, monkeypatch, key, delivery):
+    """Its own turn is refused for that key, so it must not first stop a turn that works (Prism 352403d64346)."""
+    env = await _busy_session(tmp_path, monkeypatch)
+    try:
+        env.runner.config = GatewayConfig(multiplex_profiles=True)
+        status, run = await _post(env, "interrupt", "do this instead", **{"X-Hermes-Session-Key": key})
+        assert (status, run["delivery"]) == (202, delivery)
+        assert env.agent._interrupt_requested == (delivery == "interrupted")
+        env.release.set()
+        head = await _status(env, env.head_id, {"cancelled", "completed"})
+        assert head["status"] == ("completed" if delivery == "queued" else "cancelled")
+    finally:
+        await env.close()
+
+
+@pytest.mark.asyncio
 async def test_a_failing_steer_write_still_answers_202_and_the_run_runs_once(tmp_path, monkeypatch):
     """The run is committed and launched before its busy policy acts: an error answer then would
     invite an unkeyed resend of work that already runs."""
