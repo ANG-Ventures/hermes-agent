@@ -538,8 +538,8 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
 
 
 def remove(home: Path) -> None:
-    """Remove *home*'s store, BOTH halves, under its lock (``hermes import --keep-host`` of an archive
-    that carries no cron store). Keep retirements in an empty store and leave stray copies alone."""
+    """Remove *home*'s store, BOTH halves and the runtime mirror, under its lock (``hermes import --keep-host``
+    of an archive that carries no cron store). Keep retirements in an empty store and leave stray copies alone."""
     from cron import jobs as cj
 
     live = Path(home) / CRON_DIR
@@ -562,8 +562,10 @@ def remove(home: Path) -> None:
                 if any(kept.values()):
                     restore_members({JOBS_NAME: lambda: io.BytesIO(b'{"jobs": []}')}, home)
                     return
-        with contextlib.suppress(FileNotFoundError):
-            (live / JOBS_NAME).unlink()
+        # The mirror first: with records on, a load refuses a store whose mirror names jobs the file lacks.
+        for name in (_rs.RUNTIME_MIRROR_NAME, JOBS_NAME):
+            with contextlib.suppress(FileNotFoundError):
+                (live / name).unlink()
         _unlink_created_db(live / DB_NAME)
 
 
