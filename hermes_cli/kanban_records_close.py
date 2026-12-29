@@ -167,9 +167,9 @@ def commented(conn, tid, gate, cid, now):
                               "WHERE task_id=? AND kind='close_record' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
         if latest and cid <= latest[0]:
             return
-        # A restatement advances the shadow watermark without reopening a settled gate.
+        # A restatement advances the watermark without losing an offer or settlement.
         if not conn.execute("UPDATE close_conditions SET comment_id=? WHERE task_id=? AND kind=? "
-                            "AND detail IS ? AND state!='open' AND (comment_id IS NULL OR comment_id<?)",
+                            "AND detail IS ? AND (comment_id IS NULL OR comment_id<?)",
                             (cid, tid, gate.kind, gate.detail, cid)).rowcount:
             _set(conn, tid, gate, now, cid)
     rec.write(conn, "close", write)

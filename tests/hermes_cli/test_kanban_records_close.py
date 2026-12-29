@@ -86,6 +86,22 @@ def test_worker_offers_but_cannot_release(conn, monkeypatch):
     assert kb.get_task(conn, tid).status != "done"
 
 
+def test_repeated_gate_keeps_offer(conn, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+
+    tid = kb.create_task(conn, title="check", close_when="evidence: page loads")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("worker", "worker_run"))
+    monkeypatch.setattr(records, "own_run", lambda c, t: 10)
+    assert _cli("records", "close", "met", tid, "HTTP 200") != 0
+    assert close_condition(tid).evidence == "HTTP 200"
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    cid = kb.add_comment(conn, tid, "apollo", "Close-on: page loads")
+    row = close_condition(tid)
+    assert (row.state, row.evidence, row.comment_id) == ("open", "HTTP 200", cid)
+    kb.add_comment(conn, tid, "apollo", "Close-on: dashboard loads")
+    assert close_condition(tid).evidence is None
+
+
 def test_transaction(conn, home, caplog):
     conn.execute("DROP TABLE close_conditions")
     with pytest.raises(sqlite3.OperationalError):
