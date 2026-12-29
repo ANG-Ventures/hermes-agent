@@ -348,6 +348,47 @@ def move(conn: sqlite3.Connection, before: int, *, batch: int = BATCH, now: Opti
     return out
 
 
+# --- a second enrolment ------------------------------------------------------------------------------------------------
+ENROL_MISSING = "linear_enrol_comment_missing"
+
+
+def enrol_refusal(conn: sqlite3.Connection, board: Optional[str]) -> str:
+    """t_48f28107: why ``board`` may not go on with what an earlier enrolment put in Linear, a line per card; '' when it
+    may. Its id map names comments the board has no text of any more: nothing keeps them on a board that is rolled back,
+    and the retention job moves them to the archive then. No sync could read such a comment back, so no checkpoint would
+    ever confirm. Its id is not dropped instead: Linear still has the comment, and a rebuild refuses a checkpoint without
+    it. ``conn`` may be a dry run's copy; the archive is the one beside the board."""
+    from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
+
+    # deleted while enrolled: the checkpoint takes those over, unless their card is gone as well
+    kept = dict(r for name in cp.retained_before(conn) for r in conn.execute(f'SELECT comment_id, task_id FROM "{name}"'))
+    here = {card for card, in conn.execute("SELECT id FROM tasks")}
+    gone = sorted(int(key) for key, in conn.execute(
+        "SELECT key FROM kanban_linear_out_sent WHERE kind = 'comment' AND CAST(key AS INTEGER) NOT IN "
+        "(SELECT id FROM task_comments)") if kept.get(int(key)) not in here)
+    if not gone:
+        return ""
+    held: dict[int, dict] = {}
+    try:
+        with _archive(kb.kanban_db_path(board).resolve().with_name(ARCHIVE_NAME)) as arch:
+            held = archived_comments(arch, gone)
+        found = f"{ARCHIVE_NAME} has {len(held)} of them"
+    except (CommentsNotMoved, sqlite3.Error) as exc:
+        found = f"{ARCHIVE_NAME} cannot be read ({exc})"
+    cards: dict[str, list[int]] = {}
+    for cid in gone:
+        cards.setdefault(str(held[cid]["task_id"]) if cid in held else kept.get(cid, "unknown"), []).append(cid)
+    lines = [f"{ENROL_MISSING}:{card}/{ids[0]}" + (f" and {len(ids) - 1} more" if len(ids) > 1 else "")
+             for card, ids in sorted(cards.items())]
+    deleted = [key for key, in conn.execute("SELECT key FROM kanban_linear_out_sent WHERE kind = 'card'") if key not in here]
+    return "\n".join([
+        f"refused ({ENROL_MISSING}): {len(gone)} comment(s) an earlier enrolment gave a Linear id are not on this board, so "
+        f"no checkpoint could confirm; nothing enrolled, nothing sent. {found}: write them back to the board (the retention "
+        "job's restore, or a backup), then try again", *lines[:20],
+        *([f"and {len(lines) - 20} more card(s)"] if len(lines) > 20 else []),
+        *([f"cards deleted from the board since: {_names(deleted)}"] if deleted else [])])
+
+
 # --- the verb ----------------------------------------------------------------------------------------------------------
 def setup_parser(p) -> None:
     sub = p.add_subparsers(dest="ca_action", required=True)

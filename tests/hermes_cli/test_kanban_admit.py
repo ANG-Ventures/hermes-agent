@@ -719,7 +719,8 @@ def _decision_sites() -> set:
     card, read from its SOURCE (AST), never from a hand list: an early
     ``return`` before the ready loop, a ``continue``/``break`` of the ready loop,
     a fail-open/abort ``except`` in it, a pass that drops ready rows or writes
-    ``row_route``. A site added to the dispatcher is a new key here, and the
+    ``row_route``, in it or in ``_unplanned_routes`` (the routes of a tick with no
+    pool plan). A site added to the dispatcher is a new key here, and the
     contract test is red until the key has a trigger."""
     import ast
     import inspect
@@ -748,6 +749,23 @@ def _decision_sites() -> set:
         return f"except {ast.unparse(p.type) if p.type else ''} (try: {first})"
 
     out = set()
+
+    def routes(n):
+        if isinstance(n, ast.Call):
+            f = ast.unparse(n.func)
+            if f in ("row_route.update", "row_route.setdefault"):
+                out.add(f"route: {f}")
+            elif any(isinstance(a, ast.Name) and a.id in ("ready_rows", "row_route") for a in n.args):
+                out.add("rows: " + f)
+        if isinstance(n, ast.Assign) and ast.unparse(n.value) != "{}" and any(
+                (isinstance(t, ast.Name) and t.id == "row_route") or
+                (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == "row_route")
+                for t in n.targets):
+            calls = [ast.unparse(c.func) for c in ast.walk(n.value) if isinstance(c, ast.Call)]
+            out.add("route: " + (calls[0] if calls else ast.unparse(n.value)))
+
+    for n in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(kbd._unplanned_routes)))):
+        routes(n)
     for n in ast.walk(fn):
         if isinstance(n, ast.Return) and owner(n) is fn and n.lineno < loop.lineno:
             out.add("return: " + guard(n))
@@ -756,18 +774,8 @@ def _decision_sites() -> set:
         elif isinstance(n, ast.ExceptHandler) and owner(n) is loop and n.body and not any(
                 isinstance(x, (ast.Continue, ast.Break)) for x in ast.walk(n)):
             out.add("fail: " + guard(n.body[0]))
-        elif isinstance(n, ast.Call) and n.lineno < loop.lineno:
-            f = ast.unparse(n.func)
-            if f in ("row_route.update", "row_route.setdefault"):
-                out.add(f"route: {f}")
-            elif any(isinstance(a, ast.Name) and a.id in ("ready_rows", "row_route") for a in n.args):
-                out.add("rows: " + f)
-        if isinstance(n, ast.Assign) and n.lineno < loop.lineno and any(
-                (isinstance(t, ast.Name) and t.id == "row_route") or
-                (isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name) and t.value.id == "row_route")
-                for t in n.targets):
-            calls = [ast.unparse(c.func) for c in ast.walk(n.value) if isinstance(c, ast.Call)]
-            out.add("route: " + (calls[0] if calls else ast.unparse(n.value)))
+        elif getattr(n, "lineno", loop.lineno) < loop.lineno:
+            routes(n)
     return out
 
 
@@ -782,6 +790,9 @@ NOT_A_CARD_REFUSAL = {
     "rows: sorted": "orders the rows; admit has one",
     "rows: bool": "the placement-record gate snapshot",
     "rows: ReadyTurns": "a tick's turns without the lock; admit holds it throughout, so its one row settles unasked",
+    "rows: _unplanned_routes": "its own sites are read from its source (_decision_sites)",
+    "route: _unplanned_routes": "its own sites are read from its source (_decision_sites)",
+    "rows: zip": "the shadow comparison (records.placement: shadow): it logs a difference and routes nothing",
     "rows: _capabilities_unplanned": "dry-run preview only",
     "rows: studio_affinity_unplanned": "dry-run preview only",
     "fail: except (TypeError, ValueError) (try: inspect.signature)": "spawn_fn signature back-compat",
@@ -945,6 +956,13 @@ def _site_triggers():
         m.setattr(kbd, "_workspace_binds", lambda conn, rows, **k: {
             r["id"]: ("workspace_of:t_x", "t_x", "ace-ai") for r in rows})
         return "studio", "admit", "studio is not eligible.*pin ace-ai"
+
+    def attrs_unreadable(m, ctx):
+        # Placement reads the rows (records.placement: on) and the rows cannot be read: the card waits, never a guess.
+        real = kbd.record_switch.mode
+        m.setattr(kbd.record_switch, "mode", lambda name, *a, **k: "on" if name == "placement" else real(name, *a, **k))
+        m.setattr(kbd._attrs, "batch_requirements", lambda *a, **k: (_ for _ in ()).throw(ValueError("bad row")))
+        return "studio", "twin", "attrs_unreadable"
 
     def no_plan_pin(m, ctx):
         upd("UPDATE tasks SET body='host: ace-ai' WHERE id=?", ctx)
@@ -1330,6 +1348,8 @@ def _site_triggers():
         "rows: _browser_gate": browser,
         "route: _route_row": route_row,
         "rows: _workspace_binds": bind,
+        "rows: _placement_inputs": attrs_unreadable,
+        "continue: route == 'wait' and route_arg == 'attrs_unreadable'": attrs_unreadable,
         "route: ('wait', 'pool_unavailable')": no_plan_pin,
         "route: _pr_np.pin_unknown_host": no_plan_unknown_pin,
         "rows: _identity_only_unplanned": no_plan_identity,
