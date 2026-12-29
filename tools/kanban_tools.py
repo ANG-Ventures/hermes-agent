@@ -446,10 +446,8 @@ def _board(board: Optional[str], *, verb: str, card_ids: Iterable[Optional[str]]
     with scope:
         conn = kbc.connect(board=target)
         try:
-            if now.board_id:
-                row = conn.execute("SELECT board_id FROM board_identity WHERE singleton = 1").fetchone()
-                if not row or row[0] != now.board_id:
-                    raise _Reject("This board does not match the worker execution.")
+            if now.board_id and not kb.board_identity_matches(conn, now.board_id):
+                raise _Reject("This board does not match the worker execution.")
             yield kb, conn
         finally:
             try:

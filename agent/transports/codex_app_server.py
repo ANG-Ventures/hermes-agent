@@ -111,18 +111,21 @@ class CodexAppServerClient:
 
         cmd = [codex_bin, "app-server", *(extra_args or [])]
         from agent.delegation_context import (
-            DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS,
+            DELEGATED_CHILD_ENV_MARKER, KANBAN_ENV_KEYS, KANBAN_OWNER_PID_ENV, KANBAN_OWNER_PID_PENDING,
             delegated_child_subprocess_env, is_dispatcher_owned_worker_context,
         )
         # Native shell children remain unowned. Only Hermes' managed MCP tool
         # endpoint acts for this worker; grant it scope via its existing per-server
         # environment (the entry the runtime migration registers), never by granting
         # the whole executor process ownership.
-        owned_task = execution.current().task_id and is_dispatcher_owned_worker_context()
+        task_id = execution.current().task_id
+        owned_task = task_id and task_id == os.environ.get("HERMES_KANBAN_TASK") and is_dispatcher_owned_worker_context()
         if owned_task:
             for key in (*KANBAN_ENV_KEYS, "HERMES_KANBAN_DB"):
                 if key in os.environ:
-                    cmd += ["-c", f"mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{key}={json.dumps(os.environ[key])}"]
+                    # The endpoint boots in its own process, not the worker's PID.
+                    value = KANBAN_OWNER_PID_PENDING if key == KANBAN_OWNER_PID_ENV else os.environ[key]
+                    cmd += ["-c", f"mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{key}={json.dumps(value)}"]
             cmd += ["-c", f'mcp_servers.{HERMES_TOOLS_MCP_SERVER_NAME}.env.{DELEGATED_CHILD_ENV_MARKER}=""']
         spawn_env = delegated_child_subprocess_env(spawn_env)
         # Kanban workers must write handoff/status to the board DB outside the

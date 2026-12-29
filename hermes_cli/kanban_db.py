@@ -13928,6 +13928,12 @@ def edit_task(
 _TASK_DIR_NAME_RE = re.compile(r"^t_[0-9a-f]{4,}$")
 
 
+def board_identity_matches(conn: sqlite3.Connection, board_id: str) -> bool:
+    """Check the worker's board identity on the handle the tool will use."""
+    row = conn.execute("SELECT board_id FROM board_identity WHERE singleton = 1").fetchone()
+    return bool(row and row[0] == board_id)
+
+
 def _conn_is_board(conn: sqlite3.Connection, board: str) -> bool:
     """True when *conn* is already open on *board*'s database file.
 

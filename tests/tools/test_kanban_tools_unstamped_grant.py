@@ -108,3 +108,38 @@ def test_managed_worker(kanban_pins, card, monkeypatch, tmp_path):
         assert os.environ.get(dc.KANBAN_OWNER_PID_ENV) == str(os.getpid())
         result = json.loads(complete(card, "tool"))
         assert result.get("ok"), result
+
+
+def test_codex_worker_grants_only_the_tools_endpoint(card, monkeypatch):
+    import subprocess
+    import sys
+    from unittest.mock import patch
+    from agent.transports import codex_app_server as codex
+
+    start_chat(monkeypatch)
+    with patch.object(codex, "require_model_endpoint"), patch.object(
+        codex.subprocess, "Popen", side_effect=StopIteration
+    ) as spawn, pytest.raises(StopIteration):
+        codex.CodexAppServerClient()
+    assert spawn.call_args.kwargs["env"].get(dc.KANBAN_OWNER_PID_ENV) != dc.KANBAN_OWNER_PID_PENDING
+    prefix = f"mcp_servers.{codex.HERMES_TOOLS_MCP_SERVER_NAME}.env."
+    env = dict(os.environ)
+    env.pop(dc.KANBAN_OWNER_PID_ENV)
+    for arg in spawn.call_args.args[0]:
+        if arg.startswith(prefix):
+            key, value = arg.removeprefix(prefix).split("=", 1)
+            env[key] = json.loads(value)
+    # Boot the endpoint in a different PID, stopping before the stdio loop.
+    child = """
+import os
+from unittest.mock import patch
+from agent import execution, delegation_context as dc
+from agent.transports import hermes_tools_mcp_server as endpoint
+with patch.object(endpoint, '_build_server'):
+    assert endpoint.main(['-v']) == 0
+print(execution.current().task_id, execution.current().owns_card,
+      os.environ.get(dc.KANBAN_OWNER_PID_ENV) == str(os.getpid()))
+"""
+    result = subprocess.run([sys.executable, "-c", child], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, check=True, timeout=30)
+    assert result.stdout.strip() == f"{card.id} True True"

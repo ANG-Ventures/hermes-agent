@@ -112,6 +112,7 @@
   "local_policy": [
    "hermes_cli.goals.kanban_handoff_rejection",
    "hermes_cli.kanban_db._validate_comment_args",
+   "hermes_cli.kanban_db.board_identity_matches",
    "hermes_cli.kanban_db.enforce_operator_flag_gate",
    "hermes_cli.kanban_db.resolve_signature",
    "hermes_cli.kanban_handback_new_head.bounce_receipt",
@@ -242,6 +243,7 @@
   "hermes_cli.kanban_db.backfill_notify_sub_user_ids": "local_only",
   "hermes_cli.kanban_db.backfill_unhomed": "local_only",
   "hermes_cli.kanban_db.block_task": "record",
+  "hermes_cli.kanban_db.board_identity_matches": "local_policy",
   "hermes_cli.kanban_db.board_stats": "record",
   "hermes_cli.kanban_db.build_worker_context": "record",
   "hermes_cli.kanban_db.child_ids": "record",
@@ -2594,14 +2596,15 @@
   "tools/kanban_tools.py": {
    "_board": [
     {
+     "callee": "hermes_cli.kanban_db.board_identity_matches",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
      "callee": "hermes_cli.kanban_db_connect.connect",
      "count": 1,
      "kind": "open"
-    },
-    {
-     "callee": "conn.execute:SELECT",
-     "count": 1,
-     "kind": "raw_sql"
     }
    ],
    "_existing_task": [
