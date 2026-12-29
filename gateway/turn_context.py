@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 
 from agent.session_activity import AwakeIdleMeter
+from gateway.platforms._shared import thread_archived
 
 
 class TurnAbandoned(Exception):
@@ -71,6 +72,9 @@ class TurnContext:
     _cleanup_msg_ids: list[str] = field(default_factory=list)
     _progress_metadata: Optional[dict] = None
     _progress_reply_to: Optional[Any] = None
+    # A status edit found the thread archived: no more progress or "still working" lines this turn, because a new
+    # message reopens the thread. The final reply does not read this.
+    status_thread_archived: bool = False
     message: Optional[str] = None  # the only rebindable field
     # turn parameters / config snapshots (read-only in run_sync)
     history: Any = None
@@ -147,6 +151,11 @@ class TurnContext:
     _native_slack_task_cards: bool = False
     native_tool_start_callback: Optional[Callable] = None
     native_tool_complete_callback: Optional[Callable] = None
+
+    def status_thread_closed(self, edit: Any = None) -> bool:
+        """Whether a status edit of this turn (*edit*: the latest result) found its thread archived."""
+        self.status_thread_archived = self.status_thread_archived or thread_archived(edit)
+        return self.status_thread_archived
 
     @property
     def _status_adapter(self) -> Any:
