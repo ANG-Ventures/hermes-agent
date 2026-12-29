@@ -35,7 +35,7 @@ CHILD = textwrap.dedent(
     TURNS = int(sys.argv[1])
     OPTS = {"exit_timeout_s": 30.0, "drain_s": 30.0, "api_grace_s": 60, "memory_s": 30.0, "row_s": 0.0,
             "record_wait_s": 10.0, "sweep_hangs": True, "reserve_s": None, "busy": None, "snapshot_s": None,
-            "wall": True, "commit_s": 0.0, **json.loads(sys.argv[2])}
+            "wall": True, "commit_s": 0.0, "late_raise": False, **json.loads(sys.argv[2])}
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(name)s %(message)s")
     home = Path(os.environ["HERMES_HOME"])
 
@@ -170,9 +170,18 @@ CHILD = textwrap.dedent(
         import terminal_backends.lifecycle as terminal_lifecycle
         if OPTS["sweep_hangs"]:
             terminal_lifecycle.cleanup_all_environments = never.wait  # the sweep that outlived its 6 s
+        if OPTS["late_raise"]:
+            async def refuse(*_a):
+                raise RuntimeError("late phase failed")
+            GatewayRunner._stop_persist_exit_state = refuse
         started = time.monotonic()
         print(json.dumps({"stop_begins_at": started, "stop_turn_ids": turn_ids}), flush=True)
-        await runner.stop()
+        try:
+            await runner.stop()
+        except RuntimeError:  # as start_gateway: it waits for the shutdown event, then exits on its own path
+            if not OPTS["late_raise"]:
+                raise
+            await runner.wait_for_shutdown()
         print(json.dumps({"stop": time.monotonic() - started}), flush=True)
         return True
 
@@ -294,6 +303,20 @@ def test_the_exit_waits_for_turn_rows_the_stop_left_behind(tmp_path):
     assert code == 0, log
     assert "still being recorded after 3.0s" in log, "precondition: the stop went on without the rows\n" + log
     assert marks["stop"] < marks["exit"] < 60.0, log
+    assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
+
+
+@pytest.mark.platforms("linux", "macos")
+def test_the_exit_waits_for_turn_rows_after_a_late_phase_raised(tmp_path):
+    """Prism b0df195e1279 on 2208: such a stop sets no kill deadline. Rows of 2 s each need about 30 s; the exit
+    gave them 1 s after the stop's end at about 11 s."""
+    log, code, marks = _stop_in_child(
+        tmp_path, exit_timeout_s=60.0, drain_s=2.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
+        row_s=2.0, record_wait_s=3.0, late_raise=True)
+
+    assert code == 0, log
+    assert "Gateway stop failed after the shutdown began" in log, "precondition: a late phase raised\n" + log
+    assert marks["exit"] < 60.0, log
     assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
 
 
