@@ -5,7 +5,8 @@
 over a second copy that holds only what was confirmed in Linear, so each keeps its id. The board knows today's text of a card and
 only a hash of the text Linear has: where the two differ the fake gets a made-up text, and the rehearsed copy's hashes are
 set to it. The same for a status: a card that is closed now was ``ready``. A revision with an id that Linear never
-confirmed is taken as not there. Comments people wrote in Linear are not made.
+confirmed is taken as not there, except the child card of a confirmed link: it was sent, and the link is on its issue.
+Comments people wrote in Linear are not made.
 
 :func:`enrol_and_roll_back` gives a made-up board such an earlier enrolment.
 """
@@ -59,12 +60,15 @@ def _sync(board: str, verb) -> None:
             return
 
 
-def _confirmed(conn) -> set:
-    """``(kind, key)`` of everything a rolled-back enrolment read back from Linear."""
+def _confirmed(conn) -> tuple[set, set]:
+    """``(kind, key)`` of everything a rolled-back enrolment read back from Linear, and those of its cards that were sent
+    and never confirmed themselves: a confirmed link is on its child's issue, so that issue is there."""
     names = [n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
              if re.fullmatch(r"kanban_linear_out_unenrolled_[0-9a-f]{32}_confirmed", n)]
     sent = {tuple(r) for r in conn.execute("SELECT kind, key FROM kanban_linear_out_sent")}
-    return {tuple(r) for n in names for r in conn.execute(f'SELECT kind, key FROM "{n}"')} & sent
+    got = {tuple(r) for n in names for r in conn.execute(f'SELECT kind, key FROM "{n}"')} & sent
+    unread = {("card", key.partition(">")[2]) for kind, key in got if kind == "link"} & sent - got
+    return got | unread, unread
 
 
 def _as_it_was(conn, there: set) -> tuple[list, int]:
@@ -76,7 +80,8 @@ def _as_it_was(conn, there: set) -> tuple[list, int]:
         "SELECT parent_id, child_id, kind FROM task_links")} | stamps
     links = {key: links[key].partition(":") for kind, key in there if kind == "link" and key in links}
     links = {key: (mode, kind) for key, (mode, _, kind) in links.items() if kind and set(key.split(">")) <= cards}
-    guards = {(card, field): value for card, field, value in conn.execute("SELECT card, field, hash FROM kanban_linear_out_text")}
+    guards = {(card, field): value for card, field, value in conn.execute(
+        "SELECT card, field, COALESCE(hash, sent_hash) FROM kanban_linear_out_text")}
     tables = [n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
     made_up = 0
     with kb.write_txn(conn):
@@ -124,7 +129,7 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
         if (home / name).exists():
             (was / name).symlink_to(home / name)
     with kbc.connect_closing(board=board) as conn:
-        there = _confirmed(conn)
+        there, unread = _confirmed(conn)
         ids = {tuple(r) for r in conn.execute("SELECT kind, key FROM kanban_linear_out_sent")}
         with at_home(was):
             dest = kb.kanban_db_path(board)
@@ -142,9 +147,12 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
             now = {tuple(r) for r in conn.execute("SELECT kind, key FROM kanban_linear_out_confirmed")} & there
             texts = conn.execute("SELECT card, field, hash FROM kanban_linear_out_text WHERE hash IS NOT NULL").fetchall()
             stored = conn.execute("SELECT kind, linear_id, sent_hash, stored_hash FROM kanban_linear_out_stored").fetchall()
-    texts = [tuple(r) for r in texts if ("card", r[0]) in now]
+    # what Linear has of an unread card is our last send, not a confirmed text
+    texts = [(card, field, *((None, value) if ("card", card) in unread else (value, None)))
+             for card, field, value in texts if ("card", card) in now]
     with kbc.connect_closing(board=board) as conn, kb.write_txn(conn):
-        conn.executemany("INSERT OR REPLACE INTO kanban_linear_out_text (card, field, hash) VALUES (?, ?, ?)", texts)
+        conn.executemany("INSERT OR REPLACE INTO kanban_linear_out_text (card, field, hash, sent_hash) VALUES (?, ?, ?, ?)",
+                         texts)
         conn.executemany("INSERT OR REPLACE INTO kanban_linear_out_stored VALUES (?, ?, ?, ?)", [tuple(r) for r in stored])
         issues = [lt.linear_id(rid) for key, rid in conn.execute(
             "SELECT key, remote_id FROM kanban_linear_out_sent WHERE kind = 'card'") if ("card", key) in now]
