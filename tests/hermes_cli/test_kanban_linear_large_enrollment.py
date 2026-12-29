@@ -562,6 +562,50 @@ def test_split_native_priority_preserves_kept_workflow(tmp_path, monkeypatch, al
         assert lo.card_state(conn, card) == lo.CONFIRMED
 
 
+@pytest.mark.parametrize("moved", [False, True])
+def test_split_priority_before_a_refused_new_record_is_no_status_request(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                         moved):
+    """Prism 558e2ac5ca1f: our record was lost and the write of a new one failed after the board's priority had landed. The
+    receipt of that write has the person's workflow state, so only a later one is a move of theirs."""
+    conn, fake = _configured(tmp_path, monkeypatch, extra=DEFERRED + PROFILE +
+                             f'        intake_creators: ["{PERSON}"]\n        intake_scope: dedicated-team\n')
+    with contextlib.closing(conn):
+        cards = [kb.create_task(conn, title=f"sized card {i}", body=LARGE_SOURCE) for i in range(2)]
+    _native(fake, title="native card")
+    store = _split_process(tmp_path)
+    state = _store(store)
+    state.update(issues=fake.issues, _tick=fake._tick)
+    store.write_text(json.dumps(state))
+    _split_sync(tmp_path, store, 0)
+    with contextlib.closing(kb.connect()) as conn:
+        card = _candidate(conn)
+        assert kb.edit_task(conn, card, priority=90)
+    state = _split_sync(tmp_path, _split_process(tmp_path), 0)
+    state["issues"][NATIVE]["attachments"].clear()
+    store.write_text(json.dumps(state))
+    with contextlib.closing(kb.connect()) as conn:
+        assert kb.edit_task(conn, card, priority=10)
+        for i, other in enumerate(cards):
+            kb.edit_task(conn, other, title=f"changed sized card {i}")
+    first = _split_sync(tmp_path, _split_process(tmp_path, reject="native card"), 3)
+    assert sum(op == "WriteBatch" for op, _ in first["wire"]) > 1
+    assert first["issues"][NATIVE]["priority"] == 4 and not first["issues"][NATIVE]["attachments"]
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.PENDING
+    if moved:
+        first["issues"][NATIVE]["state"] = "state-blocked"
+        store.write_text(json.dumps(first))
+    result = _split_sync(tmp_path, _split_process(tmp_path), 3 if moved else 0)
+    issue = result["issues"][NATIVE]
+    if moved:
+        assert issue["state"] == "state-blocked" and not issue["attachments"]
+        return
+    assert (issue["state"], issue["priority"], _record(issue)["card"]["priority"]) == ("state-todo", 4, 10)
+    assert not [v for op, v in result["requests"] if op == "IssueUpdate" and v["id"] == NATIVE]
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.card_state(conn, card) == lo.CONFIRMED
+
+
 def test_omitted_fields_are_not_acknowledged(tmp_path, monkeypatch):
     conn, fake = _configured(tmp_path, monkeypatch)
     with contextlib.closing(conn):

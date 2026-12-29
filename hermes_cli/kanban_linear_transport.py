@@ -1395,8 +1395,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if live in (baseline, str(local).capitalize()):
             return None
         ack = self._issue_ack(issue["id"]) if self.large else None
-        if ack and "stateId" in ack[4].split() and live == ack[2]:
-            return None  # our own prior split write, before attachment publication
+        if ack and live == ack[2] and ("stateId" in ack[4].split() or not meta):
+            return None  # our own prior split write, before attachment publication; with no record, as that write found it
         return live
 
     def _first_kept(self: Any, rev: lo.Revision, status: str, priority: int) -> dict:
