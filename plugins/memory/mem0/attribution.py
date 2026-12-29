@@ -41,6 +41,15 @@ def spoken(speakers: list[dict[str, Any]]) -> str:
     return "\n\n".join([f"{first[0]}: {first[1]}", *(f"{name}, during the turn: {text}" for name, text in joined)])
 
 
+def user_side(lane: Optional[str], text: str, speakers: Optional[list[dict[str, Any]]], cap: int) -> str:
+    """*text*, or ``spoken`` of the turn's *speakers*. The names never cost a turn its place: when they push it over
+    *cap* it keeps *text*, and its ``header`` still names everybody."""
+    if not (lane and speakers):
+        return text
+    named = spoken(speakers)
+    return named if len(named) <= cap else text
+
+
 def header(lane: str, author: Optional[dict[str, Any]], *, machinery: bool = False,
            speakers: Optional[list[dict[str, Any]]] = None) -> str:
     """``Telegram, sender Remi``. ``author`` is who wrote THIS turn, never who opened the session: a shared
