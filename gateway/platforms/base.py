@@ -1705,8 +1705,8 @@ def _media_tag_matches(masked: str, ask=ask_host):
         path, end = tagged_name(masked, match, ask)
         if (backup := _BACKUP_END.search(match.group("path"))) and not ask("exists", path):
             shorter = MEDIA_TAG_CLEANUP_RE.match(masked, match.start(), match.start("path") + backup.end())
-            if shorter and ask("exists", normalize_media_tag_path(shorter.group("path"))):
-                match, (path, end) = shorter, tagged_name(masked, shorter, ask)
+            if shorter and ask("exists", (found := tagged_name(masked, shorter, ask))[0]):
+                match, (path, end) = shorter, found
         yield match, path, max(end, match.end())
 
 

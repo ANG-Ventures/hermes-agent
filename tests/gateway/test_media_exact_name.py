@@ -1,8 +1,12 @@
 """A file whose name ends in closing punctuation is attached under its own name, never a near-namesake."""
 
+import asyncio
+from unittest.mock import MagicMock
+
 import pytest
 
 from gateway.platforms.base import BasePlatformAdapter, validate_media_delivery_path
+from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig, _Tick
 
 
 @pytest.fixture
@@ -44,6 +48,7 @@ def test_punctuation_of_the_sentence_is_dropped_one_mark_at_a_time(folder):
 
 @pytest.mark.parametrize("shorter, name", [
     ("report.pdf", "report.pdf [final]"), ("report.pdf", "report.pdf copy (2)"),
+    ("report.pdf [final]", "report.pdf [final]."),
     ("report.pdf_old", "report.pdf_old plan [v1.md]")])
 def test_a_shorter_file_does_not_replace_the_exact_spaced_name(folder, shorter, name):
     _write(folder, shorter)
@@ -57,3 +62,26 @@ def test_a_refused_file_is_not_replaced_by_its_namesake(folder, monkeypatch):
     _write(folder, "plan [final]", "plan [final")
     monkeypatch.setattr("gateway.platforms.base._path_under_denied_prefix", lambda path: path.name.endswith("]"))
     assert validate_media_delivery_path(str(folder / "plan [final]")) is None
+
+
+def test_a_caption_that_ends_in_a_known_extension_adds_no_second_attachment(folder):
+    _write(folder, "report.pdf_old plan [final]")
+    media, cleaned = BasePlatformAdapter.extract_media(f"MEDIA:{folder}/report.pdf_old plan [final] see appendix.md")
+    assert [path for path, _ in media] == [str((folder / "report.pdf_old plan [final]").resolve())]
+    assert cleaned == "see appendix.md"
+
+
+@pytest.mark.parametrize("shorter, name", [
+    ("report.pdf", "report.pdf copy (2)"), ("Makefile", "Makefile copy (2)"), ("report.pdf", "report.pdf(2)")])
+def test_a_live_draft_never_takes_back_text_it_showed(folder, shorter, name):
+    _write(folder, shorter, name)
+    consumer = GatewayStreamConsumer(MagicMock(), "chat", StreamConsumerConfig(edit_interval=0, buffer_threshold=1))
+    text = f"Attached: MEDIA:{folder}/{name} and here is what it says about the third quarter\nBye"
+    shown = [""]
+    for end in range(1, len(text) + 1):
+        consumer._accumulated = text[:end]
+        asyncio.run(consumer._media_paths.settle(text[:end]))
+        if consumer._should_edit(_Tick()):
+            shown.append(consumer._settled_display(text[:end]).rstrip())
+    assert all(after.startswith(before) for before, after in zip(shown, shown[1:]))
+    assert any(frame.endswith("third") for frame in shown), "a long caption still streams before its line ends"

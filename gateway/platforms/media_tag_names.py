@@ -8,7 +8,8 @@ from typing import Any
 MEDIA_CJK_TERMINATORS = "（）〈〉《》：，。；！？、\u201c\u201d\u2018\u2019【】"
 
 _QUOTES = "`\"'"
-_CLOSERS = _QUOTES + ",.;:)}]"
+_NOT_BRACKETS = _QUOTES + ",.;:"
+_CLOSERS = _NOT_BRACKETS + ")}]"
 _AROUND_TAG = _QUOTES + "*_"
 # What may still belong to a name after its match: the rest of the word, then up to 8 more words of the line.
 _WORD = rf"""(?:(?!MEDIA:)[^\s`"'{MEDIA_CJK_TERMINATORS}])"""
@@ -42,7 +43,7 @@ def media_path_readings(raw: str) -> Iterator[str]:
 def tagged_name(text: str, match: re.Match[str], ask: Callable[[str, str], Any]) -> tuple[str, int]:
     """``(path, end offset)`` of the file a tag match names. An unquoted match stops where closing punctuation or,
     after a known extension, a space follows. So a name that goes on is looked for first, longest first: up to the
-    end of the word, any closing mark in it, or a closing bracket later in the line (``report.pdf [final]``).
+    end of the word, any closing mark in it, or a closing bracket later in the line (``report.pdf [final].``).
     Without such a file it is what the pattern matched. Quotes or emphasis around the tag go with it."""
     raw, (start, end) = match.group("path"), match.span("path")
     tag = match.group()
@@ -54,9 +55,20 @@ def tagged_name(text: str, match: re.Match[str], ask: Callable[[str, str], Any])
     if raw[0] not in _QUOTES and (rest := _NAME_GOES_ON_RE.match(text, end)):
         word_end = rest.end(1)
         for stop in range(rest.end(), end, -1):
-            ends_here = stop == word_end or text[stop - 1] in (_CLOSERS if stop < word_end else ")]}")
-            if ends_here and ask("exists", text[start:stop]):
-                return text[start:stop], past_marks(stop)
+            name = text[start:stop]
+            closed = name[-1] in _CLOSERS and (stop < word_end or name.rstrip(_NOT_BRACKETS)[-1] in ")]}")
+            if (closed or stop == word_end) and ask("exists", name):
+                return name, past_marks(stop)
     plain = normalize_media_tag_path(raw)
     name = next((name for name in media_path_readings(raw) if name != plain and ask("exists", name)), plain)
     return name, past_marks(end)
+
+
+def name_may_go_on(text: str, match: re.Match[str]) -> bool:
+    """True when text follows a tag match and all of it, to the end of ``text``, can still become part of the name
+    ``tagged_name`` looks for. A live draft waits: shown now, that text would be taken back with the full name."""
+    end = match.end("path")
+    if match.group("path")[0] in _QUOTES or not text[end:].strip():
+        return False
+    rest = _NAME_GOES_ON_RE.match(text, end)
+    return rest is not None and not text[rest.end():].strip()
