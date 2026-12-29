@@ -116,20 +116,19 @@ def perform_api_call(
     """Issue the request (see ``_should_stream`` for the streaming decision)."""
     response = None
     from agent.chat_completion_helpers import _dispatch_route_snapshot
-    from agent.dispatch_route import live_route
+    from agent.dispatch_route import sent_route
     from agent.conversation_loop import _settle_unaccepted_billed_responses
 
     # Price at the route that SERVES this call: captured at dispatch, never read back from the
     # agent after the call returns (a mid-turn switch would misprice it, t_0c5c3822). The sent
     # ``model`` wins over the agent's when the request carries one.
-    _call_route = live_route(agent)
+    _built = (agent.model, _original_api_kwargs.get("model") if isinstance(_original_api_kwargs, dict) else None)
+    _call_route = sent_route(agent, api_kwargs, _built)
     # A response this dispatch edge does not serve (middleware short-circuit, a cached reply, a raised
     # dispatch) leaves no model a sign grant could bind: never an earlier call's (Prism e306c1d110a0).
     agent._dispatched_model = agent._answered_call = None
     _dispatch_record: dict = {}
     _dispatched_pressure = 0
-    if isinstance(api_kwargs, dict) and isinstance(api_kwargs.get("model"), str) and api_kwargs["model"]:
-        _call_route["model"] = api_kwargs["model"]
 
     def _verdict(action: str) -> ApiCallVerdict:
         return ApiCallVerdict(
@@ -164,10 +163,7 @@ def perform_api_call(
             )
         # Execution middleware may have re-routed; re-read at the terminal edge.
         _call_route.clear()  # a named entry's billing_provider must not outlive its route
-        _call_route.update(live_route(agent))
-        _sent_model = next_api_kwargs.get("model") if isinstance(next_api_kwargs, dict) else None
-        if isinstance(_sent_model, str) and _sent_model:
-            _call_route["model"] = _sent_model
+        _call_route.update(sent_route(agent, next_api_kwargs, _built))
         if "_held_sign_grants" in getattr(agent, "__dict__", {}):
             # A signing grant is bound to the model it was minted for: any call on another model
             # revokes it first (t_19c567a8, Prism 6b322f502e4d).
