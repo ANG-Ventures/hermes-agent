@@ -2254,6 +2254,7 @@ class Task:
     asap: bool = False  # Explicit operator edit only; never inherited at creation.
     # Raw ``tasks.artifact_pointer`` JSON (t_328f78fc); parse with kanban_artifact_pointer.read.
     artifact_pointer: Optional[str] = None
+    card_kind: Optional[str] = None
 
     @property
     def scheduled_until(self) -> Optional[int]:
@@ -2301,7 +2302,7 @@ _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
     "max_runtime_seconds", "current_run_id", "workflow_template_id",
     "current_step_key", "max_retries", "session_id", "completion_contract", "origin_host",
-    "workspace_of", "artifact_pointer",
+    "workspace_of", "artifact_pointer", "card_kind",
 )
 
 # Text columns where "" is stored/read as "not set".
@@ -6518,6 +6519,7 @@ def _insert_task_row(conn, fields):
     if not conn.in_transaction:
         raise RuntimeError('task insert requires write transaction')
     facts = (fields := dict(fields)).pop('card_origin', None) or _krs.origin.facts(fields)
+    fields.setdefault("card_kind", "card")  # decomposition and failure ownership are not legacy writers
     fields.update(_kbn.creator_columns())
     columns = tuple(fields)
     allowed = {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
@@ -6731,10 +6733,9 @@ def create_task(
     )
     if not keep_literal_model:
         model_override = _store_slot(model_override, provider_override, force_model_reason)
-    # A delegations-board card contains an already-admitted delegate_task call, not a new work item.
-    # Its goal-derived title may quote a ruling without minting a ruling-bearing task.
-    container_card = _kdb.conn_is_delegations(conn)
-    if not container_card:
+    card_kind = _kdb.creation_kind(conn, board)
+    policy = _kdb.work_policy({"card_kind": card_kind})
+    if policy.check_mint:
         from hermes_cli.kanban_ruling_citation import validate_fields
         validate_fields(conn, [("title", title), ("body", body)])
     from hermes_cli.kanban_close_on_main import check_body as _close_on_main
@@ -7208,6 +7209,7 @@ def create_task(
                 # _insert_task_row checks the body every create path stores (t_1aea9763).
                 _insert_task_row(conn, {
                     'id': task_id,
+                    'card_kind': card_kind,
                     'title': title.strip(),
                     'body': body,
                     'assignee': assignee,
@@ -7350,7 +7352,7 @@ def create_task(
                 overlap_hits: list[dict] = []
                 # K5: a background delegation unit is not an incident a session
                 # mints; the gate would only comment and hold it for 10 min.
-                if duplicate_guard and not _kdb.conn_is_delegations(conn):
+                if duplicate_guard and policy.check_overlap:
                     # Same-incident gate (t_ba30f0de): another session minted
                     # this incident in the last 30 min. Never refuses; comments
                     # both cards and holds this one in ready for 10 min.
@@ -11402,7 +11404,7 @@ def release_stale_claims(
     reclaimed = 0
     host_prefix = _host_prefix()
     stale = conn.execute(
-        "SELECT id, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
+        "SELECT id, card_kind, claim_lock, worker_pid, worker_started_at, claim_expires, last_heartbeat_at, "
         "       assignee, current_run_id, "
         "       (SELECT started_at FROM task_runs WHERE id = tasks.current_run_id) AS run_started_at "
         "FROM tasks "
@@ -11476,7 +11478,7 @@ def release_stale_claims(
                 "AND current_run_id IS ? "
                 # A worker that registered its own pid since the SELECT keeps its claim.
                 "AND worker_pid IS ?",
-                (_kdb.requeue_status(conn, retry_status), row["id"], row["claim_lock"], now,
+                (_kdb.work_policy(row).requeue_status(retry_status), row["id"], row["claim_lock"], now,
                  row["current_run_id"], row["worker_pid"]),
             )
             if cur.rowcount != 1:
@@ -11496,7 +11498,7 @@ def release_stale_claims(
                     **({"dead_claimer_release_basis": "operator_claim_no_worker"} if operator_review else {}),
                 },
             )
-            if _kdb.conn_is_delegations(conn):
+            if not _kdb.work_policy(row).retry:
                 _kdb.park_event(conn, row["id"], outcome="reclaimed",
                                 retry_status=retry_status, run_id=run_id)
             reclaimed += 1
@@ -21673,7 +21675,7 @@ def detect_progress_stalls(
     reclaimed = []
     rows = conn.execute(
         "SELECT t.id, t.worker_pid, t.claim_lock, t.current_run_id, "
-        "t.last_heartbeat_at, t.assignee, r.started_at FROM tasks t "
+        "t.last_heartbeat_at, t.assignee, t.card_kind, r.started_at FROM tasks t "
         "JOIN task_runs r ON r.id=t.current_run_id WHERE t.status='running'"
     ).fetchall()
     for row in rows:
@@ -21734,8 +21736,8 @@ def detect_progress_stalls(
         with write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next pass re-judges it (t_bf2c4ade)
-            status = "blocked" if escalate else _kdb.requeue_status(
-                conn, _retry_status_for_run(conn, row["id"]))
+            status = "blocked" if escalate else _kdb.work_policy(row).requeue_status(
+                _retry_status_for_run(conn, row["id"]))
             cur = conn.execute(
                 "UPDATE tasks SET status=?, claim_lock=NULL, claim_expires=NULL, "
                 "worker_pid=NULL, last_heartbeat_at=NULL, block_kind=? "
@@ -23059,8 +23061,6 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
     refused = [m for m in refused_boards() if Path(m["db_path"]).exists()]
     for meta in enumerating_each([*boards, *refused]):
         slug = (meta.get("slug") if isinstance(meta, dict) else None) or DEFAULT_BOARD
-        if _kdb.is_delegations_board(slug):
-            continue  # K4: background units never hold kanban capacity
         conn = None
         try:
             with enumerating_boards():
@@ -23073,8 +23073,10 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
             conn.execute("BEGIN")
             try:
                 gone = lapsed_dead_claims(conn) if meta in refused else frozenset()
-                total = _count_running_strict(conn) - len(gone)
-                remote = _kwp.running_by_host(conn, skip=gone)
+                total, units = _running_capacity(conn, gone)
+                if units and not total:
+                    continue  # preserve the sparse placement map for unit-only boards
+                remote = _kwp.running_by_host(conn, skip=gone | units)
             finally:
                 conn.execute("ROLLBACK")
         except Exception:
@@ -23143,8 +23145,6 @@ def count_running_tasks_host() -> Optional[int]:
     except Exception:
         current_path = None
     try:
-        if _kdb.is_delegations_board(get_current_board()):
-            raise LookupError("K4: the delegations board holds no kanban capacity")
         conn = connect()
         try:
             total += _count_running_strict(conn)
@@ -23165,14 +23165,14 @@ def count_running_tasks_host() -> Optional[int]:
 
 
 def _count_running_strict(conn: sqlite3.Connection) -> int:
-    """``count_running_tasks`` that RAISES on a broken board (no fail-open)."""
-    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
+    return _running_capacity(conn, frozenset())[0]
 
-    return int(
-        conn.execute(
-            f"SELECT COUNT(*) FROM tasks WHERE status = 'running' AND {NOT_EXTENDED_LEASE_SQL}"
-        ).fetchone()[0]
-    )
+
+def _running_capacity(conn, gone):
+    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
+    rows = conn.execute(f"SELECT id, card_kind, {NOT_EXTENDED_LEASE_SQL} AS active FROM tasks WHERE status='running'")
+    return _kdb.running_capacity(rows, gone)
+
 
 
 def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
@@ -23193,8 +23193,6 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
     # helper is covered too).
     for meta in enumerating_each(boards):
         slug = meta.get("slug") or DEFAULT_BOARD
-        if _kdb.is_delegations_board(slug):
-            continue  # K4: background units never hold kanban capacity
         try:
             # Enumerating every board on disk, not addressing the named one. The extent
             # also covers the ``connect(board=slug)`` below, which re-resolves the path.
@@ -23208,7 +23206,8 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
                     continue
                 other = connect(board=slug, readonly=meta in refused)  # a count never initializes a lost DB
             try:
-                total += _count_running_strict(other) - (len(lapsed_dead_claims(other)) if meta in refused else 0)
+                total += (_running_capacity(other, lapsed_dead_claims(other))[0] if meta in refused
+                          else _count_running_strict(other))
                 readable += 1
             finally:
                 try:
