@@ -29,6 +29,7 @@ def rig(tmp_path_factory):
                           config=drv.gateway_config(), env=drv.gateway_env(), ready=drv.connected)
     (gw.home / "report.pdf").write_bytes(b"%PDF-1.4 report")  # run_cli's working directory
     (gw.home / "my report.pdf").write_bytes(b"%PDF-1.4 my report")
+    (gw.home / "build output.log").write_bytes(b"ok")
     (gw.home / "chart.png").write_bytes(b"\x89PNG\r\n\x1a\n")
     try:
         yield drv, gw
@@ -64,6 +65,12 @@ def test_a_relative_tag_in_backticks_is_sent_as_text(rig) -> None:
     result, sent = _send(rig, "Use `MEDIA:./report.pdf` to attach a report")
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(sent) == 1 and sent[0] in ("sendMessage", "sendRichMessage")
+
+
+def test_an_existing_spaced_file_of_any_type_is_attached(rig) -> None:
+    result, sent = _send(rig, "Build results MEDIA: build output.log")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "sendDocument" in sent
 
 
 @pytest.mark.parametrize("tag", ["MEDIA:./report.pdf", "MEDIA:report.pdf", 'MEDIA: "my report.pdf"'])

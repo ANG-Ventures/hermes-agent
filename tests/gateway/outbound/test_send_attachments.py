@@ -58,6 +58,13 @@ def test_a_spaced_name_with_an_extension_inside_is_not_taken_for_prose(folder):
         == f"see MEDIA: {folder}/my draft.pdf final.pdf"
 
 
+@pytest.mark.parametrize("text", ["see MEDIA: build output.log", "see MEDIA: build output.log for details"])
+def test_an_existing_spaced_file_of_any_type_is_not_sent_as_text(folder, text):
+    (folder / "build output.log").write_bytes(b"x")
+    bound = bind_relative_media_tags(text, str(folder))
+    assert bound == text.replace("build", f"{folder}/build")
+
+
 def _tool_send(target, message, *, send_result=None, **args):
     platform = Platform(target.split(":", 1)[0])
     pconfig = SimpleNamespace(enabled=True, token="tok", extra={})

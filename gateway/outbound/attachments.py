@@ -19,6 +19,7 @@ _DOT_PATH_RE = re.compile(r"\.\.?[/\\]")
 _URL_RE = re.compile(r"\w+://")
 _KNOWN_FILE_RE = re.compile(rf"(?:(?!MEDIA:)[^`\"])+?\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
 _KNOWN_EXT_RE = re.compile(rf"\.(?:{_MEDIA_EXT_ALTERNATION})(?!\w)", re.IGNORECASE)
+_WORD_END_RE = re.compile(r"\S(?=\s|$)")
 _ANY_EXT_RE = re.compile(r"\w\.[A-Za-z]\w{0,9}$")
 
 # How the bundled senders word an attachment they did not deliver beside text that they did.
@@ -36,7 +37,7 @@ def _names_file(match: re.Match, base_dir: str) -> bool:
         return True
     url = _URL_RE.match(token)
     if match["gap"]:  # "MEDIA: /mnt/media 92%" and "MEDIA: https://example.com is down" are labels
-        names = (name, *(line[:end.end()] for end in _KNOWN_EXT_RE.finditer(line)))
+        names = (name, *(line[:end.end()] for ends in (_KNOWN_EXT_RE, _WORD_END_RE) for end in ends.finditer(line)))
         return (absolute and has_ext or url is not None and not match["rest"].strip(" \t`\"'")
                 or any(os.path.isfile(os.path.join(base_dir, _normalize_media_tag_path(text))) for text in names))
     return bool(absolute or has_ext or match["quote"] or url or _KNOWN_FILE_RE.match(line)
