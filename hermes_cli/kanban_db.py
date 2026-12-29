@@ -84,6 +84,7 @@ from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
+from hermes_cli import kanban_db_attrs as _attrs
 from hermes_cli.kanban_db_attrs import sync_body
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import ask_once, audit_author, comments_inside as _comments_inside, harness_made, harness_of
@@ -6133,15 +6134,26 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
         return
     if (title or "").strip().lower().startswith(FACTORY_EXEMPT_TITLE_PREFIXES):
         return
-    if _FACTORY_NONCODE_TITLE_RE.match((title or "").strip()) or _FACTORY_NONCODE_KIND_RE.search(body or ""):
+    if _FACTORY_NONCODE_TITLE_RE.match((title or "").strip()):
         return
     enabled, factory = _factory_first_cfg()
     if not enabled or not factory:
         return
-    repos = body_repos(body)
+    rows = _krec.prepare("attrs", lambda: _attrs.attrs_from_body(body))
+    if rows is not None:
+        repos = {a.value for a in rows if a.name == "repo"}
+        kinds = {a.value.replace("_", "-") for a in rows if a.name == "work_kind"}
+        if (kinds and kinds <= set(FACTORY_KIND_VALUES)) or any(a.name == "factory_fallback" for a in rows):
+            repos = set()
+    if record_switch.mode("attrs") != "on":
+        legacy = body_repos(body)
+        if _FACTORY_NONCODE_KIND_RE.search(body or "") or any(
+                len(m[1].strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
+            legacy = set()
+        if rows is not None and (repos <= factory and bool(repos)) != (legacy <= factory and bool(legacy)):
+            _log.warning("records.attrs shadow: factory intake differs")
+        repos = legacy
     if not repos or not repos <= factory:
-        return
-    if any(len(m.group(1).strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
         return
     raise FactoryFirstError(
         "factory first: %s is a factory repo; file this as a Linear issue in team FAC (skill factory-spec), not a "
@@ -6446,15 +6458,8 @@ def _normalize_skills(skills: Iterable[str]) -> list[str]:
     return cleaned
 
 
-# A ``[milestone] QA`` card runs Argus on the sdlc-review procedure; the kernel
-# only force-loads that skill for review-lane spawns (off), so create attaches it
-# (kanban-review-lane-lint's "lack skill sdlc-review" finding, t_c9af70b6).
-MILESTONE_QA_TITLE_PREFIX = "[milestone] qa"
+# Still referenced by the CLI's historical creation-event display.
 MILESTONE_QA_SKILL = "sdlc-review"
-
-
-def is_milestone_qa_title(title: Optional[str]) -> bool:
-    return (title or "").strip().lower().startswith(MILESTONE_QA_TITLE_PREFIX)
 
 
 def max_event_id(conn: sqlite3.Connection) -> int:
@@ -6900,12 +6905,7 @@ def create_task(
     skills_list: Optional[list[str]] = None
     if skills is not None:
         skills_list = _normalize_skills(skills)
-    # Auto-attach sdlc-review to a ``[milestone] QA`` card (t_c9af70b6); the
-    # created event records it so the addition is never silent.
-    skills_auto_added: list[str] = []
-    if is_milestone_qa_title(title) and MILESTONE_QA_SKILL not in (skills_list or []):
-        skills_list = [*(skills_list or []), MILESTONE_QA_SKILL]
-        skills_auto_added.append(MILESTONE_QA_SKILL)
+
 
     pr_owner_forced: Optional[dict] = None
     # Idempotency check — return the existing task instead of creating a
@@ -7288,8 +7288,7 @@ def create_task(
                         "project_id": project_id,
                         "creator_task_id": creator_task_id,
                         "skills": list(skills_list) if skills_list else None,
-                        **({"skills_auto_added": skills_auto_added}
-                           if skills_auto_added else {}),
+
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
@@ -10112,14 +10111,20 @@ def _forget_release(conn, parent_id, child_id):
 
 def _had_after_merge_release(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when an ``after-merge`` edge into ``task_id`` was released: the dependency was real and is satisfied."""
-    if record_switch.mode("landing") == "on" and conn.execute(
-            "SELECT 1 FROM task_link_releases WHERE child_id=? AND released_why NOT LIKE 'shadow:%' LIMIT 1", (task_id,)).fetchone():
-        return True
-    # Releases before rollout have only an event.
-    return conn.execute(
+    released = _krec.prepare("landing", lambda: conn.execute(
+        "SELECT 1 FROM task_links l JOIN task_link_releases r USING(parent_id,child_id) "
+        "WHERE l.child_id=? AND l.kind='after-merge' AND r.released_why NOT LIKE 'shadow:%' LIMIT 1",
+        (task_id,),
+    ).fetchone() is not None)
+    if released is not None and record_switch.mode("landing") == "on":
+        return released
+    legacy = conn.execute(
         "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'after_merge_released' LIMIT 1",
         (task_id,),
     ).fetchone() is not None
+    if released is not None and released != legacy:
+        _log.warning("records.landing shadow: after-merge release differs for %s", task_id)
+    return legacy
 
 
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -12388,6 +12393,19 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
     return merged
 
 
+def _handback_scope(conn: sqlite3.Connection, task: Task) -> list[str]:
+    paths = _krec.prepare("attrs", lambda: [
+        a.value for a in _attrs.read_attrs(conn, task.id, "scope_path")])
+    if paths is not None:
+        scope = [] if paths == ["any"] else sorted(set(paths))
+        if record_switch.mode("attrs") == "on":
+            return scope
+    legacy = card_declared_scope(task.body)[0]
+    if paths is not None and scope != legacy:
+        _log.warning("records.attrs shadow: scope_path differs for %s", task.id)
+    return legacy
+
+
 def _enforce_branch_base(
     conn: sqlite3.Connection, task: Task, metadata: Optional[dict],
     survivor_pr=None,
@@ -12411,12 +12429,14 @@ def _enforce_branch_base(
     """
     from hermes_cli import kanban_branch_base as _bb
 
+    # A records failure must not enter the checkout guard's best-effort catch.
+    scope = _handback_scope(conn, task)
     try:
         checked = _bb.enforce_handoff(
             task.id,
             workspace_path=task.workspace_path,
             workspace_kind=task.workspace_kind,
-            scope=card_declared_scope(task.body)[0],
+            scope=scope,
             created_at=task.created_at,
             metadata=metadata,
         )
@@ -15523,8 +15543,7 @@ def _review_hold_handoff_source(conn: sqlite3.Connection, task_id: str) -> Optio
         return None
     return row["assignee"]
 DEFAULT_MAX_REVIEW_ROUNDS = 3
-MILESTONE_MARKER = "[milestone]"
-QA_REQUIRED_MARKER = "qa:required"
+
 REVIEW_POLICIES = ("all", "milestone_only", "none")
 
 
@@ -15568,10 +15587,8 @@ def configured_review_policy() -> str:
     kanban review; CI + the orchestrator merge pass are the gate). Every handoff completes
     with ``review_skipped=policy_none``; only the ``human`` sentinel or force=True bypasses.
 
-    ``milestone_only``: only *milestone* cards (see :func:`is_milestone_card`)
-    are routed to ``kanban.review_assignee``; every other card that asks for
-    review is COMPLETED instead, with a ``review_skipped`` event — CI is the
-    gate for slice work, the reviewer profile is functional QA at milestones.
+    ``milestone_only``: the milestone gate is retired. Complete in place
+    with a ``review_skipped`` event, retaining the existing policy name.
     Applies even when a reviewer PROFILE is named explicitly; only the
     ``human`` sentinel or ``force=True`` bypasses it.
 
@@ -15597,17 +15614,8 @@ def configured_review_policy() -> str:
 
 
 def is_milestone_card(conn: sqlite3.Connection, task_id: str) -> bool:
-    """A card is a milestone when its title/body carries ``[milestone]`` or
-    ``qa:required`` (any case). Nothing else: being a PARENT in ``task_links``
-    does NOT qualify — under fan-in QA every slice is the parent of its QA
-    card (spec §5.2), so a parent clause routed every slice to a reviewer."""
-    row = conn.execute(
-        "SELECT title, body FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    if row is None:
-        return False
-    text = f"{row['title'] or ''}\n{row['body'] or ''}".lower()
-    return MILESTONE_MARKER in text or QA_REQUIRED_MARKER in text
+    """Compatibility predicate: the milestone gate has been retired."""
+    return False
 
 
 def count_review_rounds(conn: sqlite3.Connection, task_id: str) -> int:
