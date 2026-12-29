@@ -18,7 +18,7 @@ import pytest
 from plugins.context_engine.lcm import command, db_bootstrap, fts_integrity, maintenance
 from plugins.context_engine.lcm import tools as lcm_tools
 from plugins.context_engine.lcm.command import handle_lcm_command
-from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.config import INTEGRITY_CHECK_INTERVAL_ENV, LCMConfig
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.fts_integrity import NoSnapshot, check_external_content_fts_integrity
 from plugins.context_engine.lcm.sqlite_util import GuardedConnection
@@ -30,7 +30,7 @@ SPEC = build_message_fts_spec()
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv(db_bootstrap.INTEGRITY_CHECK_INTERVAL_ENV, "-1")
+    monkeypatch.setenv(INTEGRITY_CHECK_INTERVAL_ENV, "-1")
     monkeypatch.setenv(db_bootstrap.PARITY_CHECK_INTERVAL_ENV, "-1")
     return tmp_path / "lcm.db"
 
