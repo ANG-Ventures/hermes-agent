@@ -62,10 +62,10 @@ def _delete(home, store, session_id, tmp_path) -> None:
 # ── F: a deleted session leaves no transcript in a session file ──
 
 
-def test_a_session_deleted_after_its_fold_leaves_no_transcript_in_its_shard(real, tmp_path):
+def test_a_session_deleted_after_its_fold_leaves_no_transcript_in_its_shard_and_nothing_deletes_it(real, tmp_path):
     """Prism bd1f7ff8ce7e: heat, fold, delete reported the session deleted and left ``sessions/<shard>/<id>.db``
-    readable for good: nothing called the sweep. The delete moves the file to the trash, and the automatic
-    maintenance pass, the sweep's one caller, deletes it a day later."""
+    readable for good: nothing called the sweep. The delete moves the file to the trash. No maintenance pass
+    deletes it from there (operator ruling S1), and the purge keeps it: nothing else holds its messages."""
     home, store, door = real
     door.heat_session("one")
     door.fold_session("one")
@@ -75,7 +75,8 @@ def test_a_session_deleted_after_its_fold_leaves_no_transcript_in_its_shard(real
     for entry in (home / "sessions" / ".trash").iterdir():
         os.utime(entry, (time.time() - 2 * session_file.TRASH_KEEP_S,) * 2)
     run_auto_prune_and_vacuum(store, None, store_home=home, media_root=str(tmp_path), retention_days=10 ** 6)
-    assert _trash(home) == []
+    assert _trash(home) == ["one"]
+    assert [entry["deleted"] for entry in door.purge_session_files()] == [False] and _trash(home) == ["one"]
 
 
 def test_a_session_deleted_while_it_is_in_its_file_gives_the_file_up_first(real, tmp_path):
@@ -160,7 +161,7 @@ def test_the_file_at_the_name_of_a_deleted_id_is_kept_while_an_id_of_another_cas
     alias = path.with_name(f"{lower.upper()}.db")
     os.link(path, alias)
     assert admin.remove_session_files([lower.upper()]) == 0
-    assert admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0}
+    assert admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 0}
     assert alias.exists() and admin.fold_session(lower).status == "folded"
 
 
@@ -186,7 +187,7 @@ def test_a_sweep_takes_only_a_file_at_the_path_of_a_session(real):
         path.write_bytes(b"not a session")
     for days in (10, 20):
         done = door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S)
-        assert done == {"trashed": 0, "deleted": 0} and all(path.exists() for path in kept)
+        assert done == {"trashed": 0, "deleted": 0, "kept": 0} and all(path.exists() for path in kept)
 
 
 def test_a_never_active_prune_leaves_a_session_whose_rows_are_in_its_file(real, tmp_path):
@@ -256,9 +257,10 @@ def test_a_sweep_goes_on_past_a_file_it_cannot_move(real, monkeypatch):
     first = sorted((home / "sessions").glob("??/*.db"))[0]
     monkeypatch.setattr(session_file, "has_live_connection", lambda path: str(path) == str(first))
     done = door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_GRACE_S)
-    assert done == {"trashed": 1, "deleted": 0} and _shards(home) == [first.name]
+    assert done == {"trashed": 1, "deleted": 0, "kept": 0} and _shards(home) == [first.name]
     done = door.sweep_session_files(now=time.time() + 2 * session_file.TRASH_KEEP_S)
-    assert done == {"trashed": 0, "deleted": 1} and _trash(home) == []
+    assert done == {"trashed": 0, "deleted": 0, "kept": 0} and len(_trash(home)) == 1
+    assert [entry["deleted"] for entry in door.purge_session_files()] == [True] and _trash(home) == []
 
 
 # ── G: a cross-profile move does not take the stale rows of a session in a file ──

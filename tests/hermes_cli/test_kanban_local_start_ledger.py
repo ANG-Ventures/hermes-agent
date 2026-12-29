@@ -381,3 +381,27 @@ def test_gate_tick_renewal_control_table_at_both_roots(home, tmp_path, monkeypat
     got = _builder().renew_reservations(now=time.time() + kh.RENEW_EVERY_S + 60)
     assert got["renewed"] == 1 and got["reaped"] == 0, got
     assert _ledger(fleet)[0]["until"] > row["until"] and _ledger(home) == []
+
+
+@pytest.mark.parametrize("ended", [True, False])
+def test_only_a_run_that_is_still_live_is_reported_as_a_leak(home, monkeypatch, caplog, ended):
+    """A run that ends (and releases its row) after the renewal read its board is not a leak."""
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="local", assignee="alpha")
+        _dispatch_one(conn, [])
+        (row,) = _ledger(home)
+    path = home / placement.RESERVATIONS_REL
+    real = placement.renew
+
+    def renew(rid, **kw):
+        if ended:
+            with kb.connect_closing() as conn:
+                kb.complete_task(conn, tid, result="done", summary="done")
+        else:
+            placement.release(rid, path=path)
+        return real(rid, **kw)
+
+    monkeypatch.setattr(placement, "renew", renew)
+    got = kh.renew_running([{"slug": "default"}], lambda board=None: kb.connect(board=board), path)
+    assert got == {"renewed": 0, "lapsed": 0 if ended else 1}
+    assert (f"LEAK: {row['id']}" in caplog.text) is not ended

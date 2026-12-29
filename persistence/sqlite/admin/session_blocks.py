@@ -45,21 +45,41 @@ def take(conn: sqlite3.Connection, session_id: str, heat: Optional[int] = None) 
 
 
 def record(conn: sqlite3.Connection, session_id: str, first_id: int, heat: Optional[int]) -> None:
-    """Record a block a file already has, and the heat that made the file (``session_move._adopt``: this file was
-    put back from before the heat that took it), inside the caller's write transaction, and move the id counter
-    past every block."""
-    conn.execute("INSERT INTO session_id_blocks (first_id, session_id, heat) VALUES (?, ?, ?)",
-                 (first_id, session_id, heat))
+    """Record a block a file already has, and the heat that made the file (``session_move._adopt``: this file is
+    named as the session's again), inside the caller's write transaction, and move the id counter past every
+    block. The heat is live again: a record that it was let go (``settle``) is taken back. The caller has looked
+    that the block is no other session's and no other heat's (``owner``)."""
+    conn.execute("INSERT INTO session_id_blocks (first_id, session_id, heat) VALUES (?, ?, ?) ON CONFLICT (first_id) "
+                 "DO UPDATE SET settled_version = NULL, settled_mark = NULL", (first_id, session_id, heat))
     _raise_counter(conn, conn.execute("SELECT MAX(first_id) FROM session_id_blocks").fetchone()[0] + SESSION_ID_BLOCK - 1)
 
 
-def knows(conn: sqlite3.Connection, session_id: str, first_id: int, heat: Optional[int]) -> bool:
-    """Whether this file has a record of the heat ``heat`` of ``session_id`` with the block from ``first_id``: it
-    made that heat, or took a file of it back (``record``). False in a store without the record's columns."""
-    if "heat" not in {row[1] for row in conn.execute("PRAGMA table_info('session_id_blocks')")}:
-        return False
-    return conn.execute("SELECT 1 FROM session_id_blocks WHERE first_id = ? AND session_id = ? AND heat IS ?",
-                        (first_id, session_id, heat)).fetchone() is not None
+def owner(conn: sqlite3.Connection, first_id: int) -> Optional[tuple[str, Optional[int]]]:
+    """``(session id, heat)`` of the block from ``first_id`` as this file recorded it; None when it handed out no
+    such block."""
+    row = conn.execute("SELECT session_id, heat FROM session_id_blocks WHERE first_id = ?", (first_id,)).fetchone()
+    return None if row is None else (row[0], row[1])
+
+
+def settle(conn: sqlite3.Connection, session_id: str, first_id: int, heat: Optional[int], version: int,
+           mark: Optional[int]) -> None:
+    """Record, inside the caller's write transaction, that this file let the heat ``heat`` of ``session_id`` go
+    with its file at ``version`` and that version's ``mark``: a fold finished there, or the session was deleted
+    with the file as it was then."""
+    conn.execute("UPDATE session_id_blocks SET settled_version = ?, settled_mark = ? WHERE first_id = ? AND "
+                 "session_id = ? AND heat IS ?", (version, mark, first_id, session_id, heat))
+
+
+def settled_at(conn: sqlite3.Connection, session_id: str, first_id: int,
+               heat: Optional[int]) -> Optional[tuple[int, Optional[int]]]:
+    """``(version, mark)`` at which this file let the heat go (``settle``); None for a heat it has no record of,
+    one that never registered or is live, and in a store without the record's columns. That this file has a record
+    of a heat says nothing of what the heat's file holds: only this version does."""
+    if "settled_version" not in {row[1] for row in conn.execute("PRAGMA table_info('session_id_blocks')")}:
+        return None
+    row = conn.execute("SELECT settled_version, settled_mark FROM session_id_blocks WHERE first_id = ? AND "
+                       "session_id = ? AND heat IS ?", (first_id, session_id, heat)).fetchone()
+    return None if row is None or row[0] is None else (row[0], row[1])
 
 
 def _raise_counter(conn: sqlite3.Connection, last_id: int) -> None:

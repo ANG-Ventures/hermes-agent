@@ -25,7 +25,8 @@ from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping, Optional
 
 from persistence import ProfileScope, StorageHealth
-from persistence.core.admin import PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin
+from persistence.core.admin import (
+    PHYSICAL_ADMIN, AdminUnsupported, ProfileRepairAdmin, StoreAdmin, require_session_files_lab)
 from persistence.core.backend import PersistenceStore
 from persistence.core.context import _canonical_dir
 
@@ -275,7 +276,9 @@ def _provider_for_home(home: Path) -> str:
 def _assemble(provider: str, stores: Mapping[str, Path], *, read_only: bool = False,
               read_patience_s: Optional[float] = None, check_drift: bool = False,
               record_init_error: bool = True) -> Any:
-    """The one provider branch."""
+    """The one provider branch. ``sqlite-sessions`` is refused outside a lab home (``SessionFileRefused``, ``lab``)."""
+    if provider == "sqlite-sessions":
+        require_session_files_lab()
     if provider in _SQLITE_PROVIDERS:
         from persistence.sqlite import SQLiteBackend
 

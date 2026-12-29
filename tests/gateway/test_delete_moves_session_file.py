@@ -4,6 +4,7 @@ import pytest
 
 from persistence_assembly import close_stores_under, open_profile_repair, store_location
 from tests.fixtures.storage_read import session_row
+from tests.persistence_sqlite.conftest import session_files_lab  # noqa: F401 -- autouse: the test heats a session
 from tests.gateway.test_session_authorities_multiplex import _reserve_homes, _runner
 
 

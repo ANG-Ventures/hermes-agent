@@ -70,18 +70,19 @@ def custom_effort_policy(
 ) -> Optional[EffortPolicy]:
     """``(supported, overrides)`` for a custom route, or None (not a custom route / nothing declared).
 
-    Entries match like ``extra_body`` does (``agent_init._custom_provider_extra_body_for_agent``):
-    provider key (for ``custom:<name>``), base_url, then model. Without a base_url (display paths) an
+    Entries match by provider key (``<name>`` or ``custom:<name>``; bare ``custom`` names none),
+    base_url, then model. Without a base_url (display paths) an
     entry matches only when it lists the model by name. ``custom_providers`` None loads the
     compatible view from config; the request path passes the agent's cached list.
     """
     from agent.agent_init import _custom_provider_model_matches, _normalized_custom_base_url
 
     provider_norm = (provider or "").strip().lower()
-    if provider_norm != "custom" and not provider_norm.startswith("custom:"):
+    if not provider_norm:
         return None
     model = str(model or "")
-    key_filter = provider_norm.partition(":")[2].strip()
+    # A session on a ``providers.<name>`` entry carries the bare name (``refuseless``), not ``custom:<name>``.
+    key_filter = "" if provider_norm == "custom" else provider_norm.removeprefix("custom:").strip()
     target_url = _normalized_custom_base_url(base_url)
     if custom_providers is None:
         try:

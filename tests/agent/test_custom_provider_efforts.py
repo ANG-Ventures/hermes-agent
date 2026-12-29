@@ -40,6 +40,25 @@ def test_kimi_k3_on_custom_endpoint_clamps_with_vendor_mapping(effort, wire):
     assert _reasoning_config_for_wire(_agent(effort, custom_providers=cps))["effort"] == wire
 
 
+@pytest.mark.parametrize("provider", ["refuseless", "Refuseless", "custom:refuseless"])
+def test_a_session_on_the_named_entry_is_clamped(provider):
+    """The live 400s (t_5edf6ade): the route's provider is the entry's own name, not ``custom``."""
+    cps = _entries(reasoning_efforts=["low", "high", "max"], models={KIMI: {}})
+    assert _reasoning_config_for_wire(_agent("medium", provider=provider, custom_providers=cps))["effort"] == "high"
+
+
+def test_a_fallback_onto_the_named_entry_is_clamped_and_the_way_back_is_not():
+    """The effort is checked against the route each request leaves on, so a swap needs no second 400."""
+    cps = _entries(reasoning_efforts=["low", "high", "max"], models={KIMI: {}})
+    agent = _agent("medium", model="fable", provider="claude-alr", custom_providers=cps)
+    agent.base_url = "http://127.0.0.1:18818/anthropic"
+    assert _reasoning_config_for_wire(agent)["effort"] == "medium"
+    agent.provider, agent.model, agent.base_url = "refuseless", KIMI, URL
+    assert _reasoning_config_for_wire(agent)["effort"] == "high"
+    agent.provider, agent.model, agent.base_url = "claude-alr", "fable", "http://127.0.0.1:18818/anthropic"
+    assert _reasoning_config_for_wire(agent)["effort"] == "medium"
+
+
 def test_unset_effort_default_is_clamped_too():
     """The bug's default case: no /reasoning set -> custom default medium -> must go out as high."""
     cps = _entries(reasoning_efforts=["low", "high", "max"], models={KIMI: {}})
@@ -99,5 +118,6 @@ def test_reasoning_label_says_what_the_route_sends(monkeypatch):
     assert effort_display_label("xhigh", "custom", "m") == "xhigh (sends high on this route)"
     assert effort_display_label("high", "custom", "m") == "high"
     assert effort_display_label("medium", "custom", KIMI) == "medium (sends high on this route)"
+    assert effort_display_label("medium", "refuseless", KIMI) == "medium (sends high on this route)"
     assert effort_display_label("medium", "custom", "unlisted") == "medium"
     assert effort_display_label("xhigh", "openrouter", KIMI) == "xhigh"

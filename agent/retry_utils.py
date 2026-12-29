@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone, UTC
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
 
+from utils import is_unrouted_base_url
+
 # Monotonic counter for jitter-seed uniqueness within a process; locked
 # because concurrent gateway sessions retry simultaneously.
 _jitter_counter = 0
@@ -604,8 +606,9 @@ def is_loopback_base_url(base_url: Any) -> bool:
 
 
 def is_local_relay_restart_candidate(error: Any, base_url: Any) -> bool:
-    """Connection-class error (NOT a timeout) against a loopback base_url."""
-    if not is_loopback_base_url(base_url):
+    """Connection-class error (NOT a timeout) against a loopback base_url. A lane's refusal address is no
+    listener: nothing comes back on it."""
+    if not is_loopback_base_url(base_url) or is_unrouted_base_url(base_url):
         return False
     name = type(error).__name__
     if "Timeout" in name:

@@ -25,7 +25,7 @@ from tests.persistence_sqlite.conftest import store_for
 
 TURN = ({"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}, {"role": "user", "content": "more"})
 # A file as each version's release made it; the next version adds one line.
-FIXTURES = {1: "session_file_v1.sql", 2: "session_file_v2.sql", 3: "session_file_v3.sql"}
+FIXTURES = {1: "session_file_v1.sql", 2: "session_file_v2.sql", 3: "session_file_v3.sql", 4: "session_file_v4.sql"}
 
 
 def _home(scope) -> Path:
@@ -111,9 +111,10 @@ def test_a_session_file_holds_its_tables_five_message_indexes_and_no_full_text(b
             "messages_display_order_insert", "messages_display_identity_delete", "messages_id_block"} <= triggers
     assert not [name for name in triggers if "fts" in name or "list_revision" in name]
     assert not [name for _, name, _ in found if "fts" in name]
-    # The spec measured 135,168 bytes (33 pages of 4 KB) for this schema. This file is 37: the retired mark and the
-    # block record are a page each, and the schema's own text (stored as declared, comments included) takes 8 pages.
-    assert abs(path.stat().st_size - 135_168) <= 4 * 4096
+    # The spec measured 135,168 bytes (33 pages of 4 KB) for this schema. This file is 38: the retired mark and the
+    # block record are a page each, and the schema's own text (stored as declared, comments included) takes 9 pages,
+    # the last of them for the three triggers that move the version on at a tool attempt.
+    assert abs(path.stat().st_size - 135_168) <= 5 * 4096
 
 
 # ── heat and fold ──
@@ -203,7 +204,7 @@ def test_a_home_that_was_not_prepared_gets_no_file_and_no_directory(backend, sco
         with pytest.raises(SessionFileRefused) as refused:
             verb()
         assert refused.value.reason == "unprepared"
-    assert admin.sessions_in_files() == [] and admin.sweep_session_files() == {"trashed": 0, "deleted": 0}
+    assert admin.sessions_in_files() == [] and admin.sweep_session_files() == {"trashed": 0, "deleted": 0, "kept": 0}
     assert not (_home(scope_a) / "sessions").exists()
     with closing(sqlite3.connect(store_for(scope_a))) as conn:  # no verb but prepare gives the store its pieces
         assert not has_session_file_home(conn)
@@ -219,7 +220,8 @@ def test_heat_issues_one_full_flush_on_the_new_file(backend, scope_a, monkeypatc
     flushed = []
     monkeypatch.setattr(session_file, "full_flush", flushed.append)
     admin.heat_session("one")
-    assert flushed == [session_file.path_for(_home(scope_a), "one")]
+    # The file the heat made, before it is given the session's name.
+    assert [path.parent for path in flushed] == [session_file.path_for(_home(scope_a), "one").parent]
 
 
 @pytest.mark.platforms("macos")
@@ -421,9 +423,10 @@ def test_a_refused_heat_leaves_the_file_another_heat_registered(backend, scope_a
 
     def other_heat(step):
         if step == "heat:2":
+            (ours,) = path.parent.glob(".one.db.*.heating")  # this heat's file, under its own name
             theirs = path.with_suffix(".theirs")
-            theirs.write_bytes(path.read_bytes())
-            os.replace(theirs, path)  # another inode at the path
+            theirs.write_bytes(ours.read_bytes())
+            os.replace(theirs, path)  # another heat's file at the session's path
             with closing(sqlite3.connect(store_for(scope_a))) as conn:
                 conn.execute("UPDATE sessions SET file_state = 'file' WHERE id = 'one'")
                 with closing(sqlite3.connect(path)) as made:
@@ -434,7 +437,8 @@ def test_a_refused_heat_leaves_the_file_another_heat_registered(backend, scope_a
 
     with pytest.raises(SessionFileRefused) as refused:
         admin.heat_session("one", on_step=other_heat)
-    assert refused.value.reason == "changed" and _files(scope_a) == ["one.db"]
+    assert refused.value.reason == "state" and _files(scope_a) == ["one.db"]
+    assert not list(path.parent.glob(".one.db.*"))
     assert _registry(scope_a, "one") == ("file", (path.stat().st_dev, path.stat().st_ino))
     assert admin.fold_session("one").status == "folded"
 
@@ -490,7 +494,7 @@ def test_a_file_cut_to_half_is_refused_kept_in_the_trash_and_the_session_keeps_t
     assert _files(scope_a) == ["two.db"] and _registry(scope_a, "one") == (None, None)
     assert admin.fold_session("two").status == "folded" and _digests(scope_a) == before
     admin.sweep_session_files(now=time.time() + 10 * session_file.TRASH_KEEP_S)
-    assert [entry.name for entry in (_home(scope_a) / "sessions" / ".trash").iterdir()] == kept  # never deleted
+    assert kept[0] in [entry.name for entry in (_home(scope_a) / "sessions" / ".trash").iterdir()]  # never deleted
 
 
 def test_a_file_that_is_not_a_database_is_damaged(backend, scope_a):
@@ -540,7 +544,7 @@ def test_a_file_that_cannot_be_looked_at_is_not_taken_as_gone(backend, scope_a):
             with pytest.raises(SessionFileRefused) as refused:
                 verb("one")
             assert refused.value.reason == "unknown"
-        assert admin.sweep_session_files(now=time.time() + 10 ** 6) == {"trashed": 0, "deleted": 0}
+        assert admin.sweep_session_files(now=time.time() + 10 ** 6) == {"trashed": 0, "deleted": 0, "kept": 0}
     finally:
         os.chmod(shard, 0o700)
     assert _registry(scope_a, "one") == before and _files(scope_a) == ["one.db"]
@@ -564,7 +568,7 @@ def test_a_link_to_nothing_and_a_directory_that_is_not_there_are_not_a_file_that
             with pytest.raises(SessionFileRefused) as refused:
                 attempt()
             assert refused.value.reason == "unknown"
-        assert admin.sweep_session_files(now=time.time() + 10 ** 6) == {"trashed": 0, "deleted": 0}
+        assert admin.sweep_session_files(now=time.time() + 10 ** 6) == {"trashed": 0, "deleted": 0, "kept": 0}
         assert _registry(scope_a, "one") == before
 
     os.rename(path, tmp_path / "held.db")
@@ -742,19 +746,25 @@ def test_the_test_home_is_on_a_local_file_system(tmp_path):
 # ── sweep ──
 
 
-def test_sweep_trashes_a_folded_file_after_ten_minutes_an_unnamed_one_after_a_day_and_empties_old_trash(backend, scope_a):
+def test_sweep_trashes_a_folded_file_after_ten_minutes_an_unnamed_one_after_a_day_and_deletes_nothing(backend, scope_a):
     admin = _seeded(backend, scope_a, "kept", "folded")
     admin.heat_session("kept")
     admin.heat_session("folded")
     admin.fold_session("folded")
     stray = session_file.path_for(_home(scope_a), "stray")
-    stray.write_bytes(b"left by a heat that died")
+    stray.write_bytes(b"")  # left by a heat that died before its first commit
+    junk = session_file.path_for(_home(scope_a), "junk")
+    junk.write_bytes(b"not a database, or one whose first page is gone")
     now = time.time()
-    assert admin.sweep_session_files(now=now + 60) == {"trashed": 0, "deleted": 0}
-    assert admin.sweep_session_files(now=now + session_file.TRASH_GRACE_S + 60) == {"trashed": 1, "deleted": 0}
+    assert admin.sweep_session_files(now=now + 60) == {"trashed": 0, "deleted": 0, "kept": 0}
+    assert admin.sweep_session_files(now=now + session_file.TRASH_GRACE_S + 60) == {"trashed": 1, "deleted": 0, "kept": 0}
     assert _files(scope_a) == ["kept.db", "stray.db"]
     trash = _home(scope_a) / "sessions" / ".trash"
-    assert {entry.name.split(".")[0] for entry in trash.iterdir()} == {"folded"}
+    assert {entry.name.split(".")[0] for entry in trash.iterdir()} == {"folded", "junk"}
     # A day on: the unnamed file goes to the trash, and what the trash holds by then has been there a day.
-    assert admin.sweep_session_files(now=now + session_file.TRASH_KEEP_S + 60) == {"trashed": 1, "deleted": 2}  # the folded file and the unnamed one
-    assert _files(scope_a) == ["kept.db"] and not list(trash.iterdir()) and _registry(scope_a, "kept")[0] == "file"
+    assert admin.sweep_session_files(now=now + session_file.TRASH_KEEP_S + 60) == {"trashed": 1, "deleted": 0, "kept": 0}  # the unnamed one
+    assert {entry.name.split(".")[0] for entry in trash.iterdir()} == {"folded", "junk", "stray"}  # no sweep deletes
+    # The purge deletes what state.db holds whole and what holds nothing; what cannot be read as a session's file stays.
+    assert sorted(Path(entry["path"]).name.split(".")[0] for entry in admin.purge_session_files() if entry["deleted"]) == ["folded", "stray"]
+    assert [entry.name.split(".")[0] + entry.suffix for entry in trash.iterdir()] == ["junk.damaged"]
+    assert _files(scope_a) == ["kept.db"] and _registry(scope_a, "kept")[0] == "file"

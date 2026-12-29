@@ -12,11 +12,14 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import time
+import uuid
 from pathlib import Path
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_secret_release as sr, kanban_linear_transport as lt
+from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_quota as lq
+from hermes_cli import kanban_linear_secret_release as sr, kanban_linear_transport as lt
 from tests.hermes_cli import linear_fake
 from tests.hermes_cli.linear_fake import MeteredLinear
 from tests.waiting import wait_until
@@ -260,8 +263,24 @@ def test_a_paused_poll_with_nothing_to_send_is_no_end(home, hourly, drained):
     done, report = _rehearse(home, "--board", "default", quota=(hourly, 1))
     (board,) = report["boards"]
     paused = [s["quota_paused"] for s in board["syncs"]]
-    assert paused == ([True, False] if drained else [True] * _script().MAX_SYNCS), done.stdout + done.stderr
-    assert board["checks"]["readback exact"] == drained, done.stdout
+    assert paused[0] and paused[-1] != drained and len(paused) <= _script().MAX_SYNCS, done.stdout + done.stderr
+    assert board["checks"]["readback exact"] if drained else board["checks"] == {"no send of unknown outcome": True}, done.stdout
+    assert done.returncode == (1 if drained else 3) and report["provider"]["over_quota"] == 0, done.stdout
+
+
+def test_a_board_that_still_waits_for_the_quota_is_not_finished(home):
+    """t_c3df0ca3: no FAIL for records that were never sent. The syncs and the claims share one quota record on the
+    fake's clock, so none of them asks blind while nothing is left."""
+    (home / "config.yaml").write_text(_script().SYNTHETIC, encoding="utf-8")
+    with contextlib.closing(kb.connect()) as conn:
+        for n in range(60):
+            kb.create_task(conn, title=f"{MARK} card {n}")
+    done, report = _rehearse(home, "--write-every", "3600", "--claims-per-hour", "240", quota=(30, 30))
+    (board,) = report["boards"]
+    assert report["provider"]["over_quota"] == 0 and board["claims"]["refused"]["linear_quota_paced"] > 0, done.stdout
+    assert done.returncode == 3 and len(board["syncs"]) == _script().MAX_SYNCS, done.stdout + done.stderr
+    assert board["not_finished"]["card"] > 0 and "NOT FINISHED  rehearsal" in done.stdout, done.stdout
+    assert "readback exact" not in board["checks"] and "FAIL" not in done.stdout, done.stdout
 
 
 def test_each_board_has_its_own_quota(home):
@@ -296,7 +315,7 @@ def test_claims_beside_the_syncs(home):
     with contextlib.closing(kb.connect()) as conn:
         for n in range(16):
             kb.create_task(conn, title=f"{MARK} card {n}")
-    done, report = _rehearse(home, "--write-every", "0.2", "--claim-every", "0.05")
+    done, report = _rehearse(home, "--write-every", "0.2", "--claims-per-hour", "1200")
     (board,) = report["boards"]
     claims, writers, syncs = board["claims"], board["writers"], board["syncs"]
     assert claims["checkpoints"] == 0, done.stdout + done.stderr
@@ -310,6 +329,8 @@ def test_claims_beside_the_syncs(home):
     assert len(checks) == 13 and all(ok for name, ok in checks.items() if " over " not in name), done.stdout
     assert checks["no claim waited over 10 s"] == (claims["wait_max"] <= 10), done.stdout   # the host's load, not this test's
     assert MARK not in done.stdout + done.stderr + json.dumps(report)
+    assert claims["asked_per_hour"] == 1200 and "claim rate: 1200 an hour asked for, " in done.stdout, done.stdout
+    assert sum(map(len, claims["pending"].values())) == claims["refused"].get("linear_pending", 0), done.stdout
     assert f"claims: tried={claims['tried']} claimed={claims['claimed']} refused: " in done.stdout
     with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
         assert conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'running'").fetchone() == (0,)   # each was released
@@ -335,9 +356,114 @@ FINE = [("t_01", True, 0.2, "", False)] * 40   # as many as a rehearsal needs
 ])
 def test_what_fails_a_rehearsal_with_claims(home, took, syncs, checkpoints, verdicts):
     script = _script()
-    claims = script.Claims("default", 1.0)
+    claims = script.Claims("default", 254, linear_fake.Clock())
     claims.took, claims.beside = took, syncs
     assert list(script.claim_checks(claims.report(checkpoints)).values()) == verdicts
+
+
+def test_what_was_measured_still_fails_a_board_that_is_not_finished(home):
+    """Too few claims after a sync is what a long quota pause looks like; a slow claim or an unsent card is not."""
+    script = _script()
+    claims = script.Claims("default", 254, linear_fake.Clock())
+    claims.beside = [1.0]
+
+    def failing(*took):
+        claims.took = list(took)
+        return [name for name, ok in script.claim_checks(claims.report(0), finished=False).items() if not ok]
+
+    assert failing(("t_01", False, 0.2, "linear_quota_paced", False)) == [] == failing(FINE[0])
+    assert failing(("t_01", False, 10.1, "", False)) == ["no claim waited over 10 s"]
+    assert failing(("t_01", True, 0.2, "linear_pending", False)) == [script.NOT_PENDING]
+    assert failing() == []   # no card was ready
+    assert not script.claim_checks(claims.report(1), finished=False)[script.NO_CHECKPOINT]
+    claims.failed = "OperationalError"
+    assert failing() == [script.WAITED, script.NO_CHECKPOINT]
+
+
+@pytest.mark.parametrize("syncs, at, landed, lost, after, known", [
+    (1, "WriteBatch:1", False, True, 0, False),    # the quota is gone too: the sync cannot read back, and names no such send
+    (1, "WriteBatch:1", True, True, 0, False),
+    (2, "WriteBatch:1", False, True, 5000, False),   # the first sync names it, the second only waits
+    (2, "WriteBatch:1", True, True, 5000, True),   # read back in Linear; what is written later is a new send
+    (3, "WriteBatch:1", False, True, 5000, True),   # sent again by the second sync
+    (1, "WriteBatch:1", False, False, 0, True),   # refused for the quota: not sent
+])
+def test_a_send_of_unknown_outcome_fails_a_board_that_is_not_finished(home, monkeypatch, syncs, at, landed, lost, after, known):
+    """Request ``at`` gets no reply (``lost``; ``landed``: Linear did it) and leaves ``after`` requests of the quota. The last
+    sync finds none left."""
+    script, fake, build = _script(), MeteredLinear(), lt.build
+    real_verb, post, asked, runs = script.verb, fake.post, [], []
+
+    def cut(url, body, headers, timeout):
+        op = json.loads(body)["operationName"]
+        asked.append(op)
+        if f"{op}:{asked.count(op)}" != at:
+            return post(url, body, headers, timeout)
+        if landed or not lost:
+            fake.drain(5000 if landed else 0)
+            reply = post(url, body, headers, timeout)
+        fake.drain(after)
+        if lost:
+            raise ConnectionResetError
+        return reply
+
+    def verb(*argv):
+        runs.append(argv)
+        if len(runs) == syncs > 1:
+            lq.Quota(script.Login()).file.change(wait_until=lq.now() + 300)
+        done = real_verb(*argv)
+        with contextlib.closing(kb.connect()) as conn:   # the card waits again, with a comment
+            kb.edit_task(conn, card, title=f"{MARK} card after sync {len(runs)}")
+            kb.add_comment(conn, card, "lane-a", f"{MARK} after sync {len(runs)}")
+        return done
+
+    with contextlib.closing(kb.connect()) as conn:
+        card = kb.create_task(conn, title=f"{MARK} card")
+    fake.org, probe = "space-one", script.Probe()
+    for module, name in ((lo, "_refusal"), (lo, "_confirm"), (lo, "enroll"), (cp, "publish"), (lt.LinearTransport, "send_batch")):
+        monkeypatch.setattr(module, name, getattr(module, name))   # put back after the test: ``install`` replaces them
+    probe.install()
+    monkeypatch.setattr(lq, "now", lambda: time.time() + fake.skipped)
+    monkeypatch.setattr(lt, "build", lambda e, **_kw: build(e, post=cut, token_source=script.Login()))
+    monkeypatch.setattr(script, "verb", verb)
+    monkeypatch.setattr(script, "MAX_SYNCS", syncs)
+    settings = script.boards_of(home, ["default"], [])["default"]
+    report = script.rehearse("default", settings, fake, probe, home, home.parent)
+    assert "not_finished" in report and report["checks"] == {script.KNOWN_OUTCOME: known}, (report, asked)
+    assert report["syncs"][-1]["uncertain"] == ([] if known else [card])
+
+
+def test_the_waits_of_claims_refused_for_unsent_changes(home):
+    """Before a sync first left the card with nothing to send and after it, the longest first; no other refusal."""
+    script = _script()
+    claims = script.Claims("default", 254, linear_fake.Clock())
+    claims.took = [("t_01", False, 0.4, "linear_pending", False), ("t_02", False, 16.5, "linear_pending", False),
+                   ("t_03", False, 9.0, "", False), ("t_02", True, 2.0, "linear_pending", True),
+                   ("t_04", True, 8.0, "linear_quota_paced", False)]
+    report = claims.report(0)
+    assert report["pending"] == {"before": [["t_02", 16.5], ["t_01", 0.4]], "after": [["t_02", 2.0]]}
+    assert script.pending_line(report) == (
+        "claims refused linear_pending: before the card's first sync 2 of 3 (waited 16.5 0.4 s; 1 reached the 15 s flush "
+        "limit), after the card's first sync 1 of 2 (waited 2.0 s; 0 reached the 15 s flush limit)")
+
+
+def test_the_claim_rate_is_on_the_fakes_clock(home):
+    """The minute a rehearsal skips between two syncs has its claims too, and no more than those."""
+    with contextlib.closing(kb.connect()) as conn:
+        for n in range(4):   # one for each thread
+            kb.create_task(conn, title=f"{MARK} card {n}")
+    clock = linear_fake.Clock()
+    claims = _script().Claims("default", 240, clock)
+    claims._claim = lambda _conn, card: (card, False, 0.0, "", False)
+    claims.start()
+    try:
+        wait_until(lambda: claims.failed or claims.took, timeout=60)
+        clock.sleep(59)
+        wait_until(lambda: claims.failed or len(claims.took) >= 4, timeout=60)
+    finally:
+        claims.stop()
+    report = claims.report(0)
+    assert claims.failed == "" and report["tried"] == 4 and report["hours"] == 59 / 3600
 
 
 def test_the_writers_leave_a_claimed_card_to_its_claim(home):
@@ -356,8 +482,8 @@ def test_the_writers_leave_a_claimed_card_to_its_claim(home):
 
 
 def test_claims_need_the_writers(home):
-    done, report = _rehearse(home, "--claim-every", "1")
-    assert done.returncode == 2 and "--claim-every needs --write-every" in done.stderr and report is None
+    done, report = _rehearse(home, "--claims-per-hour", "254")
+    assert done.returncode == 2 and "--claims-per-hour needs --write-every" in done.stderr and report is None
 
 
 TITLE, TOKEN = [("title", "egress:field_unapproved")], [("comment", "egress:secret_pattern")]
@@ -417,6 +543,37 @@ def test_a_record_that_is_sent_and_differs_in_linear_is_named():
     remote = {("comment", "8"): ("t_03", "old"), ("card", "t_02"): "d", ("link", "t_01>t_02"): "blocks"}
     assert _script().differing(local, remote, {("card", "t_01"): ("t_01", TITLE)}) == [
         "comment 7", "comment 8", "link t_01>t_02"]
+
+
+def test_an_unnamed_comment_the_board_lists_as_unsent_is_no_difference():
+    """t_c3df0ca3: a comment goes out before the index that names it, and the quota may end between the two."""
+    script, fake, rid = _script(), MeteredLinear(), str(uuid.uuid4())
+    fake._IssueCreate({"input": {"id": "issue-1", "title": "a", "description": "", "priority": 0, "stateId": "state-ready",
+                                 "teamId": "team-one"}})
+    fake._AttachmentCreate({"input": {"issueId": "issue-1", "url": f"{lt.URL_ROOT}ns/t_01", "title": "", "metadata": {
+        "schema": lt.SCHEMA, "task_id": "t_01", "comments": {}, "links": {}}}})
+    fake._CommentCreate({"input": {"id": lt.linear_id(rid), "issueId": "issue-1", "body": "b"}})
+    with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE kanban_linear_out_sent (kind, key, remote_id)")
+        conn.execute("INSERT INTO kanban_linear_out_sent VALUES ('comment', '7', ?)", (rid,))
+
+        def unnamed(pending):
+            records = script.provider_records(fake, {"team_id": "team-one", "namespace": "ns"}, script.unsent_comments(conn, pending))
+            return ("unnamed comment on", "t_01") in records
+
+        assert not unnamed({("comment", "7"): ("t_01", [])})
+        assert unnamed({}) and unnamed({("comment", "8"): ("t_01", []), ("card", "t_01"): ("t_01", [])})
+
+
+def test_the_cards_a_rebuild_may_leave_out():
+    """t_c3df0ca3: changed and not in Linear, or listed as unread by the checkpoint. A refused one comes back as a stub."""
+    pending = {("card", "t_01"): ("t_01", TITLE), ("card", "t_02"): ("t_02", []), ("card", "t_03"): ("t_03", []),
+               ("card", "t_04"): ("t_04", []), ("comment", "7"): ("t_05", [])}
+    remote = {("card", "t_03"): "sent earlier", ("card", "t_04"): "sent, not read back", ("card", "t_05"): "in Linear"}
+    unread = {"cards": ["t_04"], "comments": [], "links": []}
+    not_rebuilt = _script().not_rebuilt
+    assert not_rebuilt(pending, remote, {"checkpoint_as_of": {"at": 1, "cards": {}, "unread": unread}}) == {"t_02", "t_04"}
+    assert not_rebuilt(pending, remote, {}) == not_rebuilt(pending, remote, None) == {"t_02"}
 
 
 def test_writers_on_a_board_without_checkpoint_as_of_are_a_failure(home):
