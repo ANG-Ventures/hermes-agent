@@ -7,7 +7,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from hermes_cli import kanban_records as records, record_switch
@@ -36,6 +36,7 @@ class Requirements:
     host: Optional[str]
     reach: tuple[str, ...]
     none_declared: bool
+    host_from_body: bool = field(default=False, compare=False, repr=False)
 
 
 class AttrRefused(ValueError):
@@ -192,6 +193,7 @@ def from_attrs(rows) -> Requirements:
         hard=tuple(a.value for a in need if a.strength == "hard"),
         soft=tuple(a.value for a in need if a.strength == "soft"),
         host=hosts[-1] if hosts else None,
+        host_from_body=bool(hosts) and not any(a.name == "host" and a.source != "body" for a in rows),
         reach=tuple(a.value for a in rows if a.name == "reach"),
         none_declared=any(a.name == "requires" and a.value == "none" for a in rows))
 

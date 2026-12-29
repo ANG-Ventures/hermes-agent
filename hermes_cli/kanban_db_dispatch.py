@@ -6456,7 +6456,8 @@ def _unplanned_routes(conn, ready_rows, unknown):
         _pin, _ignored = _kwp.resolve_pin(r["body"], _known, _aliases)
         if _ignored is not None:
             _kwp.note_ignored_pin(r["id"], _ignored)
-            if _pin is None and (_known or isinstance(r, _PlacementRow)):
+            explicit = isinstance(r, _PlacementRow) and not r.requirements.host_from_body
+            if _pin is None and (_known or explicit):
                 # No plan this tick, but a pool is configured: an unknown
                 # pin is refused, never run locally (t_229d6bca).
                 from hermes_cli import kanban_placement_reasons as _pr_np

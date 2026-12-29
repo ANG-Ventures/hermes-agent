@@ -1,5 +1,6 @@
 """Reconcile open cards only. Dry run by default; --undo removes the D2 body projection only."""
 import argparse
+import re
 from contextlib import closing
 from pathlib import Path
 
@@ -31,7 +32,18 @@ def _rewrite(body, wanted):
     # including punctuation, and never eat the newline of surrounding prose.
     _, hosts, aliases = attrs.pin_registry()
     kept = []
+    fence = None
     for line in body.splitlines(keepends=True):
+        if fence:
+            kept.append(line)
+            if fence.fullmatch(line):
+                fence = None
+            continue
+        if opening := re.match(r"^ {0,3}(`{3,}|~{3,})", line):
+            marker = opening[1]
+            fence = re.compile(r" {0,3}" + marker + marker[0] + r"*\s*")
+            kept.append(line)
+            continue
         declaration = caps.REQUIRES_RE.match(line) or pool.REACH_LINE_RE.match(line)
         if declaration:
             # Keep trailing explanations even when the requirement was removed.
@@ -41,7 +53,7 @@ def _rewrite(body, wanted):
             continue
         pin = pool.PIN_LINE_RE.search(line)
         if pin and pool.resolve_pin(line, hosts, aliases)[0]:
-            start = line.lower().rindex("host:", 0, pin.end())
+            start = len(line[:pin.start(1)].rstrip(" \t")) - len("host:")
             if line[:start].strip():
                 kept.append(line[:start] + line[len(line.rstrip("\r\n")):])
             continue
@@ -101,7 +113,9 @@ def main(argv=None):
     if args.to_body:
         if args.undo or (args.apply and record_switch.mode("attrs") == "off"):
             parser.error("restore bodies before disabling attributes; --undo is a separate operation")
-        paths = [args.db] if args.db else [Path(b["db_path"]) for b in kb.list_boards(include_archived=False)]
+        paths = [args.db] if args.db else [
+            kb._board_db_path_ignoring_pin(b["slug"]) for b in kb.list_boards(include_archived=False)
+        ]
         if not paths or not all(p.is_file() for p in paths):
             parser.error("expected existing boards")
         return int(bool(_to_body(paths, args.apply)) and (args.apply or args.check))

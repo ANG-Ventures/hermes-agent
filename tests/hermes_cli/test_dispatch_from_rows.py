@@ -96,7 +96,7 @@ def test_hook_fails_write(board):
     assert not conn.execute("SELECT id FROM tasks WHERE title='route'").fetchone()
 
 
-def test_two_boards_and_removed_requirement(board, capsys):
+def test_two_boards_and_removed_requirement(board, capsys, monkeypatch):
     conn, _ = board
     tid = card(conn, 'requires: screen -- retain this note\nkeep verbatim')
     attrs.remove_attr(conn, tid, 'requires')
@@ -104,6 +104,8 @@ def test_two_boards_and_removed_requirement(board, capsys):
     with kb.connect_closing(board='second') as other:
         second = card(other, 'no header')
         attrs.set_attr(other, second, 'requires', 'docker', source='inherited')
+        monkeypatch.delenv('HERMES_KANBAN_SANDBOX', raising=False)
+        monkeypatch.setenv('HERMES_KANBAN_DB', str(kb.kanban_db_path()))
         assert backfill.main(['--to-body', '--apply']) == 0
         output = capsys.readouterr().out
         assert tid in output and second in output and output.endswith('different=0\n')
@@ -185,3 +187,26 @@ def test_admit_checks_live_capability(board, home, monkeypatch):
     result = dispatch.admit_once(conn, tid, 'studio', spillover=deny._plan(free=2),
                                  spawn_fn=lambda *a, **kw: pytest.fail('unexpected spawn'))
     assert result.placement_waits[tid].startswith('studio_default_deny:operator_admit')
+
+
+@pytest.mark.parametrize('prose', ['```yaml\nhost: ci-a\n```', '~~~\nhost: ci-a\n~~~', 'İstanbul needs a mirror. '])
+def test_preserve_example_or_unicode(board, prose):
+    conn, _ = board
+    text = 'host: ci-a\n' + prose if prose.endswith(('`', '~')) else prose + 'host: ci-a'
+    tid = card(conn, text)
+    attrs.set_attr(conn, tid, 'host', 'ci-b', source='reroute')
+    assert backfill.main(['--to-body', '--apply']) == 0
+    body = kb.get_task(conn, tid).body
+    assert body.startswith('host: ci-b\n') and body.endswith(prose)
+
+
+def test_planless_header_vs_flag(board, monkeypatch):
+    conn, modes = board
+    monkeypatch.setattr(pool, 'known_host_ids', lambda *_, **kw: ())
+    tid = card(conn, 'Host: example.com\nCheck the response')
+    modes['placement'] = 'off'
+    assert tid not in tick(conn).placement_waits
+    modes['placement'] = 'on'
+    assert tid not in tick(conn).placement_waits
+    attrs.set_attr(conn, tid, 'host', 'example.com', source='flag')
+    assert tick(conn).placement_waits[tid].startswith('pin_unknown_host')
