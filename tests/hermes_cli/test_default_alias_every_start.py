@@ -5,7 +5,7 @@ import types
 
 import pytest
 
-from tests.hermes_cli.test_saved_alias_callers import ENTRY, _curator, _job, _pinned, _tui_launch
+from tests.hermes_cli.test_saved_alias_callers import ENTRY, _curator, _fallback_entry, _job, _pinned, _tui_launch
 from tests.hermes_cli.test_saved_alias_route import (  # noqa: F401 - _home is the autouse fixture
     ALIAS_URL, OTHER_URL, VENDOR_URL, _chat, _cli, _home, _loaded, _session, _tui, _write)
 from hermes_constants import get_hermes_home
@@ -111,6 +111,25 @@ def test_a_renamed_model_does_not_start_on_the_entry_named_custom(monkeypatch, s
     assert _route(start, monkeypatch) == ("long-id", ALIAS_URL, "sk-own")
 
 
+def test_a_fallbacks_own_key_stays_with_the_entry_named_custom(monkeypatch):
+    """The entry's extra fields too; a key typed at launch goes to the block's host instead."""
+    _write_default("model_aliases", {"model": "long-id"},
+                   {"provider": "custom", "base_url": ALIAS_URL, "api_key": "${T6FDE_KEY}"}, providers=ENTRY)
+    assert _fallback_entry({"provider": "custom", "model": "long-id", "api_key": "sk-entry"}) == (OTHER_URL, "sk-entry")
+    assert _cli(monkeypatch, api_key="sk-typed") == ("long-id", ALIAS_URL, "sk-typed")
+    assert _session(monkeypatch, api_key="sk-typed")[1:] == (ALIAS_URL, "sk-typed")
+
+
+@STARTS
+@pytest.mark.parametrize("default", ["short", "slot-a"])
+def test_a_slot_does_not_start_on_the_entry_named_custom(monkeypatch, start, default):
+    from hermes_cli import model_registry
+    monkeypatch.setattr(model_registry, "slot_view", lambda: {"slot-a": "long-id"})
+    _write({"default": default, "provider": "custom", "base_url": ALIAS_URL, "api_key": "${T6FDE_KEY}"},
+           {"short": {"model": "slot-a"}}, providers=ENTRY)
+    assert _route(start, monkeypatch)[1:] == (ALIAS_URL, "sk-own")
+
+
 def _agent(**route):
     from run_agent import AIAgent
     return AIAgent(quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=[], **route)
@@ -136,12 +155,14 @@ def test_the_profiles_window_does_not_follow_an_alias_to_another_provider():
 
 
 @pytest.mark.parametrize("reader", ["status", "hygiene", "references"])
-def test_the_gateways_own_budgets_keep_the_profiles_window(monkeypatch, reader):
+@pytest.mark.parametrize("default", ["short", "long-id"])
+@pytest.mark.parametrize("block, providers", [
+    ({"provider": "custom", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}"}, {}), ({"provider": "box"}, BOX)])
+def test_the_gateways_own_budgets_keep_the_profiles_window(monkeypatch, reader, default, block, providers):
     import asyncio
     from gateway import run
     monkeypatch.setattr(run, "_hermes_home", get_hermes_home())
-    _write({"default": "short", "provider": "custom", "base_url": OTHER_URL, "api_key": "${T6FDE_OTHER}", "context_length": 128000},
-           {"short": {"model": "long-id"}})
+    _write({"default": default, **block, "context_length": 128000}, {"short": {"model": "long-id"}}, providers=providers)
     runner = object.__new__(run.GatewayRunner)
     runtime = {"provider": "custom", "base_url": OTHER_URL, "api_key": "sk-other"}
     monkeypatch.setattr(runner, "_resolve_session_agent_runtime", lambda **_kw: ("long-id", runtime), raising=False)

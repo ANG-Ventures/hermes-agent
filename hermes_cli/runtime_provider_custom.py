@@ -1239,13 +1239,16 @@ def asks_for_another_model(model_cfg: dict[str, Any], target_model: Any) -> bool
 
 
 def typed_key_host(provider: Any, typed_key: Any, typed_url: Any, model: Any = None) -> Optional[str]:
-    """The endpoint of a launch: *typed_url*, or the saved alias's host when only a key was typed for that saved route.
+    """The endpoint of a launch: *typed_url*, or the saved alias's host when only a key was typed for that saved route,
+    or the ``custom`` block's when it was typed for the renamed default and an entry is named ``custom`` too.
     For a person's key only. A fallback or side-task entry's own key belongs to its provider, never to this host."""
     rp = _rp()
     block = rp._get_model_config() if typed_key and not typed_url else {}
     if block and not asks_for_another_model(block, model) and rp._same_registered_provider(
-            _clean(provider).lower(), rp._cfg_provider(block)) and is_saved_alias_block(block):
-        return str(block["base_url"])
+            _clean(provider).lower(), rp._cfg_provider(block)) and (is_saved_alias_block(block) or (
+                rp._cfg_provider(block) == "custom" and has_named_custom_provider("custom")
+                and _default_runs_as(rp.load_config() or {}, _clean(model)))):
+        return str(block.get("base_url") or "") or None
     return typed_url or None
 
 
@@ -1319,17 +1322,26 @@ def is_alias_pick(model_cfg: Any) -> bool:
     return isinstance(model_cfg, dict) and (is_saved_alias_block(model_cfg) or alias_holds_model_key(model_cfg))
 
 
-def _saved_route_beats_entry(entry: dict[str, Any], target_model: Optional[str], config: dict[str, Any]) -> bool:
+def _default_runs_as(config: dict[str, Any], model: str) -> bool:
+    """Whether *model* is the id the default runs as on ``model.provider``: its alias's or its slot's."""
+    from hermes_cli.model_registry import slot_resolve
+    provider, default = _endpointless_default(config) or ("", configured_default(config))
+    return bool(model) and not provider and model in (default, slot_resolve(default)[0])
+
+
+def _saved_route_beats_entry(entry: dict[str, Any], target_model: Optional[str], config: dict[str, Any],
+                             own_key: Optional[str] = None) -> bool:
     """Whether bare ``custom`` means the saved ``model:`` block, not the entry literally named ``custom``: the block is
-    a ``custom`` route for this model (or for the id its default alias renames it to) on another URL, or a saved alias
-    pick on the entry's. Any other key beside the entry's own URL is a leftover, and the entry's wins."""
+    a ``custom`` route for this model (or for the id its default runs as) on another URL, or a saved alias pick on the
+    entry's. Any other key beside the entry's own URL is a leftover, and the entry's wins. A fallback entry's *own_key*
+    for that id stays with the entry; a typed key comes with its URL (:func:`typed_key_host`)."""
     model_cfg = config.get("model")
     if not isinstance(model_cfg, dict) or _clean(model_cfg.get("provider")).lower() != "custom":
         return False
     url = _clean(model_cfg.get("base_url"))
     asked = _clean(target_model)
     if not url or (asked.lower() not in ("", configured_default(config).lower())
-                   and _endpointless_default(config) != ("", asked)):
+                   and (own_key or not _default_runs_as(config, asked))):
         return False
     return _route_key(url) != _route_key(entry.get("base_url")) or alias_holds_model_key(model_cfg)
 
@@ -1380,7 +1392,7 @@ def _resolve_named_custom_runtime(*, requested_provider: str, explicit_api_key: 
                            else _get_named_custom_provider(requested_provider, config=config))
     entry_url_typed = custom_provider and explicit_base_url and _route_key(explicit_base_url) == _route_key(custom_provider.get("base_url"))
     if not custom_provider or (_clean(requested_provider).lower() == "custom" and not entry_url_typed and _saved_route_beats_entry(
-            custom_provider, target_model, rp.load_config() if config is None else config)):
+            custom_provider, target_model, rp.load_config() if config is None else config, explicit_api_key)):
         return None
     base_url = ((explicit_base_url or "").strip() or custom_provider.get("base_url", "")).rstrip("/")
     if not base_url:
