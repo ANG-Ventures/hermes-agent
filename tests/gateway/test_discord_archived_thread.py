@@ -5,6 +5,7 @@ import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import discord
 import pytest
 
 from gateway.config import Platform, PlatformConfig
@@ -71,6 +72,43 @@ def test_a_refused_final_leaves_one_receipt_in_the_parent(refusal):
     assert not result.success, "the reply itself was not delivered"
     assert len(parent.sent) == 1 and "<#555>" in parent.sent[0]
     assert "private answer" not in parent.sent[0]
+
+
+def test_two_replies_with_the_same_text_leave_a_receipt_each():
+    thread, parent = _Chat(555, refuses=ARCHIVED, parent_id=77), _Chat(77)
+    adapter = _adapter(thread, parent)
+
+    async def deliver():
+        for anchor in ("901", "902", "902"):  # the last one is a retry
+            await adapter.send("555", "Done.", reply_to=anchor, metadata={"notify": True})
+
+    asyncio.run(deliver())
+    assert len(parent.sent) == 2
+
+
+def test_the_receipt_does_not_end_the_parent_channels_history_scan():
+    thread, parent = _Chat(555, refuses=ARCHIVED, parent_id=77), _Chat(77)
+    adapter = _adapter(thread, parent)
+    bot, ann = adapter._client.user, SimpleNamespace(id=42, name="ann", display_name="Ann", bot=False)
+
+    def message(message_id, author, content):
+        return SimpleNamespace(id=message_id, author=author, content=content, clean_content=content, attachments=[],
+                               type=discord.MessageType.default, webhook_id=None)
+
+    async def history(**_kwargs):  # newest first; the first receipt gets id 9001
+        yield message(9001, bot, parent.sent[0])
+        yield message(8000, ann, "said before the receipt")
+        yield message(7000, bot, "the last real reply")
+
+    parent.history = history
+
+    async def turn():
+        await adapter.send("555", "Done.", metadata={"notify": True})
+        return await adapter._fetch_channel_context(parent, before=message(9500, ann, "now"))
+
+    context = asyncio.run(turn())
+    assert "said before the receipt" in context
+    assert "the last real reply" not in context
 
 
 def test_a_refused_status_line_leaves_no_receipt():
