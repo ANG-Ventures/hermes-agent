@@ -18,6 +18,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_transport as lt
 from tests.hermes_cli.linear_fake import MeteredLinear
+from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("posix")   # the board sync lock is fcntl
 REPO = Path(__file__).resolve().parents[2]
@@ -194,6 +195,76 @@ def test_a_card_past_linears_limit_refused_texts_and_writers_that_never_stop(tmp
     (home.parent / "report.json").unlink()
     again = _run(home, "--synthetic", "1")
     assert again.returncode == 2 and "--synthetic makes a new one" in again.stderr
+
+
+def test_claims_beside_the_syncs(home):
+    """t_1de85055: the real claim door while the board syncs. A claim's flush that writes the checkpoint, the fault of
+    2026-12-28, is counted: no clock is needed to see it."""
+    (home / "config.yaml").write_text(_script().SYNTHETIC, encoding="utf-8")
+    with contextlib.closing(kb.connect()) as conn:
+        for n in range(16):
+            kb.create_task(conn, title=f"{MARK} card {n}")
+    done, report = _rehearse(home, "--write-every", "0.2", "--claim-every", "0.05")
+    (board,) = report["boards"]
+    claims, writers, syncs = board["claims"], board["writers"], board["syncs"]
+    assert claims["checkpoints"] == 0, done.stdout + done.stderr
+    assert writers["before_checkpoint"] == writers["confirmed_syncs"] == len(syncs), done.stdout + done.stderr
+    assert claims["failed"] == "" and claims["after_its_sync"] >= 40 and claims["claimed"] > 30, done.stdout
+    assert claims["tried"] == claims["claimed"] + sum(claims["refused"].values()), done.stdout
+    # The first sync enrols, the last one follows the last claim.
+    assert claims["sync_seconds"] == [s["seconds"] for s in syncs[1:-1]], done.stdout
+    checks = board["checks"]
+    assert len(checks) == 13 and all(ok for name, ok in checks.items() if " over " not in name), done.stdout
+    assert checks["no claim waited over 10 s"] == (claims["wait_max"] <= 10), done.stdout   # the host's load, not this test's
+    assert MARK not in done.stdout + done.stderr + json.dumps(report)
+    assert f"claims: tried={claims['tried']} claimed={claims['claimed']} refused: " in done.stdout
+    with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'running'").fetchone() == (0,)   # each was released
+        assert conn.execute("SELECT COUNT(*) FROM task_runs").fetchone()[0] == claims["claimed"]
+
+
+# (card, an earlier sync left it with nothing to send, seconds, refusal code, changed again during the claim)
+FINE = [("t_01", True, 0.2, "", False)] * 40   # as many as a rehearsal needs
+
+
+@pytest.mark.parametrize("took, syncs, checkpoints, verdicts", [
+    (FINE, [59.0, 12.0], 0, [True, True, True, True, True]),
+    ([*FINE, ("t_02", True, 10.1, "", False)], [59.0], 0, [False, True, True, True, True]),
+    (FINE, [12.0, 60.1], 0, [True, False, True, True, True]),
+    ([*FINE, ("t_02", True, 0.2, "linear_pending", False)], [1.0], 0, [True, True, False, True, True]),
+    ([*FINE, ("t_02", True, 0.2, "linear_pending", True)], [1.0], 0, [True, True, True, True, True]),    # written again meanwhile
+    ([*FINE, ("t_02", False, 0.2, "linear_pending", False)], [1.0], 0, [True, True, True, True, True]),  # no sync has sent it yet
+    ([*FINE, ("t_02", True, 0.2, "linear_conflict", False)], [1.0], 0, [True, True, True, True, True]),
+    ([("t_01", False, 0.2, "", False)] * 40, [1.0], 0, [True, True, False, True, False]),
+    ([*FINE[1:], ("t_02", False, 0.2, "", False)], [1.0], 0, [True, True, True, True, False]),   # the syncs ran out first
+    (FINE, [1.0], 1, [True, True, True, False, True]),
+    ([], [], 0, [False, False, False, False, False]),
+])
+def test_what_fails_a_rehearsal_with_claims(home, took, syncs, checkpoints, verdicts):
+    script = _script()
+    claims = script.Claims("default", 1.0)
+    claims.took, claims.beside = took, syncs
+    assert list(script.claim_checks(claims.report(checkpoints)).values()) == verdicts
+
+
+def test_the_writers_leave_a_claimed_card_to_its_claim(home):
+    """A link to it is refused, and that stops no writer; its status is not theirs to change."""
+    with contextlib.closing(kb.connect()) as conn:
+        card = kb.create_task(conn, title=f"{MARK} claimed")
+        run = kb.claim_task(conn, card).current_run_id
+        writers = _script().Writers("default", 0.001, {})
+        writers.start()
+        try:
+            wait_until(lambda: writers.failed or writers.writes >= 10, timeout=60)
+        finally:
+            writers.stop()
+        task = kb.get_task(conn, card)
+        assert writers.failed == "" and (task.status, task.current_run_id) == ("running", run)
+
+
+def test_claims_need_the_writers(home):
+    done, report = _rehearse(home, "--claim-every", "1")
+    assert done.returncode == 2 and "--claim-every needs --write-every" in done.stderr and report is None
 
 
 TITLE, TOKEN = [("title", "egress:field_unapproved")], [("comment", "egress:secret_pattern")]

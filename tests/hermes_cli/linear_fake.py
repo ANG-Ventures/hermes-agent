@@ -7,6 +7,7 @@ import copy
 import json
 import math
 import re
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta
@@ -707,14 +708,16 @@ class MeteredLinear(RecoveryLinear, RewritingLinear):
         self.over_cap = 0
         self.seconds = 0.0          # spent in here: a caller's wall time minus this is the client's own
         self._by_issue: dict = {}   # issue id -> its comments
+        self._one = threading.Lock()   # one request at a time: a rehearsal's claims ask beside its sync
 
     def post(self, url, body, headers, timeout):
-        start = time.perf_counter()
-        try:
-            self.sizes.append(len(body))
-            return super().post(url, body, headers, timeout)
-        finally:
-            self.seconds += time.perf_counter() - start
+        with self._one:
+            start = time.perf_counter()
+            try:
+                self.sizes.append(len(body))
+                return super().post(url, body, headers, timeout)
+            finally:
+                self.seconds += time.perf_counter() - start
 
     def _answer(self, url, body, headers, timeout):
         if len(body) > self.request_cap:
