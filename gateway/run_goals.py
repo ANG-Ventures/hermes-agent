@@ -21,6 +21,7 @@ from gateway.delivery import prime_revived_egress
 from gateway.run_loop_acceptance import LOOP_TICK_METADATA, claim_of_identity, loop_tick_id
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.run_busy import chat_queue_in_process
+from gateway.session_identity import replace_source
 from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
 
 if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
@@ -1026,6 +1027,9 @@ class GatewayGoalsMixin:
             # The chat's persisted origin when the route has one, re-pinned by ``_restored_source``
             # like every other revival path, rather than the route snapshot alone.
             source = self._build_process_event_source({"session_key": session_key, **fields}) or source
+            if fields["scope_id"] and not source.scope_id:
+                # An origin saved without its scope is never replaced by later messages; the route has it.
+                source = replace_source(source, scope_id=fields["scope_id"])
         return source, session_key
 
     def _orphaned_loop_source(self, sid: str, profile: Optional[str]) -> tuple[Any, Optional[str]]:

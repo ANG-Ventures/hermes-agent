@@ -108,6 +108,19 @@ def test_loop_wakeup_keeps_the_scope_its_route_recorded(caplog):
     assert "without scope_id" not in caplog.text
 
 
+def test_loop_wakeup_fills_the_scope_an_older_origin_lacks():
+    """A reused session keeps its first origin, so one saved without a scope hid the route's on every wakeup. Only the
+    scope is filled: the receiving bot restored on the origin stays, and the stored origin is not edited."""
+    origin = SessionSource(platform=Platform.DISCORD, chat_id="chat-loop", chat_type="group", chat_name="ops")
+    origin._identity = bot = object()
+    source, _ = _route_runner(origin)._loop_route_source({**ROUTE, "scope_id": "guild-loop"}, None)
+    assert (source.scope_id, source.guild_id) == ("guild-loop", "guild-loop")
+    assert source.chat_name == "ops" and source._identity is bot
+    assert origin.scope_id is None
+    kept = SessionSource(platform=Platform.DISCORD, chat_id="chat-loop", chat_type="group", scope_id="guild-origin")
+    assert _route_runner(kept)._loop_route_source({**ROUTE, "scope_id": "guild-loop"}, None)[0].scope_id == "guild-origin"
+
+
 def test_loop_route_from_before_the_scope_was_recorded(caplog):
     """The wakeup watcher resolves a due loop's route every 5 s. The chat's persisted origin has the scope, so the
     key lookup before it reports nothing; with no origin the wakeup really has no scope, and that is reported."""
@@ -338,6 +351,7 @@ async def test_loop_wakeup_watcher_runs_every_sessiondb_call_off_loop_thread(loo
     runner._build_process_event_source = lambda evt: SimpleNamespace(
         platform=Platform.DISCORD, chat_id=evt["chat_id"], chat_type=evt["chat_type"],
         thread_id=evt["thread_id"] or None, user_id=evt["user_id"], user_name=evt["user_name"],
+        scope_id=evt["scope_id"],
     )
     runner._session_key_for_source = lambda source: "agent:main:discord:channel:chat-loop"
     runner._is_user_authorized_for_source = lambda source: True  # the loop's sender is still allowed
