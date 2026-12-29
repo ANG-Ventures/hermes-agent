@@ -48,6 +48,7 @@ def _positive(value, name):
 
 
 def chain_config(timeout):
+    from agent.auxiliary_chain_entry import pair_entry_key
     from hermes_cli.config import load_config
     config = (load_config().get('auxiliary') or {}).get('goal_judge') or {}
     chain = config.get('fallback_chain')
@@ -63,7 +64,12 @@ def chain_config(timeout):
     for entry in [primary, *chain]:
         if not isinstance(entry, dict):
             raise ValueError('route must be a mapping')
-        route = dict(entry)
+        paired = pair_entry_key(entry, 'auxiliary.goal_judge route')
+        if paired is None:
+            continue
+        route = dict(paired)
+        if route.get('base_url') and not entry.get('base_url'):
+            route['provider_endpoint'] = True  # the provider's own URL: the rung keeps its provider, not ``custom``
         for key in ('provider', 'model'):
             if not isinstance(route.get(key), str) or not route[key].strip() or route[key] == 'auto':
                 raise ValueError('each route requires explicit provider and model')

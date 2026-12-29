@@ -196,6 +196,11 @@ RULES: tuple[Rule, ...] = (
          " `install_llm_response_hook`; a client this check cannot see (a subprocess, raw HTTP) calls"
          " `require_model_endpoint(url)` before it connects. Without it `HERMES_ONLY_MODEL_ENDPOINT`"
          " lets a rig reach a paid lane", "ast", exclude=SINGLE_PROFILE),
+    # A fallback entry's key sent to an endpoint chosen for another key: found three times, one caller at a time.
+    Rule("HX020", "fallback entry's key used without its own endpoint", "take the entry from"
+         " `pair_entry_key(entry, label)` (`agent.auxiliary_chain_entry`) and use the `api_key` AND `base_url` it"
+         " returns (None: skip the entry). A function that reads the key without choosing where it goes is added,"
+         " with its reason, to `ALLOWED` in `scripts/code_health/py_rules_entry_key.py`", "ast"),
 )
 
 RULES_BY_ID = {rule.id: rule for rule in RULES}
