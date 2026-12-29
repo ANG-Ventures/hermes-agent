@@ -518,6 +518,16 @@ def dispatched_entry_key(requested_provider: Any, base_url: Any, api_mode: Any) 
     return None if up.lane_name_on_foreign_host(key, _clean(base_url)) else key
 
 
+def entry_shadows_plugin(provider: str, base_url: str) -> bool:
+    """True when ``base_url`` is that of the ``providers:`` entry with registered plugin ``provider``'s own key,
+    and not the plugin's address: a child delegated there carries the bare key. Reads no credential."""
+    from agent.credential_pool import get_custom_provider_pool_key
+    from providers import get_provider_profile
+    plugin = get_provider_profile(provider)
+    return (plugin is not None and plugin.name == provider and _route_key(plugin.base_url) != _route_key(base_url)
+            and get_custom_provider_pool_key(base_url, provider) == provider)
+
+
 # ── identity recovery (bare "custom" -> durable ``custom:<name>``) ─────────────────────────
 
 
