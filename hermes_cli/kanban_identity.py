@@ -312,9 +312,10 @@ _ASKED = threading.local()   # ``answers``: what this thread's open :func:`ask_o
 
 @contextlib.contextmanager
 def ask_once() -> Iterator[None]:
-    """Until it closes, :func:`worker_ancestor_profile` and :func:`operator_label_proven` look once per question on this
-    thread and then repeat the answer. Put it around a board write that asks before its lock and again under it: each
-    look opens every board, and in a busy gateway a create held the lock for 39 s of them (t_837b4158)."""
+    """Until it closes, :func:`worker_ancestor_profile` and :func:`_runs_under_operator_gateway` look once per question
+    on this thread and then repeat the answer. Put it around a board write that asks before its lock and again under it:
+    each look opens every board, and in a busy gateway a create held the lock for 39 s of them (t_837b4158). The operator
+    token is one small file and is read every time: one replaced while the write waits proves nothing any more."""
     if getattr(_ASKED, "answers", None) is not None:
         yield       # inside another one: its answers hold
         return
@@ -432,6 +433,7 @@ def _operator_gateway_pids(name: str) -> frozenset[int]:
     return frozenset(pids)
 
 
+@_asked_once
 def _runs_under_operator_gateway(name: str) -> bool:
     """True when this process IS, or descends from, the live gateway of
     operator profile ``name`` with no dispatched worker in between.
@@ -494,7 +496,6 @@ def routing_profile_identity(name: str) -> str:
     return worker_ancestor_profile() or name
 
 
-@_asked_once
 def operator_label_proven(name: str) -> bool:
     """The caller may PERSIST operator label ``name`` as itself: it presents the
     operator token, or it runs under that operator profile's live gateway with
@@ -641,6 +642,22 @@ def await_cron_comment_receipt(wait_seconds: Optional[float] = None) -> None:
             CRON_RECEIPT_WAIT_SECONDS if wait_seconds is None else wait_seconds))
     except Exception:
         _log.debug("kanban: cron comment receipt wait failed", exc_info=True)
+
+
+@contextlib.contextmanager
+def comments_inside(comment: object) -> Iterator[None]:
+    """Around a board write that comments inside its own transaction (``comment`` is None: it will not). What
+    ``add_comment`` loads and waits for comes first, not under the write lock: in a scheduled script
+    ``cron.executions`` is 800 modules, and other writers waited up to 2.8 s for it (t_de07374d)."""
+    if comment is None:
+        yield
+        return
+    from hermes_cli.kanban_ruling_citation import checker_loaded
+
+    if os.environ.get(CRON_JOB_ID_ENV):
+        await_cron_comment_receipt()
+    with checker_loaded():
+        yield
 
 
 def _cron_comment_receipt() -> Optional[tuple[str, str]]:

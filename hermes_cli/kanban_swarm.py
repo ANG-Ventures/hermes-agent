@@ -22,6 +22,8 @@ import time
 from typing import Any, Iterable, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_identity import ask_once
+from hermes_cli.model_policy import flagship_actor, flagship_authority
 
 BLACKBOARD_PREFIX = "[swarm:blackboard] "
 
@@ -103,6 +105,7 @@ def _activate_root_inline(
     return True
 
 
+@ask_once()
 def create_swarm(
     conn: sqlite3.Connection,
     *,
@@ -129,6 +132,8 @@ def create_swarm(
     """
     activation_summary = "Swarm topology planned; root remains the shared blackboard."
     activated = False
+    if (flagship_override_reason or "").strip():
+        flagship_authority(flagship_actor())    # looked up before the lock; each card's own check judges the answer
     with kb.write_txn(conn):
         created = _create_swarm_uncommitted(
             conn, goal=goal, workers=workers, verifier_assignee=verifier_assignee,
