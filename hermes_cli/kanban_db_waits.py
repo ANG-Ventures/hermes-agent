@@ -1,4 +1,4 @@
-"""D2: project park events into task_waits. Never drive a transition from this projection."""
+"""D2: project park events and track ready-card spawn holds without changing status."""
 from __future__ import annotations
 
 import json
@@ -206,6 +206,65 @@ def _open(conn, task_id, specs, data, event_id, run_id, source):
                   source=source, event_id=event_id, run_id=run_id)
 
 
+def open_overlap(conn, task_id, event_id, data):
+    # Supersede the previous event; each matched card is a distinct target.
+    if not data.get('overlaps'):
+        return  # Legacy events without a target remain on the event fallback.
+    close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
+    for hit in data.get('overlaps', []):
+        open_wait(conn, task_id, scope='spawn', kind='overlap', target=hit['id'],
+                  due_at=int(data['hold_until']), event_id=event_id, source='event')
+
+
+def spawn_deadline(conn, task_id, rows, now, kinds, writable):
+    """Trust projected holds even after pruning. Only import unrepresented events (until Z1)."""
+    from . import kanban_overlap as overlap
+    from .kanban_db_connect import write_txn
+
+    active = [r for r in rows if r.kind == 'overlap']
+    current = active[-1] if active else None
+    event = overlap.newest_hold(conn, task_id)
+    if event and (not current or event[0] > (current.opened_event_id or 0)):
+        seen = conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' "
+                            "AND kind='overlap' AND opened_event_id=? LIMIT 1", (task_id, event[0])).fetchone()
+        if not seen:
+            until = overlap.overlap_hold_until(conn, task_id, kinds)
+            if until is not None and until > now:
+                if writable:
+                    with write_txn(conn, allow_nested=True):
+                        # A requeue may have landed between the read and acquiring the writer.
+                        if overlap.requeued_since(conn, task_id, event[0], kinds):
+                            return None
+                        open_overlap(conn, task_id, event[0], event[2])
+                return until
+    if current:
+        released = current.opened_event_id and overlap.requeued_since(conn, task_id, current.opened_event_id, kinds)
+        if not isinstance(current.due_at, int):
+            raise records.RecordsUnreadable('overlap wait missing deadline')
+        if not released and current.due_at > now:
+            return current.due_at
+        if writable:
+            close_waits(conn, task_id, ids=[r.id for r in active], state='released' if released else 'satisfied')
+    return None
+
+
+def sync_spawn(conn, task_id, rows, hold):
+    """Run and PR ownership are live facts. Only write on a change, never per tick."""
+    from .kanban_db_connect import write_txn
+
+    active = [r for r in rows if r.kind in ('cooldown', 'pr_owner')]
+    if not hold and not active:
+        return
+    if hold and any((r.kind, r.target, r.due_at) == (hold['kind'], hold['target'], hold.get('due_at'))
+                    for r in active):
+        return
+    with write_txn(conn, allow_nested=True):
+        if active:
+            close_waits(conn, task_id, ids=[r.id for r in active], state='satisfied')
+        if hold:
+            open_wait(conn, task_id, scope='spawn', source='trigger', **hold)
+
+
 def _project(conn, fn, *args):
     switch = mode()
     if switch == 'off':
@@ -229,6 +288,13 @@ def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
 
 def _event(conn, task_id, kind, data, event_id, run_id, landing):
     data = data if isinstance(data, dict) else {}
+    from . import kanban_db as kb, kanban_overlap as overlap
+
+    if (kind == overlap.OVERLAP_EVENT and isinstance(data.get('hold_until'), (int, float))
+            and not isinstance(data['hold_until'], bool)):
+        open_overlap(conn, task_id, event_id, data)
+    elif kind in kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS:
+        close_waits(conn, task_id, scope='spawn', kind='overlap', state='released')
     status = landing or data.get('status_after') or data.get('status')
     if not status or kind in OPENERS:
         row = conn.execute('SELECT status, body FROM tasks WHERE id=?', (task_id,)).fetchone()
