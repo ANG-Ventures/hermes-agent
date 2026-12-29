@@ -158,11 +158,27 @@ def test_a_vendor_named_model_takes_the_vendors_rate_when_its_endpoint_lists_non
     ("acct/kimi-k2.7-code", "chutes", CHUTES["chutes"]["base_url"], False),
     (KIMI, "custom", CHUTES["chutes"]["base_url"], False),
     (KIMI, "my-box", "http://127.0.0.1:8010/v1", False),
+    (KIMI, "my-box", "http://127.0.0.2:8010/v1", False),
+    (KIMI, "my-box", "http://[::1]:8010/v1", False),
+    ("moonshotai/k3", "chutes", CHUTES["chutes"]["base_url"], True),
+    ("acct/k3", "chutes", CHUTES["chutes"]["base_url"], False),
+    ("xai/grok-4.7", "chutes", CHUTES["chutes"]["base_url"], True),
+    ("x-ai/grok-4.7", "chutes", CHUTES["chutes"]["base_url"], True),
 ])
 def test_only_the_vendors_own_prefix_on_a_remote_named_entry_takes_its_rate(home, model, provider, url, priced):
     from agent.usage_pricing import get_pricing_entry
 
     assert (get_pricing_entry(model, provider, url) is not None) is priced
+
+
+@pytest.mark.parametrize("pricing", [
+    {"prompt": "0.00000025", "completion": "0.0000015", "request": "-1"}, {"prompt": "-1", "completion": "-1"}])
+def test_an_endpoint_that_declares_a_variable_price_does_not_take_the_vendors_rate(home, monkeypatch, pricing):
+    """``-1`` says the price varies: it is unknown, not missing."""
+    from agent.usage_pricing import get_pricing_entry
+
+    monkeypatch.setattr("agent.usage_pricing.fetch_endpoint_model_metadata", lambda *_a, **_k: {KIMI: {"pricing": pricing}})
+    assert get_pricing_entry(KIMI, "chutes", CHUTES["chutes"]["base_url"]) is None
 
 
 # Snapshot keys that are a host's own tariff, not the model vendor's; every other key is a vendor.
