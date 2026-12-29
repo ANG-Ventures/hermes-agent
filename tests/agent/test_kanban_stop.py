@@ -450,8 +450,8 @@ def test_stop_check_closes_read_connection(worker_run, monkeypatch):
     connections = []
     connect_readonly = kb.connect_readonly
 
-    def track_connection():
-        conn = connect_readonly()
+    def track_connection(**kwargs):
+        conn = connect_readonly(**kwargs)
         connections.append(conn)
         return conn
 
