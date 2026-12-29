@@ -7,7 +7,8 @@ the text, because a model's relative path has no known base. A command has one, 
 import os
 import re
 
-from gateway.platforms.base import BasePlatformAdapter, _MEDIA_EXT_ALTERNATION, _code_spans, _mask_media_scan_text
+from gateway.platforms.base import (
+    _MEDIA_EXT_ALTERNATION, _code_spans, _extensionless_media_matches, _mask_media_scan_text, _media_tag_matches)
 from gateway.platforms.media_tag_names import MEDIA_CJK_TERMINATORS, media_path_readings, normalize_media_tag_path
 
 # A tag may be glued to the file name before it, as ``extract_media`` allows: "a.pdfMEDIA:b.pdf".
@@ -88,12 +89,22 @@ def _requested(text: str, base_dir: str) -> list[re.Match]:
     return [match for match, start in zip(tags, starts) if masked[start] != " "]
 
 
-def _reads_back(path: str, read: set[str]) -> bool:
-    """True when ``extract_media`` read ``path`` as written. It resolves some paths, so a file is compared resolved; only
-    a missing one may lose its closing punctuation, to be reported as not found."""
+def _read_at(message: str) -> dict[int, str]:
+    """The path ``extract_media`` reads for each tag of ``message``, by the offset where the tag's path begins."""
+    masked = _mask_media_scan_text(message)
+    return {match.start("path"): os.path.expanduser(path)
+            for matches in (_media_tag_matches, _extensionless_media_matches) for match, path, _ in matches(masked)
+            if path and "\x00" not in path}
+
+
+def _reads_back(path: str, read: str | None) -> bool:
+    """True when ``read``, what ``extract_media`` took from the tag, is ``path`` as written. It resolves some paths, so a
+    file is compared resolved; only a missing one may lose its closing punctuation, to be reported as not found."""
+    if read is None or read == os.path.expanduser(path):
+        return read is not None
     if _is_file(path, ""):
-        return os.path.realpath(os.path.expanduser(path)) in map(os.path.realpath, read)
-    return bool(read & {os.path.expanduser(name) for name in (path, normalize_media_tag_path(_quoted(path)))})
+        return os.path.realpath(os.path.expanduser(path)) == os.path.realpath(read)
+    return read == os.path.expanduser(normalize_media_tag_path(_quoted(path)))
 
 
 def _bind_line_tags(message: str, base_dir: str) -> str:
@@ -119,10 +130,10 @@ def _bind_line_tags(message: str, base_dir: str) -> str:
             end = min(line.start("path") + len(inside) + 2, line.end())
         path = name if _ABSOLUTE_RE.match(name) or _URL_RE.match(name) else os.path.join(base_dir, name)
         message = message[:line.end("tag")] + _quoted(path) + message[end:]
-        paths.append(path)
-    read = {path for path, _ in BasePlatformAdapter.extract_media(message)[0]} if paths else set()
-    for path in paths:
-        if not _reads_back(path, read):
+        paths.append((path, len(message) - line.end("tag")))  # Counted from the end: a line above may still grow.
+    read = _read_at(message) if paths else {}
+    for path, from_end in paths:
+        if not _reads_back(path, read.get(len(message) - from_end)):
             raise UnquotablePath(f"Nothing was sent: cannot attach {path} (the quotes or backticks on its line hide where "
                                  "it ends). Rename the file, or put a caption on another line.")
     return message
