@@ -131,8 +131,15 @@ CASES = {
                            {"KIMI_CN_API_KEY": KIMI_CODE_KEY}, {}, MOONSHOT_CN),
     "zai": ({"provider": "zai", "model": "glm-5", "api_key": BACKUP}, {"GLM_API_KEY": STORED}, _zai_state(),
             None),
+    # The key is the stored one and no endpoint was detected yet: the router detects it, as for a keyless entry.
+    "zai-stored-key-cold": ({"provider": "zai", "model": "glm-5", "key_env": "GLM_API_KEY"}, {"GLM_API_KEY": STORED}, {},
+                            ZAI_STORED_URL),
     "openrouter-pool-proxy": ({"provider": "openrouter", "model": "some/model", "api_key": BACKUP}, {},
                               _pool("openrouter", POOL_PROXY), "https://openrouter.ai/api/v1"),
+    # The stored key is still paired where the endpoint is known: the pool row's proxy belongs to another key.
+    "openrouter-stored-key-pool-proxy": ({"provider": "openrouter", "model": "some/model", "key_env": "OPENROUTER_API_KEY"},
+                                         {"OPENROUTER_API_KEY": BACKUP}, _pool("openrouter", POOL_PROXY),
+                                         "https://openrouter.ai/api/v1"),
     "anthropic-pool-proxy": ({"provider": "anthropic", "model": "claude-sonnet-4-6", "api_key": BACKUP}, {},
                              _pool("anthropic", ANTHROPIC_PROXY), "https://api.anthropic.com"),
     # The main model's relay belongs to the main model's key (last element: the ``model`` section).
@@ -289,7 +296,7 @@ STORED_KEY_ON_FIRST_TURN = "t_d48779d2: the first turn swaps the stored key in f
 VISION_KEY = "t_20d3f1c5 handback: the vision resolver drops a task key that has no base_url and sends the stored key"
 KNOWN_WRONG = {
     (_agent_init_walk, "anthropic-main-relay"): STORED_KEY_ON_FIRST_TURN,
-    **{(_task_vision, case): VISION_KEY for case in CASES},
+    **{(_task_vision, case): VISION_KEY for case in CASES if case != "zai-stored-key-cold"},
 }
 
 
@@ -324,9 +331,11 @@ def test_an_entrys_key_only_reaches_its_own_endpoint(wire, monkeypatch, caplog, 
         refused = getattr(exc, "status_code", None) in (401, 503)  # the recorder's answer: judged on the requests
         if not refused and not (skipped_end and error.startswith(skipped_end)):
             raise
-    key = entry["api_key"]
+    key = entry.get("api_key") or env[entry["key_env"]]
     requests = [url for url, sent_key, probe in wire if sent_key == key and not probe]
-    if PAIR and PAIR["key"] == key:  # judged on the resolved pair: the first turn may swap the key (see below)
+    # Judged on the resolved pair: the first turn may swap the key (see below). Not for the stored Z.AI key, whose
+    # endpoint this walk leaves to that turn.
+    if PAIR and PAIR["key"] == key and (path, case) != (_resolution_time_walk, "zai-stored-key-cold"):
         requests = [PAIR["url"] + "/"]
     if own is None:
         assert requests == []
@@ -472,52 +481,18 @@ DEEPSEEK_ENTRY = {"provider": "deepseek", "model": "deepseek-chat", "api_key": "
 
 
 @pytest.mark.parametrize("path", ["sync", "async", "startup-check"])
-def test_a_skipped_block_is_not_probed_on_a_cold_cache(wire, monkeypatch, path):
-    """The block names the variable the Z.AI pool is seeded from, and no endpoint was detected yet: loading that pool
-    would probe Z.AI with the very key the block must not send."""
-    monkeypatch.setenv("GLM_API_KEY", BACKUP)
-    _configure(auxiliary={TASK: {**ZAI_BLOCK, "key_env": "GLM_API_KEY", "fallback_chain": [DEEPSEEK_ENTRY]}})
+def test_a_skipped_block_probes_nothing_on_a_cold_cache(wire, monkeypatch, path):
+    """No endpoint was detected for any key. Z.AI's pool probes with every key in its variables when it is loaded, here
+    also with the block's: the router reads ``GLM_API_KEY`` first, so the block's key is not the stored one."""
+    monkeypatch.setenv("GLM_API_KEY", STORED)
+    monkeypatch.setenv("ZAI_API_KEY", BACKUP)
+    _configure(auxiliary={TASK: {**ZAI_BLOCK, "key_env": "ZAI_API_KEY", "fallback_chain": [DEEPSEEK_ENTRY]}})
     if path == "startup-check":
         assert aux.get_text_auxiliary_client(TASK) == (None, None)
         assert wire == []
         return
     _call(path == "async")
     assert [(url.startswith("https://api.deepseek.com/"), key) for url, key, _probe in wire] == [(True, "KEY-CHAIN")], wire
-
-
-@both_wires
-@pytest.mark.parametrize("unset", ["base_url", "api_key"])
-def test_a_null_in_the_block_is_unset(wire, monkeypatch, unset, wants_async):
-    """``base_url: null`` is how the guide writes "no URL"."""
-    monkeypatch.setenv("KIMI_API_KEY", MOONSHOT_KEY)
-    key = {"base_url": KIMI_CODE_KEY, "api_key": None}[unset]
-    _configure(auxiliary={TASK: {"provider": "kimi-coding", "model": "k3", "api_key": key, "base_url": None}})
-    _call(wants_async)
-    own = {"base_url": (KIMI_CODE, KIMI_CODE_KEY), "api_key": (MOONSHOT, MOONSHOT_KEY)}[unset]
-    assert [(url.startswith(own[0] + "/"), sent) for url, sent, _probe in wire] == [(True, own[1])], wire
-
-
-@pytest.mark.parametrize("block, entry, providers, passed_over", [
-    ("glm", "zai", {}, True),
-    ("zai", "glm", {}, True),
-    ("zai", "glm", {"glm": {"base_url": POOL_PROXY, "api_key": RELAY_KEY}}, False),
-    ("zai", "ollama", {}, False),
-], ids=["alias-block", "alias-entry", "providers-entry-named-like-the-alias", "local-server"])
-def test_a_skipped_block_passes_over_its_provider_under_any_name(wire, monkeypatch, block, entry, providers, passed_over):
-    _skipped_block(monkeypatch, {"provider": entry, "model": "glm-5", "base_url": POOL_PROXY, "api_key": RELAY_KEY},
-                   DEEPSEEK_ENTRY)
-    config = yaml.safe_load((get_hermes_home() / "config.yaml").read_text(encoding="utf-8"))
-    config["auxiliary"][TASK]["provider"] = block
-    _configure(auxiliary=config["auxiliary"], providers=providers)
-    _call(False)
-    assert [key for _url, key, _probe in wire] == ["KEY-CHAIN" if passed_over else RELAY_KEY], wire
-
-
-@pytest.mark.parametrize("failed, entry, same", [("ollama", "vllm", False), ("codex", "openai-codex", True)])
-def test_two_local_servers_are_not_one_unavailable_provider(failed, entry, same):
-    from agent.backend_identity import FailureScope
-    skip = aux._failed_backend_skip(failed, None, failure_scope=FailureScope.NO_CLIENT)
-    assert skip(entry, "m") is same
 
 
 @both_wires

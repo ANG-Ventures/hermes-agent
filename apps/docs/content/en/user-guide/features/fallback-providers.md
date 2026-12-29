@@ -139,7 +139,7 @@ An entry's own `api_key` or `key_env` is only sent to the endpoint that belongs 
 
 - **Anthropic, OpenRouter:** the request goes to the provider's public API. If the key is for a relay or proxy, set the entry's `base_url` to it, even when the main model already uses the same relay.
 - **Kimi:** the key's prefix selects the endpoint, unless `KIMI_BASE_URL` is set.
-- **Z.AI:** the entry is skipped with one warning (`... skipped: it has its own key and no base_url ... Fix: add base_url to the entry.`), because Z.AI keys work on one of several endpoints. It is used without `base_url` only when `GLM_BASE_URL` is set, or when the saved endpoint was detected for that same key.
+- **Z.AI:** the entry is skipped with one warning (`... skipped: it has its own key and no base_url ... Fix: add base_url to the entry.`), because Z.AI keys work on one of several endpoints. It is used without `base_url` only when `GLM_BASE_URL` is set, when the saved endpoint was detected for that same key, or when it is the stored key itself (`key_env: GLM_API_KEY`), whose endpoint Hermes detects.
 
 ```yaml
 fallback_providers:
@@ -149,7 +149,7 @@ fallback_providers:
     base_url: https://api.z.ai/api/coding/paas/v4   # the endpoint this key works on
 ```
 
-This covers `fallback_providers`, every `auxiliary.<task>.fallback_chain`, and an `auxiliary.<task>` block with its own key. When such a block is skipped, the task uses its `fallback_chain`, where entries on the same provider, also under another of its names (`glm` is `zai`), are passed over too; without a usable entry it fails with an error that names the fix. The `auxiliary.curator` and `auxiliary.background_review` reviews run on the main model instead. `auxiliary.vision` is not covered: set `base_url` with its key.
+This covers `fallback_providers`, every `auxiliary.<task>.fallback_chain`, and an `auxiliary.<task>` block with its own key. When such a block is skipped, the task uses its `fallback_chain`, where entries on the same provider are passed over too; without a usable entry it fails with an error that names the fix. Hermes saves one detected Z.AI endpoint per profile, so with two Z.AI keys, give the block its `base_url`. The `auxiliary.curator` and `auxiliary.background_review` reviews run on the main model instead. `auxiliary.vision` is not covered: set `base_url` with its key.
 
 ### When Fallback Triggers
 

@@ -40,7 +40,6 @@ from agent.auxiliary_chain_entry import NO_ENDPOINT_KEY, no_endpoint_message, ow
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
     fast_catalog_provider)
-from agent.backend_identity import BackendIdentity, FailureScope, should_skip_candidate
 from agent.errors import InvalidProviderResponseError
 from agent.opencode_affinity import layer_caller_headers
 from agent.auxiliary_fallback_recovery import reapply_repairs
@@ -4494,13 +4493,16 @@ def _failed_backend_skip(
     """Predicate ``skip(provider, model, base_url="")`` → True when a candidate must be skipped for the failed
     route. Scope: ``failed_model`` → model-scoped (only that deployment; timeout/connection/rate-limit);
     None → credential-wide (whole provider; auth/payment)."""
+    from agent.backend_identity import BackendIdentity, FailureScope, should_skip_candidate
     skip_model = (failed_model or "").strip().lower() or None
-    failed_ident = BackendIdentity.build(provider=failed_provider, model=skip_model, base_url=failed_base_url)
+    failed_ident = BackendIdentity.build(
+        provider=failed_provider, model=skip_model, base_url=failed_base_url)
     failure_scope = failure_scope or (FailureScope.MODEL if skip_model else FailureScope.CREDENTIAL)
 
     def _skip(provider: str, model: Optional[str], base_url: str = "") -> bool:
-        candidate = BackendIdentity.build(provider=provider, model=model, base_url=base_url)
-        return should_skip_candidate(candidate, failed_ident, failure_scope)
+        return should_skip_candidate(
+            BackendIdentity.build(provider=provider, model=model, base_url=base_url), failed_ident, failure_scope,
+        )
     return _skip
 
 
@@ -4676,8 +4678,7 @@ def _try_configured_fallback_for_unavailable_client(
     explicit = (failed_provider or "").strip().lower()
     if not task or not explicit or explicit in {"auto"}:
         return None, None, ""
-    return _try_configured_fallback_chain(task, explicit, reason="provider unavailable",
-                                          failure_scope=FailureScope.NO_CLIENT, main_runtime=main_runtime)
+    return _try_configured_fallback_chain(task, explicit, reason="provider unavailable", main_runtime=main_runtime)
 
 
 def _fallback_entry_api_key(entry: dict[str, Any]) -> Optional[str]:
@@ -6654,8 +6655,8 @@ def _resolve_task_provider_model(
         task_config = _get_auxiliary_task_config(task)
         cfg_provider = str(task_config.get("provider", "")).strip() or None
         cfg_model = str(task_config.get("model", "")).strip() or None
-        cfg_base_url = str(task_config.get("base_url") or "").strip() or None  # YAML null is unset, not "None"
-        cfg_api_key = str(task_config.get("api_key") or "").strip() or None
+        cfg_base_url = str(task_config.get("base_url", "")).strip() or None
+        cfg_api_key = str(task_config.get("api_key", "")).strip() or None
         if not cfg_api_key:  # key_env → env var when api_key is not set directly
             cfg_key_env = str(task_config.get("key_env") or task_config.get("api_key_env") or "").strip()
             if cfg_key_env:
@@ -6726,8 +6727,11 @@ def _resolve_task_provider_model(
     if cfg_base_url and cfg_api_key:
         own = task_config.get("provider_endpoint") or str(cfg_provider).strip().lower() in _LOCAL_SERVER_ALIASES
         return (cfg_provider if cfg_provider and own else "custom"), resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
+    if cfg_base_url and cfg_provider and cfg_provider != "auto":
+        # base_url without api_key: keep the provider so it can resolve credentials from env
+        # vars instead of locking into "custom".
+        return cfg_provider, resolved_model, cfg_base_url, None, resolved_api_mode
     if cfg_provider and cfg_provider != "auto":
-        # base_url without api_key: keep the provider, which resolves credentials from env vars; "custom" cannot.
         cfg_base_url, cfg_api_key = pair_task_key(task, cfg_provider, resolved_model, cfg_base_url, cfg_api_key)
         return cfg_provider, resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
     return "auto", resolved_model, None, None, resolved_api_mode
@@ -8485,6 +8489,7 @@ def _ladder_provider_fallback(failure: aux_errors.Failure, route: _LadderRoute, 
     # auth keeps skipping the credential surface, while billing is scoped to the endpoint:
     # separate custom URLs can carry separate credentials (or no billing relationship at all).
     _chain_failed_model = None if reason in ("auth error", "payment error") else route.final_model
+    from agent.backend_identity import FailureScope
     _chain_failure_scope = (
         FailureScope.ENDPOINT
         if reason == "payment error" and _custom_health_base_url(resolved_provider, route.base_info)

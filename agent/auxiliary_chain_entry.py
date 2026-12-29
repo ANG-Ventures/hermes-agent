@@ -15,6 +15,15 @@ class _NoEndpointForKey(Exception):
     """No endpoint is known for this key; the entry is skipped."""
 
 
+def _is_stored_key(pconfig: Any, key: str) -> bool:
+    """*key* is the one the provider's own env variables hold now: the first usable one, as the router reads them."""
+    from hermes_cli.auth import has_usable_secret
+    from hermes_cli.config import get_env_value_prefer_dotenv
+
+    held = (str(get_env_value_prefer_dotenv(name) or "").strip() for name in pconfig.api_key_env_vars)
+    return key == next(filter(has_usable_secret, held), None)
+
+
 def _provider_own_url(name: str, key: str) -> Optional[str]:
     """Built-in provider *name*'s own endpoint for *key*, or None to leave it to the router."""
     from agent import auxiliary_client as aux
@@ -25,9 +34,11 @@ def _provider_own_url(name: str, key: str) -> Optional[str]:
         env_url = provider_env_base_url(pconfig)
         if name == "zai" and not env_url:
             from hermes_cli.auth_zai_kimi import detected_zai_endpoint
-            if not (known := detected_zai_endpoint(key)):
-                raise _NoEndpointForKey
-            return known
+            if known := detected_zai_endpoint(key):
+                return known
+            if _is_stored_key(pconfig, key):
+                return None  # the router detects the stored key's own endpoint
+            raise _NoEndpointForKey
         return resolve_provider_base_url(name, key, pconfig.inference_base_url, env_url)
     return {"openrouter": aux.OPENROUTER_BASE_URL, "anthropic": aux._ANTHROPIC_DEFAULT_BASE_URL}.get(name)
 
