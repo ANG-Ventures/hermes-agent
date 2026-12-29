@@ -483,6 +483,11 @@ def archived_board_id(db_path: Path) -> Optional[str]:
 def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional[str]) -> None:
     """An archive is untrusted: no imported row may still claim a proof, and the copy is a new board. The tables
     exist: ``import_board`` runs ``init_db`` on the copy first."""
+    from hermes_cli.kanban_delegations_board import conn_is_delegations
+
+    # Archive rows were copied with destination triggers disabled.
+    if conn_is_delegations(conn):
+        conn.execute("UPDATE tasks SET card_kind='delegation_unit' WHERE card_kind IS NULL")
     for table in ("pr_verdicts", "decisions", "close_conditions"):
         conn.execute(f"UPDATE {table} SET proof = 'imported'")
     conn.execute("UPDATE pr_holds SET set_proof = 'imported'")

@@ -1,17 +1,65 @@
 """Unit policy follows the persisted card through board moves (D3-22)."""
+import os
 import sqlite3
 
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch, kanban_transfer
 from hermes_cli import kanban_records_schema as schema
-from tests.hermes_cli.test_kanban_delegation_runner_board import BOARD, OTHER, home, capture_spawn
+from tests.hermes_cli.test_kanban_delegation_runner_board import BOARD, OTHER
+
+pytest_plugins = ["tests.hermes_cli.test_kanban_delegation_runner_board"]
 
 
 def legacy_insert(conn, tid):
     # The parent writer supplies no card_kind column.
     conn.execute("INSERT INTO tasks(id,title,assignee,status,created_at) VALUES (?,?,'worker','ready',1)",
                  (tid, tid))
+
+
+def test_rename_alias_does_not_select_runner(home):
+    kb.board_dir(BOARD).rename(kb.board_dir("moved"))
+    kb.board_aliases_path().write_text('{"delegations":"moved"}')
+    with kb.connect_closing(board="moved") as conn:
+        tid = kb.create_task(conn, title="Fix docs", body="Update the README", assignee="worker")
+        assert kb.get_task(conn, tid).card_kind == "card"
+        unit = kb.create_task(conn, title="unit", board=BOARD, assignee="worker")
+        assert kb.get_task(conn, unit).card_kind == "delegation_unit"
+
+
+def test_decomposition_does_not_use_legacy_default(home):
+    from hermes_cli.kanban_db_graph import decompose_triage_task
+
+    kb.board_dir(BOARD).rename(kb.board_dir("moved"))
+    with kb.connect_closing(board="moved") as conn:
+        root = kb.create_task(conn, title="root", triage=True)
+        child, = decompose_triage_task(conn, root, root_assignee="worker",
+                                       children=[{"title": "child", "assignee": "worker"}])
+        assert kb.get_task(conn, child).card_kind == "card"
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_same_tick_profile_capacity(home, all_assignees_spawnable, dry_run):
+    with kb.connect_closing(board=OTHER) as conn:
+        conn.execute("INSERT INTO tasks(id,title,assignee,status,created_at,card_kind,priority) "
+                     "VALUES ('t_unit','unit','worker','ready',1,'delegation_unit',10)")
+        ordinary = kb.create_task(conn, title="ordinary", assignee="worker")
+        res = dispatch.dispatch_once(conn, board=OTHER, spawn_fn=lambda *a, **kw: os.getpid(),
+                                     dry_run=dry_run, max_in_progress_per_profile=1)
+        assert [row[0] for row in res.spawned] == ["t_unit", ordinary]
+
+
+def test_legacy_archive_canonical_restore(home):
+    with kb.connect_closing(board=BOARD) as conn:
+        conn.execute("DROP TRIGGER trg_tasks_unit_insert")
+        legacy_insert(conn, "t_legacy")
+    archive = str(home / "legacy.tar.gz")
+    kanban_transfer.export_board(BOARD, archive)
+    kb.board_dir(BOARD).rename(kb.board_dir("saved"))
+    kb._INITIALIZED_PATHS.clear()
+    kanban_transfer.import_board(archive, slug=BOARD)
+    with kb.connect_closing(board=BOARD) as conn:
+        assert kb.get_task(conn, "t_legacy").card_kind == "delegation_unit"
 
 
 def test_old_writer_and_transfer(home):

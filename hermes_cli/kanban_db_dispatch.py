@@ -7242,7 +7242,7 @@ def _dispatch_once_locked(
             hosts={h.name for h in spillover.config.pool_hosts})
     ready_rows = conn.execute(
         "SELECT id, assignee, body, skills, workspace_kind, workspace_path, no_worker, priority, "
-        "origin_host, workspace_of, branch_name, asap "
+        "origin_host, workspace_of, branch_name, asap, card_kind "
         "FROM tasks WHERE status = 'ready' AND claim_lock IS NULL AND (? IS NULL OR id = ?) "
         "ORDER BY priority DESC, created_at ASC", (only_task, only_task),
     ).fetchall()
@@ -7434,7 +7434,7 @@ def _dispatch_once_locked(
     if review_dispatch_enabled():
         review_rows = conn.execute(
             "SELECT id, assignee, no_worker, body, skills, workspace_path, workspace_kind, origin_host, "
-            "priority, asap FROM tasks "
+            "priority, asap, card_kind FROM tasks "
             "WHERE status = 'review' AND claim_lock IS NULL "
             "ORDER BY priority DESC, created_at ASC"
         ).fetchall()
@@ -7549,7 +7549,7 @@ def _dispatch_once_locked(
         -(r["priority"] or 0) for r in review_rows
         if _any_spawnable_review(
             conn, [r],
-            per_profile_cap=_cap_for(r["assignee"]) if _per_profile_cap is not None else None,
+            per_profile_cap=_cap_for(r["assignee"]) if _kdb.work_policy(r).counts_capacity else None,
             per_profile_running=_per_profile_running,
         )
     )
@@ -8294,7 +8294,7 @@ def _dispatch_once_locked(
         # quota / browser pool from being overwhelmed by a fan-out
         # while the global max_in_progress / max_spawn caps still allow
         # work on OTHER profiles.
-        _row_cap = _cap_for(row_assignee) if _per_profile_cap is not None else None
+        _row_cap = _cap_for(row_assignee) if _kdb.work_policy(row).counts_capacity else None
         if _row_cap is not None:
             current = _per_profile_running.get(row_assignee, 0)
             if current >= _row_cap:
@@ -8556,7 +8556,7 @@ def _dispatch_once_locked(
             # Increment per-profile counter even in dry_run so the cap check sees the would-be spawn on subsequent
             # iterations. Without this, dry_run reports every task as spawnable and under-reports the capped subset
             # (#21582).
-            if _per_profile_cap is not None and row_assignee:
+            if _row_cap is not None and row_assignee:
                 _per_profile_running[row_assignee] = (
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
@@ -8938,7 +8938,7 @@ def _dispatch_once_locked(
             # Track the new in-flight count for this profile so later
             # iterations in this same tick respect the per-profile cap
             # (#21582). Subsequent ticks re-query from the DB.
-            if _per_profile_cap is not None and claimed.assignee:
+            if _per_profile_cap is not None and claimed.assignee and _kdb.work_policy(claimed).counts_capacity:
                 _per_profile_running[claimed.assignee] = (
                     _per_profile_running.get(claimed.assignee, 0) + 1
                 )
@@ -9111,7 +9111,7 @@ def _dispatch_once_locked(
             _note_skipped_nonspawnable(conn, row["id"], row["assignee"], dry_run=dry_run)
             result.skipped_nonspawnable.append(row["id"])
             continue
-        _review_cap = _cap_for(row["assignee"]) if _per_profile_cap is not None else None
+        _review_cap = _cap_for(row["assignee"]) if _kdb.work_policy(row).counts_capacity else None
         if _review_cap is not None:
             current = _per_profile_running.get(row["assignee"], 0)
             if current >= _review_cap:
@@ -9354,7 +9354,7 @@ def _dispatch_once_locked(
             charge_pool(claimed.id, claimed.current_run_id)
             spawned += 1
             local_spawned += 1
-            if _per_profile_cap is not None and claimed.assignee:
+            if _per_profile_cap is not None and claimed.assignee and _kdb.work_policy(claimed).counts_capacity:
                 _per_profile_running[claimed.assignee] = (
                     _per_profile_running.get(claimed.assignee, 0) + 1
                 )

@@ -6519,6 +6519,7 @@ def _insert_task_row(conn, fields):
     if not conn.in_transaction:
         raise RuntimeError('task insert requires write transaction')
     facts = (fields := dict(fields)).pop('card_origin', None) or _krs.origin.facts(fields)
+    fields.setdefault("card_kind", "card")  # decomposition and failure ownership are not legacy writers
     fields.update(_kbn.creator_columns())
     columns = tuple(fields)
     allowed = {r[1] for r in conn.execute('PRAGMA table_info(tasks)')}
@@ -6732,9 +6733,7 @@ def create_task(
     )
     if not keep_literal_model:
         model_override = _store_slot(model_override, provider_override, force_model_reason)
-    # A delegations-board card contains an already-admitted delegate_task call, not a new work item.
-    # Its goal-derived title may quote a ruling without minting a ruling-bearing task.
-    card_kind = "delegation_unit" if _kdb.conn_is_delegations(conn) else "card"
+    card_kind = _kdb.creation_kind(conn, board)
     policy = _kdb.work_policy({"card_kind": card_kind})
     if policy.check_mint:
         from hermes_cli.kanban_ruling_citation import validate_fields
@@ -23074,7 +23073,7 @@ def count_running_by_placement(boards) -> dict[str, tuple[int, dict[str, int]]]:
             conn.execute("BEGIN")
             try:
                 gone = lapsed_dead_claims(conn) if meta in refused else frozenset()
-                total, units = _running_capacity(conn, gone)
+                total, units = _kdb.running_capacity(conn, gone)
                 if units and not total:
                     continue  # preserve the sparse placement map for unit-only boards
                 remote = _kwp.running_by_host(conn, skip=gone | units)
@@ -23175,18 +23174,6 @@ def _count_running_strict(conn: sqlite3.Connection) -> int:
     ).fetchone()[0])
 
 
-def _running_capacity(conn, gone):
-    from hermes_cli.kanban_terminal_pending import NOT_EXTENDED_LEASE_SQL
-
-    total, units = 0, set()
-    for row in conn.execute(f"SELECT id, card_kind, {NOT_EXTENDED_LEASE_SQL} AS active "
-                            "FROM tasks WHERE status = 'running'"):
-        if not _kdb.work_policy(row).counts_capacity:
-            units.add(row["id"])
-        elif row["active"] and row["id"] not in gone:
-            total += 1
-    return total, units
-
 
 def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
     """``(running_total, boards_read)`` over every non-archived board, a refused ``archived`` flag included.
@@ -23219,7 +23206,7 @@ def _scan_running_tasks(skip_paths: set[str]) -> tuple[int, int]:
                     continue
                 other = connect(board=slug, readonly=meta in refused)  # a count never initializes a lost DB
             try:
-                total += (_running_capacity(other, lapsed_dead_claims(other))[0] if meta in refused
+                total += (_kdb.running_capacity(other, lapsed_dead_claims(other))[0] if meta in refused
                           else _count_running_strict(other))
                 readable += 1
             finally:
