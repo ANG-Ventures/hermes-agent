@@ -27,8 +27,8 @@ from hermes_cli.model_switch_providers import (
     _NativePickerModelList, _collect_authed_provider_slugs, _credential_pool_is_usable,
     _extra_headers_from_config, _fetch_picker_live_models, _prefetch_provider_models_parallel,
     _prepend_moa_picker_provider, _save_discovered_models_to_config, _saved_entry_on_other_origin,
-    alias_credential_on_disk, alias_route_provider, list_authenticated_providers, list_picker_providers,
-    named_alias_needs_custom_route, prewarm_picker_cache_async, user_alias_table)
+    alias_credential_on_disk, alias_route_provider, blank_key_aliases, list_authenticated_providers,
+    list_picker_providers, named_alias_needs_custom_route, prewarm_picker_cache_async, user_alias_table)
 from hermes_cli.route_identity import normalize_route_base_url
 
 
@@ -183,9 +183,7 @@ class DirectAlias(NamedTuple):
     ``api_key`` / ``key_env`` carry the alias endpoint's OWN credential. Without them the switch
     would keep the *default* provider's key, which 401s against the alias host and sends that
     provider's secret to an unrelated third party. Both default so positional
-    ``DirectAlias(model, provider, base_url)`` keeps working.
-
-    See #83612.
+    ``DirectAlias(model, provider, base_url)`` keeps working. See #83612.
     """
     model: str
     provider: str
@@ -193,6 +191,7 @@ class DirectAlias(NamedTuple):
     api_key: str = ""
     key_env: str = ""
     from_plugin: bool = False  # a provider plugin's answer, not a config row or built-in
+    key_blank: bool = False  # the row declares an ``api_key: ${VAR}`` whose variable is set but blank
 
 
 # Built-in direct aliases (extended via config.yaml model_aliases:)
@@ -224,11 +223,12 @@ def _load_direct_aliases(cfg: Optional[dict] = None) -> tuple[dict[str, DirectAl
 
     See #83612.
     """
-    merged = dict(_BUILTIN_DIRECT_ALIASES)
+    merged, blank = dict(_BUILTIN_DIRECT_ALIASES), frozenset()
     try:
         if cfg is None:
             from hermes_cli.config import load_config
             cfg = load_config()
+            blank = blank_key_aliases(cfg, merged)
         model_section = cfg.get("model", {})
         current_provider = model_section.get("provider", "") if isinstance(model_section, dict) else ""
         for key, (section, value) in user_alias_table(cfg, merged).items():
@@ -236,12 +236,12 @@ def _load_direct_aliases(cfg: Optional[dict] = None) -> tuple[dict[str, DirectAl
                 merged[key] = DirectAlias(
                     model=value.get("model", ""), provider=value.get("provider", "custom"),
                     base_url=value.get("base_url", ""), api_key=_clean(value.get("api_key", "")),
-                    key_env=_clean(value.get("key_env", "")))
+                    key_env=_clean(value.get("key_env", "")), key_blank=key in blank)
             elif isinstance(value, dict):
                 merged[key] = DirectAlias(
                     model=_clean(value.get("model")), provider=_clean(value.get("provider")) or current_provider or "custom",
                     base_url=_clean(value.get("base_url", "")), api_key=_clean(value.get("api_key", "")),
-                    key_env=_clean(value.get("key_env", "")))
+                    key_env=_clean(value.get("key_env", "")), key_blank=key in blank)
             else:
                 val = value.strip()
                 provider, model = val.split("/", 1) if "/" in val else (current_provider, val)

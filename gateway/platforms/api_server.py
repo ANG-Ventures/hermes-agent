@@ -2131,7 +2131,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self, runtime_kwargs: dict[str, Any], model: str, *, requested_model: Optional[str],
         requested_provider: Optional[str], route: Optional[dict[str, Any]], session_model: Optional[str],
         confirmed_runtime_lock: bool, gateway_session_key: Optional[str], session_id: Optional[str],
-        require_selected_provider: bool = False) -> tuple:
+        require_selected_provider: bool = False, session_override: Any = _REQUEST_OPTION_MISSING) -> tuple:
         """Apply the model/provider precedence chain for one agent (mutates ``runtime_kwargs``):
         confirmed Browser lock > session ``/model`` override > session-persisted model >
         model_routes alias > per-request provider/model > global defaults. A confirmed lock
@@ -2145,9 +2145,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_key = gateway_session_key or session_id
         session_row_model = _clean_request_string(session_model)
         current_provider = _clean_request_string(runtime_kwargs.get("provider"))
-        session_override = None if confirmed_runtime_lock else self._session_model_override_for(session_key)
-        # Model-string precedence (override > session-persisted > global) is owned by
-        # hermes_cli.model_switch.resolve_effective_model.
+        if session_override is _REQUEST_OPTION_MISSING:  # else the caller has read it
+            session_override = None if confirmed_runtime_lock else self._session_model_override_for(session_key)
+        # Owns the model-string precedence (override > session-persisted > global).
         from hermes_cli.model_switch import resolve_effective_model
         if session_override:
             model = resolve_effective_model(session_override, None, model)

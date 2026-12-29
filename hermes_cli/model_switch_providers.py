@@ -1732,6 +1732,23 @@ def user_alias_table(cfg: Any, reserved: Any = ()) -> dict[str, tuple[str, Any]]
     return table
 
 
+def blank_key_aliases(cfg: Any, reserved: Any = ()) -> frozenset[str]:
+    """Names in the loaded (expanded) *cfg* whose alias ``api_key`` is blank only since expansion: the config as
+    written (user file and managed layer) has one. A row that says ``api_key: ""`` itself declares none."""
+    from hermes_cli.config_store import ConfigLayer, ConfigStore
+    from hermes_cli.managed_scope import apply_managed_overlay
+
+    def keys(table: dict[str, tuple[str, Any]]) -> dict[str, str]:
+        return {name: str(row["api_key"] or "").strip() for name, (_, row) in table.items()
+                if isinstance(row, dict) and "api_key" in row}
+    suspects = {name for name, key in keys(user_alias_table(cfg, reserved)).items() if not key}
+    if not suspects:
+        return frozenset()
+    raw = apply_managed_overlay(ConfigStore.active().read(ConfigLayer.RAW, readonly=True), expand=False)
+    written = keys(user_alias_table(raw, reserved))
+    return frozenset(name for name in suspects if written.get(name))
+
+
 def named_alias_needs_custom_route(target: str, base_url: str, credential: dict[str, str]) -> bool:
     """Keep a matching named route: bare ``custom`` may itself name an unrelated entry."""
     from hermes_cli.config import read_user_config_raw
