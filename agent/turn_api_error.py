@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 
 from agent.api_error_summary import is_provider_stream_parse_error
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
+from agent.fallback_cooldown import note_402
 from agent.route_verdicts import count_failed_route_attempt, route_visit
 from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_overflow import recover_from_overflow
@@ -28,6 +29,7 @@ from agent.turn_recovery import (
     max_retries_exhausted_result, nonretryable_client_error_result, recover_after_classification,
     recover_before_classification, route_classified_error, settle_delivered_partial,
 )
+from utils import is_unrouted_base_url
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -247,6 +249,7 @@ def handle_api_error(
         )
         return _verdict("break") if stopped is None else _verdict("return", stopped)
 
+    note_402(agent, status_code)
     _ce = route_classified_error(
         agent, api_error, classified, _retry, error_msg=error_msg, error_context=error_context,
         recovered_with_pool=recovered_with_pool, base_url=_base, model=_model, messages=messages,
@@ -345,7 +348,7 @@ def rebuild_primary_before_fallback(agent: Any, api_error: BaseException) -> boo
 
 def _rebuild_primary_once(agent: Any, api_error: Any, _retry: Any, retry_count: int, max_retries: int) -> bool:
     """Rebuild the primary client once per API call block; True opens a fresh attempt cycle."""
-    if _retry.primary_recovery_attempted or not agent._try_recover_primary_transport(
+    if _retry.primary_recovery_attempted or is_unrouted_base_url(agent.base_url) or not agent._try_recover_primary_transport(
         api_error, retry_count=retry_count, max_retries=max_retries,
     ):
         return False
@@ -491,7 +494,8 @@ def settle_unrecovered_error(
         logger.info("%sFree-tier cooldown outlasts the attended wait — ending retries after attempt %s",
                     agent.log_prefix, retry_count)
         retry_count = max_retries
-    if retry_count >= max_retries:
+    # A lane with no address refuses every retry: only resolving the provider again gives it one.
+    if retry_count >= max_retries or is_unrouted_base_url(_base):
         # Before fallback, rebuild the primary client once per API call block for transient
         # transport errors (stale pool, TCP reset). A socket that never opened defers the rebuild
         # behind a pending fallback chain; it is still owed when no fallback activates.

@@ -216,13 +216,18 @@ The kanban board can store facts about a card as rows instead of working them ou
 
 ```yaml
 records:
+  attrs: "off"           # record card body declarations; even in "on", placement and admission still read the body
   prs: "off"             # which pull requests belong to a card
   reviews: "off"         # review turns, and the verdicts on pull requests
   waits: "off"           # record what blocked and scheduled cards await; does not change when they resume
+  holds: "off"           # PR holds, card holds and releases at a particular head
+  changes: "off"         # the change identified at each PR head
+  links: "off"           # which PR must land before another
   run_workers: "off"     # each worker process of a run, with its exit code
   workspaces: "off"      # which machine holds a card's working directory
   conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
   card_homes: "off"      # the chat a card belongs to, who created it, and the chat of each subscription
+  actors: "off"          # record who wrote each comment and how the kernel verified it; no change to permissions
   owed_wakes: "off"      # which card events still need to wake a chat
 ```
 
@@ -1508,7 +1513,8 @@ The generated systemd unit sizes `TimeoutStopSec` from this value: the larger of
 (`gateway/restart.py`, `resolve_systemd_timeout_stop_sec`). If you raise `restart_drain_timeout`,
 re-run `hermes gateway install` so the unit picks up the new budget. Otherwise systemd SIGKILLs the
 gateway in the middle of its drain. launchd caps its stop timeout at 60 s, so on macOS the drain
-is limited to what fits inside that.
+is limited to what fits inside that: the drain ends at most 20 s into the stop, however long
+`restart_drain_timeout` is, and the whole stop is planned to be over at 35 s.
 :::
 
 ### Detached managed workers
@@ -1647,7 +1653,23 @@ lcm:
   lock_hold_ledger: false   # default true; read when a connection opens
 ```
 
+SQLite copies its write-ahead log into `lcm.db` from time to time (a checkpoint). By default that happens inside the save that crosses the mark, so on a busy disk one turn waits for it. To let a background thread do it after every 50 saves instead, as Hermes does for `state.db`:
+
+```yaml
+lcm:
+  side_checkpoint: true   # default false; read when a connection opens, so restart Hermes
+```
+
+Saves are as durable either way. On a SQLite with the WAL-reset bug (3.7.0 to 3.51.2 without the backported fix) the switch does nothing. It does not remove the waits that follow the daily index check on macOS: once the check has cloned a large `lcm.db`, the next checkpoint can block every access to the file for seconds, whichever thread runs it. The next setting turns that check off.
+
 Once a day LCM checks its search index for damage. It checks a private copy, so nobody waits for the database: in memory up to 64 MB, above that a file-system clone (APFS, XFS, Btrfs), which shares its data with the original. Where the file system cannot clone (ext4), or less than a tenth of the database's size is free, a larger database is not checked: `/lcm doctor` then says `unchecked` and why. Without clones, `/lcm doctor repair` still checks it by hand, in place, which blocks writes to it meanwhile.
+
+```yaml
+lcm:
+  fts_integrity_check_interval_hours: -1   # default 24; 0 checks at every start, a negative value never
+```
+
+It is read when a session's database opens. After `hermes config set lcm.fts_integrity_check_interval_hours -1`, restart Hermes, which also ends a check already running. `/lcm status` then says `search_index_daily_check: off`. `/lcm doctor` still checks when you run it, and makes the same clone. Without the setting, the older environment variable `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` applies.
 
 A damaged index is rebuilt (by `/lcm doctor repair apply`, or at start when its tables are broken) as a second index beside the old one, about 0.1 seconds of write lock at a time, so saves go on. That needs free space of half the database's size and at least 1 GB; with less, the old index is kept and the repair says so. If Hermes stops during a rebuild, a later start goes on with it.
 

@@ -35,7 +35,7 @@ CHILD = textwrap.dedent(
     TURNS = int(sys.argv[1])
     OPTS = {"exit_timeout_s": 30.0, "drain_s": 30.0, "api_grace_s": 60, "memory_s": 30.0, "row_s": 0.0,
             "record_wait_s": 10.0, "sweep_hangs": True, "reserve_s": None, "busy": None, "snapshot_s": None,
-            "wall": True, "commit_s": 0.0, **json.loads(sys.argv[2])}
+            "wall": True, "commit_s": 0.0, "late_raise": False, **json.loads(sys.argv[2])}
     logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(name)s %(message)s")
     home = Path(os.environ["HERMES_HOME"])
 
@@ -170,9 +170,18 @@ CHILD = textwrap.dedent(
         import terminal_backends.lifecycle as terminal_lifecycle
         if OPTS["sweep_hangs"]:
             terminal_lifecycle.cleanup_all_environments = never.wait  # the sweep that outlived its 6 s
+        if OPTS["late_raise"]:
+            async def refuse(*_a):
+                raise RuntimeError("late phase failed")
+            GatewayRunner._stop_persist_exit_state = refuse
         started = time.monotonic()
         print(json.dumps({"stop_begins_at": started, "stop_turn_ids": turn_ids}), flush=True)
-        await runner.stop()
+        try:
+            await runner.stop()
+        except RuntimeError:  # as start_gateway: it waits for the shutdown event, then exits on its own path
+            if not OPTS["late_raise"]:
+                raise
+            await runner.wait_for_shutdown()
         print(json.dumps({"stop": time.monotonic() - started}), flush=True)
         return True
 
@@ -239,6 +248,37 @@ def test_a_stop_with_busy_turns_ends_before_the_watchdog(tmp_path):
 
 
 @pytest.mark.platforms("linux", "macos")
+def test_a_busy_stop_leaves_15_s_before_the_watchdog(tmp_path):
+    """12-27 to 12-28, default gateway: five of five busy stops ended 1 to 4 s before the 50 s watchdog. This is that
+    gateway's own budget (launchd 60 s, drain 30 s) with turns, a sweep and cleanups that use all they are given."""
+    log, code, marks = _stop_in_child(tmp_path, exit_timeout_s=60.0, drain_s=30.0, busy=[0, 0.0])
+
+    assert code == 0, log
+    assert f"with {TURNS} active agent(s)" in log, "precondition: the turns outlived the drain\n" + log
+    assert marks["stop"] <= 50.0 - 15.0, log
+    assert _resume_marks(tmp_path) == TURNS
+    assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
+
+
+@pytest.mark.parametrize(("exit_timeout_s", "last_teardown_s", "by_signal", "armed_s", "planned_s"), [
+    (60.0, None, True, 50.0, 35.0),
+    (60.0, 16.0, True, 50.0, 35.0),
+    (60.0, 40.0, True, 50.0, 45.0),  # a slow last teardown keeps half of the 10 s its drain had
+    (30.0, None, True, 20.0, 17.5),  # so does a short ExitTimeOut
+    (60.0, None, False, 90.0, 90.0),  # an in-band restart, and a host without launchd: no supervisor's clock
+    (None, None, True, 90.0, 90.0),
+])
+def test_the_planned_end_of_a_stop(exit_timeout_s, last_teardown_s, by_signal, armed_s, planned_s):
+    from types import SimpleNamespace
+
+    from gateway.restart import planned_stop_end_s
+
+    runner = SimpleNamespace(_launchd_exit_timeout_s=exit_timeout_s, _last_shutdown_teardown_s=last_teardown_s,
+                             _stop_requested_by_signal=by_signal)
+    assert planned_stop_end_s(runner, armed_s) == planned_s
+
+
+@pytest.mark.platforms("linux", "macos")
 def test_a_stop_during_a_compaction_commit_ends_before_the_watchdog(tmp_path):
     """12-27 09:16:55: the interrupt after the drain waited on the event loop for one chat's compaction commit, until
     the watchdog ended the process. The commit here outlives the watchdog."""
@@ -267,6 +307,20 @@ def test_the_exit_waits_for_turn_rows_the_stop_left_behind(tmp_path):
 
 
 @pytest.mark.platforms("linux", "macos")
+def test_the_exit_waits_for_turn_rows_after_a_late_phase_raised(tmp_path):
+    """Prism b0df195e1279 on 2208: such a stop sets no kill deadline. Rows of 2 s each need about 30 s; the exit
+    gave them 1 s after the stop's end at about 11 s."""
+    log, code, marks = _stop_in_child(
+        tmp_path, exit_timeout_s=60.0, drain_s=2.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
+        row_s=2.0, record_wait_s=3.0, late_raise=True)
+
+    assert code == 0, log
+    assert "Gateway stop failed after the shutdown began" in log, "precondition: a late phase raised\n" + log
+    assert marks["exit"] < 60.0, log
+    assert _recorded_rows(tmp_path) == sorted(marks["stop_turn_ids"]), log
+
+
+@pytest.mark.platforms("linux", "macos")
 @pytest.mark.parametrize("wall", [True, False], ids=["launchd", "foreground"])
 def test_the_exit_waits_for_the_recovery_snapshots_the_stop_left_behind(tmp_path, wall):
     """Prism on 1665: the store refuses every transcript and each snapshot, then its only copy, takes 15 s. The stop
@@ -282,9 +336,11 @@ def test_the_exit_waits_for_the_recovery_snapshots_the_stop_left_behind(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(monkeypatch):
+@pytest.mark.parametrize("launchd_s", [None, 70.0], ids=["foreground", "launchd"])
+async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(monkeypatch, launchd_s):
     """Prism b3b971fbae42 on 1665: with no launchd the exit gave up at the adapter teardown's deadline, 3 s before
-    the stop's watchdog, and kept 1 s more of it for the logs."""
+    the stop's watchdog, and kept 1 s more of it for the logs. Under launchd a stop whose later phase raised has only
+    this bound too (39e1f99fa57f on 2208): the spare that stop plans to leave is not taken from it."""
     import threading
     from types import SimpleNamespace
 
@@ -293,12 +349,13 @@ async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(m
     from gateway.run_shutdown import GatewayShutdownMixin
 
     for name, value in (("_kill_deadline", None), ("_turn_records", None), ("_transcript_writes", []),
-                        ("_transcript_deadline", 0.0)):
+                        ("_writes_deadline", 0.0)):
         monkeypatch.setattr(backstop, name, value)
     release, waits, agent = threading.Event(), [], _RecordingAgent("s")
     agent._flush_messages_to_session_db = lambda _messages: release.wait(30.0)
     runner = _runner_that_cleans_up(monkeypatch, lambda _session_id: None)
     runner._restart_requested, runner.adapters, runner._armed_shutdown_deadline_s = False, {}, 60.0
+    runner._launchd_exit_timeout_s, runner._stop_requested_by_signal = launchd_s, launchd_s is not None
     monkeypatch.setattr(GatewayRunner, "_FINALIZE_TIMEOUT_S", 0.1)
     ctx = GatewayShutdownMixin._StopContext(deferred_count=lambda: 0)
     ctx.started_at, ctx.active_agents = backstop.time.monotonic(), {"k": agent}
@@ -320,11 +377,11 @@ async def test_a_transcript_may_be_written_until_the_watchdog_would_have_fired(m
 def test_a_stop_with_many_turns_cuts_its_drain(tmp_path):
     """12-25 14:42: 13 turns at the drain's start, none finished in its last 16 s, 2 s left before the watchdog."""
     log, code, marks = _stop_in_child(
-        tmp_path, exit_timeout_s=60.0, drain_s=30.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
+        tmp_path, exit_timeout_s=60.0, drain_s=15.0, api_grace_s=1, memory_s=0.0, sweep_hangs=False,
         busy=[TURNS, 1.0])
 
     assert code == 0, log
-    assert log.count(f"Shutdown drain cut to 1.0s (from 30.0s): {TURNS} turn(s) running at its start") == 1, log
+    assert log.count(f"Shutdown drain cut to 1.0s (from 15.0s): {TURNS} turn(s) running at its start") == 1, log
     assert f"with {TURNS} active agent(s)" in log, "the turns are interrupted as after a full drain\n" + log
     assert marks["stop"] < 30.0, log
     assert _resume_marks(tmp_path) == TURNS
@@ -392,6 +449,7 @@ def test_the_exit_says_how_many_turns_it_leaves_unacknowledged(monkeypatch, capl
     monkeypatch.setattr(backstop, "_kill_deadline", None)
     monkeypatch.setattr(backstop, "_AFTER_TURN_RECORDS_S", backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S)  # no wait
     monkeypatch.setattr(backstop, "_turn_records", None)
+    monkeypatch.setattr(backstop, "_writes_deadline", 0.0)
     writing: Future = Future()
     backstop.exit_after_turn_records(writing, lambda: ["s1:t:a", "s2:t:b"])
     if ending == "over":
@@ -423,11 +481,11 @@ def test_the_exit_names_the_transcripts_it_leaves_unwritten(monkeypatch, caplog)
     from gateway import run_exit_backstop as backstop
 
     for name, value in (("_kill_deadline", None), ("_turn_records", None), ("_transcript_writes", []),
-                        ("_transcript_deadline", 0.0)):
+                        ("_writes_deadline", 0.0)):
         monkeypatch.setattr(backstop, name, value)
     written, writing = Future(), Future()
     written.set_result(None)
-    backstop.transcripts_may_run_until(backstop.time.monotonic() + 30.0)
+    backstop.shutdown_writes_may_run_until(backstop.time.monotonic() + 30.0)
     backstop.exit_after_transcripts([written])
     assert backstop._default_cleanup_timeout() == backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S, "nothing to wait for"
     backstop.exit_after_transcripts([writing])
@@ -435,6 +493,25 @@ def test_the_exit_names_the_transcripts_it_leaves_unwritten(monkeypatch, caplog)
     monkeypatch.setattr(backstop, "_AFTER_TURN_RECORDS_S", 60.0)  # no wait
     backstop.wait_for_shutdown_writes()
     assert "Exiting with 1 transcript write(s) still running" in caplog.text
+
+
+def test_the_exit_gives_unwritten_turn_rows_what_the_watchdog_had_left(monkeypatch):
+    """Prism b0df195e1279 on 2208: every transcript is written, the rows are not, and a later phase of the stop raised."""
+    from concurrent.futures import Future
+
+    from gateway import run_exit_backstop as backstop
+
+    for name, value in (("_kill_deadline", None), ("_turn_records", None), ("_transcript_writes", []),
+                        ("_writes_deadline", 0.0)):
+        monkeypatch.setattr(backstop, name, value)
+    transcript, rows = Future(), Future()
+    transcript.set_result(None)
+    backstop.exit_after_transcripts([transcript])
+    backstop.exit_after_turn_records(rows, list)
+    backstop.shutdown_writes_may_run_until(backstop.time.monotonic() + 30.0)
+    assert 20.0 < backstop._default_cleanup_timeout() - backstop._AFTER_TURN_RECORDS_S <= 30.0
+    rows.set_result(1)
+    assert backstop._default_cleanup_timeout() == backstop.POST_TEARDOWN_CLEANUP_TIMEOUT_S, "nothing to wait for"
 
 
 def test_a_turn_that_wrote_its_own_row_is_not_reported_missing(monkeypatch):
@@ -479,6 +556,7 @@ def test_the_post_teardown_grace_ends_by_the_stop_deadline(monkeypatch):
 
     monkeypatch.setattr(backstop, "_exit_deadline", None)
     monkeypatch.setattr(backstop, "_kill_deadline", None)
+    monkeypatch.setattr(backstop, "_writes_deadline", 0.0)
     assert backstop._default_grace() == backstop.POST_TEARDOWN_EXIT_GRACE_S
     backstop.exit_no_later_than(backstop.time.monotonic() + 3.0)
     assert 2.0 < backstop._default_grace() <= 3.0

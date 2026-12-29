@@ -17,10 +17,10 @@ def main(argv=None):
     read_only = not (args.apply or args.undo)
     with kb.connect_closing(readonly=read_only) as conn, (nullcontext() if read_only else kb.write_txn(conn)):
         if args.undo:
-            count = conn.execute("DELETE FROM task_waits WHERE source='backfill'").rowcount
+            count = conn.execute("DELETE FROM task_waits WHERE source='backfill' AND state='open'").rowcount
             print(f'deleted {count} backfill rows')
             return 0
-        cards = waits.reconcile(conn, apply=args.apply, source='backfill')
+        cards = waits.reconcile(conn, apply=args.apply)
         for card in cards:
             print(card)
         label = 'repaired' if args.apply else 'need repair'

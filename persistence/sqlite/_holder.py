@@ -17,7 +17,6 @@ import queue
 import random
 import sqlite3
 import stat
-import struct
 import sys
 import threading
 import time
@@ -72,8 +71,7 @@ from persistence.sqlite._state.repair import _claim_repair_attempt, preflight_db
 from persistence.conversation.messages import ReadCheck
 from persistence.core.errors import CompressionInProgress, DeclarativeDrift, StoreContention
 from sqlite_support import (
-    _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full, _on_disk_journal_mode, apply_database_pragmas,
-    apply_wal_with_fallback, writer_autocheckpoint_enabled,
+    _on_disk_journal_mode, apply_database_pragmas, apply_wal_with_fallback, writer_autocheckpoint_enabled,
 )
 from storage_errors import is_malformed_db_error, is_sqlite_lock_error
 from storage_user_copy import set_last_init_error
@@ -83,6 +81,9 @@ from ._schema import (
     _meta_row, _try_incremental_merge_fts, declared_schema_drift,
 )
 from ._schema_ddl import FTS_STALE_KEY
+from ._side_checkpoint import (
+    CHECKPOINT_EVERY_N_WRITES, open_checkpoint_connection, passive_checkpoint, wal_header_damage as _wal_header_damage,
+)
 
 # Pre-split logger identity so log filtering/capture is unchanged.
 logger = logging.getLogger("hermes_state")
@@ -264,39 +265,6 @@ def _close_time_checkpoint_configurable() -> bool:
             and hasattr(sqlite3.Connection, "setconfig"))
 
 
-def _wal_header_damage(db_path: Path) -> Optional[str]:
-    """Why the -wal header is not one SQLite wrote, or None (absent or empty WAL is fine).
-
-    A handle that never read the damage still trusts its -shm index, so a checkpoint copies whatever
-    now sits at those -wal offsets over the main file (#146297 scenario B). O(1): magic, version,
-    page size and header checksum. SQLite holds no POSIX locks on -wal (they live on the main file
-    and -shm), so this plain open/close cancels none of the process's locks."""
-    wal_path = os.fspath(db_path) + "-wal"
-    try:
-        with open(wal_path, "rb") as fh:
-            head = fh.read(32)
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return f"an unreadable WAL header ({exc})"
-    if not head:
-        return None
-    if len(head) < 32:
-        return f"a truncated WAL header ({len(head)} bytes)"
-    magic, version, page_size = struct.unpack(">III", head[:12])
-    if (magic not in (0x377F0682, 0x377F0683) or version != 3007000
-            or page_size & (page_size - 1) or not 512 <= page_size <= 65536):
-        return "a WAL header SQLite did not write"
-    words = struct.unpack(("<", ">")[magic & 1] + "6I", head[:24])
-    s0 = s1 = 0
-    for i in range(0, 6, 2):
-        s0 = (s0 + words[i] + s1) & 0xFFFFFFFF
-        s1 = (s1 + words[i + 1] + s0) & 0xFFFFFFFF
-    if (s0, s1) != struct.unpack(">II", head[24:32]):
-        return "a WAL header with a bad checksum"
-    return None
-
-
 # Process-wide holder registry: long-lived in-process callers share ONE writer connection per resolved
 # path via persistence.sqlite._registry.acquire(); one-shots open a StoreHolder and close it.
 def _foreign_state_db_holders(db_path: Path) -> list[tuple[int, str]]:
@@ -363,7 +331,7 @@ class StoreHolder:
     _WRITE_RETRY_SLOW_AFTER_S = 2.0
     _WRITE_RETRY_SLOW_MIN_S, _WRITE_RETRY_SLOW_MAX_S = 0.250, 1.000
     # PASSIVE WAL checkpoint every N successful writes.
-    _CHECKPOINT_EVERY_N_WRITES = 50
+    _CHECKPOINT_EVERY_N_WRITES = CHECKPOINT_EVERY_N_WRITES
     # Bounded FTS ``'merge'`` (ms of lock each) instead of ``'optimize'`` (9-18s per index on a 10GB
     # DB, longer than a writer's patience); up to _COMMANDS_PER_PASS per index, stopping on no-progress.
     _FTS_MERGE_EVERY_N_WRITES, _FTS_MERGE_MAX_PAGES_PER_INDEX, _FTS_MERGE_COMMANDS_PER_PASS = 1000, 500, 4
@@ -1675,15 +1643,7 @@ class StoreHolder:
         """The dedicated checkpoint connection (opened once, closed in close()). Caller holds self._lock,
         so its open/close is ordered against the writer's own open/close and the WAL lock guard."""
         if self._ckpt_conn is None:
-            conn = _connect_tracked_db(
-                self.db_path, tracking_path=self.db_path, check_same_thread=False, timeout=1.0,
-                isolation_level=None,
-            )
-            # Per-connection pragmas: the writer's barrier does not reach the connection that actually
-            # checkpoints. Without F_FULLFSYNC a panic after the WAL reset can lose the copied pages (t_e8c62e86).
-            _apply_macos_checkpoint_barrier(conn)
-            _enforce_macos_synchronous_full(conn)
-            self._ckpt_conn = conn
+            self._ckpt_conn = open_checkpoint_connection(self.db_path)
         return self._ckpt_conn
 
     def _try_wal_checkpoint(self) -> None:
@@ -1723,13 +1683,7 @@ class StoreHolder:
                         _lockguard.hold(self.db_path, guard)
                 finally:
                     self._lock.release()
-                damage = _wal_header_damage(self.db_path)
-                if damage is not None:
-                    logger.warning("WAL checkpoint (PASSIVE) skipped for %s: %s", self.db_path, damage)
-                    return
-                result = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
-                if result and result[1] > 0:
-                    logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
+                passive_checkpoint(conn, self.db_path)
             except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
                 logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
 

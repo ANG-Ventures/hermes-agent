@@ -1,6 +1,4 @@
-"""An exact streaming Chat retry after its session was deleted replays the receipt, not a 500."""
-import json
-
+"""An exact streaming Chat retry after its session was deleted says so, without the answer, a rerun or a 500."""
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -10,7 +8,7 @@ from session_retention import after_sessions_removed
 
 
 @pytest.mark.asyncio
-async def test_streaming_retry_after_delete_replays_terminal_receipt(api, owner):
+async def test_streaming_retry_after_delete_is_refused_without_the_answer(api, owner):
     calls = []
 
     async def handle(event):
@@ -36,6 +34,5 @@ async def test_streaming_retry_after_delete_replays_terminal_receipt(api, owner)
         retry = await client.post('/v1/chat/completions', json=body, headers=headers)
         text = await retry.text()
     assert retry.status == 200, text
-    chunks = [json.loads(line[6:]) for line in text.splitlines() if line.startswith('data: {')]
-    assert 'answer' in ''.join(c['choices'][0]['delta'].get('content') or '' for c in chunks if c.get('choices'))
+    assert 'session_deleted' in text and 'answer' not in text, text
     assert calls == ['work']
