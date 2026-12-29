@@ -347,11 +347,11 @@ def stage_local_session(authority, actor, params, *, trusted_policy=None, truste
     elif any(params.get(name) is True for name in BYPASS_FIELDS):
         policy = _bypass_policy(params, private_secrets=private_secrets, client_local=client_local)
     else:
-        from gateway.session_local_route import entry_default_model, resolve_launch_route, trial_pick_provider
+        from gateway.session_local_route import create_launch_route, entry_default_model, trial_pick_provider
         raw_model, sent = params.get('model'), params
         with profile_env_scope():  # an alias's ``key_env`` / ``${VAR}`` key reads the same .env
             config = load_profile_config()
-            params = resolve_launch_route(params, config)
+            params = create_launch_route(params, config)
             inferred = trial_pick_provider(params, config) if params is sent else None
         # A client's session.create is the one caller whose named folder may select the coding posture.
         policy = build_policy(params, config, private_secrets=private_secrets, workspace_posture=True,

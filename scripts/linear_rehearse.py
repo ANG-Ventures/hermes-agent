@@ -22,12 +22,13 @@ the fake, and an audit hook refuses (and counts) every socket connect, lookup or
 The fake answers at once, so the seconds are this machine's own work; a real run adds the provider's reply time. It
 refuses the 2,001st comment on an issue and the 201st new one in a minute, as Linear does; the syncs are a minute apart on
 its clock, not on yours. A sync that pauses for the hourly request quota is no end: the syncs go on until none pauses (40 at
-most), and the report says how many that took.
+most), and the report says how many that took. Each board starts with a full quota.
 
 ``--write-every S`` changes the board while it syncs, one write every S seconds (comments, titles, statuses, assignees,
 new cards and links), until every card has the comments it will get. One more comment is written in each sync between its
 last send and its checkpoint, however fast the sync is. The checkpoint has to confirm all the same
-(``checkpoint_as_of: true``), and the rebuild from it has to name each card that had a change Linear did not have yet.
+(``checkpoint_as_of: true``; a sync that paused for the quota may write none), and the rebuild from it has to name each
+card that had a change Linear did not have yet.
 A last sync with no writes has to send everything but the refused texts and what waits behind a refused card.
 
 ``--claim-every S`` (with ``--write-every``) is the gateway beside those syncs: a claim every S seconds, from 4 threads in
@@ -756,9 +757,9 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
                 continue
             claims.stop()   # a claim's flush ends the checkpoint: one more sync writes it again
             continue
-        if not pending or not quota and (set(pending) == before or (writers and n > 1 and not paced)):
+        if not quota and (not pending or set(pending) == before or (writers and n > 1 and not paced)):
             break   # done, or a whole run moved nothing more, or only what the writers do is left
-    report["still_moving"] = bool(pending) and (quota or set(pending) != before and (writers is None or paced))
+    report["still_moving"] = quota or bool(pending) and set(pending) != before and (writers is None or paced)
     fake.skipped += 3600   # the quota is full again: what the syncs left of it does not fail the rebuild or the quiet sync
     if writers:
         writers.stop()
@@ -828,7 +829,8 @@ def _rehearse(board: str, settings: dict, fake, probe: Probe, home: Path, work: 
                              "confirmed_syncs": sum(s["confirmed"] for s in report["syncs"])}
         report["checks"] |= {
             "every sync confirmed the checkpoint while the board was written": (
-                not writers.failed and all(s["confirmed"] for s in report["syncs"])),
+                # a poll that the quota cut short certifies nothing; the last sync is no such one, or the readback check fails
+                not writers.failed and all(s["confirmed"] or s["quota_paused"] for s in report["syncs"])),
             "the rebuild names each card with a change not in Linear": by_then <= named <= ever,
             "one quiet sync sends the rest": not quiet}
     if claims:
@@ -870,7 +872,8 @@ def lines_of(r: dict) -> list:
         e = r["earlier"]
         lines.insert(1, f"enrolled before: cards={e['cards']} comments={e['comments']} links={e['links']} are in Linear, "
                         f"{e['most_comments']} comments on one issue; {e['made_up_texts']} card(s) with a made-up earlier text; "
-                        f"{e['unconfirmed']} id(s) never confirmed, taken as not there; could not be made: {_ids(e['not_made']) or 'none'}")
+                        f"{e['unconfirmed']} id(s) never confirmed, taken as not there, uncertain (a send was begun, no reply kept): "
+                        f"{_ids(e['uncertain']) or 'none'}; could not be made: {_ids(e['not_made']) or 'none'}")
     if r["error"]:
         return [*lines, f"STOPPED: {r['error']}", "FAIL  the board did not enrol"]
     count = lambda d: ", ".join(f"{k}={n}" for k, n in sorted(d.items())) or "none"  # noqa: E731
@@ -1006,6 +1009,7 @@ def main(argv: list | None = None) -> int:
                                | ({"earlier": left[board]} if board in left else {}))
             except Exception as exc:
                 reports.append(stopped(board, exc))
+            fake.quota = []   # full again: the next board does not pay for this one's checks
             print("\n".join(lines_of(reports[-1])), flush=True)
     network = {event: n for event, n in tried.items() if event.startswith("socket.")}
     children = sum(tried.values()) - sum(network.values())

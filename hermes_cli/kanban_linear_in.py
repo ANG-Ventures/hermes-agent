@@ -122,7 +122,7 @@ class RemoteIssue:
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
     observed_status: Optional[str] = None
-    # t_5ec46d74, only on a ``person_edits`` board (None: any other): kanban_linear_person.CommentChanges of this read.
+    # t_5ec46d74, only on a ``person_comments`` board (None: any other): kanban_linear_person.CommentChanges of this read.
     comment_changes: Any = None
     comments_only: bool = False     # a further part of the card's comments (t_aa79af1e): it has no field of the card
 

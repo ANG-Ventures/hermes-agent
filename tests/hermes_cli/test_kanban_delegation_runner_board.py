@@ -96,6 +96,7 @@ def capture_spawn(home, tmp_path, monkeypatch):
         monkeypatch.setattr(subprocess, "Popen", fake_popen)
         ws = tmp_path / "ws"
         ws.mkdir(exist_ok=True)
+        task_over.setdefault("card_kind", "delegation_unit" if board == BOARD else "card")
         kbd._default_spawn(_task(**task_over), str(ws), board=board)
         cmd = got["cmd"]
         return cmd[cmd.index("hermes"):], got["env"]

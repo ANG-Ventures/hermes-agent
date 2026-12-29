@@ -227,15 +227,28 @@ PERSON_EDITS_KEY = "person_edits"
 
 
 def person_edits(entry: Any) -> bool:
-    """t_5ec46d74: what a person does in Linear is merged by field, their priority wins, a held card says so on its issue,
-    and edited or deleted comments are followed or put back (``kanban_linear_person``). Off: as before the key. Not on a
-    board with masked texts or the split index (t_9ff7880c): what a person changes beside a mark, or while our split
-    receipt is open, cannot always be told apart from our own text."""
+    """t_5ec46d74: what a person does in Linear is merged by field, their priority wins, and a held card says so on its
+    issue (``kanban_linear_person``). Off: as before the key. Not on a board with masked texts or any enrollment profile
+    (t_9ff7880c, t_f5ea1a40): what a person changes beside a mark, or while a split receipt of ours is open, cannot always
+    be told apart from our own text, and every profile can leave such a receipt."""
     on = _switch(entry, PERSON_EDITS_KEY)
-    for key, value in ((MASKED_TEXTS_KEY, True), (ENROLLMENT_PROFILE_KEY, SPLIT_ENROLLMENT)):
-        if on and entry.get(key) == value:
-            raise ValueError(f"{PERSON_EDITS_KEY}_not_with:{key}: a board with {key}: {str(value).lower()} cannot have "
+    for key in (MASKED_TEXTS_KEY, ENROLLMENT_PROFILE_KEY):
+        if on and entry.get(key):
+            raise ValueError(f"{PERSON_EDITS_KEY}_not_with:{key}: a board with {key}: {str(entry[key]).lower()} cannot have "
                              f"{PERSON_EDITS_KEY}; remove {PERSON_EDITS_KEY} from its entry")
+    return on
+
+
+PERSON_COMMENTS_KEY = "person_comments"
+
+
+def person_comments(entry: Any) -> bool:
+    """t_f5ea1a40: a comment that a person edited or deleted in Linear is noted on the card, and one of ours that they
+    edited gets its text back. Only beside ``person_edits``: ``kanban_linear_person.decide`` and ``still_due`` ask for that
+    key, so alone this one would follow nothing and say nothing."""
+    on = _switch(entry, PERSON_COMMENTS_KEY)
+    if on and not _switch(entry, PERSON_EDITS_KEY):
+        raise ValueError(f"{PERSON_COMMENTS_KEY} requires {PERSON_EDITS_KEY}: true")
     return on
 
 
@@ -309,7 +322,7 @@ def compact_enrollment(entry: Any) -> bool:
 def check_switches(entry: Any) -> None:
     """ValueError for a malformed switch of a board's entry, before ``linear-sync`` opens the board."""
     for check in (large_enrollment, recovery_checkpoint, withheld_texts, checkpoint_as_of, reenrol_continues,
-                  drift_check, masked_texts, comment_parts, person_edits):
+                  drift_check, masked_texts, comment_parts, person_edits, person_comments):
         check(entry)
 
 
@@ -427,7 +440,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
         continues = reenrol_continues(entry)
         drift = drift_check(entry)
         masked = masked_texts(entry)
-        merges = person_edits(entry)
+        merges, follows = person_edits(entry), person_comments(entry)
         parts = comment_parts(entry)
     except ValueError:
         if strict:
@@ -459,6 +472,7 @@ def _linear_entry(section: dict, board: str, *, strict: bool = False) -> Optiona
             | ({MASKED_TEXTS_KEY: True} if masked else {})
             | {k: entry[k] for k in HISTORY_KEYS if k in entry}
             | ({PERSON_EDITS_KEY: True} if merges else {})
+            | ({PERSON_COMMENTS_KEY: True} if follows else {})
             | ({ENROLLMENT_PROFILE_KEY: entry[ENROLLMENT_PROFILE_KEY]} if large else {})
             | ({INTAKE_KEY: creators} if creators is not None else {})
             | ({PERSON_MOVES_KEY: movers} if movers is not None else {})

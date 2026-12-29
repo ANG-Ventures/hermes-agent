@@ -319,6 +319,8 @@ def _claim_launch_home():
 
 
 def main():
+    from agent.execution import enter_process_from_env
+    enter_process_from_env()  # ``python -m tui_gateway.entry`` bypasses hermes_cli.main, which does the same
     home = _claim_launch_home()
     if home is None:
         _log_exit(f"refused: {server._launch_home()} is owned by a running gateway; attach to it instead")

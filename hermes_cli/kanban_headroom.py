@@ -128,10 +128,8 @@ V2_FIELDS = ("d_threads", "runnable_ewma", "procs_running", "psi_cpu_some60")
 # ``psi_mem_some60`` is the exception: absent = no slow memory line, avg10 alone decides (t_ea06b721).
 UTIL_FIELDS = ("cpu_busy", "psi_mem_some60", "psi_io_some10", "gpu_free_mib",   # gpu_free_mib: a GPU card is measured, not unmeasured (85f2492e610e)
                "procs", "maxproc")   # the process-table guard admit_class applies (Prism ce581503f8d8)
-# t_3ba7e819 swap telemetry (placement.SWAP_FIELDS; Prism e684d360c59e): dropped here, a ``mem_swap_return`` host
-# read ``unmeasured:swap_return_gb (absent)`` on every probe. Carried RAW, as placement's pressure-row path does: a
-# malformed value must stay malformed for admission.swap_return_check, since None there means absent (optional for
-# swap_used_gb) and a bad probe would pass (Prism 42b0aa7a6797).
+# t_3ba7e819 swap telemetry (placement.SWAP_FIELDS), carried RAW as placement's pressure-row path does: a malformed
+# value stays malformed, since None means absent. No verdict charges them (hermes-home t_6ae6345d).
 SWAP_FIELDS = placement.SWAP_FIELDS
 
 

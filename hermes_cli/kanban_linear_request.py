@@ -107,7 +107,7 @@ class Requests:
         self._check_quota(0.0)
         if self.verify_creator:   # t_b4f6da79: the issue node's creator (``... creator { id } state {``) only
             doc = doc.replace(lt._ISSUE_CREATOR, lt._ISSUE_CREATOR_VERIFIED)
-        if self.person_edits:
+        if self.person_comments:
             doc, variables = self._own_comments_too(doc, variables)
         variables = self._wire_variables(variables)
         for _ in range(3):

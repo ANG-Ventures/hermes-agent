@@ -115,6 +115,46 @@ def test_a_line_that_begins_with_the_tag_attaches_the_exact_file_and_keeps_the_c
     assert send.await_args.args[3].split() == ["Your", "report", "Bye"]
 
 
+@pytest.mark.parametrize("files", [
+    ["team's notes", "team"], ["report.pdf draft"], ["report.pdf draft", "report.pdf"]])
+@pytest.mark.parametrize("tag", ["MEDIA:", "MEDIA: ", "MEDIA:{folder}/", "MEDIA: {folder}/"])
+@pytest.mark.parametrize("caption", ["", " for you"])
+def test_a_line_tag_attaches_the_exact_name_not_a_shorter_namesake(folder, monkeypatch, files, tag, caption):
+    for name in files:
+        (folder / name).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", tag.format(folder=folder) + files[0] + caption, require_media=True)
+    assert result["success"] is True
+    assert [sent for sent, _ in send.await_args.kwargs["media_files"]] == [str((folder / files[0]).resolve())]
+    assert send.await_args.args[3].strip() == caption.strip()
+
+
+@pytest.mark.parametrize("start", ["", "Reports "])
+@pytest.mark.parametrize("gap", [" ", " {folder}/"])
+@pytest.mark.parametrize("files, tags, sent", [
+    (["quarterly"], "MEDIA:quarterly report.pdfMEDIA:second.pdf", None),
+    (["quarterly", "second.pdf"], "MEDIA:quarterly report.pdfMEDIA:second.pdf", None),
+    (["quarterly report.pdf"], "MEDIA:quarterly report.pdfMEDIA:second.pdf", None),
+    (["run.log"], "MEDIA:run.logMEDIA:second.pdf", None),
+    (["quarterly", "quarterly report.pdf", "second.pdf"], "MEDIA:quarterly report.pdfMEDIA:second.pdf",
+     ["quarterly report.pdf", "second.pdf"]),
+    (["quarterly", "second.pdf"], "MEDIA:quarterly report.logMEDIA:second.pdf", None),
+    (["quarterly", "quarterly report.log", "second.pdf"], "MEDIA:quarterly report.logMEDIA:second.pdf",
+     ["quarterly report.log", "second.pdf"]),
+])
+def test_glued_tags_attach_every_file_or_nothing(folder, monkeypatch, start, gap, files, tags, sent):
+    for name in files:
+        (folder / name).write_bytes(b"x")
+    monkeypatch.chdir(folder)
+    result, send = _tool_send("telegram:123", start + tags.replace(":", ":" + gap.format(folder=folder), 1), require_media=True)
+    if sent is None:
+        send.assert_not_awaited()
+        assert "Nothing was sent" in result["error"]
+    else:
+        assert [path for path, _ in send.await_args.kwargs["media_files"]] == [str((folder / name).resolve()) for name in sent]
+        assert send.await_args.args[3].strip() == start.strip()
+
+
 def _tool_send(target, message, *, send_result=None, **args):
     platform = Platform(target.split(":", 1)[0])
     pconfig = SimpleNamespace(enabled=True, token="tok", extra={})

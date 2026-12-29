@@ -1038,17 +1038,17 @@ def _confirm_startup_expensive_model_override(args) -> None:
     if not model:
         return
     provider = (explicit_provider or model_cfg.get("provider") or "").strip()
-    from hermes_cli.model_switch import resolve_startup_model_route
+    from hermes_cli.model_switch import AliasKeyBlank, resolve_startup_model_route
     # session_local_route.resolve_launch_route treats explicit endpoints as literal.
-    literal = getattr(args, "output_format", None) == "stream-json" and any(
-        getattr(args, key, None) is not None for key in ("base_url", "api_key"))
-    route = None if literal else resolve_startup_model_route(
-        model, explicit_provider=explicit_provider, current_provider=provider,
-        user_providers=config.get("providers"), custom_providers=config.get("custom_providers"),
-        alias_config=config,
-    )
-    # Never pair an alias endpoint with credentials from the default route.
-    if route:
+    own = {f"explicit_{key}": getattr(args, key, None) for key in ("base_url", "api_key")}
+    literal = getattr(args, "output_format", None) == "stream-json" and any(v is not None for v in own.values())
+    try:
+        route = None if literal else resolve_startup_model_route(
+            model, explicit_provider=explicit_provider, current_provider=provider, user_providers=config.get("providers"),
+            custom_providers=config.get("custom_providers"), alias_config=config, **own)
+    except AliasKeyBlank:
+        return  # the start refuses it
+    if route:  # never pair an alias endpoint with credentials from the default route
         model, provider = route.model, route.provider or provider
         base_url, api_key = route.base_url, route.api_key
     elif literal:
