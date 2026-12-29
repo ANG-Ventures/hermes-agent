@@ -6,6 +6,7 @@ in its secret scope / home override. Every knob cron reads from ``.env`` and eve
 builds must resolve exactly as it would under a standalone ``hermes -p <name> gateway run``.
 """
 
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -148,3 +149,27 @@ def test_child_env_keeps_launch_managed_dir(two_homes, monkeypatch):
     finally:
         reset_secret_scope(token)
     assert env.get("HERMES_MANAGED_DIR") == "/launch/admin-dir"
+
+
+def test_a_store_section_on_the_tick_thread_builds_the_profiles_secrets_once(two_homes, monkeypatch):
+    """Every store setting is alpha's own, and each one read under the jobs lock built alpha's whole secret scope:
+    10 for one advance, while 29 threads waited (t_2df41ecd). A later section reads afresh."""
+    from cron import jobs
+    from hermes_cli import secret_snapshot
+
+    _root, alpha = two_homes
+    ids = [jobs.create_job(prompt="p", schedule="every 5m", name=f"j{n}")["id"] for n in range(3)]
+    builds, build, held = [], secret_snapshot.build_profile_secret_snapshot, []
+    monkeypatch.setattr(secret_snapshot, "build_profile_secret_snapshot",
+                        lambda *a, **k: builds.append(jobs._jobs_lock_state.depth) or build(*a, **k))
+    monkeypatch.setattr(jobs, "_hermes_now", lambda now=jobs._hermes_now() + timedelta(hours=1): now)
+
+    assert jobs.advance_next_runs(ids) == 3
+    assert sum(map(bool, builds)) == 1, "one build while the lock is held"
+
+    with jobs._jobs_lock():
+        held.append(jobs.cron_env_setting("HERMES_CRON_TIMEOUT"))
+    (alpha / ".env").write_text("HERMES_CRON_TIMEOUT=333\n")
+    with jobs._jobs_lock():
+        held.append(jobs.cron_env_setting("HERMES_CRON_TIMEOUT"))
+    assert held == ["222", "333"]

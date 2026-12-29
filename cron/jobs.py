@@ -38,6 +38,7 @@ from agent.deadline import poll_until
 from agent.lane_facts import lane_of
 from hermes_constants import get_hermes_home
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
+from agent.secret_scope import override_scope_read
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
@@ -423,7 +424,8 @@ def _jobs_lock():
     otherwise a `cron pause` could be clobbered and keep firing). Nested calls in one thread
     reuse the held lock. Without a flock backend, or on flock timeout (logged loudly), it
     degrades to in-process-only locking: a briefly torn cross-process write beats a dead
-    scheduler."""
+    scheduler. The tick runs with no secret scope bound, so a store setting read in the section
+    builds the profile's: once for all of them, not once each (10 in one advance, t_2df41ecd)."""
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
         _jobs_lock_state.depth = depth + 1
@@ -434,7 +436,7 @@ def _jobs_lock():
         return
 
     _lock_wait_started = time.monotonic()
-    with _jobs_file_lock:
+    with override_scope_read(), _jobs_file_lock:
         _jobs_lock_state.depth = 1
         # jobs.json stamp as of this section's load_jobs(): lets _save_jobs_unlocked skip the
         # shrink-merge parse when the file provably hasn't changed. Reset on entry/exit so stale
@@ -493,7 +495,8 @@ def _jobs_lock():
             _jobs_lock_state.degraded = False
             _jobs_lock_state.no_backend = False
     # Outside the lock: the coalesced jobs.json mirror (t_94e91559) takes its own section.
-    _mirror_after_section()
+    with override_scope_read():
+        _mirror_after_section()
 
 
 @contextlib.contextmanager
