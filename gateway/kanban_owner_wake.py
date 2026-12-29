@@ -52,7 +52,6 @@ history nor drops held events. A first run with no state starts
 """
 from __future__ import annotations
 
-import copy
 import dataclasses
 import json
 import logging
@@ -68,7 +67,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
-from gateway.kanban_home_link import home_link
+from gateway.kanban_owner_wake_away import _lost_its_file, _RowByRow, _scan_boards, home_scan  # noqa: F401
 
 logger = logging.getLogger(__name__)
 _WINDOWS = os.name == "nt"
@@ -775,13 +774,19 @@ class WakeState:
         self.cursors: dict[str, int] = {}
         self.pending: dict[str, dict] = {}   # "board|task" -> card dict
         self.last_wake: dict[str, float] = {}
-        self.row_failures: dict[str, int] = {}  # "board|event" -> failed classifications
+        # "board|event" -> failed reads. One behind its board's cursor (the scan on the board's home goes past a row
+        # it cannot read) is still owed: saved with the cursor, read again by every scan, here or there.
+        self.row_failures: dict[str, int] = {}
         self.red_seen: dict[str, float] = {}  # S5: red_key -> when it last woke an owner
         self.comment_wake: dict[str, float] = {}  # t_b087ccd7: card key -> comment time of its last comment wake
         # t_b087ccd7 (Prism eff0ec0a3b73): board -> last event id at the first tick that scanned comments. Comments
         # at or below it are history (588 in 7 d, 177 never answered) and never wake; the lifecycle cursor is untouched.
         self.comment_floor: dict[str, int] = {}
         self.moves_woken: dict[str, float] = {}  # t_acf9069c: "board|event" of a delivered home_moved wake -> when
+        self.unread: dict[str, float] = {}  # board seen and not read yet -> since when; its first cursor looks back from there
+        # Where a scan on the board's home ran out of time: board -> the owed row it read last, "|card" -> the held
+        # card it read last. The next scan starts after it, so no owed row or held card waits behind the same one.
+        self.resume: dict[str, Any] = {}
         self._persisted: Optional[str] = None
         if snapshot is None:
             self._load()
@@ -804,15 +809,29 @@ class WakeState:
             self.comment_wake = {str(k): float(v) for k, v in (raw.get("comment_wake") or {}).items()}
             self.comment_floor = {str(k): int(v) for k, v in (raw.get("comment_floor") or {}).items()}
             self.moves_woken = {str(k): float(v) for k, v in (raw.get("moves_woken") or {}).items()}
+            self.row_failures = {str(k): int(v) for k, v in (raw.get("owed") or {}).items()}
+            self.unread = {str(k): float(v) for k, v in (raw.get("unread") or {}).items()}
+            self.resume = dict(raw.get("resume") or {})
+            self.cursors.update({str(k): int(v) for k, v in (raw.get("reached") or {}).items()})
             self._persisted = self._serialize()
 
     def _serialize(self) -> str:
         # Compare immutable snapshots: pending items can be edited in place.
-        return json.dumps({"cursors": self.cursors, "pending": self.pending,
-                           "last_wake": self.last_wake, "red_seen": self.red_seen,
-                           "comment_wake": self.comment_wake, "comment_floor": self.comment_floor,
-                           "moves_woken": self.moves_woken},
-                          sort_keys=True)
+        # ``cursors`` is what a gateway from before the keys below reads: it never names a place past a row that is
+        # still owed. Such a gateway (a rollback) reads again from the oldest owed row: a wake twice, never a wake
+        # lost. ``reached`` is how far the scan really got.
+        first = {slug: ids[0] - 1 for slug in self.cursors if (ids := owed_ids(self, slug))}
+        doc = {"cursors": {**self.cursors, **first}, "pending": self.pending,
+               "last_wake": self.last_wake, "red_seen": self.red_seen,
+               "comment_wake": self.comment_wake, "comment_floor": self.comment_floor,
+               "moves_woken": self.moves_woken}
+        # Written only when there is any (a board that was on another computer): without, the file is the one a
+        # gateway from before these keys writes and reads.
+        owed = {f"{slug}|{i}": self.row_failures[f"{slug}|{i}"] for slug in self.cursors for i in owed_ids(self, slug)}
+        new = {"owed": owed, "reached": {slug: self.cursors[slug] for slug in first}, "unread": self.unread,
+               "resume": self.resume}
+        doc.update({name: part for name, part in new.items() if part})
+        return json.dumps(doc, sort_keys=True)
 
     def write_owner_wake_state(self, now: float) -> None:
         """Checkpoint changed state. Blocking: call via ``asyncio.to_thread``."""
@@ -973,6 +992,12 @@ def owner_profile_of(runner: Any, entry: Any) -> str:
 # --- scan (worker thread) ---------------------------------------------------
 
 
+def owed_ids(state: Any, slug: str) -> list:
+    """The ids of the board's rows that failed before and are behind its cursor: still owed."""
+    ids = (int(key[len(slug) + 1:]) for key in state.row_failures if key.startswith(f"{slug}|"))
+    return sorted(i for i in ids if i <= state.cursors.get(slug, -1))
+
+
 def _initial_cursor(conn: sqlite3.Connection, now: float) -> int:
     row = conn.execute(
         "SELECT MIN(id) FROM task_events WHERE created_at >= ?",
@@ -985,19 +1010,27 @@ def _initial_cursor(conn: sqlite3.Connection, now: float) -> int:
 
 
 def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
-         boards: Optional[Iterable[dict]] = None, *, assess: bool = True) -> int:
-    """Read new events on every board into ``state.pending``. Returns events queued. ``assess``: a block only a
-    boomerang-wake child would assess is queued for one (off for a gateway that starts none, ``home_scan``)."""
+         boards: Optional[Iterable[dict]] = None, *, each: Optional[_RowByRow] = None) -> int:
+    """Read new events on every board into ``state.pending``. Returns events queued. A board's new rows are read
+    and the rows still owed behind its cursor (:func:`owed_ids`) in turn, one of each, so that neither kind holds
+    up the other (``_RowByRow.in_turn``). ``each``: read row by row and say what was left out (:class:`_RowByRow`, ``home_scan``); a block
+    only a boomerang-wake child would assess is then not queued for one (the asking gateway starts none)."""
+    from gateway.kanban_watchers_notifier import BoardsLeftOut
     from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db_notify as kbn
     from hermes_cli import kanban_delegations_board as _kdb
 
     if boards is None:
         boards = kb.sweep_boards()
+    if each is not None:
+        boards = list(boards)
+        each.boards_left = len(boards)
     queued = 0
     seen: set[str] = set()
     memo: dict = {}
     for meta in boards:
         slug = str(meta.get("slug") or kb.DEFAULT_BOARD)
+        stop = each.share() if each is not None else None
         if _kdb.is_delegations_board(slug):
             continue  # a background unit reports through its own outbox; its card never wakes the session
         try:
@@ -1005,42 +1038,60 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
             resolved = str(path.resolve())
         except Exception:
             continue
-        if resolved in seen or not path.exists():
+        if resolved in seen:
             continue
         seen.add(resolved)
         try:
+            if _lost_its_file(kb, state, slug, path, each):
+                continue
             conn = kb.connect_readonly(db_path=path)
         except Exception as exc:
             logger.debug("kanban owner-wake: cannot open board %s: %s", slug, exc)
+            if each is not None:
+                each.left.note(slug, exc)
+                state.unread.setdefault(slug, now)
             continue
         conn.row_factory = sqlite3.Row
         try:
+            # A board seen and not read (``state.unread``, set by a scan on its home) looks back from when it was seen.
+            since = state.unread.get(slug, now)
             if slug not in state.cursors:
-                state.cursors[slug] = _initial_cursor(conn, now)
+                state.cursors[slug] = _initial_cursor(conn, since)
             cursor = state.cursors[slug]
             if slug not in state.comment_floor:
-                state.comment_floor[slug] = kb.max_event_id(conn)
+                state.comment_floor[slug] = kb.max_event_id(conn) if since == now else cursor
             comment_floor = state.comment_floor[slug]
+            state.unread.pop(slug, None)
+            late = each or _RowByRow(BoardsLeftOut(), None)     # reads the rows still owed
+            owed = late.owed_next(state, slug)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(task_events)")}
             actor = "e.actor_session_id" if "actor_session_id" in cols else "NULL"
             actor_profile = "e.actor_profile" if "actor_profile" in cols else "NULL"
             marks = ",".join("?" for _ in SCAN_KINDS)
-            rows = conn.execute(
-                f"SELECT e.id, e.task_id, e.kind, e.payload, e.run_id, e.created_at, "
-                f"{actor} AS actor_sid, {actor_profile} AS actor_profile, "
-                f"t.session_id AS home_sid, t.title, t.body, t.boomerang_wake, "
-                f"t.result, t.assignee FROM task_events e JOIN tasks t ON t.id = e.task_id "
-                f"WHERE e.id > ? AND e.kind IN ({marks}) ORDER BY e.id LIMIT ?",
-                (cursor, *SCAN_KINDS, SCAN_LIMIT),
-            ).fetchall()
-            for r in rows:
+            select = (f"SELECT e.id, e.task_id, e.kind, e.payload, e.run_id, e.created_at, "
+                      f"{actor} AS actor_sid, {actor_profile} AS actor_profile, "
+                      f"t.session_id AS home_sid, t.title, t.body, t.boomerang_wake, t.result, t.assignee ")
+            events = "FROM task_events e JOIN tasks t ON t.id = e.task_id "
+            new = f"WHERE e.id > ? AND e.kind IN ({marks}) ORDER BY e.id LIMIT ?"
+            params = (cursor, *SCAN_KINDS, SCAN_LIMIT)
+            one = select + events + "WHERE e.id = ?"
+            fresh = (conn.execute(select + events + new, params).fetchall() if each is None
+                     else each.rows(state, slug, stop, kbn.rows_one_by_one(
+                         conn, one, ids_sql="SELECT e.id " + events + new, params=params)))
+            again = late.rows(state, slug, stop, kbn.rows_one_by_one(conn, one, ids=owed), owed=True) if owed else ()
+            for r in late.in_turn(state, slug, fresh, again) if owed else fresh:
                 # The cursor moves past a row only once it is classified and
                 # queued; a failure leaves it for the next tick (Prism P1).
                 fkey = f"{slug}|{r['id']}"
+                passed = each is not None or int(r["id"]) <= cursor     # a row the cursor goes past, or went past
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
-                            else _classify_row(kb, conn, r, pr_health, memo, assess))
+                            else _classify_row(kb, conn, r, pr_health, memo, each is None))
+                    queued += _queue_row(state, slug, r, item, now)
                 except Exception as exc:
+                    if passed:  # that row only: named, passed, and read again
+                        late.failed(state, slug, int(r["id"]), exc)
+                        continue
                     n = state.row_failures.get(fkey, 0) + 1
                     state.row_failures[fkey] = n
                     if n < ROW_RETRY_LIMIT:
@@ -1049,86 +1100,44 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                         break
                     logger.warning("kanban owner-wake: event %s on %s failed %d times (%s); "
                                    "skipping it", r["id"], slug, n, exc)
-                    item = None
                 state.row_failures.pop(fkey, None)
-                if item is not None and item.get("trigger") == TRIGGER_HOME_MOVED and (
-                        f"{slug}|{item['event_id']}" in state.moves_woken
-                        or any(i.get("event_id") == item["event_id"]
-                               for i in (state.pending.get(f"{slug}|{r['task_id']}") or {}).get("items") or [])):
-                    item = None   # a replayed move: one wake per home_moved event
-                if item is not None:
-                    item["queued_at"] = now
-                    rkey = routed_recipient(item)
-                    key = f"{slug}|{r['task_id']}" + (f"|to:{rkey}" if rkey else "")
-                    card = state.pending.setdefault(key, {
-                        "board": slug, "task_id": r["task_id"], "home_sid": rkey or r["home_sid"] or "",
-                        "title": r["title"] or "", "items": [],
-                    })
-                    if rkey:
-                        card["recipient"] = rkey  # t_3151f3fd: woken in place of the home, never re-homed
-                    else:
-                        card["home_sid"] = r["home_sid"] or card.get("home_sid") or ""
-                    card["items"].append(item)
-                    queued += 1
                 state.cursors[slug] = max(state.cursors[slug], int(r["id"]))
             # A busy board drains over several ticks, LIMIT rows at a time.
-        except Exception as exc:
+        except Exception as exc:  # health: allow BLE001 -- a board whose scan fails costs that board only
             logger.warning("kanban owner-wake: scan of board %s failed: %s", slug, exc)
+            if each is not None:
+                each.left.note(slug, exc)
+                if slug not in state.cursors or slug not in state.comment_floor:    # both first marks, or neither
+                    state.unread.setdefault(slug, now)
         finally:
             conn.close()
     return queued
 
 
-_SCAN_STATE = ("cursors", "comment_floor", "row_failures", "moves_woken", "pending")
-
-
-def home_scan(state: dict, now: float) -> dict:
-    """On the board's home: :func:`scan` for a gateway on another computer. ``state`` is that gateway's
-    ``WakeState`` as far as the scan reads and writes it; the answer is the same after the scan, and ``cards``: what
-    :func:`read_card` says now for each card held in it (a card that is gone: None; one that cannot be read: no
-    entry). The copy of the board on the gateway's computer knows nothing made since the move, so nothing of a card
-    is read there. A block that only a boomerang-wake child would assess is not queued: with the board away no such
-    child is started, as with its stop file.
-
-    ``left_out``: ``{board: why}`` (``kanban_watchers_notifier.BoardsLeftOut``). A board that queued a value that
-    cannot be sent keeps the state it came with, so the next scan reads it again; one whose card cannot be read now
-    is named too. The other boards' part of the answer is still sent."""
-    from types import SimpleNamespace
-    from typing import cast
-
-    from gateway.kanban_watchers_notifier import BoardsLeftOut
-    from hermes_cli import kanban_db as kb
-
-    came = {name: dict(state.get(name) or {}) for name in _SCAN_STATE}
-    held = SimpleNamespace(**copy.deepcopy(came))
-    scan(cast(WakeState, held), now, default_pr_health(), assess=False)      # scan touches _SCAN_STATE only
-    boards = BoardsLeftOut()
-    for card in list(held.pending.values()):
-        if card["board"] not in boards.left_out:
-            with boards.only(card["board"]):
-                json.dumps(card)
-            if card["board"] in boards.left_out:
-                _as_it_came(held, came, card["board"])
-    cards: dict = {}
-    for key, card in held.pending.items():
-        with boards.only(card["board"]):    # the gateway holds this card's events and asks again
-            now_card = read_card(kb, card["board"], card["task_id"])
-            json.dumps(now_card)
-            cards[key] = now_card
-    return {**{name: getattr(held, name) for name in _SCAN_STATE}, "cards": cards, "left_out": boards.left_out}
-
-
-def _as_it_came(held: Any, came: dict, board: str) -> None:
-    """Put ``board``'s part of the scan state back to what the asking gateway sent."""
-    for name in ("cursors", "comment_floor"):
-        getattr(held, name).pop(board, None)
-        if board in came[name]:
-            getattr(held, name)[board] = came[name][board]
-    for name in ("row_failures", "pending"):        # keyed "<board>|..."
-        part = getattr(held, name)
-        for key in [k for k in part if k.startswith(f"{board}|")]:
-            del part[key]
-        part.update({k: v for k, v in came[name].items() if k.startswith(f"{board}|")})
+def _queue_row(state: WakeState, slug: str, r: Any, item: Optional[dict], now: float) -> int:
+    """Hold one classified event for its card's owner. Returns events queued (0 or 1). Raises, with nothing held,
+    when what it would hold cannot be written as JSON: one BLOB in there and no state is saved."""
+    if item is not None and item.get("trigger") == TRIGGER_HOME_MOVED and (
+            f"{slug}|{item['event_id']}" in state.moves_woken
+            or any(i.get("event_id") == item["event_id"]
+                   for i in (state.pending.get(f"{slug}|{r['task_id']}") or {}).get("items") or [])):
+        item = None   # a replayed move: one wake per home_moved event
+    if item is None:
+        return 0
+    item["queued_at"] = now
+    rkey = routed_recipient(item)
+    key = f"{slug}|{r['task_id']}" + (f"|to:{rkey}" if rkey else "")
+    card = state.pending.get(key) or {
+        "board": slug, "task_id": r["task_id"], "home_sid": "", "title": r["title"] or "", "items": [],
+    }
+    home_sid = rkey or r["home_sid"] or card.get("home_sid") or ""
+    json.dumps([item, card["task_id"], home_sid, card["title"]])
+    card["home_sid"] = home_sid
+    if rkey:
+        card["recipient"] = rkey  # t_3151f3fd: woken in place of the home, never re-homed
+    card["items"].append(item)
+    state.pending[key] = card
+    return 1
 
 
 class _Board:
@@ -1153,37 +1162,13 @@ class _Board:
         from gateway import kanban_boomerang_wake as _ah
         return self.cards is None and _ah.enabled()
 
-
-def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], default_health: bool,
-                 runner: Any) -> Optional[_Board]:
-    """:func:`scan` where the board is: here, or on its home (:func:`home_scan`). None when the board cannot be
-    read this tick (its home did not answer, the board is moving, or the pointer file is not one): then nothing is
-    queued or delivered, and nothing held is dropped. The gateway's ``kanban_home_link.HomeLink`` is told what the
-    home did not scan: it logs and pages a scan that stays out, as it does for a silent home."""
-    from gateway.kanban_watchers_notifier import _ask_home
-    from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, away
-
-    try:
-        pointer = away()
-    except (OSError, ValueError):   # the dispatcher says so and pages (kanban_pointer_fault)
-        return None
-    if pointer is None:
-        scan(state, now, default_pr_health() if pr_health is None and default_health else pr_health)
-        return _Board()
-    if pointer.state == MOVING:     # nobody is asked during a move, and that is no silence
-        return None
-    try:    # not sent to a home that let this tick's notifier run into its time limit: one wait a tick, not one each
-        got = _ask_home("notify-owner-scan", pointer, state={name: getattr(state, name) for name in _SCAN_STATE}, now=now)
-    except KanbanBoardAway as exc:
-        logger.debug("kanban owner-wake: the board's home did not answer the scan: %s", exc)
-        home_link(runner).scanned(pointer, {"": str(exc)})
-        return None
-    home_link(runner).scanned(pointer, got.get("left_out") or {})
-    state.cursors = {str(k): int(v) for k, v in got["cursors"].items()}
-    state.comment_floor = {str(k): int(v) for k, v in got["comment_floor"].items()}
-    state.row_failures = {str(k): int(v) for k, v in got["row_failures"].items()}
-    state.pending = dict(got["pending"])
-    return _Board(got["cards"])
+    @staticmethod
+    def keeps(item: dict, now: float) -> bool:
+        """Whether a held event is still owed. It ages out, unless it was held while the board was on another
+        computer (``held_away``, saved with it): then it is kept until it is delivered or its card is gone, also
+        after the board is back. The time it was held is the time the home was silent or the board was moving, not
+        its owner's."""
+        return bool(item.get("held_away")) or now - float(item.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS
 
 
 def routed_recipient(item: dict) -> str:
@@ -1203,7 +1188,7 @@ def routed_recipient(item: dict) -> str:
 
 
 def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
-                  memo: dict, assess: bool = True) -> Optional[dict]:
+                  memo: dict, assess: bool) -> Optional[dict]:
     if wake_off(r["body"]):
         return None
     try:
@@ -1714,8 +1699,7 @@ def _loading_here(chat, hosted):
 def _expire_held(state, key, now):
     card = state.pending[key]
     # Expire legacy items by their own age, never a fresh event with an old card.
-    fresh = [i for i in card.get("items") or []
-             if now - float(i.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS]
+    fresh = [i for i in card.get("items") or [] if _Board.keeps(i, now)]
     if len(fresh) != len(card.get("items") or []):
         logger.warning("kanban owner-wake: dropping %d event(s) of %s held > %ds",
                        len(card["items"]) - len(fresh), key, PENDING_MAX_AGE_SECONDS)
@@ -1794,6 +1778,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     else:
         board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
     if board is None:
+        await asyncio.to_thread(state.write_owner_wake_state, now)  # what the tick marked as held (board away)
         return 0
     # Checkpoint queued inputs before dispatch when storage is available, but
     # don't withhold an owner wake if the checkpoint fails.

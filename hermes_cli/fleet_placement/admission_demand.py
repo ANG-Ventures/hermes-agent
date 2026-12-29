@@ -69,9 +69,6 @@ PRIORITY_MODES = ("spawn-only", "fcfs", "classes")
 WORKER_ORDER_OFF_REL = Path("state") / "worker-loop-resources.off"
 DEMAND_REL = Path("var") / "placement" / "demand"
 DEFAULT_MAX_AGE_S = 120.0
-# Senders that do not say `ordered` yet: fleet-ops-scripts ci-runners/prism-docker-vm/vm_door.py, and a main-train tick
-# that started on the code before D6-16. Read only by unit_ordered; goes when vm_door.py says it.
-_ORDERED_UNSAID = ("main-train-", "dockervm-")
 _SAID: set = set()
 
 
@@ -182,9 +179,13 @@ def priority_from_doc(doc: Mapping) -> admission.Priority:
 def load_priority(path=None, root=None) -> admission.Priority:
     p = Path(path) if path is not None else _root(root) / PRIORITY_REL
     priority = priority_from_doc(_read_policy(p))
-    if priority.worker_order != "fcfs" and (_root(root) / WORKER_ORDER_OFF_REL).exists():
-        return dataclasses.replace(priority, worker_order="fcfs")
-    return priority
+    if priority.worker_order == "fcfs":
+        return priority
+    try:
+        off = (_root(root) / WORKER_ORDER_OFF_REL).exists()
+    except RuntimeError:   # roots.RootRequired: the installed package asked by ``path`` alone, as the CI hosts' VM lanes
+        off = True         # do (env -i). The off switch cannot be read, so the rule before it (t_96f5b27f)
+    return dataclasses.replace(priority, worker_order="fcfs") if off else priority
 
 
 def priority_document(*, root=None) -> dict:
@@ -938,8 +939,7 @@ def unit_ordered(unit: Mapping) -> bool:
     """Whether a door unit is NOT interchangeable with its workload's other units (t_2a7a47d6: a main-train step run;
     t_ff7c47a5: a build VM, which needs far more room than a runner): /demand/authorize starts no LATER equal-urgency
     unit of the workload while one waits (bounded by door_hold_max_s). The sender says so with ``ordered``."""
-    said = unit.get("ordered")
-    return said if isinstance(said, bool) else str(unit.get("id", "")).startswith(_ORDERED_UNSAID)
+    return unit.get("ordered") is True
 
 
 class DoorConflict(Exception):

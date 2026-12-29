@@ -99,12 +99,47 @@ def mark_merged(target: Any, *others: Any) -> None:
             who = {getattr(e, "user_id", None) or getattr(getattr(e, "source", None), "user_id", None) for e in (target, *others)}
             typed = len(who) == 1 and None not in who and all(p and not any(s[1] for s in p) for p in parts)
             target._said = tuple(s for p in parts for s in p or ()) if typed else ()
+        target._senders = tuple(dict.fromkeys(s for e in (target, *others) for s in _senders(e)))
     except Exception:
         pass
     meta = getattr(target, "metadata", None)
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if isinstance(rec, dict):
         target.metadata = {**meta, KEY: {**rec, "merged": True}}
+
+
+def _senders(event: Any) -> tuple:
+    """``(id, name)`` of everyone whose words *event* holds: its own sender, or those of the batch it became. The
+    sender rides on the event, else its source (a shared observed-group source has no user)."""
+    if batch := getattr(event, "_senders", None):
+        return tuple(map(tuple, batch))   # lists when the event was replayed after a restart
+    source = getattr(event, "source", None)
+    who = event if getattr(event, "user_id", None) is not None else source
+    sender_id, name = getattr(who, "user_id", None) or None, getattr(who, "user_name", None) or None
+    if name is None and sender_id is not None and sender_id == getattr(source, "user_id", None):
+        name = getattr(source, "user_name", None) or None
+    return ((sender_id, name),)
+
+
+def turn_author(api: Any, source: Any) -> tuple:
+    """``(author, authored)`` of the turn this context runs, for memory attribution only. ``authored``: the text is
+    somebody's although the turn is ``internal`` (that flag is dispatch trust: an API request and a bot's delivery
+    carry it too), so it is no notice of the gateway's. A batch of several senders is nobody's alone: it has every
+    name (``names``) and no id."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    from gateway.session_ingress import admission_author
+    if api is not None:
+        return api.get("turn_author"), bool(api.get("requested"))
+    event = _SESSION_TURN_EVENT.get()
+    if stamped := admission_author.get():
+        return stamped, bool((getattr(event, "metadata", None) or {}).get("turn_author"))
+    senders = _senders(event) if event is not None else ((source.user_id or None, source.user_name or None),)
+    is_bot = bool(getattr(source, "is_bot", False))
+    if len(senders) > 1:
+        names = [n or i or "an unknown sender" for i, n in senders]
+        return {"id": None, "name": " and ".join(names), "names": names, "is_bot": is_bot}, False
+    sender_id, name = senders[0]
+    return {"id": sender_id, "name": name, "is_bot": is_bot}, False
 
 
 def attach_transcript(event: Any, audio_paths: Any, clips: Any) -> None:

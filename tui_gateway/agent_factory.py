@@ -59,25 +59,39 @@ def _config_model_target() -> tuple[str, str]:
 
 def _resolve_startup_runtime() -> tuple[str, str | None]:
     model = _resolve_model()
-    if explicit_provider := os.environ.get("HERMES_TUI_PROVIDER", "").strip():
-        return model, explicit_provider
+    full_cfg = _load_cfg()
+    explicit_provider = os.environ.get("HERMES_TUI_PROVIDER", "").strip() or None
+    if explicit_provider:
+        from hermes_cli.runtime_provider_custom import typed_provider
+        explicit_provider = typed_provider(explicit_provider)
     if not (explicit_model := _env_model_seed()):
-        return model, None
-    with contextlib.suppress(Exception):
+        from hermes_cli.runtime_provider_custom import configured_default, configured_model
+        # A default that names an alias with its own endpoint: the resolver takes the route, this its model id.
+        if not explicit_provider and model == configured_default(full_cfg):
+            model = configured_model(full_cfg)
+        return model, explicit_provider
+    from hermes_cli.model_switch_providers import AliasKeyBlank
+    try:
         from hermes_cli.model_switch import resolve_startup_model_route
         from hermes_cli.models import detect_static_provider_for_model
-        full_cfg = _load_cfg()
         cfg = full_cfg.get("model") or {}
         current_provider = ((str(cfg.get("provider") or "").strip().lower() if isinstance(cfg, dict) else "")
                             or os.environ.get("HERMES_INFERENCE_PROVIDER", "").strip().lower() or "auto")
         # Same owner as HermesCLI/oneshot: ``custom:<name>:<model>`` selects that provider (#73943).
-        if route := resolve_startup_model_route(
-                explicit_model, current_provider=current_provider,
-                user_providers=full_cfg.get("providers"), custom_providers=full_cfg.get("custom_providers")):
+        route = resolve_startup_model_route(
+            explicit_model, current_provider=current_provider,
+            user_providers=full_cfg.get("providers"), custom_providers=full_cfg.get("custom_providers"))
+        if explicit_provider:  # wins; the alias was looked up only to refuse a blank key
+            return model, explicit_provider
+        if route:
             return route.model, route.provider
         if detected := detect_static_provider_for_model(explicit_model, current_provider):
             provider, detected_model = detected
             return detected_model, provider
+    except AliasKeyBlank:
+        raise
+    except Exception:  # health: allow BLE001 -- as it was: a seed that cannot be decoded runs as typed
+        return model, explicit_provider
     return model, None
 
 
@@ -578,6 +592,12 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
         if provider_norm == "custom" and override_base_url:
             # Failing identity recovery, still hand base_url to the direct-alias branch so pool/env credentials resolve.
             resolve_kwargs["explicit_base_url"] = override_base_url
+        elif override_base_url:
+            from hermes_cli.runtime_provider import _get_model_config, is_saved_alias_block
+            from utils import same_base_url_origin
+            block = _get_model_config()
+            if is_saved_alias_block(block) and not same_base_url_origin(str(block["base_url"]), str(override_base_url)):
+                resolve_kwargs["explicit_base_url"] = override_base_url  # the profile's alias key is not for the row's host
         resolve_kwargs.update(requested=requested_provider, target_model=model or None)
         overrides = {k: model_override.get(k) for k in ("base_url", "api_key", "api_mode")}
         if not provider_norm and requested_provider:

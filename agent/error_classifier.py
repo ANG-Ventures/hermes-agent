@@ -2449,20 +2449,18 @@ def _is_safeguard_refusal(error_code: str, body) -> bool:
     ``_extract_error_code`` prefers ``error.code``/``error.type``, so the sdk lane's
     ``error.error_code`` (beside ``type: invalid_request_error``) is read here directly.
     """
-    if (error_code or "").strip().lower() == SAFEGUARD_REFUSAL_ERROR_CODE:
-        return True
+    return ((error_code or "").strip().lower() == SAFEGUARD_REFUSAL_ERROR_CODE
+            or body_names_error_code(body, SAFEGUARD_REFUSAL_ERROR_CODE))
+
+
+def body_names_error_code(body, code: str) -> bool:
+    """Whether an error body carries ``code``, in either shape: the HTTP envelope ``{"error": {...}}`` or
+    the unwrapped error object some SDKs expose as ``exc.body`` (``{"type": ..., "error_code": ...}``)."""
     if not isinstance(body, dict):
         return False
-    # Both shapes: the HTTP envelope ``{"error": {...}}`` and the unwrapped error object some SDKs
-    # expose as ``exc.body`` (``{"type": ..., "error_code": ...}``).
-    for obj in (body.get("error"), body):
-        if not isinstance(obj, dict):
-            continue
-        for key in ("error_code", "code"):
-            value = obj.get(key)
-            if isinstance(value, str) and value.strip().lower() == SAFEGUARD_REFUSAL_ERROR_CODE:
-                return True
-    return False
+    values = (obj.get(key) for obj in (body.get("error"), body) if isinstance(obj, dict)
+              for key in ("error_code", "code"))
+    return any(isinstance(v, str) and v.strip().lower() == code for v in values)
 
 
 def is_safeguard_refusal(classified) -> bool:

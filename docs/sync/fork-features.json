@@ -60,6 +60,7 @@
       "gateway/run_turn.py",
       "gateway/run_turn_*.py",
       "gateway/kanban_owner_wake.py",
+      "gateway/kanban_owner_wake_*.py",
       "gateway/kanban_watchers.py",
       "gateway/kanban_watchers_*.py",
       "gateway/kanban_wake_defer.py",
@@ -1330,6 +1331,7 @@
     ],
     "paths": [
       "gateway/kanban_owner_wake.py",
+      "gateway/kanban_owner_wake_*.py",
       "gateway/kanban_watchers.py",
       "gateway/kanban_watchers_*.py",
       "gateway/session_local.py",
@@ -1352,6 +1354,7 @@
       "gateway/kanban_watchers.py",
       "gateway/kanban_watchers_*.py",
       "gateway/kanban_owner_wake.py",
+      "gateway/kanban_owner_wake_*.py",
       "gateway/kanban_notify_suppress.py",
       "gateway/kanban_home_route.py",
       "gateway/kanban_wake_disposition.py",

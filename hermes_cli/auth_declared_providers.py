@@ -40,9 +40,11 @@ def provider_env_base_url(pconfig: Any) -> str:
     if pconfig.id == "actual":
         from hermes_cli.config import read_raw_config
         from hermes_cli.providers import normalize_provider
+        from hermes_cli.runtime_provider import is_saved_alias_block
 
         model = read_raw_config().get("model")
-        if isinstance(model, dict) and normalize_provider(str(model.get("provider") or "")) == "actual":
+        if (isinstance(model, dict) and normalize_provider(str(model.get("provider") or "")) == "actual"
+                and not is_saved_alias_block(model)):
             configured_url = str(model.get("base_url") or "").strip()
             if configured_url:
                 return configured_url

@@ -323,9 +323,10 @@ def stays(conn: sqlite3.Connection, task: Any, host: Any) -> Optional[tuple[str,
     """Why ``task``'s agent loop runs on this host and not on ``host``, as (code, detail); None when it runs there. A card
     that stays here for its line or the table imports no loop code. A host that refused it is out, and every host once it
     is :func:`overdue`. A delegation unit is a runner of its own, never this loop."""
-    from hermes_cli.kanban_delegations_board import conn_is_delegations
+    from hermes_cli.kanban_delegations_board import work_policy
+    unit = work_policy(task).unit_runner
     if _lane_there(task.assignee, host):
-        return ("delegation", "a delegation unit is no agent loop") if conn_is_delegations(conn) else None
+        return ("delegation", "a delegation unit is no agent loop") if unit else None
     if _pool_name(host) is None:
         return "unplaced", "the card itself was placed on this host"
 
@@ -341,7 +342,7 @@ def stays(conn: sqlite3.Connection, task: Any, host: Any) -> Optional[tuple[str,
     late = overdue(conn, task.id)
     if late is not None or not among(left):
         return "refused", late or f"refused by {', '.join(sorted(refused))}"
-    if conn_is_delegations(conn):
+    if unit:
         return "delegation", "a delegation unit is no agent loop"
     if not opted_in(task):
         return "no_stub", "a goal-loop card, or a profile that runs a native lane or does not resolve"

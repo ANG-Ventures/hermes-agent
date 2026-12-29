@@ -100,6 +100,20 @@ def provider_owns_route(
     return normalize_host_provider(inferred) in (canonical, raw)
 
 
+def vendor_key_may_go(provider: Any, base_url: Any, config: dict[str, Any]) -> bool:
+    """Whether *provider*'s own key may go to an alias's *base_url*: the host is the provider's, or the ``model:`` block
+    already runs that provider there (a mirror the user configured, not an alias's old save)."""
+    from hermes_cli.providers import normalize_provider
+    from hermes_cli.runtime_provider_custom import _saved_alias_rows
+    from utils import same_base_url_origin
+    if provider_owns_route(provider, base_url, config, metadata=False):
+        return True
+    block = config.get("model")
+    return isinstance(block, dict) and same_base_url_origin(str(block.get("base_url") or ""), str(base_url or "")) and (
+        normalize_provider(str(block.get("provider") or "")) == normalize_provider(str(provider or ""))
+    ) and not _saved_alias_rows(config, block)
+
+
 def provider_bound_base_url(provider: Any, base_url: Any) -> Optional[str]:
     """*base_url* when a credential the router picks for *provider* may be sent there, else None.
 

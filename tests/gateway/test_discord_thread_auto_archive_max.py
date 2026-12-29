@@ -113,6 +113,8 @@ def offending_stamps(source: str, label: str) -> list[str]:
     mutation-proof tests exercise the same code path the real scan uses, rather than a
     re-implementation that can drift from it.
     """
+    if FIELD not in source:
+        return []  # all three idioms spell the field: skip the parse
     tree = ast.parse(source, filename=label)
     offenders: list[str] = []
 

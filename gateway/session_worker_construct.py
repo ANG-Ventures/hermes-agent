@@ -158,11 +158,14 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
     control asking which route the session itself runs). The one resolver an in-process turn
     (``_resolve_policy_agent_runtime``) and a managed worker (``worker_route``) share."""
     from hermes_cli.runtime_provider import (
-        frozen_runtime_config, resolve_runtime_provider, resolve_runtime_with_fallback,
+        configured_alias_runtime, frozen_runtime_config, resolve_runtime_provider, resolve_runtime_with_fallback,
+        typed_key_host,
     )
     from hermes_cli.runtime_provider_custom import _resolve_named_custom_runtime
+    from gateway.session_policy import _without_auto_pick
     provider = (frozen.get('model') or {}).get('provider')
-    launch_url = json.loads(policy.request_json).get('base_url')
+    request = json.loads(policy.request_json)
+    launch_url = request.get('base_url')
     if launch_url:
         # The creation request is immutable identity, not the current selection: once a canonical
         # model mutation moved the route off the launch endpoint, the policy's selection wins.
@@ -173,11 +176,16 @@ def route_runtime(policy, frozen, model, key, *, fallback=True):
     # ``model.base_url`` edit must not carry this route's frozen credential to the new host
     # (R2-M2). The auth-store pool is not config, so refresh/rotation still applies.
     with frozen_runtime_config(frozen):
+        # The profile's ``model:`` block may itself be an alias; a typed model is not the default's alias.
+        if not key and not launch_url and (runtime := configured_alias_runtime(
+                provider, model, by_name=not {'model', 'provider'} & set(_without_auto_pick(request)))) is not None:
+            return runtime, None
         runtime = _resolve_named_custom_runtime(requested_provider=provider,
             explicit_api_key=key, explicit_base_url=launch_url,
             target_model=model, config=frozen)
         if runtime is not None:
             return runtime, None
+        launch_url = typed_key_host(provider, key, launch_url, model)
         # Only a bound launch key is explicit: the frozen ``model.api_key`` is config, which the
         # resolver already reads from the frozen scope, so a URL-matched credential pool still
         # serves (and rotates on) the frozen endpoint.

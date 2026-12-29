@@ -1251,9 +1251,9 @@ def record_baseline(conn, task_id, workspace, *, run_id=None):
     ``run_id``: write only while that run still owns the card (same transaction), else raise
     ``ClaimLost`` (Prism c08a3c9d1616, t_89e3e083): a successor run must not inherit this launch's base.
     """
-    from hermes_cli.kanban_delegations_board import conn_is_delegations
+    from hermes_cli.kanban_delegations_board import stored_policy
 
-    if conn_is_delegations(conn):
+    if stored_policy(conn, task_id).unit_runner:
         return  # a background unit's dir is the session's cwd: not its output, never captured
     if conn.execute("SELECT 1 FROM task_workspace_survivors WHERE task_id = ?", (task_id,)).fetchone():
         return
@@ -3467,10 +3467,10 @@ def _preserve(conn, task_id, metadata=None, *, cleanup=False, workspace=None,
               survivor_ref=None, survivor_pr=None, survivor_unbound=False, evidence=(),
               survivor_none=False, survivor_reason=None, content_survivor=None):
     """`preserve`'s body, run inside its probe deadline."""
-    from hermes_cli.kanban_delegations_board import conn_is_delegations
+    from hermes_cli.kanban_delegations_board import stored_policy
 
     _STATUS_CACHE.clear()   # the residue status read lives for ONE preserve call, never across completions
-    if conn_is_delegations(conn) and not cleanup:
+    if stored_policy(conn, task_id).unit_runner and not cleanup:
         # A background unit's card works IN the session's cwd (a user's tree, often a home dir);
         # its output is the delegation registry record, never the directory's bytes.
         return None

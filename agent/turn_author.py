@@ -74,6 +74,10 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
         }
         if author["id"] is None and author["name"] is None:
             return None
+        # Each sender of a turn merged from several people's messages: ``name`` joins them and is cut at the cap.
+        names = raw.get("names")
+        if isinstance(names, list) and (names := [name for n in names if (name := _clean_text(n))]):
+            author["names"] = names
         # Runtime-written chain fields of a bot-to-bot delivery (agent/bot_chain.py); never model input.
         hops = raw.get("hops")
         if isinstance(hops, int) and not isinstance(hops, bool) and 0 < hops <= _MAX_CHAIN_HOPS:

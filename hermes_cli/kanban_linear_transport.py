@@ -62,7 +62,7 @@ from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
-from hermes_cli import kanban_linear_mask as km, kanban_linear_secret_release as sr
+from hermes_cli import kanban_linear_mask as km, kanban_linear_person as person, kanban_linear_secret_release as sr
 from hermes_cli import kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
@@ -325,10 +325,10 @@ class Unbound:
     def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
         self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
 
-    def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False) -> "LinearTransport":
-        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent).
-        t_eb9d3edf: the comment index format stored at enrollment must equal the configured one, checked before the
-        viewer query; a drift either way refuses (reads, writes and claims all bind here)."""
+    def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False, proves: bool = False) -> "LinearTransport":
+        """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent). ``proves``: as
+        in ``kanban_linear_person.bound``. t_eb9d3edf: the comment index format stored at enrollment must equal the configured
+        one, checked before the viewer query; a drift either way refuses (reads, writes and claims all bind here)."""
         e = self.enrollment
         large, compact, split = self._large(), self._compact(), self._split()
         if conn is not None:
@@ -336,15 +336,15 @@ class Unbound:
             if stored is not None and stored != lo.index_format(compact, split):
                 raise TransportRefused(f"comment_index_format_mismatch: stored {stored}, configured "
                                        f"{lo.index_format(compact, split)}")
-        return (DryRunTransport if dry_run else LinearTransport)(
+        return person.bound(conn, e, proves, lambda: (DryRunTransport if dry_run else LinearTransport)(
             conn, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
             real_text=bool(e.get("real_text")), intake="intake_creators" in e,
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
             as_of=bool(e.get(settings.AS_OF_KEY)), relations=settings.PERSON_RELATIONS_KEY in e,
             person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits,
-            live_panel=li.goes_by_text(conn, e),
-            masking=bool(e.get(settings.MASKED_TEXTS_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY)))
+            live_panel=li.goes_by_text(conn, e), person_comments=bool(e.get(settings.PERSON_COMMENTS_KEY)),
+            masking=bool(e.get(settings.MASKED_TEXTS_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY))))
 
     def _large(self) -> bool:
         e = self.enrollment
@@ -500,9 +500,9 @@ class StatusMove:
 class _CheckpointReadback(dict):
     """Local-only proof alongside normal matching fields, not part of the wire payload."""
 
-    def __init__(self, payload, record, state=None):
+    def __init__(self, payload, record, state=None, updated_at=""):
         super().__init__(payload)
-        self.checkpoint_record, self.checkpoint_state = record, state
+        self.checkpoint_record, self.checkpoint_state, self.updated_at = record, state, updated_at
 
 
 class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgrade, PartWire, RestoreArchived, DriftRead,
@@ -513,7 +513,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
                  split_index: bool = False, as_of: bool = False, relations: bool = False, person_edits: bool = False,
                  waits: bool = True, live_panel: bool = False, masking: bool = False,
-                 comment_parts: bool = False) -> None:
+                 comment_parts: bool = False, person_comments: bool = False) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
@@ -534,7 +534,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         self.masking = masking and real_text   # t_1e895c38: masked_texts approved: new masks are made
         self._masked_ahead: set = set()   # the cards :meth:`_mask_ahead` has been through
         self.attribution = attribution   # t_d94d416c: comment_attribution approval (index entries carry a/t)
-        self.comment_parts = comment_parts   # t_aa79af1e: a full issue's next comments may go to a new sub-issue
+        self.comment_parts, self.person_comments = comment_parts, person_comments   # t_aa79af1e: new sub-issues; t_f5ea1a40
         self.intake = intake   # t_4cc00b6b: the board owner set intake_creators: a person's issue is handed to inbound
         self.verify_creator = verify_creator   # t_b4f6da79: moratorium_intake approved: read the creator's app/active
         self.token: Optional[str] = None
@@ -1440,7 +1440,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         ack = self._issue_ack(iid)
         if ack is not None and (issue is None or self._issue_tuple(issue) != ack[:4]):
             raise TransportRefused("acknowledged_issue_changed")
-        if native and issue is not None:
+        if native and issue is not None and not self.person_edits:   # there ``judge`` or a release has decided on its texts
             refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text,
                                      large=self.large)
             if refused:
@@ -1534,8 +1534,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     fields[wire] = keep_wire
                     unsent.discard(field)
                     continue
-                if ack is None and live not in (kept[field], target) and not (
-                        field == "priority" and str(live) == lo.confirmed_guard(self.conn, rev.key, field)):
+                if ack is None and live not in (kept[field], target) and not (field == "priority" and (   # ``merge`` judged it
+                        self.person_edits or str(live) == lo.confirmed_guard(self.conn, rev.key, field))):
                     raise TransportRefused(f"native_{field}_changed")
                 if live == target:
                     fields.pop(wire)
@@ -1579,7 +1579,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         expected = comment_entry(cid, body, self._attribution(rev.key, st))
         meta = self._home_meta(issue, home)
         index = meta["comments"]
-        if self.person_edits and self._put_back_due(index.get(rev.key), cid, body):
+        if self.person_comments and self._put_back_due(index.get(rev.key), cid, body):
             return self._put_comment_back(rev, cid, iid, body)
         if rev.key in index and index[rev.key] != expected:
             raise TransportRefused("comment_index_mismatch")  # legacy entries are never upgraded
@@ -1803,8 +1803,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             "title": self._unwire(key, local, "title", live_title),
             "body": self._unwire(key, local, "body", body)}}
         proof = self._checkpoint_card(issue, key)
-        state = ["record", key, card.get("status"), card.get("priority")] if self.as_of else None
-        return _CheckpointReadback(payload, proof, state) if proof else payload
+        state = ["record", key, card.get("status"), card.get("priority")] if proof and self.as_of else None
+        return _CheckpointReadback(payload, proof, state, issue.get("updatedAt") or "")
 
     def _checkpoint_card(self, issue, key):
         # A normal confirmation can compare only live text. For a checkpoint
@@ -1851,7 +1851,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     entry == {"id": cid, "h": comment_hash(body)} and lo.retained_comment_id(self.conn, key)):
                 raise TransportRefused("comment_index_mismatch")
         except TransportRefused as exc:
-            if self.person_edits and exc.code == "comment_body_mismatch" and self._comment_edited(node, key, cid, card, body):
+            if self.person_comments and exc.code == "comment_body_mismatch" and self._comment_edited(node, key, cid, card, body):
                 return {"comment_edited": node.get("body") or ""}
             return {"comment_refusal": exc.code}
         payload = lo._payload("comment", key, local)
@@ -1904,7 +1904,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         for our write of it: W7), with the local ``origin:`` header (never sent) put back."""
         ours = self._ours("card", issue.get("id"), issue.get("description"), card.get("body"))
         text = card["body"] if ours else (issue.get("description") or "")
-        return _prefix(local_body) + text
+        return self._glued(_prefix(local_body), text)
 
     # --- read-only recovery inventory (no edit cursors, echo suppression or operational SQL) ----------------
     @staticmethod
@@ -2142,7 +2142,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         last = max(history, key=lambda h: h.get("createdAt") or "", default=None)
         actor = ((last or {}).get("actor") or {}).get("id") if last else (n.get("creator") or {}).get("id")
         listed = self._all_comments(n)
-        changes = self._comment_changes(n, task, rid, meta, listed) if self.person_edits and rid else None
+        changes = self._followed(n, task, rid, meta, listed) if rid else None
         comments = tuple(li.RemoteComment(c["id"], (c.get("user") or {}).get("id"), c.get("body") or "")
                          for c in listed if (c.get("user") or {}).get("id") not in (None, self.me))
         by_other = actor is not None and actor != self.me

@@ -79,6 +79,35 @@ def resolve_launch_route(params: dict, config: dict) -> dict:
     return resolved
 
 
+def create_launch_route(params: dict, config: dict) -> dict:
+    """:func:`resolve_launch_route` for ``session.create``: an alias whose own key is blank refuses the session, in the
+    words a ``/model`` pick of it gets. So does one the profile names as its default, when the launch runs on that."""
+    from gateway.session_policy import _without_auto_pick
+    from persistence.core.errors import AuthorityRefusal
+    from utils import same_base_url_origin
+    from hermes_cli.model_switch import startup_alias_for
+    from hermes_cli.model_switch_providers import AliasKeyBlank
+    from hermes_cli.runtime_provider_custom import (AliasPickUnclear, asks_for_another_model, configured_default,
+                                                    saved_alias_pick)
+    try:
+        model = params.get('model')
+        if model is None and not entry_default_model(params, config):
+            model = configured_default(config)
+            resolve_launch_route({**params, 'model': model}, config)  # only to refuse
+        if isinstance(model, str) and 'base_url' in params and 'api_key' not in params:
+            alias = startup_alias_for(model, config)
+            if alias and alias.key_blank and same_base_url_origin(alias.base_url, str(params['base_url'] or '')):
+                raise AliasKeyBlank(model.strip().lower())  # its own host again, as the classic start refuses it
+        route = resolve_launch_route(params, config)
+        block = config.get('model')
+        if (isinstance(block, dict) and not {'provider', 'base_url', 'api_key'} & set(_without_auto_pick(route))
+                and not asks_for_another_model(block, route.get('model'))):
+            saved_alias_pick(block.get('provider'), config, block)  # the launch runs on it: only to refuse
+        return route
+    except (AliasKeyBlank, AliasPickUnclear) as exc:
+        raise AuthorityRefusal('invalid_params', field='model', detail=str(exc)) from exc
+
+
 def entry_default_model(params: dict, config: dict) -> str:
     """The model a ``--provider <entry>`` pick without ``-m`` runs: that entry's own default model, as the
     classic CLI resolves it (#86978), since the profile default was chosen for another endpoint. ``''`` for

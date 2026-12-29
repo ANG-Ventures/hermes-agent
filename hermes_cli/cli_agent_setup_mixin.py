@@ -311,6 +311,12 @@ def kanban_worker_in_process() -> bool:
     return bool(execution.current().task_id)
 
 
+def _launch_endpoint(cli) -> str | None:
+    """The endpoint this launch was given, or the saved alias's host when only ``--api-key`` was."""
+    from hermes_cli.runtime_provider import typed_key_host
+    return typed_key_host(cli.requested_provider, cli._explicit_api_key, cli._explicit_base_url, cli.model)
+
+
 class CLIAgentSetupMixin:
     """Agent construction + session-resume display methods for ``HermesCLI``."""
 
@@ -322,7 +328,7 @@ class CLIAgentSetupMixin:
         try:
             return resolve_runtime_provider(
                 requested=self.requested_provider, explicit_api_key=self._explicit_api_key,
-                explicit_base_url=self._explicit_base_url, target_model=self.model or None)
+                explicit_base_url=_launch_endpoint(self), target_model=self.model or None)
         except Exception:  # noqa: BLE001 - an unresolvable primary is refused, never replaced
             return None
 
@@ -350,7 +356,7 @@ class CLIAgentSetupMixin:
                 # sent model cannot use (#112600).
                 runtime = resolve_runtime_provider(
                     requested=self.requested_provider, explicit_api_key=self._explicit_api_key,
-                    explicit_base_url=self._explicit_base_url, target_model=self.model or None)
+                    explicit_base_url=_launch_endpoint(self), target_model=self.model or None)
             except Exception as exc:
                 _primary_exc = exc
 
@@ -587,7 +593,7 @@ class CLIAgentSetupMixin:
             with deferred_token_mint():  # a readiness probe never needs a live token
                 runtime = resolve_runtime_provider(
                     requested=self.requested_provider, explicit_api_key=self._explicit_api_key,
-                    explicit_base_url=self._explicit_base_url)
+                    explicit_base_url=_launch_endpoint(self), target_model=self.model or None)
         except Exception as exc:
             return False, exc
         if not isinstance(runtime, dict):

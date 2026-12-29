@@ -21,14 +21,14 @@ from hermes_cli import provider_seam
 from hermes_cli.model_normalize import is_known_vendor_namespace, normalize_model_for_provider
 from agent.models_dev import (
     ModelCapabilities, ModelInfo, get_model_capabilities, get_model_info, list_provider_models)
-from utils import base_url_host_matches, base_url_hostname, base_url_origin, is_unrouted_base_url
+from utils import base_url_host_matches, base_url_hostname, base_url_origin, is_unrouted_base_url, same_base_url_origin
 # Re-exported: callers/tests patch hermes_cli.model_switch.<name>.
 from hermes_cli.model_switch_providers import (
     _NativePickerModelList, _collect_authed_provider_slugs, _credential_pool_is_usable,
     _extra_headers_from_config, _fetch_picker_live_models, _prefetch_provider_models_parallel,
     _prepend_moa_picker_provider, _save_discovered_models_to_config, _saved_entry_on_other_origin,
-    alias_credential_on_disk, alias_route_provider, blank_key_aliases, list_authenticated_providers,
-    list_picker_providers, named_alias_needs_custom_route, prewarm_picker_cache_async, user_alias_table)
+    AliasKeyBlank, alias_credential_on_disk, alias_route_provider, blank_key_aliases, list_authenticated_providers,
+    list_picker_providers, named_alias_needs_custom_route, prewarm_picker_cache_async, startup_alias_request, typed_alias_route, user_alias_table)
 from hermes_cli.route_identity import normalize_route_base_url
 
 
@@ -191,7 +191,7 @@ class DirectAlias(NamedTuple):
     api_key: str = ""
     key_env: str = ""
     from_plugin: bool = False  # a provider plugin's answer, not a config row or built-in
-    key_blank: bool = False  # the row declares an ``api_key: ${VAR}`` whose variable is set but blank
+    key_blank: bool = False  # the row declares an ``api_key: ${VAR}`` whose variable is unset or blank
 
 
 # Built-in direct aliases (extended via config.yaml model_aliases:)
@@ -216,19 +216,15 @@ def _load_direct_aliases(cfg: Optional[dict] = None) -> tuple[dict[str, DirectAl
     never overrides ``model_aliases``; its string entries (``ds-flash: deepseek/deepseek-v4-flash``)
     take the provider from the ``provider/`` prefix, else the current provider.
 
-    Returns ``(merged, ok)`` where *merged* always contains at least the built-in direct
-    aliases. ``ok`` is ``False`` when reading the user config raised — *merged* then holds
-    builtins only, and the caller must retain its last-known-good user aliases rather than
-    pruning to builtins.
-
-    See #83612.
-    """
+    Returns ``(merged, ok)`` where *merged* always contains at least the built-in direct aliases. ``ok`` is ``False``
+    when reading the user config raised — *merged* then holds builtins only, and the caller must retain its
+    last-known-good user aliases rather than pruning to builtins. See #83612."""
     merged, blank = dict(_BUILTIN_DIRECT_ALIASES), frozenset()
     try:
         if cfg is None:
             from hermes_cli.config import load_config
             cfg = load_config()
-            blank = blank_key_aliases(cfg, merged)
+        blank = blank_key_aliases(cfg, merged)
         model_section = cfg.get("model", {})
         current_provider = model_section.get("provider", "") if isinstance(model_section, dict) else ""
         for key, (section, value) in user_alias_table(cfg, merged).items():
@@ -384,16 +380,17 @@ class StartupModelRoute(NamedTuple):
 def resolve_startup_model_route(
     raw_model: str, *, explicit_provider: str = "", current_provider: str = "",
     user_providers: Optional[dict] = None,
-    custom_providers: Optional[list] = None, alias_config: Optional[dict] = None) -> Optional[StartupModelRoute]:
+    custom_providers: Optional[list] = None, alias_config: Optional[dict] = None,
+    explicit_api_key: Optional[str] = None, explicit_base_url: Optional[str] = None) -> Optional[StartupModelRoute]:
     """Resolve aliases, ``provider:model`` and configured ``provider/model`` input at startup.
 
-    ``HermesCLI`` is constructed before the interactive ``/model`` pipeline runs; resolving here
-    keeps startup from attaching the configured default provider to an explicitly requested
-    model. ``provider/model`` strings are consumed only for providers present in user config. When
-    ``current_provider`` is a routing aggregator and the raw string is an aggregator-native slug
-    (``anthropic/claude-opus-4.6`` on OpenRouter) the input stays on the aggregator — a
-    ``providers:`` block for the same vendor must not steal the route. ``alias_config`` is a
-    caller's config snapshot to read aliases from instead of the process-global cache."""
+    ``HermesCLI`` is constructed before the interactive ``/model`` pipeline runs; resolving here keeps startup from
+    attaching the configured default provider to an explicitly requested model. ``provider/model`` strings are consumed
+    only for providers present in user config. When ``current_provider`` is a routing aggregator and the raw string is an
+    aggregator-native slug (``anthropic/claude-opus-4.6`` on OpenRouter) the input stays on the aggregator — a
+    ``providers:`` block for the same vendor must not steal the route. ``alias_config`` is a caller's config snapshot to
+    read aliases from instead of the process-global cache. ``explicit_api_key`` / ``explicit_base_url`` are the launch's
+    own. Raises :class:`AliasKeyBlank` for an alias ``/model`` refuses because its own key is unset or empty."""
     raw = _clean(raw_model)
     if not raw:
         return None
@@ -401,12 +398,16 @@ def resolve_startup_model_route(
     custom_ids = custom_provider_ids(user_providers, custom_providers)
     direct = startup_alias_for(raw, alias_config, custom_ids)
     if direct is not None:
-        if explicit_provider:  # wins over the alias's own label; the alias gives model/base_url only
-            return StartupModelRoute(model=direct.model, provider=explicit_provider, base_url=direct.base_url)
-        # Same owner as the interactive /model and oneshot paths: credential for the alias HOST (#28660).
-        alias_provider, alias_key = direct_alias_runtime_request(direct)
-        return StartupModelRoute(
-            model=direct.model, provider=alias_provider, base_url=direct.base_url, api_key=alias_key or "")
+        alias_provider, alias_key = startup_alias_request(direct)  # as /model: for the alias HOST (#28660)
+        if direct.base_url and (explicit_api_key or (
+                explicit_base_url and not same_base_url_origin(explicit_base_url, direct.base_url))):
+            alias_key = None  # the launch has its own key, or goes to another host
+        elif direct.base_url and direct.key_blank:
+            raise AliasKeyBlank(raw.lower())
+        if explicit_provider:  # over the alias's own label; the alias's key goes only with its own URL
+            alias_provider, alias_key = typed_alias_route(
+                direct, explicit_provider, alias_key, alias_config, bool(explicit_api_key or explicit_base_url))
+        return StartupModelRoute(direct.model, alias_provider, direct.base_url, alias_key or "")
 
     if explicit_provider:
         return None
@@ -1947,8 +1948,7 @@ def _resolve_switch_credentials(st: _Switch) -> Optional[ModelSwitchResult]:
         da = DIRECT_ALIASES.get(st.resolved_alias)
         if da is not None and da.base_url:
             if da.key_blank:  # no other key (``key_env``'s, the provider's) stands in, as in a pinned chat
-                return st.fail_on_target(f"Alias `{st.resolved_alias}` cannot be used: the variable in its `api_key` is "
-                                         "set but empty. Set it, then pick the alias again.")
+                return st.fail_on_target(str(AliasKeyBlank(st.resolved_alias)))
             _apply_direct_alias_endpoint(st, da)
             st.alias_endpoint_applied = True
 
@@ -2277,7 +2277,7 @@ def model_selection_config_updates(result: ModelSwitchResult, current_model_cfg:
             alias_target = "custom"
         else:
             alias_credential = None
-    stale = list(ENDPOINT_CREDENTIAL_KEYS) if (not target.startswith("custom") or route_changed or alias_credential) else []
+    stale = ["saved_alias", *ENDPOINT_CREDENTIAL_KEYS] if (not target.startswith("custom") or route_changed or alias_credential) else ["saved_alias"]
     stale += list(ENDPOINT_KEY_POINTER_KEYS) if (route_changed or alias_credential) else []
     for key in stale:
         if key in model_cfg:

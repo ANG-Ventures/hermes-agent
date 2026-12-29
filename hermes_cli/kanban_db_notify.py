@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 from typing import Callable
 from typing import Iterable
+from typing import Iterator
 from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
@@ -1045,6 +1046,19 @@ def unseen_events_for_sub(
     return max([cursor, *(ev.id for ev in out)]), out
 
 
+def rows_one_by_one(conn: sqlite3.Connection, row_sql: str, *, ids: Iterable[int] = (), ids_sql: str = "",
+                    params: Iterable[Any] = ()) -> Iterator[tuple[int, Any]]:
+    """Rows read one at a time, so that a row that cannot be read (a value that does not decode) costs that row and
+    not the query: ``(id, row)``, ``(id, None)`` for a row that is gone, ``(id, exception)`` for one that cannot be
+    read. The rows are ``ids``, then the ids ``ids_sql`` selects with ``params``; ``row_sql`` reads one by its id."""
+    queried = [int(row[0]) for row in conn.execute(ids_sql, tuple(params)).fetchall()] if ids_sql else []
+    for row_id in [*ids, *queried]:
+        try:
+            yield row_id, conn.execute(row_sql, (row_id,)).fetchone()
+        except sqlite3.Error as exc:
+            yield row_id, exc
+
+
 def _events_between(conn: sqlite3.Connection, task_id: str, after: int, upto: Optional[int],
                     kinds: Optional[Iterable[str]]) -> list[Event]:
     """The card's events with ``after < id <= upto`` (``upto`` None: to the end) of ``kinds`` (None: all)."""
@@ -1159,6 +1173,7 @@ def claim_unseen_events_for_sub(
     stamp: Optional[str] = None,
     take_over: Optional[str] = None,
     wake: Optional[dict] = None,
+    inside: Optional[Callable[[sqlite3.Connection, list[Event]], None]] = None,
 ) -> tuple[int, int, list[Event]]:
     """Atomically claim unseen events for one subscription.
 
@@ -1174,6 +1189,9 @@ def claim_unseen_events_for_sub(
     second claim would erase the only record of the first batch. ``take_over`` is the ``open_claim`` the caller read
     and may take. Its batch is claimed again as it was, without anything newer: ``stamp`` counts the tries of these
     events. A claim the cursor has left (older code went past it) is cleared, and what is new is claimed.
+
+    ``inside`` is called with the events about to be claimed, in the claim's transaction: what it reads of the board
+    is the board as the claim found it (no writer is between the two), and when it raises nothing is claimed.
     """
     key = _sub_key(task_id, platform, chat_id, thread_id)
     with _kb.write_txn(conn):
@@ -1229,6 +1247,8 @@ def claim_unseen_events_for_sub(
                         wake["replay"] = [e.id for e in recovered]
                         events = recovered + events
         claim = claim_text(old_cursor, new_cursor, stamp) if events else None
+        if events and inside is not None:
+            inside(conn, events)
         if events or take_over is not None:
             _swap_claim(conn, key, held=take_over, claim=claim, cursor=new_cursor)
         return (old_cursor, new_cursor, events) if events else (cursor, cursor, [])

@@ -430,6 +430,8 @@ class CaptureDrainWorker:
             {"role": "user", "content": payload.get("user", "")},
             {"role": "assistant", "content": payload.get("assistant", "")},
         ]
+        if payload.get("attribution"):  # whose words "user" holds and where they were said (attribute_turns)
+            messages.insert(0, {"role": "system", "content": payload["attribution"]})
         # EXACTLY-ONCE (D-8): if the add already ran on a prior lease (crash before mark_done),
         # rows exist -> mark done WITHOUT re-adding.
         # FAIL-CLOSED (Greptile P1): if the idem check itself FAILS (transient search fault), we

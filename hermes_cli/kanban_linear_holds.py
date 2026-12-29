@@ -84,12 +84,16 @@ def holds(conn: sqlite3.Connection, tasks: Iterable[Any]) -> dict[str, Hold]:
     tasks = list(tasks)
     if not tasks or not kb.linear_board_file(conn):
         return {}
-    from hermes_cli import kanban_linear_out as lo
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_person as person
     try:
-        if lo.linear_settings(conn) is None:
+        found = lo.linear_settings(conn)
+        if found is None:
             return {}
-        reader = _Reader(conn)
-        return {t.id: held for t in tasks if (held := reader.hold(t.id, t.status))}
+        if not person.refusal(conn, found[1]):
+            reader = _Reader(conn)
+            return {t.id: held for t in tasks if (held := reader.hold(t.id, t.status))}
+        whole = Hold(person.CLAIM_UNPROVEN, "It is not proven that this board never had masked texts in Linear, so no card "
+                                            "on it can be claimed; linear-sync proves it or says why not.")
     except lo.LinearOutRefused as exc:
         whole = Hold(exc.code, "This board file is enrolled for Linear but needs repair, so no card on it can be claimed "
                                "until the operator repairs it.")

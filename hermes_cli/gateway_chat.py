@@ -353,9 +353,14 @@ def check_resume_policy(args, snapshot):
         # The owner froze the resolved id of a `-m <alias>`; the same alias again is the same route.
         from gateway.session_local_route import resolve_launch_route
         from hermes_cli.config_effective import load_user_config_effective
+        from hermes_cli.model_switch_providers import AliasKeyBlank
         from hermes_constants import get_hermes_home
         flags = {key: requested[key] for key in ("model", "provider", "base_url", "api_key") if key in requested}
-        requested["model"] = resolve_launch_route(flags, load_user_config_effective(get_hermes_home() / "config.yaml"))["model"]
+        try:
+            requested["model"] = resolve_launch_route(
+                flags, load_user_config_effective(get_hermes_home() / "config.yaml"))["model"]
+        except AliasKeyBlank as exc:
+            raise GatewayClientError(str(exc)) from exc
     # api_key is never durable; a repeated key is not a policy change.
     differs = [key for key, value in requested.items() if key != "api_key" and frozen.get(key) != value]
     if differs:
@@ -426,6 +431,9 @@ def launch_from_args(args) -> int:
     except (GatewayClientError, OSError, TimeoutError, WebSocketException) as exc:
         # WebSocket errors can embed credential URLs/remote bodies.
         message = str(exc) if isinstance(exc, GatewayClientError) else "Gateway connection/read failed; no local fallback"
+        refused = getattr(exc, "data", None) or {}
+        if refused.get("field") == "model":  # the owner's words for a model it will not start on, not the bare code
+            message = refused.get("detail") or message
         code = 2 if isinstance(exc, GatewayClientError) and ("Unsupported" in message or "unsupported" in message) else 1
         from storage_user_copy import disk_full_notice, out_of_space, says_disk_full  # failure path only
         # A gateway that cannot start or store a session says neither why; one that went away mid-turn is not this.

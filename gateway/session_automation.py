@@ -529,6 +529,17 @@ def wake_route_envelope(authority, entry, requester_user_id=None):
     return None
 
 
+def _author_metadata(metadata):
+    """The author a bot's delivery stamps on its event, as its row keeps it."""
+    if metadata.get('turn_author') is None:
+        return {}
+    from agent.turn_author import parse_turn_author
+    author = parse_turn_author(metadata['turn_author'])
+    if author is None:
+        raise AuthorityRefusal('invalid_params')
+    return {'turn_author': author}
+
+
 def snapshot_automation(authority, adapter, event, identity):
     runner = authority.runner
     if (not event.internal or event.message_type != MessageType.TEXT or event.is_command()
@@ -537,7 +548,7 @@ def snapshot_automation(authority, adapter, event, identity):
             or set(event.metadata) - _AUTOMATION_METADATA):
         raise AuthorityRefusal('invalid_params')
     notification = (automation_notification_metadata(event.metadata) | automation_display_metadata(event.metadata)
-                    | _tick_metadata(event.metadata))
+                    | _tick_metadata(event.metadata) | _author_metadata(event.metadata))
     entry = _owner(runner, event, authority)
     from gateway.session_detached import detached_route_of
     if event.source.platform == Platform.LOCAL or detached_route_of(event.source):
@@ -690,11 +701,7 @@ def snapshot_local_automation(authority, adapter, event, identity, entry):
         if event.metadata['completion_resumes_parent'] is not True:
             raise AuthorityRefusal('invalid_params')
         descriptor['resumes_parent'] = True
-    if event.metadata.get('turn_author') is not None:
-        from agent.turn_author import parse_turn_author
-        descriptor['turn_author'] = parse_turn_author(event.metadata['turn_author'])
-        if descriptor['turn_author'] is None:
-            raise AuthorityRefusal('invalid_params')
+    descriptor.update(_author_metadata(event.metadata))
     if event.metadata.get('automation_identities'):
         descriptor['identities'] = sorted(set(event.metadata['automation_identities']))
     if getattr(event, '_heartbeat_session_id', None):

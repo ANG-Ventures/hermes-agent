@@ -124,8 +124,9 @@ def _openrouter_endpoint(requested_norm: str, model_cfg: dict[str, Any], explici
     use_config_base_url = bool(cfg_base_url.strip()) and not explicit_base_url and (
         (requested_norm == "auto" and cfg_provider in ("", "auto"))
         or (requested_norm == "custom" and rp._config_base_url_trustworthy_for_bare_custom(cfg_base_url, cfg_provider))
-        # provider: openrouter + base_url in config.yaml is a deliberate mirror/proxy (#10622).
-        or (requested_norm == "openrouter" and cfg_provider == "openrouter")
+        # provider: openrouter + base_url in config.yaml is a deliberate mirror/proxy (#10622), unless an old
+        # alias pick left it: that host is the alias's, and no other key goes there.
+        or (requested_norm == "openrouter" and cfg_provider == "openrouter" and not rp.is_saved_alias_block(model_cfg))
     )
     base_url = ((explicit_base_url or "").strip() or env_custom_base_url or (cfg_base_url.strip() if use_config_base_url else "")
                 or env_openrouter_base_url or OPENROUTER_BASE_URL).rstrip("/")
@@ -248,18 +249,20 @@ def _resolve_openrouter_runtime(
     # A ``providers:`` entry that owns the resolved URL and declares a credential supplies it: on a bare
     # ``custom`` route, and on an OpenRouter mirror off openrouter.ai (the built-in key is another account's).
     from hermes_cli.runtime_provider_custom import (_model_cfg_key_env_for, _owning_entry_credential,
-                                                    _warn_model_key_withheld)
+                                                    _warn_model_key_withheld, alias_holds_model_key)
     owned_route = requested_norm == "custom" or (is_openrouter_context and not is_openrouter_url)
     declared, entry_key = _owning_entry_credential(rp, base_url) if owned_route else (False, "")
     if is_openrouter_context:
         # A bare ``custom`` block on a trusted openrouter.ai ``model.base_url`` whose same-URL entries are
         # other accounts gets no pool from them: it sends the key declared beside it (an unexpanded
-        # ``${VAR}`` is none). Otherwise the env keys keep their documented precedence.
-        own_block = requested_norm == "custom" and use_config_base_url and base_url == cfg_base_url.strip().rstrip("/") \
-            and bare_custom_withheld(base_url, rp._FROZEN_RUNTIME_CONFIG.get())
+        # ``${VAR}`` is none). So does a saved alias pick, which no env key may replace. Otherwise the env
+        # keys keep their documented precedence.
+        on_block = requested_norm == "custom" and use_config_base_url and base_url == cfg_base_url.strip().rstrip("/")
+        saved_alias = on_block and alias_holds_model_key(model_cfg)
+        own_block = saved_alias or (on_block and bare_custom_withheld(base_url, rp._FROZEN_RUNTIME_CONFIG.get()))
         candidates = [explicit_api_key, *((cfg_api_key if "${" not in cfg_api_key else "",
                                           _model_cfg_key_env_for(model_cfg, base_url)) if own_block else ())]
-        if not declared:  # an owning entry's declared credential replaces the implicit env keys
+        if not declared and not saved_alias:  # an owning entry's declared credential replaces the implicit env keys
             candidates.append(_openrouter_env_key(base_url))
     else:
         # ``model.api_key`` and ``model.key_env`` back a trusted config base_url only; the key_env

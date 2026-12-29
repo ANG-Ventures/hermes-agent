@@ -116,6 +116,19 @@ can still write with another client. The store logs every search under the profi
 Some facts already end in `| When: <date>`. That is the day of the event they tell of, written by the extraction, and not every
 fact has one. Ranking does not change.
 
+### Whose words a captured turn holds
+
+| key | default | |
+|---|---|---|
+| `attribute_turns` | `false` | `true`: the text of each captured turn starts with a line that names the surface and the sender of that turn, then the `user:` and `assistant:` lines follow as before |
+
+The surface is the platform's label. The sender is the display name the platform gives, else the id; a turn
+merged from several people's messages names them all. Examples:
+`Telegram, sender Dana`, `Slack, sender U0123`, `Slack, bot Relay`, `Local session at the machine, the owner`,
+`Telegram, sender not known`. A turn the gateway started itself (a finished process, a scheduled wake) reads
+`Telegram, automatic notice, not a person's words`. Read when a provider is built (a new session). Turns stored before keep
+their text, and `memory_conclude` saves get no such line.
+
 **What a background review may save.** Three `mem0.json` keys, read when a provider is built. All leave today's behaviour
 when absent, and none touches a foreground save or a replayed fact.
 
@@ -158,8 +171,8 @@ there and been imported; Hindsight then holds that text twice.
 On `backend: hindsight` (`hindsight_backend.py`):
 
 - **Queue.** The same `capture_queue.db`, drain worker, retries and `capture_retention` as mem0. A row's `target` is
-  `<hindsight_host>#<bank>`, so no other store's or bank's worker takes it. A wrong key, bank or route (401/403/404) is
-  retried, not dead-lettered. Queued writes keep the date they were said on.
+  `<hindsight_host>#<bank>`, so no other store's or bank's worker takes it. A wrong key or route (401/403/404) is
+  retried, not dead-lettered. A bank that does not exist yet is created by its first write. Queued writes keep the date they were said on.
 - **Several rows at once** (`capture_drain_workers`): a turn waits for its extraction, so one worker sends about 3 turns
   a minute. Turns of one session are still sent one after the other, oldest first, because Hindsight compares a new
   turn with what it already holds (near-duplicate skip, supersession). A turn waiting out a retry does not hold back
@@ -183,8 +196,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   30 seconds within a 300-second batch deadline. Never repeat the whole list to resolve an unknown result.
 - **By filter.** Instead of IDs, pass `filter` (literal substring, 3–500 characters). One `/ext/fleet/select`
   per call searches facts in this bank, including archived facts. `all` and `everything` are literal, not aliases.
-  The client counts spaces as supplied but rejects blank text. Older stores also require three characters after
-  trimming. The dry-run shows up to 25 fact IDs, not text. The selector does not return liveness. In a forget batch,
+  A filter is its trimmed text: the client trims it before it sends it, and a reply names it (`filter`) when that changed it.
+  Only the store decides the length. The dry-run shows up to 25 fact IDs, not text. The selector does not return liveness. In a forget batch,
   the store's `nothing` refusal counts as `already_forgotten`, not a new change. The attempt counts toward the
   hourly cap and the batch continues. A single forget still reports this as not applied.
   It refuses a mass match (at least 90% of the bank or 200 facts); no token for zero matches. No filter restore.
@@ -266,8 +279,8 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   delete by id up to the hard ceiling (100); the ledger row says `force`.
 - **By filter** (needs `hindsight_curate`): the store applies the filter, so the preview and the confirmed run work at any
   size. A match is one fact that holds the text, live, forgotten or superseded, not the turn around it, and `count`,
-  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters; a blank one, `*` and `all`
-  are refused without a request, and the store refuses them too. The token is good for the facts as they were when
+  `total_in_scope`, the floors and the caps count facts. The text must have 3 to 500 characters without the spaces around it,
+  which are not sent; the store decides that. A blank one, `*` and `all` are refused without a request. The token is good for the facts as they were when
   previewed, also for a delete or forget that a maintenance window held (one that changed since: the held row is set aside, and
   nothing of it is done). A delete sends each version along and the store checks it as it deletes; a forget, which can be undone,
   is checked just before. The ledger row says `force` when that lifted the soft cap. Without
@@ -309,7 +322,8 @@ The following destructive-tool behavior applies with `hindsight_atomic_delete` *
   turns are queued.
 - **Recall** is `POST /ext/fleet/recall`, one result per document with up to 3 of its facts joined. `rerank_deadline_ms`
   bounds the whole request. The `temporal_search` window is sent as `temporal_window`; it ranks,
-  it does not filter. `top_k` above 10 is sent, and up to 50 documents come back; a search with an `agent_id` or
+  it does not filter. Each search also sends the time in `temporal_tz` as `query_timestamp`, so where no window is sent (the
+  automatic recall) Hindsight reads "yesterday" and "last week" from the user's day, not the UTC one. `top_k` above 10 is sent, and up to 50 documents come back; a search with an `agent_id` or
   `write_kind` filter scores at most 60 facts, so there documents with several facts can leave fewer than 50. Other
   filters raise an error. Reranking and keyword matching are always on, whatever `rerank` and `keyword_search` say;
   `"hindsight_kill": {"rerank": true}` (or `"keyword"`) turns one off, from the next search on, without a restart.

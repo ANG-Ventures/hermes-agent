@@ -342,7 +342,7 @@ def _live_shaped():
             "destructive_tools_enabled": True, "graph": {"ssh_host": "local", "container": "c"},
             "prefetch_join_timeout_s": 3.0, "rerank": "builtin", "rerank_deadline_ms": 8000,
             "retrieval_kill": {"rerank": False},
-            "prefetch_relevance_floor": {"enabled": True, "min_content_tokens": 1, "min_cosine": 0.1},
+            "prefetch_relevance_floor": {"enabled": True, "min_content_tokens": 1},
             "prefetch_rerank_gate": {"enabled": True, "min_rerank": 0.0},
             "prefetch_rerank_gap": {"enabled": False, "max_gap": 6.0},
             "mem0_history_hint": {"enabled": True},

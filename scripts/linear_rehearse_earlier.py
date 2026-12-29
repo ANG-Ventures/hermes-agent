@@ -5,7 +5,11 @@
 over a second copy that holds only what was confirmed in Linear, so each keeps its id. The board knows today's text of a card and
 only a hash of the text Linear has: where the two differ the fake gets a made-up text, and the rehearsed copy's hashes are
 set to it. The same for a status: a card that is closed now was ``ready``. A revision with an id that Linear never
-confirmed is taken as not there. Comments people wrote in Linear are not made.
+confirmed is taken as not there, except the card of a confirmed comment, the child of a confirmed link (both are on its
+issue) and the parent of one when Linear answered a write of it. The parent of a confirmed link may never have been sent, a
+refused card say: the link is there, the parent's issue is not. The hash of a text about to be sent proves no send: a parent
+with only that is taken as not there and named as uncertain.
+Comments people wrote in Linear are not made.
 
 :func:`enrol_and_roll_back` gives a made-up board such an earlier enrolment.
 """
@@ -18,6 +22,7 @@ import sys
 from pathlib import Path
 
 CLOSED = ("done", "archived", "cancelled")
+NOT_SENT = "a card Linear never got " + "x" * 512   # over the cap of a title: the send filter refuses it
 _LIMITS = ("LARGE_MAX_CARDS", "LARGE_MAX_COMMENTS", "COMPACT_MAX_CARDS", "COMPACT_MAX_COMMENTS", "SPLIT_MAX_CARDS",
            "SPLIT_MAX_COMMENTS", "NEW_COMMENTS_PER_RUN")
 
@@ -59,12 +64,32 @@ def _sync(board: str, verb) -> None:
             return
 
 
-def _confirmed(conn) -> set:
-    """``(kind, key)`` of everything a rolled-back enrolment read back from Linear."""
-    names = [n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
-             if re.fullmatch(r"kanban_linear_out_unenrolled_[0-9a-f]{32}_confirmed", n)]
-    sent = {tuple(r) for r in conn.execute("SELECT kind, key FROM kanban_linear_out_sent")}
-    return {tuple(r) for n in names for r in conn.execute(f'SELECT kind, key FROM "{n}"')} & sent
+def _confirmed(conn) -> tuple[set, set, list]:
+    """``(kind, key)`` of everything a rolled-back enrolment read back from Linear, and those of its cards that were sent
+    and never confirmed themselves: a confirmed comment is on its card's issue and a confirmed link on its child's, so
+    those issues are there. The link says nothing of its parent's: that one counts when a text of it was read back or
+    Linear's reply to a write of it was kept. Last, the parents that may be there: a send was begun, no reply is known."""
+    from hermes_cli import kanban_linear_transport as lt
+    tables = [n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    names = [n for n in tables if re.fullmatch(r"kanban_linear_out_unenrolled_[0-9a-f]{32}_confirmed", n)]
+    card_of = {str(cid): card for cid, card in conn.execute("SELECT id, task_id FROM task_comments")}
+    for name in tables:   # comments deleted on the board since they were sent
+        if re.fullmatch(r"kanban_capture_unenrolled_[0-9a-f]{32}_retained", name):
+            card_of |= {str(cid): card for cid, card in conn.execute(f'SELECT comment_id, task_id FROM "{name}"')}
+    ids = {(kind, key): rid for kind, key, rid in conn.execute("SELECT kind, key, remote_id FROM kanban_linear_out_sent")}
+    sent = set(ids)
+    got = {tuple(r) for n in names for r in conn.execute(f'SELECT kind, key FROM "{n}"')} & sent
+    replied = {iid for iid, in conn.execute("SELECT linear_id FROM kanban_linear_out_stored WHERE kind = 'card'")
+               } if "kanban_linear_out_stored" in tables else set()
+    texts = conn.execute("SELECT card, hash IS NOT NULL FROM kanban_linear_out_text").fetchall()
+    went = {card for card, read_back in texts if read_back} | {
+        key for (kind, key), rid in ids.items() if kind == "card" and lt.linear_id(rid) in replied}
+    links = [key.split(">") for kind, key in got if kind == "link"]
+    held = {card_of.get(key) for kind, key in got if kind == "comment"} | {child for _, child in links}
+    unread = {("card", card) for card in held | {parent for parent, _ in links if parent in went}} & sent - got
+    there = got | unread
+    begun = {card for card, _ in texts}   # a card the send filter refused has none, only its id
+    return there, unread, sorted({p for p, _ in links if p in begun and ("card", p) in sent - there})
 
 
 def _as_it_was(conn, there: set) -> tuple[list, int]:
@@ -75,8 +100,9 @@ def _as_it_was(conn, there: set) -> tuple[list, int]:
     links = {f"{p}>{c}": f"active:{kind or kb.DEFAULT_LINK_KIND}" for p, c, kind in conn.execute(
         "SELECT parent_id, child_id, kind FROM task_links")} | stamps
     links = {key: links[key].partition(":") for kind, key in there if kind == "link" and key in links}
-    links = {key: (mode, kind) for key, (mode, _, kind) in links.items() if kind and set(key.split(">")) <= cards}
-    guards = {(card, field): value for card, field, value in conn.execute("SELECT card, field, hash FROM kanban_linear_out_text")}
+    links = {key: (mode, kind) for key, (mode, _, kind) in links.items() if kind and key.partition(">")[2] in cards}
+    guards = {(card, field): value for card, field, value in conn.execute(
+        "SELECT card, field, COALESCE(hash, sent_hash) FROM kanban_linear_out_text")}
     tables = [n for n, in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
     made_up = 0
     with kb.write_txn(conn):
@@ -102,6 +128,8 @@ def _as_it_was(conn, there: set) -> tuple[list, int]:
                 priority = {str(b): p for p, b in lo.PRIORITY_OUT}.get(bucket, 0)
             conn.execute("UPDATE tasks SET title = ?, body = ?, status = ?, priority = ? WHERE id = ?",
                          (old_title, old_body, "ready" if status in CLOSED else status, priority, card))
+        for card in {key.partition(">")[0] for key in links} - cards:   # its link is in Linear, itself is not: refused again
+            kb._insert_task_row(conn, {"id": card, "title": NOT_SENT, "status": "ready", "created_at": 0})
         conn.executemany("INSERT INTO task_links (parent_id, child_id, kind) VALUES (?, ?, ?)",
                          [(*key.split(">"), kind) for key, (_, kind) in links.items()])
         for name in tables:   # it was never enrolled, but the ids are there and say whose they are
@@ -124,7 +152,7 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
         if (home / name).exists():
             (was / name).symlink_to(home / name)
     with kbc.connect_closing(board=board) as conn:
-        there = _confirmed(conn)
+        there, unread, uncertain = _confirmed(conn)
         ids = {tuple(r) for r in conn.execute("SELECT kind, key FROM kanban_linear_out_sent")}
         with at_home(was):
             dest = kb.kanban_db_path(board)
@@ -142,9 +170,12 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
             now = {tuple(r) for r in conn.execute("SELECT kind, key FROM kanban_linear_out_confirmed")} & there
             texts = conn.execute("SELECT card, field, hash FROM kanban_linear_out_text WHERE hash IS NOT NULL").fetchall()
             stored = conn.execute("SELECT kind, linear_id, sent_hash, stored_hash FROM kanban_linear_out_stored").fetchall()
-    texts = [tuple(r) for r in texts if ("card", r[0]) in now]
+    # what Linear has of an unread card is our last send, not a confirmed text
+    texts = [(card, field, *((None, value) if ("card", card) in unread else (value, None)))
+             for card, field, value in texts if ("card", card) in now]
     with kbc.connect_closing(board=board) as conn, kb.write_txn(conn):
-        conn.executemany("INSERT OR REPLACE INTO kanban_linear_out_text (card, field, hash) VALUES (?, ?, ?)", texts)
+        conn.executemany("INSERT OR REPLACE INTO kanban_linear_out_text (card, field, hash, sent_hash) VALUES (?, ?, ?, ?)",
+                         texts)
         conn.executemany("INSERT OR REPLACE INTO kanban_linear_out_stored VALUES (?, ?, ?, ?)", [tuple(r) for r in stored])
         issues = [lt.linear_id(rid) for key, rid in conn.execute(
             "SELECT key, remote_id FROM kanban_linear_out_sent WHERE kind = 'card'") if ("card", key) in now]
@@ -156,7 +187,8 @@ def seed(board: str, fake, home: Path, work: Path, verb, at_home) -> dict:
     fake.quota = []
     fake.seconds = 0.0
     return {**{f"{kind}s": sum(k == kind for k, _ in now) for kind in ("card", "comment", "link")},
-            "made_up_texts": made_up, "unconfirmed": len(ids - there), "not_made": sorted(f"{k} {key}" for k, key in there - now),
+            "made_up_texts": made_up, "unconfirmed": len(ids - there), "uncertain": uncertain,
+            "not_made": sorted(f"{k} {key}" for k, key in there - now),
             "most_comments": max((len(fake._comments_of(iid)) for iid in issues), default=0)}
 
 

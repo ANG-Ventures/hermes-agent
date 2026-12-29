@@ -64,6 +64,8 @@ def make_legacy(db: Path) -> None:
     conn = sqlite3.connect(db)
     for table in (*D1_TABLES, *D2_TABLES, *D3_TABLES):
         conn.execute(f"DROP TABLE IF EXISTS {table}")
+    conn.execute("DROP TRIGGER IF EXISTS trg_tasks_kind_fixed")
+    conn.execute("DROP TRIGGER IF EXISTS trg_tasks_unit_insert")
     for group in (D2_COLUMNS, D3_COLUMNS):
         for table, names in group.items():
             for name in set(names.split()) & set(columns(conn, table)):

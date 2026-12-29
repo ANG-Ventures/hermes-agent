@@ -84,6 +84,7 @@ _BULLET = re.compile(r"^(\s*)[*+](?=\s)")
 # flush sends the agent's text over it. One row per card, written by that release only, cleared by the confirm after.
 RELEASE_SCHEMA = "CREATE TABLE IF NOT EXISTS kanban_linear_out_agent_release (card TEXT PRIMARY KEY)"
 ORIGIN_LINE_EGRESS = "egress:origin_line:body"   # H1: a local text part led by ``origin:`` never leaves
+HEADER_GAP = "\n\n"   # put by ``kanban_linear_person`` between a header with no line end and Linear's text
 STORED_SCHEMA = ("CREATE TABLE IF NOT EXISTS kanban_linear_out_stored (kind TEXT NOT NULL, linear_id TEXT NOT NULL,"
                  " sent_hash TEXT NOT NULL, stored_hash TEXT NOT NULL, PRIMARY KEY (kind, linear_id))")
 # Large enrollment: a successful issue mutation can precede its recoverable attachment. Keep the exact
@@ -146,7 +147,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
               "kanban_linear_out_move", "kanban_linear_out_history", cap.LINEAR_PANEL_TABLE, "kanban_linear_out_put_back",
               "kanban_linear_out_drift", "kanban_linear_out_drift_at",   # by the first finding (kanban_linear_drift)
-              sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # created by the first release / known value / masked text
+              "kanban_linear_out_person_proof", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # each created by its first row
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 # The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
@@ -394,9 +395,10 @@ def _linear_text(remote_body: Optional[str], local_body: Optional[str]) -> str:
     """H1: Linear's text of a body read back. The transport glued the card's CURRENT local header onto it, and exactly
     those bytes come off again; nothing else is ever taken off, so a Linear text led by ``origin:`` is seen as one
     (:func:`origin_led`)."""
-    body = remote_body or ""
-    header = split_body(local_body)[0]
-    return body[len(header):] if header and body.startswith(header) else body
+    body, header = remote_body or "", split_body(local_body)[0]
+    if not header or not body.startswith(header):
+        return body
+    return body[len(header):] if header.endswith("\n") else body[len(header):].removeprefix(HEADER_GAP)
 
 
 def _text_values(values: dict, local_body: Any = None, *, remote: bool = False) -> dict:
@@ -776,7 +778,7 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
                      (rev.kind, rev.key, rev.generation))
         if evidence := getattr(remote, "checkpoint_record", None):
             from hermes_cli.kanban_linear_checkpoint import confirm
-            confirm(conn, rev.kind, rev.key, rev.generation, evidence, getattr(remote, "checkpoint_state", None))
+            confirm(conn, rev.kind, rev.key, rev.generation, evidence, remote)
         if rev.kind == "link" and rev.remote_id:
             conn.execute(_LINK_BASELINE)
             conn.execute("INSERT OR REPLACE INTO kanban_linear_out_link_kind VALUES (?, ?, ?)",
@@ -990,8 +992,9 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
                 # The pair in Linear was recognised above (the confirmed pair or our own last send). Keep it as the
                 # baseline, so a send that never writes cannot make it look like a person's edit on the next flush.
                 baseline = _text_values(found, local, remote=True)
-                if "initial_priority" in remote:
-                    # The native record owns the provider's initial bucket; keep the distinct local guard.
+                if "initial_priority" in remote or verdict is not None:
+                    # The native record owns the provider's initial bucket; keep the distinct local guard. A
+                    # ``person_edits`` board has judged Linear's, and a send that fails must not make it the baseline.
                     baseline.pop("priority", None)
                 _set_texts(conn, rev.key, baseline, "hash")
             _set_texts(conn, rev.key, sending, "sent_hash")
@@ -1014,15 +1017,15 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return CONFIRMED, ""
     if rev.kind == "comment" and remote and remote.get("comment_refusal"):
         return PENDING, f"comment {rev.key}: {remote['comment_refusal']}"
+    from hermes_cli import kanban_linear_in as li, kanban_linear_person as person
     if rev.kind == "card" and remote and getattr(transport, "person_edits", False):
-        from hermes_cli import kanban_linear_person as person
         return person.after_send(conn, transport, rev, before, remote, raised)
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"
     if remote is None or (raised and (remote == before or remote.get("ack_issue") or _incomplete_record(remote, rev.payload))):
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
-    if rev.kind != "card":
+    if rev.kind != "card" or li.saved_again(conn, transport, rev, remote):   # t_608c7a7b: a person did, during a send without a text
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
     _hold(conn, rev, remote, "readback_mismatch", comments)
     return CONFLICT, "readback_mismatch"
@@ -1559,6 +1562,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                                   (card,)).fetchone()[0])
         if reason.startswith("status_request ") or first.get("status_request"):
             raise LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
+        from hermes_cli import kanban_linear_person as person
+        if getattr(transport, "person_edits", False):
+            return person.release(conn, transport, card, reason, first, stands)
         live = _guarded(first)
         # B3: the found tuple becomes the confirmed one. Priority is a held field when the hold named it or Linear's
         # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now
@@ -1569,17 +1575,16 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
-        from hermes_cli import kanban_linear_person as person
-        before, whole = person.before_release(conn, transport, card, found if stands == "person" else None)
+        before = (cap._state(conn, "card", card) or {}).get("body")
         if stands == "person":   # t_1e895c38: what the mark of a masked text hides is back
-            restored = found if whole or origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
+            restored = found if origin_in_linear(found["body"], before) else km.imported(conn, card, found, before)
             if restored is None:
                 raise LinearOutRefused(REFUSE_MARK, f"refused: the mark '{km.MARK}' in {card}'s Linear "
                                        "text was changed or removed; put it back in Linear, then release again, "
                                        "or let the agent's text stand")
             found, live = restored, {**(live or {}), **restored}
         with _txn(conn):
-            local = (state := cap._state(conn, "card", card) or {}).get("body")   # in here: an agent's edit until now is in it
+            local = (cap._state(conn, "card", card) or {}).get("body")   # in here: an agent's edit until now is in it
             origin = origin_in_linear(found["body"], local)
             if stands == "person" and origin:
                 raise LinearOutRefused(REFUSE_ORIGIN_LINE, f"refused: {card}'s Linear description begins with an "
@@ -1589,14 +1594,10 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             baseline = _text_values(live, local, remote=True)
             if not held_priority and "initial_priority" in first:
                 baseline.pop("priority", None)
-            if getattr(transport, "person_edits", False):
-                found, baseline = person.release(conn, transport, card, reason, first, found, state, baseline, stands,
-                                                 before if whole else local)
-                person.settle_ack(conn, first, {"status", *baseline})
-            elif first.get("ack_issue"):
+            if first.get("ack_issue"):
                 conn.execute("UPDATE kanban_linear_out_issue_ack SET title_hash=?, body_hash=?, status=?, priority=? "
                              "WHERE linear_id=?", (*first["ack_observed"], first["ack_issue"]))
-            km.keep(conn, card, baseline, whole)
+            km.keep(conn, card, baseline)
             _set_texts(conn, card, baseline, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
@@ -1605,7 +1606,6 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END WHERE id = ?",
                              (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
-            person.refuse_to_strand(conn, transport, card, reason, state, stands)
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 
@@ -1774,13 +1774,13 @@ def linear_settings(conn: sqlite3.Connection) -> Optional[tuple[str, dict, cap.E
 
 
 def linear_gate(conn: sqlite3.Connection, *, build: Any = None) -> Optional[Gate]:
-    """The gate of the board file ``conn`` has open (:func:`linear_settings` decides; it may raise
-    :data:`REFUSE_REPAIR`), or None for a file never enrolled for Linear. ``build`` replaces
-    ``kanban_linear_transport.build`` (tests); a failing build is a transport whose reads raise (cards stay pending)."""
-    found = linear_settings(conn)
-    if found is None:
+    """The gate of the board file ``conn`` has open, None if never enrolled for Linear; refused by :func:`linear_settings` and
+    ``person.refuse_claim``. ``build``: for tests. A failing build is a transport whose reads raise (cards stay pending)."""
+    from hermes_cli import kanban_linear_person as person
+    if (found := linear_settings(conn)) is None:
         return None
     _board, settings, enr = found
+    person.refuse_claim(conn, settings)
     try:
         cap.upgrade_link_capture(conn, namespace=enr.namespace, enrollment_id=enr.enrollment_id)
     except cap.CaptureUnsupported as exc:

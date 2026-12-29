@@ -39,8 +39,8 @@ from agent.secret_scope import UnscopedSecretError, get_secret
 from agent.daemon_pool import DaemonThreadPoolExecutor
 from tools.registry import tool_error
 
-from .temporal_parse import created_at_in_window, parse_temporal_window
-from . import conclude_gate, config_schema, confirmation
+from .temporal_parse import created_at_in_window, local_now, parse_temporal_window
+from . import attribution, conclude_gate, config_schema, confirmation
 from .dedup_embed import dedup_embed
 from . import gbrain_recall
 from .turn_search import _TurnSearch
@@ -867,6 +867,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_overfetch = _TEMPORAL_DEFAULT_OVERFETCH
         self._capture = "auto"
         self._capture_provenance = False
+        self._attribute_lane = None
         self._session_id = ""
         self._prefetch_result = ""
         self._prefetch_docs = ""
@@ -1143,12 +1144,12 @@ class Mem0MemoryProvider(MemoryProvider):
         except Exception:
             return set()
 
-    def _hindsight_switches(self) -> Dict[str, bool]:
-        """Search arguments for the legs mem0.json `hindsight_kill` turns off, read fresh like
-        `retrieval_kill`. A block of its own: the canary sets `retrieval_kill` from mem0's results."""
+    def _hindsight_args(self) -> Dict[str, Any]:
+        """The user's time, and the legs `hindsight_kill` turns off (not `retrieval_kill`: mem0's canary sets that)."""
         if self._recall_backend != "hindsight":
             return {}
-        return {f"{leg}_off": True for leg in self._killed_legs("hindsight_kill") & {"rerank", "keyword"}}
+        return {"reference_date": local_now(self._temporal_tz),
+                **{f"{leg}_off": True for leg in self._killed_legs("hindsight_kill") & {"rerank", "keyword"}}}
 
     # -- Prefetch relevance floor (INV-1..7; spec 2026-07-06 prefetch-relevance-floor v0.6) --
     #
@@ -1437,20 +1438,6 @@ class Mem0MemoryProvider(MemoryProvider):
 
 
 
-    @staticmethod
-    def _resolve_orig_lane(kwargs: Dict[str, Any]) -> str:
-        """Best-effort lane/source label for pin-window provenance.
-
-        Gateway sessions pass platform (discord/telegram/etc.). CLI/cron/subagent
-        paths may not have a raw sender id, so lane is required for reversible
-        provenance of pin-on writes where orig_sender_id is absent.
-        """
-        for key in ("platform", "source", "agent_context"):
-            value = str(kwargs.get(key) or "").strip()
-            if value:
-                return value
-        return "unknown"
-
     def initialize(self, session_id: str, **kwargs) -> None:
         # Pin the file the key is loaded from, under the caller-bound profile scope of THIS
         # initialize(): a 401 re-read must come from the same profile's mem0.json, never from
@@ -1502,7 +1489,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 raise RuntimeError("mem0 pin_user_id=true but no canonical user_id is configured")
             self._user_id = configured_user_id
             self._orig_sender_id = raw_gateway_user_id
-            self._orig_lane = self._resolve_orig_lane(kwargs)
+            self._orig_lane = attribution.lane_of(kwargs)
         else:
             # Existing behavior: gateway-provided user_id wins; config/env is only
             # a fallback for CLI/single-user sessions.
@@ -1628,6 +1615,9 @@ class Mem0MemoryProvider(MemoryProvider):
         # source_session_id on memory_conclude writes. Metadata only (the server refuses
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
+        # attribute_turns (default OFF): a captured turn's text starts with its surface and sender.
+        self._attribute_lane = (attribution.lane_of(kwargs)
+                                if self._truthy(self._config.get("attribute_turns", False)) else None)
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -2351,7 +2341,7 @@ class Mem0MemoryProvider(MemoryProvider):
         response = client.search(
             query=query[:self._prefetch_query_chars or None], filters=self._read_filters(), rerank=_pf_rerank,
             rerank_deadline_ms=self._rerank_deadline_ms if _pf_rerank else None,
-            keyword_search=self._keyword_search, top_k=5, **self._hindsight_switches(), **_bound)
+            keyword_search=self._keyword_search, top_k=5, **self._hindsight_args(), **_bound)
         self._observe_rerank_response(response, requested=_pf_rerank)
         results = self._drop_forgotten(self._unwrap_results(response))
         # `floor_outcome` is kept for the daily digest, whose pattern needs the field:
@@ -2755,7 +2745,8 @@ class Mem0MemoryProvider(MemoryProvider):
         return metadata
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
-                  turn_user_at: Optional[float] = None) -> None:
+                  turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
+                  turn_is_machinery: bool = False) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2797,17 +2788,20 @@ class Mem0MemoryProvider(MemoryProvider):
             except Exception as e:  # provenance never costs a capture: enqueue exactly as without it
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
+            attributed = {}
+            if self._attribute_lane:
+                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",
-                                  turn_ordinal=self._capture_turn_ordinal)
+                                  turn_ordinal=self._capture_turn_ordinal, **attributed)
             else:
                 if session_id:
                     self._session_id = session_id
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",
                                   turn_ordinal=self._capture_turn_ordinal,
-                                  provenance=provenance)
+                                  provenance=provenance, **attributed)
         except Exception as e:
             logger.warning("mem0 sync_turn enqueue failed (turn not captured): %s", e)
 
@@ -2911,7 +2905,7 @@ class Mem0MemoryProvider(MemoryProvider):
             deep_k = max(top_k, self._temporal_overfetch) if window else top_k
             native: Dict[str, Any] = {}
             if self._recall_backend == "hindsight":  # ranks by the window itself: no deep pool, no boost
-                deep_k, native = top_k, {"temporal_window": window, **self._hindsight_switches()}
+                deep_k, native = top_k, {"temporal_window": window, **self._hindsight_args()}
             # One question = one recall_events row set: the deep leg is sent with
             # X-Mem0-No-Recall-Log, and runs only when the store is known to honour it for
             # this key (admin key). Otherwise it is skipped and the reranked search stands
@@ -3265,9 +3259,7 @@ class Mem0MemoryProvider(MemoryProvider):
         itself (Hindsight with ``hindsight_curate``) names single facts, up to the mass floor: more are
         refused anyway. Otherwise the whole store is read; that raises ScopeTruncated."""
         select = getattr(client, "select", None)
-        text = filter_arg or ""   # as written: a space at its end is a word's end
-        if not self._atomic_delete() and text.strip().lower() in ("", "*", "all", "everything"):
-            text = ""
+        text = "" if not self._atomic_delete() and filter_arg.lower() in ("", "*", "all", "everything") else filter_arg
         got = select(text, int(self._destructive_cfg["absolute_mass_floor"]), deadline=deadline) if select else None
         if got is not None:
             if self._atomic_delete():
@@ -3735,8 +3727,10 @@ class Mem0MemoryProvider(MemoryProvider):
     def _bulk(self, op: str, client, args: dict, *, atomic_until=None) -> str:
         token = args.get("confirm_token")
         force = bool(args.get("force", False))
+        text = (args.get("filter") or "").strip()   # a filter is its trimmed text, here as in the store
+        used_filter = {"filter": text} if text != args.get("filter") else {}   # for the reply: not what was given
         try:
-            matches, count, total = self._match(client, args.get("filter", ""), deadline=atomic_until)
+            matches, count, total = self._match(client, text, deadline=atomic_until)
         except self.FilterRefused as e:
             return tool_error(str(e))
         except self.ScopeTruncated as e:
@@ -3760,7 +3754,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
         if not token and not ids:
             return json.dumps({"tool": f"memory_{op}", "dry_run": True, "count": 0,
-                               "total_in_scope": total,
+                               "total_in_scope": total, **used_filter,
                                "result": "No memory matched the filter; nothing to do."})
 
         # Dry-run: no token supplied → preview + mint token, delete nothing.
@@ -3781,7 +3775,7 @@ class Mem0MemoryProvider(MemoryProvider):
             minted = self._mint_token(scope, ids, versions, deadline=atomic_until) if ids else None
             resp = {
                 "tool": f"memory_{op}", "dry_run": True, "count": len(ids),
-                "total_in_scope": total, "preview": preview, "confirm_token": minted,
+                "total_in_scope": total, **used_filter, "preview": preview, "confirm_token": minted,
                 "note": cap_note,
             }
             if op == "delete":

@@ -545,7 +545,9 @@ def prepare_api_execution(authority, ref, payload):
     if data and isinstance(content, list):
         from gateway.session_api_media import restore_api_images
         content = restore_api_images(content, data.get('media') or [])
+    # ``requested``: a client sent this turn. A notice queued on an API session has no ``api_turn_v1``.
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
+            'requested': bool(data),
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
             'resume_unanswered': bool(data and data.get('resume_unanswered')),
