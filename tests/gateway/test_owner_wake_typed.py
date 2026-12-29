@@ -95,6 +95,18 @@ def test_unverified_operator_claim_preserves_machine_filter(board):
     assert scan('on') == []
 
 
+@pytest.mark.parametrize('kind', ['capability', 'external'])
+def test_operator_released_human_ask(board, kind):
+    conn, task, _, scan = board
+    assert scan('on') == []
+    reason = ('Need: enable GPU access\nWhy: validation cannot run\nHow to reply: confirm access\n'
+              f'unblock_when: {kind}:gpu')
+    assert kb.block_task(conn, task, kind='needs_input', reason=reason)
+    wait, = waits.open_waits(conn, task, scope='park')
+    assert (wait.kind, wait.release_by) == (kind, 'operator')
+    assert scan('on') == [(wait.opened_event_id, wake.TRIGGER_NEEDS_INPUT)]
+
+
 def test_initial_hold_does_not_name_a_precondition(board):
     conn, task, event, scan = board
     eid = event('blocked', source='initial_status', reason='created with initial_status=blocked')

@@ -185,9 +185,13 @@ def classify_block(legacy: Optional[str], *, conn: sqlite3.Connection, task_id: 
     from hermes_cli import kanban_db_waits as waits, kanban_records
 
     try:
-        kinds = {w.kind for w in waits.open_waits(conn, task_id, scope="park")
-                 if w.opened_event_id == event_id and w.kind in waits.KINDS}
+        linked = [w for w in waits.open_waits(conn, task_id, scope="park")
+                  if w.opened_event_id == event_id and w.kind in waits.KINDS]
     except kanban_records.RecordsUnreadable:
+        return legacy
+    kinds = {w.kind for w in linked}
+    if legacy == TRIGGER_NEEDS_INPUT and any(
+            w.release_by == "operator" and w.kind in ("capability", "external") for w in linked):
         return legacy
     if kinds & {"ruling", "person_step"}:
         typed = TRIGGER_NEEDS_INPUT
@@ -219,12 +223,16 @@ def machine_comment(author: Any, actor_sid: Any, *, conn: sqlite3.Connection, ta
 
     if mode != "off" and comment_id:
         try:
-            row = conn.execute("SELECT actor_kind, actor_proof FROM task_comments WHERE task_id=? AND id=?",
-                               (task_id, comment_id)).fetchone()
-        except (sqlite3.Error, OverflowError):
-            row = None
-        if row and row[0] in kanban_actors.KINDS and row[1] in kanban_actors.PROOFS:
-            kind, proof = row
+            # Read the exact columns on this board, not the archive. The public
+            # Comment model omits actor stamps; this accessor preserves them.
+            from hermes_cli.kanban_archive_read import archived_comments
+
+            cid = int(comment_id)
+            row = archived_comments(conn, [cid]).get(cid, {})
+        except (sqlite3.Error, OverflowError, TypeError, ValueError):
+            row = {}
+        kind, proof = row.get("actor_kind"), row.get("actor_proof")
+        if row.get("task_id") == task_id and kind in kanban_actors.KINDS and proof in kanban_actors.PROOFS:
             typed = kind in ("automation", "worker") or proof in ("run", "cron")
             # An unproven operator claim cannot clear the legacy machine filter.
             if typed or (kind != "unknown" and proof != "none"):
