@@ -14,7 +14,7 @@ import pytest
 from plugins.context_engine.lcm import command, fts_integrity, fts_rebuild, maintenance
 from plugins.context_engine.lcm import db_bootstrap as B
 from plugins.context_engine.lcm.command import handle_lcm_command
-from plugins.context_engine.lcm.config import LCMConfig
+from plugins.context_engine.lcm.config import INTEGRITY_CHECK_INTERVAL_ENV, LCMConfig
 from plugins.context_engine.lcm.dag import SummaryDAG, SummaryNode, build_nodes_fts_spec
 from plugins.context_engine.lcm.engine import LCMEngine
 from plugins.context_engine.lcm.sqlite_util import GuardedConnection
@@ -27,7 +27,7 @@ ROWS = 60
 @pytest.fixture
 def db(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    monkeypatch.setenv(B.INTEGRITY_CHECK_INTERVAL_ENV, "-1")
+    monkeypatch.setenv(INTEGRITY_CHECK_INTERVAL_ENV, "-1")
     monkeypatch.setenv(B.PARITY_CHECK_INTERVAL_ENV, "-1")
     monkeypatch.setattr(B, "INLINE_STRUCTURAL_REBUILD_MAX_ROWS", 0)
     monkeypatch.setattr(fts_rebuild, "HOLD_S", 0.0)  # one statement per transaction

@@ -496,22 +496,42 @@ def _seen(file: sqlite3.Connection) -> _Seen:
                  version == start)
 
 
-def _holds_nothing(path: Path, session_id: str) -> bool:
-    """Whether a file that is not a session's file (``SessionFileDamaged``) holds no session row and no message:
-    what a heat that died before it copied the session left. False for anything that cannot be told, and never
-    True for a file that does not read whole (``quick_check``: a first page gone back to an earlier state shows no
-    table while every row is still in the file) or that holds a table a session's file does not have (another
-    program's database)."""
+def _not_whole(conn: sqlite3.Connection, path: Path) -> str:
+    """Why the file at ``path``, read on ``conn``, cannot be trusted to show all it holds; "" when it can. It has
+    no WAL or journal with bytes beside it, it passes ``quick_check``, and it is no longer than the pages its
+    first page declares: ``quick_check`` walks only those, so a first page gone back to an earlier state (the
+    one-page, no-table header ``create`` first writes among them) reads whole in front of every later page."""
+    if side := _beside(path):
+        return f"{path.name}{side} is beside it and may hold what the file does not"
+    if (health := conn.execute("PRAGMA quick_check").fetchone()[0]) != "ok":
+        return health
+    declared = conn.execute("PRAGMA page_count").fetchone()[0] * conn.execute("PRAGMA page_size").fetchone()[0]
+    if (size := os.stat(path).st_size) > declared:
+        return f"it is {size} bytes long and its first page declares {declared}"
+    return ""
+
+
+def _holds_nothing(path: Path, session_id: str, *, a_session_file: bool = False) -> bool:
+    """THE one place a file that is there is judged to hold nothing, and so may be deleted with nobody asked:
+    0 bytes with no WAL, or it reads whole (``_not_whole``) and holds no session row and no message. With
+    ``a_session_file`` (it was read as a session's file: what a heat that died before it copied a message left)
+    its session row is not counted. False for anything that cannot be told, and for a file that holds a table a
+    session's file does not have (another program's database). A file it says False of is damaged or holds
+    something, and is kept."""
     try:
+        found = session_file.look(path)
+        if found is None or not found.st_size:
+            return found is not None and not _beside(path)
         with closing(session_file._connect(path, session_id, write=False, busy_s=0.0)) as conn:
-            if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            if _not_whole(conn, path):
                 return False
             tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_schema WHERE type = 'table'")}
             if tables - session_file.table_names():
                 return False
             return not any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-                           for table in ("sessions", "messages") if table in tables)
-    except (sqlite3.Error, SessionFileMissing, SessionFileRefused, ValueError):
+                           for table in (("messages",) if a_session_file else ("sessions", "messages"))
+                           if table in tables)
+    except (sqlite3.Error, SessionFileMissing, SessionFileRefused, ValueError, OSError):
         return False
 
 
@@ -545,7 +565,7 @@ def _examine(path: Path, session_id: str, home: Optional[Callable[[Callable[[sql
         return None if _holds_nothing(path, session_id) else _Damaged(str(exc))
     except SessionFileRefused as exc:
         if exc.reason == "empty":
-            return None
+            return None if _holds_nothing(path, session_id) else _Damaged(str(exc))
         raise
     except sqlite3.Error as exc:
         raise _in_use(path, exc) from exc
@@ -1126,19 +1146,16 @@ def _unfinished(made: Path, session_id: str) -> bool:
             return True
     except FileNotFoundError:
         pass
+    # A killed heat's WAL is its own. With it beside the file nothing says the file holds nothing
+    # (``_not_whole``), and the purge would keep it for good.
+    _checkpointed(made, session_id)
     found = _examine(made, session_id)
-    if isinstance(found, _Seen):
-        try:
-            with closing(session_file.open_reader(made, session_id)) as reader:
-                if reader.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is None:
-                    found = None
-        except (sqlite3.Error, SessionFileMissing, SessionFileDamaged, SessionFileRefused):
-            pass  # not shown to hold nothing: kept
+    if isinstance(found, _Seen) and _holds_nothing(made, session_id, a_session_file=True):
+        found = None
     if found is None:
         session_file.discard(made)
         return True
     os.makedirs(made.parent.parent / ".trash", mode=0o700, exist_ok=True)
-    _checkpointed(made, session_id)  # with its WAL beside it the purge would keep it for good
     kept = session_file.to_trash(made, suffix=UNFINISHED)
     logger.warning("%s, which a heat of session %s left unfinished, holds messages and is set aside as %s; "
                    "`hermes sessions purge` deletes it once state.db or the session's file holds them all", made,
@@ -1242,7 +1259,7 @@ Read = Callable[[Callable[[sqlite3.Connection], Any]], Any]
 
 def _why_kept(read: Read, home: Path, path: Path, session_id: str) -> str:
     """Why the file at ``path`` in ``.trash/`` is not shown to be a copy: "" only when it holds no message, or
-    reads whole (``quick_check``) and ``state.db`` or the session's live file holds every one of its messages
+    reads whole (``_not_whole``) and ``state.db`` or the session's live file holds every one of its messages
     alike and every one of its tool attempts (``_held_elsewhere``, one read through ``read``). For ``purge``, which
     deletes on "". No connection
     writes a file in ``.trash/``, so a WAL or journal that holds bytes is not expected and nothing is shown of a
@@ -1262,12 +1279,12 @@ def _why_kept(read: Read, home: Path, path: Path, session_id: str) -> str:
         made = [side for side in ("-wal", "-shm") if session_file.look(Path(f"{path}{side}")) is None]
         seen = _examine(path, session_id)
         if seen is None:
-            return f"it holds 0 bytes and {path.name}{side} is beside it" if (side := _beside(path)) else ""
+            return ""
         if isinstance(seen, _Damaged):
             return f"it cannot be read as a session's file ({seen.detail})"
         with closing(session_file.open_reader(path, session_id)) as reader:
-            if (health := reader.execute("PRAGMA quick_check").fetchone()[0]) != "ok":
-                return f"it does not read whole ({health})"
+            if why := _not_whole(reader, path):
+                return f"it does not read whole ({why})"
         only, attempts, known = _held_elsewhere(read, home, path, session_id)
     except SessionFileMissing:
         return "it is no longer there: another purge took it"
