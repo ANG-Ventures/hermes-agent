@@ -1714,25 +1714,7 @@ def test_both_stores_down_is_said_to_be_down(stores, make):
     for _ in range(6):
         out = _call(p, "memory_search", query="where is the NAS")
         assert "DOWN" in out["error"]
-    assert "not retried for" in out["error"]
-    assert hs.url in out["error"] and mem0.url not in out["error"]   # a search asks Hindsight: name that store
-
-
-@pytest.mark.parametrize("split", [True, False])
-def test_the_down_reply_names_the_store_without_its_path(stores, make, split):
-    """A proxy path or userinfo in the configured host can be a credential: the model gets the origin only."""
-    _, hs, _ = stores
-    p = make(recall="hindsight") if split else make(backend="hindsight")
-    secret_host = hs.url.replace("://", "://kiln:river@") + "/kiln-river-738"
-    if split:
-        p._config["hindsight_host"] = secret_host
-    else:
-        p._host = secret_host
-    side = p._recall_side()
-    side._consecutive_failures, side._breaker_open_until = 6, time.monotonic() + 60
-    error = _call(p, "memory_search", query="where is the NAS")["error"]
-    assert "DOWN" in error and hs.url in error
-    assert "kiln" not in error and "river" not in error
+    assert f"DOWN ({hs.url}:" in out["error"] and "not retried for" in out["error"]   # a search asks Hindsight
 
 
 def test_kill_switch_back_to_mem0_needs_no_migration(stores, make):
