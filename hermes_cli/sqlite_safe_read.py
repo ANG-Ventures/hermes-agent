@@ -39,9 +39,10 @@ _released: deque[str] = deque()
 # object early, while the connection is still open).
 _RELEASE_FUNCTION = f"_hermes_release_{secrets.token_hex(8)}"
 
-# What a short read of a board waits for another thread's raw copy of it: sqlite3's own default lock timeout.
-# The kanban worker's turn-end guard reads that way, so a long copy must not hold up the worker's exit.
-READER_WAIT_SECONDS = 5.0
+# What the kanban worker's turn-end guard waits for another thread's raw copy of the board (sqlite3's own default lock
+# timeout): a long copy must not hold up the worker's exit. Every other reader waits the copy out: a cold 1 GB copy
+# takes longer than this, and a gateway wake that waits is better than one whose read failed.
+TURN_END_WAIT_SECONDS = 5.0
 
 
 class UntrackableConnectionError(RuntimeError):

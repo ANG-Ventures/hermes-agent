@@ -119,11 +119,11 @@ def test_a_stand_in_for_the_spawner_gets_the_board_name(board_home, monkeypatch)
 
 
 @pytest.mark.parametrize("hold", ["offline", "raw_io"])
-def test_the_turn_end_guard_does_not_wait_out_a_raw_copy(board_home, monkeypatch, hold):
+def test_only_the_turn_end_guard_stops_waiting_for_a_raw_copy(board_home, monkeypatch, hold):
     from agent.kanban_stop import _worker_run_ended
     from hermes_cli import sqlite_safe_read as safe
 
-    monkeypatch.setattr(safe, "READER_WAIT_SECONDS", 0.3, raising=False)
+    monkeypatch.setattr(safe, "TURN_END_WAIT_SECONDS", 0.3, raising=False)
     path = kb.kanban_db_path()
     holding, release = threading.Event(), threading.Event()
 
@@ -132,18 +132,24 @@ def test_the_turn_end_guard_does_not_wait_out_a_raw_copy(board_home, monkeypatch
             holding.set()
             release.wait(30)
 
+    def read():
+        kb.connect_readonly().close()
+        read_done.set()
+
     thread = threading.Thread(target=copy, daemon=True)
     thread.start()
     assert holding.wait(10)
+    read_done, reader = threading.Event(), threading.Thread(target=read, daemon=True)
+    reader.start()                      # any other reader, a gateway wake among them
     try:
         started = time.monotonic()
         assert _worker_run_ended("t_abc", "1") is False
         assert time.monotonic() - started < 10
-        assert thread.is_alive()
+        assert thread.is_alive() and not read_done.wait(1)
     finally:
         release.set()
         thread.join(10)
-    kb.connect_readonly().close()       # nothing is left marked
+    assert read_done.wait(10)           # it waited the copy out, and nothing is left marked
 
 
 @pytest.mark.parametrize("lane", ["host_loop", "foreign_lane"])

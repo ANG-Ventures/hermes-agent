@@ -3261,7 +3261,7 @@ def _assert_live_board_tree_write_allowed(path: Path) -> None:
 def connect_readonly(
     db_path: Optional[Path] = None,
     *,
-    board: Optional[str] = None,
+    board: Optional[str] = None, offline_wait: float | None = None,
 ) -> sqlite3.Connection:
     """Open an existing kanban board read-only, failing LOUD on non-boards.
 
@@ -3275,13 +3275,13 @@ def connect_readonly(
       :class:`KanbanDbNotABoardError` — this is the zero-byte fail-open
       the function exists to close.
 
-    Never creates a file, never writes schema, never migrates.
+    Never creates a file, never writes schema, never migrates. ``offline_wait``: see ``connect_tracked``.
     """
     path = db_path if db_path is not None else kanban_db_path(board=board)
-    return _open_board_reader(path, worker=True)
+    return _open_board_reader(path, worker=True, offline_wait=offline_wait)
 
 
-def _open_board_reader(path: Path, *, worker: bool) -> sqlite3.Connection:
+def _open_board_reader(path: Path, *, worker: bool, offline_wait: float | None = None) -> sqlite3.Connection:
     from hermes_cli.kanban_board_ref import check_pin
 
     if not path.exists():
@@ -3290,8 +3290,8 @@ def _open_board_reader(path: Path, *, worker: bool) -> sqlite3.Connection:
             f"<root>/kanban/boards/<slug>/kanban.db (or <root>/kanban.db "
             f"for the '{DEFAULT_BOARD}' board)."
         )
-    from hermes_cli.sqlite_safe_read import READER_WAIT_SECONDS, connect_tracked
-    conn = connect_tracked(path.resolve().as_uri() + "?mode=ro", tracking_path=path, uri=True, offline_wait=READER_WAIT_SECONDS)
+    from hermes_cli.sqlite_safe_read import connect_tracked
+    conn = connect_tracked(path.resolve().as_uri() + "?mode=ro", tracking_path=path, uri=True, offline_wait=offline_wait)
     try:
         assert_is_board_db(path, conn)
         if worker:

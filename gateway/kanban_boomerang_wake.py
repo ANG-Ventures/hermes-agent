@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import tempfile
 import threading
 from pathlib import Path
@@ -1210,8 +1211,6 @@ def _now_iso() -> str:
 
 
 def _readonly(kb: Any, board: Optional[str]) -> Any:
-    import sqlite3
-
     conn = kb.connect_readonly(board=board)
     conn.row_factory = sqlite3.Row
     return conn
@@ -1836,7 +1835,8 @@ def _owner_notice_event(conn: Any, entry: dict) -> bool:
 
 
 def _closed_news(entry: dict) -> bool:
-    """:func:`_owner_notice_event` for a handback row (it carries the claimed ``event_id``); False when unreadable."""
+    """:func:`_owner_notice_event` for a handback row (it carries the claimed ``event_id``). Unreadable: any mechanical
+    wake may be that notice, and a False would drop it at its release on a closed card."""
     if entry.get("event_id") is None:
         return False
     from hermes_cli import kanban_db as kb
@@ -1849,7 +1849,7 @@ def _closed_news(entry: dict) -> bool:
             conn.close()
     except Exception as exc:
         logger.debug("kanban boomerang-wake: owner-notice read for %s failed: %s", entry.get("task_id"), exc)
-        return False
+        return entry.get("kind") == "mechanical_wake"
 
 
 class _YesRefused(RuntimeError):
@@ -2688,6 +2688,8 @@ async def _deliver_one(runner: Any, state: BoomerangWakeState, delegation_id: st
     failures: dict = {}
     try:
         done = await asyncio.to_thread(_board_delivered, row.get("board"), row["task_id"], delegation_id)
+    except sqlite3.OperationalError:   # busy board: the parts may be on it already; the next drain asks again
+        return 0
     except Exception as exc:   # unreadable board: send; the state row still dedupes
         logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
         done = set()
@@ -2929,6 +2931,8 @@ async def _flush_batch(runner: Any, state: BoomerangWakeState, chunk: list, now:
                 continue   # flushed, retried or dropped since the caller's snapshot
             try:
                 done = await asyncio.to_thread(_board_delivered, row.get("board"), row["task_id"], did)
+            except sqlite3.OperationalError:   # busy board: as in _deliver_one
+                continue
             except Exception as exc:   # unreadable board: send; the state row still dedupes
                 logger.debug("kanban boomerang-wake: delivered read for %s failed (%s)", row.get("task_id"), exc)
                 done = set()
@@ -4788,9 +4792,9 @@ async def _release_deferred(runner: Any, claims: dict, state: BoomerangWakeState
             waiting = (now - float(entry.get("claimed_at") or now) < DEADMAN_WAIT_MAX_S
                        and await asyncio.to_thread(review_episode_running, state, board, tid, eid))
             answered = not waiting and await asyncio.to_thread(review_episode_answered, state, board, tid, eid)
-        except Exception as exc:   # unreadable board: the page dispatches as today
-            logger.warning("kanban boomerang-wake: deferred deadman page %s unread (%s); dispatching", key, exc)
-            waiting = answered = False
+        except Exception as exc:   # unreadable board: the page dispatches as today; a busy one is asked next tick
+            waiting, answered = isinstance(exc, sqlite3.OperationalError), False
+            logger.warning("kanban boomerang-wake: deferred deadman page %s unread (%s); waits=%s", key, exc, waiting)
         if waiting:
             continue
         released += 1
@@ -4851,15 +4855,15 @@ def _closed_verdict(entry: dict) -> Optional[tuple]:
 
 
 async def _superseded_by_terminal(runner: Any, entry: dict, reason: str, state: BoomerangWakeState) -> bool:
-    """True = the claim was closed without a ⚠️ line (verdict on the board); False = take the
+    """True = nothing more to do now (closed without a ⚠️ line, or the board was busy); False = take the
     redispatch/lost path."""
     if entry.get("kind") not in _CLOSED_NOTICE_KINDS or not entry.get("delegation_id"):
         return False
     try:
         found = await asyncio.to_thread(_closed_verdict, entry)
-    except Exception as exc:   # unreadable board: keep today's visible path
+    except Exception as exc:   # unreadable board: keep today's visible path; a busy one: the claim stays for next tick
         logger.debug("kanban boomerang-wake: verdict read for %s failed (%s)", entry["task_id"], exc)
-        return False
+        return isinstance(exc, sqlite3.OperationalError)
     if found is None:
         return False
     status, how, summary = found
