@@ -92,6 +92,19 @@ def test_a_turn_on_a_heated_session_fails_at_its_first_store_write(backend, scop
     seed_messages(backend.open(scope_a), "one", {"role": "user", "content": "written at home"})
 
 
+def test_a_heated_session_refuses_its_own_activity_stamp_and_no_other(backend, scope_a):
+    """The stamps of one process share a statement, which the guard of one session aborts for all."""
+    admin = _seeded(backend, scope_a, "one", "two")
+    admin.heat_session("one")
+    sessions = backend.open(scope_a).sessions
+    at = time.time() + 10
+    with pytest.raises(SessionFileRefused):
+        sessions.touch_activity("one", at, description="working")
+    sessions.touch_activity("two", at, description="working")
+    with closing(sqlite3.connect(store_for(scope_a))) as conn:
+        assert conn.execute("SELECT last_activity_at FROM sessions WHERE id = 'two'").fetchone()[0] == at
+
+
 def test_a_store_that_lost_a_guard_is_not_prepared_until_prepare_makes_it_again(backend, scope_a):
     admin = _seeded(backend, scope_a, "one")
     _drop_guards(scope_a)

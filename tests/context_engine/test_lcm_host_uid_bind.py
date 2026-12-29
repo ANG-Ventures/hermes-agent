@@ -6,9 +6,11 @@ Each test drives the real engine, with a restart where a gateway has one.
 import json
 import logging
 import sqlite3
+import time
 from pathlib import Path
 
 import pytest
+from hypothesis import given, strategies as st
 
 from plugins.context_engine.lcm import engine as lcm_engine, reconcile
 from plugins.context_engine.lcm.config import LCMConfig
@@ -354,6 +356,54 @@ def test_a_session_with_more_rows_than_the_cap_is_not_bound(rig, monkeypatch, mo
     monkeypatch.setattr(reconcile.host_uid, "_BIND_ROWS", 7)
     r.start(mode).send([*live, row("n1", "new")])
     assert r.ids() == [m[MESSAGE_UID] for m in live] + ["n1"]
+
+
+@pytest.mark.parametrize("text", [
+    lambda i: f"[IMPORTANT: The user has invoked the skill.]\n\nits long text\n\nwords {i}",  # a typed /skill command
+    lambda i: f"[Wed 2026-11-11 23:{i // 60:02d}:{i % 60:02d} PST] proceed",
+], ids=["same opening", "same words sent at other times"])
+def test_many_messages_alike_at_first_are_not_compared_each_with_each(rig, monkeypatch, text):
+    old = [m for i in range(200) for m in (row(f"u{i}", text(i)), row(f"a{i}", f"answer {i}", "assistant"))]
+    r = rig().start("content").send(without_ids(old)).start()
+    compared, real = [], LCMEngine._user_row_rerenders_stored
+    monkeypatch.setattr(LCMEngine, "_user_row_rerenders_stored",
+                        staticmethod(lambda *texts: compared.append(1) or real(*texts)))
+    r.engine._bind_stored_rows(old, old, len(old))
+    assert r.ids() == [m[MESSAGE_UID] for m in old]
+    assert len(compared) <= len(old)  # each with each: 40,000
+
+
+NOTE = "[Triggering message id: `1` — use as `message_id` for reply/react/pin via the discord tools.]\n\n"
+PIECES = st.lists(st.sampled_from(["a", "b", " ", "\n", "\n\n", "\n\n", STAMPED.removesuffix("proceed"), NOTE,
+                                   "[System note: x]\n\n"]), max_size=8)
+
+
+@given(PIECES, st.data())
+def test_two_user_rows_that_may_be_one_have_the_same_lookup_key(pieces, data):
+    added = [data.draw(st.sampled_from(["", "", STAMPED.removesuffix("proceed"),
+                                        STAMPED.removesuffix("proceed") + NOTE])) for _ in pieces]
+    host, stored = "".join(pieces), "".join(extra + piece for extra, piece in zip(added, pieces))
+    if LCMEngine._user_row_rerenders_stored(host, stored):
+        assert LCMEngine._user_row_lookup_key(host) == LCMEngine._user_row_lookup_key(stored)
+
+
+def test_a_binding_does_not_hold_the_first_message_while_another_process_writes(rig):
+    """Nothing is to be stored, so only the binding needs the write lock."""
+    live = turns(6)
+    r = rig().start("content").send(without_ids(live)).start()
+    own_wait = r.engine._store.connection.execute("PRAGMA busy_timeout").fetchone()
+    other = sqlite3.connect(r.home / "lcm.db", isolation_level=None)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        began = time.monotonic()
+        r.send(live)
+        assert time.monotonic() - began < own_wait[0] / 1000 / 3
+    finally:
+        other.close()
+    assert r.ids() == [None] * 6
+    assert r.engine._store.connection.execute("PRAGMA busy_timeout").fetchone() == own_wait
+    r.start().send(live)
+    assert r.ids() == [m[MESSAGE_UID] for m in live]
 
 
 def hide(r, store_id, by):
