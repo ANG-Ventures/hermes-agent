@@ -15,15 +15,14 @@ import logging
 import threading
 import time
 from types import SimpleNamespace
-from pathlib import Path
 
 import pytest
 
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
-from tools.delegation_store import sidecars
 from utils import gil
 
+from tests.tools._delegation_rows import rows_db
 from tests.tools.test_async_delegation_persistence import (  # noqa: F401
     _isolated_registry,
     _load,
@@ -64,7 +63,6 @@ def _big_done_record(delegation_id: str, size: int = BIG_BYTES) -> dict:
 
 def _seed(records: dict) -> None:
     ad._write_registry_for_tests({"schema_version": 1, "updated_at": time.time(), "records": records})
-    store._REGISTRY_CACHE.clear()
 
 
 def _hold_lock(seconds: float) -> threading.Thread:
@@ -83,205 +81,6 @@ def _hold_lock(seconds: float) -> threading.Thread:
     thread.start()
     assert started.wait(5)
     return thread
-
-
-def test_settled_oversized_record_is_offloaded_to_a_sidecar_with_backup():
-    _seed({"big": _big_done_record("big")})
-    assert store.registry_path().stat().st_size > BIG_BYTES * 0.9
-
-    record, why = store.persist_dispatch(
-        delegation_id="new", durable_spec=_spec(), boot_id="100:1.0", dispatched_at=time.time())
-    assert why is None and record is not None
-
-    path = store.registry_path()
-    after = path.stat().st_size
-    assert after < 64 * 1024, f"registry still {after} bytes after a dispatch"
-    assert list(path.parent.glob(f"{path.name}.pre-compact-*")), "no backup before the migration"
-
-    stub = _load()["records"]["big"]
-    full = sidecars.read_offloaded_record(path, stub)
-    assert full is not None, "sidecar missing or failed its hash"
-    assert full["terminal"]["result"]["summary"] == "x" * (BIG_BYTES // 3)
-    assert full["source"]["tasks"][0]["materialized_prefill_messages"]
-    # The stub keeps identity, so canonical consumers still accept it. With the registry path the
-    # full result comes back from the sidecar; without it, None (the SQLite mirror keeps its own
-    # full result rather than being overwritten with the preview).
-    registry = store.read_registry()
-    assert store.canonical_terminal(registry, "big")["execution_result"] is None
-    full_result = store.canonical_terminal(registry, "big", path=path)["execution_result"]
-    assert full_result["summary"] == "x" * (BIG_BYTES // 3)
-    assert stub["terminal"]["result"]["results"][0]["status"] == "completed"
-    assert "materialized_prefill_messages" not in stub["source"]["tasks"][0]
-
-
-def test_offload_is_idempotent_and_skips_pending_records():
-    pending = _big_done_record("pending")
-    pending["outbox"][0]["state"] = "pending"
-    _seed({"big": _big_done_record("big"), "pending": pending})
-    for i in range(2):
-        store.persist_dispatch(delegation_id=f"n{i}", durable_spec=_spec(), boot_id="100:1.0",
-                               dispatched_at=time.time())
-    path = store.registry_path()
-    assert sorted(p.name for p in sidecars.sidecar_dir(path).iterdir()) == ["big.json"]
-    records = _load()["records"]
-    assert "offloaded" not in records["pending"], "a pending delivery must keep its full body"
-    marker = records["big"]["offloaded"]
-    assert marker["sha256"] == hashlib.sha256((path.parent / marker["sidecar"]).read_bytes()).hexdigest()
-
-
-def test_a_backlog_of_oversized_records_is_offloaded_a_few_per_write():
-    """Every sidecar is fsynced under the registry lock, so one write must not drain a whole
-    backlog (t_ea364620); the following writes finish it."""
-    _seed({f"big{i}": _big_done_record(f"big{i}", size=45_000) for i in range(10)})
-    path = store.registry_path()
-    counts = []
-    for _ in range(3):
-        assert store.admission_refusal() is None
-        counts.append(len(list(sidecars.sidecar_dir(path).glob("*.json"))))
-    assert counts == [4, 8, 10]
-    assert all("offloaded" in record for record in _load()["records"].values())
-
-
-def test_records_waiting_for_offload_reach_their_sidecar_uncompacted():
-    """Compaction strips a day-old record's tool traces and delivered payload body, so it must not
-    touch a record that is still waiting for its sidecar (Prism 9504be3aaf04)."""
-    old = time.time() - 48 * 3600
-    records = {}
-    for i in range(store.MAX_OFFLOADS_PER_WRITE + 1):
-        record = _big_done_record(f"big{i}", size=45_000)
-        record["updated_at"] = old
-        record["terminal"]["result"]["results"][0]["tool_trace"] = [{"tool": "terminal"}]
-        records[f"big{i}"] = record
-    _seed(records)
-    path = store.registry_path()
-    for _ in range(2):
-        assert store.admission_refusal() is None
-    for delegation_id, stub in _load()["records"].items():
-        full = sidecars.read_offloaded_record(path, stub)
-        assert full is not None, delegation_id
-        assert full["terminal"]["result"]["results"][0]["tool_trace"] == [{"tool": "terminal"}], delegation_id
-        assert full["outbox"][0]["payload"]["summary"] == "short", delegation_id
-
-
-def test_pruned_offloaded_record_removes_its_sidecar():
-    _seed({"big": _big_done_record("big")})
-    store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",
-                           dispatched_at=time.time())
-    path = store.registry_path()
-    assert (sidecars.sidecar_dir(path) / "big.json").exists()
-    store.persist_dispatch(delegation_id="n1", durable_spec=_spec(), boot_id="100:1.0",
-                           dispatched_at=time.time(), max_records=1)
-    assert "big" not in _load()["records"]
-    assert not (sidecars.sidecar_dir(path) / "big.json").exists()
-
-
-def test_failed_registry_write_keeps_the_pruned_records_sidecar(monkeypatch):
-    """Prism de9f5c835503: prune unlinked the sidecar before the registry write committed. A write
-    that raises leaves the on-disk registry pointing at a sidecar that no longer exists."""
-    _seed({"big": _big_done_record("big")})
-    store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",
-                           dispatched_at=time.time())
-    path = store.registry_path()
-    sidecar = sidecars.sidecar_dir(path) / "big.json"
-    assert sidecar.exists()
-    # Age the stub past retention so the next prune drops it.
-    with store.locked_registry() as registry:
-        registry["records"]["big"]["updated_at"] = time.time() - store.TERMINAL_RETENTION_SECONDS - 60
-
-    def boom(*_a, **_k):
-        raise OSError(28, "No space left on device")
-
-    real_write = store._write
-    monkeypatch.setattr(store, "_write", boom)
-    _, why = store.persist_dispatch(delegation_id="n1", durable_spec=_spec(), boot_id="100:1.0",
-                                    dispatched_at=time.time())
-    assert why == "registry_error"
-    monkeypatch.setattr(store, "_write", real_write)
-    store._REGISTRY_CACHE.clear()
-    assert sidecar.exists(), "sidecar deleted although the registry write failed"
-    registry = store.read_registry()
-    assert "big" in registry["records"]
-    full = store.canonical_terminal(registry, "big", path=path)["execution_result"]
-    assert full["summary"] == "x" * (BIG_BYTES // 3)
-
-
-def test_pruned_sidecar_is_removed_once_the_write_commits():
-    _seed({"big": _big_done_record("big")})
-    store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",
-                           dispatched_at=time.time())
-    path = store.registry_path()
-    with store.locked_registry() as registry:
-        registry["records"]["big"]["updated_at"] = time.time() - store.TERMINAL_RETENTION_SECONDS - 60
-    store.persist_dispatch(delegation_id="n1", durable_spec=_spec(), boot_id="100:1.0",
-                           dispatched_at=time.time())
-    assert "big" not in _load()["records"]
-    assert not (sidecars.sidecar_dir(path) / "big.json").exists()
-
-
-def test_same_id_replacement_keeps_its_sidecar_after_the_queued_unlink():
-    """Prism c41dd8d3a75b: one transaction prunes an expired offloaded ``big`` and offloads a new
-    ``big`` to the same ``big.json``; the queued unlink must not delete the committed sidecar."""
-    _seed({"big": _big_done_record("big")})
-    store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",
-                           dispatched_at=time.time())
-    path = store.registry_path()
-    with store.locked_registry() as registry:
-        registry["records"]["big"]["updated_at"] = time.time() - store.TERMINAL_RETENTION_SECONDS - 60
-    replacement = _big_done_record("big", size=300_000)
-    text = "y" * 120_000
-    replacement["terminal"]["result"]["summary"] = text
-    with store.locked_registry(path=path) as registry:
-        store._prune(registry, time.time(), path)
-        assert "big" not in registry["records"]
-        registry["records"]["big"] = replacement
-        assert store._offload_oversized(registry, path) == 1
-    store._REGISTRY_CACHE.clear()
-    stub = _load()["records"]["big"]
-    assert (path.parent / stub["offloaded"]["sidecar"]).exists(), "replacement sidecar deleted"
-    full = store.canonical_terminal(store.read_registry(), "big", path=path)["execution_result"]
-    assert full is not None and full["summary"] == text
-
-
-def test_offloaded_lone_surrogate_result_reads_back_in_full():
-    """Prism: the sidecar was encoded with surrogatepass (not UTF-8) and read back with a strict
-    decode, so a lone surrogate made the full body unreadable after the record was stubbed. The
-    registry write itself refuses a lone surrogate (strict checksum), so this drives the offload
-    pass directly on the in-memory registry it receives."""
-    _seed({})
-    path = store.registry_path()
-    record = _big_done_record("big", size=3000)
-    text = "\ud800" + "x" * 40000
-    record["terminal"]["result"]["summary"] = text
-    registry = {"schema_version": 1, "updated_at": time.time(), "records": {"big": record}}
-    assert store._offload_oversized(registry, path) == 1
-    stub = registry["records"]["big"]
-    raw = (path.parent / stub["offloaded"]["sidecar"]).read_bytes()
-    assert raw.isascii()
-    full = sidecars.read_offloaded_record(path, stub)
-    assert full is not None, "sidecar unreadable"
-    assert full["terminal"]["result"]["summary"] == text
-
-
-def test_sidecar_dir_creation_not_durable_offloads_nothing(monkeypatch):
-    """Prism: the first mkdir of <registry>.sidecars/ must be durable in the registry's parent
-    before any stub replaces a full record."""
-    _seed({"big": _big_done_record("big")})
-    path = store.registry_path()
-    assert store._backup_before_first_compaction(path)  # the backup is not under test here
-    real = sidecars.fsync_directory
-
-    def parent_fsync_fails_once_sidecars_exist(directory):
-        if Path(directory) == path.parent and sidecars.sidecar_dir(path).exists():
-            return False
-        return real(directory)
-
-    monkeypatch.setattr(sidecars, "fsync_directory", parent_fsync_fails_once_sidecars_exist)
-    store.persist_dispatch(delegation_id="n0", durable_spec=_spec(), boot_id="100:1.0",
-                           dispatched_at=time.time())
-    monkeypatch.setattr(sidecars, "fsync_directory", real)
-    stub = _load()["records"]["big"]
-    assert "offloaded" not in stub, "record stubbed although the sidecar dir is not durable"
-    assert stub["terminal"]["result"]["summary"] == "x" * (BIG_BYTES // 3)
 
 
 def test_dispatch_survives_a_sibling_holding_the_lock_past_one_timeout(monkeypatch):
@@ -354,13 +153,10 @@ def test_admission_is_not_refused_while_a_finished_result_is_redacted(monkeypatc
     padding = {}
     for i in range(200):
         settled = _big_done_record(f"done{i}", size=3_000)
-        # Never shrunk (below): 9 MB of full records stay in the file the admissions read.
         settled["source"].update(shared_context="x" * 40_000, pad=[0] * 2_000)
         padding[f"done{i}"] = settled
-    monkeypatch.setattr(store, "SHRINK_REGISTRY_BYTES", 1 << 40)
-    monkeypatch.setattr(store, "OFFLOAD_RECORD_BYTES", 1 << 40)
     _seed(padding)
-    assert store.registry_path().stat().st_size > 8_500_000
+    assert rows_db().stat().st_size > 8_500_000
     record, why = store.persist_dispatch(
         delegation_id="unit", durable_spec=_spec(), boot_id="100:1.0", dispatched_at=time.time())
     assert why is None
@@ -401,13 +197,13 @@ def test_record_checksums_never_release_the_gil_under_the_lock(monkeypatch):
         def hexdigest(self):
             return self._digest.hexdigest()
 
-    monkeypatch.setattr(store.hashlib, "sha256", Recording)
+    monkeypatch.setattr(hashlib, "sha256", Recording)
     assert store._record_checksum(record) == expected
     assert max(sizes) < 2048
-    # The write path hashes every record too; only the one whole-file content hash may be large.
+    # The write path hashes every record too, and its row.
     sizes.clear()
     _seed({f"done{i}": _big_done_record(f"done{i}", size=30_000) for i in range(20)})
-    assert sum(size >= 2048 for size in sizes) <= 2
+    assert len(sizes) > 20 and max(sizes) < 2048
 
 
 def test_a_registry_read_never_copies_two_records_in_one_call(monkeypatch):

@@ -148,16 +148,16 @@ def _finished(unit, home, **extra):
 
 
 def test_a_claim_waits_for_a_writer_that_is_dropping_the_event(unit, home, monkeypatch):
-    """The writer holds the lock and has not replaced the file yet: the old file still says pending."""
+    """The writer holds the lock and has not committed yet: the row still says pending."""
     event = _finished(unit, home)
-    real, writing, go_on = store._write, threading.Event(), threading.Event()
+    real, writing, go_on = store.units.save, threading.Event(), threading.Event()
 
     def paused(*args, **kwargs):
         writing.set()
         assert go_on.wait(30)
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(store, "_write", paused)
+    monkeypatch.setattr(store.units, "save", paused)
     dropper = threading.Thread(target=store.acknowledge, args=(event["event_id"],),
                                kwargs={"outcome": "dropped", "reason": "gone", "profile_home": home}, daemon=True)
     dropper.start()
@@ -182,9 +182,8 @@ def test_a_result_that_cannot_be_archived_is_written_by_the_runner_itself(unit, 
     assert _record(unit.did)["state"] == "done" and kept._undelivered() == []
 
 
-def test_the_drain_shrinks_before_it_writes_and_only_when_a_result_waits(unit, home, completions, monkeypatch):
+def test_the_drain_writes_only_when_a_result_waits(unit, home, completions, monkeypatch):
     calls, real = [], store._append_terminal_once
-    monkeypatch.setattr(store, "shrink_registry", lambda path: calls.append("shrink"))
     monkeypatch.setattr(store, "_append_terminal_once", lambda *a, **k: calls.append("write") or real(*a, **k))
     akb._deliver_spilled(home, "200:2.0", {"queued": 0})
     assert calls == []
@@ -192,4 +191,4 @@ def test_the_drain_shrinks_before_it_writes_and_only_when_a_result_waits(unit, h
     store.append_terminal(unit.did, unit.attempt, {"status": "completed", "summary": "x"}, "completed",
                           hand_to_drain=True)
     akb._deliver_spilled(home, "200:2.0", {"queued": 0})
-    assert calls == ["shrink", "write"]
+    assert calls == ["write"]

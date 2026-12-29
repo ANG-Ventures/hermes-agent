@@ -354,7 +354,7 @@ def test_crash_between_mirror_reset_and_json_reopen_still_delivers_exactly_once(
 
     # Crash after whichever of the two writes comes first, before the second one runs.
     writes = []
-    real_write, real_update = store._write, SQLiteDelegationMirror.reset_event_delivery
+    real_write, real_update = store.units.save, SQLiteDelegationMirror.reset_event_delivery
 
     def crash_on_second(kind, real):
         def wrapped(*a, **k):
@@ -365,12 +365,12 @@ def test_crash_between_mirror_reset_and_json_reopen_still_delivers_exactly_once(
             return result
         return wrapped
 
-    monkeypatch.setattr(store, "_write", crash_on_second("json", real_write))
+    monkeypatch.setattr(store.units, "save", crash_on_second("json", real_write))
     monkeypatch.setattr(SQLiteDelegationMirror, "reset_event_delivery", crash_on_second("mirror", real_update))
     with pytest.raises(_Crash):
         ad.reopen_admitted_event(event["event_id"], tmp_path, reason="admitted_not_in_transcript")
     assert len(writes) == 1
-    monkeypatch.setattr(store, "_write", real_write)
+    monkeypatch.setattr(store.units, "save", real_write)
     monkeypatch.setattr(SQLiteDelegationMirror, "reset_event_delivery", real_update)
 
     # Restart: fresh in-memory dedupe, then both boot replays.

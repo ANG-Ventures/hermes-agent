@@ -28,7 +28,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from agent.subagents.redaction import read_log_tail
 from tools import async_delegation_store as _store
-from tools.delegation_store.held import report as report_held, warn_left_behind
+from tools.delegation_store.held import report as report_held
 from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_aside, spilled_results
 from tools.delegation_store.units import UnitsUnavailable
 from tools.delegation_unit_store import (
@@ -978,7 +978,6 @@ def _deliver_spilled(profile_home: Path, boot_id: str, out: dict[str, int]) -> N
     A file goes only once the registry holds its result; one it refuses for good is set aside."""
     path = _store.registry_path(profile_home)
     prune_unclaimed(path)
-    warn_left_behind(path)
     waiting = spilled_results(path)
     if waiting:
         _store.shrink_registry(path)  # less to rewrite under the lock; the units that left these did not

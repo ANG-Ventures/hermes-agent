@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.tools._delegation_rows import stored
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
 from terminal_backends.process_registry import process_registry
@@ -49,7 +50,7 @@ def _dispatch(monkeypatch, session_key):
 
 
 def _record(delegation_id):
-    return json.loads(ad._registry_path().read_text())["records"][delegation_id]
+    return stored()["records"][delegation_id]
 
 
 def _mirror(delegation_id):

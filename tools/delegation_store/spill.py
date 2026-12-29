@@ -18,7 +18,7 @@ from typing import Any, Callable, TypeVar
 
 from tools.delegation_store.sidecars import SIDECAR_ID_UNSAFE
 from tools.delegation_store.records import RegistryError
-from tools.delegation_store.units import Rules, full_record, lost_unit, mode
+from tools.delegation_store.units import Rules, full_record, lost_unit
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -148,17 +148,12 @@ def _keep(spill: Path, content: dict[str, Any]) -> bool:
     return True
 
 
-def remember_record(registry: Path, spill: Path, spilled: dict[str, Any], read: Callable[[], dict[str, Any]],
-                    rules: Rules) -> bool | None:
-    """Put the rows' record of a unit the JSON file lost into its spill file, so the result can be delivered whichever
-    store is kept. ``read``: the JSON file's registry. None when there is no such record; else ``spilled`` has it now, and
-    False means that the file on disk could not take it: only the database has the record then.
-
-    With the switch ``off`` the rows are not asked: nobody writes them, so they may still call a unit running that was
-    cancelled or delivered since. Raises ``UnitsUnavailable`` or ``TimeoutError`` while the database cannot tell."""
-    if mode(registry) == "off":
-        return None
-    lost = lost_unit(registry, spilled["delegation_id"], read(), rules)
+def remember_record(registry: Path, spill: Path, spilled: dict[str, Any], rules: Rules) -> bool | None:
+    """Put the unit's row into the spill file of its result, so the result can be delivered also when the database is
+    moved away. None when there is no row; else ``spilled`` has it now, and False means that the file on disk could not
+    take it: only the database has the record then.
+    Raises ``UnitsUnavailable`` or ``TimeoutError`` while the database cannot tell."""
+    lost = lost_unit(registry, spilled["delegation_id"], rules)
     if lost is None:
         return None
     spilled["lost_unit"] = lost
@@ -182,15 +177,15 @@ def _taken_by_drain(spill: Path, registry: Path) -> bool:
 
 
 def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, Any], *,
-                   lock_timeout: float, budget: float, prepare: Callable[[], Any],
-                   on_refusal: Callable[[], Any], hand_to_drain_of: Path | None = None) -> T | None:
+                   lock_timeout: float, budget: float, on_refusal: Callable[[], Any],
+                   hand_to_drain_of: Path | None = None) -> T | None:
     """``write(timeout)``, retried on a lock timeout until ``budget`` seconds are spent.
 
-    ``content`` (the redacted result) is in ``spill`` before anything here waits (``prepare`` may, too) and until
+    ``content`` (the redacted result) is in ``spill`` before anything here waits and until
     the write lands; a refused write (None) leaves it there for the drain. Raises ``ResultSpilled`` when the lock
     never came free, or at once when the registry itself cannot be read or written. ``budget`` 0: one attempt,
-    no spill, for a caller that comes back. ``on_refusal`` runs whenever the file stays behind: what it needs from the
-    registry is put there now, before somebody repairs the registry by moving it away. ``hand_to_drain_of`` (the
+    no spill, for a caller that comes back. ``on_refusal`` runs when an error leaves the file behind: what it needs from
+    the registry is put there now, before somebody repairs the registry by moving it away. ``hand_to_drain_of`` (the
     registry): a live gateway's drain gets the file first; None once it took it, and this process never touches the lock."""
     attempt_id, deadline = content["attempt_id"], time.monotonic() + budget
     timeout, kept = lock_timeout, False
@@ -207,14 +202,11 @@ def write_or_spill(write: Callable[[float], T], spill: Path, content: dict[str, 
             kept = _keep(spill, content)
             if kept and hand_to_drain_of is not None and _taken_by_drain(spill, hand_to_drain_of):
                 return None
-            prepare()
         while True:
             try:
                 out = write(timeout)
                 if out is not None:
                     remove(spill)
-                elif kept:
-                    left_behind()
                 return out
             except (OSError, RuntimeError) as exc:
                 remaining = deadline - time.monotonic()

@@ -1869,17 +1869,9 @@
   {
     "feature": "async-delegation registry: stamp-keyed read cache (shared read-only object, private copy for writers) and compaction of DELIVERED terminal outbox bodies",
     "tests": [
-      "tests/tools/test_async_delegation_compaction.py::test_compaction_shrinks_registry_and_preserves_pending_and_integrity",
-      "tests/tools/test_async_delegation_compaction.py::test_compaction_leaves_recent_terminal_bodies_alone",
       "tests/tools/test_async_delegation_compaction.py::test_completion_delivered_then_compacted_still_renders_result",
-      "tests/tools/test_async_delegation_compaction.py::test_backup_directory_fsync_unsupported_is_tolerated",
-      "tests/tools/test_async_delegation_compaction.py::test_write_refresh_does_not_trust_value_equal_rewrite",
-      "tests/tools/test_async_delegation_compaction.py::test_failed_backup_leaves_no_artifact_and_blocks_compaction",
-      "tests/tools/test_async_delegation_compaction.py::test_acknowledge_backs_up_the_locked_registry_even_if_cwd_moves",
       "tests/tools/test_async_delegation_compaction.py::test_compacted_resync_onto_empty_mirror_row_never_reopens_delivery",
-      "tests/tools/test_async_delegation_compaction.py::test_delivered_ack_backs_up_the_registry_it_locked_even_if_cwd_moves",
       "tests/tools/test_async_delegation_compaction.py::test_caller_mutating_a_shared_read_never_corrupts_later_reads",
-      "tests/tools/test_async_delegation_compaction.py::test_leftover_backup_still_requires_a_successful_directory_fsync",
       "tests/tools/test_async_delegation_compaction.py::test_compacted_canonical_never_reopens_a_mirror_row_with_a_stub",
       "tests/tools/test_async_delegation_compaction.py::test_compacted_other_attempt_writes_its_result_without_reopening"
     ],

@@ -16,13 +16,13 @@ the same REAL column and was never validated at all.
 """
 from __future__ import annotations
 
-import json
 import queue
 import sqlite3
 from pathlib import Path
 
 import pytest
 
+from tests.tools._delegation_rows import stored
 from tests.tools import test_async_delegation_terminal_receipts as helpers
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
@@ -78,7 +78,7 @@ def test_unbindable_no_envelope_timestamp_quarantines_and_spares_sibling(
         with store.locked_registry() as registry:
             _make_no_envelope_terminal(registry["records"][bad], bad_value)
 
-        persisted = json.loads(store.registry_path().read_text())
+        persisted = stored()
         assert bad in persisted["records"] and good in persisted["records"]
 
         q = queue.Queue()
@@ -87,7 +87,7 @@ def test_unbindable_no_envelope_timestamp_quarantines_and_spares_sibling(
 
         # Evidence preserved: the malformed record is neither dropped nor
         # resealed with a normalized timestamp.
-        after = json.loads(store.registry_path().read_text())
+        after = stored()
         assert bad in after["records"]
         assert after["records"][bad]["terminal"]["completed_at"] == bad_value
         assert Path(ledger_path()).resolve().is_relative_to(tmp_path.resolve())
@@ -117,7 +117,7 @@ def test_unbindable_envelope_payload_timestamp_spares_sibling(
         ad.restore_undelivered_completions(q)
         assert good in [item["delegation_id"] for item in q.queue]
 
-        after = json.loads(store.registry_path().read_text())
+        after = stored()
         assert bad in after["records"]
         payloads = [e["payload"]["completed_at"] for e in after["records"][bad]["outbox"]
                     if e.get("type") == "async_delegation"]
@@ -152,9 +152,9 @@ def _replay_both(monkeypatch, tmp_path, mutate):
         if mutate is not None:
             with store.locked_registry() as registry:
                 _damage_outbox(registry, bad, mutate)
-        before = json.loads(store.registry_path().read_text())["records"][bad]
+        before = stored()["records"][bad]
         payloads = store.enqueue_pending_outbox(current_boot_id="replay-probe")
-        after = json.loads(store.registry_path().read_text())["records"][bad]
+        after = stored()["records"][bad]
         return bad, good, [p["delegation_id"] for p in payloads], before, after
     finally:
         ad._reset_for_tests()
@@ -270,7 +270,7 @@ def test_bindable_timestamp_still_restores_both_records(monkeypatch, tmp_path, g
         assert second in [item["delegation_id"] for item in q.queue]
 
         # Timestamp identity: a valid value is mirrored, never coerced.
-        after = json.loads(store.registry_path().read_text())
+        after = stored()
         assert after["records"][first]["terminal"]["completed_at"] == good_value
         if good_value is not None:
             with ledger_transaction() as conn:

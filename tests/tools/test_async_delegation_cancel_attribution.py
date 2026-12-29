@@ -9,12 +9,12 @@ path, absent on healthy records, and that the schema stays additive
 
 from __future__ import annotations
 
-import json
 import threading
 import time
 
 import pytest
 
+from tests.tools._delegation_rows import stored
 from agent.subagents import background as ad
 from tools import async_delegation_store as store
 from tools.delegation_store.choose import MAX_LIFECYCLE_EVENTS
@@ -102,7 +102,7 @@ def _dispatch(gate=None):
 
 
 def _load():
-    return json.loads(ad._registry_path().read_text(encoding="utf-8"))
+    return stored()
 
 
 def _legacy_record(delegation_id="deleg_legacy", state="running"):

@@ -241,22 +241,7 @@ For `records.conversations`, `shadow` and `on` do the same: a row that fails is 
 
 `records.owed_wakes` controls how the notifier tracks wakes for subscriptions with a conversation ID. With `"off"` (default), the notifier uses the existing delivery path. With `"shadow"`, it also writes wake rows and logs mismatches without changing delivery. With `"on"`, it uses the rows to wake the stored chat and retry unfinished wakes after a restart.
 
-`records.delegation_units` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps each background `delegate_task` unit as a row in `state/delegation_units.db` next to `state/async-delegations.json`:
-
-```yaml
-records:
-  delegation_units: "off"
-```
-
-| Value | Effect |
-|---|---|
-| `"off"` | Only the JSON file is used (default) |
-| `"shadow"` | Rows are written too. Hermes still reads the file, and logs `record_mismatch` once for each unit whose row differs. A damaged database is renamed and rebuilt, unless it has units the file lost |
-| `"on"` | Rows are written and read. An unreadable database stops new background tasks. Finished results are kept until it is readable again, and the refused `delegate_task` call says how many |
-
-The JSON file is written in every mode, so you can switch back to `"off"` at any time. If the file had lost an unfinished unit that only the rows know, its result is no longer delivered: the gateway log names each such unit once (`delegation_unit_left_behind`) and says where the result will be.
-
-`records.turn_facts` is per profile too. It keeps one row for each turn that runs through the durable queue, in that profile's `state.db`: who caused the turn, its question and reply, when it started and ended, and the id its agent ran under. Chats that use the in-process queue (`gateway.chat_queue_in_process: true`, the default) write no rows yet:
+`records.turn_facts` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps one row for each turn that runs through the durable queue, in that profile's `state.db`: who caused the turn, its question and reply, when it started and ended, and the id its agent ran under. Chats that use the in-process queue (`gateway.chat_queue_in_process: true`, the default) write no rows yet:
 
 ```yaml
 records:

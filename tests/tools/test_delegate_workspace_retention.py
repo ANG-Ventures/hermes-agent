@@ -128,12 +128,10 @@ def test_a_run_that_ends_without_a_result_is_still_dated(host, request):
 
 def test_the_background_completion_message_carries_the_line():
     from agent.completion_notices import rendering
-    from tools.delegation_store.sidecars import preview_result
     left = "FILES LEFT on ace-ai in /w: 2 files"
     result = {"task_index": 0, "status": "completed", "summary": "done", "workspace_left": left}
     evt = {"is_batch": True, "delegation_id": "d", "goals": ["g"], "results": [result], "status": "completed"}
     assert left in rendering.format_process_notification({"type": "async_delegation", **evt}).splitlines()
-    assert preview_result({"results": [result]})["results"][0]["workspace_left"] == left
 
 
 def test_the_child_is_told_its_folder_is_temporary(host):

@@ -1,7 +1,6 @@
 """Finished results that the registry cannot take until a person repairs it: kept, counted, and said aloud.
 
-With ``records.delegation_units: on`` a registry that cannot be read refuses every write, and with ``shadow`` or ``on``
-a result whose unit only a damaged database can know has nowhere to go. Such a result stays in its spill file (``spill.py``).
+A registry that cannot be read refuses every write. A result that arrives then stays in its spill file (``spill.py``).
 """
 from __future__ import annotations
 
@@ -12,7 +11,6 @@ from typing import Any, Sequence
 
 from tools import async_delegation_store as store
 from tools.delegation_store import units
-from tools.delegation_store.choose import _TERMINAL_STATES
 from tools.delegation_store.records import RegistryError
 from tools.delegation_store.spill import read_spill, refusal, spill_path
 
@@ -25,20 +23,21 @@ _reported: dict[str, tuple[float, list[str]]] = {}
 
 
 def _needs_database(registry: Path, spill: Path) -> bool:
-    """Whether only the database has the record of this result's unit, as far as can be told. Asks the file on disk."""
+    """Whether only the database can deliver this result, as far as can be told. Asks the file on disk."""
     spilled = read_spill(spill)
     if spilled is None:
         return True
-    if "lost_unit" in spilled or units.mode(registry) == "off":
-        return False
     try:
-        saved = store.remember_record(registry, spill, spilled)
-        if saved is not None:
-            return not saved
-        # The file has the unit, but perhaps only damaged or at an earlier attempt, and would refuse the result.
-        why = refusal(store._load_json(registry, verify_content=True)[0], registry, spilled)
-        return why in ("invalid_record", "superseded") and units.has_attempt(
-            registry, spilled["delegation_id"], spilled["attempt_id"])
+        if "lost_unit" not in spilled and store.remember_record(registry, spill, spilled) is False:
+            return True
+        in_file = units.file_registry(registry, store._ROW_RULES)
+        if in_file is None or "lost_unit" not in spilled:
+            return False
+        # A JSON file is imported when the database is gone. It may have the unit damaged or at an earlier attempt, and
+        # then refuse the result.
+        row_attempt = (spilled["lost_unit"]["record"].get("attempt") or {}).get("attempt_id")
+        return (refusal(in_file, registry, spilled) in ("invalid_record", "superseded")
+                and row_attempt == spilled["attempt_id"])
     except (OSError, RegistryError):
         logger.debug("no record for %s", spill, exc_info=True)
         return True
@@ -52,30 +51,8 @@ def report(registry: Path, kept: Sequence[tuple[Path, dict[str, Any], RegistryEr
         _reported[str(registry)] = time.monotonic(), bound
         logger.error("async_delegation_results_held count=%d need_database=%d dir=%s: the registry refused them: %s%s",
                      len(kept), len(bound), kept[0][0].parent, kept[0][2],
-                     f". Do not move {units.db_path(registry).name} away and do not switch to 'off' before need_database=0: "
+                     f". Do not move {units.db_path(registry).name} away before need_database=0: "
                      f"only it has the units of {bound[:5]}" if bound else "")
-
-
-def warn_left_behind(registry: Path) -> None:
-    """After ``shadow`` or ``on`` the switch is ``off``: name, once, each unfinished unit that only the rows know. Nobody
-    asks the rows from here on, so its result will not be delivered."""
-    if units.mode(registry) != "off" or not units.db_path(registry).exists():
-        return
-    try:
-        left = units.left_behind(registry, store._load_json(registry)[0], _TERMINAL_STATES, store._ROW_RULES)
-    except TimeoutError:
-        return  # being written: the next tick asks again
-    except (OSError, RegistryError) as exc:
-        logger.warning("delegation_units_left_behind path=%s: the switch is off and the rows cannot be read; results of units "
-                       "only they know go to %s: %s", registry, spill_path(registry, "_").parent / "unclaimed", exc)
-        return
-    for delegation_id, record in (left or {}).items():
-        attempt_id = str((record.get("attempt") or {}).get("attempt_id"))
-        route = record.get("route") or {}
-        file = spill_path(registry, attempt_id)
-        logger.warning("delegation_unit_left_behind delegation_id=%s state=%s session_key=%s: the switch is off and only the "
-                       "rows know this unit; its result will not be delivered but kept for 14 days as %s", delegation_id,
-                       record.get("state"), route.get("session_key"), file.parent / "unclaimed" / f"{file.stem}.unknown_record.json")
 
 
 def registry_refusal(reason: str | None, registry: Path) -> dict[str, Any]:
