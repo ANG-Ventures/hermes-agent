@@ -1,12 +1,16 @@
 """Unit policy follows the persisted card through board moves (D3-22)."""
+import json
 import os
 import sqlite3
+from pathlib import Path
 
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_db_dispatch as dispatch, kanban_transfer
 from hermes_cli import kanban_records_schema as schema
 from tests.hermes_cli.test_kanban_delegation_runner_board import BOARD, OTHER
+from tools.async_delegation_kanban import card_body
+from hermes_cli.kanban import run_slash
 
 pytest_plugins = ["tests.hermes_cli.test_kanban_delegation_runner_board"]
 
@@ -17,13 +21,120 @@ def legacy_insert(conn, tid):
                  (tid, tid))
 
 
+def legacy_unit(conn, tid):
+    """The row that delegate_task's launcher wrote before ``card_kind``."""
+    attempt = f"deleg_{tid}:g0|deleg_{tid}:g0:1"
+    conn.execute("INSERT INTO tasks(id,title,body,idempotency_key,assignee,status,created_at) "
+                 "VALUES (?,?,?,?,'worker','ready',1)",
+                 (tid, f"deleg {tid}: do it", "origin: cli\n\n" + card_body(f"deleg_{tid}", attempt, Path("/h")), attempt))
+
+
+def legacy_quote(conn, tid):
+    """An ordinary card whose text quotes a unit's body, with an idempotency key of its own."""
+    legacy_insert(conn, tid)
+    conn.execute("UPDATE tasks SET body=?, idempotency_key='nightly' WHERE id=?",
+                 ("Why did this unit stop?\n" + card_body("deleg_x", "deleg_x:g0:1", Path("/h")), tid))
+
+
+def kinds(board):
+    with kb.connect_closing(board=board) as conn:
+        return dict(conn.execute("SELECT id, card_kind FROM tasks").fetchall())
+
+
+def as_before_identity(board):
+    """The file as an export from before PR 1295 and D3-22 has it."""
+    db = sqlite3.connect(kb.kanban_db_path(board=board))
+    db.executescript("DROP TABLE board_identity; DROP TRIGGER IF EXISTS trg_tasks_unit_insert; "
+                     "DROP TRIGGER trg_tasks_kind_fixed;")
+    db.close()
+
+
+@pytest.mark.parametrize("source,name,plain", [
+    (BOARD, BOARD, "delegation_unit"),  # exported as delegations: every card there ran as a unit
+    ("moved", BOARD, "card"), ("moved", "elsewhere", "card"), (OTHER, BOARD, "card")])
+def test_archive_without_identity(home, source, name, plain):
+    if source == "moved":
+        kb.board_dir(BOARD).rename(kb.board_dir("moved"))
+    with kb.connect_closing(board=source) as conn:
+        conn.execute("DROP TRIGGER IF EXISTS trg_tasks_unit_insert")
+        legacy_insert(conn, "t_plain")
+        legacy_quote(conn, "t_quote")
+        if source != OTHER:
+            legacy_unit(conn, "t_unit")
+    as_before_identity(source)
+    archive = str(home / "old.tar.gz")
+    kanban_transfer.export_board(source, archive)
+    if source != "moved":
+        kb.board_dir(BOARD).rename(kb.board_dir("saved"))
+    kb._INITIALIZED_PATHS.clear()
+    kanban_transfer.import_board(archive, slug=name)
+    want = {"t_plain": plain, "t_quote": plain}
+    assert kinds(name) == (want if source == OTHER else {**want, "t_unit": "delegation_unit"})
+
+
+def test_rename_before_upgrade_backfills_units_only(home):
+    with kb.connect_closing(board=BOARD) as conn:
+        conn.execute("DROP TRIGGER trg_tasks_unit_insert")
+        legacy_unit(conn, "t_unit")
+    kb.board_dir(BOARD).rename(kb.board_dir("moved"))
+    db = sqlite3.connect(kb.kanban_db_path(board="moved"))  # old code: no migration on open
+    legacy_insert(db, "t_plain")
+    legacy_quote(db, "t_quote")
+    db.commit()
+    db.close()
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db(board="moved")
+    want = {"t_unit": "delegation_unit", "t_plain": None, "t_quote": None}
+    assert kinds("moved") == want
+    with kb.connect_closing(board="moved") as conn:  # old code goes on writing after the upgrade
+        legacy_unit(conn, "t_unit2")
+        legacy_insert(conn, "t_plain2")
+    want.update(t_unit2="delegation_unit", t_plain2=None)
+    assert kinds("moved") == want
+    # An export of it, also under the retired name, does not turn the ordinary cards into units.
+    kb.board_aliases_path().write_text('{"delegations":"moved"}')
+    archive = str(home / "moved.tar.gz")
+    kanban_transfer.export_board(BOARD, archive)
+    kanban_transfer.import_board(archive, slug="copy")
+    assert kinds("copy") == {tid: kind or "card" for tid, kind in want.items()}
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_kanban_create_never_makes_a_unit(home, moved):
+    from tools import kanban_tools
+
+    if moved:
+        kb.board_dir(BOARD).rename(kb.board_dir("moved"))
+        kb.board_aliases_path().write_text('{"delegations":"moved"}')
+        kb._INITIALIZED_PATHS.clear()
+    said = json.loads(kanban_tools._handle_create(
+        {"title": "Fix docs", "assignee": "worker", "board": BOARD, "unhomed": True}))
+    assert "only delegate_task" in said["error"]
+    if not moved:
+        assert "only delegate_task" in run_slash(f"--board {BOARD} create Docs --assignee worker")
+    assert kinds("moved" if moved else BOARD) == {}
+
+
+def test_tick_does_not_count_running_units(home, all_assignees_spawnable):
+    """RD-7: ``delegation.max_concurrent_children`` is the only limit on units."""
+    for cap in ("max_spawn", "max_in_progress", "max_in_progress_per_profile"):
+        with kb.connect_closing(board=BOARD) as conn:
+            running, ready = (kb.create_task(conn, title=f"{cap} {i}", assignee="worker") for i in range(2))
+            kb.claim_task(conn, running)
+            dispatch._set_worker_pid(conn, running, os.getpid())
+            res = dispatch.dispatch_once(conn, board=BOARD, spawn_fn=lambda *a, **kw: os.getpid(), **{cap: 1})
+            assert [row[0] for row in res.spawned] == [ready], cap
+
+
 def test_rename_alias_does_not_select_runner(home):
     kb.board_dir(BOARD).rename(kb.board_dir("moved"))
     kb.board_aliases_path().write_text('{"delegations":"moved"}')
     with kb.connect_closing(board="moved") as conn:
         tid = kb.create_task(conn, title="Fix docs", body="Update the README", assignee="worker")
         assert kb.get_task(conn, tid).card_kind == "card"
-        unit = kb.create_task(conn, title="unit", board=BOARD, assignee="worker")
+        named = kb.create_task(conn, title="Fix docs too", board=BOARD, assignee="worker")
+        assert kb.get_task(conn, named).card_kind == "card"
+        unit = kb.create_task(conn, title="unit", board=BOARD, assignee="worker", delegation_unit=True)
         assert kb.get_task(conn, unit).card_kind == "delegation_unit"
 
 
@@ -87,17 +198,17 @@ def test_explicit_launch_after_move(home, all_assignees_spawnable, move):
     else:
         with kb.connect_closing(board=BOARD) as conn:
             conn.execute("DROP TRIGGER trg_tasks_unit_insert")
-            legacy_insert(conn, "t_before")
+            legacy_unit(conn, "t_before")
         kb.board_dir(BOARD).rename(kb.board_dir("moved"))
     kb.board_aliases_path().write_text('{"delegations":"moved"}')
     kb._INITIALIZED_PATHS.clear()
     kb.init_db(board=BOARD)
     with kb.connect_closing(board=BOARD) as conn:
         if move == "legacy_rename":
-            legacy_insert(conn, "t_after")
+            legacy_unit(conn, "t_after")
             for tid in ("t_before", "t_after"):
                 assert kb.get_task(conn, tid).card_kind == "delegation_unit"
-        unit = kb.create_task(conn, title="unit", board=BOARD, assignee="worker")
+        unit = kb.create_task(conn, title="unit", board=BOARD, assignee="worker", delegation_unit=True)
         assert dispatch.spawn_now(conn, unit, board=BOARD, spawn_fn=lambda *a, **kw: os.getpid()) == os.getpid()
         plain = kb.create_task(conn, title="docs", board="moved", assignee="worker")
         assert kb.get_task(conn, plain).card_kind == "card"

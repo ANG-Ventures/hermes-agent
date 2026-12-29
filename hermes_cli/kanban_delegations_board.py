@@ -42,13 +42,31 @@ def conn_is_delegations(conn: sqlite3.Connection) -> bool:
     return _kb.board_for_conn(conn) == DELEGATIONS_BOARD
 
 
-def creation_kind(conn, board):
-    """An explicit delegation request must resolve to the connected file, even after import."""
-    from hermes_cli import kanban_db as kb
+def creation_kind(conn: sqlite3.Connection, delegation_unit: bool, board: Optional[str], door: bool) -> str:
+    """The kind ``create_task`` stores. ``delegation_unit``: delegate_task's launcher says that it makes a unit,
+    whatever its board is called now; the board a caller names never says it. The internal board's own file holds
+    units only (its insert trigger says the same for older code).
 
-    if conn_is_delegations(conn) or (is_delegations_board(board) and kb._conn_is_board(conn, DELEGATIONS_BOARD)):
+    ``door``: a person or an agent creates the card (``hermes kanban create``, ``kanban_create``). Refused on the
+    internal board, and where ``board`` names it as the alias of a renamed one: the unit runner needs a delegation
+    record that such a card does not have, and the wake sweeps skip that board, so an ordinary card there would
+    end without anybody hearing of it."""
+    if delegation_unit:
         return "delegation_unit"
-    return "card"
+    here = conn_is_delegations(conn)
+    if door and (here or is_delegations_board(board)):
+        raise ValueError(f"the {DELEGATIONS_BOARD!r} board is internal: only delegate_task puts work on it; "
+                         "create the card on another board")
+    return "delegation_unit" if here else "card"
+
+
+def unit_evidence(row: str = "") -> str:
+    """SQL, true for a row that delegate_task's launcher wrote: a line of the body starts with the JSON of
+    ``tools.async_delegation_kanban.card_body`` (what the unit runner reads its record by) and names the
+    attempt that is the row's own idempotency key. A card that only quotes a unit's body has another key.
+    ``row``: a prefix, ``NEW.`` in a trigger."""
+    return (f"instr(char(10) || {row}body, char(10) || '{{\"attempt_id\": \"' || {row}idempotency_key || "
+            "'\", \"delegation_id\": \"') > 0")
 
 
 @dataclass(frozen=True)
