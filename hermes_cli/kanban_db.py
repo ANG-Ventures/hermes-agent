@@ -9328,7 +9328,7 @@ def _add_comment_txn(
     # compose comment writes under one outer commit.
     signer = author.strip()
     said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
-    gate = _krc.for_comment(signer, body, run_id, grant_id)
+    gate = _krc.for_comment(conn, task_id, signer, body, run_id, grant_id)
     with write_txn(conn, allow_nested=True, journals=True):
         if grant_id is not None:
             # A grant's expiry is judged when the write lock is held, not when the caller asked
@@ -9725,7 +9725,7 @@ def _insert_comment(
     _krp.record_comment(conn, task_id, body, run_id=run_id)
     _krstate.record_comment(conn, task_id, author, body, run_id=run_id)
     _krv.record_comment(conn, task_id, _krv.read_comment(author, body, run_id=run_id), cur.lastrowid)
-    _krc.commented(conn, task_id, _krc.for_comment(author, body, run_id), cur.lastrowid, created_at)
+    _krc.commented(conn, task_id, _krc.for_comment(conn, task_id, author, body, run_id), cur.lastrowid, created_at)
 
 
 _NO_JOURNAL_BOARD = object()
@@ -16719,6 +16719,9 @@ def request_changes(
                 "VALUES (?, ?, ?, ?, NULL, ?)",
                 (task_id, comment_author, coverage_body, int(current_run_id), now),
             )
+            if kind != "machine":
+                gate = _krc.for_comment(conn, task_id, comment_author, coverage_body, int(current_run_id))
+                _krc.commented(conn, task_id, gate, comment_cur.lastrowid, now)
             _krstate.record_comment(conn, task_id, comment_author, coverage_body, run_id=int(current_run_id))
             _krp.record_comment(conn, task_id, coverage_body, run_id=int(current_run_id))
             _append_event(
@@ -17848,7 +17851,7 @@ def triage_resolve_task(
             return False, close_on_error
         _run_id, _sess_ref = _inline_comment_provenance(task_id)
         said = _krv.read_comment(actor, reason, run_id=_run_id)
-        gate = _krc.for_comment(actor, f"TRIAGE-RESOLVE -> {to}: {reason}", _run_id)
+        gate = _krc.for_comment(conn, task_id, actor, f"TRIAGE-RESOLVE -> {to}: {reason}", _run_id)
 
     from hermes_cli.kanban_ruling_citation import validate_fields
     validate_fields(conn, [("reason", reason)])

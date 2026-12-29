@@ -127,6 +127,8 @@ def test_release_grant_is_checked_at_write_and_read(conn, monkeypatch):
     wrong = grants.mint(conn, verbs=["verdict"], **args)["grant_id"]
     gid = grants.mint(conn, verbs=["release"], **args)["grant_id"]
     with delegated_child_context("sibling"):
+        assert _cli("records", "close", "met", tid, "reason", "--grant", gid) != 0
+        assert close_condition(tid).state == "open"
         assert _cli("records", "close", "waive", tid, "reason", "--grant", gid) != 0
     with delegated_child_context("child"):
         assert _cli("records", "close", "waive", tid, "reason", "--grant", wrong) != 0
@@ -227,3 +229,74 @@ def test_condition_pr_scope(conn, monkeypatch):
                       child_session_ref=kb.derive_session_ref("child"), parent_model="same", child_model="same")["grant_id"]
     with delegated_child_context("child"):
         assert _cli("records", "close", "met", tid, "observed", "--grant", gid) != 0
+
+
+@pytest.mark.parametrize("gate", ["merged.", "**merged**"])
+def test_merge_spellings(conn, monkeypatch, gate):
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    tid = kb.create_task(conn, title="release")
+    kb.add_comment(conn, tid, "apollo", f"close-on: {gate}")
+    assert close_condition(tid).kind == "merge"
+
+
+def test_answer_is_not_a_gate(conn, home, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+    from tests.hermes_cli.test_kanban_close_on_guard import CLOSE_ON_LIB, STARTS
+
+    lib = home / "scripts" / "lib"
+    lib.mkdir(parents=True, exist_ok=True)
+    (lib / "close_on.py").write_text(CLOSE_ON_LIB)
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    tid = kb.create_task(conn, title="answer", close_when="manual")
+    conn.execute("INSERT INTO task_runs(task_id, profile, status, started_at, summary) VALUES (?,?,?,?,?)",
+                 (tid, "worker", "done", 1, f"follow-ups:\n{STARTS}"))
+    kb.add_comment(conn, tid, "apollo", STARTS + " dropped -- not worth doing")
+    assert close_condition(tid).kind == "manual"
+
+
+def test_repeated_gate_keeps_settlement(conn, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    tid = kb.create_task(conn, title="repeat")
+    kb.add_comment(conn, tid, "apollo", "close-on: manual: read")
+    assert _cli("records", "close", "met", tid, "checked") == 0
+    kb.add_comment(conn, tid, "apollo", "close-on: manual: read")
+    row = close_condition(tid)
+    assert (row.state, row.evidence) == ("met", "checked")
+
+
+def test_cron_operator_ancestry_is_not_a_receipt(conn, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+
+    tid = kb.create_task(conn, title="cron", close_when="manual")
+    monkeypatch.setattr(records, "caller_proof", lambda: ("default", "operator"))
+    monkeypatch.setenv(ident.CRON_JOB_ID_ENV, "other")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    kb.add_comment(conn, tid, "default", "close-on: merged")
+    assert close_condition(tid).kind == "manual"
+    assert _cli("records", "close", "waive", tid, "skip") != 0
+    assert close_condition(tid).state == "open"
+    monkeypatch.setenv(ident.CRON_JOB_ID_ENV, "1cd274c546db")
+    monkeypatch.setattr(ident, "cron_comment_receipt", lambda: ("1cd274c546db", "run"))
+    assert _cli("records", "close", "met", tid, "checked") == 0
+    assert close_condition(tid).proof == "machine"
+
+
+def test_sendback_gate(conn, monkeypatch):
+    from hermes_cli import kanban as cli, kanban_records_close as close
+    from tests.hermes_cli.test_kanban_request_changes_coverage_journal import _coverage
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(cli, "_caller_session_id", lambda: "reviewer")
+    tid = kb.create_task(conn, title="review", assignee="builder", close_when="merge")
+    impl = kb.claim_task(conn, tid)
+    assert kb.request_review(conn, tid, summary="ready", reviewer="human", expected_run_id=impl.current_run_id)
+    task = kb.claim_review_task(conn, tid, session_ref=kb.derive_session_ref("reviewer"), operator_claim=True)
+    ok, why = kb.request_changes(conn, tid, reason="rework", claimer="apollo", expected_run_id=task.current_run_id,
+                                 coverage=_coverage(close_on="manual: acceptance pending"))
+    assert ok, why
+    assert close.close_condition(tid).kind == "manual"

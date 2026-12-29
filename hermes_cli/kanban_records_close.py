@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import sqlite3
 import time
@@ -93,14 +94,16 @@ def for_create(body: str | None, value: str | None) -> _Gate | None:
     return rec.prepare("close", read)
 
 
-def for_comment(author: str, body: str, run_id: int | None, grant_id: str | None = None) -> _Gate | None:
+def for_comment(conn, tid, author: str, body: str, run_id: int | None, grant_id: str | None = None) -> _Gate | None:
     def read():
         if "close-on" not in body.lower() and "close_on" not in body:
             return None
         # A run may be the operator's own CLI review claim. Verify the binding
         # under the comment write lock before accepting any such gate.
+        from hermes_cli.kanban_identity import CRON_JOB_ID_ENV
+
         proof = rec.comment_proof(author, run_id=None, grant_id=grant_id)
-        if proof != "operator":
+        if proof != "operator" or os.environ.get(CRON_JOB_ID_ENV):
             return None
         authors = guard._load("our_authors")
         machine = authors.is_machine(body) if authors else body.lstrip().startswith("[review-merge-pass]")
@@ -111,12 +114,12 @@ def for_comment(author: str, body: str, run_id: int | None, grant_id: str | None
             return None
         gates = [str(p.record["close_on"]).strip() for p in posted if p.prose and p.record.get("close_on")]
         if not gates:
-            lines = body.split("\n")
+            lines = guard.without_followup_answers(conn, tid, body).split("\n")
             gates = [m["gate"].strip() for i in sorted(rec._prose(lines))
                      if (m := guard._LINE_RE_FALLBACK.fullmatch(lines[i]))]
         if not gates or not (gate := gates[-1]):
             return None
-        if gate.lower() == "merged":
+        if re.fullmatch(r"merged\.?", gate.strip(" *_`"), re.I):
             return _Gate("merge", None, author, proof, run_id)
         if gate.lower().startswith("manual:"):
             return _Gate("manual", gate.partition(":")[2].strip(), author, proof, run_id)
@@ -160,7 +163,12 @@ def commented(conn, tid, gate, cid, now):
         # Use the comment sequence, not timestamps (same-second writes).
         latest = conn.execute("SELECT json_extract(payload, '$.through_comment') FROM task_events "
                               "WHERE task_id=? AND kind='close_record' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
-        if not latest or cid > latest[0]:
+        if latest and cid <= latest[0]:
+            return
+        # A restatement advances the shadow watermark without reopening a settled gate.
+        if not conn.execute("UPDATE close_conditions SET comment_id=? WHERE task_id=? AND kind=? "
+                            "AND detail IS ? AND state!='open' AND (comment_id IS NULL OR comment_id<?)",
+                            (cid, tid, gate.kind, gate.detail, cid)).rowcount:
             _set(conn, tid, gate, now, cid)
     rec.write(conn, "close", write)
 
@@ -181,7 +189,7 @@ def setup_parser(sub):
 
 
 def _authority(conn, args):
-    from hermes_cli.kanban_identity import cron_comment_receipt
+    from hermes_cli.kanban_identity import CRON_JOB_ID_ENV, cron_comment_receipt
 
     if args.grant:
         row = grants.get(conn, args.grant, args.task_id)
@@ -196,8 +204,13 @@ def _authority(conn, args):
         grants.validate_comment(conn, args.grant, args.task_id, by, f"close-on: {gate}", caller_session_ref=None)
         return grants.granted_author(by, args.grant), "grant"
     who, proof = rec.caller_proof()
-    if proof not in ("operator", "worker_run") and (receipt := cron_comment_receipt()) and receipt[0] in _CLOSERS:
-        return receipt[0], "machine"
+    # Gateway ancestry alone also covers scheduled scripts. Only a receipt can authorize those.
+    if proof != "worker_run":
+        receipt = cron_comment_receipt()
+        if receipt and receipt[0] in _CLOSERS:
+            return receipt[0], "machine"
+        if receipt or os.environ.get(CRON_JOB_ID_ENV):
+            return who, None
     if proof == "operator":
         return who, proof
     return who, None
