@@ -86,7 +86,7 @@ from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_schema as _krs
-from hermes_cli.kanban_db_attrs import sync_body
+from hermes_cli.kanban_db_attrs import before_edit, body_before, sync_body, sync_reopened
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import ask_once, audit_author, comments_inside as _comments_inside, harness_made, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
@@ -13900,8 +13900,8 @@ def edit_task(
     from hermes_cli.kanban_close_on_main import check_body as _close_on_main
     _close_on_main(body, "edit")
     from hermes_cli.kanban_studio_pin import prepare_body, report_notices
-    pin_notices = []
-    body = prepare_body(body, pin_notices)
+    pin_notices, studio = [], []
+    body = prepare_body(body, pin_notices, pending=studio)
     changed_fields = [
         field for field, value in (("title", title), ("body", body), ("priority", priority))
         if value is not None
@@ -13910,6 +13910,7 @@ def edit_task(
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
+        body, old = before_edit(conn, task_id, body, studio[0] if studio else None)
         assignments = []
         params = []
         for field, value in (("title", title), ("body", body), ("priority", priority)):
@@ -13922,12 +13923,9 @@ def edit_task(
             changed_fields.append("result")
         if not assignments:
             return False
-        conn.execute(
-            f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
-            (*params, task_id),
-        )
+        conn.execute(f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?", (*params, task_id))
         if body is not None:
-            sync_body(conn, task_id, body)
+            sync_body(conn, task_id, body, old, studio=studio[0] if studio else "")
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
         if result is None:
@@ -17230,6 +17228,7 @@ def reopen_task(
             " WHERE id = ? AND status = 'done'", (to_status, review_assignee, task_id))
         if upd.rowcount != 1:
             return False, f"task {task_id} changed state concurrently; retry"
+        sync_reopened(conn, task_id)
         if dead_scratch is not None:
             conn.execute(
                 "UPDATE tasks SET workspace_path = NULL WHERE id = ? AND workspace_path = ?",
@@ -17719,6 +17718,7 @@ def invalidate_descendants_for_parent_reopen(
                 "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                 "current_run_id = NULL, consecutive_failures = 0 WHERE id = ?", (row["id"],),
             )
+            sync_reopened(conn, row["id"])
             entry = {
                 "id": row["id"], "prior_status": previous_status,
                 "new_status": "todo", "resume_status": resume_status,
@@ -17793,14 +17793,14 @@ def specify_triage_task(
             params.append(assignee)
             changed_fields.append("assignee")
         params.append(task_id)
+        old = body_before(conn, task_id)
         cur = conn.execute(
-            f"UPDATE tasks SET {', '.join(sets)} "
-            f"WHERE id = ? AND status = 'triage'", tuple(params),
+            f"UPDATE tasks SET {', '.join(sets)} WHERE id = ? AND status = 'triage'", tuple(params),
         )
         if cur.rowcount != 1:
             return False
         if "body" in changed_fields:
-            sync_body(conn, task_id, body)
+            sync_body(conn, task_id, body, old)
         if changed_fields and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(

@@ -1,0 +1,341 @@
+"""Placement rows stay level with the card's text, and the way back to the text loses nothing (t_37b5a355)."""
+import json
+
+import pytest
+
+from hermes_cli import kanban_attr_backfill as backfill, kanban_db as kb, kanban_db_attrs as attrs
+from hermes_cli import kanban_db_dispatch as dispatch, kanban_pause_hold as pause, kanban_worker_pool as pool
+from tests.hermes_cli import test_dispatch_from_rows as rows
+from tests.hermes_cli.test_dispatch_from_rows import _plan, card, tick
+
+board, home = rows.board, rows.home
+
+
+def need(conn, tid):
+    return attrs.requirements(conn, tid)
+
+
+def to_body(capsys, *flags):
+    capsys.readouterr()
+    backfill.main(["--to-body", "--db", str(kb.kanban_db_path()), *flags])
+    return capsys.readouterr().out
+
+
+def text(conn, tid):
+    return kb.get_task(conn, tid).body
+
+
+def diffs(conn, tid):
+    return conn.execute("SELECT count(*) FROM task_events WHERE kind='placement_diff' AND task_id=?", (tid,)).fetchone()[0]
+
+
+# --- 1: a body edit -----------------------------------------------------------------------------
+
+def test_edit_keeps_a_row_removed_by_hand(board):
+    conn, _ = board
+    tid = card(conn, "host: ci-a")
+    attrs.remove_attr(conn, tid, "host")
+    kb.edit_task(conn, tid, body="host: ci-a\nUpdated instructions")
+    assert need(conn, tid).host is None
+    kb.edit_task(conn, tid, body="host: ci-b")
+    assert need(conn, tid).host == "ci-b"
+
+
+@pytest.mark.parametrize("source", ["reroute", "flag", "inherited"])
+def test_edit_outranks_an_older_row(board, source):
+    conn, _ = board
+    tid = card(conn, "host: ci-b\nrequires: docker\nwork")
+    attrs.set_attr(conn, tid, "host", "ci-b", source=source)
+    attrs.set_attr(conn, tid, "requires", "docker", source=source)
+    kb.edit_task(conn, tid, body="work, no pin")
+    assert need(conn, tid).host is None and need(conn, tid).hard == ()
+    attrs.set_attr(conn, tid, "host", "ci-b", source=source)
+    kb.edit_task(conn, tid, body="host: ci-a\nwork")
+    assert need(conn, tid).host == "ci-a"
+
+
+@pytest.mark.parametrize("source", ["reroute", "inherited"])
+def test_removing_a_generated_line_in_shadow_retires_its_row(board, source):
+    """Prism 13ae83d2ea18 on 2265: the line and its row were written together, and deleting the line is the undo."""
+    conn, modes = board
+    modes["placement"] = "shadow"
+    tid = card(conn, "host: ci-b\nrequires: docker (re-routed after BROWSER on ci-a)\nwork")
+    for pair in (("host", "ci-b"), ("requires", "docker"), ("requires", "screen")):
+        attrs.set_attr(conn, tid, *pair, source=source)
+    kb.edit_task(conn, tid, body="host: ci-b\nwork")
+    assert need(conn, tid).host == "ci-b" and need(conn, tid).hard == ("screen",)   # row-only: no line was deleted
+    kb.edit_task(conn, tid, body="work")
+    assert need(conn, tid).host is None and need(conn, tid).hard == ("screen",)
+
+
+def test_edit_never_retires_an_operator_row(board):
+    conn, _ = board
+    tid = card(conn, "host: ci-a\nrequires: docker\nwork")
+    attrs.set_attr(conn, tid, "host", "ci-a", source="operator")
+    attrs.set_attr(conn, tid, "requires", "docker", source="operator")
+    for body in ("work", "host: ci-b\nwork"):
+        kb.edit_task(conn, tid, body=body)
+        assert need(conn, tid).host == "ci-a" and need(conn, tid).hard == ("docker",)
+
+
+def test_prose_edit_keeps_a_reroute(board):
+    conn, _ = board
+    tid = card(conn, "host: ci-a\nwork")
+    attrs.set_attr(conn, tid, "host", "ci-b", source="reroute")
+    attrs.set_attr(conn, tid, "requires", "docker", source="inherited")
+    kb.edit_task(conn, tid, body="host: ci-a\nother work")
+    assert need(conn, tid).host == "ci-b" and need(conn, tid).hard == ("docker",)
+
+
+def test_specify_and_dashboard_are_edits_too(board):
+    from plugins.kanban.dashboard import plugin_api as api
+    conn, _ = board
+    tid = kb.create_task(conn, title="x", assignee="alpha", body="host: ci-a", triage=True)
+    attrs.remove_attr(conn, tid, "host")
+    assert kb.specify_triage_task(conn, tid, body="host: ci-a\nspecified")
+    assert need(conn, tid).host is None
+    api._patch_title_body(conn, tid, api.UpdateTaskBody(body="host: ci-a\nfrom the page"), None)
+    assert need(conn, tid).host is None
+
+
+def test_edit_writes_no_row_when_switched_off(board):
+    conn, modes = board
+    modes.update(attrs="off", placement="off")
+    tid = card(conn, "host: ci-a")
+    before = conn.total_changes
+    statements = []
+    conn.set_trace_callback(statements.append)
+    kb.edit_task(conn, tid, body="host: ci-b")
+    conn.set_trace_callback(None)
+    assert conn.total_changes > before and not [q for q in statements if "task_attrs" in q or "SELECT body" in q]
+
+
+# --- 2: a card that comes back -------------------------------------------------------------------
+
+@pytest.mark.parametrize("way", ["reopen", "descendant", "dashboard"])
+def test_card_back_from_done_gets_its_rows(board, way):
+    from hermes_cli import kanban_status_move as move
+    conn, modes = board
+    modes.update(attrs="off", placement="off")
+    parent = card(conn, "parent")
+    tid = kb.create_task(conn, title="x", assignee="alpha", body="host: ci-a", parents=[parent])
+    conn.execute("UPDATE tasks SET status='done'")
+    modes.update(attrs="shadow", placement="on")
+    backfill.reconcile(conn, apply=True)
+    assert need(conn, tid).host is None
+    if way == "reopen":
+        assert kb.reopen_task(conn, tid, actor="operator", reason="premature completion") == (True, None)
+    elif way == "descendant":
+        kb.invalidate_descendants_for_parent_reopen(conn, parent, author="operator")
+    else:
+        assert move._set_status_direct(conn, tid, "todo")
+    assert need(conn, tid).host == "ci-a"
+
+
+def test_reopen_keeps_a_row_removed_by_hand(board):
+    conn, _ = board
+    tid = card(conn, "host: ci-a")
+    attrs.remove_attr(conn, tid, "host")
+    conn.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+    assert kb.reopen_task(conn, tid, actor="operator", reason="premature completion") == (True, None)
+    assert need(conn, tid).host is None
+
+
+# --- 3: the claim's pause hold -------------------------------------------------------------------
+
+@pytest.fixture
+def paused(monkeypatch):
+    monkeypatch.setattr(pause, "_decide_manifest", lambda *args: None)
+    monkeypatch.setattr(pause, "_fwa_hold", lambda host, cache: ("wait", f"pause_hold ({host}:test)"))
+    monkeypatch.setattr(pause, "follows_origin", lambda: False)
+    monkeypatch.setattr(pause, "soft_release_on", lambda: False)
+    monkeypatch.setattr(pause, "_pin_words", lambda cache: (("ci-a", "ci-b"), {}))
+    monkeypatch.setattr(pause, "_host_names", lambda host, cache: {host})
+
+
+@pytest.mark.parametrize("body,row,claimed", [("host: ci-a", "ci-b", True), ("host: ci-b", "ci-a", False)])
+def test_claim_reads_the_pin_the_dispatcher_read(board, paused, body, row, claimed):
+    conn, modes = board
+    tid = card(conn, body)
+    conn.execute("UPDATE tasks SET origin_host='ci-a' WHERE id=?", (tid,))
+    attrs.set_attr(conn, tid, "host", row, source="reroute")
+    modes["placement"] = "off"
+    with pytest.raises(pause.PauseHeld) if claimed else pytest.MonkeyPatch.context():
+        pause.refuse_if_held(conn, tid)
+    modes["placement"] = "on"
+    if claimed:
+        assert kb.claim_task(conn, tid) is not None
+    else:
+        with pytest.raises(pause.PauseHeld):
+            kb.claim_task(conn, tid)
+
+
+def test_claim_waits_on_unreadable_rows(board, paused):
+    conn, _ = board
+    tid = card(conn, "host: ci-b")
+    conn.execute("UPDATE tasks SET origin_host='ci-a' WHERE id=?", (tid,))
+    conn.execute("ALTER TABLE task_attrs RENAME TO gone")
+    with pytest.raises(pause.PauseHeld, match="attrs_unreadable"):
+        kb.claim_task(conn, tid)
+
+
+# --- 5: the Studio reason an edit generates ------------------------------------------------------
+
+def test_studio_reason_of_an_edit(board, monkeypatch):
+    conn, modes = board
+    monkeypatch.setattr("hermes_cli.kanban_studio_capability.create_reasons", lambda _: {"studio-state"})
+    tid = card(conn, "original")
+    body = "host: studio\nlaunchctl print gui/501"
+    assert kb.edit_task(conn, tid, body=body)
+    assert text(conn, tid) == body
+    row, = attrs.read_attrs(conn, tid, "requires")
+    assert (row.value, row.source, row.reason) == ("studio-state", "reroute", "auto: card names studio_launchd")
+    kb.edit_task(conn, tid, body=body + "\nmore")
+    assert need(conn, tid).hard == ("studio-state",)
+    kb.edit_task(conn, tid, body=body + "\nand more")
+    conn.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+    assert kb.reopen_task(conn, tid, actor="operator", reason="premature completion") == (True, None)
+    assert need(conn, tid).hard == ("studio-state",)
+    kb.edit_task(conn, tid, body="somewhere else")
+    assert need(conn, tid).hard == () and need(conn, tid).host is None
+    modes["placement"] = "shadow"
+    kb.edit_task(conn, tid, body=body)
+    assert "requires: studio-state (auto: card names studio_launchd)" in text(conn, tid)
+    assert need(conn, tid).hard == ("studio-state",)
+    # Switched on with the line still in the text, then edited without it: the word must not get lost.
+    modes["placement"] = "on"
+    kb.edit_task(conn, tid, body=body)
+    assert text(conn, tid) == body and need(conn, tid).hard == ("studio-state",)
+
+
+# --- 4, 6, 7, 8, 9: the way back to the text -----------------------------------------------------
+
+def test_rollback_keeps_ignored_lines_and_the_header(board, capsys):
+    conn, _ = board
+    body = "origin: discord (1) x\nintro\nhost: ci-a\nreach: legal\nrequires:\nkeep me\n"
+    tid = card(conn, body)
+    stored = text(conn, tid)
+    attrs.set_attr(conn, tid, "host", "ci-b", source="reroute")
+    assert to_body(capsys, "--apply").endswith("different=0\n")
+    assert text(conn, tid) == stored.replace("ci-a", "ci-b")
+
+
+def test_rollback_puts_a_new_line_under_the_header(board, capsys):
+    conn, _ = board
+    tid = card(conn, "origin: discord (1) x\nwork")
+    stored = text(conn, tid)
+    attrs.set_attr(conn, tid, "host", "ci-b", source="reroute")
+    attrs.set_attr(conn, tid, "requires", "docker", source="inherited")
+    assert to_body(capsys, "--apply").endswith("different=0\n")
+    header, rest = stored.split("\n", 1)
+    assert text(conn, tid) == f"{header}\nhost: ci-b\nrequires: docker\n{rest}"
+
+
+def test_rollback_keeps_ignored_words_on_a_reach_line(board, capsys, monkeypatch):
+    conn, _ = board
+    cfg = pool.PoolConfig(hosts=("ci-a", "ci-b"), reach_aliases=("build-gw",))
+    monkeypatch.setattr(pool, "read_pool", lambda *a, **kw: cfg)
+    tid = card(conn, "reach: legal, build-gw -- ask them\nwork")
+    attrs.remove_attr(conn, tid, "reach")
+    assert to_body(capsys, "--apply").endswith("different=0\n")
+    assert text(conn, tid).endswith("\n\nreach: legal -- ask them\nwork")
+
+
+@pytest.mark.parametrize("declared,row,stays", [
+    ("host: ci-a\nrequires: docker", ("requires", "docker"), "host: ci-a"),
+    ("requires: screen", ("requires", "docker"), "requires: docker, screen"),
+    ("host: ci-a", ("requires", "docker"), "host: ci-a"),
+])
+def test_rollback_keeps_what_was_never_recorded(board, capsys, declared, row, stays):
+    conn, modes = board
+    modes.update(attrs="off", placement="off")
+    tid = card(conn, declared + "\nnever mirrored")
+    modes.update(attrs="shadow", placement="on")
+    attrs.set_attr(conn, tid, *row, source="inherited")
+    out = to_body(capsys, "--apply")
+    assert out.endswith("different=1\n") and "never recorded" in out
+    assert stays in text(conn, tid) and "requires: docker" in text(conn, tid) and "never mirrored" in text(conn, tid)
+
+
+@pytest.mark.parametrize("body", ["work only", "host: example.com\nwork"])
+def test_rollback_cannot_say_an_unknown_pin_without_a_registry(board, capsys, monkeypatch, body):
+    conn, modes = board
+    monkeypatch.setattr(pool, "known_host_ids", lambda *_, **kw: ())
+    tid = card(conn, body)
+    stored = text(conn, tid)
+    attrs.set_attr(conn, tid, "host", "example.com", source="flag")
+    assert tick(conn).placement_waits[tid].startswith("pin_unknown_host")
+    out = to_body(capsys, "--apply")
+    assert "not representable" in out and out.endswith("different=1\n")
+    assert text(conn, tid) == stored
+    modes["placement"] = "off"
+    assert tid not in tick(conn).placement_waits
+
+
+@pytest.mark.parametrize("old,row,new", [
+    ("host: ci-a", None, "work"),
+    ("work", None, "host: ci-a\nwork"),
+    ("host: ci-b", ("host", "ci-b"), "work"),
+    ("host: ci-a", ("host", "ci-b"), "host: any\nwork"),
+    ("work", ("requires", "docker"), "requires: screen, docker\nwork"),
+])
+def test_no_difference_after_an_edit(board, capsys, old, row, new):
+    conn, _ = board
+    tid = card(conn, old)
+    if row:
+        attrs.set_attr(conn, tid, *row, source="reroute")
+    kb.edit_task(conn, tid, body=new)
+    stored = text(conn, tid)
+    assert to_body(capsys) == "different=0\n"
+    assert to_body(capsys, "--apply") == "different=0\n" and text(conn, tid) == stored
+
+
+# --- 10, 12: what shadow costs and says ----------------------------------------------------------
+
+def test_told_difference_takes_no_write_lock(board):
+    conn, modes = board
+    modes["placement"] = "shadow"
+    tid = card(conn, "host: ci-a")
+    attrs.remove_attr(conn, tid, "host")
+    dispatch._placement_diff(conn, tid, ["pin", "ci-a"], ["local", None])
+    statements = []
+    conn.set_trace_callback(statements.append)
+    dispatch._placement_diff(conn, tid, ["pin", "ci-a"], ["local", None])
+    conn.set_trace_callback(None)
+    assert len(statements) == 1 and diffs(conn, tid) == 1
+
+
+def test_moving_host_lists_are_capped_per_day(board):
+    conn, _ = board
+    tid = card(conn, "work")
+    for n in range(50):
+        dispatch._placement_diff(conn, tid, ["portable", [f"ci-{n}"]], ["portable", None])
+    assert diffs(conn, tid) == attrs.PLACEMENT_DIFFS_PER_DAY
+    conn.execute("UPDATE task_events SET created_at=created_at-90000 WHERE kind='placement_diff'")
+    dispatch._placement_diff(conn, tid, ["portable", ["next day"]], ["portable", None])
+    assert diffs(conn, tid) == attrs.PLACEMENT_DIFFS_PER_DAY + 1
+
+
+def test_real_planned_shadow_tick_answers_as_off(board, monkeypatch):
+    conn, modes = board
+    monkeypatch.setattr(pool.SpilloverPlan, "take", lambda *a, **kw: None)   # spawn_limit bounds local starts only
+    same = card(conn, "host: ace-ai")
+    moved = card(conn, "host: ace-ai")
+    attrs.set_attr(conn, moved, "host", "ace-media", source="reroute")
+    freed = card(conn, "host: ace-ai\nwork")
+    attrs.remove_attr(conn, freed, "host")
+
+    def answers(mode):
+        modes["placement"] = mode
+        result = tick(conn, _plan(), dry=False)
+        assert not result.spawned
+        return result.routes, result.placement_waits, result.unknown_pins
+
+    off = answers("off")
+    assert {r["task_id"]: r["host"] for r in off[0]} == dict.fromkeys((same, moved, freed), "ace-ai")
+    for _ in range(3):
+        assert answers("shadow") == off
+    assert [diffs(conn, tid) for tid in (same, moved, freed)] == [0, 1, 1]
+    pair = json.loads(json.loads(conn.execute(
+        "SELECT payload FROM task_events WHERE kind='placement_diff' AND task_id=?", (moved,)).fetchone()[0])["pair"])
+    assert (pair[0][0][1], pair[1][0][1]) == ("ace-ai", "ace-media")

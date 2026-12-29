@@ -16,6 +16,9 @@ NAMES = ("repo", "work_kind", "scope_path", "no_pr", "keep_alive", "publish_ok",
          "capability_gap", "requires", "host", "reach")
 SOURCES = ("flag", "body", "inherited", "skill", "reroute", "operator", "backfill")
 STRENGTHS = ("hard", "soft")
+PLACEMENT = ("host", "requires", "reach")
+PLACEMENT_DIFFS_PER_DAY = 4   # per card; a pair holds host lists that move with the pool
+STUDIO_NOTE = "auto: card names "   # kanban_studio_pin.prepare_body's reason: the word was generated, nobody wrote it
 
 
 @dataclass(frozen=True)
@@ -245,7 +248,56 @@ def replace_body(conn, task_id, wanted):
         _insert(conn, task_id, name, value, strength, "body", None)
 
 
-def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str]) -> None:
+def body_before(conn, task_id) -> Optional[str]:
+    """The stored text, read in the edit's own transaction ahead of its UPDATE. None: nothing records it."""
+    if record_switch.mode("attrs") == "off":
+        return None
+    from hermes_cli import kanban_db as kb
+
+    task = kb.get_task(conn, task_id)
+    return (task.body if task else None) or ""
+
+
+def before_edit(conn, task_id, body, studio):
+    """``(text to store, stored text)`` of an edit. With placement on, a generated Studio reason is a row only."""
+    from hermes_cli.kanban_studio_pin import add_studio_reason
+
+    if studio and record_switch.mode("placement") != "on":
+        body = add_studio_reason(body, studio)
+    return body, body_before(conn, task_id) if body is not None else None
+
+
+def _placement_pairs(body):
+    return {(r.name, r.value) for r in board_attrs(body) if r.name in PLACEMENT}
+
+
+def _apply_edit(conn, task_id, old, body, studio):
+    """What an edit changed outranks an older row, except one an operator set; what it left alone keeps its row, or
+    keeps having none. Returns the declarations of the second kind: their row was removed by hand."""
+    before, after = _placement_pairs(old), _placement_pairs(body)
+    pins = {value for name, value in after - before if name == "host"}
+    for row in read_attrs(conn, task_id, *PLACEMENT):
+        pair = (row.name, row.value)
+        generated = row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
+        if row.source not in ("body", "operator") and (
+                pair in before - after or row.name == "host" and pins and row.value not in pins
+                or pair in after - before and row.strength == "soft"
+                or generated and pair not in after and (studio == "" or ("host", "studio") not in after)):
+            remove_attr(conn, task_id, *pair)
+    if studio and ("requires", "studio-state") not in after and not any(
+            r.value == "studio-state" and r.source != "body" and r.strength == "hard"
+            for r in read_attrs(conn, task_id, "requires")):
+        set_attr(conn, task_id, "requires", "studio-state", source="reroute", reason=studio)
+    live = {(r.name, r.value) for r in read_attrs(conn, task_id, *PLACEMENT)}
+    ever = {tuple(r) for r in conn.execute(
+        "SELECT DISTINCT name, value FROM task_attrs WHERE task_id=? AND name IN (?,?,?)", (task_id, *PLACEMENT))}
+    return (before & after & ever) - live
+
+
+def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str], old: Optional[str] = None,
+              *, studio: Optional[str] = None) -> None:
+    """Project ``body`` into rows. An edit passes ``old`` (:func:`body_before`), and what it found out about a bare
+    Studio pin: ``studio`` is the generated reason, "" when the text needs none, None when nobody looked."""
     mode = record_switch.mode("attrs")
     if mode == "off":
         return
@@ -253,10 +305,18 @@ def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str]) -> No
 
     try:
         with kb.write_txn(conn, allow_nested=True):  # savepoint inside the body writer
+            removed = _apply_edit(conn, task_id, old, body, studio) if old is not None else ()
             actual, wanted = projection(conn, task_id, body)
+            wanted = [w for w in wanted if w[:2] not in removed]
             if actual != wanted:
                 replace_body(conn, task_id, wanted)
     except Exception as exc:
         if mode == "on" or record_switch.mode("placement") == "on" or not conn.in_transaction:  # SQLite may have aborted the outer write
             raise
         records.failed("attrs", exc)
+
+
+def sync_reopened(conn, task_id):
+    """A closed card is outside the backfill: bring its rows level with its text as it goes back to work."""
+    body = body_before(conn, task_id)
+    sync_body(conn, task_id, body, body)
