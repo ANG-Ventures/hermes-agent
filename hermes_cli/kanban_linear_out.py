@@ -150,8 +150,15 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_person_proof", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # each created by its first row
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
-# The inbound temporary trigger embeds the same fixed selector inside the verb transaction.
-_EXCLUDED = cap.LINEAR_EXCLUDED_SELECT
+
+
+class _ExcludedSelector:
+    # linear_in embeds this in its temporary trigger. Resolve the board switch at verb time, not import.
+    def __str__(self):
+        return cap._gating_query(cap.LINEAR_EXCLUDED_SELECT)
+
+
+_EXCLUDED = _ExcludedSelector()
 _has_excluded = cap.has_linear_exclusion_table
 included = cap.linear_card_included
 excluded_cards = cap.linear_excluded_cards
@@ -1612,11 +1619,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
 
 
 def _gating_parents(conn: sqlite3.Connection, task_id: str) -> list[str]:
-    from hermes_cli.kanban_db import DEFAULT_LINK_KIND, GATING_LINK_KINDS
-    marks = ", ".join("?" for _ in GATING_LINK_KINDS)
-    return [str(r[0]) for r in conn.execute(
-        f"SELECT parent_id FROM task_links WHERE child_id = ? AND COALESCE(kind, ?) IN ({marks}) "
-        "ORDER BY parent_id", (task_id, DEFAULT_LINK_KIND, *GATING_LINK_KINDS)).fetchall()]
+    return [str(pid) for pid in kb.gating_parents(conn, task_id)]
 
 
 def conflict_hold(conn: sqlite3.Connection, card: str) -> Optional[str]:
