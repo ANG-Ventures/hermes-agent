@@ -1448,13 +1448,13 @@ def _resolve_review_provider() -> tuple:
     overrides, provider, model_name, binding = {}, None, "", None
     try:
         from hermes_cli.config import load_config_readonly
+        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
         from hermes_cli.runtime_provider import resolve_runtime_provider
         binding = _resolve_review_runtime(load_config_readonly())
         model_name = binding.model
-        rp = resolve_runtime_provider(
-            requested=binding.provider, target_model=binding.model,
-            explicit_api_key=binding.explicit_api_key, explicit_base_url=binding.explicit_base_url,
-        )
+        rp = resolve_runtime_provider(**fallback_entry_runtime_kwargs(
+            {"provider": binding.provider, "model": binding.model, "api_key": binding.explicit_api_key,
+             "base_url": binding.explicit_base_url}, "auxiliary.curator"))
         provider = rp.get("provider") or binding.provider
         overrides = _merge_request_overrides(rp.get("request_overrides"), binding.request_overrides.get("extra_body"))
         if isinstance(rp.get("model"), str) and rp["model"].strip():

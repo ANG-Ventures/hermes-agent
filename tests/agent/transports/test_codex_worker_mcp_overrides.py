@@ -66,7 +66,7 @@ def _migrated_server_names(tmp_path) -> set[str]:
     return set(tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))["mcp_servers"])
 
 
-def test_worker_overrides_target_the_migrated_server(launch, tmp_path):
+def test_worker_overrides_target_the_migrated_server(launch, tmp_path, kanban_worker):
     """Producer/consumer contract: every ``-c mcp_servers.<name>.env.*`` override the worker
     launcher emits names an entry the migration actually writes to config.toml."""
     overrides = launch({

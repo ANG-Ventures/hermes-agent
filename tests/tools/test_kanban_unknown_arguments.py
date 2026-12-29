@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 
 
-def test_review_unknown_argument_rejects_before_handoff(tmp_path, monkeypatch):
+def test_review_unknown_argument_rejects_before_handoff(tmp_path, monkeypatch, kanban_worker):
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))

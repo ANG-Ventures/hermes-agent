@@ -769,7 +769,7 @@ def gated_ready_children(kb: Any, conn: Any, task_id: str) -> list[dict]:
 class WakeState:
     """Board cursors + held events + last-wake times, persisted as JSON."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, snapshot=None) -> None:
         self.path = path
         self.cursors: dict[str, int] = {}
         self.pending: dict[str, dict] = {}   # "board|task" -> card dict
@@ -785,13 +785,19 @@ class WakeState:
         self.moves_woken: dict[str, float] = {}  # t_acf9069c: "board|event" of a delivered home_moved wake -> when
         self.unread: dict[str, float] = {}  # board seen and not read yet -> since when; its first cursor looks back from there
         self._persisted: Optional[str] = None
-        self._load()
+        if snapshot is None:
+            self._load()
+        else:
+            self._restore(json.loads(snapshot))
 
     def _load(self) -> None:
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             return
+        self._restore(raw)
+
+    def _restore(self, raw):
         if isinstance(raw, dict):
             self.cursors = {str(k): int(v) for k, v in (raw.get("cursors") or {}).items()}
             self.pending = dict(raw.get("pending") or {})
@@ -1465,6 +1471,35 @@ def read_card(kb: Any, board: str, task_id: str) -> Optional[dict]:
         conn.close()
 
 
+def mark_red_carried(runner, board, sub, ids, recorded, delivery):
+    """Only a delivered turn counts toward red-handback suppression."""
+    if not ids:
+        return
+    if not recorded:
+        mark_carried(runner, board, sub["task_id"], ids,
+                     sub.get("platform"), sub.get("chat_id"), sub.get("thread_id"),
+                     who=(sub.get("user_id"), sub.get("user_id_alt")), profile=sub.get("notifier_profile"))
+    seen = runner_state(runner).red_seen
+    for event_id in ids:
+        _ns.note_red_seen(seen, (delivery.get("red_keys") or {}).get(event_id) or (), time.time())
+
+
+class UnlistedOwner(RuntimeError):
+    """No conversation for a legacy owner session key."""
+
+
+def take_owner(runner, entry, board, task_id, events):
+    """Use the actual destination, including deadman reroutes and #alerts redirects."""
+    from gateway.kanban_watchers_notifier import claimant_id
+    from hermes_cli import conversations, kanban_wakes
+
+    cid = conversations.of_key(entry.session_key, profile=owner_profile_of(runner, entry))
+    if not cid:
+        raise UnlistedOwner("owner conversation not listed")
+    return kanban_wakes.gateway_op("owner", board, task_id=task_id, recipient=cid,
+                                   events=events, boot_id=claimant_id())
+
+
 def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[dict]],
                   conversation_id: Optional[str] = None):
     """The live session-store entry that owns a card, or None.
@@ -1474,16 +1509,21 @@ def resolve_owner(store: Any, home_sid: str, read_row: Callable[[str], Optional[
     is followed through the state.db row's ``session_key``. Raises
     ``kanban_home_route.SessionLookupError`` if state.db cannot be read."""
     sid = (home_sid or "").strip()
-    if not sid or sid.startswith("operator:") or store is None:
+    from hermes_cli import record_switch
+
+    recorded = conversation_id and record_switch.mode("owed_wakes") == "on"
+    if store is None or (not recorded and (not sid or sid.startswith("operator:"))):
         return None
     if conversation_id:
         from gateway.kanban_home_route import recorded_chat
 
         chat = recorded_chat(conversation_id)
-        if not chat or not chat.session_key:
+        if not chat or not chat.session_key or (recorded and chat.state != "live"):
             return None
         entry = store.lookup_by_session_key(chat.session_key)
         return entry if getattr(entry, "session_id", None) == chat.current_session_id else None
+    if not sid or sid.startswith("operator:"):
+        return None
     if ":" in sid:
         return store.lookup_by_session_key(sid)
     entry = store.lookup_by_session_id(sid)
@@ -1526,8 +1566,12 @@ def resolve_card_owner(kb: Any, runner: Any, card: dict, current: dict,
 
     from gateway import kanban_wake_defer as _defer
 
-    entry = resolve_owner(getattr(runner, "session_store", None), card["home_sid"], read_row,
-                          None if card.get("recipient") else current.get("home_conversation_id"))
+    from hermes_cli import record_switch
+
+    cid = None if card.get("recipient") else current.get("home_conversation_id")
+    entry = resolve_owner(getattr(runner, "session_store", None), card["home_sid"], read_row, cid)
+    if cid and record_switch.mode("owed_wakes") == "on":
+        return entry  # a typed home never falls through to an unrelated subscriber
     if entry is not None or not kb.is_operator_home(card["home_sid"]) \
             or _defer.human_owner(SimpleNamespace(assignee=current.get("assignee")), ()):
         return entry
@@ -1747,6 +1791,105 @@ async def deliver_turn(runner: Any, entry: Any, text: str,
     return event._gateway_accepted is True
 
 
+async def _scan_inputs(runner, state, now, pr_health, use_default_pr_health):
+    import asyncio
+    from gateway import kanban_wake_defer
+
+    if pr_health is None and use_default_pr_health:
+        pr_health = default_pr_health()
+    try:
+        await asyncio.to_thread(kanban_wake_defer.prepare, runner)
+    except Exception as exc:
+        logger.exception("kanban owner-wake: pending import unavailable (%s); retrying", exc)
+        return None
+    from hermes_cli import kanban_coordinator
+    pointer = await asyncio.to_thread(kanban_coordinator.away)
+    if pointer:
+        snapshot = await asyncio.to_thread(kanban_coordinator.at_home, "gateway-wakes", pointer,
+                                            action="scan", now=now, health=pr_health is not None,
+                                            snapshot=state._serialize(), failures=state.row_failures)
+        state._restore(snapshot)
+        state.row_failures = snapshot["row_failures"]
+        state._persisted = None
+        # Typed cards come from gateway-wakes, but away filters must still stay off.
+        return _Board({})
+    await asyncio.to_thread(scan, state, now, pr_health)
+    return _Board()
+
+
+def _live_items(card, current, now):
+    # t_07ffc6cb: a card that went done/archived while its events were held
+    # needs nothing from its owner any more.
+    live = []
+    for i in card["items"]:
+        stale = _fresh.is_stale_notice if i.get("kind") == "block_loop_detected" else _fresh.is_stale
+        if stale(current.get("status"), str(i.get("kind") or ""), i.get("payload")):
+            _fresh.log_dropped(card["task_id"], str(i.get("kind")), i.get("event_ts"),
+                               "owner-wake", current.get("status"), now)
+        else:
+            live.append(i)
+    return live
+
+
+def _loading_here(chat, hosted):
+    return (chat and chat.state == "live" and chat.profile in hosted
+            and chat.session_key and chat.current_session_id)
+
+
+def _expire_held(state, key, now):
+    card = state.pending[key]
+    # Expire legacy items by their own age, never a fresh event with an old card.
+    fresh = [i for i in card.get("items") or [] if _Board.keeps(i, now)]
+    if len(fresh) != len(card.get("items") or []):
+        logger.warning("kanban owner-wake: dropping %d event(s) of %s held > %ds",
+                       len(card["items"]) - len(fresh), key, PENDING_MAX_AGE_SECONDS)
+        card["items"] = fresh
+    if not fresh:
+        state.pending.pop(key, None)
+
+
+async def _claim_owner(runner, state, key, card, items, entry, mode, now, auto_on, finish):
+    import asyncio
+    from gateway import kanban_boomerang_wake as _ah
+
+    refs = []
+    if mode != "off":
+        try:
+            held = await asyncio.to_thread(take_owner, runner, entry, card["board"], card["task_id"],
+                                           [(i["event_id"], i["kind"]) for i in items])
+        except Exception as exc:
+            logger.exception("kanban owner-wake: cannot claim %s (%s)", key, exc)
+            if mode == "on":
+                if isinstance(exc, UnlistedOwner):
+                    _expire_held(state, key, now)
+                return None
+            held = {}
+        if mode == "on":
+            if held is None:
+                return None
+            items = [i for i in items if str(i["event_id"]) in held]
+            if not items:
+                state.pending.pop(key, None)
+                return None
+        elif len(held or {}) != len(items):
+            logger.warning("record_mismatch name=owed_wakes key=%s owner claim differs", key)
+        refs = list((held or {}).values())
+    if items:
+        before = items
+        items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
+        _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
+        if refs:
+            keep = {str(i["event_id"]) for i in items}
+            handled = [ref for eid, ref in held.items() if eid not in keep]
+            if handled:
+                await finish(card["board"], handled, "handled")
+                refs = [ref for eid, ref in held.items() if eid in keep]
+        if not items:
+            state.pending.pop(key, None)
+            return None
+    return dict(card, items=items, wake_refs=refs)
+
+
 async def tick(runner: Any, *, now: Optional[float] = None,
                pr_health: Optional[PrHealthFn] = None, use_default_pr_health: bool = True,
                state: Optional[WakeState] = None) -> int:
@@ -1768,49 +1911,51 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     now = time.time() if now is None else now
     if state is None:
         state = runner_state(runner)
-    board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
-    if board is None:   # reached with a pointer file only: what the tick marked as held is saved
-        await asyncio.to_thread(state.write_owner_wake_state, now)
+    from hermes_cli import conversations, record_switch, kanban_wakes
+    mode = record_switch.mode("owed_wakes")
+    if mode == "on":
+        board = await _scan_inputs(runner, state, now, pr_health, use_default_pr_health)
+    else:
+        board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
+    if board is None:
+        if mode != "on":    # reached with a pointer file only: what the tick marked as held is saved
+            await asyncio.to_thread(state.write_owner_wake_state, now)
         return 0
     # Checkpoint queued inputs before dispatch when storage is available, but
     # don't withhold an owner wake if the checkpoint fails.
     if state.pending:
         await asyncio.to_thread(state.write_owner_wake_state, now)
 
-    from gateway import kanban_boomerang_wake as _ah
+    async def finish(board, refs, disposition):
+        try:
+            await asyncio.to_thread(kanban_wakes.gateway_op, "finish", board, refs=refs, state=disposition)
+        except Exception as exc:
+            if mode != "shadow":
+                raise
+            logger.warning("record_mismatch name=owed_wakes key=%s shadow finish: %s", board, exc)
 
     auto_on = board.boomerang_on()
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
-        # Expire ITEMS by their own age, never a fresh event with an old card.
-        fresh = [i for i in card.get("items") or [] if board.keeps(i, now)]
-        if len(fresh) != len(card.get("items") or []):
-            logger.warning("kanban owner-wake: dropping %d event(s) of %s held > %ds",
-                           len(card["items"]) - len(fresh), key, PENDING_MAX_AGE_SECONDS)
-            card["items"] = fresh
-        if not fresh:
+        if mode != "on":
+            _expire_held(state, key, now)
+        if not card.get("items"):
             state.pending.pop(key, None)
             continue
         if now - state.last_wake.get(key, 0.0) < COALESCE_SECONDS:
             continue  # held: the next turn after the window lists it
         try:
-            current = await asyncio.to_thread(board.read_card, kb, key, card)
+            if mode == "on":
+                current = await asyncio.to_thread(kanban_wakes.gateway_op, "card", card["board"], task_id=card["task_id"])
+            else:
+                current = await asyncio.to_thread(board.read_card, kb, key, card)
         except Exception as exc:
             logger.warning("kanban owner-wake: cannot re-read %s (%s); retrying", key, exc)
             continue
         if current is None or wake_off(current.get("body")):
             state.pending.pop(key, None)  # card gone, or opted out while held
             continue
-        # t_07ffc6cb: a card that went done/archived while its events were held
-        # needs nothing from its owner any more.
-        live = []
-        for i in card["items"]:
-            stale = _fresh.is_stale_notice if i.get("kind") == "block_loop_detected" else _fresh.is_stale
-            if stale(current.get("status"), str(i.get("kind") or ""), i.get("payload")):
-                _fresh.log_dropped(card["task_id"], str(i.get("kind")), i.get("event_ts"),
-                                   "owner-wake", current.get("status"), now)
-            else:
-                live.append(i)
+        live = _live_items(card, current, now)
         if not live:
             state.pending.pop(key, None)
             continue
@@ -1820,7 +1965,13 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         card["title"] = current.get("title") or card.get("title") or ""
         try:
             entry = await asyncio.to_thread(resolve_card_owner, kb, runner, card, current, _hr.read_session_row)
-        except _hr.SessionLookupError as exc:
+            cid = None if card.get("recipient") else current.get("home_conversation_id")
+            if mode == "on" and cid and entry is None:
+                chat = await asyncio.to_thread(conversations.get, cid)
+                if _loading_here(chat, hosted):
+                    _expire_held(state, key, now)
+                    continue
+        except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
         # The operator gate applies to the OWNER's profile: one multiplexing
@@ -1862,7 +2013,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         # sent as a notify marks nothing, so the owner-wake still fires for it.
         before = items
         items = [i for i in items
-                 if not (i["kind"] in CARRIED_KINDS
+                 if not (mode != "on" and i["kind"] in CARRIED_KINDS
                          and is_carried(runner, card["board"], card["task_id"], i["event_id"],
                                         entry.origin, owner_profile))]
         _log_needs_input_cut(key, before, items, "the notifier's delivered wake carried it")
@@ -1883,15 +2034,20 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                 items = await asyncio.to_thread(terminal_pending_items, kb, card, items, current.get("status"))
         # Boomerang v2 P3b (spec §5.5), AFTER the suppressor: a boomerang-wake item is a
         # child's, not a turn; one the notifier already claimed is skipped here.
-        if items:
-            before = items
-            items = await _ah.owner_wake_filter(runner, card, items, entry, dispatch_on=auto_on)
-            _log_needs_input_cut(key, before, items, "a boomerang-wake claim owns it")
         if not items:
             state.pending.pop(key, None)
             continue
-        card = dict(card, items=items)
+        ready = await _claim_owner(runner, state, key, card, items, entry, mode, now, auto_on, finish)
+        if ready is None:
+            continue
+        card = ready
         by_session.setdefault(entry.session_key, (entry, []))[1].append((key, card))
+
+    return await _deliver_sessions(runner, by_session, state, now, finish)
+
+
+async def _deliver_sessions(runner, by_session, state, now, finish):
+    import asyncio
 
     turns = 0
     for session_key, (entry, cards) in by_session.items():
@@ -1899,7 +2055,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         try:
             accepted = await deliver_turn(runner, entry, text, [c for _k, c in cards])
         except Exception as exc:
-            logger.warning("kanban owner-wake: wake of %s failed (%s); held for retry",
+            logger.exception("kanban owner-wake: wake of %s failed (%s); held for retry",
                            session_key, exc)
             continue
         if not accepted:
@@ -1907,6 +2063,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             continue
         turns += 1
         for key, card in cards:
+            if card["wake_refs"]:
+                await finish(card["board"], card["wake_refs"], "delivered")
             state.pending.pop(key, None)
             state.last_wake[key] = now
             for i in card.get("items") or []:

@@ -325,7 +325,7 @@ class TestPayload:
         body = outbound_webhooks._serialize_payload("on_session_end", {}, "did_2")
         assert json.loads(body)["profile"] == "default"
 
-    def test_kanban_task_id_is_the_owned_task_only(self, monkeypatch):
+    def test_kanban_task_id_is_the_owned_task_only(self, monkeypatch, kanban_worker):
         from agent.delegation_context import delegated_child_context
 
         monkeypatch.setenv("HERMES_KANBAN_TASK", "t_owner")

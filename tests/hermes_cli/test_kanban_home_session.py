@@ -109,7 +109,17 @@ def test_assignee_is_exempt_wherever_card_was_born(kanban_home):
             assert kb.unblock_task(conn, tid)
 
 
-def test_dispatched_worker_owns_its_own_card(kanban_home, monkeypatch):
+def test_unstamped_task_does_not_exempt_a_foreign_session(kanban_home, monkeypatch):
+    with kb.connect_closing() as conn:
+        tid = _card(conn)
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
+        with kb.mutation_actor(session_ids=(OTHER,), profile="argus"):
+            with pytest.raises(kb.ForeignSessionMutationError):
+                kb.unblock_task(conn, tid)
+
+
+def test_dispatched_worker_owns_its_own_card(kanban_home, monkeypatch, kanban_worker):
     with kb.connect_closing() as conn:
         tid = _card(conn)
         monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
@@ -1476,7 +1486,7 @@ def test_cli_create_under_foreign_parent_homes_to_the_caller(kanban_home, monkey
     assert kid2["session_id"] == OTHER and kid2["home"] == OTHER
 
 
-def test_create_under_foreign_parent_inside_worker_run_keeps_lineage_home(kanban_home, monkeypatch):
+def test_create_under_foreign_parent_inside_worker_run_keeps_lineage_home(kanban_home, monkeypatch, kanban_worker):
     """Worker fan-out still belongs to the lineage's human home (rule 1)."""
     with kb.connect_closing() as conn:
         root = kb.create_task(conn, title="root", assignee="w", session_id=OTHER)

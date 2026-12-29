@@ -10,7 +10,7 @@ GOOD = ("Need: pick the retry window.\nWhy: the relay keys are out of credit unt
 
 
 @pytest.fixture
-def worker_env(monkeypatch, tmp_path):
+def worker_env(monkeypatch, tmp_path, kanban_worker):
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

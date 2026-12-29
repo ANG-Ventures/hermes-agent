@@ -17,7 +17,7 @@ from hermes_constants import reset_hermes_home_override, set_hermes_home_overrid
 
 
 @pytest.fixture
-def board_env(tmp_path, monkeypatch):
+def board_env(tmp_path, monkeypatch, kanban_worker):
     """A root-profile board with two served profiles beside it and no env pin at all."""
     root = tmp_path / "hroot"
     for name in ("alpha", "beta"):

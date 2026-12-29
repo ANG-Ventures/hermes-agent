@@ -29,13 +29,12 @@ EXPECTED = (
 
 
 @pytest.fixture(autouse=True)
-def _clean(monkeypatch):
+def _clean(monkeypatch, kanban_worker):
     bl.clear_lease()
     rp._emitted.clear()
     rp._probe_ok.clear()
     monkeypatch.setattr(kwh, "BOOT_PLACED_HOST", None)
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_lease001")
-    monkeypatch.delenv("HERMES_KANBAN_OWNER_PID", raising=False)
     monkeypatch.setenv(kwh.PLACEMENT_ENV, json.dumps({"host": "ace-ai", "env": {"TERMINAL_ENV": "ssh"}}))
     monkeypatch.delenv("BROWSER_CDP_URL", raising=False)
     monkeypatch.delenv("KANBAN_PLACEMENT_CAPS", raising=False)

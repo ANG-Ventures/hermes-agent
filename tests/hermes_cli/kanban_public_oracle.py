@@ -459,6 +459,9 @@ class Runner:
         if "advance" in step:
             self.clock.now += float(step["advance"])
         env = {k: self._sub(v) for k, v in step.get("env", {}).items()}
+        # Worker steps run in this arm's process, possibly forked after preload.
+        if env.get("HERMES_KANBAN_TASK"):
+            env.setdefault("HERMES_KANBAN_OWNER_PID", str(os.getpid()))
         saved = {k: os.environ.get(k) for k in env}
         for k, v in env.items():
             if v == "":

@@ -3,7 +3,7 @@
 Regression for t_39f5f042: with no ``HERMES_KANBAN_*`` env the predicate failed
 OPEN (no owner-pid stamp -> True), so every script/cron ``hermes kanban create``
 was classed as a dispatcher worker and skipped the boomerang home default (#72).
-The fail-open for a present task var with no owner stamp is kept.
+A task without a PID stamp is not a grant either.
 """
 from __future__ import annotations
 
@@ -28,10 +28,10 @@ def test_no_task_grant_is_not_a_worker(no_kanban_env, monkeypatch, task_value):
     assert dc.is_dispatcher_owned_worker_context() is False
 
 
-def test_task_var_without_owner_stamp_still_fails_open(no_kanban_env, monkeypatch):
+def test_task_var_without_owner_stamp_fails_closed(no_kanban_env, monkeypatch):
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_handdriven")
-    assert dc.owns_kanban_worker_authority() is True
-    assert dc.is_dispatcher_owned_worker_context() is True
+    assert dc.owns_kanban_worker_authority() is False
+    assert dc.is_dispatcher_owned_worker_context() is False
 
 
 def test_owner_stamp_binds_to_exactly_this_pid(no_kanban_env, monkeypatch):

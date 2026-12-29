@@ -544,8 +544,9 @@ def test_streaming_response_keeps_the_receipt_headers(shim, tmp_path, monkeypatc
         assert r["ok"] and r["spent_usd"] == "1.1737"
 
 
-def _live_answer(late, head_channel=NCHAN):
-    """Loopback stand-in for duet_provider.LiveAnswer: the head names the room only, the closing chunk has the receipt."""
+def _live_answer(late, head_channel=NCHAN, serving=None):
+    """Loopback stand-in for duet_provider.LiveAnswer: the head names the room (and ``serving``, its x-pool-* names), the
+    closing chunk has the receipt."""
     class Live(BaseHTTPRequestHandler):
         def log_message(self, *a):
             pass
@@ -561,7 +562,7 @@ def _live_answer(late, head_channel=NCHAN):
             events.append(dict(base, choices=[], usage={"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}))
             self.send_response(200)
             for k, v in {"Content-Type": "text/event-stream", "x-duet-seat": "sub-vps-14",
-                         "x-duet-channel": head_channel, "x-duet-room": "reused"}.items():
+                         "x-duet-channel": head_channel, "x-duet-room": "reused", **(serving or {})}.items():
                 self.send_header(k, v)
             self.end_headers()
             self.wfile.write("".join("data: %s\n\n" % json.dumps(e) for e in events).encode() + b"data: [DONE]\n\n")
@@ -581,22 +582,62 @@ LATE = _headers(spent="0.0567", channel=NCHAN, message=NMSG2)
 ])
 def test_a_really_streamed_answer_takes_the_receipt_of_its_closing_chunk(tmp_path, monkeypatch, late, head_channel,
                                                                          spent, reason):
+    resp = _stream(tmp_path, monkeypatch, _live_answer(late, head_channel))
+    r = dr.receipt_for_response(resp, "claude-duet", "opus-t")
+    assert resp.choices[0].message.content == "ok." and (r["spent_usd"], r["reason"]) == (spent, reason)
+    if spent:
+        assert r["ok"] and r["message"] == NMSG2 and resp.id == _rid(NMSG2)
+
+
+def _stream(tmp_path, monkeypatch, handler):
+    """One streamed call of a real agent, over the real SDK, to a loopback shim."""
     from unittest.mock import patch
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _live_answer(late, head_channel))
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     a = _agent(tmp_path, monkeypatch, model="opus-t")
+    a._current_turn_id = "turn-1"   # a call outside a turn has no Blackbox row
     try:
         with patch("run_agent.AIAgent._create_request_openai_client",
                    return_value=_client("http://127.0.0.1:%d/v1" % srv.server_address[1])), \
                 patch("run_agent.AIAgent._close_request_openai_client"):
-            resp = a._interruptible_streaming_api_call(
+            return a._interruptible_streaming_api_call(
                 {"model": "opus-t", "messages": [{"role": "user", "content": "hi"}]})
     finally:
         a.close()
         srv.shutdown()
         srv.server_close()
+
+
+RID, RID2 = "a" * 32, "b" * 32
+
+
+def _serving(seat=None, rid=RID):
+    return {k: v for k, v in {"x-pool-served-by": seat, "x-pool-route-id": rid}.items() if v}
+
+
+# claude-pool 1087 (t_03b5f14b). A re-ask that moves seats moves the room too, so x-duet-seat / x-duet-channel change
+# with the seat; the attempt id is the same on the head and the closing chunk.
+MOVED = dict(LATE, **{dr.SEAT: "sub-vps-8", dr.CHANNEL: CHAN2})
+
+
+@pytest.mark.parametrize("head,late,sub_key,route_id,spent", [
+    (_serving("sub-vps-14"), {**LATE, **_serving("sub-vps-14")}, "sub-vps-14", RID, "0.0567"),   # closing agrees
+    (_serving(), {**LATE, **_serving("sub-vps-14")}, "sub-vps-14", RID, "0.0567"),               # named after the head
+    (_serving("sub-vps-14"), {**MOVED, **_serving("sub-vps-8")}, "sub-vps-8", RID, "0.0567"),    # answered elsewhere
+    (_serving(), {**LATE, **_serving()}, None, RID, "0.0567"),            # never named: not "none", not the room's
+    (_serving("sub-vps-14"), {**MOVED, **_serving()}, None, RID, "0.0567"),   # re-asked, the new seat never named
+    (_serving("sub-vps-14"), LATE, "sub-vps-14", RID, "0.0567"),              # a shim whose closing chunk has no names
+    ({}, {**LATE, **_serving("sub-vps-14")}, "sub-vps-14", RID, "0.0567"),                       # only the closing chunk
+    (_serving("sub-vps-14"), {**MOVED, **_serving("sub-vps-8", RID2)}, "sub-vps-14", RID, None),  # another attempt's
+    (_serving("sub-vps-14"), {**LATE, **_serving("sub-vps-8", RID2)}, "sub-vps-14", RID, None),   # same room, not ours
+])
+def test_the_closing_chunk_names_the_seat_that_answered(tmp_path, monkeypatch, head, late, sub_key, route_id, spent):
+    """The recorded Blackbox call has the closing chunk's seat and attempt id, whatever its head said."""
+    rows = []
+    monkeypatch.setattr("plugins.blackbox.record_api_call", lambda **row: rows.append(row))
+    resp = _stream(tmp_path, monkeypatch, _live_answer([late], serving=head))
+    (row,) = rows
+    assert (row["sub_key"], row["route_id"]) == (sub_key, route_id)
     r = dr.receipt_for_response(resp, "claude-duet", "opus-t")
-    assert resp.choices[0].message.content == "ok." and (r["spent_usd"], r["reason"]) == (spent, reason)
-    if spent:
-        assert r["ok"] and r["message"] == NMSG2 and resp.id == _rid(NMSG2)
+    assert r["spent_usd"] == spent and (not spent or r["seat"] == late[dr.SEAT])

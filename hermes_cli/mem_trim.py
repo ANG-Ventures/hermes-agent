@@ -20,6 +20,8 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_FULL_COLLECTION_THRESHOLD = 10  # CPython's own: a full collection is due after 10 of the middle generation
+MAX_FULL_COLLECTION_THRESHOLD = 1_000_000
 _DEFAULT_COOLDOWN_SECONDS = 60.0
 _DEFAULT_LOG_EVERY_N = 1
 _DEFAULT_INFO_LOG_MIN_DELTA_MB = 0.0
@@ -231,6 +233,17 @@ def freeze_boot_heap(*, reason: str) -> int:
     logger.info("boot heap frozen: reason=%s objects=%d duration_ms=%.1f", reason, frozen,
                 (time.perf_counter() - started) * 1000)
     return frozen
+
+
+def set_full_collection_threshold(value: int) -> None:
+    """Run the automatic full collections of this process less often (``gateway.gc_full_collection_threshold``, the
+    third argument of ``gc.set_threshold``). Each one stops every thread while it walks the whole heap. The default
+    leaves the interpreter's setting alone. The explicit collections above are not affected."""
+    if value == DEFAULT_FULL_COLLECTION_THRESHOLD:
+        return
+    young, middle, _ = gc.get_threshold()
+    gc.set_threshold(young, middle, value)
+    logger.info("gc thresholds set to %s (gateway.gc_full_collection_threshold)", gc.get_threshold())
 
 
 def note_agent_closed() -> None:

@@ -36,7 +36,7 @@ from agent.error_classifier import (
     is_reasoning_field_rejection,
     is_reasoning_required_rejection,
 )
-from agent.auxiliary_chain_entry import own_route_entry
+from agent.auxiliary_chain_entry import own_route_entry, pair_entry_key
 from agent.auxiliary_custom_credentials import (
     _normalize_api_key, declared_custom_credential_identity, declared_custom_key_for_base_url, entry_pool_key,
     fast_catalog_provider)
@@ -4696,17 +4696,17 @@ def _resolve_fallback_entry(entry: dict[str, Any]) -> tuple[Optional[Any], Optio
     """Resolve one fallback entry through the central provider router."""
     provider = str(entry.get("provider") or "").strip()
     model = str(entry.get("model") or "").strip() or None
-    if not provider or not model:
+    if not provider or not model or (route := pair_entry_key(entry, "fallback entry")) is None:
         return None, None
     client, resolved_model = resolve_provider_client(
-        provider, model=model, explicit_base_url=str(entry.get("base_url") or "").strip() or None,
-        explicit_api_key=_fallback_entry_api_key(entry),
+        provider, model=model, explicit_base_url=str(route.get("base_url") or "").strip() or None,
+        explicit_api_key=route.get("api_key"),
         api_mode=str(entry.get("api_mode") or entry.get("transport") or "").strip() or None, **named_custom_runtime(
-            provider, entry.get("requested_provider"), entry.get("base_url"), entry.get("api_key")),
+            provider, entry.get("requested_provider"), route.get("base_url"), route.get("api_key")),
     )
     if client is not None:
         with contextlib.suppress(Exception):
-            client._hermes_fallback_destination = _fallback_destination_from_entry(entry, client, resolved_model)
+            client._hermes_fallback_destination = _fallback_destination_from_entry(route, client, resolved_model)
     return client, resolved_model
 
 
@@ -6721,8 +6721,8 @@ def _resolve_task_provider_model(
     if provider:
         return provider, resolved_model, base_url, api_key, resolved_api_mode
     if cfg_base_url and cfg_api_key:
-        kept = cfg_provider if (cfg_provider and cfg_provider.strip().lower() in _LOCAL_SERVER_ALIASES) else "custom"
-        return kept, resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
+        own = task_config.get("provider_endpoint") or str(cfg_provider).strip().lower() in _LOCAL_SERVER_ALIASES
+        return (cfg_provider if cfg_provider and own else "custom"), resolved_model, cfg_base_url, cfg_api_key, resolved_api_mode
     if cfg_base_url and cfg_provider and cfg_provider != "auto":
         # base_url without api_key: keep the provider so it can resolve credentials from env
         # vars instead of locking into "custom".

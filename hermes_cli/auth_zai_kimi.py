@@ -144,6 +144,15 @@ def _zai_cached_endpoint(key_hash: str, default_url: str) -> tuple[str | None, s
     return None, fallback
 
 
+def detected_zai_endpoint(api_key: str) -> str:
+    """The saved endpoint when it was detected for *api_key*, else "". Never probes."""
+    from hermes_cli.auth import _load_auth_store, _load_provider_state
+
+    cached = (_load_provider_state(_load_auth_store(), "zai") or {}).get("detected_endpoint")
+    key_hash = hashlib.sha256(api_key.encode()).hexdigest()[:16]
+    return str(cached.get("base_url") or "") if isinstance(cached, dict) and cached.get("key_hash") == key_hash else ""
+
+
 def detect_cached_zai_base_url(api_key: str, default_url: str) -> str:
     """Return the cached or detected endpoint, or the fallback on a failed or negatively cached probe.
 

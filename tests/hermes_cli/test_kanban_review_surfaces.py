@@ -14,7 +14,7 @@ from hermes_cli import kanban_db_connect as kbc
 
 
 @pytest.fixture
-def review_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
+def review_worker(kanban_worker, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -126,6 +126,7 @@ def test_review_tools_are_gated_and_visible_to_kanban_workers(
 
 
 def test_review_cli_round_trip_preserves_handoff(
+    kanban_worker,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -276,6 +277,7 @@ def test_cli_reopen_review_is_transition_first_and_redacts_reason(
 
 
 def test_goal_mode_review_handoff_cannot_bypass_judge(
+    kanban_worker,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:

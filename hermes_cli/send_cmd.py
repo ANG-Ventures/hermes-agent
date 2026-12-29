@@ -28,6 +28,13 @@ def _read_message_body(positional: Optional[str], file_path: Optional[str]) -> O
     """Resolve the message body: positional arg, then ``--file PATH`` / ``--file -`` (stdin), then
     piped stdin when not attached to a TTY. ``None`` when nothing is available (a usage error)."""
     if positional:
+        if file_path:
+            _fail(
+                f"hermes send: got both a message and --file {file_path}; nothing was sent. --file reads the "
+                "message body, it does not attach a file.\n"
+                "To attach it, name it with MEDIA: in the message:\n"
+                f'  hermes send --to telegram "your message MEDIA:{file_path}"',
+                _USAGE_EXIT)
         return positional
     if file_path:
         if file_path == "-":
@@ -242,8 +249,9 @@ def cmd_send(args: argparse.Namespace) -> None:
     recover_for_platform(target.split(":", 1)[0])
 
     # Routes to the platform adapter (bot-token path for built-ins, live-adapter path for plugin
-    # platforms); takes the standard tool-call dict and returns a JSON string.
-    tool_args = {"action": "send", "target": target, "message": message}
+    # platforms); takes the standard tool-call dict and returns a JSON string. ``require_media``: read a
+    # relative MEDIA: path from the working directory, and send nothing when an attachment cannot go.
+    tool_args = {"action": "send", "target": target, "message": message, "require_media": True}
     if mentions:
         tool_args["mentions"] = mentions
     result = send_message_tool(tool_args)
@@ -259,7 +267,7 @@ _SEND_ARGUMENTS = (
         "telegram:-1001234567890:17585, discord:#ops, slack:C0123ABCD, signal:+15551234567."))),
     (("message",), dict(nargs="?", default=None, help="Message text. If omitted, read from --file or stdin.")),
     (("-f", "--file"), dict(metavar="PATH", default=None, help=(
-        "Read message body from PATH (text only). Use '-' to force stdin. "
+        "Read message body from PATH (text only), instead of a message argument. Use '-' to force stdin. "
         "To send an image/document as an attachment, use MEDIA:<path> in the message text instead."))),
     (("-s", "--subject"), dict(metavar="LINE", default=None, help="Prepend a subject/header line before the message body.")),
     (("--mention",), dict(dest="mentions", action="append", default=None, metavar="PHONE_OR_JID", help=(
@@ -294,9 +302,11 @@ def register_send_subparser(subparsers) -> argparse.ArgumentParser:
             "  hermes send --to discord:#ops --file ./report.md\n"
             "  hermes send --to slack:#eng --subject \"[CI]\" --file build.log\n"
             "  hermes send --to whatsapp:GROUP@g.us --mention 15551234567 \"@15551234567 hello\"\n"
-            "  hermes send --to telegram \"MEDIA:./chart.png\"   # send a media attachment\n"
+            "  hermes send --to telegram \"MEDIA:./chart.png\"   # attach a file (relative to the current directory)\n"
             "  hermes send --list                  # all platforms\n"
             "  hermes send --list telegram         # filter by platform\n"
+            "\n"
+            "An attachment that cannot be sent is an error, and then nothing is sent.\n"
             "\n"
             "Exit codes: 0 ok, 1 delivery/backend error, 2 usage error."
         ),

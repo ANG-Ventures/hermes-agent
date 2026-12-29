@@ -19,11 +19,11 @@ import pytest
 ROOT = Path(__file__).parents[2]
 _KANBAN_ENV = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD",
                "HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_WORKSPACES_ROOT",
-               "HERMES_KANBAN_OWNER_PID", "HERMES_DELEGATED_CHILD_CONTEXT")
+               "HERMES_DELEGATED_CHILD_CONTEXT")
 
 
 @pytest.fixture
-def running_card(tmp_path, monkeypatch):
+def running_card(tmp_path, monkeypatch, kanban_worker):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))

@@ -13,7 +13,7 @@ import pytest
 
 
 @pytest.fixture
-def running_child_with_parent(monkeypatch, tmp_path):
+def running_child_with_parent(monkeypatch, tmp_path, kanban_worker):
     """A claimed (running) child whose parent is NOT done. Returns ids."""
     home = tmp_path / ".hermes"
     home.mkdir()

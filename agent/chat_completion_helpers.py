@@ -391,8 +391,8 @@ def _route_identity(
     if present:
         # t_9cf2cc83: a credit relay's seat only in its own role's grammar on its own lane.
         if receipt_class == RECEIPT_CREDIT:
-            if credit_seat_ok(provider, served_by):
-                return served_by, "wire"
+            if served_by == "none" or credit_seat_ok(provider, served_by):   # "none": no attempt was made, no seat
+                return (None if served_by == "none" else served_by), "wire"
             if agent is not None:
                 _note_api_call_recording_failure(agent)
             logger.warning("invalid or wrong-role credit x-pool-served-by; recording NULL identity")
@@ -5616,7 +5616,7 @@ class _StreamingCall(StreamingWaitMonitor):
                     confab_notice_acc["value"] = _notice
             model_name, response_id, upstream_provider = self._chunk_identity(
                 _diag, chunk, model_name, response_id, upstream_provider)
-            _late_receipt = duet_receipt.from_chunk(chunk, self._attempt_duet_headers)
+            _late_receipt = duet_receipt.from_chunk(chunk, self._attempt_duet_headers, self._attempt_pool_headers)
             if _late_receipt:   # t_21b1116c: the head left before the answer's message and spend were known
                 self._attempt_duet_headers = _late_receipt
                 response_id = "chatcmpl-" + _late_receipt.get(duet_receipt.MESSAGE, "")   # its id when not streamed
