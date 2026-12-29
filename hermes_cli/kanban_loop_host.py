@@ -507,6 +507,19 @@ def requeue_refused(conn: sqlite3.Connection) -> None:
     settle_stops(conn)
 
 
+def around_crash_sweep(sweep: _Sweep) -> _Sweep:
+    """The crash sweep, between the two looks at stubs: :func:`requeue_refused` before it, and after it
+    :func:`settle_stops` once more. A stub the sweep has just found dead left a run on its host: that host is asked
+    in this tick, not in the next one, and :func:`stop_wait` takes its answer when the tick comes to the card."""
+    @functools.wraps(sweep)
+    def swept(conn: sqlite3.Connection, *args: Any, **how: Any) -> list[str]:
+        requeue_refused(conn)
+        crashed = sweep(conn, *args, **how)
+        settle_stops(conn)
+        return crashed
+    return cast(_Sweep, swept)
+
+
 def other_hold(cache: dict) -> Optional[str]:
     """What besides the agent start line closes this host to a new agent loop: an fwa hold or the agent pause (a recording
     is one). ``cache`` is the tick's fwa cache."""
@@ -730,6 +743,7 @@ def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, 
 # -- a run whose stub is gone -------------------------------------------------------------------------------------
 
 _Guard = TypeVar("_Guard", bound=Callable[..., Optional[str]])
+_Sweep = TypeVar("_Sweep", bound=Callable[..., list[str]])
 
 
 @dataclasses.dataclass
@@ -804,11 +818,14 @@ def stop_wait(conn: sqlite3.Connection, task_id: str, now: int, detail: Optional
     the run has no word that the host proved it dead or stayed unreachable past the loop's own end
     (:func:`settle_stops` and the stub write that). Every run of the card is looked at, not its last: a block or a
     schedule by the operator adds a run row after the one that may live. No time alone opens this. ``now``, the wall
-    clock, only tells the card when the wait ends at the earliest for a host that cannot be reached."""
+    clock, only tells the card when the wait ends at the earliest for a host that cannot be reached. A proof that has
+    come in since this tick asked for it counts here and now (:func:`_proven_since`)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import newest_run_event
     for run in _unsettled(conn, card=task_id):
         dead_for = _stub_dead_for(conn, run)
+        if dead_for is not None and _proven_since(conn, run):
+            continue
         if detail is not None:
             host, unproven = kb._json_dict(run["payload"]).get("host"), newest_run_event(conn, run["id"], UNPROVEN)
             if unproven:
@@ -882,6 +899,37 @@ def _drop(proc: Optional[subprocess.Popen]) -> None:
         proc.wait()
 
 
+def _hear(conn: sqlite3.Connection, run: Any, start: dict, state: _Ask) -> Optional[dict]:
+    """End the run's open asking and book how it ended (:func:`_heard`); the host's word, if it gave one."""
+    from hermes_cli.kanban_loop_stub import NO_GENERATION
+    proc, state.proc = state.proc, None
+    assert proc is not None, "only an open asking is heard"
+    _drop(proc)
+    said, why = _answer(proc)
+    _heard(conn, run, start, state, since=None if said is not None or why else state.since, why=why,
+           absent=proc.returncode == NO_GENERATION)
+    return said
+
+
+def _proven_since(conn: sqlite3.Connection, run: Any) -> bool:
+    """Whether the asking :func:`settle_stops` opened for ``run`` has ended since with the host's proof that it is
+    dead; the word is then on the run. So the tick that asked starts the card when it comes to it, and not the one
+    after: a host answers in seconds, and two ticks of a loaded board were five minutes apart (t_08afc3b5). Nothing
+    is waited for here, and an asking that has not ended is left to the next tick. So is a card that is blocked with
+    the question about the run: :func:`settle_stops` answers that."""
+    from hermes_cli import kanban_db as kb
+    key = conn.execute("PRAGMA database_list").fetchone()[2], run["id"]
+    state = _asking.get(key)
+    if state is None or state.proc is None or state.proc.poll() is None or question_block(conn, run["task_id"], run["id"]):
+        return False
+    said = _hear(conn, run, kb._json_dict(run["payload"]), state)
+    if not (said and said.get("dead")):
+        return False
+    del _asking[key]
+    _settle(conn, run, {"how": "dead", "proof": said.get("proof")})
+    return True
+
+
 def _by_hand(start: dict) -> str:
     """What an operator can do about a run its host answers for and cannot prove dead."""
     return (f"By hand, on {start.get('host')}: list what is left of the run with `grep -lsa "
@@ -935,13 +983,14 @@ def _settle(conn: sqlite3.Connection, run: Any, word: dict) -> None:
     if block := question_block(conn, run["task_id"], run["id"]):
         kb.unblock_task(conn, run["task_id"], expect_block_event=block, comment=(
             "dispatcher", f"Run {run['id']} is over on its host now ({word['how']}): the question above is answered.", None, None))
-    with kb.write_txn(conn):
+    with kb.write_txn(conn, allow_nested=True):     # the guard may settle inside a caller's transaction
         kb._append_event(conn, run["task_id"], ENDED, {**word, "by": "dispatcher"}, run_id=run["id"])
 
 
 def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[subprocess.Popen]] = _ask_stop) -> None:
-    """For every ended run whose stub is dead and that nothing has said dead: have its host end it and prove it, once
-    a tick, without waiting (a connection is read on a later tick; the dispatcher never waits for a host). Each
+    """For every ended run whose stub is dead and that nothing has said dead: have its host end it and prove it,
+    before and after a tick's crash sweep (:func:`around_crash_sweep`), without waiting: a connection is read when the
+    tick comes to the run's card (:func:`stop_wait`) or on a later tick; the dispatcher never waits for a host. Each
     asking is a new connection and a new scan there. The run is settled, and its card's next run may start, by one of
     three words written on it. ``dead``, with the host's proof that no process of it is left. Or ``unreachable``: for
     :data:`UNREACHED_SECONDS` of this host's monotonic clock every asking has ended without one word from the host,
@@ -959,7 +1008,7 @@ def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[s
     many stubs a tick opens the free ones, for the runs asked longest ago, and the rest wait for a later tick."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_graph import host_runs_settled_below
-    from hermes_cli.kanban_loop_stub import ENDED, NO_GENERATION, SENT, previous_commit, runtime_commit
+    from hermes_cli.kanban_loop_stub import ENDED, SENT, previous_commit, runtime_commit
     board = conn.execute("PRAGMA database_list").fetchone()[2]
     before = {key: _asking.pop(key) for key in [k for k in _asking if k[0] == board]}
     _settled_below[board] = host_runs_settled_below(conn, SENT, ENDED, _settled_below.get(board, 0), int(time.time()))
@@ -970,10 +1019,7 @@ def settle_stops(conn: sqlite3.Connection, ask: Callable[[dict, str], Optional[s
             continue
         state, said, start = before.pop((board, run["id"]), None) or _Ask(), None, kb._json_dict(run["payload"])
         if state.proc is not None and (state.proc.poll() is not None or time.monotonic() - state.since > STOP_TRY_SECONDS):
-            _drop(state.proc)
-            absent = state.proc.returncode == NO_GENERATION
-            (said, why), state.proc = _answer(state.proc), None
-            _heard(conn, run, start, state, since=None if said is not None or why else state.since, why=why, absent=absent)
+            said = _hear(conn, run, start, state)
         word = None
         if said is not None and said.get("dead"):
             word = {"how": "dead", "proof": said.get("proof")}
@@ -1010,6 +1056,6 @@ def _heard(conn: sqlite3.Connection, run: Any, start: dict, state: _Ask, *, sinc
     state.absent += absent
     if why and why != state.told:
         state.told = why
-        with kb.write_txn(conn):
+        with kb.write_txn(conn, allow_nested=True):
             kb._append_event(conn, run["task_id"], UNPROVEN,
                              {"host": start.get("host"), "said": why, "by_hand": _by_hand(start)}, run_id=run["id"])
