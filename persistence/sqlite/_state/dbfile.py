@@ -54,7 +54,7 @@ from persistence.sqlite._state.common import (
     FTS_REBUILD_DEFERRAL_KEY, path_is_under, stat_db_file_identity as _stat_db_file_identity
 )
 from persistence.sqlite._state.lockguard import own_descriptors
-from sqlite_support import is_zeroed_sqlite_file
+from sqlite_support import is_zeroed_sqlite_file, zero_freed_pages
 
 # Tests pin the "hermes_state" logger name.
 logger = logging.getLogger("hermes_state")
@@ -731,7 +731,7 @@ def _connect_tracked_db(path, tracking_path=None, **kwargs):
     without hermes_cli); a real connection failure must propagate — a silent untracked retry
     would disable the guard for that connection.
 
-    Every connection has ``secure_delete`` ON: SQLite otherwise leaves a deleted chat's text in the pages it
+    Every connection it opens has ``secure_delete`` ON: SQLite otherwise leaves a deleted chat's text in the pages it
     frees. FAST does not zero those pages; ON writes about a quarter more bytes per append."""
     try:
         from hermes_cli.sqlite_safe_read import connect_tracked
@@ -742,7 +742,7 @@ def _connect_tracked_db(path, tracking_path=None, **kwargs):
     else:
         # Open through THIS module's sqlite3.connect so tests patching this module's sqlite3.connect keep control.
         conn = connect_tracked(path, tracking_path=tracking_path, connect_fn=sqlite3.connect, **kwargs)
-    conn.execute("PRAGMA secure_delete=ON")  # sets a flag on the connection; reads no page, so a damaged file is fine
+    zero_freed_pages(conn)  # sets a flag on the connection; reads no page, so a damaged file is fine
     return conn
 
 

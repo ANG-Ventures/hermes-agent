@@ -478,6 +478,10 @@ class InMemoryMaintenance:
         """Reference limit: tombstones never age out here, and its deletes leave no chat text to drop."""
         return 0
 
+    def scrub_wal(self, *, due_only: bool = False) -> bool:
+        """It keeps no write-ahead log."""
+        return True
+
     def compact_settled_results(self) -> int:
         """Reference limit: a live session's stored results are kept whole."""
         return 0

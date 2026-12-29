@@ -1,13 +1,20 @@
-"""The text of a deleted chat is in neither ``state.db`` nor its ``-wal`` after the delete and a checkpoint.
+"""The text of a deleted chat is in neither ``state.db`` nor its ``-wal`` after the delete.
 
 SQLite frees a deleted row's pages without clearing them, so the text stayed readable in the file until they were
 reused. Single words of it can stay in the full-text index until its segments merge; its sentences do not."""
+import sqlite3
+from contextlib import closing
+
 import pytest
 
 from persistence.conversation.messages import NewMessage, ReplaceMode
 from persistence.conversation.sessions import NewSession
-from persistence_assembly import open_persistence, profile_scope
+from persistence.sqlite.admin import _backup
+from persistence.sqlite.admin._doctor import _header_mode
+from persistence_assembly import open_persistence, open_store_admin, profile_scope
+from session_retention import after_sessions_removed
 from tests.fixtures.storage_holder import raw_holder
+from hermes_cli import sqlite_safe_read
 
 SAID = "the heron walked past the lighthouse"
 KEPT = "a bittern stayed"
@@ -47,3 +54,37 @@ def test_a_deleted_chats_sentences_are_not_in_the_files(store, tmp_path, delete)
     delete(store.sessions, ["gone", "gone too"], media_root=str(tmp_path / "media"))
     assert _copies(store, tmp_path, SAID) == 0
     assert _copies(store, tmp_path, KEPT) == kept
+
+
+def _held(tmp_path, text):
+    return [path.name for path in tmp_path.glob("state.db*") if text.encode() in path.read_bytes()]
+
+
+def test_a_users_delete_empties_the_wal_itself(store, tmp_path):
+    assert "state.db-wal" in _held(tmp_path, SAID)
+    removed = store.sessions.delete_many(["gone", "gone too"], media_root=str(tmp_path / "media")).removed_ids
+    after_sessions_removed(store, tmp_path, removed, reason="delete")
+    assert _held(tmp_path, SAID) == [] and _held(tmp_path, KEPT)
+    assert store.maintenance.scrub_wal(due_only=True)
+
+
+@pytest.mark.parametrize("write", [
+    lambda live, copy: _backup._restore_db_pages(copy, live),
+    lambda live, copy: open_store_admin(live, read_only=False).set_journal_mode("delete" if _header_mode(live) == "wal" else "wal"),
+], ids=["restore", "journal mode"])
+def test_a_writer_outside_the_store_zeroes_what_it_frees_too(tmp_path, monkeypatch, write):
+    live, copy, ran = tmp_path / "state.db", tmp_path / "copy.db", []
+    with open_persistence(profile_scope(home=tmp_path), eager=True):
+        pass
+    with closing(sqlite3.connect(live)) as source, closing(sqlite3.connect(copy)) as target:
+        source.backup(target)
+    connect = sqlite_safe_read.connect_tracked
+
+    def traced(path, **kwargs):
+        conn = connect(path, **kwargs)
+        if "mode=ro" not in str(path):
+            conn.set_trace_callback(ran.append)
+        return conn
+    monkeypatch.setattr(sqlite_safe_read, "connect_tracked", traced)
+    assert write(live, copy)
+    assert ran[0] == "PRAGMA secure_delete=ON"

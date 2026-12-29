@@ -437,6 +437,10 @@ class SessionMaintenance(Protocol):
         """Reclaim what deleted sessions left, in one write and without deleting any session: retry receipts retired more than ``RETRY_HORIZON_S`` ago (``prune_sessions`` ends with the same pass), and any chat text (a stored result, a goal, loop or heartbeat) an earlier release's delete kept: at once when the session has a retirement marker, else, for an id with no session row, once the text is that old too. Returns the rows of such text dropped."""
         ...
 
+    def scrub_wal(self, *, due_only: bool = False) -> bool:
+        """Take the text of deleted sessions out of the store's write-ahead log, by emptying it into the store. False when another connection's read or write stopped that; the store then remembers that it is due, and a call with ``due_only``, which does nothing otherwise, tries again from any process. True on a store that keeps no such log."""
+        ...
+
     def compact_settled_results(self) -> int:
         """Compact one bounded batch of the stored results of live sessions' admissions settled more than ``RETRY_HORIZON_S`` ago, in one write: the final response, outcome flags and usage stay, the turn's transcript copies go. A result ages from the first call after its settlement and an admission that is not settled is never touched. Returns the number compacted; 0 without a write when nothing is due."""
         ...

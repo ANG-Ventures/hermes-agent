@@ -32,6 +32,7 @@ from persistence.sqlite._state.common import (
     _acquire_db_flock, _clear_lock_holder_record, _describe_lock_holder, _read_lock_holder_record,
     is_advisory_lock_contention,
 )
+from sqlite_support import zero_freed_pages
 from storage_errors import is_disk_full_error
 
 # Tests pin the "hermes_state" logger name.
@@ -641,7 +642,7 @@ def _connect_repair_durable(db_path: Path, *, timeout: float = 5.0) -> sqlite3.C
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     conn = connect_tracked(db_path, tracking_path=db_path, timeout=timeout, isolation_level=None)
-    conn.execute("PRAGMA secure_delete=ON")  # as every state.db connection (``dbfile._connect_tracked_db``)
+    zero_freed_pages(conn)  # as every state.db connection (``dbfile._connect_tracked_db``)
     _reapply_durability_barriers(conn)
     return conn
 

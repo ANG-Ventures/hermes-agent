@@ -1,6 +1,6 @@
-"""A session delete also takes what ``response_store.db`` holds of that session: the stored responses and the
-Idempotency-Key replay records. An exact retry and a chain from it are refused with ``session_deleted``."""
-import asyncio
+"""A session delete also takes what the API server's own stores hold of that session: the stored responses and
+replay records of ``response_store.db``, and the runs of ``runs_idempotency.db``. An exact retry and a chain from it
+are refused with ``session_deleted``, and nothing is served while ``state.db`` cannot say what was deleted."""
 import json
 import logging
 import sqlite3
@@ -14,7 +14,14 @@ from aiohttp.test_utils import TestClient, TestServer
 import session_retention
 from hermes_cli import sessions_cmd
 from gateway.platforms.api_server_response_store import ResponseStore
-from tests.fixtures.storage_holder import raw_holder
+from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore, forget_deleted_runs
+from gateway.platforms.api_server_runs import _scrub_stores
+from gateway.run_housekeeping_disk import housekeeping_settled_results
+from persistence import StoreContention
+from persistence.conversation.sessions import NewSession
+from persistence.sqlite.authority.runtime import SQLiteSessionRuntimeRepository
+from persistence_assembly import open_persistence, profile_scope
+from tests.waiting import async_wait_until
 
 _API_KEY = 'replay-after-delete-key'
 _AUTH = {'Authorization': 'Bearer ' + _API_KEY}
@@ -38,6 +45,7 @@ def served(api, owner):
     app.router.add_get('/v1/responses/{response_id}', api._handle_get_response)
     app.router.add_post('/v1/runs', api._handle_runs)
     app.router.add_get('/v1/runs/{run_id}', api._handle_get_run)
+    app.router.add_get('/v1/runs/{run_id}/events', api._handle_run_events)
     app.router.add_delete('/api/sessions/{session_id}', api._handle_delete_session)
     return app, calls
 
@@ -62,6 +70,34 @@ async def _ask(client, text, **body):
     response = await client.post('/v1/responses', json={'input': text, **body},
                                  headers={**_AUTH, 'Idempotency-Key': 'key ' + text})
     return response, await response.text()
+
+
+async def _run(client, home, text):
+    """A keyed run, polled to its end and stored -> its id."""
+    accepted = await _post_run(client, text)
+    assert accepted.status == 202, await accepted.text()
+    run_id = (await accepted.json())['run_id']
+
+    async def completed():
+        run = await (await client.get('/v1/runs/' + run_id, headers=_AUTH)).json()
+        return run['status'] == 'completed' and _held(home, 'answer ' + text, 'runs_idempotency.db')
+    await async_wait_until(completed)
+    return run_id
+
+
+def _post_run(client, text):
+    return client.post('/v1/runs', json={'input': text}, headers={**_AUTH, 'Idempotency-Key': 'run-' + text})
+
+
+async def _run_answers(client, run_id, text):
+    """``(status, code)`` of each way to read a run's answer again."""
+    asked = [await client.get('/v1/runs/' + run_id, headers=_AUTH),
+             await client.get('/v1/runs/' + run_id + '/events', headers=_AUTH), await _post_run(client, text)]
+    return [(response.status, (await response.json())['error']['code']) for response in asked]
+
+
+def _cleanup_never_ran(monkeypatch):
+    monkeypatch.setattr(session_retention, '_forget_in_api_stores', lambda *args: None)
 
 
 def _error_code(text, stream):
@@ -182,7 +218,7 @@ async def test_a_delete_whose_cleanup_never_ran_is_made_good(served, owner, tmp_
         first, _ = await _ask(client, 'heron')
         response_id, = _rows(tmp_path, 'resp_%')
         with monkeypatch.context() as crashed:
-            crashed.setattr(session_retention, '_forget_in_response_store', lambda *args: None)
+            _cleanup_never_ran(crashed)
             assert sessions_cmd._delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
         assert len(_rows(tmp_path)) == 2
         _again, text = await _ask(client, 'heron', stream=retry_stream)
@@ -247,20 +283,106 @@ async def test_a_deleted_continuation_leaves_no_copy_in_the_roots_admission(serv
     app, _calls = served
     owner.runner._handle_message = _answer_on_a_continuation(owner, [])
     async with TestClient(TestServer(app)) as client:
-        run_id = (await (await client.post('/v1/runs', json={'input': 'heron'}, headers=_AUTH)).json())['run_id']
+        run_id = await _run(client, tmp_path, 'heron')
 
-        async def poll():
-            return await (await client.get('/v1/runs/' + run_id, headers=_AUTH)).json()
-        for _ in range(200):
-            if (run := await poll())['status'] == 'completed':
-                break
-            await asyncio.sleep(0.02)
-        assert run['output'] == 'answer heron'
+        async def output():
+            return (await (await client.get('/v1/runs/' + run_id, headers=_AUTH)).json())['output']
+        assert await output() == 'answer heron'
         assert sessions_cmd._delete(owner.persistence, 'continuation')
-        assert (await poll())['output'] == ''
-    raw_holder(owner.persistence)._conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-    assert not _held(tmp_path, 'answer heron', 'state.db')
-    assert not _held(tmp_path, '"heron"', 'state.db')
+        assert await output() == ''
+        retry = await _post_run(client, 'heron')
+        assert (retry.status, (await retry.json())['error']['code']) == (409, 'session_deleted')
+        assert not _held(tmp_path, 'answer heron', 'runs_idempotency.db')
+    await _scrubbed(tmp_path, 'answer heron')
+    await _scrubbed(tmp_path, '"heron"')
+
+
+async def _scrubbed(home, text):
+    """``state.db`` and its ``-wal`` hold no copy: at once, or after a gateway tick when a read was under way."""
+    def gone():
+        housekeeping_settled_results()
+        return not _held(home, text, 'state.db')
+    await async_wait_until(gone)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cleanup', [True, False])
+async def test_a_keyed_run_goes_with_its_session(served, owner, tmp_path, monkeypatch, cleanup):
+    app, calls = served
+    async with TestClient(TestServer(app)) as client:
+        run_id, kept = await _run(client, tmp_path, 'heron'), await _run(client, tmp_path, 'bittern')
+        assert _held(tmp_path, 'answer heron', 'runs_idempotency.db')
+        with monkeypatch.context() as crashed:
+            if not cleanup:
+                _cleanup_never_ran(crashed)
+            assert sessions_cmd._delete(owner.persistence, run_id)
+        if cleanup:
+            assert not _held(tmp_path, 'answer heron', 'runs_idempotency.db')
+        assert await _run_answers(client, run_id, 'heron') == [
+            (404, 'run_not_found'), (404, 'run_not_found'), (409, 'session_deleted')]
+        assert not _held(tmp_path, 'answer heron', 'runs_idempotency.db')
+        assert (await (await client.get('/v1/runs/' + kept, headers=_AUTH)).json())['output'] == 'answer bittern'
+        assert (await (await _post_run(client, 'bittern')).json())['run_id'] == kept
+    assert calls == ['heron', 'bittern']
+
+
+def test_a_served_profiles_run_leaves_the_store_of_the_gateway_that_ran_it(tmp_path):
+    """One gateway keeps the runs of every profile it serves in its own home's store."""
+    root, home = tmp_path / 'root', tmp_path / 'root' / 'profiles' / 'other'
+    home.mkdir(parents=True)
+    runs = RunIdempotencyStore(str(root / 'runs_idempotency.db'))
+    with open_persistence(profile_scope(home=home)) as store:
+        for session_id in ('gone', 'kept'):
+            store.sessions.create(NewSession(session_id=session_id, source='api_server'))
+            runs.reserve('scope', session_id, 'print', 'run_' + session_id, {'status': 'queued', 'session_id': session_id}, home=home)
+            runs.update_status('run_' + session_id, {'status': 'completed', 'session_id': session_id, 'output': 'said ' + session_id})
+        store.sessions.delete('gone', media_root=str(tmp_path / 'media'))
+        forget_deleted_runs(home)
+        assert not _held(root, 'said gone', 'runs_idempotency.db')
+        assert runs.status_for_run('scope', 'run_kept')['status']['output'] == 'said kept'
+        # The run's own last write comes after the delete.
+        runs.update_status('run_gone', {'status': 'completed', 'session_id': 'gone', 'output': 'said gone'})
+        assert not _held(root, 'said gone', 'runs_idempotency.db') and runs.session_deleted('run_gone')
+    runs.close()
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_served_while_the_deletions_cannot_be_read(served, owner, tmp_path, monkeypatch):
+    app, calls = served
+    async with TestClient(TestServer(app)) as client:
+        first, _ = await _ask(client, 'heron')
+        response_id, = _rows(tmp_path, 'resp_%')
+        run_id = await _run(client, tmp_path, 'wren')
+        _cleanup_never_ran(monkeypatch)
+        for session_id in (first.headers['X-Hermes-Session-Id'], run_id):
+            assert sessions_cmd._delete(owner.persistence, session_id)
+
+        def locked(self, session_ids):
+            raise StoreContention('database is locked')
+        with monkeypatch.context() as contended:
+            contended.setattr(SQLiteSessionRuntimeRepository, 'deleted_sessions', locked)
+            stored = await client.get('/v1/responses/' + response_id, headers=_AUTH)
+            assert (stored.status, (await stored.json())['error']['code']) == (503, 'storage_unavailable')
+            for stream in (False, True):
+                again, text = await _ask(client, 'heron', stream=stream)
+                assert again.status == 503 and _error_code(text, False) == 'storage_unavailable', text
+            for path in ('/v1/responses', '/v1/runs'):
+                assert await _chain(client, response_id, path) == (503, 'storage_unavailable')
+            assert await _run_answers(client, run_id, 'wren') == [(503, 'storage_unavailable')] * 3
+        assert (await client.get('/v1/responses/' + response_id, headers=_AUTH)).status == 404
+    assert calls == ['heron', 'wren']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stream', [False, True])
+async def test_a_request_asks_state_db_once_for_its_answer(served, monkeypatch, stream):
+    app, _calls = served
+    asked, ask = [], SQLiteSessionRuntimeRepository.deleted_sessions
+    monkeypatch.setattr(SQLiteSessionRuntimeRepository, 'deleted_sessions', lambda self, ids: asked.append(ids) or ask(self, ids))
+    async with TestClient(TestServer(app)) as client:
+        first, text = await _ask(client, 'heron', stream=stream)
+        assert first.status == 200 and 'answer heron' in text, text
+    assert len(asked) == 1
 
 
 @pytest.mark.asyncio
@@ -274,20 +396,38 @@ async def test_a_deleted_answer_leaves_the_files_of_a_store_the_gateway_has_open
 
 
 @pytest.mark.asyncio
-async def test_a_reader_of_the_store_delays_the_delete_briefly_and_is_named(served, owner, tmp_path, caplog):
-    """The rows go; the ``-wal`` cannot be emptied under a reader, which is logged."""
+@pytest.mark.parametrize('retry', ['next call', 'timer'])
+async def test_a_reader_delays_the_scrub_until_it_is_gone(api, served, owner, tmp_path, caplog, retry):
+    """The rows go at once; a ``-wal`` cannot be emptied under a reader, which is logged and made good later."""
     app, _calls = served
+    names = ('response_store.db', 'runs_idempotency.db', 'state.db')
     async with TestClient(TestServer(app)) as client:
         first, _ = await _ask(client, 'heron')
-        with closing(sqlite3.connect(tmp_path / 'response_store.db', isolation_level=None)) as reader:
+        run_id = await _run(client, tmp_path, 'wren')
+        readers = [sqlite3.connect(tmp_path / name, isolation_level=None) for name in names]
+        for reader in readers:
             reader.execute('BEGIN')
-            reader.execute('SELECT COUNT(*) FROM responses').fetchone()
-            began = time.monotonic()
-            with caplog.at_level(logging.WARNING):
-                assert sessions_cmd._delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
-            assert time.monotonic() - began < 4  # was the store's whole five-second lock wait
+            reader.execute('SELECT COUNT(*) FROM sqlite_master').fetchone()
+        began = time.monotonic()
+        with caplog.at_level(logging.WARNING):
+            for session_id in (first.headers['X-Hermes-Session-Id'], run_id):
+                assert sessions_cmd._delete(owner.persistence, session_id)
+        assert time.monotonic() - began < 8  # was the store's whole five-second lock wait, for each of them
         assert _rows(tmp_path) == {}
-        assert 'response_store.db-wal still holds the text' in caplog.text
+        for name in names:
+            assert name + '-wal still holds the text' in caplog.text
+        assert _held(tmp_path, 'answer heron') and _held(tmp_path, 'answer wren', 'runs_idempotency.db')
+        for reader in readers:
+            reader.close()
+        if retry == 'timer':
+            await _scrub_stores(api)
+        else:
+            await client.get('/v1/responses/resp_other', headers=_AUTH)
+            await _run(client, tmp_path, 'bittern')
+        assert not _held(tmp_path, 'answer heron')
+        assert not _held(tmp_path, 'answer wren', 'runs_idempotency.db')
+        await _scrubbed(tmp_path, 'answer heron')
+        await _scrubbed(tmp_path, 'answer wren')
 
 
 def test_an_evicted_response_is_zeroed_in_the_file(tmp_path):
