@@ -165,16 +165,31 @@ def test_a_run_recovers_the_publication_another_run_left(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("posix")
-def test_activation_finds_the_hosts_python_from_a_run_home(tmp_path, monkeypatch):
+@pytest.mark.parametrize("home, root", [
+    (".hermes-worker/runs/x-1/profiles/p", ".hermes-worker"),
+    (".hermes", ".hermes"),
+    (".hermes/profiles/p", ".hermes"),
+    (".hermes/profiles/p/", ".hermes"),
+    ("custom/profiles/p", "custom"),
+])
+def test_activation_finds_the_python_of_the_store_pm_installs_into(tmp_path, home, root):
     """The shell looked in ``$HERMES_HOME/tools`` only, so activation failed after a complete install."""
-    home = _run_home(tmp_path, monkeypatch)
-    python = tmp_path / ".hermes-worker" / "tools" / "python-3" / "bin" / "python3"
-    python.parent.mkdir(parents=True)
-    python.write_text("#!/bin/sh\n", encoding="utf-8")
-    python.chmod(0o755)
-    result = subprocess.run(
-        ["bash", "-c", '. "$1"; hermes_bootstrap_python "$2"', "bash",
-         str(REPO / "scripts" / "_activation.sh"), str(_checkout(tmp_path, "a"))],
-        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "HERMES_HOME": str(home)},
-        capture_output=True, text=True, encoding="utf-8", check=False)
-    assert result.stdout.strip() == str(python)
+    def store(path: Path) -> Path:
+        python = path / "python-3" / "bin" / "python3"
+        python.parent.mkdir(parents=True)
+        python.write_text("#!/bin/sh\n", encoding="utf-8")
+        python.chmod(0o755)
+        return python
+
+    project = _checkout(tmp_path, "a")
+
+    def found(**env: str) -> str:
+        return subprocess.run(
+            ["bash", "-c", '. "$1"; hermes_bootstrap_python "$2"', "bash",
+             str(REPO / "scripts" / "_activation.sh"), str(project)],
+            env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "HERMES_HOME": f"{tmp_path}/{home}", **env},
+            capture_output=True, text=True, encoding="utf-8", check=False).stdout.strip()
+
+    shared, own = store(tmp_path / root / "tools"), store(tmp_path / "runtime")
+    assert found() == str(shared)
+    assert found(HERMES_RUNTIME_DIR=str(tmp_path / "runtime")) == str(own)
