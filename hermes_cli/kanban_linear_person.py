@@ -813,7 +813,7 @@ class PersonEdits:
     def _glued(self: Any, header: str, text: str) -> str:
         """Linear's description under the card's own ``header``. One with no line end (a card created without a body) gets a
         blank line, or the first words of ``text`` would be part of it; ``lo._linear_text`` takes that off again."""
-        return header + (lo.HEADER_GAP if self.person_edits and header and text and not header.endswith("\n") else "") + text
+        return header + (lo.HEADER_GAP if header and text and not header.endswith("\n") else "") + text
 
     def recorded_body(self: Any, rev: lo.Revision) -> Optional[str]:
         """The description our record on the issue of card ``rev`` says we sent."""
