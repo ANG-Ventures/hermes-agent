@@ -198,6 +198,16 @@ def test_header_before_pin(board, monkeypatch):
     assert pairs(conn, tid) == [("host", "ace-ai")]
 
 
+def test_header_before_pin_without_pool(board, monkeypatch, tmp_path):
+    _, conn = board
+    monkeypatch.setattr(kb, "kanban_home", lambda: tmp_path)
+    fleet = tmp_path / "fleet"
+    fleet.mkdir()
+    (fleet / "fleet-roles.json").write_text('{"hosts":{"ace-ai":{"roles":{"kanban-worker":{}}}}}')
+    tid = kb.create_task(conn, title="no pool", assignee="alpha", body="Host: example.com\nhost:ace-ai")
+    assert pairs(conn, tid) == [("host", "ace-ai")]
+
+
 @pytest.mark.parametrize("storage", ["BLOB", "TEXT"])
 def test_backfill_legacy_cell(board, storage):
     from hermes_cli import kanban_attr_backfill as backfill

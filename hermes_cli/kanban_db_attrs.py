@@ -127,10 +127,12 @@ def board_attrs(body):
 
     if not (pool.PIN_LINE_RE.search(body or "") or pool.REACH_LINE_RE.search(body or "")):
         return attrs_from_body(body)
-    cfg = pool.read_pool(kb.kanban_home() / "fleet", kanban_cfg=kb._board_home_kanban_cfg())
-    # Skip pasted HTTP headers before a real pin. Preserve the raw unknown
-    # when nothing resolves: placement holds unknown pins locally.
-    pin, ignored = pool.resolve_pin(body, cfg.hosts, cfg.pin_aliases)
+    fleet = kb.kanban_home() / "fleet"
+    cfg = pool.read_pool(fleet, kanban_cfg=kb._board_home_kanban_cfg())
+    # No-plan placement still knows registry pins when pool validation fails.
+    hosts = cfg.hosts or pool.known_host_ids(fleet)
+    aliases = cfg.pin_aliases or pool.pin_aliases(fleet)
+    pin, ignored = pool.resolve_pin(body, hosts, aliases)
     return attrs_from_body(body, aliases=(*cfg.reach_aliases, *cfg.hosts), pin=pin or ignored)
 
 
