@@ -464,11 +464,11 @@ def _resolve_review_runtime(agent: Any, task_cfg: Optional[dict[str, Any]] = Non
     ):
         return parent
     try:
+        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
         from hermes_cli.runtime_provider import resolve_runtime_provider
-        rp = resolve_runtime_provider(
-            requested=task_provider, target_model=task_model,
-            explicit_api_key=task_api_key, explicit_base_url=task_base_url,
-        )
+        rp = resolve_runtime_provider(**fallback_entry_runtime_kwargs(
+            {"provider": task_provider, "model": task_model, "api_key": task_api_key, "base_url": task_base_url},
+            "auxiliary.background_review"))
         return {
             "provider": rp.get("provider") or task_provider, "model": rp.get("model") or task_model,
             **{key: rp.get(key) for key in ("api_key", "base_url", "api_mode", "credential_pool", "command")},
