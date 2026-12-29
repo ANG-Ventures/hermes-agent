@@ -112,9 +112,11 @@ async def test_a_refused_streaming_retry_keeps_the_stored_response(served, owner
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('first_stream', [False, True])
 @pytest.mark.parametrize('retry_stream', [False, True])
-async def test_deleting_only_the_continuation_refuses_the_answer_it_sent(served, owner, tmp_path, retry_stream):
-    """The request was admitted on the root, which lives on; its answer went with the deleted continuation."""
+async def test_deleting_only_the_continuation_refuses_the_answer_it_sent(served, owner, tmp_path, first_stream, retry_stream):
+    """The request was admitted on the root, which lives on; its answer went with the deleted continuation.
+    A stream sends its headers before the turn compresses, so its replay record names the root."""
     from gateway.session_results import execution_result
     from persistence.conversation.lineage import CompressionChild
     from persistence.conversation.messages import NewMessage
@@ -132,8 +134,9 @@ async def test_deleting_only_the_continuation_refuses_the_answer_it_sent(served,
 
     owner.runner._handle_message = handle
     async with TestClient(TestServer(app)) as client:
-        first, text = await _ask(client, 'heron', store=False)
-        assert first.headers['X-Hermes-Session-Id'] == 'continuation', text
+        first, text = await _ask(client, 'heron', store=False, stream=first_stream)
+        assert 'answer heron' in text, text
+        assert (first.headers['X-Hermes-Session-Id'] == 'continuation') is not first_stream
         assert sessions_cmd._delete(owner.persistence, 'continuation')
         again, text = await _ask(client, 'heron', store=False, stream=retry_stream)
         assert 'session_deleted' in text and 'answer' not in text, text

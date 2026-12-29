@@ -45,8 +45,9 @@ def _without_live_turn_keys(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _replays_of(conn: sqlite3.Connection, home: Path, deleted: set[str]) -> list[str]:
-    """The keys of the replay records of *deleted* sessions: by the session header an answer went out with (the
-    transcript tip of a compressed chat), else by the session its admission was made on (the lineage root)."""
+    """The keys of the replay records of *deleted* sessions: by the session header an answer went out with, else by
+    the session its admission was made on (the root of a compressed chat) or its result names (the transcript tip:
+    a stream sends its header before the turn compresses)."""
     from persistence import STORE_FAILURES
     from persistence_assembly import open_persistence_reader
     rows = conn.execute(
@@ -58,8 +59,12 @@ def _replays_of(conn: sqlite3.Connection, home: Path, deleted: set[str]) -> list
     if admitted:
         try:
             with open_persistence_reader(home) as canon:
-                keys += [key for key, admission in admitted if (row := canon.admissions.get(admission_id=admission))
-                         is not None and row.target_session_id in deleted]
+                for key, admission in admitted:
+                    row = canon.admissions.get(admission_id=admission)
+                    saved = row and canon.admissions.settled_result(admission_id=admission)
+                    answered_on = saved.result['result'].get('session_id') if saved and saved.result else None
+                    if row and (row.target_session_id in deleted or answered_on in deleted):
+                        keys.append(key)
         except STORE_FAILURES:
             logger.warning("Replay records of a deleted compressed chat may remain: state.db is unreadable", exc_info=True)
     return keys
