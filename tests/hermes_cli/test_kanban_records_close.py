@@ -598,7 +598,7 @@ def test_same_second_twin_comment_stays_covered(conn, monkeypatch, tmp_path):
     assert _cli("records", "close", "met", tid, "read") == 0
     twin = kb.add_comment(conn, tid, "apollo", "looks fine")
     _recover(conn, snapshot)
-    assert [c.id for c in kb.list_comments(conn, tid)] == [first]   # replay keeps one of the two
+    assert [c.id for c in kb.list_comments(conn, tid)] == [first, twin]
     assert _close_events(conn)[0]["through_comment"] == first
     assert kb.add_comment(conn, tid, "apollo", "close-on: manual: read again") > twin
     assert close.close_condition(tid).state == "open"
@@ -614,6 +614,43 @@ def test_replay_keeps_both_comments_that_had_one_id(conn, tmp_path):
     assert kb.add_comment(conn, tid, "worker", "after it") == first
     _recover(conn, snapshot)
     assert [c.body for c in kb.list_comments(conn, tid)] == ["before the loss", "after it"]
+
+
+def test_an_id_two_histories_used_does_not_move_a_later_gate(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    snapshot = _snapshot(conn, tmp_path)
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    first = kb.add_comment(conn, tid, "worker", "before the loss")
+    with sqlite3.connect(snapshot) as copy:
+        copy.backup(conn)   # restored without its journal
+    copy.close()
+    assert kb.add_comment(conn, tid, "worker", "after it") == first
+    gate = kb.add_comment(conn, tid, "apollo", "close-on: page loads")
+    assert _cli("records", "close", "met", tid, "loaded") == 0
+    before = close.close_condition(tid)
+    _recover(conn, snapshot)
+    ids = {c.body: c.id for c in kb.list_comments(conn, tid)}
+    assert (ids["before the loss"], ids["close-on: page loads"]) == (first, gate)
+    assert ids["after it"] > gate
+    assert close.close_condition(tid) == before and before.comment_id == gate
+    assert _close_events(conn)[0]["through_comment"] == gate
+
+
+def test_replay_keeps_a_gate_posted_twice_in_one_second(conn, monkeypatch, tmp_path):
+    tid = kb.create_task(conn, title="live", close_when="manual")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    now = int(kb.time.time()) + 5
+    monkeypatch.setattr(kb.time, "time", lambda: now + 0.5)
+    snapshot = _snapshot(conn, tmp_path)
+    ids = [kb.add_comment(conn, tid, "apollo", "close-on: page loads") for _ in range(2)]
+    before = close.close_condition(tid)
+    assert before.comment_id == ids[1]
+    _recover(conn, snapshot)
+    assert [c.id for c in kb.list_comments(conn, tid)] == ids
+    assert close.close_condition(tid) == before
+    _recover(conn, _snapshot(conn, tmp_path))   # both are in this snapshot, in its last second: none comes twice
+    assert [c.id for c in kb.list_comments(conn, tid)] == ids
 
 
 def test_replay_restores_each_close_event_of_one_second(conn, monkeypatch, tmp_path):

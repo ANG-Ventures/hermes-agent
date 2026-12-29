@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 from collections import Counter
+from collections.abc import Iterable
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
@@ -159,12 +160,14 @@ def _journal(conn, tid):
 class Replay:
     """Puts the journaled rows back on a restored board, for :mod:`hermes_cli.kanban_journal_replay`. A gate is ordered
     by comment id and a close event covers comments up to an id, so ids keep their meaning: a comment comes back under
-    its own, and the id of one that stays lost is never given out again."""
+    its own, and no id in ``entries``, the whole journal, is given to another one, now or later."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, entries: Iterable[dict]) -> None:
         self._conn = conn
+        last_id = max((self._named_id(r) for r in entries), default=0)
+        if not conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'", (last_id,)).rowcount:
+            conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
         self._columns = [r[1] for r in conn.execute("PRAGMA table_info(close_conditions)")]
-        self._last_id = 0
         self._rows: dict[str, dict] = {}
         # Read before the replay adds anything: a line is compared with what the snapshot had.
         self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
@@ -173,15 +176,16 @@ class Replay:
             "SELECT task_id, created_at, json_extract(payload, '$.action'), json_extract(payload, '$.through_comment') "
             "FROM task_events WHERE kind=?", (EVENT_KIND,)))
 
-    def saw(self, kind: str, payload: dict) -> None:
-        """Every line, also one of a card the snapshot never had."""
+    @staticmethod
+    def _named_id(record: dict) -> int:
         field = {"commented": "comment_id", "comment_body": "comment_id", JOURNAL_KIND: "comment_id",
-                 EVENT_KIND: "through_comment"}.get(kind)
-        self._last_id = max(self._last_id, payload.get(field) or 0)
+                 EVENT_KIND: "through_comment"}.get(record.get("kind"))
+        payload = record.get("payload")
+        return (payload.get(field) or 0) if isinstance(payload, dict) else 0
 
     def comment_id(self, payload: dict) -> int | None:
-        """The id to restore a comment under. None, the next free one, when another comment has it: two histories of
-        one board, the first of them restored without its journal."""
+        """The id to restore a comment under. None, the next free one, when a comment has it: this one, or one of
+        another history of the board, which was then restored without its journal."""
         cid = payload.get("comment_id") or None
         return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
 
@@ -200,9 +204,6 @@ class Replay:
 
     def finish(self) -> tuple[int, int]:
         """``(restored, dropped)``. A snapshot from before the table has no place for the rows."""
-        if not self._conn.execute("UPDATE sqlite_sequence SET seq=max(seq, ?) WHERE name='task_comments'",
-                                  (self._last_id,)).rowcount:
-            self._conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (self._last_id,))
         if not self._columns:
             if self._rows:
                 logging.getLogger(__name__).warning(

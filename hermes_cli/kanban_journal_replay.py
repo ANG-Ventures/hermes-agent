@@ -29,8 +29,8 @@ What replay restores, and what it deliberately does not:
   exactly the failure mode this card is about.
 
 Replay is idempotent: re-running against the same snapshot and journal produces
-the same DB. Comments are matched on (task_id, author, body, created_at) so a
-second pass inserts nothing.
+the same DB. A comment is present when its id is taken and (task_id, author,
+body, created_at) match; a line without an id is matched on those four alone.
 """
 
 from __future__ import annotations
@@ -163,7 +163,7 @@ def replay_into(
             str(r[0]) for r in conn.execute("SELECT id FROM tasks").fetchall()
         }
 
-        closes = kanban_records_close.Replay(conn)
+        closes = kanban_records_close.Replay(conn, kanban_journal.read_entries(board))
         for record in kanban_journal.read_entries(board):
             result.entries_read += 1
             try:
@@ -177,7 +177,6 @@ def replay_into(
             payload = record.get("payload") or {}
             if not isinstance(payload, dict):
                 payload = {}
-            closes.saw(kind, payload)
 
             if task_id and task_id not in known:
                 # An event for a task the snapshot never had. Reported, not
@@ -208,14 +207,15 @@ def replay_into(
                 # grant_id is part of the row's identity: a granted record and an
                 # identical ungranted operator record are two comments, and
                 # collapsing them would lose the durable one (Prism 3ee6a1868ab2).
-                dupe_sql = ("SELECT id FROM task_comments WHERE task_id = ? AND author = ? "
+                dupe_sql = ("SELECT 1 FROM task_comments WHERE task_id = ? AND author = ? "
                             "AND body = ? AND created_at = ?")
                 dupe_args = [task_id, author, body, created]
                 if has_grant_col:
                     dupe_sql += " AND grant_id IS ?"
                     dupe_args.append(grant_id)
-                dupe = conn.execute(dupe_sql, dupe_args).fetchone()
-                if dupe:
+                # An equal comment under another id is a second post, as long as this id is free.
+                comment_id = closes.comment_id(payload)
+                if comment_id is None and conn.execute(dupe_sql, dupe_args).fetchone():
                     result.comments_already_present += 1
                     continue
                 if has_grant_col and grant_id and (ksg.parse_granted_author(author) or (None, None))[1] == grant_id:
@@ -237,7 +237,7 @@ def replay_into(
                 # grant_id survives the restore into a migrated board; into a
                 # pre-migration board the marked author still carries the grant id.
                 cols = ["id", "task_id", "author", "body", "run_id", "session_ref", "created_at"]
-                vals = [closes.comment_id(payload), task_id, author, body, record.get("run_id"),
+                vals = [comment_id, task_id, author, body, record.get("run_id"),
                         payload.get("session_ref"), created]
                 if has_grant_col:
                     cols.append("grant_id")
