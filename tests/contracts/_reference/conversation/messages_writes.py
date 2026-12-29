@@ -168,23 +168,30 @@ class MessageWritesMixin(MessageBase):
         live = any(live for kind, _table, _key, live in _lease_rows(self._backend, scope, session_id) if kind == "turn")
         self._refuse_compression_closed(scope, session_id)
         if live and str(session_id) in self._sessions(scope):
-            waiting.setdefault(key, []).append(message)
+            waiting.setdefault(str(session_id), []).append(message)
             return None
         with self._write_transaction(scope):
             self._write_guards(scope, session_id)
-            rows = [*waiting.pop(key, ()), message]
+            rows = [*(row for _sid, row in self._take_waiting(scope, key)), message]
             return MessageId(insert_rows(self._ns(scope), self._created(scope, session_id), rows, keep_reasoning=True)[-1].id)
 
-    def append_waiting_rows(self, session_id: SessionId, key: str) -> None:
+    def _take_waiting(self, scope: ProfileScope, key: str) -> list[tuple[str, NewMessage]]:
+        """Remove and return the conversation's waiting rows, oldest first, each with the session it was written to."""
+        from ..authority.coordination import conversation_key
+
+        waiting = self._backend.scope_store(scope).get("after_turn_rows", {})
+        sids = [sid for sid in waiting if conversation_key(self._backend, scope, sid) == key]
+        return sorted(((sid, row) for sid in sids for row in waiting.pop(sid)), key=lambda item: item[1].timestamp or 0.0)
+
+    def append_waiting_rows(self, key: str) -> None:
         """The rows that waited for the turn just released, appended to the live continuation (called by ``release_turn_lease``)."""
         from .lineage import compression_tip
 
         scope = self._backend.scope
-        rows = self._backend.scope_store(scope).get("after_turn_rows", {}).pop(key, ())
-        if rows:
-            tip = SessionId(compression_tip(self._backend, scope, str(session_id)))
+        for sid, row in self._take_waiting(scope, key):
+            tip = SessionId(compression_tip(self._backend, scope, sid))
             with self._write_transaction(scope):
-                insert_rows(self._ns(scope), self._created(scope, tip), rows, keep_reasoning=True)
+                insert_rows(self._ns(scope), self._created(scope, tip), [row], keep_reasoning=True)
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None, chunk_rows: Optional[int] = None,

@@ -3,8 +3,9 @@
 A running turn sends its transcript from memory, so a row another writer commits meanwhile is not in any request of
 that turn. By id it would sit among rows the model already saw, and the next load of the transcript would replay a
 changed history: the prompt cache misses from there on and every later signed thinking block is dropped
-(t_eaf51086). Such a row waits in ``state_meta`` under the conversation's key and is appended by the transaction
-that releases the turn lease, behind the turn's own rows. A turn that died without releasing leaves its waiting rows
+(t_eaf51086). Such a row waits in ``state_meta`` under the session it was written to, so a delete of that session
+takes it and a delete of another segment of the conversation does not. The transaction that releases the
+conversation's turn lease appends it behind the turn's own rows. A turn that died without releasing leaves its waiting rows
 to the next release, or to the next row appended here once the lease is stale."""
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from typing import Any, Optional
 from persistence.conversation.sessions import AFTER_TURN_ROWS_PREFIX
 from persistence.sqlite._holder import StoreHolder
 from persistence.sqlite._last_active import _bump_effective_last_active_for_message
+from persistence.sqlite._state.keys import prefix_range
 from persistence.sqlite.conversation._store.compression import _compression_tip_on, _session_turn_lease_key_on_conn
 from persistence.sqlite.conversation._store.messages import (
     _bump_session_counters, _check_transcript_write_guards, _mask_served_secrets, _message_row_params,
@@ -27,9 +29,13 @@ from session_rules.turns import stamp_message_uid
 logger = logging.getLogger("hermes_state")
 
 
-def _waiting(conn, conversation_id: str) -> list[dict[str, Any]]:
-    row = conn.execute("SELECT value FROM state_meta WHERE key = ?", (AFTER_TURN_ROWS_PREFIX + conversation_id,)).fetchone()
-    return json.loads(row[0]) if row else []
+def _waiting(holder: StoreHolder, conn, conversation_id: str) -> dict[str, list[dict[str, Any]]]:
+    """The conversation's waiting rows by the session each was written to."""
+    stored = conn.execute("SELECT key, value FROM state_meta WHERE key >= ? AND key < ?",
+                          prefix_range(AFTER_TURN_ROWS_PREFIX)).fetchall()
+    by_session = {key[len(AFTER_TURN_ROWS_PREFIX):]: value for key, value in stored}
+    return {sid: json.loads(value) for sid, value in by_session.items()
+            if _session_turn_lease_key_on_conn(holder, conn, sid) == conversation_id}
 
 
 def _insert(holder: StoreHolder, conn, session_id: str, row: dict[str, Any]) -> int:
@@ -42,20 +48,19 @@ def _insert(holder: StoreHolder, conn, session_id: str, row: dict[str, Any]) -> 
     return msg_id
 
 
-def _append_waiting(holder: StoreHolder, conn, session_id: str, conversation_id: str) -> None:
+def _append_waiting(holder: StoreHolder, conn, conversation_id: str) -> None:
     """Append the conversation's waiting rows to its live continuation. A failure undoes only itself (savepoint) and
     keeps the rows waiting: it must never keep a lease from being released."""
     conn.execute("SAVEPOINT after_turn_rows")
     try:
-        rows = _waiting(conn, conversation_id)
-        if rows:
-            tip = _compression_tip_on(holder, conn, session_id)
-            for row in rows:
-                _insert(holder, conn, tip, row)
-            conn.execute("DELETE FROM state_meta WHERE key = ?", (AFTER_TURN_ROWS_PREFIX + conversation_id,))
+        waiting = _waiting(holder, conn, conversation_id)
+        rows = [(sid, row) for sid, held in waiting.items() for row in held]
+        for sid, row in sorted(rows, key=lambda item: item[1]["timestamp"]):
+            _insert(holder, conn, _compression_tip_on(holder, conn, sid), row)
+        conn.executemany("DELETE FROM state_meta WHERE key = ?", [(AFTER_TURN_ROWS_PREFIX + sid,) for sid in waiting])
     except Exception:  # health: allow BLE001 -- the release (or the caller's own row) matters more
         conn.execute("ROLLBACK TO after_turn_rows")
-        logger.warning("Rows waiting for the turn of %s to end were not appended; still waiting", session_id, exc_info=True)
+        logger.warning("Rows waiting for the turn of %s to end were not appended; still waiting", conversation_id, exc_info=True)
     conn.execute("RELEASE after_turn_rows")
 
 
@@ -71,10 +76,10 @@ def append_outside_turn(holder: StoreHolder, session_id: str, role: str, content
         if exists and lease is not None and not _stale_holder(lease, time.time()):
             if role == "assistant":  # masked before it is first stored, for the session it was written to
                 _mask_served_secrets(holder, session_id, entry)
-            rows = [*_waiting(conn, conversation_id), entry]
-            holder.set_meta(AFTER_TURN_ROWS_PREFIX + conversation_id, json.dumps(rows), cursor=conn.cursor())
+            rows = [*_waiting(holder, conn, conversation_id).get(session_id, ()), entry]
+            holder.set_meta(AFTER_TURN_ROWS_PREFIX + session_id, json.dumps(rows), cursor=conn.cursor())
             return None
-        _append_waiting(holder, conn, session_id, conversation_id)
+        _append_waiting(holder, conn, conversation_id)
         return _insert(holder, conn, session_id, entry)
 
     return holder._execute_write(_do, patience_s=holder._TRANSCRIPT_WRITE_PATIENCE_S)
@@ -86,4 +91,4 @@ def release_turn_lease_on_conn(holder: StoreHolder, conn, session_id: str, lease
     released = conn.execute("DELETE FROM session_turn_leases WHERE conversation_id = ? AND holder = ?",
                             (conversation_id, lease_holder)).rowcount
     if released > 0:
-        _append_waiting(holder, conn, session_id, conversation_id)
+        _append_waiting(holder, conn, conversation_id)

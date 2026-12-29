@@ -234,7 +234,7 @@ class InMemoryCoordinationRepository(SubagentRecords, DelegationLedger, Obligati
         key = self._key(str(session_id))
         if key in leases and leases[key][0] == holder:
             del leases[key]
-            self._backend.messages.append_waiting_rows(session_id, key)
+            self._backend.messages.append_waiting_rows(key)
 
     def turn_lease_expires_at(self, *, session_id: SessionId, holder: str) -> Optional[float]:
         if not session_id or not holder:

@@ -24,6 +24,7 @@ from persistence.conversation.messages import (
     Watermark,
 )
 from persistence.conversation.sessions import END_REASON_COMPRESSION, NewSession
+from tests.contracts._scopes import MEDIA_ROOT
 from tests.contracts.conftest import require_capability
 from tests.contracts.conversation.test_messages import rewind_from, totals
 from tests.waiting import wait_until
@@ -181,6 +182,22 @@ def test_append_outside_turn_follows_a_compaction_and_survives_a_dead_turn(backe
     assert [r.content for r in repo.read_transcript(CHILD)] == ["before the rotation", "waits", "next"]
     with pytest.raises(CompressionClosed):
         repo.append_outside_turn(S, "assistant", "late")
+
+
+def test_deleting_a_compacted_parent_keeps_the_rows_waiting_for_its_continuation(backend, scope_a):
+    """CONTRACT: a row waits under the session it was written to, not under its conversation's first segment."""
+    store_a = backend.open(scope_a)
+    store_a.sessions.create(NewSession(session_id=S, source="discord"))
+    store_a.sessions.end(S, END_REASON_COMPRESSION)
+    store_a.sessions.create(NewSession(session_id=CHILD, source="discord", parent_session_id=S))
+    repo, coord = store_a.messages, store_a.coordination
+    assert coord.try_acquire_turn_lease(session_id=CHILD, holder="dies", ttl_seconds=0.1) is True
+    assert repo.append_outside_turn(CHILD, "assistant", "waits") is None
+    expires = coord.turn_lease_expires_at(session_id=CHILD, holder="dies")
+    wait_until(lambda: time.time() > expires, what="the dead turn's lease expired")
+    assert store_a.sessions.delete(S, media_root=MEDIA_ROOT) == (S,)
+    assert repo.append_outside_turn(CHILD, "assistant", "next") is not None
+    assert [r.content for r in repo.read_transcript(CHILD)] == ["waits", "next"]
 
 
 def test_deactivate_message_takes_an_active_row_off_the_counters_once(backend, scope_a):

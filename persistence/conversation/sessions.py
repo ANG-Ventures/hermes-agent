@@ -153,8 +153,8 @@ RETAG_GATE_PREFIX = "kanban_worker_source_retagged:"
 #: ``:``, then a colon-free route digest. A session delete drops the chat's records.
 PROVIDER_OUTAGE_PREFIX = "provider_outage:"
 
-#: State-meta key prefix, before the conversation id, of the rows that wait for its running turn to end
-#: (``append_outside_turn``).
+#: State-meta key prefix, before the session id, of the rows written to it that wait for the conversation's
+#: running turn to end (``append_outside_turn``).
 AFTER_TURN_ROWS_PREFIX = "after_turn_rows:"
 
 #: State-meta key prefixes, before the session id, of one chat's text: its ``/goal``, its ``/loop``, the ``/heartbeat``
