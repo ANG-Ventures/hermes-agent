@@ -10,7 +10,7 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
 from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
-from hermes_cli.kanban_close_on_guard import _LINE_RE_FALLBACK
+from hermes_cli import kanban_close_on_guard as guard
 
 _CHOICES = '--close-when merge, manual, or "evidence: <observation>"'
 _DONE = re.compile(r"^[ \t#>*_-]*done[ \t]+when\b", re.I | re.M)
@@ -67,6 +67,7 @@ class _Gate:
     detail: str | None
     who: str
     proof: str
+    review_run: int | None = None
 
 
 def _parse(value: str) -> tuple[str, str | None]:
@@ -96,23 +97,30 @@ def for_comment(author: str, body: str, run_id: int | None, grant_id: str | None
     def read():
         if "close-on" not in body.lower() and "close_on" not in body:
             return None
-        proof = rec.comment_proof(author, run_id=run_id, grant_id=grant_id)
-        if proof not in ("operator", "grant"):
+        # A run may be the operator's own CLI review claim. Verify the binding
+        # under the comment write lock before accepting any such gate.
+        proof = rec.comment_proof(author, run_id=None, grant_id=grant_id)
+        if proof != "operator":
+            return None
+        authors = guard._load("our_authors")
+        machine = authors.is_machine(body) if authors else body.lstrip().startswith("[review-merge-pass]")
+        if machine:
             return None
         posted, _ = rec.coverage_lines(body)
         if any(p.record.get("operator_kind") == "machine" for p in posted):
             return None
-        lines = body.split("\n")
-        gates = [m["gate"].strip() for i in sorted(rec._prose(lines)) if (m := _LINE_RE_FALLBACK.fullmatch(lines[i]))]
+        gates = [str(p.record["close_on"]).strip() for p in posted if p.prose and p.record.get("close_on")]
         if not gates:
-            gates = [str(p.record["close_on"]).strip() for p in posted if p.prose and p.record.get("close_on")]
+            lines = body.split("\n")
+            gates = [m["gate"].strip() for i in sorted(rec._prose(lines))
+                     if (m := guard._LINE_RE_FALLBACK.fullmatch(lines[i]))]
         if not gates or not (gate := gates[-1]):
             return None
         if gate.lower() == "merged":
-            return _Gate("merge", None, author, proof)
+            return _Gate("merge", None, author, proof, run_id)
         if gate.lower().startswith("manual:"):
-            return _Gate("manual", gate.partition(":")[2].strip(), author, proof)
-        return _Gate("evidence", gate, author, proof)
+            return _Gate("manual", gate.partition(":")[2].strip(), author, proof, run_id)
+        return _Gate("evidence", gate, author, proof, run_id)
     return rec.prepare("close", read)
 
 
@@ -139,8 +147,22 @@ def created(conn, tid, gate, now):
 
 
 def commented(conn, tid, gate, cid, now):
-    if gate is not None:
-        rec.write(conn, "close", lambda: _set(conn, tid, gate, now, cid))
+    if gate is None:
+        return
+    if gate.review_run is not None:
+        from hermes_cli.kanban import _operator_review_run_id
+
+        if rec.prepare("close", lambda: _operator_review_run_id(conn, tid)) != gate.review_run:
+            return
+
+    def write():
+        # Shadow callbacks can arrive after an explicit set or settlement.
+        # Use the comment sequence, not timestamps (same-second writes).
+        latest = conn.execute("SELECT json_extract(payload, '$.through_comment') FROM task_events "
+                              "WHERE task_id=? AND kind='close_record' ORDER BY id DESC LIMIT 1", (tid,)).fetchone()
+        if not latest or cid > latest[0]:
+            _set(conn, tid, gate, now, cid)
+    rec.write(conn, "close", write)
 
 
 def setup_parser(sub):
@@ -166,7 +188,12 @@ def _authority(conn, args):
         if row is None:
             raise ValueError("no such grant for this card")
         by = row["by_author"]
-        grants.validate_comment(conn, args.grant, args.task_id, by, "close-on: merged", caller_session_ref=None)
+        condition = conn.execute("SELECT kind, detail FROM close_conditions WHERE task_id=? AND state='open'",
+                                 (args.task_id,)).fetchone()
+        if not condition:
+            raise ValueError(f"{args.task_id}: no open condition")
+        gate = " ".join((condition[1] or condition[0]).splitlines())
+        grants.validate_comment(conn, args.grant, args.task_id, by, f"close-on: {gate}", caller_session_ref=None)
         return grants.granted_author(by, args.grant), "grant"
     who, proof = rec.caller_proof()
     if proof not in ("operator", "worker_run") and (receipt := cron_comment_receipt()) and receipt[0] in _CLOSERS:
@@ -207,5 +234,7 @@ def _command(args: argparse.Namespace) -> int:
             if not conn.execute("UPDATE close_conditions SET state=?, evidence=?, settled_by=?, settled_at=?, proof=? "
                                 "WHERE task_id=? AND state='open'", (state, value, who, now, proof, tid)).rowcount:
                 raise ValueError(f"{tid}: no open condition")
+        through = conn.execute("SELECT coalesce(max(id), 0) FROM task_comments WHERE task_id=?", (tid,)).fetchone()[0]
+        kb._append_event(conn, tid, "close_record", {"action": verb, "through_comment": through})
     print(f"{tid}: {state}")
     return 0

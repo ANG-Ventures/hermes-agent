@@ -147,3 +147,83 @@ def test_only_proven_closer(conn, monkeypatch):
     monkeypatch.setattr(ident, "cron_comment_receipt", lambda: ("1cd274c546db", "run"))
     assert _cli("records", "close", "met", tid, "checked") == 0
     assert close_condition(tid).proof == "machine"
+
+
+def test_grant_cannot_replace(conn, monkeypatch):
+    from hermes_cli import kanban_records_close as close
+
+    monkeypatch.setattr(records, "comment_proof", lambda *a, **kw: "grant")
+    tid = kb.create_task(conn, title="grant", close_when="manual")
+    kb.add_comment(conn, tid, "apollo", "close-on: merged")
+    assert close.close_condition(tid).kind == "manual"
+
+
+def test_automation_comment(conn, monkeypatch):
+    from types import SimpleNamespace
+    from hermes_cli import kanban_close_on_guard as guard, kanban_records_close as close
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    authors = SimpleNamespace(is_machine=lambda text: text.startswith("[review-merge-pass]"))
+    monkeypatch.setattr(guard, "_load", lambda name: authors if name == "our_authors" else None)
+    tid = kb.create_task(conn, title="machine", close_when="manual")
+    kb.add_comment(conn, tid, "apollo", "[review-merge-pass]\nclose-on: merged")
+    assert close.close_condition(tid).kind == "manual"
+
+
+def test_coverage_precedes_plain(conn, monkeypatch):
+    from hermes_cli.kanban_records_close import close_condition
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    tid = kb.create_task(conn, title="coverage")
+    kb.add_comment(conn, tid, "apollo", 'close-on: merged\nreview_coverage: {"close_on":"manual: pending"}')
+    assert close_condition(tid).kind == "manual"
+
+
+def test_active_operator_review(conn, monkeypatch):
+    from hermes_cli import kanban as cli, kanban_records_close as close
+
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(cli, "_caller_session_id", lambda: "reviewer")
+    tid = kb.create_task(conn, title="review", close_when="merge")
+    conn.execute("UPDATE tasks SET status='review' WHERE id=?", (tid,))
+    task = kb.claim_review_task(conn, tid, session_ref=kb.derive_session_ref("reviewer"), operator_claim=True)
+    kb.add_comment(conn, tid, "apollo", "close-on: manual: read", run_id=task.current_run_id)
+    assert close.close_condition(tid).kind == "manual"
+    monkeypatch.setattr(cli, "_caller_session_id", lambda: "other")
+    kb.add_comment(conn, tid, "apollo", "close-on: merged", run_id=task.current_run_id)
+    assert close.close_condition(tid).kind == "manual"
+
+
+def test_delayed_shadow(conn, home, monkeypatch):
+    from hermes_cli import kanban_records_close as close, kanban_db_connect as dbc
+
+    rec.switch(home, close="shadow")
+    tid = kb.create_task(conn, title="delayed")
+    monkeypatch.setattr(ident, "operator_label_proven", lambda name: True)
+    monkeypatch.setattr(records, "caller_proof", lambda: ("apollo", "operator"))
+    pending = []
+    with monkeypatch.context() as m:
+        m.setattr(dbc, "on_commit", lambda c, fn: pending.append(fn))
+        kb.add_comment(conn, tid, "apollo", "close-on: merged")
+    assert pending
+    assert _cli("records", "close", "set", tid, "evidence: dashboard loads") == 0
+    assert _cli("records", "close", "met", tid, "loaded") == 0
+    for fn in pending:
+        fn()
+    assert close.close_condition(tid).state == "met"
+    kb.add_comment(conn, tid, "apollo", "close-on: manual: again")
+    assert close.close_condition(tid).kind == "manual"
+
+
+def test_condition_pr_scope(conn, monkeypatch):
+    from agent.delegation_context import delegated_child_context
+
+    monkeypatch.setattr(grants, "enabled", lambda: True)
+    tid = kb.create_task(conn, title="target", close_when="evidence: observe\nacme/repo#777 merged")
+    other = kb.create_task(conn, title="parent work")
+    conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, metadata) VALUES (?,?,?,?,?)",
+                 (other, "apollo", "done", 1, json.dumps({"pr_url": "https://github.com/acme/repo/pull/777"})))
+    gid = grants.mint(conn, cards=[tid], by="apollo", parent_profiles=["apollo"], verbs=["release"],
+                      child_session_ref=kb.derive_session_ref("child"), parent_model="same", child_model="same")["grant_id"]
+    with delegated_child_context("child"):
+        assert _cli("records", "close", "met", tid, "observed", "--grant", gid) != 0
