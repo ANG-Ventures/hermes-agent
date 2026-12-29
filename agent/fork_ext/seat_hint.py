@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 import threading
 from collections import OrderedDict
-from typing import Any
+from typing import Any, Iterable
 
 from agent.fork_ext.relay_headers import _active_origin, _provider_of, _relay_origins_of, pooled_capability_face
 
@@ -50,9 +50,14 @@ def _session_id(agent: Any) -> str:
     return sid if isinstance(sid, str) else ""
 
 
-def _store(sid: str, lane: str, *values: str) -> None:
+def _by_suffix(values: Iterable[str]) -> dict[str, str]:
+    return {value.partition("=")[0]: value for value in values}
+
+
+def _store(sid: str, lane: str, *values: str, beneath: Iterable[str] = ()) -> None:
+    """Keep ``values``; ``beneath`` fills only the suffixes neither they nor the conversation already hold."""
     with _lock:
-        held = {**_bindings.pop((sid, lane), {}), **{value.partition("=")[0]: value for value in values}}
+        held = {**_by_suffix(beneath), **_bindings.pop((sid, lane), {}), **_by_suffix(values)}
         _bindings[(sid, lane)] = dict(list(held.items())[-_MAX_SUFFIXES:])
         while len(_bindings) > _MAX_CONVERSATIONS:
             _bindings.popitem(last=False)
@@ -75,7 +80,7 @@ def note_seat_binding(agent: Any, provider: str, headers: Any) -> None:
     value = headers.get(POOL_BINDING_HEADER) if isinstance(headers, dict) else None
     sid = _session_id(agent)
     if sid and provider == _our_pool_lane(agent) and isinstance(value, str) and _BINDING_RE.fullmatch(value):
-        _store(sid, provider, value)
+        _store(sid, provider, value, beneath=_bindings_of(agent, provider))   # a compaction's old id: every suffix
 
 
 def inherit_seat_binding(child: Any, parent: Any) -> None:

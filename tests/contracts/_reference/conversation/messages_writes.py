@@ -166,6 +166,7 @@ class MessageWritesMixin(MessageBase):
         waiting = self._backend.scope_store(scope).setdefault("after_turn_rows", {})
         key = conversation_key(self._backend, scope, str(session_id))
         live = any(live for kind, _table, _key, live in _lease_rows(self._backend, scope, session_id) if kind == "turn")
+        self._refuse_compression_closed(scope, session_id)
         if live and str(session_id) in self._sessions(scope):
             waiting.setdefault(key, []).append(message)
             return None

@@ -65,6 +65,7 @@ def append_outside_turn(holder: StoreHolder, session_id: str, role: str, content
     entry = {"role": role, "content": content, "timestamp": time.time()}
 
     def _do(conn):
+        _check_transcript_write_guards(holder, conn, session_id, None)  # before either branch: a wait refuses no less
         conversation_id = _session_turn_lease_key_on_conn(holder, conn, session_id)
         lease = conn.execute(_TURN_LEASE_ROW_SQL, (conversation_id,)).fetchone()
         exists = conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone()
@@ -72,7 +73,6 @@ def append_outside_turn(holder: StoreHolder, session_id: str, role: str, content
             rows = [*_waiting(conn, conversation_id), entry]
             holder.set_meta(_KEY_PREFIX + conversation_id, json.dumps(rows), cursor=conn.cursor())
             return None
-        _check_transcript_write_guards(holder, conn, session_id, None)
         _append_waiting(holder, conn, session_id, conversation_id)
         return _insert(holder, conn, session_id, entry)
 

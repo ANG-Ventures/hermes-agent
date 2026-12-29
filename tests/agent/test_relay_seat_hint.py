@@ -113,6 +113,8 @@ def test_a_compaction_keeps_the_seat_and_a_new_chat_does_not():
     _serve(agent, "=sub-vps-3")
     agent.session_id, agent._compaction_parent = "after", ("after", "before")
     assert _sent(agent) == "=sub-vps-3"
+    _serve(agent, "fable=sub-vps-9")          # the first answer after it must not hide the old id's other seats
+    assert _sent(agent) == "=sub-vps-3, fable=sub-vps-9"
     agent.session_id = "new-chat"
     assert _sent(agent) is None
 

@@ -169,6 +169,8 @@ def test_append_outside_turn_follows_a_compaction_and_survives_a_dead_turn(backe
     assert repo.append_outside_turn(S, "assistant", "before the rotation") is None
     store_a.sessions.create(NewSession(session_id=CHILD, source="cli", parent_session_id=S))
     store_a.sessions.end(S, END_REASON_COMPRESSION)
+    with pytest.raises(CompressionClosed):  # the live lease does not lift an unfenced append's refusal
+        repo.append_outside_turn(S, "assistant", "late, turn still live")
     coord.release_turn_lease(session_id=S, holder="turn")
     assert [r.content for r in repo.read_transcript(CHILD)] == ["before the rotation"]
     assert coord.try_acquire_turn_lease(session_id=CHILD, holder="dies", ttl_seconds=0.1) is True
