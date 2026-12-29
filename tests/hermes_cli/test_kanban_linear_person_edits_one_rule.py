@@ -75,8 +75,8 @@ def table(tmp_path, monkeypatch, all_assignees_spawnable):
     return b
 
 
-def _unread(b, *argv):
-    """The edit lands in Linear and its read-back is lost."""
+def _deaf(b):
+    """The next send lands in Linear and its read-back is lost. Returns what ends that."""
     write, read = b.fake._write_batch, b.fake._ReadBatch
 
     def lost(v):
@@ -86,11 +86,36 @@ def _unread(b, *argv):
         reply = write(query, v)
         b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
         return reply
+
+    def up():
+        b.monkeypatch.setattr(b.fake, "_write_batch", write)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
     b.monkeypatch.setattr(b.fake, "_write_batch", then_down)
+    return up
+
+
+def _unread(b, *argv):
+    """The edit lands in Linear and its read-back is lost."""
+    up = _deaf(b)
     b.edit(*argv)
     assert b.sync()["exit"] == 3 and b.state == lo.PENDING
-    b.monkeypatch.setattr(b.fake, "_write_batch", write)
-    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    up()
+
+
+def _crossed(b):
+    """A person's edit of the description comes between the next send and its read-back. Returns what ends that."""
+    write = b.fake._write_batch
+
+    def up():
+        b.monkeypatch.setattr(b.fake, "_write_batch", write)
+
+    def then_person(query, v):
+        up()
+        reply = write(query, v)
+        b.fake.person_edit(b.iid, description="bravo step")
+        return reply
+    b.monkeypatch.setattr(b.fake, "_write_batch", then_person)
+    return up
 
 
 def _reach(b, field, local, remote):
@@ -605,18 +630,63 @@ def test_a_priority_taken_back_after_a_send_without_its_record_reaches_linear(tm
 def test_a_first_priority_nobody_moved_is_not_taken_for_a_persons(tmp_path, monkeypatch, all_assignees_spawnable):
     """The card has another one than the issue came with, and a send of a text that a person's edit crosses says nothing of it."""
     b = _native_card(tmp_path, monkeypatch)
-    write = b.fake._write_batch
-
-    def then_person(query, v):
-        monkeypatch.setattr(b.fake, "_write_batch", write)
-        reply = write(query, v)
-        b.fake.person_edit(b.iid, description="bravo step")
-        return reply
-    monkeypatch.setattr(b.fake, "_write_batch", then_person)
+    _crossed(b)
     b.edit("--title", AGENT)
     assert b.sync()["exit"] == 3 and b.held == []
     for _ in range(2):
         assert b.sync()["exit"] == 0 and b.local[::2] == (AGENT, 0) and b.issue == (AGENT, "bravo step", 2)
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["alone", "beside_a_held_text"])
+@pytest.mark.parametrize("first", [_deaf, _crossed], ids=["unread", "crossed"])
+def test_a_bind_that_was_not_confirmed_says_nothing_of_the_priority(tmp_path, monkeypatch, all_assignees_spawnable, first, held):
+    """Prism 3866697695d8: the first send of a card a person's issue became writes only our record. The issue's own priority was
+    then taken for a person's edit, and went over the board's."""
+    b = _native_card(tmp_path, monkeypatch, first=first)
+    if held:
+        b.fake.person_edit(b.iid, description="origin: bravo")
+    for _ in range(2):
+        assert b.sync()["exit"] == (3 if held else 0) and bool(b.held) == held and (b.local[2], b.issue[2]) == (0, 2)
+    b.fake.person_edit(b.iid, priority=1)                          # one a person does set is taken
+    b.sync()
+    assert (b.local[2], b.issue[2]) == (90, 1) and b.events(person.PRIORITY_EVENT) == []
+
+
+@pytest.mark.parametrize("theirs", [None, 3], ids=["agent_only", "both"])
+def test_the_boards_priority_is_sent_after_a_lost_record_was_written_again(tmp_path, monkeypatch, all_assignees_spawnable, theirs):
+    """Somebody deleted our record on the issue: the next send writes only that, and the one after it the board's priority."""
+    b = _native_card(tmp_path, monkeypatch)
+    b.fake.person_edit(b.iid, priority=1)
+    assert b.sync()["exit"] == 0 and (b.local[2], b.issue[2]) == (90, 1)
+    b.fake.issues[b.iid]["attachments"].clear()
+    b.edit("--priority", "10")
+    if theirs is not None:
+        b.fake.person_edit(b.iid, priority=theirs)
+    for _ in range(3):
+        b.sync()
+    assert b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (10, 4)
+    told = [(event["person"], event["agent"]) for event, _ in b.events(person.PRIORITY_EVENT)]
+    assert told == ([] if theirs is None else [(40, 10)])
+
+
+def test_the_poll_takes_a_move_back_to_the_first_priority_after_a_hold_it_ended(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism c3c4d867c10f: the poll ends a hold by a second read, which can agree on a priority with nothing left to send. Our
+    record stays as it was, so the poll has to know as well that the priority it keeps no longer counts."""
+    b = _native_card(tmp_path, monkeypatch)
+    b.fake.person_edit(b.iid, description="origin: bravo")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body untaken"]
+    again = person.take_corrected
+
+    def corrected(conn, transport):
+        monkeypatch.setattr(person, "take_corrected", again)
+        b.fake.person_edit(b.iid, description="alpha note", priority=0)
+        return again(conn, transport)
+    monkeypatch.setattr(person, "take_corrected", corrected)
+    b.sync()
+    assert b.held == [] and (b.local[2], b.issue[2]) == (0, 0)
+    b.fake.person_edit(b.iid, priority=2)
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (70, 2)
 
 
 @OURS_OR_NATIVE

@@ -2151,7 +2151,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         lin = n.get("priority")
         # B3: a bucket off the confirmed one is a person's even when this app wrote the issue last (a send that left
         # Linear's priority alone), unless it is the local value's bucket (the exact local value stands)
-        kept = meta.get("native_kept") if native else None
+        kept = self._retained(meta, task) if native else None
         initial_priority = kept.get("priority") if isinstance(kept, dict) else None
         confirmed = (str(initial_priority) if type(initial_priority) is int else
                      lo.confirmed_guard(self.conn, task, "priority"))

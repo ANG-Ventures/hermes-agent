@@ -278,22 +278,25 @@ def judge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     return Verdict(tuple(clash) or ((*bad, UNTAKEN) if bad else ()), take)
 
 
-def _landed(conn: sqlite3.Connection, rev: lo.Revision, fields: Iterable = lo.GUARDED) -> None:
+def _landed(conn: sqlite3.Connection, rev: lo.Revision, before: Optional[dict], fields: Iterable = lo.GUARDED) -> None:
     """Linear accepted the send of ``rev`` and its read-back did not confirm it: a person's edit is from now on measured
-    against what was sent, so a field they set back to its older value is a change too."""
+    against what was sent, so a field they set back to its older value is a change too. ``before``: what Linear held. None:
+    no record of ours, so on an issue a person created the send wrote only that, and says nothing of the priority."""
     guarded = lo._guarded(rev.payload)
     if rev.kind == "card" and guarded is not None:
         with lo._txn(conn):
-            sent = "priority" in fields and not lo._loose(conn, rev)   # else Linear may still have its own first one
+            if before is None and lo.confirmed_guard(conn, rev.key, AGREED) is not None:   # the record was lost
+                fields = lo.TEXT_FIELDS
+            sent = before is not None and "priority" in fields and not lo._loose(conn, rev)   # else Linear may still have its own
             lo._set_texts(conn, rev.key, {f: v for f, v in lo._text_values(guarded).items() if f in fields}, "hash")
             if sent:
                 agree(conn, rev.key, guarded["priority"])
 
 
-def landed_unread(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, raised: bool) -> None:
-    """``rev`` was sent and its read-back failed."""
+def landed_unread(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, before: Optional[dict], raised: bool) -> None:
+    """``rev`` was sent over ``before`` and its read-back failed."""
     if not raised and getattr(transport, "person_edits", False):
-        _landed(conn, rev)
+        _landed(conn, rev, before)
 
 
 def _adopt_first_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: dict, body: str) -> bool:
@@ -463,7 +466,8 @@ def merge(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: Op
     return rev, remote, replace(verdict, why=lo._refusal(conn, transport, rev))
 
 
-def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, remote: Optional[dict], raised: bool) -> bool:
+def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, before: Optional[dict], remote: Optional[dict],
+                       raised: bool) -> bool:
     """The read-back of a sent card, not what Linear held before, has another title, description or priority than was
     sent: the next flush judges it."""
     found, mine = lo._guarded(remote), lo._guarded(rev.payload)
@@ -472,7 +476,7 @@ def edited_during_send(conn: sqlite3.Connection, rev: lo.Revision, remote: Optio
     theirs, ours, loose = _guards(conn, rev.key, found), _guards(conn, rev.key, mine), lo._loose(conn, rev)
     edited = any(theirs[f] != ours[f] for f in lo.GUARDED if f not in loose)
     if edited and not raised:
-        _landed(conn, rev)
+        _landed(conn, rev, before)
     return edited
 
 
@@ -480,7 +484,7 @@ def after_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, befor
                raised: bool) -> tuple[str, str]:
     """``lo._after_send`` for a card of a ``person_edits`` board whose read-back is not what was sent."""
     from hermes_cli.kanban_linear_transport import TransportRefused
-    if remote != before and edited_during_send(conn, rev, remote, raised):
+    if remote != before and edited_during_send(conn, rev, before, remote, raised):
         return lo.PENDING, DURING_SEND
     try:   # equal: nothing was sent, or Linear took it and does not show it
         verdict = judge(conn, transport, rev, remote, doubt=() if raised else _unseen(conn, rev.key))
@@ -492,7 +496,7 @@ def after_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, befor
     if raised:
         return lo.PENDING, "send_uncertain"
     # The texts are the same on both sides: what is not as sent is something else of the issue. A priority goes out again.
-    _landed(conn, rev, lo.TEXT_FIELDS)
+    _landed(conn, rev, before, lo.TEXT_FIELDS)
     lo._hold(conn, rev, remote, MISMATCH, None)
     return lo.CONFLICT, MISMATCH
 
