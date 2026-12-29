@@ -1,4 +1,5 @@
 """D2 P4: dispatcher recovery, inheritance and P3 rollback on a scratch board."""
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -19,13 +20,13 @@ def cfg(monkeypatch):
     return config
 
 
-def route(conn, cfg):
+def routes(conn, cfg):
     plan = pool.plan(cfg.pool_hosts, {}, probe=lambda h: (1., 16), config=cfg)
     plan.band, plan.spill_reason = 'spilling', 'load'
-    return tick(conn, plan).routes[0]['host']
+    return {r['task_id']: r['host'] for r in tick(conn, plan).routes}
 
 
-def test_reroute_and_child_rollback(board, cfg):
+def test_reroute_and_child_rollback(board, cfg, monkeypatch):
     conn, modes = board
     body = 'keep this\r\nverbatim  \n'
     tid = _placed_block(conn, body, 'needs host: ci-b', host='ci-a')
@@ -34,17 +35,27 @@ def test_reroute_and_child_rollback(board, cfg):
     pin, = attrs.read_attrs(conn, tid, 'host')
     assert pin.source == 'reroute' and pin.reason
     assert 'kanban attr rm' in kb.list_comments(conn, tid)[-1].body
-    assert route(conn, cfg) == 'ci-b'
+    assert routes(conn, cfg) == {tid: 'ci-b'}
     assert 'decided by: `host: ci-b`' in preview.preview_line(conn, tid)
     attrs.set_attr(conn, tid, 'requires', 'docker', source='flag')
-    child = kb.create_task(conn, title='child', body='child prose', parents=[tid])
+    child = kb.create_task(conn, title='child', body='child prose', assignee='alpha', parents=[tid])
     assert 'requires:' not in kb.get_task(conn, child).body
     req, = attrs.read_attrs(conn, child, 'requires')
     assert (req.value, req.source) == ('docker', 'inherited') and tid in req.reason
+    from tests.hermes_cli.test_kanban_studio_capability_only import _caps
+    from hermes_cli import kanban_db_dispatch as dispatch
+    caps = _caps()
+    cmap = replace(caps.cmap, hosts={'studio': frozenset(), 'ci-a': frozenset(), 'ci-b': frozenset({'docker'})},
+                   identity_only=frozenset({'docker'}))
+    monkeypatch.setattr(dispatch, '_capability_tick', lambda cfg: replace(caps, cmap=cmap, pool_hosts=cfg.hosts))
+    # Make both eligible on this scratch board and check both dispatcher decisions by id.
+    conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (child,))
+    assert routes(conn, cfg) == {tid: 'ci-b', child: 'ci-b'}
     assert backfill.main(['--to-body', '--apply', '--db', str(kb.kanban_db_path())]) == 0
     modes['placement'] = 'off'
-    assert route(conn, cfg) == 'ci-b'
+    assert pool.card_pin(kb.get_task(conn, tid).body) == 'ci-b'
     assert 'requires: docker' in kb.get_task(conn, child).body
+    assert routes(conn, cfg) == {tid: 'ci-b', child: 'ci-b'}
 
 
 def test_failed_unblock_keeps_edit(board, cfg, monkeypatch):
@@ -91,6 +102,16 @@ def test_flag_refusal(board, monkeypatch):
     monkeypatch.setattr(words, '_load', lambda _: SimpleNamespace(valid=True, capabilities=['docker']))
     expected = words.refusal('requires: typo')
     assert expected and words.refusal('cart', conn=conn, task_id=tid) == expected
+
+
+def test_studio_edit(board, monkeypatch):
+    conn, _ = board
+    monkeypatch.setattr('hermes_cli.kanban_studio_capability.create_reasons', lambda _: {'studio-state'})
+    tid = card(conn, 'original')
+    body = 'host: studio\nlaunchctl print gui/501'
+    assert kb.edit_task(conn, tid, body=body)
+    assert kb.get_task(conn, tid).body == body
+    assert attrs.requirements(conn, tid).hard == ('studio-state',)
 
 
 def test_studio_create(board, monkeypatch):

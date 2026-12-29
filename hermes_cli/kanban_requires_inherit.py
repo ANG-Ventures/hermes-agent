@@ -67,7 +67,7 @@ def prepare_create(conn, body, parents, fleet_dir, continues, pending_pin):
     from hermes_cli.kanban_studio_pin import add_studio_reason
 
     rows_only = record_switch.mode('placement') == 'on'
-    line, dropped = inherited_line(conn, parents, fleet_dir, continues=continues)
+    line, dropped = inherited_line(conn, parents, fleet_dir, continues=continues) if parents else (None, [])
     pending = []
     if pending_pin:
         pending.append(('studio-state', 'reroute', pending_pin[0]))

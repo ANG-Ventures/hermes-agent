@@ -125,8 +125,8 @@ def classify(*, kind: Optional[str], reason: str, placed_host: Optional[str], bo
         return "unroutable", f"re-routed once already and blocked again: {(reason or '')[:160]}"
     if placed_host is None and not PLACEMENT_REASON_RE.search(reason or ""):
         return None
-    card_pin, _ign = _kwp.resolve_pin(body if declarations is None else declarations, getattr(pool, "hosts", ()) or (),
-                                      getattr(pool, "pin_aliases", None))
+    card_pin, _ign = _kwp.resolve_pin(body if declarations is None else declarations,
+                                      getattr(pool, "hosts", ()) or (), getattr(pool, "pin_aliases", None))
     if card_pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO):
         return "unroutable", f"operator pin host:{card_pin} lacks the capability; the pin is not overridden"
     want = _reason_pin(reason, pool)
@@ -301,8 +301,8 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
         from hermes_cli import kanban_db_attrs as attrs, record_switch
         rows_only = record_switch.mode("placement") == "on"
         text = attrs.placement_lines(attrs.requirements(conn, row["id"])) if rows_only else row["body"]
-        verdict = classify(declarations=text, kind=blk.get("kind"), reason=str(blk.get("reason") or ""), placed_host=placed_host,
-                           body=row["body"], pool=pool, rerouted_before=bool(row["rerouted"]),
+        verdict = classify(declarations=text, kind=blk.get("kind"), reason=str(blk.get("reason") or ""),
+                           placed_host=placed_host, body=row["body"], pool=pool, rerouted_before=bool(row["rerouted"]),
                            assignee=row["assignee"], workspace_kind=row["workspace_kind"],
                            studio_reasons=studio_reasons, strict=strict)
         if verdict is None:
@@ -388,7 +388,7 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
             if rows_only and attrs.placement_lines(attrs.requirements(conn, tid)) != text:
                 continue
             if rows_only or record_switch.mode("attrs") != "off":
-                changes = [("host", arg)]
+                changes = [] if attrs.requirements(conn, tid).host == arg else [("host", arg)]
                 changes.extend(("requires", w) for w in words if w not in _khc.declared_words(text))
                 for name, value in changes:
                     attrs.set_attr(conn, tid, name, value, source="reroute", reason=reroute_note(reason))
@@ -401,15 +401,16 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
             if not rows_only:
                 conn.execute("UPDATE tasks SET body=? WHERE id=?", (new_body, tid))
                 _kb.sync_body(conn, tid, new_body)
+        unblocked = False
         try:
-            unblocked = False
             unblocked = _kb.unblock_task(conn, tid, comment=(AUTHOR, note, None, None))
         finally:
             if not unblocked:
                 with _kb.write_txn(conn):
                     # A replacement, even for the same value, has a fresh id.
-                    conn.executemany("UPDATE task_attrs SET removed_at=? WHERE id=? AND removed_at IS NULL",
-                                     [(now, rid) for rid in written])
+                    if written:
+                        conn.executemany("UPDATE task_attrs SET removed_at=? WHERE id=? AND removed_at IS NULL",
+                                         [(now, rid) for rid in written])
                     if not rows_only:
                         conn.execute("UPDATE tasks SET body=? WHERE id=? AND status='blocked' AND body IS ?",
                                      (row["body"], tid, new_body))
