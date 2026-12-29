@@ -8,6 +8,7 @@ from __future__ import annotations
 import functools
 import logging
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 from hermes_cli.profile_env import is_global_env
@@ -79,14 +80,28 @@ def never_inherited(name: str, homes: tuple[Path, ...]) -> bool:
     """Whether *name* stays each profile's own whatever its list says: process-global and launch-only settings, the
     config backend's selector and credential (D32), a credential a parent mints per process, and every
     messaging-platform name (two profiles holding one bot token fight over the bot). In any letter case."""
+    return bool(never_inherited_names((name,), homes))
+
+
+def never_inherited_names(names: Iterable[str], homes: tuple[Path, ...]) -> frozenset[str]:
+    """Those of *names* that :func:`never_inherited` bars. Each home's platform plugin manifests are stamped once
+    for the whole list: stamping them per name cost a directory scan and a stat per plugin for every key of the
+    root ``.env``, on the gateway's event loop, for every profile it serves."""
     from hermes_cli.config_backend import BACKEND_ENV, get_config_backend
     from hermes_cli.env_loader import _SPAWN_CREDENTIAL_KEYS
 
-    folded = name.upper()  # Windows env names are case-insensitive: ``Path`` in the root file is PATH there
-    if is_global_env(folded) or folded == BACKEND_ENV or folded in _SPAWN_CREDENTIAL_KEYS:
-        return True
-    names, prefixes = _core_platform_env()
+    core_names, core_prefixes = _core_platform_env()
     protected = {protected_name.upper() for protected_name in get_config_backend().protected_env_names()}
-    return (folded in names or folded.startswith(prefixes) or folded in protected
-            or any(folded in secrets or folded.startswith(prefixes)
-                   for secrets, prefixes in map(_user_platform_env, homes)))
+    user = None  # read on the first name the cheaper rules do not bar, as before
+    barred = set()
+    for name in names:
+        folded = name.upper()  # Windows env names are case-insensitive: ``Path`` in the root file is PATH there
+        if (is_global_env(folded) or folded == BACKEND_ENV or folded in _SPAWN_CREDENTIAL_KEYS
+                or folded in core_names or folded.startswith(core_prefixes) or folded in protected):
+            barred.add(name)
+            continue
+        if user is None:
+            user = tuple(map(_user_platform_env, homes))
+        if any(folded in secrets or folded.startswith(prefixes) for secrets, prefixes in user):
+            barred.add(name)
+    return frozenset(barred)
