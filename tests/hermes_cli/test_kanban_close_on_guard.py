@@ -111,6 +111,8 @@ def fleet(tmp_path, monkeypatch):
     for var in [k for k in os.environ if k.startswith("HERMES_KANBAN") and k != "HERMES_KANBAN_HOME"]:
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HERMES_PROFILE", "daedalus")
+    # A run typed in an agent's shell: the CLI would refuse an inline --body with backticks before the guard sees it.
+    monkeypatch.delenv("HERMES_AGENT", raising=False)
     guard._LIB_CACHE.clear()
     kb._INITIALIZED_PATHS.clear()
     assert str(kb.kanban_db_path()).startswith(str(tmp_path))
