@@ -24,6 +24,7 @@ import time
 import socket
 from dataclasses import dataclass, field
 from agent.deadline import poll_until
+from hermes_cli.kanban_db_busy_cap import capped_ms, capped_seconds
 from hermes_cli.kanban_slow_write import TimedConnection, TxnClock
 from hermes_cli.sqlite_util import add_column_if_missing as _add_column_if_missing, is_busy_error
 from pathlib import Path
@@ -75,8 +76,7 @@ def _resolve_busy_timeout_ms() -> int:
     shared cross-profile dispatch bus, so worker stampedes are expected; a
     long timeout lets WAL serialize writers instead of surfacing transient
     ``database is locked`` failures."""
-    timeout = _kb._env_int("HERMES_KANBAN_BUSY_TIMEOUT_MS", DEFAULT_BUSY_TIMEOUT_MS, minimum=1)
-    return timeout
+    return capped_ms(_kb._env_int("HERMES_KANBAN_BUSY_TIMEOUT_MS", DEFAULT_BUSY_TIMEOUT_MS, minimum=1))
 
 
 def _sqlite_connect(path: Path) -> sqlite3.Connection:
@@ -222,7 +222,7 @@ def _cross_process_init_lock(path: Path):
                 _kb._log.warning("kanban init waiting on %s holder=%s", lock_path, holder)
             return False
 
-        acquired = poll_until(_try_lock, _INIT_LOCK_TIMEOUT_SECONDS, _INIT_LOCK_POLL_SECONDS)
+        acquired = poll_until(_try_lock, capped_seconds(_INIT_LOCK_TIMEOUT_SECONDS), _INIT_LOCK_POLL_SECONDS)
         if acquired:
             _stamp_init_holder(handle)
         if not acquired:
@@ -231,7 +231,7 @@ def _cross_process_init_lock(path: Path):
                 "without the cross-process lock (in-process lock + idempotent "
                 "init are the correctness backstop). A stuck holder is no longer "
                 "able to block this connect indefinitely (#36644).",
-                lock_path, _INIT_LOCK_TIMEOUT_SECONDS,
+                lock_path, capped_seconds(_INIT_LOCK_TIMEOUT_SECONDS),
             )
         yield
     finally:
@@ -1222,13 +1222,13 @@ _FORCE_INITIALIZATION = ContextVar("kanban_force_initialization", default=False)
 
 def _open_initialized_with_retry(path, initialize):
     """Retry transient schema/WAL lock failures within the existing init budget."""
-    deadline = time.monotonic() + _INIT_LOCK_TIMEOUT_SECONDS
+    deadline = time.monotonic() + capped_seconds(_INIT_LOCK_TIMEOUT_SECONDS)
     delay = _INIT_LOCK_POLL_SECONDS
     while True:
         token = _INIT_DEADLINE.set(deadline)
         try:
             conn, result = _open_configured(path, initialize)
-            conn.execute(f"PRAGMA busy_timeout={_kb._env_int('HERMES_KANBAN_BUSY_TIMEOUT_MS', DEFAULT_BUSY_TIMEOUT_MS, minimum=1)}")
+            conn.execute(f"PRAGMA busy_timeout={_resolve_busy_timeout_ms()}")
             return conn, result
         except sqlite3.OperationalError as exc:
             if not any(word in str(exc).lower() for word in ("locked", "busy")):

@@ -52,6 +52,7 @@ history nor drops held events. A first run with no state starts
 """
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import logging
@@ -67,6 +68,7 @@ from typing import Any, Callable, Iterable, Optional
 
 from gateway import kanban_notify_suppress as _ns
 from gateway import kanban_wake_freshness as _fresh
+from gateway.kanban_home_link import home_link
 
 logger = logging.getLogger(__name__)
 _WINDOWS = os.name == "nt"
@@ -977,8 +979,9 @@ def _initial_cursor(conn: sqlite3.Connection, now: float) -> int:
 
 
 def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
-         boards: Optional[Iterable[dict]] = None) -> int:
-    """Read new events on every board into ``state.pending``. Returns events queued."""
+         boards: Optional[Iterable[dict]] = None, *, assess: bool = True) -> int:
+    """Read new events on every board into ``state.pending``. Returns events queued. ``assess``: a block only a
+    boomerang-wake child would assess is queued for one (off for a gateway that starts none, ``home_scan``)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_delegations_board as _kdb
 
@@ -1030,7 +1033,7 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
                 fkey = f"{slug}|{r['id']}"
                 try:
                     item = (None if r["kind"] == "commented" and int(r["id"]) <= comment_floor
-                            else _classify_row(kb, conn, r, pr_health, memo))
+                            else _classify_row(kb, conn, r, pr_health, memo, assess))
                 except Exception as exc:
                     n = state.row_failures.get(fkey, 0) + 1
                     state.row_failures[fkey] = n
@@ -1070,6 +1073,113 @@ def scan(state: WakeState, now: float, pr_health: Optional[PrHealthFn],
     return queued
 
 
+_SCAN_STATE = ("cursors", "comment_floor", "row_failures", "moves_woken", "pending")
+
+
+def home_scan(state: dict, now: float) -> dict:
+    """On the board's home: :func:`scan` for a gateway on another computer. ``state`` is that gateway's
+    ``WakeState`` as far as the scan reads and writes it; the answer is the same after the scan, and ``cards``: what
+    :func:`read_card` says now for each card held in it (a card that is gone: None; one that cannot be read: no
+    entry). The copy of the board on the gateway's computer knows nothing made since the move, so nothing of a card
+    is read there. A block that only a boomerang-wake child would assess is not queued: with the board away no such
+    child is started, as with its stop file.
+
+    ``left_out``: ``{board: why}`` (``kanban_watchers_notifier.BoardsLeftOut``). A board that queued a value that
+    cannot be sent keeps the state it came with, so the next scan reads it again; one whose card cannot be read now
+    is named too. The other boards' part of the answer is still sent."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from gateway.kanban_watchers_notifier import BoardsLeftOut
+    from hermes_cli import kanban_db as kb
+
+    came = {name: dict(state.get(name) or {}) for name in _SCAN_STATE}
+    held = SimpleNamespace(**copy.deepcopy(came))
+    scan(cast(WakeState, held), now, default_pr_health(), assess=False)      # scan touches _SCAN_STATE only
+    boards = BoardsLeftOut()
+    for card in list(held.pending.values()):
+        if card["board"] not in boards.left_out:
+            with boards.only(card["board"]):
+                json.dumps(card)
+            if card["board"] in boards.left_out:
+                _as_it_came(held, came, card["board"])
+    cards: dict = {}
+    for key, card in held.pending.items():
+        with boards.only(card["board"]):    # the gateway holds this card's events and asks again
+            now_card = read_card(kb, card["board"], card["task_id"])
+            json.dumps(now_card)
+            cards[key] = now_card
+    return {**{name: getattr(held, name) for name in _SCAN_STATE}, "cards": cards, "left_out": boards.left_out}
+
+
+def _as_it_came(held: Any, came: dict, board: str) -> None:
+    """Put ``board``'s part of the scan state back to what the asking gateway sent."""
+    for name in ("cursors", "comment_floor"):
+        getattr(held, name).pop(board, None)
+        if board in came[name]:
+            getattr(held, name)[board] = came[name][board]
+    for name in ("row_failures", "pending"):        # keyed "<board>|..."
+        part = getattr(held, name)
+        for key in [k for k in part if k.startswith(f"{board}|")]:
+            del part[key]
+        part.update({k: v for k, v in came[name].items() if k.startswith(f"{board}|")})
+
+
+class _Board:
+    """How one :func:`tick` reads the board after its scan: on this computer, or, with the board on another one,
+    from its home's answer (``cards``, :func:`home_scan`). What else a tick reads of the board (the redundancy
+    filter, the land in flight, a boomerang child's claim) would read the copy left here, so away it is off: a wake
+    too many, never one too few."""
+
+    def __init__(self, cards: Optional[dict] = None) -> None:
+        self.cards = cards
+
+    def read_card(self, kb: Any, key: str, card: dict) -> Optional[dict]:
+        if self.cards is None:
+            return read_card(kb, card["board"], card["task_id"])
+        return self.cards[key]      # no entry: the home could not read it, and the tick asks again
+
+    def suppress_config(self, home: Any) -> _ns.SuppressConfig:
+        cfg = _ns.resolve_config(home)
+        return cfg if self.cards is None else dataclasses.replace(cfg, enabled=False)
+
+    def boomerang_on(self) -> bool:
+        from gateway import kanban_boomerang_wake as _ah
+        return self.cards is None and _ah.enabled()
+
+
+def _scan_boards(state: WakeState, now: float, pr_health: Optional[PrHealthFn], default_health: bool,
+                 runner: Any) -> Optional[_Board]:
+    """:func:`scan` where the board is: here, or on its home (:func:`home_scan`). None when the board cannot be
+    read this tick (its home did not answer, the board is moving, or the pointer file is not one): then nothing is
+    queued or delivered, and nothing held is dropped. The gateway's ``kanban_home_link.HomeLink`` is told what the
+    home did not scan: it logs and pages a scan that stays out, as it does for a silent home."""
+    from gateway.kanban_watchers_notifier import _ask_home
+    from hermes_cli.kanban_coordinator import MOVING, KanbanBoardAway, away
+
+    try:
+        pointer = away()
+    except (OSError, ValueError):   # the dispatcher says so and pages (kanban_pointer_fault)
+        return None
+    if pointer is None:
+        scan(state, now, default_pr_health() if pr_health is None and default_health else pr_health)
+        return _Board()
+    if pointer.state == MOVING:     # nobody is asked during a move, and that is no silence
+        return None
+    try:    # not sent to a home that let this tick's notifier run into its time limit: one wait a tick, not one each
+        got = _ask_home("notify-owner-scan", pointer, state={name: getattr(state, name) for name in _SCAN_STATE}, now=now)
+    except KanbanBoardAway as exc:
+        logger.debug("kanban owner-wake: the board's home did not answer the scan: %s", exc)
+        home_link(runner).scanned(pointer, {"": str(exc)})
+        return None
+    home_link(runner).scanned(pointer, got.get("left_out") or {})
+    state.cursors = {str(k): int(v) for k, v in got["cursors"].items()}
+    state.comment_floor = {str(k): int(v) for k, v in got["comment_floor"].items()}
+    state.row_failures = {str(k): int(v) for k, v in got["row_failures"].items()}
+    state.pending = dict(got["pending"])
+    return _Board(got["cards"])
+
+
 def routed_recipient(item: dict) -> str:
     """t_3151f3fd: the session KEY a review_deadman event names as its recipient, else "".
 
@@ -1087,7 +1197,7 @@ def routed_recipient(item: dict) -> str:
 
 
 def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
-                  memo: dict) -> Optional[dict]:
+                  memo: dict, assess: bool = True) -> Optional[dict]:
     if wake_off(r["body"]):
         return None
     try:
@@ -1100,7 +1210,7 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
             "event_ts": r["created_at"], "payload": payload if isinstance(payload, dict) else None}
     if kind == "blocked":
         trig = classify_block(payload)
-        if trig is None and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
+        if trig is None and assess and "boomerang_wake" in r.keys() and r["boomerang_wake"]:
             # Admission only: the boomerang classifier still owns the disposition.
             from gateway.kanban_boomerang_wake import enabled
 
@@ -1533,9 +1643,9 @@ async def tick(runner: Any, *, now: Optional[float] = None,
     now = time.time() if now is None else now
     if state is None:
         state = runner_state(runner)
-    if pr_health is None and use_default_pr_health:
-        pr_health = default_pr_health()
-    await asyncio.to_thread(scan, state, now, pr_health)
+    board = await asyncio.to_thread(_scan_boards, state, now, pr_health, use_default_pr_health, runner)
+    if board is None:
+        return 0
     # Checkpoint queued inputs before dispatch when storage is available, but
     # don't withhold an owner wake if the checkpoint fails.
     if state.pending:
@@ -1543,7 +1653,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
 
     from gateway import kanban_boomerang_wake as _ah
 
-    auto_on = _ah.enabled()
+    auto_on = board.boomerang_on()
     by_session: dict[str, tuple[Any, list[tuple[str, dict]]]] = {}
     for key, card in list(state.pending.items()):
         # Expire ITEMS by their own age, never a fresh event with an old card.
@@ -1559,7 +1669,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if now - state.last_wake.get(key, 0.0) < COALESCE_SECONDS:
             continue  # held: the next turn after the window lists it
         try:
-            current = await asyncio.to_thread(read_card, kb, card["board"], card["task_id"])
+            current = await asyncio.to_thread(board.read_card, kb, key, card)
         except Exception as exc:
             logger.warning("kanban owner-wake: cannot re-read %s (%s); retrying", key, exc)
             continue
@@ -1615,7 +1725,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
             # Policy of the OWNER's profile (one multiplexing gateway serves several).
             if owner_profile not in suppress_cfgs:
                 suppress_cfgs[owner_profile] = await asyncio.to_thread(
-                    _ns.resolve_config, _owner_home(runner, entry, owner_profile))
+                    board.suppress_config, _owner_home(runner, entry, owner_profile))
             if suppress_cfgs[owner_profile].enabled:
                 before = items
                 items = await asyncio.to_thread(
@@ -1635,14 +1745,14 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         if items and any(i.get("trigger") == TRIGGER_RED_HANDBACK for i in items):
             if owner_profile not in suppress_cfgs:
                 suppress_cfgs[owner_profile] = await asyncio.to_thread(
-                    _ns.resolve_config, _owner_home(runner, entry, owner_profile))
+                    board.suppress_config, _owner_home(runner, entry, owner_profile))
             if suppress_cfgs[owner_profile].actionable_only:
                 items = await asyncio.to_thread(
                     actionable_red_items, card, items, current.get("status"), state.red_seen)
         if items and any(i.get("trigger") == TRIGGER_STUCK for i in items):
             if owner_profile not in suppress_cfgs:
                 suppress_cfgs[owner_profile] = await asyncio.to_thread(
-                    _ns.resolve_config, _owner_home(runner, entry, owner_profile))
+                    board.suppress_config, _owner_home(runner, entry, owner_profile))
             # Same kill switch as the notifier's terminal-pending branch (``_s5``).
             if suppress_cfgs[owner_profile].enabled and suppress_cfgs[owner_profile].actionable_only:
                 items = await asyncio.to_thread(terminal_pending_items, kb, card, items, current.get("status"))
