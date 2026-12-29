@@ -185,7 +185,7 @@ def _take(conn, action, *, task_id, boot_id, recipient=None, events=(), refs=())
                 continue
             return {}
     now = int(time.time())
-    if any((r.state == "claimed" and r.claim_expires > now) or
+    if any((r.state == "claimed" and (r.claim_expires is None or r.claim_expires > now)) or
            (r.state == "deferred" and (r.not_before or 0) > now) for r in rows):
         return None
     held = {}
@@ -219,8 +219,8 @@ def import_pending(row, profile):
     # The conversation store belongs to the gateway, not the board coordinator.
     from hermes_cli import conversations, kanban_db_notify
 
-    row = dict(row, sub=dict(row["sub"]))  # publish only after commit
-    sub = row["sub"]
+    row = row.copy()  # publish only after commit
+    sub = row["sub"] = dict(row["sub"])
     found, home = gateway_op("identity", row["board"], row=row)
     cid = sub.get("conversation_id") or found
     if not cid and row.get("session_key"):

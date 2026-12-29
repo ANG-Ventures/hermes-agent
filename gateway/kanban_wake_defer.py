@@ -587,7 +587,8 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                     dirty = True
                     continue
                 # Keep the durable deferral receipt intact until admission succeeds.
-                row = dict(row, wake_refs=list(held.values()))
+                row = row.copy()
+                row["wake_refs"] = list(held.values())
         except Exception as exc:
             logger.warning("kanban wake deferred: cannot re-read %s (%s); retrying", key, exc)
             continue

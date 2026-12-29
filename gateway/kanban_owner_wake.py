@@ -1215,7 +1215,7 @@ def _classify_row(kb: Any, conn: Any, r: Any, pr_health: Optional[PrHealthFn],
 # --- owner resolution + delivery (event loop) -------------------------------
 
 
-def read_card(kb: Any, board: str, task_id: str, *, typed=False) -> Optional[dict]:
+def read_card(kb: Any, board: Optional[str], task_id: str, *, typed=False) -> Optional[dict]:
     """Current ``{session_id, body, title, status}`` of a card, or None if it is gone.
 
     Read at DELIVERY time: a held event must follow a re-homed card and honour a

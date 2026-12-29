@@ -61,6 +61,7 @@ def live_alerts_home(store: Any, home_sid: Optional[str],
             entry = _ow.resolve_owner(store, str(home_sid or ""), read_row,
                                       conversation_id=(card or {}).get("home_conversation_id"))
         else:
+            assert home_sid
             entry = _ow.resolve_owner(store, home_sid, read_row)
     except _hr.SessionLookupError as exc:
         logger.debug("kanban alerts-home: home %s unreadable (%s); today's route", home_sid, exc)
