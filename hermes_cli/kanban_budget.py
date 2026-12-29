@@ -18,9 +18,10 @@ Design constraints this file honours:
 * **Cheap.** One query per ledger per tick, and a caller-supplied per-tick cache
   so N boards do not re-read the same ledgers N times.
 
-Attribution: a worker turn's ``user_text`` is literally
-``work kanban task t_XXXXXXXX``. A card id belongs to a board iff that board's
-``tasks`` table has the row — so the measurement is "sum the cost of turns whose
+Attribution: a worker turn's ``chat_id`` is its card id. Only a turn with no
+``chat_id`` is read by its text, ``work kanban task t_XXXXXXXX``: later turns of
+a run, and rows sent without text, do not carry it. A card id belongs to a board
+iff that board's ``tasks`` table has the row — so the measurement is "sum the cost of turns whose
 card lives on THIS board", which is correct across boards without needing a
 board column in the ledger.
 """
@@ -166,7 +167,10 @@ def _ledger_paths(root: Path) -> list[Path]:
 
 
 def _ledger_card_costs(ledger: Path, since_ts: int) -> list[tuple[str, float]]:
-    """``(card_id, cost_usd)`` for every in-window worker turn in this ledger.
+    """``(card_id, cost_usd)`` for every in-window turn that may be a worker's.
+
+    A chat's own ``chat_id`` is returned as it is: it is on no board, so the
+    board membership test drops it.
 
     ONE query per ledger: the window filter is pushed into SQL. The result is
     deliberately BOARD-INDEPENDENT — the ledgers are the same files for every
@@ -185,8 +189,8 @@ def _ledger_card_costs(ledger: Path, since_ts: int) -> list[tuple[str, float]]:
         return []
     try:
         rows = conn.execute(
-            "SELECT cost_usd, user_text FROM turns "
-            "WHERE ts_start >= ? AND cost_usd IS NOT NULL AND user_text IS NOT NULL",
+            "SELECT cost_usd, chat_id, CASE WHEN COALESCE(chat_id, '') = '' THEN user_text END "
+            "FROM turns WHERE ts_start >= ? AND cost_usd IS NOT NULL",
             (since_ts,),
         ).fetchall()
     except sqlite3.Error as exc:
@@ -198,17 +202,19 @@ def _ledger_card_costs(ledger: Path, since_ts: int) -> list[tuple[str, float]]:
         except Exception:
             pass
     out: list[tuple[str, float]] = []
-    for cost, text in rows:
-        if not text or "work kanban task" not in text:
-            continue
-        match = _TASK_ID_RE.search(text)
-        if match is None:
-            continue
+    for cost, card_id, text in rows:
+        if not card_id:
+            if not text or "work kanban task" not in text:
+                continue
+            match = _TASK_ID_RE.search(text)
+            if match is None:
+                continue
+            card_id = match.group(0)
         try:
             value = float(cost)
         except (TypeError, ValueError):
             continue
-        out.append((match.group(0), value))
+        out.append((card_id, value))
     return out
 
 
