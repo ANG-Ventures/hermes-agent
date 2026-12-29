@@ -216,7 +216,8 @@ The kanban board can store facts about a card as rows instead of working them ou
 
 ```yaml
 records:
-  attrs: "off"           # record card body declarations; even in "on", placement and admission still read the body
+  attrs: "off"           # record card body declarations
+  placement: "off"       # needs attrs; shadow compares routes, on dispatches from rows and requires successful writes
   prs: "off"             # which pull requests belong to a card
   reviews: "off"         # review turns, and the verdicts on pull requests
   decisions: "off"       # card rulings, round-cap overrides, model routes and waivers from comments
