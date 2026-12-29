@@ -416,6 +416,8 @@ _anchors: Dict[str, tuple] = {}
 _anchors_lock = threading.Lock()
 _MAX_ANCHORS = 16
 
+BUSY_TIMEOUT_S = 30.0  # how long a connection to the database waits for another one's lock
+
 
 def _file_identity(path: Path) -> Optional[tuple]:
     try:
@@ -489,7 +491,7 @@ def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3
         Path(cron_dir).mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(FileExistsError):
             os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=30000,
+    conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=int(BUSY_TIMEOUT_S * 1000),
                    synchronous_full=True, row_factory=None)
     _ensure_anchor(path)
     try:
@@ -811,6 +813,51 @@ def stage_pending(conn: sqlite3.Connection, gen: str, rows: Dict[str, Dict[str, 
 
 def pending_gens(conn: sqlite3.Connection) -> List[str]:
     return [r[0] for r in conn.execute("SELECT DISTINCT gen FROM pending_runtime").fetchall()]
+
+
+def _unreadable_pending(conn: sqlite3.Connection) -> List[tuple]:
+    """``(gen, job_id)`` of every staged entry whose row, or the row it was computed from, is not readable JSON:
+    applying its generation raises. A database without the table (or its later columns) has none to name."""
+    bad = []
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
+    if not cols:
+        return bad
+    base_col = "base" if "base" in cols else "NULL"
+    for gen, job_id, fields, base in conn.execute(f"SELECT gen, job_id, fields, {base_col} FROM pending_runtime"):
+        try:
+            if fields is not None:
+                _json_object(fields, "a staged row")
+            if base is not None:
+                json.loads(base)
+        except (TypeError, ValueError):
+            bad.append((gen, job_id))
+    return bad
+
+
+def has_unreadable_pending(db_file: Path) -> bool:
+    """Whether ``drop_unreadable_pending`` has work in *db_file*. Never waits; False when it cannot be read."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
+            return bool(_unreadable_pending(conn))
+    except sqlite3.Error:
+        return False
+
+
+def drop_unreadable_pending(conn: sqlite3.Connection, where: Path) -> bool:
+    """Delete the staged entries nobody can read, each with a line naming it, so the rest of their generation still
+    applies (caller owns the transaction). For a restore or removal only: a load refuses such a store, because
+    record changes (a pause, a removal) can be behind the text."""
+    bad = _unreadable_pending(conn)
+    for gen, job_id in bad:
+        conn.execute("DELETE FROM pending_runtime WHERE gen=? AND job_id=?", (gen, job_id))
+        if job_id == _RECORDS_ENTRY:
+            # Without this entry the commit marker would count again (``published_gens``); only jobs.json commits it.
+            conn.execute("UPDATE pending_runtime SET published_at=NULL WHERE gen=?", (gen,))
+        logging.getLogger(__name__).warning(
+            "%s: dropped the unreadable staged %s (save %s)%s", where,
+            f"row of cron job {job_id}" if job_id != _RECORDS_ENTRY else "record changes", gen,
+            "" if job_id != _RECORDS_ENTRY else ": removed jobs may come back")
+    return bool(bad)
 
 
 def pending_discard_after() -> float:

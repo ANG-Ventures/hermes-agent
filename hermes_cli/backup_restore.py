@@ -201,6 +201,18 @@ def before_store_publish(fn: Callable[[], None]):
         _before_store_publish.reset(token)
 
 
+def held_db_message(db: Path, waited_seconds: float) -> str:
+    """Why *db* could not be written for *waited_seconds*, naming the processes that have it open and what to do."""
+    from sqlite_support import describe_holder_pid
+
+    admin = open_store_admin(db)
+    holders = [] if isinstance(admin, AdminUnsupported) else admin.foreign_holders()
+    named = ", ".join(describe_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
+    who = f"another process holds the database: {named}" if named else "a process that could not be named holds the database"
+    return (f"{db} stayed locked for {waited_seconds:g} s: {who}. Stop it (a gateway: `hermes gateway stop`) "
+            "and run the restore again")
+
+
 def _safe_restore_db(src: Path, dst: Path) -> bool:
     """Restore only while holding the destination authority's maintenance reservation.
 
@@ -271,9 +283,12 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
     process or in-process connection holds the file: replacing the inode
     under a live holder is the #90950 split-brain, so that branch fails
     closed (returns ``False``) and the caller reports the file as skipped.
+    A lock another connection keeps past this connection's busy timeout is
+    a live holder too: refused (``False``) with *dst* unchanged.
     Callers go through ``_safe_restore_db``, which validates *src* and holds
     the maintenance reservation around this publication.
     """
+    from hermes_cli.backup_sqlite import _copy_progress_guard, _SQLiteBackupTimeout
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     dst_conn: Optional[sqlite3.Connection] = None
@@ -293,7 +308,14 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
             logger.debug("Pre-restore WAL checkpoint of %s skipped: %s", dst, exc)
         src_conn = sqlite3.connect(read_only_db_uri(src), uri=True)  # health: allow HX015 -- the backup being restored, not a live store
         try:
-            src_conn.backup(dst_conn)
+            # backup() alone retries a locked destination for ever.
+            busy_seconds = dst_conn.execute("PRAGMA busy_timeout").fetchone()[0] / 1000
+            try:
+                src_conn.backup(dst_conn, progress=_copy_progress_guard(src, busy_seconds))
+            except (_SQLiteBackupTimeout, TimeoutError):  # no fallback: it would replace a file that is in use
+                dst_conn.close()
+                logger.error("Restore refused: %s", held_db_message(dst, busy_seconds))
+                return False
         finally:
             src_conn.close()
         dst_conn.close()

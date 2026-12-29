@@ -115,6 +115,21 @@ def _restore_db(src: Path, dst: Path) -> bool:
     return _safe_restore_db(src, dst)
 
 
+def _refuse_held_db(db_file: Path) -> None:
+    """``PairRefused`` naming the holder when another connection keeps *db_file* locked for as long as the store's own
+    writes wait. Checked before a restore writes anything; any other error is for the steps that read the file."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=rw", uri=True,
+                                                timeout=_rs.BUSY_TIMEOUT_S, isolation_level=None)) as conn:
+            conn.execute("BEGIN EXCLUSIVE")
+            conn.execute("ROLLBACK")
+    except sqlite3.Error as exc:
+        if (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            from hermes_cli.backup_restore import held_db_message
+
+            raise PairRefused(f"{held_db_message(db_file, _rs.BUSY_TIMEOUT_S)}; nothing restored") from exc
+
+
 def _unlink_db_files(cron_dir: Path) -> None:
     """Every ``runtime_state.db*`` directly in *cron_dir* (main, sidecars, stray copies)."""
     _rs.release_anchor(cron_dir)
@@ -426,6 +441,7 @@ def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
     gen = os.urandom(16).hex()
     try:
         with _rs.transaction(stage) as conn:
+            _rs.drop_unreadable_pending(conn, db_src)
             # A pending replacement in the backup must not clear a newer retirement.
             named = data.get("runtime_gen") if isinstance(data, dict) else None
             for pending in dict.fromkeys([*_rs.published_gens(conn), named if isinstance(named, str) else None]):
@@ -494,7 +510,8 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
 
     A DAMAGED live db is what a restore repairs: a new database with the rows that can still be read
     takes its place first, whatever the source holds (also with ``db_failed``), and the restore goes on from
-    that one as from any other; it is what a failure puts back."""
+    that one as from any other; it is what a failure puts back. A staged row that is not readable JSON is dropped,
+    alone and by name. A live db another process keeps locked is refused after the store's own busy timeout."""
     from cron import jobs as cj
 
     src, home = Path(src), Path(home)
@@ -528,7 +545,12 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                 invalidate = has_db or not db_failed
                 old_mirror = mirror.read_bytes() if invalidate and _regular_member(mirror, "restore") else None
                 replaces_rows = has_db or (not db_failed and (had_db or old_mirror is not None))
-                touches_db = replaces_rows or (had_db and _damaged(db_file))
+                touches_db = replaces_rows or (had_db and (_damaged(db_file) or _rs.has_unreadable_pending(db_file)))
+                if had_db and touches_db:
+                    _refuse_held_db(db_file)
+                    if _rs.has_unreadable_pending(db_file) and not _damaged(db_file):
+                        with cj._runtime_txn() as conn:
+                            _rs.drop_unreadable_pending(conn, db_file)
                 damaged = had_db and touches_db and _set_aside(cj, db_file, rollback)
                 # Prism 21c9d75bea4a: BOTH halves are set aside before either is touched, and an
                 # interrupt anywhere after the first write puts BOTH back, never the db alone.
@@ -622,7 +644,12 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
             with opener() as src, os.fdopen(fd, "wb") as out:
                 shutil.copyfileobj(src, out, 1 << 20)
         if prepare is not None and _regular_member(staged / JOBS_NAME, "restore"):
-            _sound_source_db(staged / DB_NAME)  # *prepare* opens it, which makes an empty file a valid store
+            if _sound_source_db(staged / DB_NAME):  # *prepare* opens it, which makes an empty file a valid store
+                try:
+                    with _rs.transaction(staged) as conn:
+                        _rs.drop_unreadable_pending(conn, staged / DB_NAME)
+                finally:
+                    _rs.release_anchor(staged)
             prepare(Path(tmp))
         return restore(staged, home)
 
@@ -644,6 +671,9 @@ def remove(home: Path) -> None:
                 with contextlib.closing(sqlite3.connect(
                         f"{(live / DB_NAME).resolve().as_uri()}?mode=rw", uri=True, timeout=1)) as check:
                     check.execute("BEGIN IMMEDIATE")
+                    if _rs.drop_unreadable_pending(check, live / DB_NAME):
+                        check.commit()
+                        check.execute("BEGIN IMMEDIATE")
                     kept = _rs.retirement_rows(live / DB_NAME, cj._file_runtime_gen())
             except sqlite3.Error as exc:
                 try:

@@ -11,6 +11,8 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tarfile
 import threading
 import zipfile
@@ -1345,6 +1347,126 @@ def test_remove_refuses_locked_database(home, journal):
     db.write_bytes(b"not a database")
     store_pair.remove(home)
     assert not db.exists() and not jobs.exists()
+
+
+@contextlib.contextmanager
+def _held_by_another_process(db, journal, begin):
+    from cron import runtime_state as rs
+
+    rs.release_anchor(db.parent)
+    code = ("import sqlite3, sys\n"
+            "con = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+            "assert con.execute(f'PRAGMA journal_mode={sys.argv[2]}').fetchone()[0] == sys.argv[2]\n"
+            "con.execute(sys.argv[3])\n"
+            "con.execute('SELECT * FROM job_runtime').fetchall()\n"
+            "print('held', flush=True)\n"
+            "sys.stdin.read()\n")
+    proc = subprocess.Popen([sys.executable, "-c", code, str(db), journal, begin],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline() == "held\n"
+        yield proc.pid
+    finally:
+        proc.kill()
+        proc.communicate()
+
+
+@pytest.mark.parametrize("locked", ["before", "after_the_check"])
+@pytest.mark.parametrize("with_db", [True, False])
+@pytest.mark.parametrize("journal,begin", [("delete", "BEGIN"), ("wal", "BEGIN IMMEDIATE")])
+def test_a_restore_refuses_a_database_another_process_keeps_locked(home, tmp_path, monkeypatch, caplog, journal, begin,
+                                                                   with_db, locked):
+    """The page copy retried a locked database for ever, and so did the roll back after it."""
+    from cron import jobs as cj
+    from cron import runtime_state as rs
+    from cron import store_pair
+
+    monkeypatch.setattr(rs, "BUSY_TIMEOUT_S", 1.0, raising=False)
+    if locked == "after_the_check":
+        monkeypatch.setattr(store_pair, "_refuse_held_db", lambda *_: None, raising=False)
+    jid = _job(cj, "a", 1)
+    store_pair.capture(home, tmp_path / "snap")
+    if not with_db:
+        (tmp_path / "snap/runtime_state.db").unlink()
+    cj.mark_job_run(jid, True)
+    raised = []
+
+    def run():
+        try:
+            store_pair.restore(tmp_path / "snap", home)
+        except Exception as exc:
+            raised.append(exc)
+
+    db, jobs = home / "cron/runtime_state.db", home / "cron/jobs.json"
+    with _held_by_another_process(db, journal, begin) as pid:
+        before = jobs.read_bytes(), _rows(home / "cron")
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        thread.join(60)
+        assert not thread.is_alive(), "still waiting for the lock"
+        assert isinstance(raised[0], store_pair.PairRefused)
+        assert f"PID {pid} " in (str(raised[0]) if locked == "before" else caplog.text)
+        assert (jobs.read_bytes(), _rows(home / "cron")) == before
+    assert cj.get_job(jid)["repeat"]["completed"] == 2
+    store_pair.restore(tmp_path / "snap", home)
+    assert cj.get_job(jid)["name"] == "a"
+
+
+def _stage(db, entries, gen="torn", published=1.0):
+    with contextlib.closing(sqlite3.connect(db)) as con:
+        con.executemany("INSERT INTO pending_runtime(gen, job_id, fields, staged_at, published_at) VALUES (?,?,?,1.0,?)",
+                        [(gen, jid, text, published) for jid, text in entries.items()])
+        con.commit()
+
+
+@pytest.mark.parametrize("text", ["{bad", "[1]"])
+@pytest.mark.parametrize("leg", ["restore", "json_only", "db_failed", "backup_too", "paused_import", "remove"])
+def test_an_unreadable_staged_row_is_dropped_alone(home, tmp_path, monkeypatch, caplog, leg, text):
+    from cron import jobs as cj
+    from cron import store_pair
+    from hermes_cli.backup_keep_host.policy import pause_staged_pair
+
+    torn, good = _job(cj, "torn", 1), _job(cj, "good", 1)
+    cj.maybe_flush_runtime_mirror(force=True)  # a json-only copy has the counts
+    db, snap = home / "cron/runtime_state.db", tmp_path / "snap"
+    if leg not in ("backup_too", "paused_import"):
+        store_pair.capture(home, snap)
+    row = {**_rows(home / "cron")[good], "repeat.completed": 7}
+    _stage(db, {torn: text, good: json.dumps(row)})
+    if leg in ("backup_too", "paused_import"):
+        store_pair.capture(home, snap)
+    if leg in ("json_only", "db_failed"):
+        (snap / "runtime_state.db").unlink()
+
+    if leg == "remove":
+        store_pair.remove(home)
+        assert cj.load_jobs() == [] and not db.exists()
+    elif leg == "paused_import":
+        store_pair.restore_members({n: (lambda n=n: open(snap / n, "rb")) for n in store_pair.PAIR_NAMES}, home,
+                                   prepare=lambda stage: pause_staged_pair(stage, []))
+    else:
+        store_pair.restore(snap, home, db_failed=leg == "db_failed")
+    assert f"dropped the unreadable staged row of cron job {torn}" in caplog.text
+    want = {"remove": {}, **dict.fromkeys(("restore", "json_only"), {"torn": 1, "good": 1})}
+    assert {j["name"]: j["repeat"]["completed"] for j in cj.load_jobs()} == want.get(leg, {"torn": 1, "good": 7})
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_dropping_unreadable_record_changes_commits_nothing_new(home, tmp_path, caplog, named):
+    """The commit marker of a save with record changes does not count, only the jobs.json that names it."""
+    from cron import jobs as cj
+    from cron import store_pair
+
+    jid = _job(cj, "a", 1)
+    store_pair.capture_definitions(home, tmp_path / "snap")
+    row = {**_rows(home / "cron")[jid], "repeat.completed": 7}
+    _stage(home / "cron/runtime_state.db", {"": "{bad", jid: json.dumps(row)})
+    if named:
+        jobs = home / "cron/jobs.json"
+        jobs.write_text(json.dumps({**json.loads(jobs.read_text()), "runtime_gen": "torn"}))
+    store_pair.restore(tmp_path / "snap", home, db_failed=True)
+    assert "removed jobs may come back" in caplog.text
+    assert cj.get_job(jid)["repeat"]["completed"] == (7 if named else 1)
 
 
 def _damage(db, how):
