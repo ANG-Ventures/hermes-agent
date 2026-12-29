@@ -201,6 +201,9 @@ def before_store_publish(fn: Callable[[], None]):
         _before_store_publish.reset(token)
 
 
+_RESTORE_BUSY_SECONDS = 5.0  # sqlite3's own default: how long a restore waits for another connection's lock
+
+
 def held_db_message(db: Path, waited_seconds: float) -> str:
     """Why *db* could not be written for *waited_seconds*, naming the processes that have it open and what to do."""
     from sqlite_support import describe_holder_pid
@@ -293,7 +296,7 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
 
     dst_conn: Optional[sqlite3.Connection] = None
     try:
-        dst_conn = connect_tracked(str(dst), tracking_path=dst)
+        dst_conn = connect_tracked(str(dst), tracking_path=dst, timeout=_RESTORE_BUSY_SECONDS)
         # This connection checkpoints (TRUNCATE, then again at close) and rewrites every page of a possibly
         # live state.db: it needs the same macOS F_FULLFSYNC barrier as the owner's writer (t_e8c62e86).
         from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full
@@ -309,12 +312,11 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
         src_conn = sqlite3.connect(read_only_db_uri(src), uri=True)  # health: allow HX015 -- the backup being restored, not a live store
         try:
             # backup() alone retries a locked destination for ever.
-            busy_seconds = dst_conn.execute("PRAGMA busy_timeout").fetchone()[0] / 1000
             try:
-                src_conn.backup(dst_conn, progress=_copy_progress_guard(src, busy_seconds))
+                src_conn.backup(dst_conn, progress=_copy_progress_guard(src, _RESTORE_BUSY_SECONDS))
             except (_SQLiteBackupTimeout, TimeoutError):  # no fallback: it would replace a file that is in use
                 dst_conn.close()
-                logger.error("Restore refused: %s", held_db_message(dst, busy_seconds))
+                logger.error("Restore refused: %s", held_db_message(dst, _RESTORE_BUSY_SECONDS))
                 return False
         finally:
             src_conn.close()

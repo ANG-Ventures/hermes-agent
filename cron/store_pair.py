@@ -404,8 +404,13 @@ def _salvage(db_file: Path, file_gen: Optional[str], dest: Path) -> None:
 
 
 def _set_aside(cj, db_file: Path, rollback: Path) -> bool:
-    """Copy the live database to *rollback*. True when it is damaged: *rollback* is then a new database that holds
+    """Copy the live database to *rollback*, once no other process keeps it locked and without the staged rows nobody
+    can read. True when it is damaged: *rollback* is then a new database that holds
     what could still be read (``_salvage``), to go on from instead of the live one."""
+    _refuse_held_db(db_file)
+    if _rs.has_unreadable_pending(db_file) and not _damaged(db_file):
+        with cj._runtime_txn() as conn:
+            _rs.drop_unreadable_pending(conn, db_file)
     copied = _copy_db(db_file, rollback)
     if not _damaged(rollback if copied else db_file):
         if not copied:
@@ -546,11 +551,6 @@ def restore(src: Path, home: Path, *, db_failed: bool = False,
                 old_mirror = mirror.read_bytes() if invalidate and _regular_member(mirror, "restore") else None
                 replaces_rows = has_db or (not db_failed and (had_db or old_mirror is not None))
                 touches_db = replaces_rows or (had_db and (_damaged(db_file) or _rs.has_unreadable_pending(db_file)))
-                if had_db and touches_db:
-                    _refuse_held_db(db_file)
-                    if _rs.has_unreadable_pending(db_file) and not _damaged(db_file):
-                        with cj._runtime_txn() as conn:
-                            _rs.drop_unreadable_pending(conn, db_file)
                 damaged = had_db and touches_db and _set_aside(cj, db_file, rollback)
                 # Prism 21c9d75bea4a: BOTH halves are set aside before either is touched, and an
                 # interrupt anywhere after the first write puts BOTH back, never the db alone.
