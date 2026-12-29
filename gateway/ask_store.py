@@ -8,6 +8,11 @@ open until it is answered or closed; the file goes with its last open question.
 ``dashboard.kanban.needs_you`` in the root config is the one switch for the list and for what feeds it:
 empty (default) = off; the owner's card lane (``human:<name>``) = on. Off, only the buttons' own record is
 written, and only a question with buttons carries a ``ref`` (the id its agent closes it by).
+
+Who tapped a button is a second record, ``Tap``, in a folder of its own beside the questions
+(``<HERMES_HOME>/gateway/ask-answers/<ref>.json``): it outlives the question, so a gate can prove afterwards that a
+person chose something. Both folders are in the home of the bot that posted the question, also when the chat is routed
+to another profile.
 """
 
 from __future__ import annotations
@@ -17,6 +22,8 @@ import logging
 import threading
 import time
 import uuid
+from contextlib import suppress
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -29,6 +36,7 @@ from hermes_constants import get_hermes_home
 logger = logging.getLogger(__name__)
 
 LOCK = threading.Lock()  # read-modify-write of a record; taps and closes can race
+TAP_KEEP_S = 48 * 3600  # a gate may ask about a tap for a day; the first tap after this drops the record
 
 
 def owner_lane() -> str:
@@ -72,6 +80,53 @@ def write_or_drop(path: Path, record: dict) -> None:
         atomic_json_write(path, record)
     else:
         path.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class Tap:
+    """One button answer as the platform reported it. ``tapped_by`` is the platform's own user id, never the asker's
+    or an agent's word. Platform ids are strings: they do not fit a JSON number."""
+
+    platform: str
+    ref: str  # the id the asking agent got for the question; a question it waits for has only its ``ask_id``
+    ask_id: str
+    question_number: int  # from 1, within the ask
+    question: str
+    choice: str
+    choice_index: int  # from 0
+    tapped_by: str
+    tapped_at: float  # the platform's time, Unix seconds
+    interaction_id: str
+    channel_id: str
+    message_id: str
+    session_key: str  # the chat that asked
+
+
+def question_ref(record: dict, q: int) -> str:
+    """The id question ``q`` is known by. One saved while the list was off may have no ``ref``: its place names it."""
+    return record["questions"][q].get("ref") or f"{record['id'][:8]}-{q}"
+
+
+def _tap_path(directory: Path, ref: str) -> Path:
+    return directory.parent / "ask-answers" / f"{ref}.json"
+
+
+def save_tap(directory: Path, tap: Tap) -> None:
+    """Keep ``tap`` beside the questions in ``directory``. One file per question: a later tap replaces it."""
+    path = _tap_path(directory, tap.ref)
+    with LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_json_write(path, asdict(tap), mode=0o600)
+        for old in path.parent.glob("*.json"):
+            with suppress(OSError):  # an old file that will not go is no reason to lose this tap
+                if old.stat().st_mtime < time.time() - TAP_KEEP_S:
+                    old.unlink()
+
+
+def void_tap(directory: Path, ref: str) -> None:
+    """The tap did not count: its answer was not delivered, so the question is open again."""
+    with LOCK:
+        _tap_path(directory, ref).unlink(missing_ok=True)
 
 
 def typed_text(questions: list[dict]) -> str:
@@ -150,9 +205,7 @@ def close(directory: Path, refs: list[str], *, session_key: str) -> tuple[dict, 
         for path, record in records(directory):
             if record is None or record["session_key"] != session_key:
                 continue
-            # A question saved while the list was off has no ``ref``: its place in the record names it.
-            mine = [(q.get("ref") or f"{record['id'][:8]}-{i}", q)
-                    for i, q in enumerate(record["questions"]) if is_open(q)]
+            mine = [(question_ref(record, i), q) for i, q in enumerate(record["questions"]) if is_open(q)]
             hit = [(ref, q) for ref, q in mine if ref in refs]
             for ref, question in hit:
                 question["closed_at"] = time.time()
