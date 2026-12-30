@@ -222,6 +222,48 @@ def _service_definition_is_protected(existing_path: Path, kind: str) -> bool:
     return not _service_definition_is_hermes_generated(installed, kind) or _foreign_launcher(installed, kind) is not None
 
 
+def _protected_plist_report(plist_path: Path) -> str:
+    """What ``gateway status`` says about a launchd plist this install leaves alone
+    (``_service_definition_is_protected``): whose launcher it starts, and how to replace it."""
+    from hermes_cli._launchers import installation_command
+    from hermes_cli.gateway import _profile_arg
+    from hermes_cli.gateway_migrate_backends_plan import pin_hermes_home
+    from hermes_constants import account_default_hermes_home, get_default_hermes_root
+
+    kind = "launchd plist"
+    # Always name the profile: a bare command follows the sticky ``active_profile`` and could replace its plist.
+    install = f"hermes {_profile_arg() or '--profile default'} gateway install"
+    # A profile name is relative to its root, and a new shell starts from the account's own root.
+    if (root := get_default_hermes_root()).resolve() != account_default_hermes_home().resolve():
+        install = pin_hermes_home(root, install)
+    leaves = (f"  This install leaves it alone. To replace it deliberately, run `{install}` with --force "
+              f"or set {_FOREIGN_SERVICE_OVERWRITE_ENV}=1.")
+    try:
+        installed = plist_path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        return f"ℹ Service definition cannot be read ({exc.strerror or exc})\n{leaves}"
+    if _service_definition_is_hermes_generated(installed, kind) and (foreign := _foreign_launcher(installed, kind)):
+        what, (theirs, ours) = "starts another Hermes install", foreign
+    else:
+        what, theirs = "was edited by hand or written by another tool", _started_program(installed)
+        ours = _launcher_of(installation_command(service_launcher_scope()[0]))[0]
+    return f"ℹ Service definition {what}\n  It starts:    {theirs}\n  This install: {ours}\n{leaves}"
+
+
+def _started_program(plist: str) -> str:
+    """The launcher a hand-edited plist starts: the gateway inside the generated wrapper when that is still
+    intact, else the program launchd runs."""
+    try:
+        data = plistlib.loads(plist.encode("utf-8"))
+        program = str(data.get("Program") or data["ProgramArguments"][0])
+    except Exception:  # health: allow BLE001 -- hand-edited XML: plistlib raises expat's errors and its own
+        return "(unreadable launcher)"
+    try:
+        return _launcher_of(_service_commands(plist, "launchd plist")[-1])[0] if program == "/usr/bin/osascript" else program
+    except _UNREADABLE:
+        return program
+
+
 def _refuse_foreign_service_overwrite(existing_path: Path, kind: str, *, force: bool = False, system: bool = False,
                                       run_as_user: str | None = None, force_unit_path: bool = False) -> bool:
     """Refuse to regenerate a gateway service definition this CLI did not write.
