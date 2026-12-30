@@ -45,6 +45,7 @@ from agent.turn_failure_copy import (
     provider_label_for, site_copy, stamp_failure,
 )
 from agent.notice_text import NoticeKind, NoticeText
+from agent.refused_routes import note_route_failure, refused_copy
 from agent.route_verdicts import route_visit
 from agent.turn_interrupt_exit import end_turn_on_compression_interrupt, is_interrupt_requested, restart_after_compression
 from agent.turn_retry_state import TurnRetryState
@@ -1353,7 +1354,7 @@ def max_retries_exhausted_result(
         # Every surface reads final_response (the 💡 lines above are CLI-only), so the chat
         # text carries the plain what-happened + next step itself.
         _reset_at = classified.error_context.get("reset_at")
-        _final_response = exhausted_copy(
+        _final_response = refused_copy(agent, api_error, _final_summary) or exhausted_copy(
             classified.reason.value, label=provider_label_for(provider), attempts=attempts, error=api_error,
             summary=_final_summary, reset_seconds=_reset_at - time.time() if _reset_at else None,
         )
@@ -2078,8 +2079,6 @@ def route_classified_error(
     # Eager fallback: rate-limit/billing switch immediately (primary won't recover in
     # the retry window); transport errors get 1 retry first.
     is_rate_limited = classified.reason in _RATE_LIMIT_REASONS
-    # Some relays wrap upstream output-cap 400s as 429 (rate_limit). Only the max_tokens
-    # clamp fixes it. Parsed once; gates the eager-fallback exemption and overflow entry.
     # Relay-wrapped output-cap errors: some gateways wrap an upstream "[400]: max_tokens (...) exceeds
     # model's maximum output tokens (...)" as HTTP 429, which classifies as rate_limit. The failure is a
     # deterministic request-shape problem — falling back to another provider (or burning generic retries)
@@ -2280,6 +2279,7 @@ def route_classified_error(
                 retry_count = max(retry_count - 1, 0)
                 return _verdict("continue")
 
+    note_route_failure(agent, api_error, final=retry_count >= min(2, max_retries))
     # A plan limit (usage-window 402) falls back like any other billing refusal (operator ruling, parity
     # slice 2): one provider's limit must not end a turn while the chain has a healthy route. Upstream
     # ends the turn here with a limit card; the card still shows when no fallback takes it.

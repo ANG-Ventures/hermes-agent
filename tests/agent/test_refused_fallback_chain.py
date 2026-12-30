@@ -1,0 +1,107 @@
+"""A turn whose providers refuse the connection (t_cfa9ff56, measured 2026-12-30): 39 connection attempts over
+198 s and no reply, because the auto-recovery ladder kept retrying the last dead rung after the chain was spent,
+and a fallback on the address that had just refused waited 20 s for it again. Fake transport; the ports are nobody's lane door."""
+
+import json
+
+import httpx
+import pytest
+import yaml
+
+from agent import auxiliary_client as ac
+from agent.refused_routes import is_connection_refused
+
+DEAD, DEAD_2, GOOD = "http://localhost:9", "http://localhost:11", "http://localhost:13"
+OPUS = [{"provider": "claude-alr", "model": "opus"}, {"provider": "claude-elr", "model": "opus"}]
+
+
+def _healthy(request):
+    base = {"id": "c1", "created": 1, "model": "opus"}
+    if not json.loads(request.content).get("stream"):
+        return httpx.Response(200, request=request, json={**base, "object": "chat.completion", "choices": [
+            {"index": 0, "message": {"role": "assistant", "content": "healthy"}, "finish_reason": "stop"}]})
+    chunks = [{"index": 0, "delta": {"role": "assistant", "content": "healthy"}, "finish_reason": None},
+              {"index": 0, "delta": {}, "finish_reason": "stop"}]
+    body = "".join(f"data: {json.dumps({**base, 'object': 'chat.completion.chunk', 'choices': [c]})}\n\n" for c in chunks)
+    return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"},
+                          content=(body + "data: [DONE]\n\n").encode())
+
+
+@pytest.fixture
+def run(tmp_path, monkeypatch):
+    """``run(chain, elr=..., status=...)`` plays one turn; returns (result, relay waits, ports asked, other waits)."""
+    def _run(chain, *, elr=DEAD_2, elr_status=None):
+        home = tmp_path / "home"
+        home.mkdir()
+        lanes = {"relay": DEAD, "claude-alr": DEAD, "claude-elr": elr}
+        (home / "config.yaml").write_text(yaml.safe_dump({
+            "model": {"provider": "relay", "default": "m"}, "fallback_providers": chain,
+            "providers": {name: {"base_url": url, "api_key": "test-key", "api_mode": "chat_completions",
+                                 "models": {m: {"context_length": 200000} for m in ("m", "opus")}}
+                          for name, url in lanes.items()}}))
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        ac._reset_aux_unhealthy_cache()
+        relay_waits, ports, ladder = [], [], []
+
+        def send(self, request, **kwargs):
+            if not request.url.path.endswith("/chat/completions"):
+                raise httpx.ConnectError("refused", request=request) from ConnectionRefusedError(111, "refused")
+            ports.append(request.url.port)
+            if request.url.port == 13:
+                return _healthy(request)
+            if request.url.port == 11 and elr_status:
+                return httpx.Response(elr_status, request=request, json={"error": {"message": "down"}})
+            raise httpx.ConnectError("refused", request=request) from ConnectionRefusedError(111, "refused")
+
+        monkeypatch.setattr(httpx.Client, "send", send)
+        monkeypatch.setattr("agent.turn_recovery._wait_for_local_relay",
+                            lambda url, budget, **k: relay_waits.append(url) or (False, budget))
+        monkeypatch.setattr("agent.turn_recovery_autorecover.ladder_wait_seconds",
+                            lambda *a, **k: ladder.append("ladder") or 0.0)
+        from run_agent import AIAgent
+        agent = AIAgent(api_key="test-key", base_url=DEAD, provider="relay", model="m", api_mode="chat_completions",
+                        quiet_mode=True, skip_context_files=True, skip_memory=True, enabled_toolsets=[],
+                        fallback_model=chain)
+        monkeypatch.setattr(agent, "_try_recover_primary_transport", lambda *a, **k: ladder.append("rebuild"))
+        return agent.run_conversation("hello"), relay_waits, ports, ladder
+    yield _run
+    ac._reset_aux_unhealthy_cache()
+
+
+def test_every_rung_refused_ends_the_turn_naming_the_providers(run):
+    result, relay_waits, _ports, ladder = run(OPUS)
+
+    assert result["failed"]
+    for name in ("relay, claude-alr (localhost:9)", "claude-elr (localhost:11)"):
+        assert name in result["final_response"]
+    assert ladder == [], "the turn kept retrying after every rung was refused"
+    assert relay_waits == [DEAD, DEAD_2], "one restart wait per dead address"
+
+
+def test_a_chain_on_the_dead_address_only_is_not_walked_again(run):
+    result, relay_waits, _ports, ladder = run(OPUS[:1])
+
+    assert "relay, claude-alr (localhost:9)" in result["final_response"]
+    assert (relay_waits, ladder) == ([DEAD], [])
+
+
+def test_a_rung_on_the_refused_address_is_skipped_for_the_healthy_one(run):
+    result, relay_waits, ports, _ladder = run(OPUS, elr=GOOD)
+
+    assert result["final_response"] == "healthy"
+    assert relay_waits == [DEAD], "the second rung on the dead address waited again"
+    assert ports[-1] == 13
+
+
+def test_a_last_rung_that_answers_with_an_outage_keeps_the_recovery_ladder(run):
+    _result, _waits, _ports, ladder = run(OPUS, elr_status=503)
+
+    assert "ladder" in ladder
+
+
+def test_only_a_refused_socket_counts_as_refused():
+    wrapped = httpx.ConnectError("x")
+    wrapped.__cause__ = ConnectionRefusedError(111, "refused")
+    assert is_connection_refused(wrapped)
+    assert not is_connection_refused(httpx.ConnectTimeout("x"))
+    assert not is_connection_refused(httpx.ConnectError("name resolution failed"))

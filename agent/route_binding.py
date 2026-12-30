@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
+from agent.refused_routes import on_refused_address
 from utils import base_url_host_matches, is_unrouted_base_url
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,8 @@ def unusable_route(agent: Any, provider: str, base_url: str) -> str:
         return "its lane has no address right now"
     if _behind_down_door(agent, provider, base_url):
         return f"its lane door has no relay ({agent._relay_door_down[0]})"
+    if on_refused_address(agent, provider, base_url):
+        return f"{base_url} already refused the connection this turn"
     return ""
 
 

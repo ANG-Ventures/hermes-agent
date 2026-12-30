@@ -18,6 +18,7 @@ from typing import Any, Dict, Optional
 from agent.api_error_summary import is_provider_stream_parse_error
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, FailoverReason, classify_api_error
 from agent.fallback_cooldown import note_402
+from agent.refused_routes import every_rung_refused
 from agent.route_verdicts import count_failed_route_attempt, route_visit
 from agent.turn_retry_state import RouteAttemptTally
 from agent.turn_overflow import recover_from_overflow
@@ -348,9 +349,10 @@ def rebuild_primary_before_fallback(agent: Any, api_error: BaseException) -> boo
 
 def _rebuild_primary_once(agent: Any, api_error: Any, _retry: Any, retry_count: int, max_retries: int) -> bool:
     """Rebuild the primary client once per API call block; True opens a fresh attempt cycle."""
-    if _retry.primary_recovery_attempted or is_unrouted_base_url(agent.base_url) or not agent._try_recover_primary_transport(
-        api_error, retry_count=retry_count, max_retries=max_retries,
-    ):
+    if (_retry.primary_recovery_attempted or is_unrouted_base_url(agent.base_url)
+            or every_rung_refused(agent, api_error)  # re-opening the chain would walk the same dead addresses
+            or not agent._try_recover_primary_transport(
+                api_error, retry_count=retry_count, max_retries=max_retries)):
         return False
     _retry.primary_recovery_attempted = True
     # Fresh attempt cycle: re-open fallback state so a follow-on 429 can still activate fallback_providers.
