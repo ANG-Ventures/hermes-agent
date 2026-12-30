@@ -145,6 +145,8 @@ PIN_LINE_RE = re.compile(
 FLEET_HOSTS_FILE = "fleet-hosts.json"
 PIN_ANY = "any"
 PIN_STUDIO = _reasons.PIN_STUDIO
+# The Mac itself, by its registry key: for a rule about that MACHINE (the last-resort policy, the worker ban).
+# A pin names a ROLE, the dispatcher's own host: :func:`_operator_host`, this key only when no table answers.
 STUDIO_HOST = "mac-studio"
 # kanban.placement.default is RETIRED (t_82b4db80, Ace 2026-10-19 21:2x): every
 # portable row is offered to the pool (admission by measured headroom over every
@@ -1412,25 +1414,51 @@ def _studio_words() -> frozenset:
     return _STUDIO_PIN_WORDS | ({short} if short else set())
 
 
-def pin_aliases(fleet_dir: Path, *, strict: bool = False, first_labels: bool = True) -> Dict[str, str]:
-    """``{alias: canonical pin}`` from the registry (t_cb2b888d), the ONE
-    alias source. For every host the pool files know (:func:`known_host_ids`)
-    and every ``ci-hosts.json`` row: the id, its ``ssh_alias`` and
-    ``host_label``, and (``first_labels``) the first DNS label of each;
-    plus every ``aliases`` entry of a ``<root>/config/fleet-hosts.json`` row
-    (``mac-studio`` is the Studio, t_229d6bca).
-    A row with ``transport: local`` is the Studio (``studio``). A row that is
-    neither a known pool host nor local adds nothing. An alias two hosts
-    claim is dropped (ambiguous: it stays unknown, never guesses). Matching
-    is case-insensitive. Unreadable files add nothing unless strict=True,
-    used by pause enforcement to reject incomplete pin vocabularies."""
-    known = set(known_host_ids(fleet_dir, strict=strict))
+_operator_warned: set = set()
+
+
+def _operator_host(table: Any) -> str:
+    """The operator host's id: the one row of a parsed fleet-hosts table whose ``lifecycle.profile`` is
+    ``dispatcher``, the field hermes-home's ``host_registry.operator_host`` reads. A table that names none or
+    several gives :data:`STUDIO_HOST` and one warning per process (t_82f5f76c)."""
+    blocks = [table.get(k) for k in ("hosts", "other_hosts")] if isinstance(table, dict) else []
+    found = [hid for rows in blocks if isinstance(rows, dict) for hid, row in rows.items()
+             if isinstance(row, dict) and isinstance(row.get("lifecycle"), dict)
+             and row["lifecycle"].get("profile") == "dispatcher"]
+    if len(found) == 1:
+        return found[0].lower()
+    if not _operator_warned:
+        _operator_warned.add(True)
+        _log.warning("kanban pool: config/%s names %d dispatcher hosts, not one: `host:` pins read %s as the "
+                     "operator host", FLEET_HOSTS_FILE, len(found), STUDIO_HOST)
+    return STUDIO_HOST
+
+
+def _read_registry(path: Path, strict: bool) -> Any:
+    """The parsed file; unreadable is None, or raises under ``strict``."""
     try:
-        ci = _read_json(Path(fleet_dir) / CI_HOSTS_FILE)
+        return _read_json(path)
     except (OSError, ValueError):
         if strict:
             raise
-        ci = None
+        return None
+
+
+def pin_aliases(fleet_dir: Path, *, strict: bool = False, first_labels: bool = True) -> Dict[str, str]:
+    """``{alias: canonical pin}`` from the registry (t_cb2b888d), the ONE alias source. For every host the pool
+    files know (:func:`known_host_ids`) and every ``ci-hosts.json`` row: the id, its ``ssh_alias`` and
+    ``host_label``, and (``first_labels``) the first DNS label of each; plus every ``aliases`` entry of a
+    ``<root>/config/fleet-hosts.json`` row (t_229d6bca). A row with ``transport: local`` and the operator host's
+    row (:func:`_operator_host`) are the Studio pin (``studio``). ``first_labels=False`` asks which COMPUTER a
+    name is (kanban_coordinator), not who dispatches: there the Mac's row stays the Studio.
+    A row that is neither a known pool host nor one of those adds nothing. An alias two hosts claim is dropped
+    (ambiguous: it stays unknown, never guesses). Matching is case-insensitive. Unreadable files add nothing unless
+    strict=True, used by pause enforcement to reject incomplete pin vocabularies."""
+    known = set(known_host_ids(fleet_dir, strict=strict))
+    ci = _read_registry(Path(fleet_dir) / CI_HOSTS_FILE, strict)
+    table = _read_registry(Path(fleet_dir).parent / "config" / FLEET_HOSTS_FILE, strict)
+    # No table and no pool (one machine, no fleet): nothing to pin to, nothing to warn about.
+    operator = _operator_host(table) if first_labels and (known or table is not None) else STUDIO_HOST
     claims: Dict[str, set] = {}
 
     def claim(word, canon):
@@ -1440,38 +1468,20 @@ def pin_aliases(fleet_dir: Path, *, strict: bool = False, first_labels: bool = T
                 if v:
                     claims.setdefault(v, set()).add(canon)
 
+    moved = None if operator == STUDIO_HOST else operator  # an operator host that may also be a pool row
     for hid in known:
-        claim(hid, hid)
-    rows = ci.get("hosts") if isinstance(ci, dict) else None
-    for hid, row in (rows.items() if isinstance(rows, dict) else ()):
-        if not isinstance(hid, str) or not isinstance(row, dict):
-            continue
-        canon = (PIN_STUDIO if row.get("transport") == "local"
-                 else hid.lower() if hid.lower() in known else None)
-        if canon is None:
-            continue
-        for word in (hid, row.get("ssh_alias"), row.get("host_label")):
-            claim(word, canon)
-    # config/fleet-hosts.json ``hosts.<id>.aliases`` (t_229d6bca): the Studio
-    # row (mac-studio) lists studio / mac-studio-m3u / local, a pool host row
-    # its own spellings. A row that is neither adds nothing.
-    try:
-        table = _read_json(Path(fleet_dir).parent / "config" / FLEET_HOSTS_FILE)
-    except (OSError, ValueError):
-        if strict:
-            raise
-        table = None
-    rows = table.get("hosts") if isinstance(table, dict) else None
-    for hid, row in (rows.items() if isinstance(rows, dict) else ()):
-        if not isinstance(hid, str) or not isinstance(row, dict):
-            continue
-        canon = (PIN_STUDIO if hid.lower() == STUDIO_HOST
-                 else hid.lower() if hid.lower() in known else None)
-        if canon is None:
-            continue
-        al = row.get("aliases")
-        for word in (hid, *(al if isinstance(al, list) else ())):
-            claim(word, canon)
+        claim(hid, PIN_STUDIO if hid == moved else hid)
+    for doc, local in ((ci, moved), (table, operator)):
+        rows = doc.get("hosts") if isinstance(doc, dict) else None
+        for hid, row in (rows.items() if isinstance(rows, dict) else ()):
+            if not isinstance(hid, str) or not isinstance(row, dict):
+                continue
+            canon = (PIN_STUDIO if row.get("transport") == "local" or hid.lower() == local
+                     else hid.lower() if hid.lower() in known else None)
+            al = row.get("aliases")
+            for word in (hid, row.get("ssh_alias"), row.get("host_label"), *(al if isinstance(al, list) else ())):
+                if canon is not None:
+                    claim(word, canon)
     return {w: next(iter(c)) for w, c in sorted(claims.items()) if len(c) == 1}
 
 
@@ -1507,18 +1517,8 @@ def known_host_ids(fleet_dir: Path, *, strict: bool = False) -> Tuple[str, ...]:
     while prose never becomes one. Unreadable files name nothing unless
     strict=True, which propagates registry I/O and JSON errors."""
     out: List[str] = []
-    try:
-        roles = _read_json(Path(fleet_dir) / ROLES_FILE)
-    except (OSError, ValueError):
-        if strict:
-            raise
-        roles = None
-    try:
-        side = _read_json(Path(fleet_dir) / SIDECAR_FILE)
-    except (OSError, ValueError):
-        if strict:
-            raise
-        side = None
+    roles = _read_registry(Path(fleet_dir) / ROLES_FILE, strict)
+    side = _read_registry(Path(fleet_dir) / SIDECAR_FILE, strict)
     if isinstance(roles, dict) and isinstance(roles.get("hosts"), dict):
         for hid, row in roles["hosts"].items():
             r = row.get("roles") if isinstance(row, dict) else None
