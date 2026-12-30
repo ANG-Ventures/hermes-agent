@@ -327,14 +327,15 @@ OTHER_PLIST = GENERATED_PLIST.replace("/Users/x/.hermes/.hermes/", "/Application
 OTHER_UNIT = GENERATED_UNIT.replace("/home/someone/.hermes/.hermes/", "/opt/other/.hermes/")
 
 
-@pytest.mark.parametrize("verb", ["refresh_launchd_plist_if_needed", "launchd_restart", "launchd_install"])
+@pytest.mark.parametrize("verb", ["refresh_launchd_plist_if_needed", "launchd_restart", "launchd_install",
+                                  "launchd_install --no-start-now"])
 def test_a_plist_that_starts_another_install_is_left_alone(launchd, monkeypatch, capsys, verb):
     monkeypatch.setattr(gateway_cli, "_wait_for_api_server_port_free", lambda *a, **k: None)
     monkeypatch.setattr("hermes_cli.gateway_service_owner.definition_belongs_to_home", lambda *a: True)
     launchd.plist.write_text(OTHER_PLIST, encoding="utf-8")
-    if verb == "launchd_install":
+    if verb.startswith("launchd_install"):
         with pytest.raises(SystemExit) as exc:
-            gateway_cli.launchd_install()
+            gateway_cli.launchd_install(start_now=verb == "launchd_install")
         assert exc.value.code == 1
     else:
         getattr(gateway_cli, verb)()
@@ -347,16 +348,16 @@ def test_a_plist_that_starts_another_install_is_left_alone(launchd, monkeypatch,
     assert "--force" in out and gateway_cli._FOREIGN_SERVICE_OVERWRITE_ENV in out
 
 
-@pytest.mark.parametrize("how", ["force", "env"])
+@pytest.mark.parametrize("how", ["force", "force_unit_path", "env"])
 def test_overrides_move_the_plist_to_this_install(launchd, monkeypatch, how):
     launchd.plist.write_text(OTHER_PLIST, encoding="utf-8")
     if how == "env":
         monkeypatch.setenv(gateway_cli._FOREIGN_SERVICE_OVERWRITE_ENV, "1")
-    gateway_cli.launchd_install(force=how == "force")
+    gateway_cli.launchd_install(force=how == "force", force_unit_path=how == "force_unit_path")
     assert launchd.plist.read_text(encoding="utf-8") == GENERATED_PLIST
 
 
-@pytest.mark.parametrize("verb", ["refresh", "install-repair", "install-fresh"])
+@pytest.mark.parametrize("verb", ["refresh", "install"])
 def test_a_unit_that_starts_another_install_is_left_alone(systemd, monkeypatch, capsys, verb):
     monkeypatch.setattr("hermes_cli.gateway_service_owner.assert_may_mutate", lambda *a, **k: None)
     monkeypatch.setattr(gateway_cli, "has_legacy_hermes_units", lambda: False)
@@ -365,7 +366,7 @@ def test_a_unit_that_starts_another_install_is_left_alone(systemd, monkeypatch, 
         assert gateway_cli.refresh_systemd_unit_if_needed(system=False) is False
     else:
         with pytest.raises(SystemExit) as exc:
-            gateway_cli.systemd_install(force_unit_path=verb == "install-fresh", non_interactive=True)
+            gateway_cli.systemd_install(non_interactive=True)
         assert exc.value.code == 1
     assert systemd.unit.read_text(encoding="utf-8") == OTHER_UNIT
     assert systemd.launchers == [] and systemd.systemctl == []

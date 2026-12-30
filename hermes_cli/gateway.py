@@ -3590,7 +3590,8 @@ def systemd_install(
     if gateway_service_owner.refuse_service_write(new_unit, "systemd unit", system=system, run_as_user=run_as_user):
         sys.exit(1)
     if unit_path.exists() and _refuse_foreign_service_overwrite(
-            unit_path, "systemd unit", force=force, system=system, run_as_user=run_as_user):
+            unit_path, "systemd unit", force=force, system=system, run_as_user=run_as_user,
+            force_unit_path=force_unit_path):
         sys.exit(1)
     print(f"Installing {scope_label} systemd service to: {unit_path}")
     _prepare_service_launcher(system=system, run_as_user=run_as_user)

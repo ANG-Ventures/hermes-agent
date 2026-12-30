@@ -155,7 +155,7 @@ def _service_definition_is_protected(existing_path: Path, kind: str) -> bool:
 
 
 def _refuse_foreign_service_overwrite(existing_path: Path, kind: str, *, force: bool = False, system: bool = False,
-                                      run_as_user: str | None = None) -> bool:
+                                      run_as_user: str | None = None, force_unit_path: bool = False) -> bool:
     """Refuse to regenerate a gateway service definition this CLI did not write.
 
     Incident 2026-10-04 (two hosts, one morning): on a Linux box a kanban worker ran ``hermes gateway
@@ -173,6 +173,8 @@ def _refuse_foreign_service_overwrite(existing_path: Path, kind: str, *, force: 
     So is a generated definition that starts another install (2026-12-29: a desktop app's bundled agent,
     sharing ``~/.hermes`` with the installed runtime, moved the gateway onto itself). *system* and
     *run_as_user* say whose unit this is: a system unit's launcher lives under its account's home.
+    *force_unit_path* (``install --force-unit-path``, the operator's explicit repoint) may move a generated
+    definition between installs; a hand-managed one still needs ``--force``.
     """
     if _foreign_service_overwrite_allowed(force):
         return False
@@ -186,7 +188,8 @@ def _refuse_foreign_service_overwrite(existing_path: Path, kind: str, *, force: 
         print(f"  To replace it deliberately, re-run with --force or set {_FOREIGN_SERVICE_OVERWRITE_ENV}=1.")
         return True
     if _service_definition_is_hermes_generated(installed, kind):
-        foreign = _foreign_launcher(installed, kind, system=system, run_as_user=run_as_user)
+        foreign = None if force_unit_path else _foreign_launcher(
+            installed, kind, system=system, run_as_user=run_as_user)
         if foreign is None:
             return False
         print(f"✗ Refusing to overwrite the gateway {kind} at {existing_path}: it starts another Hermes install.")

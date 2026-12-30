@@ -25,7 +25,7 @@ LEGACY_DROPIN = ("# Added to end the gateway respawn storm\n[Service]\nExecStart
 
 REAL_UNIT = (
     "[Service]\n"
-    "ExecStart=/home/ace/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
+    "ExecStart=/home/someone/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
     "WorkingDirectory={home}\n"
     'Environment="HERMES_HOME={home}"\n'
     "SuccessExitStatus=75\n"
@@ -77,7 +77,8 @@ class TestSystemdWriters:
 
     def test_boot_refresh_still_rewrites_its_own_stale_unit(self, systemd_unit, homes, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(homes.real))
-        # A generator-shaped launcher, so main's foreign-definition guard (#1742) admits the rewrite.
+        # This install's launcher, so the foreign-definition guard (#1742) admits the rewrite.
+        monkeypatch.setattr(gw, "PROJECT_ROOT", Path("/opt/v"))
         systemd_unit.path.write_text("ExecStart=/opt/v/.hermes/bin/hermes gateway run --old\n"
                                      + f'Environment="HERMES_HOME={homes.real}"\n')
         # refresh's own test belt refuses a generated unit naming a pytest tmpdir; any marker-free body works.
@@ -923,7 +924,7 @@ class TestDropInsDecideTheOwner:
 # ---- upstream cases (#135340 and the temp-home guard that moved here from test_gateway_service.py)
 UNIT = (
     "[Service]\n"
-    "ExecStart=/home/ace/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
+    "ExecStart=/home/someone/.hermes/hermes-agent/.hermes/bin/hermes gateway run\n"
     "WorkingDirectory={home}\n"
     'Environment="HERMES_HOME={home}"\n'
 )
@@ -961,6 +962,7 @@ def test_refresh_from_another_home_leaves_the_unit_untouched(unit, monkeypatch, 
 
 
 def test_refresh_from_the_pinned_home_still_rewrites_a_stale_unit(unit, monkeypatch):
+    monkeypatch.setattr(gw, "PROJECT_ROOT", Path("/home/someone/.hermes/hermes-agent"))  # the install the unit starts
     monkeypatch.setenv("HERMES_HOME", str(unit.real))
     assert gw.refresh_systemd_unit_if_needed(system=False) is True
     assert unit.path.read_text(encoding="utf-8") == "ExecStart=new\n"
