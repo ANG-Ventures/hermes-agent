@@ -14316,8 +14316,8 @@ def edit_task(
     metadata: Optional[dict] = None, board: Optional[str] = None, typed_attrs=(), flag_overrides=None,
 ) -> bool:
     """Edit task fields, optionally backfilling a completed task's result."""
-    from hermes_cli.kanban_ruling_citation import validate_fields
-    validate_fields(conn, [("title", title), ("body", body)])
+    from hermes_cli.kanban_ruling_citation import body_now, validate_fields
+    validate_fields(conn, [("title", title), ("body", body)], previous_body=body_now(conn, task_id))
     from hermes_cli.kanban_close_on_main import check_body as _close_on_main
     _close_on_main(body, "edit")
     from hermes_cli.kanban_studio_pin import prepare_body, report_notices
@@ -18240,8 +18240,8 @@ def specify_triage_task(
     """
     if title is not None and not title.strip():
         raise ValueError("title cannot be blank")
-    from hermes_cli.kanban_ruling_citation import validate_fields
-    validate_fields(conn, [("title", title), ("body", body)])
+    from hermes_cli.kanban_ruling_citation import body_now, validate_fields
+    validate_fields(conn, [("title", title), ("body", body)], previous_body=body_now(conn, task_id))
     assignee = _canonical_assignee(assignee)
     with write_txn(conn):
         existing = conn.execute(

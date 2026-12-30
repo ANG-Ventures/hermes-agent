@@ -259,7 +259,7 @@ def takeable(conn: sqlite3.Connection, transport: Any, card: str, field: str, te
     if field == "body" and (lo.origin_in_linear(text, state["body"]) or km.MARK in text):
         return False
     try:
-        kanban_ruling_citation.validate_fields(conn, [(field, text)])
+        kanban_ruling_citation.validate_fields(conn, [(field, text)], previous_body=state["body"])
         if field == "body":
             kanban_close_on_main.check_body(text, "edit")
             kanban_studio_pin.prepare_body(text)
