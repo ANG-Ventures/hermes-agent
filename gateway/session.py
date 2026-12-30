@@ -24,7 +24,8 @@ from .whatsapp_identity import canonical_whatsapp_identifier
 from utils import atomic_replace
 from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
-from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, replace_source, transport_profile_of
+from gateway.session_identity import (
+    BROADCAST_DM_PLATFORMS, counted_alone, receiving_bridge_home, refresh_shared, replace_source, transport_profile_of)
 from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, RESUME_RESET, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
@@ -1403,6 +1404,7 @@ class SessionStore(
         """One routing transition for the single-flight owner. All blocking I/O (SQLite SELECTs,
         index rewrite + fsync, recovery queries) runs *outside* ``self._lock``, which protects
         only ``_entries`` / ``_loaded`` mutations."""
+        alone = counted_alone(source)
         if source.shared_unproven:
             source = replace_source(source, shared_session=False, shared_unproven=False)
         session_key = self._generate_session_key(source)
@@ -1442,7 +1444,7 @@ class SessionStore(
                                 if stale and not reset_reason else None),
             )
         # Phase 2 (lock): apply the decisions to _entries.
-        decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source)
+        decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source, alone)
         if decision.touch_only and not persist_touch:
             decision.needs_save = decision.metadata_only_save = False
 
@@ -1479,7 +1481,7 @@ class SessionStore(
 
     def _apply_route_checks(
         self, session_key: str, checks: Optional[_RouteChecks], force_new: bool,
-        touch_activity: bool, now: datetime, source: Optional[SessionSource] = None,
+        touch_activity: bool, now: datetime, source: Optional[SessionSource] = None, alone: bool = False,
     ) -> _RouteDecision:
         """Apply stale/reset decisions to ``_entries`` under ``_lock``. If another thread replaced
         the entry during the lock-free window the snapshot no longer applies: route is healthy."""
@@ -1545,10 +1547,7 @@ class SessionStore(
                 # Only real inbound messages carry the live name; internal events may replay an
                 # older persisted chat_name and must not roll a rename back.
                 renamed = touch_activity and self._refresh_display_name_locked(entry, source)
-                # A DM that became a group DM, or whose session a wake opened: turns the gateway opens there read it here.
-                if (touch_activity and source is not None and source.shared_session and source.chat_type == "dm"
-                        and entry.origin is not None and not entry.origin.shared_session):
-                    entry.origin, renamed = replace(entry.origin, shared_session=True), True
+                renamed = (touch_activity and refresh_shared(entry, source, alone)) or renamed
                 # Creation is the only other writer of origin, so an entry persisted without one
                 # (#146696) stays unroutable for completions, recovery and lane naming until an
                 # inbound turn on this very route fills it.

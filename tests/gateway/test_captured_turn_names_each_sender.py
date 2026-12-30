@@ -84,7 +84,7 @@ def documents(monkeypatch, tmp_path, request):
             def _interruptible_api_call(self, *_a, **_k):
                 calls.append(1)
                 writers, how = (then, "interrupt") if len(calls) == rounds + 1 else (others, mode)
-                if len(calls) <= rounds + bool(then) and writers:
+                if len(calls) <= rounds + bool(then) and (writers or during):
                     self._model_request_active.set()
                     runner._session_state(KEY).turn.agent = self
                     for event in writers:

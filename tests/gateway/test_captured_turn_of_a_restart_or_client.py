@@ -29,11 +29,12 @@ from gateway.session import (SessionSource, SessionStore, build_session_context,
 from gateway.session_identity import replace_source
 from gateway.session_contract import SessionActor, SessionRef, Submission
 from gateway.session_authority import admission_row
-from tests.gateway.test_automation_notification_category import _native_owner
+from tests.gateway.test_automation_notification_category import _authority, _native_owner
 from tests.gateway import test_captured_turn_names_each_sender as rig
 from tests.gateway.test_captured_turn_names_each_sender import (
     DANA, GROUP_DM, KEY, LEE, NOTICE_EVENT, ORIGIN, RELAY, _event, _parts)
 from tests.gateway.test_steer_inbound_record import _agent
+from tests.plugins.platforms.matrix.test_multi_member_dm_shared import ROOM, _adapter as _matrix_adapter
 from tests.gateway.test_buzz_adapter import DM_CHANNEL, OTHER_PUBKEY, AGENT_PUBKEY, SELF_PUBKEY, _make_adapter, _ScriptedCli
 
 documents, make, stores = rig.documents, rig.make, rig.stores   # the rig's fixtures
@@ -108,26 +109,30 @@ async def test_a_dm_steer_saved_over_a_restart_is_the_one_persons(documents):
 async def _client_turn(tmp_path, monkeypatch, fields, text="DESKTOP WORDS", before=lambda authority, ref: None):
     """The event the gateway runs for *text*, submitted by a viewer into the chat a native message of Dana's opened.
     *before* it ``(authority, ref)`` runs."""
-    from gateway.session_ingress import execute_admission
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1", fields)
-    seen = []
-
-    async def handle(event):
-        seen.append(event)
-    monkeypatch.setattr(runner, "_handle_message", handle)
     try:
         ref = SessionRef("default", authority.logical_owner(metadata["gateway_session_id"]))
         if (waits := before(authority, ref)) is not None:
             await waits
-        actor = SessionActor("viewer", "default", frozenset({"session:submit"}), "viewer")
-        receipt = await authority.submit(actor, Submission(request_id="v", ref=ref, payload={"text": text}, intent="queue"))
-        admissions, claim = authority.persistence.admissions, dict(epoch=authority.epoch, session_id=ref.session_id)
-        while (claimed := admissions.claim(**claim)).admission_id != receipt.admission_id:   # the people's messages
-            admissions.settle(epoch=authority.epoch, admission_id=claimed.admission_id, generation=claimed.generation,
-                              outcome="completed")
-        await execute_admission(authority, ref, admission_row(admissions.get(admission_id=receipt.admission_id)))
+        return await _viewer_writes(authority, monkeypatch, ref, text)
     finally:
         runner.session_store.close_all_db_handles()
+
+
+async def _viewer_writes(authority, monkeypatch, ref, text="DESKTOP WORDS"):
+    from gateway.session_ingress import execute_admission
+    seen = []
+
+    async def handle(event):
+        seen.append(event)
+    monkeypatch.setattr(authority.runner, "_handle_message", handle)
+    actor = SessionActor("viewer", "default", frozenset({"session:submit"}), "viewer")
+    receipt = await authority.submit(actor, Submission(request_id="v", ref=ref, payload={"text": text}, intent="queue"))
+    admissions, claim = authority.persistence.admissions, dict(epoch=authority.epoch, session_id=ref.session_id)
+    while (claimed := admissions.claim(**claim)).admission_id != receipt.admission_id:   # the people's messages
+        admissions.settle(epoch=authority.epoch, admission_id=claimed.admission_id, generation=claimed.generation,
+                          outcome="completed")
+    await execute_admission(authority, ref, admission_row(admissions.get(admission_id=receipt.admission_id)))
     [event] = seen
     return event
 
@@ -247,6 +252,17 @@ def test_a_clients_queued_steer_after_a_chat_steer_is_delivered(monkeypatch, tic
     assert session_queued_controls._deliver(authority, "s", 1, agent, "adm", "DESKTOP WORDS", ticketed == "redirect") == (True, True)
     assert agent._drain_pending_steer() == "please order masks\nDESKTOP WORDS"
     assert [part.ticket for part in agent._steer_last_drain[1]] == [None, "adm"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("opener", [DANA, (*DANA, *GROUP_DM)])
+async def test_the_label_of_a_queued_follow_up_is_not_stored(documents, opener):
+    """Lee's message waited for Dana's turn and runs right behind it, in the same call."""
+    def queue(_agent, runner):
+        [adapter] = runner.adapters.values()
+        adapter._pending_messages[KEY] = _event(*LEE, *opener[4:])
+    _first, followed = await documents("steer", opener=opener, during=queue, arrives=True)
+    assert _parts(followed) == ("Telegram, sender Lee", "user: > please order masks")
 
 
 # ---- a bracket the user typed himself
@@ -446,6 +462,69 @@ def test_a_failed_member_count_does_not_unshare_a_group_dm(store, tmp_path):
     assert _stored(tmp_path) == (True, False)
     source = inbound_record.share_as_stored(SimpleNamespace(session_store=store), dataclasses.replace(UNCOUNTED))
     assert (source.shared_session, source.shared_unproven) == (True, False)
+
+
+async def _matrix_dm(tmp_path, monkeypatch, *counts, flagged=False):
+    """Dana writes once per member count into a Matrix direct room, then a Desktop client does. The client's event, what
+    the model is shown (label, session prompt) of her last message and of the client's, and the stored flag.
+    *flagged*: an older build had stored the room as shared."""
+    from gateway.session_ingress_context import native_callback, register_transport_home
+    runner, authority = await _authority(tmp_path, monkeypatch)
+    adapter = _matrix_adapter(None)
+    runner.adapters = {Platform.MATRIX: adapter}
+    runner._wire_adapter_handlers(adapter)
+    register_transport_home(runner, None, tmp_path)
+    monkeypatch.setenv("MATRIX_ALLOWED_USERS", "@dana:example.org")
+    try:
+        for number, members in enumerate(counts):
+            async def count(_room, members=members):
+                return members
+            monkeypatch.setattr(adapter, "_get_room_member_count", count)
+            adapter._invalidate_room_identities()   # as a join, a leave or the cache's age does
+            source = (await adapter._resolve_message_context(
+                ROOM, "@dana:example.org", f"$e{number}", "hi", {"msgtype": "m.text", "body": "hi"}, {}))[5]
+            if flagged and not number:
+                runner.session_store.get_or_create_session(
+                    dataclasses.replace(source, shared_session=True, shared_unproven=False))
+            human = MessageEvent(text="hi", source=source, message_id=f"$e{number}")
+            with native_callback(runner, human, tmp_path):
+                await authority.admit_native(human)
+        entry = runner.session_store.lookup_by_session_key(runner.session_store._generate_session_key(source))
+        event = await _viewer_writes(authority, monkeypatch, SessionRef("default", authority.logical_owner(entry.session_id)))
+        return event, _shown(source), _shown(event.source), entry.origin.shared_session
+    finally:
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts, flagged", [((3, 2), False), ((2, 3, 2), False), ((2,), True), ((None, 2), True)])
+async def test_a_matrix_dm_counted_at_two_is_one_persons_again(tmp_path, monkeypatch, counts, flagged):
+    """Somebody left, or the flag came from a failed count: the client's turn has the prompt of a DM never shared, so
+    the prompt cache holds between the two."""
+    event, hers, clients, stored = await _matrix_dm(tmp_path / "a", monkeypatch, *counts, flagged=flagged)
+    _event, (label, prompt), _clients, _stored = await _matrix_dm(tmp_path / "b", monkeypatch, 2)
+    never = label, prompt.replace(str(tmp_path / "b"), str(tmp_path / "a"))   # the prompt names the home's cron folder
+    assert clients == hers == never and "Multi-user" not in never[1]
+    assert stored is False and getattr(event, "_senders", None) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("counts, flagged", [((None,), True), ((3, None), False), ((3, 3), False), ((2, 3), False)])
+async def test_a_shared_matrix_dm_not_counted_at_two_stays_shared(tmp_path, monkeypatch, counts, flagged):
+    event, hers, clients, stored = await _matrix_dm(tmp_path, monkeypatch, *counts, flagged=flagged)
+    assert stored is True and event._senders == UNKNOWN and "Multi-user" in clients[1]
+    if counts[-1]:
+        assert hers == ("[Admin] hi", clients[1])
+
+
+@pytest.mark.parametrize("uncounted", [
+    dict(message_id=None), dict(platform=Platform.SLACK, message_id="m1")], ids=["rebuilt source", "another platform"])
+def test_only_a_counted_matrix_message_unshares_a_dm(store, tmp_path, uncounted):
+    """A hand-off or a cron delivery into the room rebuilds its source and counts nobody."""
+    source = dataclasses.replace(UNCOUNTED, shared_unproven=False, **uncounted)
+    store.get_or_create_session(source)
+    store.get_or_create_session(dataclasses.replace(source, shared_session=False))
+    assert _stored(tmp_path) == (True, False)
 
 
 def test_a_failed_member_count_survives_the_admission_queue():

@@ -29,7 +29,7 @@ from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joi
 from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
-from gateway.session_identity import replace_source
+from gateway.session_identity import counted_alone, replace_source
 
 logger = logging.getLogger(__name__)
 
@@ -158,10 +158,13 @@ def _share_merged(target: Any, others: tuple) -> None:
 
 
 def recounted(live: Any, source: Any) -> None:
-    """A person's message whose chat's members could be counted ends the failed count *live* opened with: text a client
-    sends into that session goes by *live*'s source. Only for a message a person sent (``_admit_native``): a wake counts nobody."""
-    if getattr(getattr(live, "source", None), "shared_unproven", False) and not source.shared_unproven:
-        live.source = replace_source(live.source, shared_session=source.shared_session, shared_unproven=False)
+    """A person's message whose chat's members could be counted ends the failed count *live* opened with, and one counted
+    at two ends an earlier count of more: text a client sends into that session goes by *live*'s source. Only for a
+    message a person sent (``_admit_native``): a wake counts nobody."""
+    was = getattr(live, "source", None)
+    if was is not None and was.shared_session and (
+            counted_alone(source) or (was.shared_unproven and not source.shared_unproven)):
+        live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False)
 
 
 def label_sender(config: Any, event: Any, source: Any, text: str) -> str:
