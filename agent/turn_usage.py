@@ -636,7 +636,7 @@ def _append_turn_call(
             } if accepted else {
                 "accepted": False,
                 # ``turn_route``: the effort of a turn that ends on the one-shot continuing this reply.
-                **({"reasoning_effort": route["reasoning_effort"]} if "reasoning_effort" in route else {}),
+                **{key: route[key] for key in ("reasoning_effort", "live_model") if key in route},
             }),
             **tier,
             "latency_s": api_duration,

@@ -1,0 +1,203 @@
+"""Review waits follow the board, never route it."""
+import json
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_db_waits as waits, kanban_wait_backfill as backfill
+from tests.hermes_cli import kanban_records_board as rec
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    home = rec.isolate(tmp_path, monkeypatch)
+    rec.switch(home, waits="on", reviews="on", prs="shadow")
+    kb.init_db()
+    return home
+
+
+@pytest.fixture
+def c(home):
+    with kb.connect_closing() as conn:
+        yield conn
+
+
+def review(c, reviewer="human:one", **metadata):
+    tid = kb.create_task(c, title="turn", assignee="builder")
+    assert kb.claim_task(c, tid)
+    assert kb.request_review(c, tid, summary="ready", reviewer=reviewer, metadata=metadata, force=True)
+    return tid
+
+
+def turn(c, tid, kind, actor=None):
+    rows = waits.open_waits(c, tid, scope="review")
+    assert [(w.kind, w.on_actor) for w in rows] == [(kind, actor)]
+    assert waits.card_turn(c, tid) == rows[0]
+    return rows[0].id
+
+
+def approve(c, tid, pr="o/r#11"):
+    kb.add_comment(c, tid, "worker", 'review_coverage: ' + json.dumps(
+        {"verdict": "APPROVE", "head_sha": "a" * 40, "pr": pr}))
+
+
+def test_review_missing_task_writes_nothing(c):
+    assert waits._review(c, "t_deadbeef", "review", apply=True) is False
+    assert c.execute("SELECT count(*) FROM task_waits").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_approval_sendback_and_new_episode(c, home, mode):
+    rec.switch(home, waits=mode, reviews="on", prs="shadow")
+    tid = review(c)
+    turn(c, tid, "verdict", "human:one")
+    approve(c, tid)
+    turn(c, tid, "land")
+    if mode == "shadow":
+        rec.switch(home, waits=mode, reviews="off", prs="shadow")
+    coverage = dict(lenses=dict.fromkeys(("contract", "execution", "mutation"), "done"),
+                    findings=1, items=["fix"], review_minutes=1, batch_id="n/a: one reader", head_sha="a" * 40)
+    ok, why = kb.request_changes(c, tid, reason="fix", claimer="reviewer", coverage=json.dumps(coverage))
+    assert ok, why
+    assert waits.card_turn(c, tid) is None
+    assert kb.claim_task(c, tid)
+    assert kb.request_review(c, tid, summary="again", reviewer="human:two", force=True)
+    turn(c, tid, "verdict", "human:two")
+    assert kb.complete_task(c, tid, summary="done")
+    assert waits.card_turn(c, tid) is None
+
+
+def test_review_lookup_skips_unrelated_merged_history(c):
+    tid = review(c, pr_url=[f"https://github.com/ANG-Ventures/hermes-home/pull/{n}" for n in (21, 22)])
+    c.execute(
+        "INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
+        "SELECT 'other','o/r',value,'implements','verb',1,2,'merged' FROM json_each(?)",
+        (json.dumps(list(range(1, 10001))),),
+    )
+    # Count VM work, not elapsed time: a scan costs over 1,000 callbacks.
+    callbacks = []
+    c.set_progress_handler(lambda: callbacks.append(1) or 0, 100)
+    try:
+        prs = waits._review_prs(c, (json.dumps([tid]),))
+    finally:
+        c.set_progress_handler(None, 0)
+    assert prs == {tid: ("ang-ventures/hermes-home", 21, None)}
+    assert len(callbacks) < 20
+
+
+def test_hold_assignment_and_review_claim_return(c, monkeypatch):
+    monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "_review-hold")
+    tid = review(c, "_review-hold")
+    turn(c, tid, "checks")
+    assert kb.assign_task(c, tid, "human:one")
+    wid = turn(c, tid, "verdict", "human:one")
+    assert kb.claim_review_task(c, tid)
+    kb.add_comment(c, tid, "worker", "reading")
+    assert not waits.pending_repairs(c)
+    assert kb.release_unbound_review_claim(c, tid, reason="return")
+    assert turn(c, tid, "verdict", "human:one") == wid
+
+
+def test_approval_while_claimed_survives_return(c):
+    tid = review(c)
+    assert kb.claim_review_task(c, tid)
+    approve(c, tid)
+    wid = turn(c, tid, "land")
+    assert kb.release_unbound_review_claim(c, tid, reason="return")
+    assert turn(c, tid, "land") == wid
+
+
+def test_all_own_merges_and_open_evidence(c, home, monkeypatch):
+    from hermes_cli import kanban_records
+    from tests.hermes_cli.test_kanban_records_prs import _cli
+
+    rec.switch(home, waits="on", reviews="on", prs="shadow", close="on")
+    tid = review(c)
+    approve(c, tid, None)
+    c.execute("INSERT INTO close_conditions(task_id,kind,state,set_by,proof,set_at) "
+              "VALUES (?, 'evidence','open','operator','operator',1)", (tid,))
+    kb.add_comment(c, tid, "worker", "no PRs yet")
+    turn(c, tid, "land")
+    for n, role in [(21, "implements"), (22, "implements"), (23, "works_on")]:
+        c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES (?,'o/r',?,?, 'verb',1)",
+                  (tid, n, role))
+    c.execute("UPDATE card_prs SET ended_at=2,end_reason='merged' WHERE role='implements' AND number!=22")
+    kb.add_comment(c, tid, "worker", "partial")
+    turn(c, tid, "land")
+    c.execute("UPDATE card_prs SET ended_at=3,end_reason='merged' WHERE number=22")
+    assert kb.recompute_ready(c) == 0
+    turn(c, tid, "live_evidence")
+    assert not waits.pending_repairs(c)
+    monkeypatch.setattr(kanban_records, "caller_proof", lambda: ("apollo", "operator"))
+    assert _cli("records", "close", "met", tid, "verified") == 0
+    assert kb.get_task(c, tid).status == "review"
+    turn(c, tid, "verdict", "human:one")
+    assert not waits.pending_repairs(c)
+
+
+def test_off_preview_apply_and_undo(c, home):
+    rec.switch(home, waits="off")
+    tid = review(c)
+    assert not waits.open_waits(c, tid)
+    assert not waits.pending_repairs(c)
+    rec.switch(home, waits="on")
+    assert backfill.main(["--check"]) == 1
+    assert not waits.open_waits(c, tid)
+    assert backfill.main(["--apply"]) == 0
+    turn(c, tid, "verdict", "human:one")
+    assert backfill.main(["--check"]) == 0
+    assert backfill.main(["--undo"]) == 0
+    assert waits.card_turn(c, tid) is None
+
+
+def test_only_target_or_card_wide_approval_moves_turn(c):
+    tid = review(c, pr_url=["ANG-Ventures/hermes-home#21", "ANG-Ventures/hermes-home#22"])
+    approve(c, tid, "ang-ventures/hermes-home#22")
+    assert waits.card_turn(c, tid).target == "ang-ventures/hermes-home#21"
+    turn(c, tid, "verdict", "human:one")
+    approve(c, tid, "ang-ventures/hermes-home#21")
+    turn(c, tid, "land")
+    review(c)
+    queries = []
+    c.set_trace_callback(queries.append)
+    try:
+        assert not waits.pending_repairs(c)
+    finally:
+        c.set_trace_callback(None)
+    assert len([q for q in queries if "FROM card_prs" in q]) == 1
+
+
+def test_blocking_comment_cannot_approve_its_own_target(c, monkeypatch):
+    from hermes_cli import kanban_identity
+
+    monkeypatch.setattr(kanban_identity, "operator_label_proven", lambda name: name == "apollo")
+    tid = review(c, pr_url="ANG-Ventures/hermes-home#11")
+    approve(c, tid, "ang-ventures/hermes-home#11")
+    turn(c, tid, "land")
+    kb.add_comment(c, tid, "apollo", "BLOCKED: red\nreview_coverage: " + json.dumps(
+        {"verdict": "APPROVE", "head_sha": "a" * 40, "pr": "ANG-Ventures/hermes-home#11"}))
+    assert c.execute("SELECT head_sha FROM pr_verdicts ORDER BY id DESC LIMIT 1").fetchone()[0] is None
+    turn(c, tid, "verdict", "human:one")
+
+
+def test_review_reconcile_preserves_declared_verdict(c):
+    tid = kb.create_task(c, title="turn")
+    waits.open_wait(c, tid, scope="review", kind="verdict", target="o/r#1", on_actor="apollo")
+    before = waits.card_turn(c, tid)
+    assert before
+    waits.reconcile(c, [tid])
+    assert waits.card_turn(c, tid) == before
+    kb.add_comment(c, tid, "worker", "unrelated")
+    assert not waits.pending_repairs(c)
+    assert waits.card_turn(c, tid) == before
+
+
+def test_backfill_during_review_claim(c, home):
+    rec.switch(home, waits="off")
+    tid = review(c)
+    assert kb.claim_review_task(c, tid)
+    rec.switch(home, waits="on")
+    assert waits.pending_repairs(c) == [tid]
+    assert backfill.main(["--apply"]) == 0
+    wid = turn(c, tid, "verdict", "human:one")
+    assert kb.release_unbound_review_claim(c, tid, reason="return")
+    assert turn(c, tid, "verdict", "human:one") == wid

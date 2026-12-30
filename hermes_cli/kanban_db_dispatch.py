@@ -2857,9 +2857,9 @@ def detect_crashed_workers(
                     if stderr_tail:
                         event_payload["stderr_tail"] = stderr_tail
             elif kind == "infra_unavailable":
-                # The worker HARNESS could not be executed (126/127) — the CLI
-                # path was missing or unrunnable, so no worker code ran and the
-                # task never had a chance to fail. Blaming the card for this is
+                # The worker HARNESS could not be executed (126/127): the CLI
+                # path was missing or unrunnable, or a pool host's loop was lost
+                # (``infra_exit`` says which). Blaming the card for this is
                 # what happened on 2026-09-21: a 38-minute deploy-tree outage
                 # flipped six innocent argus runs to crashed/blocked.
                 #
@@ -2870,14 +2870,10 @@ def detect_crashed_workers(
                 # happened.
                 protocol_violation = False
                 rate_limited_exit = True
-                error_text = (
-                    f"pid {pid} exited {code} — the worker CLI could not be "
-                    f"executed (infrastructure, not this task); requeued "
-                    f"without counting a failure"
-                )
+                error_text, lost_loop = _klh.infra_exit(conn, row["id"], row["current_run_id"], pid, code)
                 event_kind = "infra_unavailable"
                 event_payload = {
-                    "pid": pid, "claimer": row["claim_lock"],
+                    "pid": pid, "claimer": row["claim_lock"], **lost_loop,
                     "exit_code": code,
                     "exit_class": "infra_unavailable",
                     "next_eligible_at": int(time.time()) + _kb._resolve_rate_limit_cooldown_seconds(),
