@@ -4,6 +4,7 @@ callback (cli.py, gateway/run.py, tui_gateway)."""
 
 import copy
 import json
+import re
 import uuid
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
@@ -30,6 +31,11 @@ _ASK_BUTTONS = (
     " The buttons of each question stay live until one is tapped. When the user answers a question in words instead "
     "(typed or by voice), or it is settled or no longer matters, call clarify with only close=[its id], so that a late "
     "tap cannot answer it a second time. An id is null for a question without buttons.")
+_ASK_LETTERED = (
+    " Where the questions appear as text without buttons, the options are lettered and one message can answer "
+    "several: \"2b\" is question 2, second option.")
+# A caller's own number in front of a question ("1. ", "2) ", "(3) ", "Q1: ", "Question 1: "): the UI numbers them.
+_ORDINAL = re.compile(r"(?:\(?(?:Q(?:uestion)?\s*)?\d{1,2}[.):]\s+)+", re.IGNORECASE)
 # Applied to the first choice here (not per-surface) so every adapter renders it identically.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
@@ -80,6 +86,8 @@ def _normalize_questions(questions) -> tuple:
         if not isinstance(item, dict):
             return None, f"questions[{index}] must be an object. {_SHAPE}"
         text = str(item.get("question") or "").strip()
+        if ordinal := _ORDINAL.match(text):
+            text = text[ordinal.end():]
         if not text:
             return None, f"questions[{index}].question must be non-empty text."
         choices = item.get("choices")
@@ -240,11 +248,11 @@ def clarify_tool(questions, callback: Optional[Callable] = None, wait: bool = Tr
     if posting:
         if not ask_callback(asks):
             return tool_error("There is no chat to post the question to.")
+        notice = _ASK_POSTED + (_ASK_LETTERED if len(asks) > 1 else "")
         ids = [ask.get("ref") for ask in asks]
         if any(ids):
-            return json.dumps({"outcome": "posted", "ids": ids,
-                               "notice": _ASK_POSTED + (_ASK_LISTED if listed else _ASK_BUTTONS)})
-        return json.dumps({"outcome": "posted", "notice": _ASK_POSTED})
+            return json.dumps({"outcome": "posted", "ids": ids, "notice": notice + (_ASK_LISTED if listed else _ASK_BUTTONS)})
+        return json.dumps({"outcome": "posted", "notice": notice})
     # Observers see the questions only; the answers stay in the tool result.
     asked = tuple(ClarifyQuestion(str(q["qid"]), str(q["question"]), tuple(q["choices_offered"] or ()), bool(q["multi_select"]))
                   for q in shown)
@@ -275,7 +283,8 @@ CLARIFY_SCHEMA = {
         "in `questions` — a single question is a "
         "one-entry array, and several INDEPENDENT questions belong in ONE "
         "call (one form beats a chain of clarify calls; if one answer would "
-        "change another question, ask separately). Per question: "
+        "change another question, ask separately). The UI numbers the "
+        "questions: never start one with a number. Per question: "
         "single-select (put your recommended "
         "option FIRST, the UI marks it '(Recommended)' and auto-appends an "
         "'Other' free-text row), multi-select (multi_select=true), or "

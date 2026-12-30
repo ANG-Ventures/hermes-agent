@@ -777,6 +777,7 @@ gateway:
     page_info: " ({start}–{end} de {total})"
   clarify:
     hint_single: "Responde con el número, el texto de la opción o tu propia respuesta."
+    hint_several: 'Responde con el número de la pregunta y la letra de la opción, varias a la vez si quieres (p. ej. "1a, 2b"), o con tus propias palabras.'
     hint_multi: "Se permiten varias selecciones — responde con los números separados por comas o espacios (p. ej. \"1, 3\"), el texto de la opción o tu propia respuesta."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"

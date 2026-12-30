@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from tools.clarify_tool import (
     clarify_tool,
     MAX_CHOICES,
@@ -47,6 +49,23 @@ class TestClarifyToolBasics:
         reply = _reply({}, outcome="undelivered")
         assert json.loads(clarify_tool(question, headless_callback=lambda: reply))["outcome"] == "undelivered"
         assert "not available" in json.loads(clarify_tool(question, headless_callback=lambda: None))["error"]
+
+
+class TestCallerNumbering:
+    """The UI numbers the questions, so a number the caller wrote in front would show twice."""
+
+    @pytest.mark.parametrize("ordinal", ["1. ", "1) ", "(1) ", "1: ", "Q1: ", "q1. ", "Question 1: ", "12. ", "1. 1. "])
+    def test_leading_ordinal_is_removed_before_any_surface_sees_it(self, ordinal):
+        shown = []
+        result = _ask(lambda questions: shown.extend(questions) or _reply({"q0": "yes"}),
+                      [{"question": f"{ordinal}Ship it?"}])
+        assert shown[0]["question"] == result["responses"][0]["question"] == "Ship it?"
+
+    @pytest.mark.parametrize("text", [
+        "1.5 GB or 2 GB?", "3 days or 5?", "2027. Too late?", "Q1 revenue or Q2?", "10:30 or 11:00?", "1.", "Quit 1. now?"])
+    def test_a_number_that_belongs_to_the_question_stays(self, text):
+        result = _ask(lambda questions: _reply({"q0": "yes"}), [{"question": text}])
+        assert result["responses"][0]["question"] == text
 
 
 class TestClarifyToolCallbackHandling:
