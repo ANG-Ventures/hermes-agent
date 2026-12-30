@@ -1777,6 +1777,13 @@ def _parse_jobs_file(jobs_file: Path) -> tuple[Any, bool]:
         return json.loads(raw, strict=False), True
 
 
+def _warn_kill_switch_refused(exc: Exception) -> None:
+    """Once per process and store: every load gets here while the refusal lasts."""
+    if (said := (str(_runtime_db_path()), "kill switch refused")) not in _occ_said:
+        _occ_said.add(said)
+        logger.warning("cron runtime-state: staying on sqlite: %s", exc)
+
+
 def load_jobs() -> list[dict[str, Any]]:
     """Load all jobs from storage."""
     jobs_file = _current_cron_store().jobs_file
@@ -1865,9 +1872,7 @@ def load_jobs() -> list[dict[str, Any]]:
             try:
                 export_runtime_to_json(keep_orphans=True)
             except OpenOccurrencesRefused as exc:
-                if (said := (str(_runtime_db_path()), "kill switch refused")) not in _occ_said:  # every load gets here
-                    _occ_said.add(said)
-                    logger.warning("cron runtime-state: staying on sqlite: %s", exc)
+                _warn_kill_switch_refused(exc)
             except RuntimeRecordsUnshown:
                 pass  # show records below before folding
             else:

@@ -10,9 +10,10 @@ import pytest
 from cron import (executions, jobs, occurrence_store, quota_hold, run_outcome, shutdown_replay, skew_cuts, store_pair,
                   unreachable_retry)
 from cron import runtime_state as rs
+from tests.cron import test_occurrence_shadow as shadow
 from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql, _switch
-from tests.cron.test_occurrence_shadow import clock, fresh_process, home  # noqa: F401 -- pytest fixtures
 
+clock, fresh_process, home = shadow.clock, shadow.fresh_process, shadow.home  # its fixtures
 COUNTS = "SELECT writes, mismatches FROM occurrence_stats"
 
 
