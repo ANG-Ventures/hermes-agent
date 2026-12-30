@@ -12668,6 +12668,40 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
     ``routed_only`` (the contract bind, t_160bc2cf): per run, only own PRs that also triggered the route
     (``own_prs`` ∩ ``auto_routed_open_prs``), so an already-merged own PR is not a way past an open one.
     """
+    from hermes_cli import kanban_open_pr as op
+
+    def rows():
+        refs = op.implementing_refs(task_id, conn=conn)
+        if routed_only:
+            # Ownership alone does not prove a route. Keep the contract bound
+            # to PRs which actually triggered review, not a merged sibling.
+            routed = set()
+            for run in list_runs(conn, task_id):
+                md = run.metadata if isinstance(run.metadata, dict) else {}
+                urls = md.get("auto_routed_open_prs")
+                if isinstance(urls, list) and all(isinstance(url, str) for url in urls):
+                    routed.update(str(ref).lower() for ref in op.extract_pr_refs(*urls))
+            # A verified park routes its successor even when another card
+            # implements it. This constrains the bind, not survivor ownership.
+            from hermes_cli import kanban_superseded_open as successors
+            parked = {}
+            closed = successors.superseded_prs(conn, task_id, successors=parked)
+            routed.difference_update(closed)
+            owned = (str(ref) for ref in refs if str(ref).lower() in routed)
+            return list(dict.fromkeys([*owned, *parked]))
+        return [str(ref) for ref in refs]
+
+    mode = op.record_switch.mode("prs")
+    if mode == "on":
+        return rows()
+    legacy = _legacy_routed_prs(conn, task_id, routed_only)
+    if mode == "shadow":
+        old = {str(ref).lower() for ref in op.extract_pr_refs(*legacy)}
+        op.compare_prs(task_id, "contract" if routed_only else "survivor", sorted(old), sorted(rows()))
+    return legacy
+
+
+def _legacy_routed_prs(conn, task_id, routed_only):
     def _strs(value):
         # t_db947ef8 D-3: a stored value that is not a list of strings is no PR list (and must not raise).
         return value if isinstance(value, list) and all(isinstance(pr, str) for pr in value) else None
@@ -18226,6 +18260,9 @@ def _card_recorded_pr_refs(conn: sqlite3.Connection, task_id: str, runs=None) ->
     once the successor merges (Prism e9ba3e150e29)."""
     from hermes_cli import kanban_open_pr as _open_pr
     from hermes_cli import kanban_superseded_open as _sopen
+    # honour_successors owns the switch. Do not collect legacy inputs in on.
+    if _open_pr.record_switch.mode("prs") == "on":
+        return _sopen.honour_successors(conn, task_id, [])
     out: list = []
     for run in (list_runs(conn, task_id) if runs is None else runs):
         out.extend(_open_pr.recorded_pr_refs(run.metadata))
@@ -22650,22 +22687,27 @@ def _respawn_guard_failure_reset_after(
     ).fetchone() is not None
 
 
-def _unused_operator_intent_after_pr(conn: sqlite3.Connection, task_id: str) -> bool:
+def _unused_operator_intent_after_pr(conn: sqlite3.Connection, task_id: str,
+                                     evidence: Optional[tuple[int, int]] = None) -> bool:
     """Whether the latest PR-bearing comment has an unconsumed resume intent.
 
     Event ids establish causality even when writes share a timestamp. A spawn
     consumes the intent; automatic crash reclaim cannot reuse it.
     """
-    comments = conn.execute(
-        "SELECT id, author, body, created_at FROM task_comments "
-        "WHERE task_id = ? AND created_at >= ? ORDER BY id DESC",
-        (task_id, int(time.time()) - _kbd._RESPAWN_GUARD_PR_WINDOW),
-    ).fetchall()
-    pr_comment = next(
-        (c for c in comments if _kbd._RESPAWN_GUARD_PR_URL_RE.search(c["body"] or "")), None,
-    )
-    if pr_comment is None:
-        return False
+    if evidence is None:
+        comments = conn.execute(
+            "SELECT id, author, body, created_at FROM task_comments "
+            "WHERE task_id = ? AND created_at >= ? ORDER BY id DESC",
+            (task_id, int(time.time()) - _kbd._RESPAWN_GUARD_PR_WINDOW),
+        ).fetchall()
+        pr_comment = next(
+            (c for c in comments if _kbd._RESPAWN_GUARD_PR_URL_RE.search(c["body"] or "")), None,
+        )
+        if pr_comment is None:
+            return False
+        comment_id, since = pr_comment["id"], pr_comment["created_at"]
+    else:
+        comment_id, since = evidence
     # The intent event snapshots the highest comment id atomically. No guess
     # about which 'commented' event corresponds to this PR is needed: inline
     # audit comments and historical trimmed bodies cannot skew the ordering.
@@ -22681,6 +22723,7 @@ def _unused_operator_intent_after_pr(conn: sqlite3.Connection, task_id: str) -> 
         "(i.kind = 'dependency_wait' AND json_extract(i.payload, '$.kind') = 'dependency' "
         "AND EXISTS (SELECT 1 FROM task_events p WHERE p.task_id = i.task_id "
         "AND p.kind = 'promoted' AND p.id > i.id))) "
+        "AND (? IS NULL OR i.created_at >= ?) "
         "AND (json_extract(i.payload, '$.after_comment_id') >= ? OR "
         "(json_type(i.payload, '$.after_comment_id') IS NULL AND i.created_at >= ?)) "
         "AND NOT EXISTS (SELECT 1 FROM task_events s WHERE s.task_id = i.task_id "
@@ -22691,7 +22734,7 @@ def _unused_operator_intent_after_pr(conn: sqlite3.Connection, task_id: str) -> 
         f"AND NOT (i.kind IN ({cont}) AND (IFNULL(s.run_id = i.run_id, 0) "
         "OR IFNULL(json_extract(s.payload, '$.claim_lost'), 0) = 1))) LIMIT 1",
         (task_id, *_RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS, *_RESPAWN_GUARD_CONTINUATION_KINDS,
-         pr_comment["id"], pr_comment["created_at"], *_RESPAWN_GUARD_CONTINUATION_KINDS),
+         since if evidence else None, since, comment_id, since, *_RESPAWN_GUARD_CONTINUATION_KINDS),
     ).fetchone() is not None
 
 def _reassign_stale_pr_owners(
