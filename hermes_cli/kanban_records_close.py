@@ -10,7 +10,6 @@ import time
 from contextlib import closing, nullcontext
 from dataclasses import dataclass, replace
 
-from gateway.session_context import is_cron_session
 from hermes_cli import kanban_records as rec, kanban_sign_grants as grants
 from hermes_cli import kanban_close_on_guard as guard
 
@@ -101,6 +100,7 @@ def for_comment(conn, tid, author: str, body: str, run_id: int | None, grant_id:
             return None
         # A run may be the operator's own CLI review claim. Verify the binding
         # under the comment write lock before accepting any such gate.
+        from gateway.session_context import is_cron_session  # kanban show loads this file: no gateway at import
         from hermes_cli.kanban_identity import CRON_JOB_ID_ENV
 
         proof = rec.comment_proof(author, run_id=None, grant_id=grant_id)
@@ -191,6 +191,7 @@ def setup_parser(sub):
 
 
 def _authority(conn, args):
+    from gateway.session_context import is_cron_session
     from hermes_cli.kanban_identity import CRON_JOB_ID_ENV, cron_comment_receipt
 
     if args.grant:
