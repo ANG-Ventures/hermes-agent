@@ -17,7 +17,8 @@ Runs ``cron.script_runner.main([])`` with test constants taken from the environm
   ``<path>.hit`` is touched (S3 AC-4b).
 * ``RUNNER_HARNESS_SKEW``        -> a path. While a file exists there, ``_detect_code_skew`` reports
   skew (a deploy moved the runtime tree, t_c15baa4b).
-* ``RUNNER_HARNESS_SKEW_DRAIN_S`` -> ``cron.lanes.RUNNER_SKEW_DRAIN_MAX_S``
+* ``RUNNER_HARNESS_SKEW_DRAIN_S`` -> ``cron.lanes.RUNNER_SKEW_DRAIN_MAX_S`` (the bound of a home whose
+  config sets ``skew_drain_max_s: 0``)
 * ``RUNNER_HARNESS_NO_OUTCOME_SHIM`` -> set: scripts run without the outcome-record shim, so the
   script's own exit status reaches the runner (Prism b86087faa72f).
 """

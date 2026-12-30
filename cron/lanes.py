@@ -17,6 +17,7 @@ from __future__ import annotations
 import collections
 import enum
 import json
+import math
 import re
 import subprocess
 import threading
@@ -43,10 +44,15 @@ RUNNER_WATCHDOG_KILL_GRACE_S = 3
 # 24 h pages #alerts.
 RUNNER_REARM_AFTER_S = 600
 RUNNER_TRIP_WINDOW_S = 86400
-# Code-skew drain bound (t_c15baa4b). Past it the runner stops waiting for in-flight scripts and takes
-# its SIGTERM path (terminate, one restart_requeue re-fire, exit 0), so a deploy that lands during a
-# long script (clock-shift-nightly: 9000 s budget) does not park the runner on old code for hours.
+# Code-skew drain bound with ``cron.script_runner.skew_drain_max_s: 0`` (t_c15baa4b). Past it the
+# runner stops waiting for in-flight scripts and takes its SIGTERM path (terminate, one
+# restart_requeue re-fire, exit 0).
 RUNNER_SKEW_DRAIN_MAX_S = 120
+# The default bound (t_e0f5327b): a script is a child process that the runner's old modules do not
+# affect, so the drain lets it finish. 7200 s is the fleet's ``cron.script_timeout_seconds``: a run in
+# flight when the drain arms ends on its own or on its script timeout before it, so only a run the
+# timeout failed to end is cut. The gateway ticks the script lane meanwhile (``runner_progressing``).
+RUNNER_SKEW_DRAIN_CEILING_S = 7200
 # Bounded-drain kill grace: SIGTERM, wait this long, SIGKILL survivors (Prism 9dde2d9f29f3). Inside
 # the runner's 20 s shutdown wait.
 RUNNER_SKEW_KILL_GRACE_S = 15
@@ -124,6 +130,24 @@ def knob_enabled(home=None) -> bool:
     with _knob_lock:
         _knob_cache[key] = (sig, bool(value))
     return bool(value)
+
+
+def skew_drain_max_s() -> float:
+    """How long a code-skew drain waits for in-flight scripts before it cuts them:
+    ``cron.script_runner.skew_drain_max_s`` from the PROCESS home's ``config.yaml``. ``0`` is the
+    short ``RUNNER_SKEW_DRAIN_MAX_S`` bound; a missing, negative or non-numeric value, or an
+    unreadable config, is ``RUNNER_SKEW_DRAIN_CEILING_S``."""
+    try:
+        from hermes_cli.config_effective import load_user_config_effective
+        from hermes_constants import get_process_hermes_home
+
+        cfg = load_user_config_effective(get_process_hermes_home() / "config.yaml")
+        value = cfg["cron"]["script_runner"]["skew_drain_max_s"]
+    except Exception:
+        return float(RUNNER_SKEW_DRAIN_CEILING_S)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < math.inf:
+        return float(RUNNER_SKEW_DRAIN_CEILING_S)
+    return float(value or RUNNER_SKEW_DRAIN_MAX_S)
 
 
 # --- _jobs_lock wait probe (§5.2) ----------------------------------------------------------------
