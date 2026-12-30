@@ -142,8 +142,10 @@ def prefer_profile_value(name: str, values: Mapping[str, str],
     """*name* from a profile's snapshot *values*, cleaned as the load leaves ``os.environ`` (a credential's
     copy-paste non-ASCII stripped), else *fallback* (the scope-aware environ read); a blank value counts as unset.
     An unresolved ``op://`` reference yields to a set fallback (``op run`` resolves only into the process env)."""
+    from agent.secret_scope import note_secret_read  # health: allow PLC0415 -- importing agent preloads jiter
     from hermes_cli.env_loader import cleaned_credential
 
+    note_secret_read(name)
     value = cleaned_credential(name, values.get(name) or "")
     if value.lstrip().startswith("op://"):
         return fallback(name) or value
