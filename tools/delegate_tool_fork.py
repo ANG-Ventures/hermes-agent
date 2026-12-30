@@ -338,10 +338,12 @@ def served_since_compaction(parent: Any) -> bool:
 def mark_fork_cut(parent: Any, rows: list[dict[str, Any]], finished: int) -> list[dict[str, Any]]:
     """The *rows* of the request being built, a copy of the one a fork would be cut at (among the first *finished*)
     carrying :data:`FORK_CUT_KEY` when the request must put a cache breakpoint there. t_444f25a0: a cache entry exists only where a breakpoint
-    was sent. A turn's first request marks the last answer, but a compaction inside the turn rewrites the rows
-    under it, and the next request marks only its own newest rows: every fork of that turn then read nothing.
+    was sent. A turn's first request marks the last answer, the later ones only their own newest rows, so a request that
+    writes the whole prompt cold inside a turn left the cut uncached and every fork of that turn read nothing. Two
+    things cause one: a compaction rewrites the rows, and a pool moves the conversation to another seat (t_fd6a681f,
+    17 of 36 misses on 12-29). The move is known only from the answer, so a pooled lane marks the cut every time.
     A lane that never records a serve has no forks and keeps its usual breakpoints."""
-    if not _last_served(parent) or served_since_compaction(parent):
+    if not _last_served(parent) or (served_since_compaction(parent) and not takes_fork_pin(parent.provider)):
         return rows
     cut = len(fork_prefix_messages(rows[:finished]) or ()) - 1
     return rows if cut < 0 else [*rows[:cut], {**rows[cut], FORK_CUT_KEY: True}, *rows[cut + 1:]]
