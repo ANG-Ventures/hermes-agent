@@ -9,7 +9,8 @@ and a reader takes only False as "no quote").
 A voice/audio message whose one clip the gateway transcribed itself also carries ``transcript`` and
 ``transcript_source`` (the STT provider), set by ``attach_transcript`` from the STT result, never from the
 composed turn text (t_239103a9). A batch that absorbed a second message is ``merged``: it is no
-longer one message. Readers (hermes-home ``scripts/shopper-codex/chat_gate.py``, Amazon chat-buy
+longer one message. A queued message whose text ``/queue edit`` replaced is ``edited``.
+Readers (hermes-home ``scripts/shopper-codex/chat_gate.py``, Amazon chat-buy
 approvals) treat a row without the record, or with ``forwarded``/``edited``/``merged`` set, as no proof.
 Internal (self-injected) events never carry one. A message steered into a running turn keeps its record on
 the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row built from several steers is
@@ -46,7 +47,7 @@ def _quoted(message: Any, forwarded: bool) -> bool | None:
             return True
         text, entities = ((message.text, message.entities) if message.text
                           else (message.caption, message.caption_entities))
-        if any(str(e.type).rsplit(".", 1)[-1].lower().endswith("blockquote") for e in entities):
+        if any(e.type in ("blockquote", "expandable_blockquote") for e in entities):
             return True
     except (AttributeError, TypeError):
         return None
@@ -133,6 +134,14 @@ def mark_merged(target: Any, *others: Any) -> None:
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if isinstance(rec, dict):
         target.metadata = {**meta, KEY: {**rec, "merged": True}}
+
+
+def mark_edited(event: Any) -> None:
+    """``/queue edit`` replaced the text of a queued *event*: its record keeps the original words, ``edited``, so they
+    approve nothing. Rebinds a fresh ``metadata`` dict, as ``mark_merged`` does."""
+    meta = getattr(event, "metadata", None)
+    if isinstance(meta, dict) and isinstance(rec := meta.get(KEY), dict):
+        event.metadata = {**meta, KEY: {**rec, "edited": True}}
 
 
 def _senders(event: Any) -> tuple:
