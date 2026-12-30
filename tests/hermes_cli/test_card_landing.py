@@ -1,4 +1,5 @@
 """Landing records and parity with a legacy release on a copy of the board."""
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -529,15 +530,67 @@ def test_undo_restores_the_old_form_on_every_board(board, capsys):
 
 
 def test_undo_changes_nothing_without_its_backup(board, capsys, monkeypatch):
-    from hermes_cli import backup_sqlite, kanban_records as records
+    from hermes_cli import kanban_records as records
     p, c = pair(board)
     assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
     switch(kb.kanban_home(), "off")
     before = records.landing_left(board)
-    monkeypatch.setattr(backup_sqlite, "_safe_copy_db", lambda *a, **kw: False)
+
+    def full(**kw):
+        raise OSError("no space")
+
+    monkeypatch.setattr(records.tempfile, "mkstemp", full)
     rc, said = undo(capsys, "records", "landing-undo", "--apply")
-    assert rc == 1 and "nothing changed: OSError: no backup" in said
+    assert rc == 1 and "nothing changed: OSError: no space" in said
     assert records.landing_left(board) == before
+
+
+def test_undo_count_does_not_migrate_a_board(board, capsys):
+    """Also a board from before the landing records: no table, nothing to undo."""
+    switch(kb.kanban_home(), "off")
+    board.execute("DROP TABLE task_link_releases")
+    for argv in ((), ("--apply",)):
+        rc, said = undo(capsys, "records", "landing-undo", *argv)
+        assert rc == 0 and "0 released edges, 0 release rows, 0 close kinds" in said
+        assert not board.execute("SELECT 1 FROM sqlite_master WHERE name='task_link_releases'").fetchone()
+
+
+def test_undo_refuses_a_pinned_board_of_another_home(board, capsys, tmp_path, monkeypatch):
+    from hermes_cli import kanban_records as records
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    other = tmp_path / "other"
+    other.mkdir()
+    switch(other, "on")   # not the switch this process reads
+    board.execute("VACUUM INTO ?", (str(other / "kanban.db"),))
+    switch(kb.kanban_home(), "off")
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX")   # a sandbox ignores the pin
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(other / "kanban.db"))
+    rc, said = undo(capsys, "records", "landing-undo", "--apply")
+    assert rc != 0 and "belongs to another home" in said
+    with kb.connect_readonly(other / "kanban.db") as conn:
+        assert records.landing_left(conn)["released edges"] == 1
+
+
+def test_undo_backup_keeps_the_locks_of_this_process(board, capsys):
+    """/kanban runs in the gateway, beside the dispatcher's connection: the backup may not drop that one's lock."""
+    import subprocess
+    import sys
+    from hermes_cli import kanban_records as records
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    path = kb.kanban_db_path()
+    assert board.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    board.execute("BEGIN IMMEDIATE")
+    with pytest.MonkeyPatch.context() as mp:   # stop after the backup: the change itself waits for the lock
+        mp.setattr(records, "undo_landing", lambda conn: {})
+        mp.setattr(kb, "connect_closing", lambda *a, **kw: nullcontext())
+        said = records._undo_board(path, apply=True)
+    assert "; backup " in said
+    other = subprocess.run([sys.executable, "-c", "import sqlite3,sys; sqlite3.connect(sys.argv[1], timeout=0)"
+                            ".execute('BEGIN IMMEDIATE')", str(path)], capture_output=True, text=True)
+    assert "database is locked" in other.stderr
+    board.execute("ROLLBACK")
 
 
 def test_undo_leaves_shadow_edges_alone(board, capsys):
@@ -571,22 +624,23 @@ def test_undo_goes_on_past_a_broken_board(capsys, broken):
 
 
 def test_undo_runs_in_the_same_second_keep_their_own_backup(board, capsys, monkeypatch):
-    """The second run starts while the first still copies: its later copy must not replace the first one."""
-    from hermes_cli import backup_sqlite, kanban_records as records
+    """The second run finishes between the first one's choice of a name and its copy."""
+    from hermes_cli import kanban_records as records
     p, c = pair(board)
     assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
     switch(kb.kanban_home(), "off")
-    copy, targets = backup_sqlite._safe_copy_db, []
+    make, names = records.tempfile.mkstemp, []
     monkeypatch.setattr(records.time, "strftime", lambda *a: "20270101T000000Z")
 
-    def copy_and_overlap(src, dst):
-        targets.append(dst)
-        if len(targets) == 1:   # the other run finishes between this run's choice of a name and its copy
+    def make_and_overlap(**kw):
+        made = make(**kw)
+        names.append(made[1])
+        if len(names) == 1:
             assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
-        return copy(src, dst)
+        return made
 
-    monkeypatch.setattr(backup_sqlite, "_safe_copy_db", copy_and_overlap)
+    monkeypatch.setattr(records.tempfile, "mkstemp", make_and_overlap)
     assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
-    assert len(set(targets)) == 2
-    with kb.connect_readonly(targets[1]) as conn:   # the copy taken before anything changed
+    assert len(set(names)) == 2
+    with kb.connect_readonly(kb.Path(names[1])) as conn:   # the copy taken before anything changed
         assert records.landing_left(conn)["released edges"] == 1

@@ -434,7 +434,9 @@ _LEFT_BY_LANDING = (   # what is counted, and the statement that removes it; the
 
 
 def landing_left(conn: sqlite3.Connection) -> dict[str, int]:
-    """``{what: count}`` of the landing records on the board."""
+    """``{what: count}`` of the landing records on the board; none on one from before these records."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_link_releases'").fetchone():
+        return {what: 0 for what, _, _ in _LEFT_BY_LANDING}
     return {what: conn.execute(count).fetchone()[0] for what, count, _ in _LEFT_BY_LANDING}
 
 
@@ -450,23 +452,27 @@ def undo_landing(conn: sqlite3.Connection) -> dict[str, int]:
 def _undo_board(path, *, apply: bool) -> str:
     """What the undo changed on one board, or would change. Raises with the board as it was."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.backup_sqlite import _safe_copy_db
 
-    with kb.connect_closing(path) as conn:
-        found = landing_left(conn)
     backup = ""
-    if apply and any(found.values()):
-        # A name of its own: a second run in the same second must not copy the changed board over this backup.
-        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        fd, name = tempfile.mkstemp(prefix=f"{path.name}.before-landing-undo-{stamp}-", dir=path.parent)
-        os.close(fd)
-        # No connection of ours is open here: the copy opens the file itself, and closing that drops our locks.
-        if not _safe_copy_db(path, path.with_name(os.path.basename(name))):
-            raise OSError("no backup")
-        backup = f"; backup {name}"
+    # Read-only until the backup is there: opening a board for writing may migrate it.
+    with contextlib.closing(kb.connect_readonly(path)) as conn:
+        found = landing_left(conn)
+        if apply and any(found.values()):
+            # A name of its own: a second run in the same second must not copy the changed board over this backup.
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            fd, backup = tempfile.mkstemp(prefix=f"{path.name}.before-landing-undo-{stamp}-", dir=path.parent)
+            os.close(fd)
+            try:
+                # Through SQLite: a plain open and close of the board file would drop the locks this process holds on it.
+                conn.execute("VACUUM INTO ?", (backup,))
+            except sqlite3.Error:
+                os.unlink(backup)
+                raise
+    if backup:
         with kb.connect_closing(path) as conn:
             found = undo_landing(conn)
-    return f"{'changed' if apply else 'to change'}: " + ", ".join(f"{n} {what}" for what, n in found.items()) + backup
+    return f"{'changed' if apply else 'to change'}: " + ", ".join(f"{n} {what}" for what, n in found.items()) + (
+        f"; backup {backup}" if backup else "")
 
 
 def _cmd_landing_undo(args: argparse.Namespace) -> int:
@@ -478,6 +484,8 @@ def _cmd_landing_undo(args: argparse.Namespace) -> int:
     # The switch covers every board of the home, so the undo does too, unless the caller names one.
     if args.board or kb.raw_db_pin():
         paths = [kb.kanban_db_path()]
+        if not kb._pin_tree_agrees(paths[0].resolve(), kb.kanban_home().resolve()):
+            raise ValueError(f"{paths[0]} belongs to another home, whose records.landing was not read: run it from there")
     else:
         paths = [kb._board_db_path_ignoring_pin(b["slug"]) for b in kb.list_boards(include_archived=False)]
     failed = 0
