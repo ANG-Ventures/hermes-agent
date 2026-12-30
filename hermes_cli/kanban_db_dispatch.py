@@ -3737,9 +3737,18 @@ def _pidless_claims(conn: sqlite3.Connection) -> list:
     """Running cards that hold a claim and no worker pid, each with its run's ``claimed`` payload
     (``kanban_dispatcher_gone``: the claims a dispatcher killed mid-start leaves behind)."""
     return conn.execute(
-        "SELECT t.id, t.card_kind, t.claim_lock, t.current_run_id, e.payload AS claimed FROM tasks t "
+        "SELECT t.id, t.card_kind, t.claim_lock, t.current_run_id, e.payload AS claimed, "
+        "e.created_at AS claimed_at, r.host AS start_host FROM tasks t "
         "JOIN task_events e ON e.task_id = t.id AND e.run_id = t.current_run_id AND e.kind = 'claimed' "
+        "JOIN task_runs r ON r.id = t.current_run_id "
         "WHERE t.status = 'running' AND t.worker_pid IS NULL AND t.claim_lock IS NOT NULL").fetchall()
+
+
+def _recorded_workers(conn: sqlite3.Connection) -> list:
+    """Running cards with the worker pid and start fingerprint the board holds for each."""
+    return conn.execute(
+        "SELECT worker_pid, worker_started_at, claim_lock FROM tasks WHERE status = 'running' "
+        "AND worker_pid IS NOT NULL AND worker_started_at IS NOT NULL").fetchall()
 
 
 def _release_pidless_claim(conn: sqlite3.Connection, task_id: str, claim_lock: str, run_id: int, status: str) -> bool:

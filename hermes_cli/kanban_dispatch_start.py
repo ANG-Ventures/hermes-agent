@@ -410,7 +410,8 @@ class HostStarts:
         """Wait for every start handed out, then ``settle(row, done)`` each on this thread in claim order. A
         start whose failure could not be written is raised after the others are settled, so their refunds are
         not lost with it; its own booking goes back too. Returns the rows a stopped host did not start: their
-        claims are handed back uncharged and their bookings refunded, so the caller may decide them again."""
+        claims are handed back uncharged and their bookings refunded, so the caller may decide them again. A
+        hand-back the board refused is made once more after the other rows; one refused twice is raised."""
         rows, self.waiting = self.waiting, []
         reads, self._reads = self._reads, {}
         lanes, self._lanes = self._lanes, {}
@@ -434,13 +435,22 @@ class HostStarts:
                     launch(conn, self.tick, row, reads[id(row)], done[id(row)])
                 except BaseException as exc:  # health: allow BLE001 -- raised below, after the others are settled
                     errors[id(row)] = exc
+        unwritten: list[Row] = []
         for row in rows:
             if id(row) in errors:
                 self.refund(row, done[id(row)])
             elif id(row) in done:
                 settle(row, done[id(row)])
             else:
+                try:
+                    self._give_back(conn, row)
+                except Exception:  # health: allow BLE001 -- tried once more below, when the rows behind it are settled
+                    unwritten.append(row)
+        for row in unwritten:   # e.g. the board stayed locked: left claimed, the card would wait the claim TTL
+            try:
                 self._give_back(conn, row)
+            except Exception as exc:  # health: allow BLE001 -- raised below, after the others are handed back
+                errors[id(row)] = exc
         if errors:
             raise next(iter(errors.values()))
         return list(back.values())

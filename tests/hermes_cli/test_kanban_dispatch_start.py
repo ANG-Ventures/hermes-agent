@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import sqlite3
 import threading
 from pathlib import Path
 
@@ -255,6 +256,38 @@ def test_a_host_whose_start_fails_starts_no_more_and_its_other_cards_start_elsew
         assert sorted(_status(conn, ids).values()) == ["ready", "running", "running"]
         assert _failures(conn, ids) == [0, 0, 0]
         assert plan.slots == {"a-box": 3, "b-box": 1}
+
+
+def test_a_hand_back_the_board_refuses_once_is_made_again_in_the_tick(kanban_home, monkeypatch):
+    """The host's first start fails; handing the first of the two cards behind it back meets a locked board.
+    Neither card may stay claimed with no worker until the claim TTL: both start on the other host."""
+    from hermes_cli import kanban_priority_door as door
+    monkeypatch.setattr(kwp, "_host_faults", {}, raising=False)
+    all_claimed, real_claim, seen = threading.Event(), kb.claim_task, []
+    real_defer, refused = door.defer, []
+
+    def claim(conn, task_id, *a, **kw):
+        seen.append(task_id)
+        if len(seen) == 3:
+            all_claimed.set()
+        return real_claim(conn, task_id, *a, **kw)
+
+    def defer(conn, task, reason=None):
+        if not refused:
+            refused.append(task.id)
+            raise sqlite3.OperationalError("database is locked")
+        return real_defer(conn, task, reason)
+
+    monkeypatch.setattr(kb, "claim_task", claim)
+    monkeypatch.setattr(door, "defer", defer)
+    Starts(monkeypatch, fail={"a-box"}, before=all_claimed)
+    plan = _plan(_host("a-box", slots=3), _host("b-box", slots=3, priority=1))
+    with kb.connect_closing() as conn:
+        ids = _make(conn, 3)
+        res = _tick(conn, plan)
+        assert len(refused) == 1 and sorted(h for _tid, h in res.placed) == ["b-box", "b-box"]
+        assert sorted(_status(conn, ids).values()) == ["ready", "running", "running"]
+        assert _failures(conn, ids) == [0, 0, 0] and plan.slots == {"a-box": 3, "b-box": 1}
 
 
 def test_a_start_that_fails_on_its_card_does_not_stop_its_host(kanban_home, monkeypatch):
