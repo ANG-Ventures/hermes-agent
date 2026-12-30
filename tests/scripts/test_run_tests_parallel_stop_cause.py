@@ -63,8 +63,12 @@ def _run(tmp_path: Path, first_run: str, *limits: str, retries: str = "1", rc: i
     (_SILENT, ("--file-timeout", "90", "--idle-timeout", "7.9"), "no output for 7.9s", 9.9),
     (_STREAMS, ("--file-timeout", "8.9", "--idle-timeout", "80"), "8.9s file limit", 8.9),
 ])
-def test_a_stopped_file_reports_its_time_and_the_limit_that_stopped_it(tmp_path, first_run, limits, cause, least):
+def test_a_stopped_file_reports_its_time_and_the_limit_that_stopped_it(
+        tmp_path, monkeypatch, first_run, limits, cause, least):
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
     out = _run(tmp_path, first_run, *limits)
+    # The run stays green, so the run page has to name the file (t_c066af23).
+    assert re.findall(r"^::warning title=SLOW test file::\S+ stopped after [\d.]+s \((.*?)\)", out, re.M) == [cause], out
     stops = re.findall(r"stopped after ([\d.]+)s \((.*?)\) in the pool(; retried in isolation|, [\d.]+s alone)", out)
     assert [(why, then.split()[-1]) for _, why, then in stops] == [(cause, "isolation"), (cause, "alone")], out
     assert all(least <= float(secs) < 60 for secs, _, _ in stops), out
@@ -91,21 +95,29 @@ _SLOW_ONCE = "def test_slow():\n    if not again: time.sleep(60)\n"
 _GONE = "if not again:\n    def test_slow(): time.sleep(60)\n"
 _SKIPS = "def test_slow():\n    if again: pytest.skip('no')\n    time.sleep(60)\n"
 _XFAILS = "@pytest.mark.xfail(again, run=False, reason='probe')\n" + _SLOW_ONCE
+_AT_EXIT = "import atexit\nif again: atexit.register(print, 'cleanup: {}')\n"
 _QUICK = "def test_quick(): time.sleep(0.1)\n"
 
 
-@pytest.mark.parametrize("body, split, extra, stopped", [
-    pytest.param(_GONE, False, (), True, id="retry-collects-nothing"),
-    pytest.param(_SKIPS, False, (), True, id="retry-skips-all"),
-    pytest.param(_XFAILS, False, (), True, id="retry-xfails-without-running"),
+@pytest.mark.parametrize("body, mode, extra, stopped", [
+    pytest.param(_GONE, "junit", (), True, id="retry-collects-nothing"),
+    pytest.param(_SKIPS, "junit", (), True, id="retry-skips-all"),
+    pytest.param(_XFAILS, "junit", (), True, id="retry-xfails-without-running"),
     # the other -k chunk passes, which says nothing about the stopped one
-    pytest.param(_SKIPS + _QUICK, True, (), True, id="chunk-retry-skips-all"),
-    pytest.param(_SLOW_ONCE, False, (), False, id="retry-passes"),
-    pytest.param(_SLOW_ONCE + _QUICK, True, (), False, id="chunk-retry-passes"),
-    pytest.param("@pytest.mark.integration\n" + _SLOW_ONCE, False, ("-m", "not integration"), False,
+    pytest.param(_SKIPS + _QUICK, "split", (), True, id="chunk-retry-skips-all"),
+    # a line printed at exit is the last one with counts in it, and it is not pytest's
+    pytest.param(_SKIPS + _AT_EXIT.format("1 passed"), "junit", (), True, id="retry-skips-all-then-logs-a-pass"),
+    pytest.param(_SKIPS + _AT_EXIT.format("1 passed"), "local", (), True, id="the-same-without-junit"),
+    pytest.param(_SLOW_ONCE + _AT_EXIT.format("1 skipped"), "junit", (), False, id="retry-passes-then-logs-a-skip"),
+    pytest.param(_SLOW_ONCE + _AT_EXIT.format("1 skipped"), "local", (), False, id="that-without-junit"),
+    pytest.param(_SLOW_ONCE + _AT_EXIT.format("1 failed"), "junit", (), False, id="retry-passes-then-logs-a-failure"),
+    pytest.param(_SLOW_ONCE + _AT_EXIT.format("1 error"), "local", (), False, id="retry-passes-then-logs-an-error"),
+    pytest.param(_SLOW_ONCE, "junit", (), False, id="retry-passes"),
+    pytest.param(_SLOW_ONCE + _QUICK, "split", (), False, id="chunk-retry-passes"),
+    pytest.param("@pytest.mark.integration\n" + _SLOW_ONCE, "junit", ("-m", "not integration"), False,
                  id="filtered-from-the-start"),
 ])
-def test_only_a_retry_that_ran_the_stopped_unit_clears_its_stop(tmp_path, body, split, extra, stopped):
+def test_only_a_retry_that_ran_the_stopped_unit_clears_its_stop(tmp_path, body, mode, extra, stopped):
     root = _probe_root(tmp_path)
     tests, junit = root / "tests", tmp_path / "junit"
     probe, other, gone = (str(Path("tests", f"test_{n}.py")) for n in ("probe", "other", "gone"))  # as the runner writes them
@@ -121,18 +133,19 @@ def test_only_a_retry_that_ran_the_stopped_unit_clears_its_stop(tmp_path, body, 
     proc = subprocess.run(
         [sys.executable, str(root / "scripts" / "run_tests_parallel.py"), "-j", "2", "--file-timeout", "6",
          "--file-retries", "1", "--result-file", str(junit / "result.json"),
-         *(["--split-over", "500"] if split else ["--junit-dir", str(junit)]),
+         *{"junit": ["--junit-dir", str(junit)], "split": ["--split-over", "500"], "local": []}[mode],
          "tests/test_probe.py", "tests/test_other.py", "--", *extra],
         cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=120, check=False)
     out = proc.stdout
     assert proc.returncode == (1 if stopped else 0), out
-    assert ("runs as 2 parallel chunks" in out) == split, out
+    assert ("runs as 2 parallel chunks" in out) == (mode == "split"), out
+    assert re.search(r"=== Summary: 2 files, \d tests passed, 0 failed[,; ]", out) and ", 1 error" not in out, out
     assert ("1 timed-out file" in out and "TIMED OUT after 6" in out) == stopped, out
     result = json.loads((junit / "result.json").read_text(encoding="utf-8"))
     files = {f["path"]: (f["rc"], f["timed_out"]) for f in result["files"]}
     assert files == {probe: (124 if stopped else 0, stopped), other: (0, False)}, out
     # quarantining the test cannot excuse a stop
-    quarantined = {"entries": [{"node_id": "tests/test_probe.py::test_slow", "owner": "o", "card": "t_00000000",
+    quarantined = {"entries": [{"node_id": f"{probe}::test_slow", "owner": "o", "card": "t_00000000",
                                 "until": "2026-12-30"}]}
     assert slice_verdict(result, junit, quarantined, dt.date(2026, 12, 30))[0] is not stopped
     durations = json.loads(cache.read_text(encoding="utf-8"))
@@ -143,7 +156,7 @@ def test_only_a_retry_that_ran_the_stopped_unit_clears_its_stop(tmp_path, body, 
     assert extra or float(re.search(r"Max: ([\d.]+)s", out)[1]) >= 6, out
 
 
-_STOP, _FAIL, _PASS = (124, {"timed_out": 1, "pytest_args": []}), (1, {"failed": 1}), (0, {"passed": 1})
+_STOP, _FAIL, _PASS = (124, {"timed_out": 1, "pytest_args": []}), (1, {"failed": 1}), (0, {"passed": 1, "passed_ids": ["t"]})
 _EMPTY, _SKIPPED, _XFAILED = (0, {"noop_exit5": 1}), (0, {"skipped": 1}), (0, {"xfailed": 1})
 
 
@@ -167,7 +180,10 @@ _EMPTY, _SKIPPED, _XFAILED = (0, {"noop_exit5": 1}), (0, {"skipped": 1}), (0, {"
     ([_STOP, _PASS], [_SKIPPED], 124, True),
     ([_STOP, _STOP], [_PASS, _EMPTY], 124, True),
     ([_STOP], [_XFAILED], 124, True),
-    ([_STOP, _PASS], [(0, {"xpassed": 1})], 0, False),
+    ([_STOP, _PASS], [(0, {"xpassed": 1, "passed_ids": ["t"]})], 0, False),
+    # pytest had recorded a failure before the stop, and that test did not pass alone
+    ([(124, {**_STOP[1], "failed_ids": ["t"]})], [_PASS], 0, False),
+    ([(124, {**_STOP[1], "failed_ids": ["other"]})], [_PASS], 124, True),
     ([_EMPTY, _STOP], [_PASS], 0, False),  # a chunk filtered to nothing from the start is no failure
 ])
 def test_only_a_passed_retry_clears_its_own_stop(tmp_path, monkeypatch, pool, alone, rc, timed_out):
@@ -185,7 +201,7 @@ def test_only_a_passed_retry_clears_its_own_stop(tmp_path, monkeypatch, pool, al
 
     retries = iter(alone or [])
 
-    def run_alone(file, *_a):
+    def run_alone(file, _args, *_a):
         code, summary = next(retries)
         return file, code, "", dict(summary), 1.0
 

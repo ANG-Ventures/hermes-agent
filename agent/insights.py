@@ -289,7 +289,7 @@ class InsightsEngine:
                 totals[key] += counts[key]
             totals["estimated_cost_usd"] += r["estimated_cost_usd"] or 0.0
             totals["actual_cost_usd"] += r["actual_cost_usd"] or 0.0
-            _accumulate(r["model"], r["billing_provider"], r.get("billing_base_url"), r["session_id"], counts,
+            _accumulate(r["model"], r.get("billing_name") or r["billing_provider"], r.get("billing_base_url"), r["session_id"], counts,
                         stored_cost=r["estimated_cost_usd"] if r.get("cost_status") or r.get("cost_source") else None,
                         actual_cost=r["actual_cost_usd"], cost_status=r.get("cost_status"))
         # Reconcile against the aggregate row: covers legacy sessions,

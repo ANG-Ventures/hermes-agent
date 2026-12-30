@@ -50,6 +50,7 @@ async def test_multi_member_direct_room_is_a_shared_session(member_count, shared
         ROOM, "@admin:example.org", "$e1", "/yolo", {"msgtype": "m.text", "body": "/yolo"}, {})
     source = ctx[5]
     assert source.chat_type == "dm" and source.shared_session is shared
+    assert source.shared_unproven is (member_count is None)   # shared to be safe: not a fact to store
 
     runner = object.__new__(gateway_run.GatewayRunner)
     runner.session_store, runner.config = None, None

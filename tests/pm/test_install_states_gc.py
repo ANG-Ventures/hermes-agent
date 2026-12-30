@@ -3,6 +3,7 @@ whose checkout this process merely cannot see, is kept (``pm/install_states.py``
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -131,7 +132,7 @@ def test_retention_days_from_config_yaml_decides_reclaim(tmp_path, days, reclaim
 def _age(state, days):
     then = time.time() - days * 86400
     for path in sorted(state.rglob("*"), reverse=True) + [state]:
-        os.utime(path, (then, then), follow_symlinks=False)
+        os.utime(path, (then, then))
 
 
 @pytest.mark.parametrize(("root_days", "profile_days", "reclaimed"), [(0, 14, False), (14, 0, True)])
@@ -206,3 +207,171 @@ def test_a_config_without_the_retention_key_never_reclaims(tmp_path, monkeypatch
     state = _state(installs, "aaaa", tmp_path / "review" / "gone")
     _age(state, 365)
     assert collect_orphan_install_states(installs) == [] and state.is_dir()
+
+
+@pytest.fixture
+def gc_home(tmp_path, monkeypatch):
+    """A home whose store holds a tool shared by a gone and a living install, one only the gone
+    install pinned, and three installs of checkouts outside the home."""
+    from pm import install, paths
+    from pm.lock import Lockfile
+
+    home = tmp_path / "home"
+    store = home / "tools"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(pm.environments, "installs_root", lambda: home / "installs")
+    monkeypatch.setattr(paths, "store_root", lambda: store)
+    monkeypatch.setattr(paths, "writable_store_root", lambda: store)
+    monkeypatch.setattr(install, "_lockfile", lambda: Lockfile(tmp_path / "lock.json"))
+    monkeypatch.setattr("pm.cli._lockfile", lambda: Lockfile(tmp_path / "lock.json"))
+    present = tmp_path / "scratch" / "present"
+    present.mkdir(parents=True)
+    states = {key: _state(home / "installs", key, root) for key, root in (
+        ("gone", tmp_path / "scratch" / "gone"), ("present", present), ("young", tmp_path / "scratch" / "young"))}
+    for key in ("gone", "present"):
+        _age(states[key], 2)
+    (states["gone"] / "environments" / "gen" / "venv" / "big").write_bytes(b"x" * 3 * 1024 * 1024)
+    # An abandoned lease file (its process was killed): neither a hold nor a use.
+    lease_dir = states["gone"] / "leases" / "environments" / "gen"
+    lease_dir.mkdir(parents=True)
+    (lease_dir / "abandoned").touch()
+    _age(states["gone"], 2)
+
+    def row(entry, *owners):
+        (store / entry).mkdir(parents=True)
+        return {"entry": entry, "version": "1", "env": {}, "owners": list(owners)}
+
+    (store / "facts.json").parent.mkdir(parents=True, exist_ok=True)
+    (store / "facts.json").write_text(json.dumps({"schema": 1, "packages": {
+        "shared": {**row("shared-2", "gone", "present"), "previous": [row("shared-1", "young", "gone")]},
+        "solo": row("solo-1", "gone"),
+    }}), encoding="utf-8")
+    return states, store
+
+
+def _tree(root):
+    return {str(p.relative_to(root)): p.lstat().st_mtime_ns if p.is_file() else None for p in root.rglob("*")
+            if "lock" not in p.name}
+
+
+def test_pm_gc_collects_an_install_whose_outside_checkout_is_gone(gc_home):
+    from pm.cli import main
+
+    states, store = gc_home
+    # The automatic sweeps still cannot prove it deleted.
+    assert collect_orphan_install_states(states["gone"].parent) == []
+
+    assert _gc(main) == 0
+    assert not states["gone"].exists()
+    assert states["present"].is_dir() and states["young"].is_dir()
+    packages = json.loads((store / "facts.json").read_text(encoding="utf-8"))["packages"]
+    assert packages["shared"]["owners"] == ["present"]
+    assert packages["shared"]["previous"][0]["owners"] == ["young"]
+    assert "solo" not in packages
+    assert (store / "shared-2").is_dir() and (store / "shared-1").is_dir() and not (store / "solo-1").exists()
+
+
+def test_pm_gc_dry_run_lists_the_real_run_and_changes_nothing(gc_home, capsys):
+    from pm.cli import main
+
+    states, store = gc_home
+    trees = (states["gone"].parent, store)  # loading the config scaffolds the rest of a fresh home
+    before = [_tree(tree) for tree in trees]
+    assert _gc(main, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert [_tree(tree) for tree in trees] == before
+    assert f"would remove {states['gone']} (3.0 MiB): checkout " in out
+    assert f"would remove {store / 'solo-1'} (0.0 MiB)" in out
+    assert "would remove 2 item(s), 3.0 MiB" in out
+    # The dry run must not count as a use that makes the real run keep the state.
+    assert _gc(main) == 0
+    assert not states["gone"].exists() and not (store / "solo-1").exists()
+
+
+@pytest.mark.parametrize("lock", [".install.lock", "locks/install.lock"])
+def test_pm_gc_dry_run_leaves_out_a_locked_install_and_its_tools(gc_home, capsys, lock):
+    from pm.cli import main
+
+    states, store = gc_home
+    path = states["gone"] / lock
+    path.parent.mkdir(exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    assert lock_fd(fd, wait=False)
+    try:
+        assert _gc(main, "--dry-run") == 0
+        assert "would remove 0 item(s)" in capsys.readouterr().out
+        assert _gc(main) == 0
+        assert states["gone"].is_dir() and (store / "solo-1").is_dir()
+    finally:
+        os.close(fd)
+
+
+def test_pm_gc_keeps_an_owner_another_install_root_still_holds(gc_home, tmp_path, monkeypatch, capsys):
+    """The store is shared by two homes and the same checkout key has state in both."""
+    from pm.cli import main
+
+    states, store = gc_home
+    other = tmp_path / "other" / "installs"
+    monkeypatch.setattr(pm.environments, "installs_root", lambda: other)
+    mine = _state(other, "gone", tmp_path / "scratch" / "gone")
+    _age(mine, 2)
+    before = (store / "facts.json").read_bytes()
+
+    assert _gc(main, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert f"would remove {mine} " in out and "would remove 1 item(s)" in out
+    assert _gc(main) == 0
+    assert not mine.exists() and states["gone"].is_dir()
+    assert (store / "facts.json").read_bytes() == before and (store / "solo-1").is_dir()
+
+
+@pytest.mark.parametrize("stale", [[], ["already-pruned"]])
+def test_pm_gc_claims_a_pinned_row_whose_last_living_owner_is_gone(gc_home, monkeypatch, tmp_path, stale):
+    """``stale``: an owner whose state an automatic sweep removed without touching facts.json."""
+    from pm.cli import main
+    from pm.lock import Lockfile, install_owner
+
+    states, store = gc_home
+    facts = json.loads((store / "facts.json").read_text(encoding="utf-8"))
+    facts["packages"]["solo"]["owners"] = [*stale, "gone"]
+    (store / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
+    lock = Lockfile(tmp_path / "pins.json")
+    lock.set_pin("solo", "1", {})
+    monkeypatch.setattr("pm.cli._lockfile", lambda: lock)
+    assert _gc(main) == 0
+    assert not states["gone"].exists() and (store / "solo-1").is_dir()
+    packages = json.loads((store / "facts.json").read_text(encoding="utf-8"))["packages"]
+    assert packages["solo"]["owners"] == [*stale, install_owner()]
+    # The claim is backed by state, so the gc of a checkout with another pin honours it.
+    monkeypatch.setattr("pm.cli._lockfile", lambda: Lockfile(tmp_path / "lock.json"))
+    assert _gc(main) == 0
+    assert (store / "solo-1").is_dir()
+
+
+@pytest.mark.platforms("windows")  # only there is the store root spelled extended-length
+def test_pm_gc_dry_run_lists_the_tools_of_a_gone_install_on_windows(gc_home, capsys):
+    from pm.cli import main
+
+    _states, store = gc_home
+    assert _gc(main, "--dry-run") == 0
+    assert f"would remove {store / 'solo-1'} (" in capsys.readouterr().out
+
+
+@pytest.mark.platforms("posix")  # Windows drops a trailing space from a directory name
+def test_pm_gc_keeps_a_present_checkout_whose_name_ends_in_a_space(gc_home, tmp_path):
+    from pm.cli import main
+
+    states, _store = gc_home
+    root = tmp_path / "scratch" / "review "
+    root.mkdir()
+    state = _state(states["gone"].parent, "spaced", root)
+    _age(state, 2)
+    assert _gc(main) == 0
+    assert state.is_dir() and not states["gone"].exists()
+
+
+def _gc(main, *flags):
+    """The real parser, in this process instead of the isolated PM runtime."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("pm.runtime.is_runtime", lambda: True)
+        return main(["gc", *flags])

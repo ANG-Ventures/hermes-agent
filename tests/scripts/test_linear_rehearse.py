@@ -142,7 +142,7 @@ def test_report_of_a_clean_board_and_one_with_refused_texts(home):
         both = card("t" * 512, body=f"{MARK} key {FAKE_SECRET}")       # title over the cap AND a pattern match
         child = card("child")
         key = kb.add_comment(conn, good, "lane-a", f"{MARK} token {FAKE_SECRET}")
-        long = kb.add_comment(conn, good, "lane-a", MARK + "x" * 20_000)   # over the comment cap
+        long = kb.add_comment(conn, good, "lane-a", MARK + "x" * 62_616)   # over the comment cap
         kb.add_comment(conn, good, "lane-a", f"{MARK} fine")
         kb.link_tasks(conn, closed, good, kind="derived-from")         # history: withheld
         kb.link_tasks(conn, big, child)                                # a refused card gates one that goes
@@ -182,7 +182,7 @@ def test_report_of_a_clean_board_and_one_with_refused_texts(home):
 def test_one_refused_comment_stops_the_checkpoint_of_the_whole_board(home, rewritten):
     parent, child = _clean_board("side-board", comments=2)
     with contextlib.closing(kb.connect(board="side-board")) as conn:
-        kb.add_comment(conn, child, "lane-a", MARK + "x" * 20_000)     # over the comment cap
+        kb.add_comment(conn, child, "lane-a", MARK + "x" * 62_616)     # over the comment cap
         if not rewritten:
             kb.edit_task(conn, parent, body=f"{MARK} with nothing Linear rewrites")
     done, report = _rehearse(home, "--board", "side-board")

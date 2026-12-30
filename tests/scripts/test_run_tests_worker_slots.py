@@ -66,7 +66,7 @@ def test_concurrent_runners_never_exceed_the_pool_together(tmp_path):
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(3) as ex:
             rcs = list(ex.map(lambda _: mod._run_one_file(Path({str(probe)!r}), ["-p", "no:cacheprovider"],
-                                                         Path({str(tmp_path)!r}), 120)[1], range(3)))
+                                                         Path({str(REPO_ROOT)!r}), 120)[1], range(3)))
         print(rcs)
     """
     runs = [_runner(pool, 2, body) for _ in range(2)]
@@ -83,7 +83,7 @@ def test_concurrent_runners_never_exceed_the_pool_together(tmp_path):
 
     # A pool that stops working mid-run (directory gone, read-only) costs the pool, not the file.
     gone = _runner(tmp_path / "removed" / "pool", 2, f"""
-        rc = mod._run_one_file(Path({str(probe)!r}), ["-p", "no:cacheprovider"], Path({str(tmp_path)!r}), 120)[1]
+        rc = mod._run_one_file(Path({str(probe)!r}), ["-p", "no:cacheprovider"], Path({str(REPO_ROOT)!r}), 120)[1]
         print("rc", rc, "slots", slots.POOL)
     """)
     output = gone.communicate(timeout=120)[0]

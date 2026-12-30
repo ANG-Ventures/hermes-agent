@@ -387,6 +387,22 @@ def _parent_history(parent: Any) -> Any:
     return getattr(parent, "conversation_history", None) if history is None else history
 
 
+def fork_seat_unrecorded(parent: Any) -> bool:
+    """*parent* is on a lane whose fork names the parent's seat, and holds none that lane accepts: it was built
+    since its last answer there (a gateway boot, an evicted agent) or no response named one. An OpenAI-seat or
+    direct lane reports no seat; its account is the session id / key. A lane with no forks needs none either."""
+    from agent.fork_ext.relay_headers import (
+        OPENAI_SEAT_PROVIDERS, _on_affinity_relay, _on_lane_relay, _provider_of, direct_api_lane, fork_lane_seat_ok,
+        fork_seat_lane,
+    )
+
+    provider = _provider_of(parent)
+    if provider in OPENAI_SEAT_PROVIDERS or direct_api_lane(parent):
+        return False
+    names_a_seat = bool(fork_seat_lane(provider)) or _on_affinity_relay(parent) or _on_lane_relay(parent)
+    return names_a_seat and not fork_lane_seat_ok(provider, getattr(parent, "last_served_by", None))
+
+
 def fork_eligible(
     parent: Any, rt: Dict[str, Any], delegation_cfg: Any, *, now: Optional[float] = None,
 ) -> Tuple[bool, str]:
@@ -397,7 +413,7 @@ def fork_eligible(
 
     from agent.fork_ext.relay_headers import (
         OPENAI_SEAT_AFFINITY_TTL_S, OPENAI_SEAT_PROVIDERS, _active_origin, _on_affinity_relay, _on_lane_relay,
-        credit_pin_url, direct_api_lane, direct_lane_cache_class, direct_warm_bound_s, fork_lane_seat_ok, fork_seat_lane,
+        credit_pin_url, direct_api_lane, direct_lane_cache_class, direct_warm_bound_s, fork_seat_lane,
     )
 
     # D-17: a fork (any delegated child) may not fork again; it holds the parent's full schema.
@@ -443,10 +459,9 @@ def fork_eligible(
         return False, "same_model"
     if not _cut_route_servable(parent, provider, now):
         return False, "cut_route_unservable"
-    seat = getattr(parent, "last_served_by", None)
-    if not (openai_seat or direct) and (not fork_lane_seat_ok(provider, seat) or (
-            fork_seat_lane(provider) == "elr" and not credit_pin_url(getattr(parent, "base_url", None), seat))):
-        return False, "seat_known"   # an OpenAI-seat or direct lane reports no seat; its account is the session id / key
+    if fork_seat_unrecorded(parent) or (fork_seat_lane(provider) == "elr" and not credit_pin_url(
+            getattr(parent, "base_url", None), getattr(parent, "last_served_by", None))):
+        return False, "seat_known"
     served_at = getattr(parent, "last_served_at", None)
     if openai_seat or direct:   # warm only if the parent's last served call was on THIS provider (F91 low)
         on = getattr(parent, "last_served_on", None)   # direct: (provider, at, model); the model must be the current one

@@ -1232,7 +1232,7 @@ class MessageRepository(Protocol):
         ...
 
     def clear_transcript(self, session_id: SessionId) -> None:
-        """Delete every stored row of the session, whatever its visibility, and set its message and tool-call counters to zero in one transaction. No write guard applies, so a session ended by compression is cleared too; a missing session is a no-op."""
+        """Delete every stored row of the session, whatever its visibility, and set its message and tool-call counters to zero in one transaction. No write guard applies, so a session ended by compression is cleared too; a missing session is a no-op. The words then leave the store's search index as after a delete (``SessionMaintenance.scrub_index``)."""
         ...
 
     def rewind_user_turn(self, session_id: SessionId, user_ordinal: int, *, warm_history: Optional[Sequence[Mapping[str, Any]]] = None, require_retryable: bool = False, require_composite: bool = False, adopt_row_ids: bool = False) -> UserTurnRewind:

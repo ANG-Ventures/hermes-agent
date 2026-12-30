@@ -2,7 +2,7 @@
 
 P1 ``send: deferred`` on ``kanban.linear.boards.<slug>``: a verb captures its revision as pending and returns (receipt
 ``linear: pending (deferred)``, exit code unchanged); ``linear-sync`` and the claim door send. An inline board is
-unchanged. P2 an idle ``linear-sync`` costs at most two requests. P3 real_text caps: comment 20,000, body 50,000.
+unchanged. P2 an idle ``linear-sync`` costs at most two requests. P3 real_text caps: comment 62,616, body 50,000.
 P4 (Prism ac257cafdb0d) a comment whose create landed and whose metadata write did not is confirmed by the next flush
 with one comment in Linear.
 
@@ -300,8 +300,8 @@ def test_p3_a_synthetic_board_keeps_its_caps(board):
 
 @pytest.mark.parametrize("field,cap", [("comment", lt.REAL_TEXT_MAX_COMMENT), ("body", lt.REAL_TEXT_MAX_BODY),
                                        ("title", lt.REAL_TEXT_MAX_TITLE)])
-def test_p3_the_real_text_caps_are_20000_50000_and_512(field, cap):
-    assert (lt.REAL_TEXT_MAX_COMMENT, lt.REAL_TEXT_MAX_BODY, lt.REAL_TEXT_MAX_TITLE) == (20_000, 50_000, 512)
+def test_p3_the_real_text_caps_are_62616_50000_and_512(field, cap):
+    assert (lt.REAL_TEXT_MAX_COMMENT, lt.REAL_TEXT_MAX_BODY, lt.REAL_TEXT_MAX_TITLE) == (62_616, 50_000, 512)
     assert lt._project(field, _prose(cap), real_text=True) == _prose(cap)
     with pytest.raises(lt.TransportRefused, match=f"field_unapproved:{field}"):
         lt._project(field, _prose(cap + 1), real_text=True)

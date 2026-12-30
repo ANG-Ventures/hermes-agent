@@ -45,6 +45,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "hindsight_bank": _STR,  # absent = the user_id
     "hindsight_key_refresh": _BOOL + _STR,  # on a 401, read hindsight_api_key here again and retry once; absent = off
     "hindsight_atomic_delete": _BOOL,  # keyed single-memory tools; absent = off
+    "hindsight_update": _BOOL,  # memory_update, with hindsight_atomic_delete; absent = off
     "hindsight_direct_delete_cap": _BOOL,  # no force override without preview; absent = off
     "hindsight_curate": _BOOL,  # forget/delete of one fact of a captured turn; absent = off
     # identity
@@ -58,6 +59,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "prefetch_join_timeout_s": _NUM,
     "prefetch_on_current_turn": _BOOL + _STR,  # default false: absent = previous-message lookup
     "prefetch_wait_s": _NUM,
+    "prefetch_grace_ms": _NUM,  # default 0 = off: a turn that would get no memory waits this much longer
     "prefetch_query_chars": _NUM,  # default 0: the whole message (up to 4,000 characters) is sent
     "temporal_search": _BOOL + _STR,
     "temporal_tz": _STR,
@@ -209,7 +211,7 @@ def route_problem(key: str, value: Any) -> str:
     """Check explicit values before the loader drops empty settings."""
     if key == "backend" and (not isinstance(value, str) or value.strip().lower() not in BACKEND_VALUES):
         return "backend is not mem0 or hindsight"
-    if key in ("hindsight_atomic_delete", "hindsight_curate", "hindsight_direct_delete_cap") and type(value) is not bool:
+    if key in ("hindsight_atomic_delete", "hindsight_curate", "hindsight_update", "hindsight_direct_delete_cap") and type(value) is not bool:
         return f"{key} is not true or false"
     return ""
 

@@ -79,16 +79,16 @@
       "scope": "inventory",
       "kind": "ssh",
       "count": 1,
-      "reason": "t_915772da: lists one card's folder on the pool host that ran the card, 8 s cap; the folder is only there",
-      "class": "fixed-host"
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
     },
     {
       "path": "hermes_cli/kanban_db_dispatch.py",
       "scope": "_browser_release_lease",
       "kind": "ssh",
       "count": 1,
-      "reason": "t_915772da: releases a browser lease by its token on the host that granted it, 60 s cap",
-      "class": "fixed-host"
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
     },
     {
       "path": "hermes_cli/kanban_coordinator.py",
@@ -103,24 +103,24 @@
       "scope": "_ask_stop",
       "kind": "ssh",
       "count": 1,
-      "reason": "t_915772da: tells the pool host that runs a worker loop to stop it after its stub died; it ends work already booked there",
-      "class": "fixed-host"
+      "reason": "tells a pool host to stop the loop of a run whose stub died (t_49ce70da); it places no work, it ends work the dispatcher booked there",
+      "expires": "2027-05-31"
     },
     {
       "path": "hermes_cli/kanban_loop_stub.py",
       "scope": "main.connect",
       "kind": "ssh",
       "count": 1,
-      "reason": "t_915772da: connects a worker loop to the host the dispatcher already booked for the run, and again when the connection drops",
-      "class": "fixed-host"
+      "reason": "the connection of a `loop: host` worker (t_bae4dadb), made again when it drops (t_49ce70da), places no new work: the dispatcher booked this card on this host before it started the stub, and holds that reservation until the run ends. Same registration as the per-tool-call worker ssh (terminal_backends/ssh.py)",
+      "expires": "2027-05-31"
     },
     {
       "path": "hermes_cli/kanban_survivor.py",
       "scope": "remove_workspace_dir",
       "kind": "ssh",
       "count": 1,
-      "reason": "t_915772da: removes a finished card's workspace on the host that holds it, 60 s cap",
-      "class": "fixed-host"
+      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
+      "expires": "2027-05-31"
     },
     {
       "path": "hermes_cli/setup_terminal.py",
@@ -223,16 +223,16 @@
       "scope": "prepare_remote_workspace",
       "kind": "ssh",
       "count": 1,
-      "reason": "t_915772da: makes a card's workspace folder on the host the dispatcher already chose for the run",
-      "class": "fixed-host"
+      "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
+      "expires": "2027-05-31"
     },
     {
       "path": "hermes_cli/kanban_worker_hosts.py",
       "scope": "remote_workspace_has_content",
       "kind": "ssh",
       "count": 1,
-      "reason": "t_915772da: asks the host that holds a card's workspace whether the folder has anything in it",
-      "class": "fixed-host"
+      "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
+      "expires": "2027-05-31"
     },
     {
       "path": "hermes_cli/kanban_worker_pool.py",
@@ -247,8 +247,8 @@
       "scope": "clone_on_host",
       "kind": "ssh",
       "count": 1,
-      "reason": "t_915772da: clones a card's repo into its workspace on the host the dispatcher already chose for the run",
-      "class": "fixed-host"
+      "reason": "grandfathered at the hermes-home #6501 re-pin (t_6b4d3881): pre-existing site the pinned lint could not see (injected runner= callable); Card B cutover inventory: route it through alloc_client.admit / placement.admit, then delete",
+      "expires": "2027-05-31"
     },
     {
       "path": "hermes_cli/doctor_tools.py",

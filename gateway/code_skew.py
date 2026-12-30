@@ -77,6 +77,79 @@ def detect_code_skew() -> tuple[str, str] | None:
     return skew
 
 
+# Default for ``model.stale_code_switch_guard``. The guard trades a rare
+# annoyance (a refused /model in the window between a deploy and a restart) for
+# a mid-conversation ImportError crash, so it ships ON; operators who deploy
+# often and accept the crash risk can turn it off in config.yaml.
+_STALE_CODE_SWITCH_GUARD_DEFAULT = True
+
+
+def _stale_code_switch_guard_enabled() -> bool:
+    """Runtime-read toggle for the model-switch stale-code guard.
+
+    Lives here because every guarded process already holds this module: importing a reader from
+    elsewhere once the tree has moved is the stale import the guard exists to prevent.
+
+    Reads ``model.stale_code_switch_guard`` from ``config.yaml`` on every call
+    (no restart needed to flip it). A missing key, a malformed section, or any
+    read failure uses the safe default (guard ON) — a config problem must never
+    silently disarm a crash guard.
+    """
+    try:
+        from hermes_cli.config import read_raw_config
+
+        raw = read_raw_config() or {}
+        model_cfg = raw.get("model", {}) if isinstance(raw, dict) else {}
+        if not isinstance(model_cfg, dict):
+            logger.warning(
+                "Malformed model config section while reading "
+                "stale_code_switch_guard; defaulting to enabled"
+            )
+            return _STALE_CODE_SWITCH_GUARD_DEFAULT
+        value = model_cfg.get(
+            "stale_code_switch_guard", _STALE_CODE_SWITCH_GUARD_DEFAULT
+        )
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in {"true", "1", "yes", "on"}:
+                return True
+            if normalized in {"false", "0", "no", "off"}:
+                return False
+        logger.warning(
+            "Malformed model.stale_code_switch_guard (%r); defaulting to enabled",
+            value,
+        )
+        return _STALE_CODE_SWITCH_GUARD_DEFAULT
+    # health: allow BLE001 -- any unreadable config, a backend outage (SystemExit) included, keeps the guard on
+    except (Exception, SystemExit) as exc:
+        logger.warning(
+            "Could not read model.stale_code_switch_guard; defaulting to "
+            "enabled (error=%s)",
+            type(exc).__name__,
+        )
+        return _STALE_CODE_SWITCH_GUARD_DEFAULT
+
+
+def refusable_code_skew() -> tuple[str, str] | None:
+    """The skew a model switch or picker must refuse on, else ``None``.
+
+    Shared by chat ``/model``, the dashboard's ``/api/model/*`` and the TUI/desktop ``model.*`` RPCs, so one
+    switch governs all three. ``model.stale_code_switch_guard: false`` disarms the refusal, but detection still
+    runs so a suppressed skew leaves a WARNING breadcrumb (a later stale-import crash otherwise looks causeless).
+    """
+    skew = detect_code_skew()
+    if skew is None or _stale_code_switch_guard_enabled():
+        return skew
+    logger.warning(
+        "Model-switch stale-code guard DISABLED by config (model.stale_code_switch_guard=false): "
+        "allowing a model request with code skew boot=%s disk=%s — a stale-module ImportError is possible",
+        *skew,
+    )
+    return None
+
+
 def _log_skew_once(boot: str, disk: str) -> None:
     """One grep-able line per process: was the in-memory snapshot preloaded?"""
     global _skew_logged

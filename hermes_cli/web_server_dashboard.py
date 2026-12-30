@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from contextlib import contextmanager, nullcontext
+from contextvars import copy_context
 import hermes_yaml as yaml
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketException
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
@@ -853,7 +854,8 @@ def _schedule_check_fn_probe(fn) -> Optional[threading.Thread]:
     The hub read path only consumes cached availability; the only other warmer is the
     tool-schema build, which a dashboard-only session never runs — so a cold cache would
     report ``auth_required=False`` forever. Daemon-thread probe, deduplicated per function;
-    the short hub TTL surfaces the verdict on the next fetch. Returns ``None`` when a probe
+    the short hub TTL surfaces the verdict on the next fetch. It runs in the request's context: a
+    verdict asked under other secrets is not this profile's. Returns ``None`` when a probe
     for *fn* is already in flight.
     """
     with _plugins_hub_probe_lock:
@@ -872,7 +874,7 @@ def _schedule_check_fn_probe(fn) -> Optional[threading.Thread]:
             with _plugins_hub_probe_lock:
                 _plugins_hub_probe_inflight.discard(fn)
 
-    thread = threading.Thread(target=_probe, name="plugins-hub-checkfn-probe", daemon=True)
+    thread = threading.Thread(target=copy_context().run, args=(_probe,), name="plugins-hub-checkfn-probe", daemon=True)
     thread.start()
     return thread
 

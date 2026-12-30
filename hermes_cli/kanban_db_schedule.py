@@ -261,7 +261,11 @@ def schedule_task(
                     expected_run_id is not None and row['current_run_id'] != int(expected_run_id)):
                 return False
             if event is None:
-                event = next((w.target for w in waits.park(conn, task_id) if w.kind == 'event'), body_event(row['body']))
+                parked = next((w for w in waits.park(conn, task_id) if w.kind == 'event'), None)
+                event = parked.target if parked else body_event(row['body'])
+                if event is not None and (parked is None or parked.source != 'declared') and (
+                        ('event', event) not in declared.get('waits', ())):
+                    payload['text_waits'] = [['event', event]]
             if event is not None:
                 waits.open_wait(conn, task_id, scope='park', kind='event', target=event,
                                 reason=reason, resume_status=parked_from)

@@ -43,6 +43,10 @@ and an entry named like a subscription lane (`claude-bridge`, `cpa`) on a host t
 is neither its vendor's nor this machine. A child delegated to such an entry is
 recorded as `custom` too.
 
+In `state.db` the same name is `session_model_usage.billing_name`, which the
+dashboard's Models page and `hermes insights` read; the route columns of that
+table and of `sessions` stay `custom`, because a resume reads them.
+
 ## Which route a turn row names
 
 `provider`, `model` and `model_slot` of a turn are those its last accepted call

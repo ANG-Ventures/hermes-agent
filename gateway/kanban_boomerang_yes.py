@@ -112,10 +112,17 @@ stamp_fn = _default_stamp
 
 def approve_refusal(entry: dict, verdict: dict) -> tuple:
     """``(None, pr, head)`` when the stamp may be posted, else ``(why, pr, head)``."""
+    from gateway.kanban_wake_queue import merge_hold
+    from hermes_cli.kanban_db_notify import read_wake_card
+
     head = str(verdict.get("head") or "").strip().lower()
     pr = str(entry.get("pr") or "")
     if _stop(APPROVE_STOP_FILE):
         return f"approve disabled (state/{APPROVE_STOP_FILE} present or unreadable)", pr, head
+    # The claim can be older than the hold: a restart starts it again without classifying the wake again (t_4759f1ab).
+    tid, event_id = str(entry["task_id"]), int(entry["event_id"])
+    if merge_hold(tid, lambda: read_wake_card(tid, event_id, board=entry.get("board")).comments):
+        return "the card has an operator merge-hold comment, or its comments cannot be read", pr, head
     if not SHA40.match(head):
         return "the verdict carries no 40-hex head", pr, head
     m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", pr)

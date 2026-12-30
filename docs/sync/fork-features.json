@@ -7104,7 +7104,7 @@
     ]
   },
   {
-    "feature": "Kanban review policy: milestone-only review, round cap, settings read from the board home",
+    "feature": "Kanban review policy: reviews skipped by policy (milestone_only, none), round cap, settings read from the board home",
     "tests": [
       "tests/hermes_cli/test_kanban_review_load_gates.py",
       "tests/hermes_cli/test_kanban_review_policy_home.py",
