@@ -5,27 +5,28 @@ import asyncio
 import pytest
 
 from gateway import kanban_boomerang_wake as ah
-from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
-    _card, _claimed_entry, _config, _kill, _worker_close, env)
+from tests.gateway import test_kanban_boomerang_wake_dispatch as boom
+
+env = boom.env   # the fixture
 
 
 @pytest.mark.parametrize("stop_file", [False, True])
 @pytest.mark.parametrize("failed_part", ["turn", "line"])
-def test_lost_resurface_failed_send_is_queued_and_delivered_once_by_reconcile(env, failed_part, stop_file):  # noqa: F811
+def test_lost_resurface_failed_send_is_queued_and_delivered_once_by_reconcile(env, failed_part, stop_file):
     """t_525de3f0 item 1 + 3: a lost re-surface whose first send fails stays in the pending-handback
     queue; the next reconcile delivers it exactly once, also with the kill switch on (every wake
     surfaces, no new child)."""
-    tid = _card(env)
-    _worker_close(tid)
-    entry = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING)
     ah.BoomerangWakeState().bump_restart_retry(tid)
-    _kill(env, entry)
+    boom._kill(env, entry)
     setattr(env["adapter"], "fail_turns" if failed_part == "turn" else "fail_sends", 1)
     assert asyncio.run(ah.reconcile(env["runner"])) == 1
     state = ah.BoomerangWakeState()
     assert state.handbacks()[entry["delegation_id"]]["parts"] == [failed_part]
     if stop_file:
-        _config(False)
+        boom._config(False)
     assert asyncio.run(ah.reconcile(env["runner"])) == 0
     assert asyncio.run(ah.reconcile(env["runner"])) == 0
     assert [t.text for t in env["adapter"].handled] == [f"Task {tid} wake"]
@@ -46,12 +47,12 @@ def test_lost_resurface_failed_send_is_queued_and_delivered_once_by_reconcile(en
     ("timeout", True, "boomerang-wake {tid}: no helper result (timeout); the wake was delivered to this session"),
     ("timeout", False, "⚠️ boomerang-wake lost {tid} (reason: timeout)"),
 ])
-def test_lost_line_says_whether_the_wake_was_delivered(env, caplog, reason, delivered, line):  # noqa: F811
+def test_lost_line_says_whether_the_wake_was_delivered(env, caplog, reason, delivered, line):
     """t_42fb9f29: "lost" with a warning sign only when the owner session did not get the wake. The log line,
     which scripts read, is the same in both cases."""
-    tid = _card(env)
-    _worker_close(tid)
-    entry = _claimed_entry(env, tid, state=ah.STATE_RUNNING)
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING)
     env["adapter"].fail_turns = 0 if delivered else 1
     with caplog.at_level("INFO", logger="gateway.kanban_boomerang_wake"):
         asyncio.run(ah._lost(env["runner"], entry, reason, ah.BoomerangWakeState()))
