@@ -13,13 +13,14 @@ import functools
 import logging
 import time
 import uuid
-from contextlib import suppress
+from contextlib import AsyncExitStack, suppress
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 from gateway.config import Platform
 from gateway.delivery import prime_revived_egress
 from gateway.run_loop_acceptance import LOOP_TICK_METADATA, claim_of_identity, loop_tick_id
 from gateway.platforms.event import MessageEvent, MessageType
+from gateway.profile_scope_prefetch import prefetched_profile_scopes
 from gateway.run_busy import chat_queue_in_process
 from gateway.session_identity import replace_source, warn_missing_scope
 from session_rules.automation import DEFAULT_MAX_TURNS, goal_round_key
@@ -1431,7 +1432,11 @@ class GatewayGoalsMixin:
             # Compare-guarded: a no-op when another surface paused, cleared or replaced the goal.
             return undo_idle_wake(session_id, before, after)
 
-        with self._profile_scope_for_source(source):
+        async with AsyncExitStack() as scopes:
+            # The scope's files are read in a worker first: this runs on the event loop.
+            await scopes.enter_async_context(prefetched_profile_scopes(
+                [self._profile_scope_key_for_source(source)]))  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+            scopes.enter_context(self._profile_scope_for_source(source))
             # The goal lock is held through admission, so a gateway /goal pause|clear cannot complete
             # while the adapter prepares the event (Discord awaits get_chat_info before claiming).
             async with self._goal_session_lock(session_id):

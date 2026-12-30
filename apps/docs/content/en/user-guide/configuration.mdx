@@ -1492,6 +1492,22 @@ wrapped. Takes effect on the next gateway start. The guard is process-wide, so
 under multiplexing only the launching agent's `config.yaml` sets it; a
 secondary agent's value is ignored.
 
+## Agent Secret Cache
+
+A gateway asks for the secrets of every agent it serves several times a second. It keeps each agent's resolved
+secrets and builds them again when something they come from changes: the agent's `.env` or `.op.env`, the root or
+the managed `.env`, `secrets.inherit_env`, the platform plugins, or a secret source. An edited or removed key counts
+at the next use. Nothing is shared between agents.
+
+```yaml
+gateway:
+  profile_secret_cache: true   # default; false builds them on every use
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Every ten minutes the
+gateway logs how often it built each agent's secrets and how often it used the kept ones
+(`secret snapshots in 600 s (built/kept)`).
+
 ## Gateway Restart Drain
 
 When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final

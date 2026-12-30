@@ -16123,6 +16123,12 @@ def review_spawn_filter():
         AND w.kind!='verdict') """
 
 
+@_home_session_guarded("assign")
+def _undo_review_assignee(conn, task_id, destination):
+    """Check each card under the rollback's write lock, not the batch as a whole."""
+    return conn.execute('UPDATE tasks SET assignee=? WHERE id=?', (destination, task_id)).rowcount == 1
+
+
 def undo_worker_review(conn, *, apply=False):
     """Operator rollback with dispatch paused. Preview by default; no events or turn changes."""
     holder, operator = configured_review_hold_assignee(), configured_review_assignee()
@@ -16144,7 +16150,7 @@ def undo_worker_review(conn, *, apply=False):
                 continue
             moves.append((tid, owner, destination))
             if apply:
-                conn.execute('UPDATE tasks SET assignee=? WHERE id=?', (destination, tid))
+                _undo_review_assignee(conn, tid, destination)
     return moves
 
 
