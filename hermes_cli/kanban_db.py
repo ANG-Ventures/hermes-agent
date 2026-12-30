@@ -5075,8 +5075,8 @@ def home_ruling_msg_id(
         # Decisions carry the citation; only the source comment carries the session stamp.
         ids = {r[0] for r in conn.execute("SELECT id, session_ref FROM task_comments WHERE task_id=?", (task_id,))
                if r[1] in refs}
-        return max((int(row.source_msg) for row in _trusted_decisions(conn, task_id, "ruling")
-                    if row.comment_id in ids and row.source_msg is not None and row.value == "answered"), default=None)
+        return max((int(row.source_msg) for row in _trusted_decisions(conn, task_id, "ruling", "home")
+                    if row.comment_id in ids and row.source_msg is not None and row.value == "cited"), default=None)
 
     event_msg = None
     for r in conn.execute(
@@ -8800,10 +8800,12 @@ def _set_model_override_locked(
 
 
 def _force_author(actor):
-    if actor or record_switch.mode("decisions") == "off":
-        return actor or "operator"
-    who, proof = _krec.caller_proof()
-    return who if proof == "operator" else "operator"
+    # A creator or audit label is not the identity approving the forced pin.
+    if record_switch.mode("decisions") != "off":
+        who, proof = _krec.caller_proof()
+        if proof == "operator":
+            return who
+    return actor or "operator"
 
 
 def _model_override_comments(

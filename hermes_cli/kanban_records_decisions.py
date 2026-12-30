@@ -73,7 +73,6 @@ class Comment:
     grant_id: str | None
     lines: list[tuple[str, str, str, str]]
     edit: str | None
-    home_ruling: bool = False
     home_citation: int | None = None
 
 
@@ -144,17 +143,21 @@ def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | 
         edit = body[len(prefix):] if body.startswith(prefix) else None
         if body.startswith("Withdrawn in Linear: comment "):
             edit = ""
+        from hermes_cli.kanban_db import _HOME_RULING_COMMENT_RE, ruling_msg_id
+
+        # Precedence and answering a block are independent. Only msg citations
+        # on home markers participate; Discord-only references remain audit data.
+        home = bool(_HOME_RULING_COMMENT_RE.search(body))
+        citation = ruling_msg_id(body) if home else None
+        if citation is not None:
+            found.append(("ruling", "home", "cited", str(citation)))
         if not found and edit is None:
             return None
         # Human send-backs link to the review run too. Only independent operator proof can supersede that link.
         proof = rec.comment_proof(author, run_id=None, grant_id=grant_id)
         if run_id is not None and proof not in ("operator", "grant"):
             proof = "worker_run"
-        from hermes_cli.kanban_db import _HOME_RULING_COMMENT_RE, ruling_msg_id
-
-        # Home precedence uses the entire comment, not just the marker line.
-        home = bool(_HOME_RULING_COMMENT_RE.search(body))
-        return Comment(author, proof, run_id, grant_id, found, edit, home, ruling_msg_id(body) if home else None)
+        return Comment(author, proof, run_id, grant_id, found, edit, citation)
 
     return rec.prepare("decisions", read)
 
@@ -202,14 +205,14 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
                          "AND (comment_id=? OR instr(comment_id, ? || ':')=1))",
                          (task_id, task_id, comment_id, remote, remote))
         for kind, subject, value, reason in lines:
-            if kind == "ruling" and comment.home_ruling:
-                source_msg = str(comment.home_citation) if comment.home_citation is not None else None
+            if kind == "ruling" and comment.home_citation is not None:
+                source_msg = str(comment.home_citation)
             else:
                 citation = _DISCORD.search(reason)
                 source_msg = citation[1] if citation else None
             conn.execute("INSERT INTO decisions (task_id, kind, subject, value, reason, by_actor, proof, source_msg, "
                          "comment_id, grant_id, run_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                         (task_id, kind, block if kind == "ruling" else subject, value, reason, comment.author,
+                         (task_id, kind, block if kind == "ruling" and subject == "card" else subject, value, reason, comment.author,
                           comment.proof, source_msg, comment_id, comment.grant_id, comment.run_id, now))
 
     def atomic() -> None:

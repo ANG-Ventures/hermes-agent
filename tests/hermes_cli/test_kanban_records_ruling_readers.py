@@ -62,10 +62,10 @@ def test_review_grant_cannot_authorize_route(board, monkeypatch):
 def test_block_subject_and_home_precedence(board):
     _, c, tid = board
     kb._append_event(c, tid, "blocked")
-    kb.add_comment(c, tid, "apollo", "APOLLO ACE msg 3000000000000000000", session_ref=kb.derive_session_ref("home"))
+    kb.add_comment(c, tid, "apollo", "OPERATOR OVERRIDE: Discord 3000000000000000000", session_ref=kb.derive_session_ref("home"))
     assert kb.home_ruling_msg_id(c, tid, "home") is None
     for sid, msg in [("home", 999999999999999999), ("home", 1000000000000000000), ("other", 2000000000000000000)]:
-        kb.add_comment(c, tid, "apollo", f"OPERATOR OVERRIDE: Discord {msg}", session_ref=kb.derive_session_ref(sid))
+        kb.add_comment(c, tid, "apollo", f"APOLLO ACE RULED: msg {msg}", session_ref=kb.derive_session_ref(sid))
     assert kb._ruled_since_block(c, tid)
     kb._append_event(c, tid, "blocked")
     assert not kb._ruled_since_block(c, tid)
@@ -143,3 +143,32 @@ def test_newest_on_one_line(board, body):
     kb.add_comment(c, tid, "apollo", body, session_ref=kb.derive_session_ref("home"))
     assert c.execute("SELECT source_msg FROM decisions").fetchone()[0] == str(kb.ruling_msg_id(body))
     assert kb.home_ruling_msg_id(c, tid, "home") == 1000000000000000000
+
+
+def test_home_citation_without_block_answer(board):
+    _, c, tid = board
+    kb._append_event(c, tid, "blocked")
+    body = "APOLLO: ACE ruled run phase 4 now (msg 1555251991385743474)"
+    kb.add_comment(c, tid, "apollo", body, session_ref=kb.derive_session_ref("home"))
+    assert not kb._ruled_since_block(c, tid)
+    with pytest.raises(kb.ForeignSessionMutationError, match="newer human ruling"):
+        kb._check_ruling_precedence(c, tid, "unblock", "home", "msg 1555000000000000000")
+
+
+def test_discord_citation_preserved(board):
+    _, c, tid = board
+    body = "APOLLO ACE RULED: Discord 1555251991385743474"
+    kb.add_comment(c, tid, "apollo", body, session_ref=kb.derive_session_ref("home"))
+    assert c.execute("SELECT source_msg FROM decisions").fetchone()[0] == "1555251991385743474"
+    assert kb.home_ruling_msg_id(c, tid, "home") is None
+
+
+def test_force_creator_is_not_signer(board, monkeypatch):
+    from hermes_cli import model_registry, profiles
+    _, c, _ = board
+    monkeypatch.setattr(profiles, "current_profile_name", lambda *a: "apollo")
+    monkeypatch.setattr(model_registry, "catalog_for", lambda provider: ("claude-alr/claude-sonnet-5-5",))
+    tid = kb.create_task(c, title="forced", created_by="user", assignee="w", model_override="claude-sonnet-4-8",
+                         provider_override="claude-alr", force_model_reason="catalog lag")
+    assert kb.model_force_comment_present(c, tid, "claude-alr", "claude-sonnet-4-8")
+    assert tuple(c.execute("SELECT by_actor, proof FROM decisions").fetchone()) == ("apollo", "operator")
