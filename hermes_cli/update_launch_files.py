@@ -67,12 +67,12 @@ def _unit_state(path: Path) -> str:
     """``ActiveState`` of the unit in its own scope; ``""`` when systemd does not say."""
     from hermes_cli import update_cmd_fleet as fleet
 
+    scope_cmd = next(cmd for scope, cmd in fleet._SYSTEMD_SCOPES if scope == _scope(path))
     try:
-        shown = fleet._systemctl(dict(fleet._SYSTEMD_SCOPES)[_scope(path)]
-                                 + ["show", "-p", "LoadState,ActiveState", path.name], timeout=5).stdout
+        shown = fleet._systemctl([*scope_cmd, "show", "-p", "LoadState,ActiveState", path.name], timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    props = dict(line.split("=", 1) for line in (shown or "").splitlines() if "=" in line)
+    props = {key: value for key, _, value in (line.partition("=") for line in (shown or "").splitlines())}
     return props.get("ActiveState", "") if props.get("LoadState") == "loaded" else ""
 
 
