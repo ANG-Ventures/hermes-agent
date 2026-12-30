@@ -249,6 +249,8 @@ To take `records.landing` back, set it to `"off"` and then run `hermes kanban re
 
 For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.
 
+`records.conversation_address` defaults to `"off"`. Enable `records.conversations` and set the address switch to `"shadow"` together before backfill. Shadow logs differences but keeps the old routing key. Check the logs for competing stores and verify each live chat's key and session before switching to `"on"`. Then the gateway uses the saved key even if a room changes type. An unreadable conversation store stops the lookup. Return to `"off"` to use the old routing keys.
+
 `records.card_homes` needs `records.conversations`: without it the chat of a card stays empty. A card whose chat cannot be read is still saved, in `on` too. After you set it to `shadow`, run `python -m hermes_cli.kanban_db_notify backfill-homes` to see what it would write for the open cards of a board (`--board <slug>` for another than the default), then the same with `--apply`. Run it again after any time in `off`.
 
 `records.owed_wakes` controls how the notifier tracks wakes for subscriptions with a conversation ID. With `"off"` (default), the notifier uses the existing delivery path. With `"shadow"`, it also writes wake rows and logs mismatches without changing delivery. With `"on"`, it uses the rows to wake the stored chat and retry unfinished wakes after a restart.
