@@ -271,6 +271,42 @@ def test_replayed_answer_stays_with_its_block(board):
     assert not kb._ruled_since_block(c, tid)
 
 
+def test_replayed_answer_and_two_blocks_in_one_second(board):
+    """Within one second the comment's own event gives the order, not the clock."""
+    from hermes_cli import kanban_records_rebuild as rebuild
+    _, c, tid = board
+    kb._append_event(c, tid, "blocked")
+    kb.add_comment(c, tid, "apollo", "APOLLO RULED: yes")
+    assert kb._ruled_since_block(c, tid)
+    kb._append_event(c, tid, "blocked")
+    c.execute("UPDATE task_events SET created_at=1000")
+    c.execute("UPDATE task_comments SET created_at=1000, actor_proof='token'")
+    c.execute("DELETE FROM decisions")
+    row = dict(c.execute("SELECT * FROM task_comments").fetchone())
+    rebuild._comment(c, row, copy=True, opened=True, local=True, tables={"decisions"})
+    assert c.execute("SELECT count(*) FROM decisions").fetchone()[0] == 1
+    assert not kb._ruled_since_block(c, tid)
+
+
+def test_live_answer_ignores_the_clock(board):
+    """A block committed while the comment waited for the lock carries a later second, and is still answered."""
+    _, c, tid = board
+    kb._append_event(c, tid, "blocked")
+    c.execute("UPDATE task_events SET created_at=created_at+5")
+    kb.add_comment(c, tid, "apollo", "APOLLO RULED: yes")
+    assert kb._ruled_since_block(c, tid)
+
+
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_waiver_named_home(board, mode):
+    home, c, tid = board
+    rec.switch(home, decisions=mode)
+    kb.record_switch.mode("decisions", fresh=True)
+    kb.add_comment(c, tid, "apollo", "ungraded-run: home\nungraded-run: 52845134459")
+    assert [tuple(r) for r in c.execute("SELECT kind, subject, source_msg FROM decisions ORDER BY id")] == [
+        ("waiver", "home", None), ("waiver", "52845134459", None)]
+
+
 def test_force_creator_is_not_signer(board, monkeypatch):
     from hermes_cli import model_registry, profiles
     _, c, _ = board

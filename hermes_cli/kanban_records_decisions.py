@@ -184,7 +184,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
                                (task_id, comment_id)).fetchone()
             if row and (match := re.fullmatch(r"([^:]+):[0-9]+:([0-9a-f]{32}|withdrawn)", row[0])):
                 # No write gate judged an edit as a flagship override, so it cannot carry one.
-                opening = [found for found in _opening(comment.edit) if found[1] != "flagship"]
+                opening = [found for found in _opening(comment.edit or "") if found[1] != "flagship"]
                 return ([] if match[2] == "withdrawn" else opening + _lines(comment.edit)), match[1]
         return comment.lines, None
 
@@ -199,9 +199,16 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
         from hermes_cli.kanban_db import _BLOCK_REASON_EVENTS
 
         if any(kind == "ruling" for kind, *_ in lines):
-            # A replayed comment answers the block of its own time, not today's.
-            block = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id=? AND kind IN (?,?) AND created_at<=?",
-                                 (task_id, *_BLOCK_REASON_EVENTS, now)).fetchone()[0]
+            until, bound = "", ()
+            if rec._replay_proof.get():
+                # A replayed comment answers the block of its own time, not today's. Its own event gives the order
+                # within a second; a comment whose event names no comment has only its time.
+                own = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id=? AND kind='commented' "
+                                   "AND json_valid(payload) AND json_extract(payload,'$.comment_id')=?",
+                                   (task_id, comment_id)).fetchone()[0]
+                until, bound = (" AND id<?", (own,)) if own is not None else (" AND created_at<=?", (now,))
+            block = conn.execute(f"SELECT MAX(id) FROM task_events WHERE task_id=? AND kind IN (?,?){until}",
+                                 (task_id, *_BLOCK_REASON_EVENTS, *bound)).fetchone()[0]
             if block is not None:
                 return str(block)
         return "card"
@@ -220,7 +227,7 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
                          (task_id, task_id, comment_id, remote, remote))
         for kind, subject, value, reason in lines:
             # A line's own citation is its source; a home ruling without one takes the comment's.
-            cited = [reason] if subject == "home" else _DISCORD.findall(reason)
+            cited = [reason] if (kind, value) == ("ruling", "cited") else _DISCORD.findall(reason)
             if not cited and kind == "ruling" and comment.home_citation is not None:
                 cited = [str(comment.home_citation)]
             source_msg = max(cited, key=int, default=None)
