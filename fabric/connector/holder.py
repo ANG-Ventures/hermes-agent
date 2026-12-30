@@ -129,6 +129,7 @@ class DiscordHolder:
 
     def __init__(self, adapter: Any, holder: Holder, secret: str, buffer: Buffer) -> None:
         self._adapter, self._holder, self._buffer, self._is_our_bot = adapter, holder, buffer, False
+        adapter.heartbeat_race_rules = True  # no reply waits on this process's reconnect; its restart costs a link
         self._failed: asyncio.Future[str] = asyncio.get_running_loop().create_future()
         self.server = ConnectorServer(lambda gateway_id: [secret] if gateway_id == holder.gateway_id else [],
                                       public_url=holder.url)

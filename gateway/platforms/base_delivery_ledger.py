@@ -169,9 +169,10 @@ async def finalize_final_obligation(adapter: Any, obligation_id: str, result: An
                               delivery_adapter: Any) -> None:
     """Mark the ledger row delivered/failed (best-effort). On ``send_path_degraded`` with a
     replacement adapter live, trigger another redelivery sweep (the watcher's may have run
-    before this failure landed; atomic claiming keeps it idempotent). On any other rejection arm
+    before this failure landed; atomic claiming keeps it idempotent). On every rejection arm
     the runner's timed redelivery, so the reply goes out once the flood penalty or the retry
-    backoff has passed instead of waiting for the next restart (#91653)."""
+    backoff has passed instead of waiting for the next restart (#91653), or for a reconnect that
+    never comes because only the platform's API was out of reach."""
     try:
         from gateway.dead_targets import classify_dead_error
         from gateway.delivery_ledger import is_reconnect_only, mark_delivered, mark_failed
@@ -189,7 +190,7 @@ async def finalize_final_obligation(adapter: Any, obligation_id: str, result: An
             if live is not delivery_adapter and callable(redeliver):
                 await redeliver(event.source.platform,
                                 profile=getattr(delivery_adapter, "_owner_profile", None))
-        elif kind or classify_dead_error(error) is None:  # pending_retries filters terminal kinds
+        if kind or classify_dead_error(error) is None:  # pending_retries filters terminal kinds
             schedule = getattr(adapter.gateway_runner, "_schedule_flood_redelivery", None)
             if callable(schedule):
                 schedule(event.source.platform,

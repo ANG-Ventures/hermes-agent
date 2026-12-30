@@ -9,6 +9,7 @@ heartbeat-latency state rather than ``fetch_user()``.
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -518,6 +519,7 @@ async def test_one_late_heartbeat_is_one_strike_however_often_it_is_sampled(monk
     made two strikes, and ended the connection (and with it the holder process). The next ACK, late again, is
     the second strike."""
     adapter = _make_adapter(monkeypatch, interval=0.01, threshold=2)
+    adapter.heartbeat_race_rules = True  # as the connection holder sets it
     handler = AsyncMock()
     adapter.set_fatal_error_handler(handler)
     await _connect(adapter, monkeypatch, _live_bot_factory())
@@ -542,15 +544,39 @@ def test_a_latency_one_heartbeat_interval_long_is_discord_pys_own_race_and_no_la
     in a row it ended the holder at load 274 on 256 CPUs (card t_17a5d7b8). A reading that long with the send
     noted right after the ACK is that race; an ACK that was late is still unhealthy."""
     adapter = _make_adapter(monkeypatch, max_ack_age=60.0, max_latency=30.0)
-    now = time.perf_counter()
-
-    def health(latency, *, send_after_ack):
-        keep_alive = SimpleNamespace(interval=41.25, _last_ack=now - 3.0, _last_send=now - 3.0 + send_after_ack)
-        client = SimpleNamespace(is_ready=lambda: True, is_closed=lambda: False, latency=latency,
-                                 ws=SimpleNamespace(open=True, _keep_alive=keep_alive))
-        return adapter._read_websocket_health(client)
+    adapter.heartbeat_race_rules = True  # as the connection holder sets it
+    health = partial(_health_of, adapter)
 
     assert health(41.3, send_after_ack=0.004) == (True, "healthy")           # the race
+    assert health(41.02, send_after_ack=0.004) == (True, "healthy")          # the race, the clocks a thread hop apart
+    # The reader of PR 2381, A2: an ACK that is really 36 to 41 s late was taken for the race, and with other
+    # traffic on the socket the dead link was never redialled (15 of 35 traces).
+    assert health(40.9, send_after_ack=0.35) == (False, "latency_exceeded")
+    assert health(36.5, send_after_ack=4.75) == (False, "latency_exceeded")
     assert health(41.3, send_after_ack=-41.3) == (False, "latency_exceeded")  # the send was noted, the ACK came late
     assert health(33.0, send_after_ack=8.25) == (False, "latency_exceeded")   # late, and the next heartbeat is out
     assert health(33.0, send_after_ack=0.004) == (False, "latency_exceeded")  # shorter than an interval: no race
+
+
+def _health_of(adapter, latency, *, send_after_ack):
+    now = time.perf_counter()
+    keep_alive = SimpleNamespace(interval=41.25, _last_ack=now - 3.0, _last_send=now - 3.0 + send_after_ack)
+    client = SimpleNamespace(is_ready=lambda: True, is_closed=lambda: False, latency=latency,
+                             ws=SimpleNamespace(open=True, _keep_alive=keep_alive))
+    return adapter._read_websocket_health(client)
+
+
+@pytest.mark.asyncio
+async def test_a_gateway_that_holds_its_own_connection_keeps_the_old_heartbeat_rules(monkeypatch):
+    """The reader of PR 2381, A1: with the holder's two rules a gateway of its own connection no longer
+    reconnected on a raced reading, and that reconnect was what posted a reply that had found Discord's API
+    unreachable (base 11 of 12, head 0 of 12). Only the holder's adapter has the rules: here the raced reading
+    is unhealthy, and one late heartbeat sampled twice is two strikes and ends the connection."""
+    adapter = _make_adapter(monkeypatch, interval=0.01, threshold=2, max_ack_age=60.0, max_latency=30.0)
+    assert _health_of(adapter, 41.3, send_after_ack=0.004) == (False, "latency_exceeded")
+    handler = AsyncMock()
+    adapter.set_fatal_error_handler(handler)
+    await _connect(adapter, monkeypatch, _live_bot_factory())
+    _set_websocket_health(adapter._client, latency=41.3)  # one ACK; nothing replaces it
+    await _wait_until(lambda: handler.called, "fatal handler not called")
+    await adapter.disconnect()

@@ -217,13 +217,34 @@ class TestRuntimeFailedSweep:
         assert _row("ob-1")["state"] == "failed"
         assert _row("ob-1")["attempts"] == dl.MAX_ATTEMPTS - 1
 
-    def test_reconnect_only_row_is_never_timer_driven(self):
-        """A claim released because the adapter was gone comes back as `send_path_degraded` with a
-        fresh stamp; only the reconnect sweep may re-claim it, or a timer would loop every tick."""
+    def test_reconnect_only_row_gets_a_timer_at_fixed_ages_of_the_reply(self):
+        """The reader of PR 2381, A1: a reply that found the platform's API out of reach while its websocket
+        stayed up was left `send_path_degraded` until the next reconnect, and none came. The timer sends it
+        again at a few fixed ages of the reply. A claim released because the adapter was gone comes back with
+        a fresh stamp and must not bring the timer back at once, or it would loop every tick."""
         _record(platform="telegram")
         dl.mark_failed("ob-1", "send_path_degraded")
+        created = _row("ob-1")["created_at"]
 
-        assert dl.pending_retries(now=time.time() + 10_000) == []
+        def timer():
+            return [round(r["not_before"] - created) for r in dl.pending_retries()]
+
+        assert timer() == [30]
+        assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram", spend=False)] == ["ob-1"]
+        # The timer's claim found no adapter and gave the row back unsent, 31 s after the reply was saved.
+        dl.release_runtime_claim("ob-1", "send_path_degraded")
+        _execute("UPDATE delivery_obligations SET updated_at=? WHERE obligation_id='ob-1'", (created + 31,))
+        assert timer() == [60] and _row("ob-1")["attempts"] == 0
+        _execute("UPDATE delivery_obligations SET updated_at=? WHERE obligation_id='ob-1'", (created + 481,))
+        assert timer() == []  # past the last age: a reconnect or a boot sends it, as before
+        assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram", now=created + 500)] == ["ob-1"]
+
+    def test_the_timer_leaves_a_reconnect_only_rows_last_attempt_to_a_reconnect(self):
+        _record(platform="telegram")
+        dl.mark_failed("ob-1", "send_path_degraded")
+        _execute("UPDATE delivery_obligations SET attempts=? WHERE obligation_id='ob-1'", (dl.MAX_ATTEMPTS - 1,))
+
+        assert dl.pending_retries() == []
         assert [r["obligation_id"] for r in dl.sweep_failed_for_runtime("telegram")] == ["ob-1"]
 
     def test_claim_is_platform_scoped_and_not_reclaimed_while_attempting(self):
