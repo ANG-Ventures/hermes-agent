@@ -317,8 +317,49 @@ def hold_leftover_steer(runner: Any, key: str, event: Any, *, generation: Any = 
     return True
 
 
+async def hold_saved_wakes(runner, key, source):
+    """Fence saved notifications before Stop releases the classic turn's slot."""
+    from gateway import session_queue_hold
+    authority = chat_authority(runner, source)
+    if authority is None:
+        return
+    from persistence.core.errors import STORE_FAILURES, AuthorityRefusal
+    try:
+        ref, rows = _chat_rows(runner, authority, key)
+    except (AuthorityRefusal, *STORE_FAILURES):
+        logger.warning('Cannot read saved wakes during Stop for %s', key, exc_info=True)
+        return  # Storage trouble must not prevent the interrupt.
+    live = authority.sessions.get(ref.session_id)
+    queued = {row.admission_id: row.request_id for row in rows if row.author_kind == 'wake'
+              and row.principal_id == 'automation:' + key and ('notice_kind' in row.payload or 'wake_digest' in row.payload)}
+    if live and queued:
+        live.held_requests.update(queued.values())
+        live.hold_stops += 1
+        await session_queue_hold.store_hold(authority, ref, queued)
+
+
+def _restore_freshness(runner, event):
+    # Automation restore rebuilds routing metadata. Read only freshness data
+    # from the current execution's receipt, never from a sender-supplied id.
+    from gateway.session_ingress import executing_session
+    live = executing_session.get()
+    if live is None:
+        return
+    authority = chat_authority(runner, event.source)
+    if authority is None:
+        return
+    claim = authority.claimed.get(live.event_stream.execution.get('admission_id'))
+    if claim and claim.request_id == event.message_id:
+        markers = claim.payload.get('wake_freshness', {})
+        for name in ('kanban_wake_cards', 'kanban_wake_obligations'):
+            if name in markers:
+                event.metadata[name] = markers[name]
+
+
 async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) -> bool:
     """Park automatic arrivals after /stop; only a human turn resumes automatic work."""
+    if getattr(event, 'internal', False) and getattr(event, '_admitted_before_drain', False):
+        _restore_freshness(runner, event)
     state = runner._session_state(key).conversation
     if state.automatic_turns_paused is None:
         store = getattr(runner, "session_store", None)
@@ -875,6 +916,13 @@ async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: boo
     else:
         try:
             count = await _release_chat(runner, authority, key)
+            if runner._session_state(key).persistent.run_generation != generation:
+                return t('gateway.queue.unavailable')
+            if state.held_queue:
+                restaged = restage_held(runner, key, adapter)
+                if restaged is None:
+                    return t('gateway.queue.unavailable')
+                count += restaged
         except Exception:
             logger.warning('Queue release failed for %s', key, exc_info=True)
             return t('gateway.queue.unavailable')

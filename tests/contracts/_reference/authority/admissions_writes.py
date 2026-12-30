@@ -181,9 +181,14 @@ class AdmissionWritesMixin:
 
     def admit_wake(self, *, epoch: int, principal_id: str, session_id: str, request_id: str,
                    payload: Mapping[str, Any], facts: AdmissionFacts, gate: AdmissionGate,
-                   hold_result: AdmissionHold, merge: Callable) -> tuple[AdmissionRecord, bool]:
+                   hold_result: AdmissionHold, merge: Callable, select: Callable | None = None) -> tuple[AdmissionRecord, bool]:
         state = self._state()
         with state.guarded():
+            if select is not None:
+                pending = queued_rows(self._tables(), state.snapshot, session_id)
+                saved = state.snapshot['admissions']
+                facts = select(lambda key: next((rows.encode(saved[r.admission_id]['payload']) for r in pending
+                                                 if r.coalesce_key == key), None))
             row, created = self.admit(epoch=epoch, principal_id=principal_id, session_id=session_id,
                                       request_id=request_id, payload=payload, gate=gate, facts=facts,
                                       hold_result=hold_result)

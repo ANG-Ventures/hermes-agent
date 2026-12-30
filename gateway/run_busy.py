@@ -192,22 +192,28 @@ def _with_folded_note(text: str, kinds: list[str]) -> str:
 def _merge_wake(event, payload, previous, *, digest):
     # The store calls this under its writer lock with ONLY a still-queued predecessor.
     if digest:
+        payload.pop('wake_freshness', None)  # a digest is not the incoming card's text
         item = _new_wake_digest(event)
         if previous:
             item._wake_digest = previous['wake_digest']
         _add_to_wake_digest(item, event)
         payload.update(text=item.text, wake_digest=item._wake_digest)
     else:
-        kinds = []
+        kind = _wake_notice_kind(event)
+        payload.update(wake_kinds=[], notice_kind=kind, wake_base_text=event.text)
         if previous:
-            kinds = [*previous['wake_kinds'], previous['notice_kind']]
-            payload['text'] = _with_folded_note(event.text, kinds)
-        payload.update(wake_kinds=kinds, notice_kind=_wake_notice_kind(event))
+            old = previous['notice_kind']
+            page = _is_deadman_wake(event)
+            kinds = [*previous['wake_kinds'], kind if page else old]
+            if page and not (old == 'review deadman' or (old == 'review deadman FAILSAFE' and _is_failsafe(event))):
+                payload.update(notice_kind=old, wake_base_text=previous.get('wake_base_text', previous['text']),
+                               wake_freshness=previous.get('wake_freshness', {}))
+            payload.update(wake_kinds=kinds, text=_with_folded_note(payload['wake_base_text'], kinds))
     return payload
 
 
 async def admit_busy_wake(authority, key, event, adapter):
-    from agent.redact_cards import mask_user_message_content
+    from agent.redact_cards import mask_card_numbers_deep, mask_user_message_content
     from gateway import session_queue_hold
     from gateway.session_automation import route_wake_identity, snapshot_automation, _settle_coalesced
     from gateway.session_authority import admission_row
@@ -226,6 +232,9 @@ async def admit_busy_wake(authority, key, event, adapter):
     route.setdefault('gateway_session_id', runner.session_store.peek_session_id(key))
     snapshot = dataclasses.replace(event, metadata=route)
     payload, entry = snapshot_automation(authority, adapter, snapshot, identity)
+    markers = {k: meta[k] for k in ('kanban_wake_cards', 'kanban_wake_obligations') if k in meta}
+    if markers:
+        payload['wake_freshness'] = mask_card_numbers_deep(markers)
     ref = SessionRef(authority.profile_id, payload['native_text_v1']['automation']['owner'])
     if (entry.session_key != key or ref.session_id not in authority.sessions
             or (meta.get('gateway_session_strict') and meta.get('gateway_session_id') != entry.session_id)):
@@ -239,10 +248,17 @@ async def admit_busy_wake(authority, key, event, adapter):
         def admit(digest):
             name = 'digest:' + binding if digest else (f'card:{binding}:{card}' if card else None)
             facts = AdmissionFacts('wake', 'digest' if digest else event.wake_kind, name)
+            def select(lookup):
+                nonlocal digest
+                saved = lookup('digest:' + binding) if card else None
+                digest = bool(saved and card in saved['wake_digest']['cards'])
+                return AdmissionFacts('wake', 'digest', 'digest:' + binding) if digest else facts
+
             row, _ = authority.persistence.admissions.admit_wake(
                 epoch=authority.epoch, principal_id='automation:' + key, session_id=ref.session_id,
                 request_id=identity, payload=payload, facts=facts, gate=authority.gate_refusal,
-                hold_result=decision, merge=functools.partial(_merge_wake, event, digest=digest))
+                hold_result=decision, select=None if digest else select,
+                merge=lambda incoming, old: _merge_wake(event, incoming, old, digest=digest))
             return admission_row(row)
         try:
             return admit(False)
@@ -2911,6 +2927,8 @@ class GatewayBusySessionMixin:
         # /stop ends the TURN: background units (t_8c4608e6) and jobs earlier turns started keep running.
         # Upstream's sweep of every process this chat ever started (dccbdaf9263) is not taken (R3-5).
         await _busy_accepted()
+        from gateway import queue_mgmt
+        await queue_mgmt.hold_saved_wakes(self, quick_key, source)
         await self._interrupt_and_clear_session(
             quick_key, source, interrupt_reason=_INTERRUPT_REASON_STOP, invalidation_reason="stop_command",
             **({"invoke_timing": event.invoke_timing} if isinstance(getattr(event, "invoke_timing", None), dict) else {}),
@@ -2918,7 +2936,6 @@ class GatewayBusySessionMixin:
         logger.info("STOP for session %s — agent interrupted, session lock released", quick_key)
         suffix = ""
         try:  # never let the queue reminder break /stop
-            from gateway import queue_mgmt
             suffix = queue_mgmt.stop_reply_suffix(self, quick_key, self._delivery_adapter_for(source))
         except Exception:
             logger.warning("queue suffix skipped on /stop for %s", quick_key, exc_info=True)

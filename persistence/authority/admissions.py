@@ -533,8 +533,12 @@ class AdmissionRepository(Protocol):
 
     def admit_wake(self, *, epoch: int, principal_id: str, session_id: str, request_id: str,
                    payload: Mapping[str, Any], facts: AdmissionFacts, gate: AdmissionGate,
-                   hold_result: AdmissionHold, merge: Callable) -> tuple[AdmissionRecord, bool]:
-        """Admit a wake, merging the previous queued payload for its key inside the write."""
+                   hold_result: AdmissionHold, merge: Callable, select: Callable | None = None) -> tuple[AdmissionRecord, bool]:
+        """Admit a wake, merging the previous queued payload for its key inside the write.
+
+        Before the cap check, optional ``select(lookup)`` chooses the facts for this attempt;
+        ``lookup(key)`` reads the still-queued payload for that key in the same session.
+        """
         ...
 
     def replace_queued_text(self, *, epoch: int, session_id: str, admission_id: str, text: str) -> None:

@@ -90,7 +90,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                         request_id: str, payload: Mapping[str, Any], intent: str = 'queue',
                         gate=None, replaces=None, supersedes=None, api_target=None, rewrite=None,
                         hosted=None, fold=None, resumes_hold=False, inherits_hold_from=None,
-                        hold_result=None, facts=None, merge=None) -> tuple[dict, bool]:
+                        hold_result=None, facts=None, merge=None, select=None) -> tuple[dict, bool]:
     """Admit input; ``(row, created)``. ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every
     attempt) refuses a NEW write after the queue cap, then the typed extras run in the same write before the insert. Exact
     existing and terminal replays bypass both; ``replaces`` runs its replay check on the exact live replay. Only the
@@ -110,7 +110,7 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
     if retired is not None:
         return retired, False
     digest = admission_fingerprint(canonical_target=session_id, payload={'input': retry_input(json.loads(stored_payload)), 'intent': intent})
-    def write(conn):
+    def write(conn, facts=facts):
         if hold_result is not None:  # this attempt's outcome only: a retried write starts over
             hold_result.held, hold_result.kept, hold_result.coalesced = False, False, ()
         _epoch(conn, epoch)
@@ -125,6 +125,14 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                                      replacement_binding(principal_id, session_id, request_id))
             return _row(old), False
         queue = queued_rows(conn, session_id)
+        if select is not None:
+            def lookup(key):
+                for row in queue:
+                    if row.coalesce_key == key:
+                        return json.loads(_admission(conn, row.admission_id)['payload_json'])
+                return None
+            facts = select(lookup)
+            check_facts(facts)
         queued = budget_depth(((row.author_kind, row.coalesce_key) for row in queue), facts)
         cap = ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted

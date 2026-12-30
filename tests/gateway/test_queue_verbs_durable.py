@@ -172,3 +172,87 @@ async def test_refusal_and_separate_caps(monkeypatch):
         monkeypatch.setattr(type(authority.persistence.admissions), 'admit', staticmethod(refuse))
         assert await send('/queue add refused') == ALREADY_ADMITTED_REPLY
         assert not queue_mgmt.active_items(runner, key, adapter)
+
+
+async def wake(send, text, card, **meta):
+    await send(text, internal=True, allow_gateway_control=False, wake_kind='kanban',
+               metadata={'hermes_gateway_wake': True, 'card_id': card, **meta})
+
+
+@pytest.mark.asyncio
+async def test_run_adapter_wake(monkeypatch):
+    from gateway import queue_mgmt
+    from agent.i18n import t
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        await send('/stop')
+        await wake(send, 'parked', 't_00000001')
+        assert not authority.persistence.admissions.list(session_id=owner)
+        assert await send('/queue run') == t('gateway.queue.released', count=1)
+        assert [e.text for e in queue_mgmt.active_items(runner, key, adapter)] == ['parked']
+        assert not queue_mgmt.held_list(runner, key)
+
+
+@pytest.mark.asyncio
+async def test_stop_saved_wake(monkeypatch):
+    from gateway.session_contract import SessionRef
+    async with chat(monkeypatch, False) as (_, _, authority, owner, key, send):
+        await wake(send, 'saved', 't_00000001')
+        await send('/stop')
+        store = authority.persistence.admissions
+        ref = SessionRef(authority.profile_id, owner)
+        result, first = await authority._claim_next(ref, authority.sessions[owner])
+        assert result == 'held'
+        assert first['request_id'] in store.queue_hold(session_id=owner)
+        await send('/queue run')
+        assert store.claim(epoch=authority.epoch, session_id=owner).payload['text'] == 'saved'
+
+
+@pytest.mark.asyncio
+async def test_deadman_keeps_result(monkeypatch):
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        await wake(send, 'full result', 't_00000001', wake_sub='boomerang')
+        await wake(send, 'page', 't_00000001', wake_name='kanban review deadman')
+        row, = [r for r in authority.persistence.admissions.list(session_id=owner) if r.author_kind == 'wake']
+        assert row.payload['text'] == 'full result\n\n[1 earlier notice for this card: review deadman]'
+
+
+@pytest.mark.asyncio
+async def test_digest_keeps_card_after_slot_opens(monkeypatch):
+    async with chat(monkeypatch, False) as (_, _, authority, owner, _, send):
+        for n in range(9):
+            await wake(send, f'first {n}', f't_{n:08x}')
+        await send('/queue clear')
+        store = authority.persistence.admissions
+        assert store.claim(epoch=authority.epoch, session_id=owner).payload['text'] == 'first 0'
+        await wake(send, 'updated', 't_00000008')
+        pending = [r for r in store.list(session_id=owner) if r.status == 'queued']
+        assert len(pending) == 8
+        digest, = [r for r in pending if 'wake_digest' in r.payload]
+        assert 'updated' in digest.payload['text'] and 'first 8' not in digest.payload['text']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('obligation', [False, True])
+async def test_claim_rechecks_freshness(monkeypatch, obligation):
+    from gateway import kanban_wake_freshness as freshness
+    from gateway.session_contract import SessionRef
+    from gateway.session_ingress import execute_admission
+    async with chat(monkeypatch, False) as (runner, _, authority, owner, key, send):
+        card = 't_00000001'
+        meta = {freshness.META_KEY: [freshness.card_entry('', card, ['review_requested'], 1, 'review')]}
+        if obligation:
+            meta = {freshness.OBLIGATION_META_KEY: {'text': 'review', 'rows': [], 'task_id': card}}
+        await wake(send, 'review', card, **meta)
+        await send('/queue clear')
+        runner._session_state(key).turn.agent = None
+        monkeypatch.setattr(freshness, 'read_status', lambda *_: 'done')
+        dropped = []
+        async def dequeue(event):
+            from gateway.queue_mgmt import gate_stopped_event
+            assert not await gate_stopped_event(runner, key, event, runner._adapter_for_source(event.source))
+            dropped.append(await freshness.drop_stale(event))
+        monkeypatch.setattr(runner, '_handle_message', dequeue)
+        ref = SessionRef(authority.profile_id, owner)
+        row, _ = await authority._claim_next(ref, authority.sessions[owner])
+        await execute_admission(authority, ref, row)
+        assert dropped == [True]
