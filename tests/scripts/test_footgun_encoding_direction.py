@@ -91,3 +91,30 @@ def test_nested_os_open_is_judged_by_the_outer_call(linter, tmp_path, source, ex
     path = tmp_path / "input.py"
     path.write_text(source + "\n", encoding="utf-8")
     assert [rule.name for _, _, rule in linter.scan_file(path, linter.FOOTGUNS)] == expected
+
+
+@pytest.mark.parametrize("source,expected", [
+    # Judged by the outer call: these were flagged for the nested call's comma or bracket.
+    ('open(os.path.join(a, b), "wb")', []),
+    ('open(str(p), "a", encoding="utf-8")', []),
+    ('open(self.home / f"turn-{digest(name)[:24]}.lock", "ab")', []),
+    ('open(out / (tag + "-serve.log"), "w", encoding="utf-8")', []),
+    ('os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="utf-8", buffering=1)', []),
+    # A fault in the outer call shows, also where the nested call hid it.
+    ('open(lock_file(), "a+", encoding="utf-8-sig")', [WRITE]),
+    ('open(os.path.join(d, "x.log"), "a", encoding="utf-8-sig")', [WRITE]),
+    ('json.load(open(os.path.join(a, "b.json")))', [OPEN]),
+    ('open(os.path.join(a, "w"), encoding="utf-8")', [READ]),
+    ('open(os.path.join(a, b), encoding="utf-8-sig")', []),
+    # The nested call is judged too, and its encoding= does not count for the outer call.
+    ('open(json.load(open(p))["out"], "wb")', [OPEN]),
+    ('open(Path(p).read_text(encoding="utf-8"), "wb")', [READ]),
+    ('open(target(p, encoding="utf-8-sig"), "w")', [OPEN]),
+    # Kernel pseudo-files stay exempt; a quoted fragment hides no real open.
+    ('open(Path("/proc/1/stat"), encoding="utf-8")', []),
+    ('log("open("); open(str(p), "w")', [OPEN]),
+])
+def test_nested_call_is_judged_by_the_outer_call(linter, tmp_path, source, expected):
+    path = tmp_path / "input.py"
+    path.write_text(source + "\n", encoding="utf-8")
+    assert [rule.name for _, _, rule in linter.scan_file(path, linter.FOOTGUNS)] == expected

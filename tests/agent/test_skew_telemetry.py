@@ -161,6 +161,16 @@ class TestT1SkewTelemetry:
             assert "ratio=0.500" in lines[0]
 
 
+    def test_sample_sink_has_no_bom(self, compressor, tmp_path):
+        """A BOM lands at the head on the first append, and mid-file when two processes open the empty sink."""
+        for _ in range(2):
+            compressor.note_rough_sent(1000)
+            compressor.update_from_response({"prompt_tokens": 800, "completion_tokens": 5})
+        data = (tmp_path / "state" / "skew-samples.log").read_bytes()
+        assert data.count(b"COMPACTION_SKEW") == 2
+        assert b"\xef\xbb\xbf" not in data
+
+
 class TestT1NeverRaises:
     """INV-2: the emit is best-effort — a broken handler / missing attr must never
     propagate out of record_skew_from_real into the live turn."""

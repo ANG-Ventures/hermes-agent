@@ -125,3 +125,20 @@ def test_jobs_lock_excludes_another_process(tmp_path, monkeypatch):
     # Once the child has released, the lock is freely acquirable again.
     with jobs._jobs_lock():
         pass
+
+
+def test_jobs_lock_handle_writes_no_bom(tmp_path, monkeypatch):
+    """The section rewinds its append handle, so utf-8-sig would put a BOM before every write through it."""
+    monkeypatch.setattr(jobs, "CRON_DIR", tmp_path / "cron")
+    monkeypatch.setattr(jobs, "JOBS_FILE", tmp_path / "cron" / "jobs.json")
+    monkeypatch.setattr(jobs, "OUTPUT_DIR", tmp_path / "cron" / "output")
+
+    def acquire_and_write(lock_fd, timeout):
+        lock_fd.write("holder\n")
+        return True
+
+    monkeypatch.setattr(jobs, "_acquire_flock", acquire_and_write)
+    for _ in range(2):
+        with jobs._jobs_lock():
+            pass
+    assert jobs._jobs_lock_file().read_bytes().split() == [b"holder", b"holder"]
