@@ -5,6 +5,7 @@ GatewayRunner, authority, delivery ledger and boot redelivery on both chat queue
 ``test_owed_attachment_resend.py``; only the model part of the turn is a stand-in.
 """
 import asyncio
+import threading
 
 import pytest
 
@@ -91,6 +92,43 @@ async def test_the_next_boot_sends_each_missing_file_once(monkeypatch, tmp_path,
     assert waiting == (kind, files[2].name, '', files[2].read_bytes()), 'never started: no duplicate is possible'
     assert await _boot(chat, monkeypatch) == []
     assert set(_stored('delivery_obligations', 'state')) == {'delivered'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stopped', [False, True])
+async def test_a_teardown_while_the_files_are_read_still_owes_the_reply(
+        monkeypatch, tmp_path, durable_chat_queue, stopped):
+    """Nothing is in the ledger yet, and the turn goes on as if the reply was delivered."""
+    [file] = _files(monkeypatch, tmp_path, 'report.pdf')
+    reading, read = threading.Event(), threading.Event()
+
+    class SlowRead(Closing):
+        def extract_media(self, content):
+            reading.set()
+            assert read.wait(30)
+            return super().extract_media(content)
+    chat = await _queued_first(monkeypatch, SlowRead(), f'here MEDIA:{file}')
+    chat.follow_up.clear()
+    await async_wait_until(reading.is_set, what='the read')
+    try:
+        if stopped:
+            await chat.say('/stop')
+            await async_wait_until(lambda: chat.returned == [True], what='the turn to go on')
+        teardown = asyncio.create_task(chat.adapter.cancel_background_tasks())
+        await asyncio.sleep(0)
+        chat.adapter.closed.set()  # the read may outlast the teardown's patience
+    finally:
+        read.set()
+    await teardown
+    await _cut(chat, 'durable')
+    assert not [post for post in chat.adapter.posted if 'here' in post[0] or len(post) > 1]
+    posts = await _boot(chat, monkeypatch)
+    if stopped:
+        assert posts == []
+        return
+    text, sent = posts
+    assert 'here' in text[0] and sent == ('document', 'report.pdf', '', file.read_bytes())
+    assert await _boot(chat, monkeypatch) == []
 
 
 @pytest.mark.asyncio

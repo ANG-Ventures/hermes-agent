@@ -238,11 +238,12 @@ async def stoppable_reply(runner, route, source, adapter, send):
     """Await *send*, a reply that goes out inside its own turn (a follow-up is chained to it). Neither /stop, /new nor
     the teardown of *adapter* cancels a claimed turn, so there *send* is a task of its own, which they cut as any other
     reply's sender. True, as for a delivered reply, when one did, and the turn goes on: after /stop or /new nothing is
-    owed, after a teardown the next boot sends what the ledger still owes."""
+    owed, after a teardown the next boot sends what the ledger still owes (``ReplySend``)."""
     if not (route and executing_admission.get()):
         return await send
+    from gateway.platforms.base_attachment_ledger import ReplySend
     from gateway.session_authorities import active_authority
-    sender = asyncio.create_task(send)
+    sender = ReplySend(send)
     _owe(active_authority(runner), route, sender, source, asyncio.Event())
     _end_with_adapter(adapter, sender)
     try:
