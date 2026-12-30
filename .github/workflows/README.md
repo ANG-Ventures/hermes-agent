@@ -42,7 +42,7 @@ pull_request / push main
  │                             ├─ e2e-desktop-update.yml (release/dispatch only)
  │                             ├─ desktop-perf.yml (release/dispatch only; advisory, not in all-checks-pass)
  │                             ├─ repo-guards.yml (one job: every cheap guard as a lane-gated step)
- │                             └─ all-checks-pass  ← the ONLY required branch-protection check
+ │                             └─ all-checks-pass  ← the one verdict job, `All required checks pass`
  │                                                   (+ the CI timing report steps)
  ├─ docker.yml   (own run; build/test, push :main on main)
  ├─ nix.yml      (own run; nix flake check)
@@ -194,7 +194,7 @@ first use.
 
 ## Regular CI: `ci.yaml`
 
-**Name:** `CI`. **Required check:** `All required checks pass (v2)`.
+**Name:** `CI`. **Verdict check:** `All required checks pass` (see [the gate](#the-gate-all-checks-pass)).
 
 ### Triggers
 
@@ -261,7 +261,7 @@ of every suite that reads it.
 
 | Job (check name) | Workflow | Runs when | Skipped when |
 |---|---|---|---|
-| Detect affected areas (lanes, then the Python slice plan) | inline | always | never |
+| Detect affected areas (lanes, then the Python slice plan) | inline | every run except a draft PR's | draft PRs, unless `vars.CI_RUN_ON_DRAFTS` is `1` |
 | Python tests | `tests.yml` | `python` or `e2e` or `e2e_upgrade` | none of those lanes |
 | ↳ `Run tests (1/6 … 6/6)` | | always inside `tests.yml` | |
 | ↳ `e2e` | | `e2e` lane (release or dispatch) | every PR and every push to `main` |
@@ -286,7 +286,7 @@ of every suite that reads it.
 | Desktop update E2E | `e2e-desktop-update.yml` | `e2e_desktop_update` (release or dispatch) | PRs and pushes |
 | Desktop perf (advisory) | `desktop-perf.yml` | `e2e_desktop_perf` (release or dispatch). Never required: not in `all-checks-pass`, and its job is `continue-on-error`, so a regression shows red without failing the release's `ci` result. Compares the commit under test with the previous canary/stable tag on the same VM; table in the step summary, JSON + Markdown in the `desktop-perf-<sha>` artifact | PRs and pushes |
 | Docs Site | `docs-site-checks.yml` | `site` | no site change |
-| Repository guards | `repo-guards.yml` (one job) | **always** | never |
+| Repository guards | `repo-guards.yml` (one job) | **whenever `detect` succeeds** | draft PRs, with `detect` |
 | ↳ No committed infographics / profile archives / case collisions / large blobs / lazy_deps imports / stale icons (steps) | | always | never |
 | ↳ Deny unrelated histories (step) | | `pull_request` only | push, dispatch, release |
 | ↳ Check contributors (step) | | `python` or `catalog` | neither |
@@ -295,7 +295,7 @@ of every suite that reads it.
 | ↳ Prompt surface diff (advisory steps) | | PR and `python` | push, or no Python change |
 | ↳ Lint Docker scripts (steps) | | `docker_meta` | no Docker meta change |
 | ↳ Supply-chain scan / PyPI upper bounds (steps) | | PR and `scan` / `deps` | push, or neither lane |
-| All required checks pass (v2) | inline | `always()` | never |
+| All required checks pass | inline | after every job in its `needs`, whatever their results | draft PRs, unless `vars.CI_RUN_ON_DRAFTS` is `1`. A cancelled PR run ends it `cancelled` |
 | ↳ CI timing report and execution budget check (advisory steps of the gate job) | | `always()`. Saves a baseline on `main`; makes a diff report on PRs and checks per-lane execution budgets (`scripts/ci/ci_budgets.json`) | never |
 
 Steps inside one job keep what told the old jobs apart: the lane gate is the step's
@@ -312,9 +312,11 @@ ones. OSV runs on a weekly schedule.
 
 ### The gate: `all-checks-pass`
 
-The gate writes `toJSON(needs)` to a file. `ci.yaml` and its fallback copy `ci-local.yaml` judge it the same way:
+The gate writes `toJSON(needs)` to a file. `ci.yaml` and its fallback copy `ci-local.yaml` name the
+job `All required checks pass`, start it on the same `if:` and judge it the same way. `ci-local.yaml` has no
+`pull_request` trigger today (dispatch or call only), so the PR cases below happen only in `ci.yaml`.
 
-- **Every run, PRs included:** `scripts/ci/evaluate_needs.py`. Any result other than `success` or `skipped`
+- **Whenever the gate job starts:** `scripts/ci/evaluate_needs.py`. Any result other than `success` or `skipped`
   fails the gate. A skip also fails when `detect` selected the job's lane, for the jobs listed in its
   `_expected_jobs`: `tests`, `tests-os`, `lint`, `js-tests`, `bootstrap-installer`, `docs-site`,
   `repo-guards` (runs on every event) and `review-labels`. Any other job may skip. A job left out of the
@@ -322,12 +324,17 @@ The gate writes `toJSON(needs)` to a file. `ci.yaml` and its fallback copy `ci-l
 - **Release mode (`inputs.release`), in addition:** `scripts/ci/required_results.py --release`. Every job must
   be `success`; only the PR-only `review-labels` may skip. The other PR-only checks are steps of
   `repo-guards`, so they never reach the gate as a skip.
-- **Cancelled PR runs:** the gate job does not start and ends `cancelled`, never green. Upstream's
+- **Draft PRs:** the gate job ends `skipped` and the evaluator does not run, unless `vars.CI_RUN_ON_DRAFTS` is
+  `1`. That is not a verdict. Marking the PR ready starts a new run (`ready_for_review`).
+- **Cancelled PR runs:** a gate job that has not started ends `cancelled`, never green. Upstream's
   `--allow-superseded`, which lets a cancelled duplicate run pass, is not used here.
+- **Other cancelled runs (push, merge queue, dispatch, release):** the `if:` still starts the gate, and a
+  `cancelled` job in its `needs` fails it. A run cancelled while still queued has no jobs and so no verdict.
 
-Branch protection requires only this check. The `(v2)` suffix is deliberate.
-When a new job joins the required set, bump the version here and in the
-`protect-main` ruleset together, so old greens on open PRs stop counting.
+What the gate checks, release mode included, is set in the YAML. Whether a merge needs this check is a
+repository setting (branch protection or a ruleset) that no file here controls; read it with `gh api repos/<owner>/<repo>/branches/main`
+and `gh api repos/<owner>/<repo>/rules/branches/main`. Keep the name the same in both workflows and without a
+version suffix: `gateway/kanban_owner_wake.py` matches that name.
 
 ### Release mode (`inputs.release == true`)
 
@@ -361,8 +368,8 @@ turn on the E2E suites. Only a release or a dispatch runs them.
 
 ## Standalone PR / main checks
 
-Each of these has its own run and its own check. They are not required by
-branch protection.
+Each of these has its own run and its own check. The `ci.yaml` gate does not
+wait for them.
 
 | Workflow | Triggers | Runs / skips | Manual trigger |
 |---|---|---|---|

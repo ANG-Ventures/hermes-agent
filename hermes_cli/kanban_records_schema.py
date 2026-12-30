@@ -435,6 +435,7 @@ def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3
     """One open run per card, and the card's claim columns are a copy of that run's (caller's transaction; after the
     table rebuild, which drops a table's indexes and triggers). A run left open on a closed card is ended and handed to
     ``closed_run``. A board that still has two open runs for a card gets no index and an error in the log, and works on."""
+    mirrored = _has_claim_mirror(conn)
     ended = [r[0] for r in conn.execute("SELECT r.id FROM task_runs r CROSS JOIN tasks t ON t.id = r.task_id "
                                         f"WHERE r.ended_at IS NULL AND t.status IN {_CLOSED}").fetchall()]
     for run_id in ended:
@@ -443,8 +444,11 @@ def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3
                      (int(time.time()), run_id))
         conn.execute("UPDATE tasks SET current_run_id = NULL WHERE current_run_id = ?", (run_id,))
         closed_run(conn, run_id)
-    conn.execute(f"{_CLEAR_CLAIM} WHERE status IN {_CLOSED} "
-                 "AND (claim_lock IS NOT NULL OR claim_expires IS NOT NULL OR worker_pid IS NOT NULL)")
+    if not mirrored:
+        # Walks every closed card, so once per board: from then on the end of a card's run clears its claim, also when
+        # a hand-written UPDATE closed the card (the loop above, or ``end_orphaned_terminal_runs``, ends that run).
+        conn.execute(f"{_CLEAR_CLAIM} WHERE status IN {_CLOSED} "
+                     "AND (claim_lock IS NOT NULL OR claim_expires IS NOT NULL OR worker_pid IS NOT NULL)")
     double = [r[0] for r in conn.execute("SELECT task_id FROM task_runs WHERE ended_at IS NULL "
                                          "GROUP BY task_id HAVING COUNT(*) > 1 ORDER BY task_id")]
     if double:
@@ -453,7 +457,7 @@ def enforce_one_open_run(conn: sqlite3.Connection, closed_run: Callable[[sqlite3
             conn.execute("PRAGMA database_list").fetchone()[2], ", ".join(double))
     else:
         conn.execute(ONE_OPEN_RUN_INDEX)
-    if not _has_claim_mirror(conn):
+    if not mirrored:
         # Until now the readers acted on the card's copy: where the two differ it wins, once.
         conn.execute(f"UPDATE task_runs SET ({_CLAIM}) = (SELECT {_CLAIM} FROM tasks WHERE id = task_runs.task_id) "
                      "WHERE ended_at IS NULL AND id IN (SELECT current_run_id FROM tasks WHERE status = 'running')")

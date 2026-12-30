@@ -9878,13 +9878,13 @@ def drop_cron_receipts(conn: sqlite3.Connection) -> int:
 
 
 def scrub_archive_cron_receipts(db_path: Path) -> None:
-    """Clear the receipts in an imported archive's database BEFORE it is published as a board,
-    with the archive's own triggers off, and refuse the archive if any survive
-    (Prism 5287aa206aa9: a trigger in the archive could skip the clearing UPDATE). Run on the
-    private staged copy only. Raises ``ValueError`` when a receipt is still present."""
+    """Clear the receipts in an imported archive's private staged database BEFORE it is published as a board, with its own
+    triggers off, and raise ``ValueError`` if any survive (Prism 5287aa206aa9: one could skip the clearing UPDATE)."""
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     with contextlib.closing(connect_tracked(db_path)) as conn:
+        # A checkpointed board's triggers call this where they cannot be switched off (Python 3.11).
+        conn.create_function("hermes_linear_checkpoint_dirty", 2, lambda *_: 1)
         if hasattr(conn, "setconfig") and hasattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER"):
             conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(task_comments)")}

@@ -219,6 +219,7 @@ async def test_undo_evicts_cached_agent_under_profile_namespaced_key():
 
     class _Entry:
         session_id = "sid"
+        session_key = "agent:work:telegram:dm:123"
         last_prompt_tokens = 0
 
     class _Store:

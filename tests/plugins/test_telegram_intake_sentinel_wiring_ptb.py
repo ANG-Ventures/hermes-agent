@@ -327,7 +327,7 @@ async def test_his_message_gets_a_receipt_from_the_real_update(monkeypatch):
     app, rows = adapter._app, []
     monkeypatch.setattr(owner_receipts, "_active", SimpleNamespace(
         owner_ids={"telegram": frozenset({"571820863"})}, profile="default", knows=lambda *_a: False,
-        add=lambda _platform, _profile, row: rows.append((row["event"], row["message_id"], row["forwarded"]))))
+        take=lambda _platform, _profile, row, _read_back: rows.append((row["event"], row["message_id"], row["forwarded"]))))
     him = {"id": 571820863, "is_bot": False, "first_name": "Ace"}
     message = {"message_id": 7, "date": 1798550000, "from": him, "chat": {"id": 571820863, "type": "private"}, "text": "restart"}
     origin = {"type": "user", "date": 1798540000, "sender_user": {"id": 5, "is_bot": False, "first_name": "X"}}
