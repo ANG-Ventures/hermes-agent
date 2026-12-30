@@ -56,7 +56,7 @@ def _native_card(tmp_path, monkeypatch, on=True, first=None):
 
 def _rule(monkeypatch, refused, body_rule=False):
     """A rule of the board that refuses the text ``refused``."""
-    def check(conn, fields):
+    def check(conn, fields, **_):
         if any(refused in (text or "") for _, text in fields):
             raise ValueError("synthetic rule")
 
