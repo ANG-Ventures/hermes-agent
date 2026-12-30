@@ -172,12 +172,15 @@ def test_clarify_tool_batch_route_answers_and_stops_together(adapter_cls, outcom
     assert [r["user_response"] for r in result["responses"]] == [None, None]
 
 
-@pytest.mark.parametrize(("platform", "hinted"), [("local", False), ("telegram", True)])
-def test_skip_hint_only_on_messaging_platforms(platform, hinted):
+@pytest.mark.parametrize(("platform", "button", "hinted"), [
+    ("local", False, False), ("telegram", False, True), ("discord", True, False)])
+def test_skip_hint_only_where_the_card_has_no_skip_control(platform, button, hinted):
     """The messaging "Reply \"skip\"" hint is for chat adapters, where a typed reply answers the card.
-    A local viewer (TUI / Desktop / CLI) renders a modal with its own skip key, as on main (row 8)."""
+    A local viewer (TUI / Desktop / CLI) renders a modal with its own skip key, as on main (row 8).
+    A card with a Skip button needs no hint either."""
     from gateway.config import Platform
     adapter = _CardAdapter()
+    adapter.clarify_has_skip_button = button
     from gateway.run_turn_runner import TurnRunner
     from approval import clarify_gateway as cm
     runner = object.__new__(TurnRunner)
