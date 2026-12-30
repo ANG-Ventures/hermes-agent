@@ -529,6 +529,13 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))
 
 
+def is_imported(conn: sqlite3.Connection) -> bool:
+    """Whether this board came from an archive: the import marks every card, or names the source board."""
+    return bool(conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM task_events WHERE kind = 'imported') "
+        "OR EXISTS (SELECT 1 FROM board_identity WHERE source_board_id IS NOT NULL)").fetchone()[0])
+
+
 def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,
                 message: Optional[str] = None, by: Optional[str] = None) -> None:
     now = int(time.time())

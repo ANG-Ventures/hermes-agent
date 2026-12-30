@@ -28,6 +28,7 @@ from typing import Optional
 
 from hermes_cli import kanban_actors
 from hermes_cli.kanban_identity import actor_answer, actor_evaluation, actor_mode, inherited_card, resolve_actor
+from hermes_cli.kanban_records_schema import is_imported
 
 # Statuses whose creation intent is "queue this for work". Only these are
 # overridden — an explicit ``blocked`` (the human-ops/R3 gate) or an already
@@ -252,13 +253,6 @@ def body_needs_ruling(body: Optional[str]) -> bool:
     return bool(body) and bool(_NEEDS_RULING_RE.search(body))
 
 
-def _imported_board(conn) -> bool:
-    """Whether this board came from an archive: the import marks every card, or names the source board."""
-    return bool(conn.execute(
-        "SELECT EXISTS (SELECT 1 FROM task_events WHERE kind = 'imported') "
-        "OR EXISTS (SELECT 1 FROM board_identity WHERE source_board_id IS NOT NULL)").fetchone()[0])
-
-
 def _may_dispatch(conn, comment) -> bool:
     """A ruling author's comment, read with ``records.actors`` on. Only direct proof counts: a scoped signing grant
     never authorized dispatch, even if its signer is a ruling author.
@@ -268,7 +262,7 @@ def _may_dispatch(conn, comment) -> bool:
     have none either, so there a ruling needs proof."""
     proof = comment["actor_proof"]
     if proof is None:
-        return not _imported_board(conn)
+        return not is_imported(conn)
     return (
         proof in ("gateway", "token") and kanban_actors.may_rule(resolve_actor(comment["author"]), proof))
 
