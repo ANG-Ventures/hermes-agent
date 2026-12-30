@@ -64,6 +64,8 @@ async def _boot(home, phase):
     runner._handle_message = handle
     if phase == 'handoff':
         async def before_close(*args, **kwargs):
+            queued = db.admissions.list(session_id=args[0].session_id)
+            assert sum(r.status == 'queued' and r.intent == 'redirect' for r in queued) == 1
             log('handoff')
             os.kill(os.getpid(), signal.SIGKILL)
         owner.resolve_unknown_as_owner = before_close
@@ -73,7 +75,15 @@ async def _boot(home, phase):
         source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42')
         schedule = owner._schedule
         owner._schedule = lambda ref: None
-        for text in ('question', 'next'):
+        if phase == 'wake':
+            seed = MessageEvent(text='seed', source=source, message_id='seed')
+            with native_callback(runner, seed, home):
+                receipt = await owner.admit_native(seed)
+            db.admissions.cancel(epoch=owner.epoch, admission_id=receipt.admission_id)
+            event = MessageEvent(text='question', source=source, internal=True, allow_gateway_control=False,
+                                 metadata={'gateway_session_id': receipt.ref.session_id})
+            await owner.admit_automation(adapter, event, '["completion","probe",1]')
+        for text in (() if phase == 'wake' else ('question', 'next')):
             event = MessageEvent(text=text, source=source, message_id=text)
             with native_callback(runner, event, home):
                 receipt = await owner.admit_native(event)
@@ -92,7 +102,7 @@ def _process(home, phase):
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='SIGKILL')
-@pytest.mark.parametrize('case', ['cut', 'early', 'user_stop', 'user_reset', 'unsafe', 'reply', 'flush', 'again', 'handoff'])
+@pytest.mark.parametrize('case', ['cut', 'wake', 'early', 'user_stop', 'user_reset', 'unsafe', 'reply', 'flush', 'again', 'handoff'])
 def test_boot(tmp_path, case):
     (tmp_path / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
     _process(tmp_path, 'cut' if case in ('again', 'handoff') else case)
@@ -101,9 +111,10 @@ def test_boot(tmp_path, case):
     _process(tmp_path, 'finish')
     events = (tmp_path / 'events').read_text()
     runs = [line.split() for line in events.splitlines() if line.startswith('run ')]
-    resumes = 2 if case == 'again' else int(case in ('cut', 'early', 'handoff'))
-    assert [row[1] for row in runs] == ['question'] * (1 + resumes) + ['next']
-    assert runs[-1][2::2] == ['1', 'None']
+    resumes = 2 if case == 'again' else int(case in ('cut', 'wake', 'early', 'handoff'))
+    assert [row[1] for row in runs] == ['question'] * (1 + resumes) + ([] if case == 'wake' else ['next'])
+    if case != 'wake':
+        assert runs[-1][2::2] == ['1', 'None']
     for i in range(1, resumes + 1):
         assert (runs[i][2], runs[i][4]) == (str(i + 1), runs[i-1][3])
     if case in ('reply', 'flush'):
