@@ -760,3 +760,26 @@ def test_a_summary_written_while_the_ids_are_trimmed_keeps_its_ids(chats, ids):
             return conn.execute(sql, *args)
     assert SummaryDAG.trim_deleted_messages(ThenASummary()) == 5
     assert ids() == {named[-1]}
+
+
+def test_ids_that_only_a_summary_removed_by_new_names_stay(chats, ids):
+    """``/new`` keeps the deep summary and notes the sources of those it removed: the way from it to its messages."""
+    chats.engine.on_session_start("old", platform="cli", context_length=200_000)
+    named = chats.say("old", "the walrus")
+    middle = chats.summarize("old", "middle", [chats.summarize("old", "low", named)], "nodes")
+    chats.summarize("old", "high", [middle], "nodes", depth=2)
+    chats.engine.on_session_reset()
+    chats.engine.on_session_start("new", platform="cli", context_length=200_000)
+    assert chats.engine.carry_over_new_session_context("old", "new") == 1
+    chats.say("new", "x")
+    chats.delete("old")
+    assert ids() == set(named) and chats.summaries() == {"high"}
+    chats.delete("new")
+    assert chats.summaries() == set()
+
+
+def test_an_engine_handed_to_another_home_names_that_home_too(chats, tmp_path):
+    engine = LCMEngine(config=LCMConfig(database_path=str(chats.home / "lcm.db")), hermes_home=str(chats.home))
+    engine.on_session_start("a", platform="cli", context_length=200_000, hermes_home=str(tmp_path))
+    engine.shutdown()
+    assert SummaryDAG.other_homes(chats.engine._dag.connection, chats.home / "lcm.db", str(chats.home)) == [str(tmp_path)]
