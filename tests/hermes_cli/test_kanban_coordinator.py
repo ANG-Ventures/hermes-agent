@@ -15,6 +15,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -455,6 +456,96 @@ def test_a_forwarded_call_keeps_the_callers_input_identity_and_limits(hosts, mon
         assert [x.filename for x in kb.list_attachments(conn, task)] == ["report.txt"]
         assert json.loads(conn.execute("SELECT metadata FROM task_runs WHERE task_id = ? ORDER BY id DESC",
                                        (other,)).fetchone()[0])["from"] == "a"
+
+
+@pytest.mark.parametrize("option", [["--coverage", "-"], ["--coverage", "@-"], ["--json", "-"], ["--json", "@-"],
+                                    ["--coverage=-"]], ids=" ".join)
+def test_piped_coverage_reaches_the_boards_home(hosts, option):
+    """Every spelling ``kanban_verb_input.resolve_json`` reads stdin for, as with the board here."""
+    a, _ = hosts("a"), hosts("b")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="on b", assignee="alpha")
+    call = ("request-changes", task, "--body", "fix it", "--finding", "one", "--lens", "all=done", "--why", *option)
+    here = _cli(*call, stdin='{"batch_id": "piped"}')
+    hosts("a")
+    away = _cli(*call, stdin='{"batch_id": "piped"}')
+    assert '"batch_id": "piped"' in here.stdout, here.stdout + here.stderr
+    assert (away.returncode, away.stdout) == (here.returncode, here.stdout), away.stderr
+
+
+@pytest.mark.parametrize("spelling", ["-", "@-", "@{path}"])
+def test_coverage_alone_is_read_like_json(hosts, tmp_path, spelling):
+    """Without ``--finding`` or ``--lens``; the reason comes from a pipe, which can be read once."""
+    a, _ = hosts("a"), hosts("b")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="on b", assignee="alpha")
+    record = json.dumps({"lenses": {"contract": "done", "execution": "done", "mutation": "done"}, "findings": 1,
+                         "items": ["one"], "review_minutes": 1, "batch_id": "piped", "head_sha": "n/a: none"})
+    (tmp_path / "coverage.json").write_text(record, encoding="utf-8")
+    option = spelling.format(path=tmp_path / "coverage.json")
+
+    def ask() -> subprocess.CompletedProcess:
+        script = 'printf "fix it" | { exec 4<&0; "$@" --body-file /dev/fd/4 <&3; }'
+        with tempfile.TemporaryFile() as piped:
+            piped.write(record.encode())
+            piped.seek(0)
+            return subprocess.run(["sh", "-c", f"exec 3<&0; {script}", "sh", sys.executable, "-m", "hermes_cli.main",
+                                   "kanban", "request-changes", task, "--why", "--coverage", option], stdin=piped,
+                                  capture_output=True, text=True, encoding="utf-8", timeout=120, check=False)
+
+    here = ask()
+    hosts("a")
+    away = ask()
+    assert '"batch_id": "piped"' in here.stdout and "input:" not in here.stdout.replace("request-changes input:", ""), (
+        here.stdout + here.stderr)
+    assert (away.returncode, away.stdout) == (here.returncode, here.stdout), away.stderr
+
+
+def _cli_with_silent_stdin(*argv: str) -> tuple[int, str]:
+    """``_cli`` whose stdin stays open and never says anything: a call that waits for it does not end."""
+    with tempfile.TemporaryFile("w+", encoding="utf-8") as out, subprocess.Popen(
+            [sys.executable, "-m", "hermes_cli.main", "kanban", *argv], stdin=subprocess.PIPE, stdout=out,
+            stderr=subprocess.STDOUT) as proc:
+        try:
+            code = proc.wait(60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            pytest.fail(f"waited for stdin: {argv}")
+        out.seek(0)
+        return code, out.read()
+
+
+REFUSED_WHATEVER_STDIN_HOLDS = {
+    "no reason": (["--coverage", "-"], "reason: missing"),
+    "json and coverage": (["--body", "fix", "--json", "{}", "--coverage", "-"], "same input; pass one"),
+    "stdin twice": (["--body-file", "-", "--coverage", "-"], "--body-file and --coverage both name stdin"),
+    "text twice": (["again", "--body-file", "-", "--finding", "one"], "text given twice"),
+    "empty text file": (["--body-file", os.devnull, "--json", "-"], "reason: missing"),
+    "bad lens": (["--body", "fix", "--lens", "x", "--json", "-"], "want NAME=STATE"),
+}
+
+
+@pytest.mark.parametrize("options,said", REFUSED_WHATEVER_STDIN_HOLDS.values(), ids=REFUSED_WHATEVER_STDIN_HOLDS)
+def test_a_refused_request_changes_does_not_wait_for_stdin(hosts, options, said):
+    a, _ = hosts("a"), hosts("b")
+    kco.write_pointer(a, kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd=REMOTE_CMD, epoch=1))
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="on b", assignee="alpha")
+    here = _cli_with_silent_stdin("request-changes", task, *options)
+    hosts("a")
+    away = _cli_with_silent_stdin("request-changes", task, *options)
+    assert here[0] == 2 and said in here[1]
+    assert away == here
+
+
+def test_slash_request_changes_never_reads_the_process_stdin(hosts):
+    """In a gateway or the CLI, stdin is that process's own."""
+    from hermes_cli import kanban
+    with kbc.connect_closing() as conn:
+        task = kb.create_task(conn, title="here", assignee="alpha")
+    assert "not available from /kanban" in kanban.run_slash(f"request-changes {task} --body fix --coverage -")
 
 
 def test_the_boards_home_switches_off_another_computers_harness_sessions(hosts, monkeypatch):

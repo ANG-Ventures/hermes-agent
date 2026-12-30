@@ -1,11 +1,12 @@
-"""Mem0 memory plugin — MemoryProvider interface.
+"""Fleet memory plugin — MemoryProvider interface. The name mem0 is historical.
 
-Server-side LLM fact extraction, semantic search with reranking, and
-automatic deduplication via the Mem0 Platform API.
+The store is picked by mem0.json ``backend`` (README "Backends"). The fleet's profiles are on
+``hindsight`` since 2026-12-24 (hindsight_backend.py); ``mem0``, the default, is the Mem0 Platform
+API or a self-hosted mem0 server.
 
 Original PR #2933 by kartik-mem0, adapted to MemoryProvider ABC.
 
-Config via environment variables:
+Config of the mem0 backend via environment variables:
   MEM0_API_KEY       — Mem0 Platform API key (required)
   MEM0_HOST          — Self-hosted OSS server URL (direct REST mode)
   MEM0_ADMIN_API_KEY — Self-hosted OSS server admin API key
@@ -1072,7 +1073,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _record_success(self):
         if self._consecutive_failures >= _BREAKER_THRESHOLD:
-            logger.warning("Mem0 circuit breaker closed: the store answered again.")
+            logger.warning("Memory store circuit breaker closed: the store answered again.")
         self._consecutive_failures = 0
 
     def _read_failure_text(self, what: str, exc: Exception) -> str:
@@ -1082,7 +1083,7 @@ class Mem0MemoryProvider(MemoryProvider):
         from .capture_drain import _classify_add_error
         if _classify_add_error(exc) == "deterministic_client_error":
             return f"{what}: {exc}"
-        return (f"{what}: mem0 memory store is DOWN or unreachable ({exc}). This is NOT an empty "
+        return (f"{what}: memory store is DOWN or unreachable ({exc}). This is NOT an empty "
                 f"result: tell the user memory is unavailable right now.")
 
     def _record_failure(self):
@@ -1092,7 +1093,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._breaker_open_until = time.monotonic() + _BREAKER_COOLDOWN_SECS
             if not was_open:
                 logger.warning(
-                    "Mem0 circuit breaker tripped after %d consecutive failures. "
+                    "Memory store circuit breaker tripped after %d consecutive failures. "
                     "Pausing API calls for %ds.",
                     self._consecutive_failures, _BREAKER_COOLDOWN_SECS,
                 )
@@ -1804,10 +1805,10 @@ class Mem0MemoryProvider(MemoryProvider):
         if self._read_only:
             return {"error": "Memory is read-only for this profile. Nothing was stored.", "verdict": "refused"}
         if not str((self._config or {}).get("user_id") or "").strip():
-            return {"error": "memory_remember needs a configured mem0 user_id (pin_user_id or MEM0_USER_ID); "
+            return {"error": "memory_remember needs a configured user_id (pin_user_id or MEM0_USER_ID); "
                              "refusing to write into a default bucket.", "verdict": "refused"}
         if self._is_breaker_open() and not self._window_open():
-            return {"error": "Mem0 temporarily unavailable. The change was NOT applied. Re-issue it when the "
+            return {"error": "Memory store temporarily unavailable. The change was NOT applied. Re-issue it when the "
                              "store is back.", "verdict": "error"}
         from .capture_scrub import scan as _secret_scan
         if (hits := _secret_scan(fact) + _secret_scan(supersedes or "")):
@@ -1911,7 +1912,7 @@ class Mem0MemoryProvider(MemoryProvider):
             logger.warning("memory_conclude could not be queued (fact NOT stored): %s", e)
             return None
         logger.warning("memory_conclude queued for retry (store unreachable: %s)", reason[:200])
-        return json.dumps({"result": "queued (store unreachable); will land when mem0 is back",
+        return json.dumps({"result": "queued (store unreachable); will land when the store is back",
                            "queued": True})
 
     def _conclude_payload(self, conclusion: str) -> Dict[str, Any]:
@@ -2243,7 +2244,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     if handle.answered:
                         self._recall_side()._record_success()
                     self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
-        mem0_block = f"## Mem0 Memory\n{mem0_text}" if mem0_text else ""
+        mem0_block = f"## Fleet Memory\n{mem0_text}" if mem0_text else ""
         if handle.docs is not None:
             own = handle.query == query and handle.session_id and session_id == handle.session_id
             return gbrain_recall.join_blocks(mem0_block, handle.docs.block(handle.deadline) if own else "")
@@ -2291,7 +2292,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._prefetch_docs = ""
         # mem0 block is rendered EXACTLY as before (byte-identical when docs off, INV-6/AC1);
         # the document block is strictly additive and only joined when present (INV-3a/m2).
-        mem0_block = f"## Mem0 Memory\n{result}" if result else ""
+        mem0_block = f"## Fleet Memory\n{result}" if result else ""
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
     def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[str], None]] = None,
@@ -2820,7 +2821,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete())
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete(), config=self._config)
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
@@ -2837,12 +2838,12 @@ class Mem0MemoryProvider(MemoryProvider):
         if side._is_breaker_open() and not (tool_name in ("memory_forget", "memory_delete") and self._window_open()) and not (
                 tool_name in ("memory_forget", "memory_delete") and self._save_waits(args)):
             if tool_name == "memory_conclude" and args.get("conclusion"):
-                queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
-                if queued is not None:
+                if (queued := self._queue_conclude(args["conclusion"], "circuit breaker open")) is not None:
                     return queued
             left = max(0, int(side._breaker_open_until - time.monotonic()))
+            store = self._host if side is self else str((self._config or {}).get("hindsight_host") or "").strip()
             return tool_error(
-                f"mem0 memory store is DOWN ({self._host or 'mem0 cloud'}: {side._consecutive_failures} "
+                f"memory store is DOWN ({_url_origin(store) if store else 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
                 f"do not answer as if nothing was stored."

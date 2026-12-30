@@ -10,6 +10,9 @@ registrations stay live until then, and stay live if the new tree fails to impor
 in ``sys.modules`` with its ``__path__`` on its own copy, so anything built from it (a cached agent's client)
 imports even its not-yet-loaded files from that version: every object runs one version end to end, never a mix.
 
+Processes share one copy per tree version (``providers.shared_snapshots``). The rest of this text is about the
+private copy a process makes where it cannot share.
+
 The copies are read for the whole life of the process, so they live under ``<root>/runtime/provider-plugins`` (the
 Hermes root, which deleting a profile never removes) and not in a temp dir that is cleaned by age (#156493). A
 process that takes the setup lock makes an ``owned-`` root and holds an OS lock on its ``owner.lock`` until it exits;
@@ -33,73 +36,23 @@ import shutil
 import sys
 import tempfile
 import threading
-import uuid
 from pathlib import Path
 
-from hermes_cli.home_data_layout import PROVIDER_PLUGIN_SNAPSHOT_PARTS
-from hermes_constants import get_default_hermes_root, mkdir_under_hermes_home
 from pm.filesystem import long_root
+from providers.shared_snapshots import shared_snapshot
+from providers.snapshot_files import (
+    OWNED_PREFIX, OWNER_LOCK, SETUP_LOCK, UNSWEPT_PREFIX, claim_dead_roots, copy_siblings, shares_helpers,
+    snapshot_ignore, snapshot_parent,
+)
 
 logger = logging.getLogger(__name__)
 
 # Directories inside a plugin tree that never hold code the provider imports.
 _SKIP_DIRS = frozenset({"__pycache__", ".git", "node_modules", "tests", "evals", ".venv"})
-_SNAPSHOT_IGNORE_ANY = shutil.ignore_patterns("__pycache__", ".git", "node_modules", ".venv")
-_SNAPSHOT_SKIP_DIRS_ONLY = frozenset({"tests", "evals"})  # a regular file with one of these names is runtime data
-
-
-def _snapshot_ignore(src: str, names: list[str]) -> set[str]:
-    return _SNAPSHOT_IGNORE_ANY(src, names) | {
-        n for n in names if n in _SNAPSHOT_SKIP_DIRS_ONLY and os.path.isdir(os.path.join(src, n))}
-# The directory is Hermes-private, and these names are reserved in it. A sweep reclaims "owned-" roots (made under
-# the setup lock) once their owner.lock exists and nobody holds it, and finishes "_REAPING_PREFIX" claims; entries
-# under any other name are never touched.
-_OWNED_PREFIX = "owned-"
-_UNSWEPT_PREFIX = "unswept-"
-_REAPING_PREFIX = f".reaping-{_OWNED_PREFIX}"
-_OWNER_LOCK = "owner.lock"
-_SETUP_LOCK = ".setup.lock"
 _SETUP_WAIT_SECONDS = 30
 # One directory per process for the frozen copies; removed on a normal exit, reclaimed later otherwise.
 _snapshot_root: Path | None = None
 _snapshot_lock = threading.Lock()
-
-
-def _owner_gone(root: Path) -> bool:
-    """Whether *root* has an owner lock file that nobody holds. A root without one is not provably ours (a directory
-    someone made by hand, or an owner that died between creating its root and locking it) and is left alone."""
-    from pm.filesystem import lock_fd, unlock_fd
-
-    try:
-        fd = os.open(root / _OWNER_LOCK, os.O_RDWR)
-    except FileNotFoundError:
-        return False
-    try:
-        if lock_fd(fd, wait=False):
-            unlock_fd(fd)
-            return True
-        return False
-    finally:
-        os.close(fd)
-
-
-def _claim_dead_roots(parent: Path) -> list[Path]:
-    """Rename the owned roots whose owner is gone, and the claims a sweeper killed mid-delete left behind, to fresh
-    names; the caller deletes them after releasing the setup lock, so a large dead root never holds up other
-    processes starting. A claim another sweeper is still deleting can be taken again and deleted twice: both deletes
-    ignore errors, so the cost is the duplicated work."""
-    claimed = []
-    with contextlib.suppress(OSError):
-        for entry in parent.iterdir():
-            if entry.is_symlink() or not entry.is_dir():
-                continue
-            with contextlib.suppress(OSError):  # unreadable, or another user's: not ours to judge
-                leftover = entry.name.startswith(_REAPING_PREFIX)
-                if leftover or (entry.name.startswith(_OWNED_PREFIX) and _owner_gone(entry)):
-                    claim = parent / f"{_REAPING_PREFIX}{uuid.uuid4().hex}"
-                    os.rename(entry, claim)
-                    claimed.append(claim)
-    return claimed
 
 
 def _release_root(root: Path, owner_fd: int | None, creator_pid: int) -> None:
@@ -118,31 +71,31 @@ def _new_root() -> Path:
     when the setup lock is unavailable."""
     from pm.filesystem import lock_path
 
-    parent = mkdir_under_hermes_home(get_default_hermes_root().joinpath(*PROVIDER_PLUGIN_SNAPSHOT_PARTS))
+    parent = snapshot_parent()
     try:
-        setup_fd = lock_path(parent / _SETUP_LOCK, timeout=_SETUP_WAIT_SECONDS)
+        setup_fd = lock_path(parent / SETUP_LOCK, timeout=_SETUP_WAIT_SECONDS)
     except PermissionError:  # another user's lock file: a home shared across UIDs
         setup_fd = None
     if setup_fd is None:
         # Without the setup lock a sweep could see this root before its owner lock is taken, so make it under a
         # name no sweep matches. It is still removed on a normal exit; after a crash it stays.
         logger.warning("Could not take %s; this process's provider plugin snapshots will not be reclaimed if it "
-                       "crashes, and it reclaims no others", parent / _SETUP_LOCK)
-        root = Path(tempfile.mkdtemp(prefix=_UNSWEPT_PREFIX, dir=parent))
+                       "crashes, and it reclaims no others", parent / SETUP_LOCK)
+        root = Path(tempfile.mkdtemp(prefix=UNSWEPT_PREFIX, dir=parent))
         atexit.register(_release_root, root, None, os.getpid())
         return root
     claimed: list[Path] = []
     try:
-        claimed = _claim_dead_roots(parent)
-        root = Path(tempfile.mkdtemp(prefix=_OWNED_PREFIX, dir=parent))
+        claimed = claim_dead_roots(parent)
+        root = Path(tempfile.mkdtemp(prefix=OWNED_PREFIX, dir=parent))
         try:
-            owner_fd = lock_path(root / _OWNER_LOCK, timeout=0)
+            owner_fd = lock_path(root / OWNER_LOCK, timeout=0)
         except BaseException:
             shutil.rmtree(long_root(root), ignore_errors=True)
             raise
         if owner_fd is None:
             shutil.rmtree(long_root(root), ignore_errors=True)
-            raise OSError(f"{root / _OWNER_LOCK} is held by another process")
+            raise OSError(f"{root / OWNER_LOCK} is held by another process")
     finally:
         os.close(setup_fd)
         for claim in claimed:
@@ -151,28 +104,14 @@ def _new_root() -> Path:
     return root
 
 
-def _link(target: Path, link: Path) -> None:
-    try:
-        os.symlink(target, link, target_is_directory=target.is_dir())
-    except OSError as exc:  # Windows without the symlink privilege
-        logger.warning("Could not link %s for provider plugins (%s); they will not see it", target, exc)
-
-
 def _frozen_siblings(plugin_dir: Path) -> Path | None:
-    """This process's one frozen copy of what the packages of a ``model-providers`` folder share, or None when the
-    folder holds no ``_`` helper. Helpers are imported by bare name, so a process has one version of each: every
-    tree, a reloaded one included, gets this copy, and a helper first imported late matches those already loaded.
-    An updated helper is picked up by a restart.
-
-    Only code is frozen. A data file beside the helpers is a link, so one that is re-read when it changes still is.
-    Each tree sits at ``<base>/trees/<slot>``, as deep as the folder is in its home, with the home's ``config`` and
-    ``scripts`` linked into ``<base>``: a path a plugin builds from its own ``__file__`` (``parents[3] / "config"``)
-    still resolves. Other providers are empty directories: a helper may ask whether one exists."""
-    folder = plugin_dir.parent
-    if folder.name != "model-providers" or not any(
-            p.suffix == ".py" or (p / "__init__.py").is_file() for p in folder.glob("_[!_]*")):
+    """This process's one private frozen copy of what the packages of a ``model-providers`` folder share, or None
+    when the folder holds no ``_`` helper. Helpers are imported by bare name, so a process has one version of each:
+    every tree, a reloaded one included, gets this copy, and a helper first imported late matches those already
+    loaded. An updated helper is picked up by a restart."""
+    if not shares_helpers(plugin_dir):
         return None
-    folder = long_root(folder.resolve())
+    folder = long_root(plugin_dir.parent.resolve())
     key = hashlib.sha1(str(folder).encode("utf-8", "surrogatepass"), usedforsecurity=False).hexdigest()[:16]
     shared = long_root(_snapshot_root / f"shared-{key}")
     with _snapshot_lock:
@@ -180,23 +119,7 @@ def _frozen_siblings(plugin_dir: Path) -> Path | None:
             return shared / "trees" / "shared"
         private = Path(tempfile.mkdtemp(prefix=".copy-", dir=long_root(_snapshot_root)))
         try:
-            siblings = private / "base" / "trees" / "shared"
-            siblings.mkdir(parents=True)
-            for child in folder.iterdir():
-                if child.name.startswith((".", "__")):
-                    continue
-                if child.is_dir():
-                    if child.name.startswith("_"):
-                        shutil.copytree(child, siblings / child.name, ignore=_snapshot_ignore)
-                    else:
-                        (siblings / child.name).mkdir()
-                elif child.suffix != ".py":
-                    _link(child, siblings / child.name)
-                elif child.name.startswith("_"):
-                    shutil.copy2(child, siblings / child.name)
-            for name in ("config", "scripts"):
-                if (folder.parent.parent / name).is_dir():
-                    _link(folder.parent.parent / name, private / "base" / name)
+            copy_siblings(folder, private / "base")
             os.rename(private / "base", shared)
         finally:
             shutil.rmtree(private, ignore_errors=True)
@@ -204,6 +127,11 @@ def _frozen_siblings(plugin_dir: Path) -> Path | None:
 
 
 def _snapshot(plugin_dir: Path, module_name: str) -> Path:
+    """The frozen copy of *plugin_dir* this process imports: the shared one, or its own where it cannot share."""
+    return shared_snapshot(plugin_dir) or _private_snapshot(plugin_dir, module_name)
+
+
+def _private_snapshot(plugin_dir: Path, module_name: str) -> Path:
     """A frozen copy of *plugin_dir* for *module_name* (per home, plugin and tree), named like the original
     (load errors key on it). Copied into a private directory and published by one rename, so a concurrent scan
     never imports a half-written copy; a failed copy leaves nothing behind."""
@@ -228,7 +156,7 @@ def _snapshot(plugin_dir: Path, module_name: str) -> Path:
         if shared:
             shutil.copytree(shared, private / published.name, symlinks=True)
         shutil.copytree(long_root(plugin_dir), private / target_fs.relative_to(published.parent),
-                        ignore=_snapshot_ignore, dirs_exist_ok=True)
+                        ignore=snapshot_ignore, dirs_exist_ok=True)
         os.rename(private / published.name, published)
     except OSError:
         if not target_fs.is_dir():  # another scan publishing the same copy first is fine

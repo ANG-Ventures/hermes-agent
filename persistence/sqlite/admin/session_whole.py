@@ -36,8 +36,10 @@ _SIDES = ("-wal", "-shm")
 #: heat's, another block's) or is behind what the copy was already brought up to: the home went on between the copy
 #: of ``state.db`` and the copy of the file (a fold and a new heat), and a fresh copy of ``state.db`` names the new one.
 _HOME_WENT_ON = frozenset({"state", "stale"})
-#: SQLite's primary result codes for a file that is not a database and for one whose pages cannot be read as one.
-_NO_SCHEMA = frozenset({sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT})
+#: SQLite's primary result codes for a file that is not a database, for one whose pages cannot be read as one, and
+#: for one whose schema this SQLite cannot use (a file format it does not know; ``sessions`` is a view or a virtual
+#: table it cannot resolve): no session's file can be folded into any of them.
+_NO_SCHEMA = frozenset({sqlite3.SQLITE_NOTADB, sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_ERROR})
 _NAMED = "SELECT id FROM sessions WHERE file_state IS NOT NULL ORDER BY id"
 
 
@@ -61,9 +63,12 @@ def named_in(db_path: Path, *, live: bool = False) -> list[str]:
     the file is a home's own store, not a copy: another process may have opened it meanwhile, so what the read
     left beside it stays, as any reader's does. None for a
     copy with no ``sessions.file_state`` column or no ``sessions`` table, and for a file SQLite reads no schema
-    from (not a database, a damaged schema): nothing can be folded into those, and the caller judges the file as
-    it did before. Any other failure, and every failure once the column is seen, is ``CopyNotWhole``
-    (``registry``): a copy that cannot say which sessions are in files is not one that names none."""
+    from (not a database, a damaged schema, a schema it cannot use): nothing can be folded into those, and the
+    caller judges the file as it did before. Any other failure is ``CopyNotWhole``: a copy that cannot say which
+    sessions are in files is not one that names none. Its reason is ``registry`` once the column is seen, and
+    ``unread`` when the copy could not be read that far (locked, a rollback journal it would have to play back,
+    a folder that takes no ``-shm``): the caller of a copy it took byte for byte may then keep it with every
+    session file beside it, as it did before."""
     made = [] if live else [side for side in _SIDES if not os.path.lexists(f"{db_path}{side}")]
     seen = False
     try:
@@ -74,7 +79,7 @@ def named_in(db_path: Path, *, live: bool = False) -> list[str]:
     except sqlite3.Error as exc:
         if not seen and getattr(exc, "sqlite_errorcode", 0) & 0xFF in _NO_SCHEMA:
             return []
-        raise CopyNotWhole(None, "registry", (
+        raise CopyNotWhole(None, "registry" if seen else "unread", (
             f"which sessions {db_path} says are in files of their own cannot be read ({exc}), so it is not known "
             "to hold every message")) from exc
     finally:

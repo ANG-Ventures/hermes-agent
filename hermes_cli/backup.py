@@ -53,7 +53,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, is_session_file, is_session_own_file, restorable_store_copy, whole_store_copy,
+    _is_store_file, _snapshot_epochs_restorable, copy_out_run, folded_into_copy, is_session_file, quick_snapshot_entries, restorable_store_copy, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json,
     _restore_snapshot_entry,
@@ -556,7 +556,8 @@ def _backup_operation_lock(hermes_home: Path, timeout_seconds: float = 0.25):
                 if time.monotonic() >= deadline:
                     raise BackupInProgressError("another Hermes backup is already running")
                 time.sleep(0.05)
-        yield
+        with copy_out_run():  # one holder of the slot is one run: what it folded, it leaves out
+            yield
     finally:
         if acquired:
             with suppress(OSError):
@@ -729,7 +730,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             # copy data from outside HERMES_HOME; never archive the output zip into itself (its open
             # staging directory is pruned above: a re-scan runs while that file is growing).
             if (_should_exclude(rel) or _is_stale_land_pair(hermes_root, rel)
-                    or _is_db_rollback_copy(hermes_root, rel) or is_session_own_file(hermes_root, fpath)):
+                    or _is_db_rollback_copy(hermes_root, rel)):
                 continue
             if clean and Path(*rel.parts[len(co_parts):]).as_posix() in clean:
                 continue  # tracked + unmodified in a git checkout: the repository and its remotes have it
@@ -856,7 +857,7 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
 def _write_zip_entries(
     zf: zipfile.ZipFile, files_to_add: list[tuple[Path, Path]], out_path: Path,
     *, on_db_failure, on_error, on_progress, track_bytes: bool, on_vanished=None) -> int:
-    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived.
+    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived. A session's file this run folded into its copy of ``state.db`` is left out: that copy is made first (a home's own files are listed before its folders).
 
     ``on_db_failure(rel_path)`` runs when a SQLite snapshot fails (may raise to abort);
     ``on_error(rel_path, exc)`` records a read failure; ``on_progress(i)`` fires every 500 files;
@@ -868,7 +869,7 @@ def _write_zip_entries(
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
         try:
             if abs_path.suffix == ".db":
-                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure)
+                size = None if folded_into_copy(abs_path) else _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure)
                 if size is None:
                     continue
                 total_bytes += size
@@ -2049,7 +2050,7 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in _QUICK_STATE_FILES:
+    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # then what sessions/ holds beside it
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
@@ -2163,7 +2164,7 @@ def _create_quick_snapshot_locked(
         "rotated": keep is not None,  # taken by an automatic rotation, not by a person
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
-        "files": manifest, "session_files": [],  # none: what state.db named was folded into its copy
+        "files": manifest, "session_files": [],  # state.db names none: what it named was folded into its copy
         "failed_dbs": failed_dbs,
         "oversized_skipped": oversized_skipped,
     }

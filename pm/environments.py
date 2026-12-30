@@ -31,8 +31,24 @@ def dependency_home_root() -> Path:
     return get_default_hermes_root(home=override) if override else get_default_hermes_root()
 
 
+def host_root(root: Path | None = None) -> Path:
+    """The data root whose tools, dependency state and download caches this host shares.
+
+    *root* (default: the process's) itself, except for a card's loop on a pool host. That runs in a
+    throwaway home, ``~/.hermes-worker/runs/<run>/profiles/<name>`` (``kanban_loop_remote.make_home``),
+    whose root is the run directory: a private copy there is 3 GB per card, so those locations are the
+    ones in ``~/.hermes-worker``. Config, profiles, plugin selection and state stay the run's own: they
+    keep reading ``get_default_hermes_root`` / ``dependency_home_root``.
+    """
+    from hermes_constants import get_default_hermes_root
+
+    root = get_default_hermes_root() if root is None else root
+    worker = Path.home() / ".hermes-worker"
+    return worker if root.parent.resolve() == (worker / "runs").resolve() else root
+
+
 def installs_root() -> Path:
-    return dependency_home_root() / "installs"
+    return host_root(dependency_home_root()) / "installs"
 
 
 def named_install_state_dir() -> Path | None:
@@ -329,7 +345,7 @@ def store_root(project_root: Path, *, honor_runtime_override: bool = True) -> Pa
                 return _unstamped_store(root)
             value = data.get("runtimeDir") if isinstance(data, dict) else None
             return Path(value).resolve() if value else _unstamped_store(root)
-    return get_default_hermes_root() / "tools"
+    return host_root(get_default_hermes_root()) / "tools"
 
 
 def _unstamped_store(project_root: Path) -> Path:
@@ -340,7 +356,7 @@ def _unstamped_store(project_root: Path) -> Path:
     with the home. The checkout's own launchers exec the owner's interpreter, so a borrowing
     launch resolves the same one (#123238).
     """
-    return (owning_home_root(project_root) or get_default_hermes_root()) / "tools"
+    return (owning_home_root(project_root) or host_root(get_default_hermes_root())) / "tools"
 
 
 def flush_before_selecting() -> None:
@@ -436,7 +452,7 @@ def committed_venv_under(project_root: Path, home: Path) -> Path | None:
     the daemon selects from that home's root, whatever home the client runs under. Raises
     ``RuntimeError`` like ``committed_venv``.
     """
-    state = get_default_hermes_root(home=home) / "installs" / install_key(project_root)
+    state = host_root(get_default_hermes_root(home=home)) / "installs" / install_key(project_root)
     return _read_recorded_venv(state) or payload_venv(project_root)
 
 

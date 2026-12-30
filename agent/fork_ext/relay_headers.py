@@ -253,10 +253,15 @@ def credit_face_url(base_url):
 
 
 def _provider_base_url(name):
+    """Where the lane ``name`` dials: its registry entry, else the entry config.yaml gives that name (a client that
+    names its lanes by address registers none: t_fd2e93eb)."""
     from hermes_cli.auth import PROVIDER_REGISTRY
 
     cfg = PROVIDER_REGISTRY.get(name)
-    return getattr(cfg, "inference_base_url", None) if cfg is not None else None
+    if cfg is not None:
+        return getattr(cfg, "inference_base_url", None)
+    from agent.fork_ext.lane_settings import entry_origin
+    return entry_origin(name)
 
 
 def reset_affinity_relay_origins() -> None:
@@ -786,6 +791,13 @@ _ELR_SEAT_RES = {
 }
 ELR_ROUTE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
+# t_a744ad4d: the Gemini Bridge (gemini-bridge #113) answers with the claude-pool wire contract: ``x-pool-route-id``
+# (its own 32 hex id for the call) and ``x-pool-served-by``, the usage registry key of the Google account it is bound
+# to (``gemini``; another account would be ``gemini-<name>``) or ``none``. A ``seat`` receipt only from the endpoint
+# the lane registers, on this machine (:func:`_registered_on_this_machine`), and only for such a key.
+GEMINI_BRIDGE_LANE = "gemini-bridge"
+_GEMINI_SEAT_RE = re.compile(r"^(?:none|gemini(?:-[a-z0-9][a-z0-9-]{0,56})?)$")
+
 # t_8a7e6c81: every lane whose relay each host reaches on its own loopback door (hermes-home fleet/ports.json), while an
 # environment variable can move its base URL to any host: OPENAI_ELR_BASE_URL, CLAUDE_DUET_BASE_URL, and the
 # ``env_url_var`` of each pooled face in hermes-home's lane-names.json. A PINNED face (claude-apx-N, claude-dtlx-N) is
@@ -1005,16 +1017,30 @@ def names_a_credit_key(provider) -> bool:
     return str(provider or "").strip().lower() in _ELR_SEAT_RES
 
 
-def _credit_origin_ok(provider, origin) -> bool:
+def _registered_on_this_machine(provider, origin) -> bool:
     """``origin`` is ``provider``'s registered relay on this machine. The registered endpoint follows the lane's
     base URL variable, so "dials its registered origin" alone would trust an off-host override."""
     return bool(origin) and origin == _registered_origin(provider) and _is_loopback_literal(urlsplit(origin).hostname)
 
 
+def _is_unnamed(provider) -> bool:
+    """A ``providers:`` entry runs as ``custom``: only its address says which lane it is."""
+    return str(provider or "").strip().lower() == "custom"
+
+
 def credit_seat_ok(provider, seat) -> bool:
-    """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay."""
-    rx = _ELR_SEAT_RES.get(str(provider or "").strip().lower())
+    """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay. An unnamed route has a credit
+    receipt only at claude-elr's address (:func:`receipt_relay_class`), so that relay's grammar is its own."""
+    rx = _ELR_SEAT_RES.get(_CREDIT_LANE if _is_unnamed(provider) else str(provider or "").strip().lower())
     return bool(rx) and isinstance(seat, str) and bool(rx.fullmatch(seat))
+
+
+def seat_receipt_ok(provider, seat) -> bool:
+    """``seat`` is one a ``seat`` receipt on ``provider``'s lane may name: a Google account's key on gemini-bridge,
+    else what a fork may name there (a pool sub key)."""
+    if provider == GEMINI_BRIDGE_LANE:
+        return isinstance(seat, str) and bool(_GEMINI_SEAT_RE.fullmatch(seat))
+    return fork_lane_seat_ok(provider, seat)
 
 
 def credit_receipt_trusted(provider, base_url=None) -> bool:
@@ -1027,7 +1053,7 @@ def credit_receipt_trusted(provider, base_url=None) -> bool:
     origin = _relay_origin(base_url) if isinstance(base_url, str) and base_url.strip() else ""
     if p == _CREDIT_LANE and (not origin or not _registered_origin(p)):
         return True
-    return _credit_origin_ok(p, origin)
+    return _registered_on_this_machine(p, origin)
 
 
 def _row_gives_seat_receipt(pool) -> Optional[bool]:
@@ -1049,6 +1075,8 @@ def receipt_relay_class(provider, base_url=None) -> str:
     p = str(provider or "").strip().lower()
     if p in _ELR_SEAT_RES:
         return RECEIPT_CREDIT if credit_receipt_trusted(p, base_url) else ""
+    if p == GEMINI_BRIDGE_LANE:
+        return RECEIPT_SEAT if _registered_on_this_machine(p, _relay_origin(base_url) if base_url else "") else ""
     # A pool: its own row. A pin: a seat number in its name, or it dials the relay of such a pool. A pin only the
     # record can read (claude-alx-s) needs the relay: its name attributes the call, but proves no reply.
     listed = _row_gives_seat_receipt(p)
@@ -1063,6 +1091,8 @@ def receipt_relay_class(provider, base_url=None) -> str:
     if duet_shim_dial(p, base_url):
         return RECEIPT_SEAT
     origin = _relay_origin(url) if url else ""
+    if _is_unnamed(p) and _registered_on_this_machine(_CREDIT_LANE, origin):
+        return RECEIPT_CREDIT   # t_fd2e93eb: its replies name a key (credit:<persona>), which is no pool seat
     if origin and origin in _relay_origins_of(named | {_CREDIT_LANE}):
         return RECEIPT_SEAT
     from agent.usage_pricing import proxy_lane
@@ -1117,8 +1147,8 @@ class _AuxRoute:
 
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
-        if p in _ELR_SEAT_RES:
-            return _credit_origin_ok(p, self.origin)
+        if p in _ELR_SEAT_RES or p == GEMINI_BRIDGE_LANE:
+            return _registered_on_this_machine(p, self.origin)
         return registry_relay_receipt(p, self.origin)
 
     def id_for(self, provider):
@@ -1140,7 +1170,7 @@ class _AuxRoute:
             # lost) still minted and returned its own: take it, but only from the relay the
             # provider's registry entry dials (registry_relay_receipt), never by name.
             return relay_id if relay_id and self._trusted_relay(p) else None
-        if relay_id:
+        if relay_id and (p != GEMINI_BRIDGE_LANE or self._trusted_relay(p)):
             return relay_id
         return self.route_id if sent else None
 

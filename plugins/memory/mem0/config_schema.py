@@ -45,6 +45,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "hindsight_bank": _STR,  # absent = the user_id
     "hindsight_key_refresh": _BOOL + _STR,  # on a 401, read hindsight_api_key here again and retry once; absent = off
     "hindsight_atomic_delete": _BOOL,  # keyed single-memory tools; absent = off
+    "hindsight_direct_delete_cap": _BOOL,  # no force override without preview; absent = off
     "hindsight_curate": _BOOL,  # forget/delete of one fact of a captured turn; absent = off
     # identity
     "user_id": _STR,
@@ -208,7 +209,7 @@ def route_problem(key: str, value: Any) -> str:
     """Check explicit values before the loader drops empty settings."""
     if key == "backend" and (not isinstance(value, str) or value.strip().lower() not in BACKEND_VALUES):
         return "backend is not mem0 or hindsight"
-    if key in ("hindsight_atomic_delete", "hindsight_curate") and type(value) is not bool:
+    if key in ("hindsight_atomic_delete", "hindsight_curate", "hindsight_direct_delete_cap") and type(value) is not bool:
         return f"{key} is not true or false"
     return ""
 

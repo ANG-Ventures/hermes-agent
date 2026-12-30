@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator
@@ -14,6 +15,10 @@ from hermes_cli.kanban_records import RecordsAbsent, RecordsUnreadable
 
 _log = logging.getLogger(__name__)
 BOARD_ID_ENV = 'HERMES_KANBAN_BOARD_ID'
+
+
+class BoardPinMismatch(ValueError):
+    """This worker's pinned file holds another board than the one its card was claimed on."""
 
 
 @dataclass(frozen=True)
@@ -98,23 +103,57 @@ def pin_worker(env: dict[str, str], path: Path, claimed_id: str | None) -> None:
         env[BOARD_ID_ENV] = claimed_id
 
 
+def _mode() -> record_switch.Mode:
+    owner = os.environ.get('HERMES_KANBAN_BOARD_SWITCH_HOME')
+    return record_switch.mode('board_refs', home=Path(owner) if owner else None)
+
+
 def check_pin(conn: sqlite3.Connection, path: Path) -> None:
     """Check the opened file before migrations, never another board visited by a sweep."""
     expected = os.environ.get(BOARD_ID_ENV, '').strip()
     if not expected:
         return
-    from hermes_cli.kanban_db_board_registry import raw_db_pin
+    from hermes_cli import kanban_db as kb
 
-    pin = raw_db_pin()
+    # Compared, never opened: raw_db_pin() would refuse a drill its own file because the inherited pin is live.
+    pin = '' if kb.kanban_sandbox_enabled() else os.environ.get('HERMES_KANBAN_DB', '').strip()
     if not pin or Path(pin).expanduser().resolve() != path.resolve():
         return
-    owner = os.environ.get('HERMES_KANBAN_BOARD_SWITCH_HOME')
-    mode = record_switch.mode('board_refs', home=Path(owner) if owner else None)
-    if mode == 'off':
-        return
-    actual = identity(conn)
+    mode = _mode()
+    if mode != 'off':
+        _compare(identity(conn), expected, path, mode)
+
+
+def _compare(actual: str | None, expected: str, path: Path, mode: record_switch.Mode) -> None:
     if actual and actual != expected:
         message = f'kanban: worker expected board {expected}, pinned file {path} holds {actual}'
         if mode == 'on':
-            raise ValueError(message)
+            raise BoardPinMismatch(message)
         _log.warning('%s (shadow)', message)
+
+
+def start_refusal() -> str | None:
+    """Why this worker must end before its first model call, or None.
+
+    Its later opens are best-effort (registration, route pin, heartbeat, images): each swallows the refusal, and the
+    worker would spend a whole model run with no board and then end as a protocol violation. Any other fault is left
+    to those opens, as before. In shadow it prints one line to the run log, so a day without a mismatch is
+    distinguishable from a day without a check."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import board_id_at
+
+    expected, pin = os.environ.get(BOARD_ID_ENV, '').strip(), kb.raw_db_pin()
+    if not expected or not pin or (mode := _mode()) == 'off':
+        return None
+    path = Path(pin).expanduser()
+    try:
+        actual = board_id_at(path)
+        _compare(actual, expected, path, mode)
+    except BoardPinMismatch as exc:
+        return str(exc)
+    except (OSError, sqlite3.Error, kb.KanbanDbNotABoardError):
+        return None
+    if mode == 'shadow':
+        print(f'kanban: board pin checked at start, expected {expected}, file holds {actual} (records.board_refs shadow)',
+              file=sys.stderr, flush=True)
+    return None

@@ -147,7 +147,7 @@ jobs:
           fi
           python scripts/lints/limit-reason-lint.py "$@" || echo "::warning::limit-reason: the report-only lint could not run (rc $?); nothing read"
 
-      # PRD-portability AC5 (t_c0586226): the mem0 store is reached by name (mem0.json host / https://mem0.ace),
+      # PRD-portability AC5 (t_c0586226): the mem0 store (rollback only since 2026-12-25) is reached by name (https://mem0.ace),
       # never a loopback/LAN literal; a host move leaves a literal client writing to the retired box.
       # Allow-list with a reason: scripts/mem0_host_literal_allow.txt.
       - name: Forbid mem0 store host literals

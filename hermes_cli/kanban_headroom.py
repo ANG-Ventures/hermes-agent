@@ -1215,13 +1215,21 @@ def _still_holds(connect, slug: str, rid: str) -> bool:
             conn.close()
 
 
-def renew_running(boards, connect, path, *, now: Optional[float] = None) -> Dict[str, int]:
+class RenewalGaveUp(placement.PlacementError):
+    """A bounded :func:`renew_running` stopped: its failed renewals had cost the whole ``give_up_s``."""
+
+
+def renew_running(boards, connect, path, *, now: Optional[float] = None,
+                  give_up_s: Optional[float] = None) -> Dict[str, int]:
     """Renew the reservation of every live pool run to ``now + RESERVE_TTL_S``
     (Prism 6c6c0c765a1a): a run longer than the admission TTL stays in the
     scorer's headroom and slot count. A live run whose row already lapsed is a
     LEAK (the scorer under-counted it until now): logged, never resurrected.
+    ``give_up_s`` bounds one wait on the ledger lock and the time all failed renewals may cost together
+    (a held lock, a silent allocd); past it :class:`RenewalGaveUp`. None waits for the lock as long as it takes.
     Returns ``{"renewed": n, "lapsed": n}``."""
     counts = {"renewed": 0, "lapsed": 0}
+    lost_s = 0.0
     for b in boards or ():
         slug = (b.get("slug") if isinstance(b, dict) else None) or "default"
         conn = None
@@ -1238,6 +1246,7 @@ def renew_running(boards, connect, path, *, now: Optional[float] = None) -> Dict
                 except Exception:
                     pass
         for tid, rid, via in rows:
+            asked_at = time.monotonic()
             try:
                 if via == VIA_ALLOC_CLIENT:
                     try:
@@ -1250,9 +1259,12 @@ def renew_running(boards, connect, path, *, now: Optional[float] = None) -> Dict
                         if new != rid:
                             _persist_replacement(connect, slug, tid, rid, new)
                 else:
-                    ok = placement.renew(rid, ttl_s=RESERVE_TTL_S, path=path, now=now)
+                    ok = placement.renew(rid, ttl_s=RESERVE_TTL_S, path=path, now=now, lock_timeout_s=give_up_s)
             except placement.PlacementError as exc:
                 _log.warning("kanban pool: renewal of reservation %s (%s) failed: %s", rid, tid, exc)
+                lost_s += time.monotonic() - asked_at
+                if give_up_s is not None and lost_s >= give_up_s:
+                    raise RenewalGaveUp(f"{lost_s:.1f}s lost on failed renewals, {counts['renewed']} renewed") from exc
                 continue
             if ok:
                 counts["renewed"] += 1

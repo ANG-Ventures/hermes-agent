@@ -231,10 +231,11 @@ def person_edits(entry: Any) -> bool:
     its issue (``kanban_linear_person``). Off: as before the key. Not on a board with masked texts or any enrollment profile
     (t_9ff7880c, t_f5ea1a40): what a person changes beside a mark, or while a split receipt of ours is open, cannot always
     be told apart from our own text, and every profile can leave such a receipt. Nor on one that ever had masks: its first
-    ``linear-sync`` looks for their marks in Linear, which cannot be asked here (``kanban_linear_person.prove``)."""
+    ``linear-sync`` looks for their marks in Linear, which cannot be asked here (``kanban_linear_person.prove``). Nor on one
+    that takes in people's issues, not even with an empty list (t_f96b8f73), or has a card of one (``refusal`` there)."""
     on = _switch(entry, PERSON_EDITS_KEY)
-    for key in (MASKED_TEXTS_KEY, ENROLLMENT_PROFILE_KEY):
-        if on and entry.get(key):
+    for key in (MASKED_TEXTS_KEY, ENROLLMENT_PROFILE_KEY, INTAKE_KEY, INTAKE_SCOPE_KEY, MORATORIUM_INTAKE_KEY):
+        if on and entry.get(key) not in (None, False):
             raise ValueError(f"{PERSON_EDITS_KEY}_not_with:{key}: a board with {key}: {str(entry[key]).lower()} cannot have "
                              f"{PERSON_EDITS_KEY}; remove {PERSON_EDITS_KEY} from its entry")
     return on
@@ -271,10 +272,11 @@ REENROL_KEY = "reenrol_continues"
 def reenrol_continues(entry: Any) -> bool:
     """t_3d8f660f: enrolling a board file that was enrolled before goes on with everything the earlier enrollment put in
     Linear: a card closed meanwhile stays in scope, so its issue is closed too, and a link removed meanwhile is removed
-    there. Without it those keep the state they had, no checkpoint is certified, and ``linear-sync`` names the cards.
-    Read when the enrollment is made; it changes nothing on an enrolled board. With ``person_moves`` on as well, a kept
-    closed card whose issue a listed person moved back to Ready while the board was off is reopened by the first sync:
-    that is the person's move, applied by the dashboard's rules like any other."""
+    there. A comment with a Linear id that is no longer on the board refuses the enrolment by name (t_48f28107).
+    Without the switch those cards and links keep the state they had, no checkpoint is certified, and ``linear-sync``
+    names the cards. Read when the enrollment is made; it changes nothing on an enrolled board. With ``person_moves``
+    on as well, a kept closed card whose issue a listed person moved back to Ready while the board was off is reopened
+    by the first sync: that is the person's move, applied by the dashboard's rules like any other."""
     return _switch(entry, REENROL_KEY)
 
 

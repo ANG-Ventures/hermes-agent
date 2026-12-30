@@ -150,7 +150,7 @@ def _can_release(record):
         return False
     if who == 'boomerang/operator':
         try:
-            names = json.loads((kb.kanban_home() / 'config/operator-approvers.json').read_text()).get('approvers')
+            names = json.loads((kb.kanban_home() / 'config/operator-approvers.json').read_text(encoding='utf-8-sig')).get('approvers')
             return isinstance(names, list) and who in names
         except (OSError, ValueError, AttributeError):
             return False
@@ -375,7 +375,7 @@ def _set_many(c, args, who, proof):
                     set_at=int(time.time()), cause=args.cause, reads=args.reads), proof)
     if proof != 'operator' or args.pr:
         raise ValueError('hold set --batch is operator only and takes no PR argument')
-    rows = json.loads(Path(args.batch).read_text(encoding='utf-8'))
+    rows = json.loads(Path(args.batch).read_text(encoding='utf-8-sig'))
     if not isinstance(rows, list):
         raise ValueError('batch must be a JSON array')
     count = 0

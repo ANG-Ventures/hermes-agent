@@ -416,6 +416,8 @@ _anchors: Dict[str, tuple] = {}
 _anchors_lock = threading.Lock()
 _MAX_ANCHORS = 16
 
+BUSY_TIMEOUT_S = 30.0  # how long a connection to the database waits for another one's lock
+
 
 def _file_identity(path: Path) -> Optional[tuple]:
     try:
@@ -489,7 +491,7 @@ def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3
         Path(cron_dir).mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(FileExistsError):
             os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=30000,
+    conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=int(BUSY_TIMEOUT_S * 1000),
                    synchronous_full=True, row_factory=None)
     _ensure_anchor(path)
     try:
@@ -535,11 +537,12 @@ def _open_unchanged(path: Path) -> sqlite3.Connection:
 
 
 @contextlib.contextmanager
-def reading(cron_dir: Path, *, settle: bool = False,
-            file_gen: Optional[str] = None) -> Iterator[Optional[sqlite3.Connection]]:
+def reading(cron_dir: Path, *, settle: bool = False, file_gen: Optional[str] = None,
+            drop_unreadable: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
     """``connect`` for a decision that may be a refusal: the database is not created, migrated or recovered.
     ``None`` when there is none. An older schema is brought up in an in-memory copy, and so, with *settle*, is
-    every committed generation (published, or *file_gen*, the one jobs.json names) applied."""
+    every committed generation (published, or *file_gen*, the one jobs.json names) applied; *drop_unreadable*:
+    without the staged entries nobody can read (``drop_unreadable_pending``, in that copy only)."""
     path = db_path(cron_dir)
     if not path.exists():
         yield None
@@ -553,6 +556,8 @@ def reading(cron_dir: Path, *, settle: bool = False,
             conn.backup(copied)
             _bring_up_schema(copied)
             if settle:
+                if drop_unreadable:
+                    drop_unreadable_pending(copied)
                 for gen in dict.fromkeys([*published_gens(copied), *([file_gen] if file_gen else [])]):
                     apply_pending(copied, gen)
             yield copied
@@ -811,6 +816,101 @@ def stage_pending(conn: sqlite3.Connection, gen: str, rows: Dict[str, Dict[str, 
 
 def pending_gens(conn: sqlite3.Connection) -> List[str]:
     return [r[0] for r in conn.execute("SELECT DISTINCT gen FROM pending_runtime").fetchall()]
+
+
+def _unreadable_pending(conn: sqlite3.Connection) -> List[tuple]:
+    """``(gen, job_id)`` of every staged entry that ``apply_pending`` cannot apply, found by applying each one alone
+    to an empty in-memory store. A database without the table has none to name."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
+    if not cols:
+        return []
+    staged_at, base = (c if c in cols else "NULL" for c in ("staged_at", "base"))
+    conn.text_factory = bytes  # one text that is not UTF-8 would otherwise fail the whole read
+    try:
+        entries = conn.execute(f"SELECT gen, job_id, fields, {staged_at}, {base} FROM pending_runtime").fetchall()
+    finally:
+        conn.text_factory = str
+    bad = []
+    with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as scratch:
+        _bring_up_schema(scratch)
+        for entry in entries:
+            gen, job_id = entry[0].decode(), entry[1].decode()
+            scratch.execute("BEGIN")
+            try:
+                scratch.execute("INSERT INTO pending_runtime(gen, job_id, fields, staged_at, base) VALUES (?,?,?,?,?)",
+                                [v.decode() if isinstance(v, bytes) else v for v in entry])
+                apply_pending(scratch, gen)
+            except (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
+                bad.append((gen, job_id))
+            scratch.execute("ROLLBACK")
+    return bad
+
+
+def has_unreadable_pending(db_file: Path) -> bool:
+    """Whether a staged entry in *db_file* cannot be read. Never waits; False when the file itself cannot be."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
+            return bool(_unreadable_pending(conn))
+    except sqlite3.Error:
+        return False
+
+
+def warn_unreadable_pending(conn: sqlite3.Connection, where: Path) -> None:
+    for gen, job_id in _unreadable_pending(conn):
+        logging.getLogger(__name__).warning(
+            "%s: left out the unreadable staged %s (save %s)%s", where,
+            f"row of cron job {job_id}" if job_id != _RECORDS_ENTRY else "record changes", gen,
+            "" if job_id != _RECORDS_ENTRY else ": removed jobs may come back")
+
+
+def drop_unreadable_pending(conn: sqlite3.Connection) -> None:
+    """Delete the staged entries nobody can read, so the rest of their generation still applies (caller owns the
+    transaction). For a restore or removal only: a load refuses such a store, because record changes (a pause, a
+    removal) can be behind the text."""
+    for gen, job_id in _unreadable_pending(conn):
+        conn.execute("DELETE FROM pending_runtime WHERE gen=? AND job_id=?", (gen, job_id))
+        if job_id == _RECORDS_ENTRY:
+            # Without this entry the commit marker would count again (``published_gens``); only jobs.json commits it.
+            conn.execute("UPDATE pending_runtime SET published_at=NULL WHERE gen=?", (gen,))
+
+
+def settle_around_unreadable(conn: sqlite3.Connection, file_gen: Optional[str]) -> None:
+    """Apply every committed generation except its unreadable entries, which stay (caller owns the transaction):
+    until another jobs.json is in place a load refuses the store as before. Those of *file_gen* lose the commit
+    marker, so that the file's name alone commits them and they are void once it is replaced."""
+    committed = dict.fromkeys([*published_gens(conn), *([file_gen] if file_gen else [])])
+    bad = _unreadable_pending(conn)
+    move = "UPDATE pending_runtime SET gen=? WHERE gen=? AND job_id=?"
+    for gen, job_id in bad:
+        conn.execute(move, (f"unreadable {gen}", gen, job_id))
+    for gen in committed:
+        apply_pending(conn, gen)
+    for gen, job_id in bad:
+        conn.execute(move, (gen, f"unreadable {gen}", job_id))
+    conn.execute("UPDATE pending_runtime SET published_at=NULL WHERE gen=?", (file_gen,))
+
+
+def pending_entries_raw(conn: sqlite3.Connection, gen: Optional[str]) -> List[tuple]:
+    """Generation *gen* for ``put_pending_raw``; a text that is not UTF-8 comes as bytes."""
+    conn.text_factory = lambda raw: raw.decode() if _is_utf8(raw) else raw
+    try:
+        return conn.execute("SELECT gen, job_id, fields, staged_at, base FROM pending_runtime WHERE gen=?",
+                            (gen,)).fetchall()
+    finally:
+        conn.text_factory = str
+
+
+def _is_utf8(raw: bytes) -> bool:
+    try:
+        raw.decode()
+    except UnicodeDecodeError:
+        return False
+    return True
+
+
+def put_pending_raw(conn: sqlite3.Connection, entries: List[tuple]) -> None:
+    conn.executemany("INSERT OR REPLACE INTO pending_runtime(gen, job_id, fields, staged_at, base)"
+                     " VALUES (?,?,?,?,?)", entries)
 
 
 def pending_discard_after() -> float:
@@ -1257,10 +1357,12 @@ def plan_replacement(conn: sqlite3.Connection, records: Records, defs: Dict[str,
 
 # What a restore swaps with jobs.json beside the runtime rows.
 _RESTORED_TABLES = ("job_override", "job_local", "job_retired", "occurrences")
+RESTORABLE_TABLES = ("job_runtime", *_RESTORED_TABLES)
+SALVAGED_TABLES = (*RESTORABLE_TABLES, "pending_runtime")
 
 
 def restorable_rows(conn: sqlite3.Connection) -> Dict[str, List[tuple]]:
-    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in ("job_runtime", *_RESTORED_TABLES)}
+    return {t: conn.execute(f"SELECT * FROM {t}").fetchall() for t in RESTORABLE_TABLES}
 
 
 def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
@@ -1268,6 +1370,33 @@ def _put_rows(conn: sqlite3.Connection, tables: Dict[str, List[Any]]) -> None:
         conn.execute(f"DELETE FROM {table}")
         for row in rows:
             conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+
+
+def put_salvaged_rows(conn: sqlite3.Connection, found: Dict[str, List[tuple]],
+                      file_gen: Optional[str]) -> Dict[str, Exception]:
+    """Fill a new database with what a damaged one still gave and apply its committed generations (caller owns the
+    transaction). Returns the tables that lost something, with why. No mirror bookkeeping comes along: the mirror
+    on disk is another database's, so a load adopts what is missing here."""
+    lost: Dict[str, Exception] = {}
+    for table, rows in found.items():
+        for row in rows:
+            try:
+                conn.execute(f"INSERT INTO {table} VALUES ({','.join('?' * len(row))})", row)
+            except sqlite3.IntegrityError as exc:  # a damaged row can be read and still break a constraint
+                lost[table] = exc
+    for gen in dict.fromkeys([*published_gens(conn), *([file_gen] if file_gen else [])]):
+        conn.execute("SAVEPOINT salvage")
+        try:
+            apply_pending(conn, gen)
+        except (sqlite3.IntegrityError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            conn.execute("ROLLBACK TO salvage")
+            lost["pending_runtime"] = exc
+        conn.execute("RELEASE salvage")
+    conn.execute("DELETE FROM pending_runtime")
+    if any(conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in _RECORD_TABLES):
+        conn.execute("INSERT OR REPLACE INTO mirror_state(k, v) VALUES ('overrides_live', 1)")
+    mark_due(conn)
+    return lost
 
 
 def stage_restored_rows(conn: sqlite3.Connection, gen: str, shown: Dict[str, List[tuple]]) -> None:
@@ -1459,8 +1588,9 @@ def fold_records(conn: sqlite3.Connection, ids: Iterable[str], records: Records)
 
 
 def retirement_rows(db_file: Path, file_gen: Optional[str]) -> Dict[str, List[tuple]]:
-    """Include the live file's committed replacement, replayed only in memory (not into rollback)."""
-    with reading(db_file.parent, settle=True, file_gen=file_gen) as conn:
+    """Include the live file's committed replacement, replayed only in memory (not into rollback). For a restore or
+    removal: a staged entry nobody can read is left out, and stays in the file."""
+    with reading(db_file.parent, settle=True, file_gen=file_gen, drop_unreadable=True) as conn:
         if conn is None:
             raise sqlite3.OperationalError("missing cron database")
         return {"job_retired": conn.execute("SELECT * FROM job_retired").fetchall(),

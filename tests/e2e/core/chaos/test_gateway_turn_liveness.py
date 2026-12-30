@@ -403,7 +403,11 @@ def run_scenario(scn: Scenario, srv: FakeLLMServer, root: Path) -> dict[str, Any
                 f"{scn.id}: faulted turn still running after {deadline}s; "
                 f"sends={gw.sends_since(start)}{gw.log_tail()}")
             stats["turn_s"] = round(turn_s, 2)
-            surfaced = [e for e in gw.events_between(start, done.idx) if _is_send(CHAT)(e)]
+            if scn.ender == "stop":   # /stop cancels the turn first and answers right after, on the same deadline
+                surfaced = gw.wait_for(_is_send(CHAT), max(0.0, deadline - (time.monotonic() - t0)), "stop answer",
+                                       since=start)
+            else:
+                surfaced = [e for e in gw.events_between(start, done.idx) if _is_send(CHAT)(e)]
             assert surfaced, f"{scn.id}: the turn ended without telling the user anything{gw.log_tail()}"
             _settle(gw, fault_id, start, f"{scn.id}: faulted turn")
             if scn.fault in ("parallel", "toolhang"):

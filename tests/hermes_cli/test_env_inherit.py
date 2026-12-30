@@ -1,9 +1,11 @@
 """``secrets.inherit_env``: a named profile takes the root ``.env`` names it lists, and only those, whether the
 profile is this process's own (``load_hermes_dotenv``) or one of several a gateway serves (its secret scope)."""
 import asyncio
+import gc
 import logging
 import os
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -562,3 +564,79 @@ def test_an_overlapping_look_never_discards_a_protection_it_read(root, monkeypat
     assert after_edit == [{"ODD_TWO_KEY"}]  # it read before the edit
     assert built == set()
     assert set(_scope(home).values) == set()
+
+
+def test_a_broken_manifest_is_looked_at_once_per_recheck_and_keeps_the_last_names(root, monkeypatch, caplog):
+    """``requires_env: 1`` makes the look raise. On the loop each overdue build started another full look, and each
+    ended in "Future exception was never retrieved" (t_e70018f0)."""
+    (root / ".env").write_text("ODD_ONE_KEY=root-secret\nODD_FREE_KEY=root-free\n")
+    manifest = _platform_plugin(root, "acme", "ODD_ONE_KEY")
+    home = _profile(root, "a", '["ODD_*"]')
+    now, looks, unretrieved = [1000.0], [], []
+    monkeypatch.setattr(env_inherit, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    look = env_inherit._look_at_manifests
+    monkeypatch.setattr(env_inherit, "_look_at_manifests",
+                        lambda of, key: (looks.append(of) if of == root else None) or look(of, key))
+    assert set(_scope(home).values) == {"ODD_FREE_KEY"}
+
+    async def builds():
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: unretrieved.append(context))
+        names = set()
+        for _build in range(10):
+            names |= set(_scope(home).values)
+            while env_inherit._LOOKING:
+                await asyncio.sleep(0)
+        gc.collect()
+        return names
+
+    def ten_builds_later(seconds):
+        now[0] += seconds
+        looks.clear()
+        assert asyncio.run(builds()) == {"ODD_FREE_KEY"}  # what it declared when last read stays protected
+        return len(looks)
+
+    def warnings():
+        return [r.getMessage() for r in caplog.records if str(manifest) in r.getMessage()]
+
+    manifest.write_text("name: acme\nkind: platform\nrequires_env: 1\n")
+    with caplog.at_level(logging.WARNING):
+        assert ten_builds_later(env_inherit._MANIFEST_RECHECK_S) == 1
+        assert ten_builds_later(env_inherit._MANIFEST_RECHECK_S - 1) == 0
+        assert ten_builds_later(1) == 1
+        assert len(warnings()) == 1 and "root-secret" not in caplog.text
+        manifest.write_text("name: acme\nkind: platform\nrequires_env: 12\n")  # broken in another way: said again
+        assert ten_builds_later(env_inherit._MANIFEST_RECHECK_S) == 1
+        assert len(warnings()) == 2
+    assert unretrieved == []
+
+    manifest.write_text("name: acme\nkind: platform\nrequires_env: [ODD_ONE_KEY]\n")
+    assert ten_builds_later(env_inherit._MANIFEST_RECHECK_S) == 1
+    assert ten_builds_later(1) == 0
+
+
+def test_a_first_build_on_the_loop_inherits_no_secret_of_an_unread_plugin(root):
+    (root / ".env").write_text("ODD_ONE_KEY=root-secret\nODD_FREE_KEY=root-free\n")
+    _platform_plugin(root, "acme", "ODD_ONE_KEY")
+    home = _profile(root, "a", '["ODD_*"]')
+
+    async def on_loop():
+        return set(_scope(home).values)
+
+    assert asyncio.run(on_loop()) == {"ODD_FREE_KEY"}
+
+
+def test_doctor_counts_the_names_inherited_and_kept_back(root, monkeypatch, capsys):
+    from hermes_cli import doctor, doctor_config
+
+    (root / ".env").write_text("ODD_ONE_KEY=v\nODD_FREE_KEY=v\nODD_OWN_KEY=v\nTERMINAL_ODD=v\nXAI_API_KEY=v\n")
+    _platform_plugin(root, "acme", "ODD_ONE_KEY")
+    home = _profile(root, "a", '["ODD_*", "TERMINAL_*"]', "ODD_OWN_KEY=mine\n")
+
+    def line(of):
+        monkeypatch.setattr(doctor, "HERMES_HOME", of)
+        doctor_config._check_env_file(False)
+        return [row for row in capsys.readouterr().out.splitlines() if "inherit_env" in row]
+
+    [row] = line(home)  # ODD_FREE_KEY; ODD_ONE_KEY and TERMINAL_ODD
+    assert "1 name(s) read from the root .env; 2 more matched but kept back" in row
+    assert line(_profile(root, "b")) == line(root) == []

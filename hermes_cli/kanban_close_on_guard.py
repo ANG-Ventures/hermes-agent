@@ -31,6 +31,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Optional
 
+from hermes_cli.kanban_identity import is_machine_author
+
 logger = logging.getLogger(__name__)
 
 TOKEN_RE = re.compile(r"close-on", re.I)
@@ -124,7 +126,7 @@ def check_comment(author: str, body: str, conn=None, answers_on: Optional[str] =
     a = str(author or "").strip().lower()
     if a.startswith("unverified:"):
         a = a.split(":", 1)[1].strip()
-    if a in MACHINE_AUTHORS:
+    if is_machine_author(a):
         return
     root = _fleet_root()
     if os.path.exists(root / "state" / "close-on-comment-policy-off"):
@@ -248,8 +250,11 @@ def _restates(conn, task_id, gate_raw, latest, authors, gate_setter, line_re, ne
     sp = "hermes_if_latest_release_probe"
     conn.execute(f"SAVEPOINT {sp}")
     try:
-        conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
-                     (task_id, str(author or "").strip(), str(new_body or "").strip(), now))
+        from hermes_cli.kanban_actors import stamp_comment
+
+        cur = conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, ?, ?, ?)",
+                           (task_id, str(author or "").strip(), str(new_body or "").strip(), now))
+        stamp_comment(conn, cur.lastrowid, author=str(author or "").strip())
         st = latest(conn, task_id, trusted=lambda a: gate_setter(a, ""), is_machine=authors.is_machine)
     finally:
         conn.execute(f"ROLLBACK TO {sp}")
@@ -425,7 +430,8 @@ def check_hold_author(task_id: str, author: str, body: str) -> None:
     would drop the whole comment, sometimes after the write it records (t_5b3065cf). Stored and logged."""
     if not HOLD_RE.search(body or ""):
         return
-    if str(author or "").strip().lower() in MACHINE_AUTHORS:
+    label = str(author or "").strip().lower()
+    if not label.startswith("unverified:") and is_machine_author(label):
         logger.info("kanban comment by %s on %s quotes a deadman hold line; stored, holds nothing",
                     str(author).strip(), task_id)
         return

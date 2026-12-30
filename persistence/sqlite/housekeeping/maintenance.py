@@ -606,6 +606,10 @@ class SQLiteSessionMaintenance(SessionPortability):
                     (time.time(), end_reason, sid), sid, end_reason)]
             return tuple(SessionId(sid) for sid in holder._execute_write(_do))
 
+    def expire_retired_receipts(self) -> int:
+        with translated():
+            return self._store.holder()._execute_write(prune_retired_tombstones)
+
     def compact_settled_results(self) -> int:
         with translated():
             holder = self._store.holder()

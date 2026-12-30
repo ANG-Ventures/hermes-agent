@@ -60,6 +60,7 @@ from typing import Any, Callable, Iterator, Optional
 
 from agent import execution
 from hermes_cli import kanban_identity
+from hermes_cli import kanban_verb_input as kvi
 
 POINTER = "coordinator.json"
 STAGING = "coordinator-move"
@@ -912,9 +913,14 @@ def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
     return ""
 
 
-def _piped_stdin(args: argparse.Namespace) -> str:
-    """The caller's stdin to its end, base64, when an option says ``-``; no other call reads it."""
-    if "-" not in (getattr(args, "body_file", None), getattr(args, "json_input", None)):
+def _piped_stdin(args: argparse.Namespace, files: list[dict]) -> str:
+    """The caller's stdin to its end, base64, when an option names it (``-``, ``@-``); no other call reads it, nor
+    does a ``request-changes`` that the board's home refuses whatever stdin holds."""
+    if getattr(args, "body_file", None) != "-" and not any(
+            getattr(args, dest, None) in kvi.STDIN_TOKENS for dest in AT_PATH_FLAGS.values()):
+        return ""
+    no_text = any(sent["option"] == "--body-file" and not base64.b64decode(sent["b64"]).strip() for sent in files)
+    if args.kanban_action == "request-changes" and (no_text or kvi.changes_stdin_refusal(args)):
         return ""
     return base64.b64encode(sys.stdin.buffer.read()).decode()
 
@@ -928,7 +934,8 @@ def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool,
 def _named_files(args: argparse.Namespace) -> dict:
     """``{option: token}`` for the files of this computer a verb names: ``--body-file``, ``--json @PATH``,
     ``request-changes --coverage @PATH`` and ``attach``'s path (option ``""``)."""
-    at_path = {flag: value if (value := str(getattr(args, dest, None) or "")).startswith("@") else None
+    at_path = {flag: value if (value := str(getattr(args, dest, None) or "")).startswith("@")
+               and value not in kvi.STDIN_TOKENS else None
                for flag, dest in AT_PATH_FLAGS.items()}
     named = {"--body-file": getattr(args, "body_file", None), **at_path,
              "": getattr(args, "path", None) if args.kanban_action == "attach" else None}
@@ -965,7 +972,7 @@ def kanban_entry(args: argparse.Namespace) -> int:
         print(f"kanban: {refusal}", file=sys.stderr)
         return MOVING_EXIT if pointer.state == MOVING else 1
     argv = sys.argv[sys.argv.index("kanban") + 1:] if "kanban" in sys.argv else []
-    payload = {"argv": argv, **_caller(), "stdin": _piped_stdin(args), "files": files}
+    payload = {"argv": argv, **_caller(), "stdin": _piped_stdin(args, files), "files": files}
     return _send(pointer, "serve", payload, capture=False).returncode
 
 

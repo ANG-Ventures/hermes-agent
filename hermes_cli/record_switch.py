@@ -15,14 +15,16 @@ so two profiles must never write one board under different modes. A record in ``
 belongs to one profile and follows that profile's own ``config.yaml`` (:func:`profile_mode`).
 
 An absent, unreadable or unknown value is ``off``. A YAML boolean is not a mode: write ``'on'`` quoted, because YAML
-1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. Re-read when the file changes: no restart needed,
-except ``executions``: ``agent/delegation_context.py`` asks once per process and profile.
+1.1 reads a bare ``on``, ``yes`` and ``true`` as the same value. No restart needed: a board switch follows a
+changed file within ``RECHECK_S``, or at once by ``mode(name, fresh=True)``; a profile's switch follows at once, except
+``executions``: ``agent/delegation_context.py`` asks once per process and profile.
 """
 from __future__ import annotations
 
 import json
 import logging
 import os
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
@@ -34,17 +36,49 @@ MODES: tuple[Mode, ...] = ("off", "shadow", "on")
 # reads its switch at the write, and adds the default row in config_defaults.py. A slice with a new record adds its
 # name here.
 NAMES = ("prs", "reviews", "holds", "decisions", "changes", "close", "links",   # D1
-         "waits", "attrs", "actors", "landing",                                 # D2
+         "waits", "attrs", "placement", "actors", "landing",                                 # D2
          "run_workers", "workspaces", "conversations", "card_homes", "owed_wakes", "board_refs")            # D3
 PROFILE_NAMES = ("delegation_units",   # D3, tools/delegation_store/units.py
                  "executions",         # D3, agent/delegation_context.py
                  "turn_facts",         # G1, gateway/session_results.py
                  "cron_occurrences")   # A1, cron/jobs.py: the profile that owns the cron store
 
+_BOARD_NAMES = frozenset(NAMES)
+
 _log = logging.getLogger(__name__)
 _OFF: Mapping[str, Mode] = {name: "off" for name in NAMES + PROFILE_NAMES}
-_CACHE: dict[str, tuple[Any, Mapping[str, Mode]]] = {}
+# One ``stat`` of a config answers every read of it for this long. A stat is 2 to 5 us, so 0.1 s keeps it under 0.01 %
+# of a caller's time, and under 1 % where the file system takes 1 ms for one.
+RECHECK_S = 0.1
+# path -> when it was last checked, the file's signature then (None: no file), and its switches
+_CACHE: dict[str, tuple[float, Any, Mapping[str, Mode]]] = {}
 _WARNED: dict[str, Any] = {}   # path -> signature of the unreadable file already logged
+
+# What ``kanban_home()`` reads, with ``kanban_db._KANBAN_ISOLATION_ENV_VARS``: the same values give the same home.
+_HOME_ENV = ("HERMES_HOME", "HERMES_KANBAN_HOME", "HERMES_KANBAN_SANDBOX", "HERMES_DATA_DIR_SUFFIX",
+             *(("USERPROFILE", "LOCALAPPDATA", "HOMEDRIVE", "HOMEPATH") if os.name == "nt" else ("HOME",)))
+# Those names as ``os.environ`` stores them, their values, and the board owner's config.yaml under those values
+_BOARD_CONFIG: tuple[tuple, tuple, str] | None = None
+
+
+def _board_config() -> str:
+    """``kanban_home() / "config.yaml"``, resolved again (0.2 ms) only when one of its variables changed."""
+    global _BOARD_CONFIG
+    # The stored values, undecoded: eight ``os.environ.get`` calls cost more than the rest of a read.
+    stored = getattr(os.environ, "_data", None)
+    known = _BOARD_CONFIG
+    if known is not None and stored is not None and tuple(map(stored.get, known[0])) == known[1]:
+        return known[2]
+    from hermes_cli import kanban_db as kb
+
+    names = values = ()
+    if stored is not None:
+        names = tuple(map(os.environ.encodekey, (*_HOME_ENV, *kb._KANBAN_ISOLATION_ENV_VARS)))
+        values = tuple(map(stored.get, names))
+    path = str(kb.kanban_home() / "config.yaml")
+    if names and not any(c in os.environ.get("HERMES_HOME", "") for c in "$%"):   # these may name any variable
+        _BOARD_CONFIG = (names, values, path)
+    return path
 
 
 def _parse(section: Any) -> Mapping[str, Mode]:
@@ -63,54 +97,63 @@ def _parse(section: Any) -> Mapping[str, Mode]:
             _log.warning("records.%s: a YAML boolean is not a mode; write 'on' in quotes (reads off)", name)
         else:
             _log.warning("records.%s: %r is not a known switch and value; ignored (reads off)", name, value)
+    if out["attrs"] == "off":
+        out["placement"] = "off"
     return out
 
 
-def _read(path: Path, read_config: Callable[[Path], Any]) -> Mapping[str, Mode]:
+def _read(path: str, read_config: Callable[[Path], Any], *, fresh: bool = False) -> Mapping[str, Mode]:
+    now = time.monotonic()   # before the stat: an edit after the stat is seen within RECHECK_S of it
+    cached = _CACHE.get(path)
+    if cached is not None and not fresh and now - cached[0] < RECHECK_S:
+        return cached[2]
     from utils import file_signature
     from hermes_cli.config_backend import ConfigBackendUnavailable
 
     try:
         sig = file_signature(os.stat(path))
+    except FileNotFoundError:
+        _CACHE[path] = (now, None, _OFF)
+        return _OFF
     except OSError:
         return _OFF
-    cached = _CACHE.get(str(path))
-    if cached is not None and cached[0] == sig:
-        return cached[1]
+    if cached is not None and cached[1] == sig:
+        _CACHE[path] = (now, sig, cached[2])
+        return cached[2]
     try:
-        out = _parse(read_config(path).get("records"))
+        out = _parse(read_config(Path(path)).get("records"))
     except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- off is the safe mode; logged below. The backend's outage is a SystemExit
         # Not cached: a transient failure must not keep a writer off (Prism b487ee6273cb).
-        if _WARNED.get(str(path)) != sig:
-            _WARNED[str(path)] = sig
+        _CACHE.pop(path, None)
+        if _WARNED.get(path) != sig:
+            _WARNED[path] = sig
             _log.warning("records unreadable in %s (%s); every record switch reads off", path, type(exc).__name__)
         return _OFF
-    _CACHE[str(path)] = (sig, out)
+    _CACHE[path] = (now, sig, out)
     return out
 
 
 def modes() -> Mapping[str, Mode]:
-    """Every board switch, from one ``stat`` of the board owner's config."""
-    from hermes_cli import kanban_db as kb
-
-    found = _read(kb.kanban_home() / "config.yaml", kb._board_home_config_raw)
+    """Every board switch, from one state of the board owner's config."""
+    found = _read(_board_config(), _board_owner_config)
     return {name: found[name] for name in NAMES}
 
 
-def mode(name: str, *, home: Path | None = None) -> Mode:
-    if name not in NAMES:
+def mode(name: str, *, home: Path | None = None, fresh: bool = False) -> Mode:
+    """The switch of a board record. ``fresh`` looks at the file now, for a caller that cannot use an answer up to
+    ``RECHECK_S`` old."""
+    if name not in _BOARD_NAMES:
         raise KeyError(f"unknown record switch {name!r}")
-    if home is not None:
-        from hermes_cli import kanban_db as kb
-        return _read(home / "config.yaml", kb._board_home_config_raw)[name]
-    return modes()[name]
+    path = _board_config() if home is None else os.path.join(home, "config.yaml")
+    return _read(path, _board_owner_config, fresh=fresh)[name]
 
 
 def profile_mode(name: str, home: Path) -> Mode:
-    """The switch of a per-profile record, from the ``config.yaml`` of the profile whose record it is."""
+    """The switch of a per-profile record, from the ``config.yaml`` of the profile whose record it is: one ``stat`` a
+    call, so an edit is seen at once."""
     if name not in PROFILE_NAMES:
         raise KeyError(f"unknown profile record switch {name!r}")
-    return _read(home / "config.yaml", _profile_config)[name]
+    return _read(os.path.join(home, "config.yaml"), _profile_config, fresh=True)[name]
 
 
 def active_mode(name: str) -> Mode:
@@ -129,6 +172,12 @@ def active_mode(name: str) -> Mode:
 @lru_cache(maxsize=1)
 def _frozen(config_json: str) -> Mapping[str, Mode]:
     return _parse(json.loads(config_json).get("records"))
+
+
+def _board_owner_config(path: Path) -> Any:
+    from hermes_cli import kanban_db as kb
+
+    return kb._board_home_config_raw(path)
 
 
 def _profile_config(path: Path) -> Any:
