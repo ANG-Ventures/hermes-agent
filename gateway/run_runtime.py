@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
+import functools
 import logging
 import os
 from pathlib import Path
@@ -471,6 +472,18 @@ def _stop_spawning_managed(authority, workers, reason):
     return stopped
 
 
+def _never_raises(note):
+    """A Stop, an idle cut and a drain go on without their record: a note that fails is only logged."""
+    @functools.wraps(note)
+    def noted(*args):
+        try:
+            note(*args)
+        except Exception:  # health: allow BLE001 -- a turn stops with or without its record
+            logger.warning('%s failed; the turn stops without a recorded cause', note.__name__, exc_info=True)
+    return noted
+
+
+@_never_raises
 def note_stop(authority, session_id, generation, cause):
     """``records.turn_facts``: why this running turn is being stopped, called on the owner loop before the interrupt
     goes out. The first cause of a turn wins. Nothing waits for the write, so a busy store never holds up a Stop."""
@@ -484,6 +497,7 @@ def note_stop(authority, session_id, generation, cause):
     _store_stops(authority, [(session_id, generation)], cause)
 
 
+@_never_raises
 def note_running_stop(runner, cause, stopped):
     """``note_stop`` for the active profile's executing turns whose ``LiveSession`` *stopped* picks, for a caller that
     interrupts the agent itself. A chat on the in-process queue has none."""
@@ -495,6 +509,7 @@ def note_running_stop(runner, cause, stopped):
             note_stop(authority, session_id, generation, cause)
 
 
+@_never_raises
 def note_turn_timeout(runner):
     """The turn this task executes was cut for inactivity."""
     from gateway.session_ingress import executing_session
@@ -502,6 +517,7 @@ def note_turn_timeout(runner):
     note_running_stop(runner, 'timeout', lambda live: live is executing)
 
 
+@_never_raises
 def note_drain_stops(runner):
     """The drain ran out: ``restart`` and this restart's id on every turn it cuts, one transaction per profile."""
     from gateway.session_runtime_workers import executing_sessions

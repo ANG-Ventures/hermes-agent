@@ -1316,7 +1316,7 @@ class AuthorityConnection:
         return asdict(await self.authority.resolve_unknown(
             self.actor, ref, params['admission_id'], params['execution_generation']))
 
-    async def interrupt(self, ref, params):
+    async def interrupt(self, ref, params, *, cause='user_stop'):
         from gateway.session_client_label import client_session, stop
         if params.get('execution_generation') is None and client_session(self.authority, ref.session_id):
             return await stop(self, ref)
@@ -1336,20 +1336,20 @@ class AuthorityConnection:
                 from gateway.session_runtime_workers import track_mutation
                 store_task = track_mutation(self.authority, store_hold(self.authority, ref, queued))
 
-        if interrupt_managed(self.authority, self.actor, ref, generation):
+        if interrupt_managed(self.authority, self.actor, ref, generation, cause=cause):
             handle = self.authority._handle(ref)
             if hold_queue:
                 arm_hold()
         elif hold_queue:
             try:
-                handle = await self.authority.interrupt(self.actor, ref, generation, on_stopped=arm_hold,
+                handle = await self.authority.interrupt(self.actor, ref, generation, on_stopped=arm_hold, cause=cause,
                                                         terminal_error=params.get('terminal_error'))
             except BaseException:
                 if store_task is not None:
                     await asyncio.shield(store_task)
                 raise
         else:
-            handle = await self.authority.interrupt(self.actor, ref, generation,
+            handle = await self.authority.interrupt(self.actor, ref, generation, cause=cause,
                                                     terminal_error=params.get('terminal_error'))
         result = asdict(handle)
         if store_task is not None and not await asyncio.shield(store_task):
@@ -1444,6 +1444,7 @@ class AuthorityConnection:
     async def _stop_orphaned_oneshot(self, ref, subscription):
         """A one-shot run's only client dropped without a Stop (SIGKILL, crash): it never reattaches,
         so stop the running turn as its Ctrl+C would, with no grace (interactive: ``arm_client_gone_stop``)."""
+        from gateway.session_viewer_close import CLIENT_GONE
         try:
             live = self.authority.sessions.get(ref.session_id)
             source = getattr(live, 'source', None)
@@ -1466,7 +1467,7 @@ class AuthorityConnection:
                 return
             handle = self.authority._handle(ref)
             if handle.execution_state == 'running':
-                await self.interrupt(ref, {'execution_generation': handle.execution_generation})
+                await self.interrupt(ref, {'execution_generation': handle.execution_generation}, cause=CLIENT_GONE)
                 logger.info('client_gone session=%s source=oneshot action=interrupt', ref.session_id)
         except Exception:  # a failed stop must not keep this socket's sessions attached
             logger.warning('client_gone stop failed session=%s', ref.session_id, exc_info=True)
