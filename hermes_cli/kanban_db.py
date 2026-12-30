@@ -3768,28 +3768,20 @@ def _model_force_comment(provider: Optional[str], model: Optional[str], reason: 
 
 
 def _trusted_decisions(conn, task_id, kind, subject=None):
-    from hermes_cli import kanban_sign_grants as grants
-
+    # sign_grants.VALID_VERBS covers review actions only. Even a live review
+    # grant conveys neither model-route authority nor the right to answer a block.
     for row in _krd.decisions(conn=conn, task_id=task_id, kind=kind, subject=subject):
         if row.proof == "operator":
             yield row
-        elif row.proof == "grant" and row.grant_id and grants.enabled():
-            # grants.get treats OperationalError as absence. A failed decision read must raise.
-            grant = conn.execute(
-                "SELECT g.* FROM sign_grants g JOIN task_comments c ON c.task_id=g.task_id AND c.grant_id=g.grant_id "
-                "WHERE g.task_id=? AND g.grant_id=? AND c.id=? AND c.author=?",
-                (task_id, row.grant_id, row.comment_id, grants.granted_author(row.by_actor, row.grant_id)),
-            ).fetchone()
-            if grants._grant_live(grant, row.by_actor, int(time.time())):
-                yield row
+
+
+def _recorded_route(conn, task_id, subject):
+    row = next(_trusted_decisions(conn, task_id, "model_route", subject), None)
+    return row is not None and row.value == "allowed"
 
 
 def _route_allowed(conn, task_id, subject, legacy):
-    def recorded():
-        row = next(_trusted_decisions(conn, task_id, "model_route", subject), None)
-        return row is not None and row.value == "allowed"
-
-    return _record_answer("decisions", task_id, subject, legacy, recorded)
+    return _record_answer("decisions", task_id, subject, legacy, lambda: _recorded_route(conn, task_id, subject))
 
 
 def model_force_comment_present(
@@ -5769,15 +5761,15 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
         return _kwaits.answer('answered', task_id, lambda: _answered_after(conn, task_id, latest()),
                               lambda: _answered_after(conn, task_id, question()), hold=False)
 
-    def recorded():
-        # A3 stamps the event id at write time, including for same-second re-blocks.
-        block = latest()
-        if block is None:
-            return False
-        row = next(_trusted_decisions(conn, task_id, "ruling", str(block)), None)
-        return row is not None and row.value == "answered"
+    return _record_answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
 
-    return _record_answer("decisions", task_id, "answered", legacy, recorded)
+
+def _recorded_answer(conn, task_id, block):
+    # A3 stamps the event id at write time, including for same-second re-blocks.
+    if block is None:
+        return False
+    row = next(_trusted_decisions(conn, task_id, "ruling", str(block)), None)
+    return row is not None and row.value == "answered"
 
 
 def _answered_after(conn, task_id, event_id):
@@ -5892,12 +5884,23 @@ def needs_input_page_candidates(
             if not (status == 'blocked' and _block_was_rekinded_no_open_parent(conn, tid))
             and not _ruled_since_block(conn, tid)}
 
+    def answered(tid, eid):
+        def recorded():
+            try:
+                return _recorded_answer(conn, tid, eid)
+            except _krec.RecordsUnreadable as exc:
+                # waits.answer converts unreadable waits into a hold. A failed
+                # decisions read must escape that handler, not silence the pager.
+                raise RuntimeError(f"cannot read ruling for {tid}") from exc
+
+        return _record_answer("decisions", tid, "answered", lambda: _answered_after(conn, tid, eid), recorded)
+
     def typed_questions():
         return {tid: (reason or '').strip() for tid, reason, eid in conn.execute(
             "SELECT t.id,w.reason,w.opened_event_id FROM tasks t JOIN task_waits w ON w.task_id=t.id "
             "WHERE t.status IN ('blocked','triage') AND w.scope='park' AND w.state='open' "
             "AND w.kind IN ('ruling','person_step') ORDER BY w.id")
-            if not _answered_after(conn, tid, eid)}
+            if not answered(tid, eid)}
 
     questions = _kwaits.answer('questions', 'board', legacy, typed_questions, hold={})
     rows = list(conn.execute(
@@ -7465,7 +7468,8 @@ def create_task(
                         provider_override, pin_sub_reason, fallback=bool(pin_sub_fallback)), conn=conn,
                         task_id=task_id)
                 if _model_verdict.reason == "forced":
-                    _validate_comment_args(audit_author, _model_force_comment(
+                    force_author = _force_author(flagship_override_author or created_by)
+                    _validate_comment_args(force_author, _model_force_comment(
                         provider_override, model_override, _model_verdict.force_reason or ""), conn=conn,
                         task_id=task_id)
 
@@ -7632,7 +7636,7 @@ def create_task(
                     )
                 if _model_verdict.reason == "forced":
                     add_comment(
-                        conn, task_id, flagship_override_author or created_by or "operator",
+                        conn, task_id, force_author,
                         _model_force_comment(provider_override, model_override, _model_verdict.force_reason or ""),
                     )
                 if near_dups or (open_dups and force_reason):
@@ -8209,7 +8213,10 @@ def _route_flagship_reason(
             return None
         raise FlagshipAssigneeRefused(f"cannot {verb} {task_id}: {exc}") from None
     if allowed and _card_flagship_authorized(conn, task_id):
-        return None
+        # Shadow still admits legacy routes, but an explicit renewal must
+        # produce the missing decision before cutover.
+        if record_switch.mode("decisions") != "shadow" or _recorded_route(conn, task_id, "flagship"):
+            return None
     # The override comment this reason will be written as, judged with every
     # add_comment refusal before the caller's first write (Prism 8b7984d6e364 r14).
     flagship_override_comment(actor, allowed, conn=conn, task_id=task_id)
@@ -8792,6 +8799,13 @@ def _set_model_override_locked(
     return True
 
 
+def _force_author(actor):
+    if actor or record_switch.mode("decisions") == "off":
+        return actor or "operator"
+    who, proof = _krec.caller_proof()
+    return who if proof == "operator" else "operator"
+
+
 def _model_override_comments(
     model: Optional[str],
     provider: Optional[str],
@@ -8823,7 +8837,7 @@ def _model_override_comments(
 
         if resolve(provider, model, force_reason=force_model_reason, resolve_aliases=False).reason == "forced":
             out.append((
-                pin_sub_author or audit_comment_author or "operator",
+                _force_author(pin_sub_author or audit_comment_author),
                 _model_force_comment(provider, model, force_model_reason or ""),
             ))
     return out
@@ -9684,6 +9698,9 @@ def _add_comment_txn(
     signer = author.strip()
     said = _krv.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
     rulings = _krd.read_comment(signer, body, run_id=run_id, grant_id=grant_id)
+    if unproven_author and rulings is not None:
+        from dataclasses import replace
+        rulings = replace(rulings, proof="unverified")
     gate = None if unproven_author else _krc.for_comment(conn, task_id, signer, body, run_id, grant_id)
     with write_txn(conn, allow_nested=True, journals=True):
         if grant_id is not None:
@@ -19855,7 +19872,7 @@ def set_task_model(
         )
         if cur.rowcount and _verdict.reason == "forced":
             add_comment(
-                conn, task_id, actor or "operator",
+                conn, task_id, _force_author(actor),
                 _model_force_comment(resolved_provider, resolved_model, _verdict.force_reason or ""),
             )
     return int(cur.rowcount or 0)
