@@ -1,7 +1,25 @@
 """Which inbound Telegram updates core treats as messages to the bot."""
 
 import time
+from collections.abc import Iterable
 from typing import Any, Optional
+
+from gateway.inbound_record import telegram_record
+
+
+def telegram_receipts(update: Any, desk: Any) -> Iterable[dict]:
+    """The owner's own message in one update, sent or edited. Only these two fields hold what a person wrote to the
+    bot: ``effective_message`` of a button press is the bot's text beside his id. Telegram reports no deletion."""
+    edited = update.edited_message is not None
+    message = update.edited_message if edited else update.message
+    if message is None or message.sender_chat is not None:  # an anonymous admin, or a channel's own post
+        return
+    rec = telegram_record(message)
+    if rec["from_id"] in desk.ids:
+        # an inline bot wrote the words he sent "via" it: not his, like a forward's
+        yield desk.receipt(rec["chat_id"], rec["message_id"], event="edited" if edited else "message",
+                           sender_id=rec["from_id"], sent_at=rec["date"], kind=rec["kind"], edited=rec["edited"],
+                           forwarded=rec["forwarded"] or message.via_bot is not None, text=rec["text"])
 
 
 def effective_update_message(update: Any) -> Optional[Any]:

@@ -236,6 +236,7 @@ def test_existing_system_install_repairs_linger_for_configured_user(monkeypatch,
     unit_path.write_text(
         "[Service]\nUser=alice\nExecStart=/home/alice/.hermes/bin/hermes gateway run\n", encoding="utf-8"
     )
+    monkeypatch.setattr(gateway, "PROJECT_ROOT", Path("/home/alice"))
     helper_calls = []
 
     monkeypatch.setattr(gateway, "_require_root_for_system_service", lambda action: None)
@@ -263,6 +264,7 @@ def test_systemd_install_repair_path_keeps_linger_guarantee(monkeypatch, tmp_pat
     unit_path = tmp_path / "hermes-gateway.service"
     # Generated launcher shape: the install repair path refuses a foreign (hand-managed) unit (#1742).
     unit_path.write_text("[Service]\nExecStart=/home/u/.hermes/bin/hermes gateway run\n", encoding="utf-8")
+    monkeypatch.setattr(gateway, "PROJECT_ROOT", Path("/home/u"))
     monkeypatch.setattr(gateway, "get_systemd_unit_path", lambda system=False: unit_path)
     monkeypatch.setattr(gateway, "systemd_unit_is_current", lambda system=False: False)
     monkeypatch.setattr(gateway, "has_legacy_hermes_units", lambda: False)

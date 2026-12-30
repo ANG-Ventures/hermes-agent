@@ -122,6 +122,36 @@ def _home_session_guarded(action: str):
     return deco
 
 
+def wait_input(wait, reason=None, *, block=False):
+    """Build W1 opener data before changing status or ending a run."""
+    from hermes_cli import kanban_db_waits as waits
+
+    if wait is None:
+        return reason, {}
+    if not isinstance(wait, (str, list)) or not wait:
+        raise ValueError("expected --wait kind:target")
+    mode = waits.mode()
+    if mode != 'on' and not (block and mode == 'shadow'):
+        raise ValueError('--wait requires records.waits: on')
+    specs = []
+    for raw in [wait] if isinstance(wait, str) else wait:
+        if not isinstance(raw, str) or len(raw.splitlines()) != 1:
+            raise ValueError('expected --wait kind:target')
+        kind, target = waits.parse_spec(raw)
+        if kind in waits._ONLY_SCOPE:
+            raise ValueError('use waits open for a non-park wait')
+        specs.append((kind, target))
+    if mode == 'shadow':
+        legacy = {'host_up', 'pr_merged', 'card_done', 'episode_closed', 'router_health',
+                  'ruling', 'event', 'obligation_resolved', 'placement_rule_cleared'}
+        kind, target = specs[0]
+        if (len(specs) != 1 or kind not in legacy or len(target.split()) != 1
+                or re.search(r'(?i)unblock_when[ \t]*:', reason or '')):
+            raise ValueError('records.waits: shadow supports one representable unblock_when line only')
+        reason = ((reason + '\n') if reason else '') + f'unblock_when: {kind}:{target}'
+    return reason, {'waits': specs}
+
+
 def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -> list[str]:
     """Wake every ``scheduled`` card whose timed wake has passed.
 
@@ -145,7 +175,7 @@ def wake_due_scheduled(conn: sqlite3.Connection, *, now: Optional[int] = None) -
     ).fetchall()
     woken: list[str] = []
     for row in due:
-        if not _kb.unblock_task(conn, row["id"]):
+        if not _kb.unblock_task(conn, row["id"], scheduled_due=now):
             continue
         with _kb.write_txn(conn):
             _kb._append_event(
@@ -183,7 +213,7 @@ def _remind_idle_apollo(conn: sqlite3.Connection, now: int, cfg: dict) -> None:
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
-    wake_at: Optional[int] = None, event: Optional[str] = None,
+    wake_at: Optional[int] = None, event: Optional[str] = None, wait=None,
 ) -> bool:
     """Park in ``scheduled`` until a validated wake time, atomically with ending the run.
 
@@ -197,6 +227,7 @@ def schedule_task(
     from hermes_cli.kanban_lifecycle_guards import body_event, has_event_gate
     from hermes_cli import kanban_db_waits as waits
 
+    reason, declared = wait_input(wait, reason)
     if wake_at is None:
         wake_at = resolve_deadline(reason, until)
     if wake_at is not None:
@@ -240,5 +271,7 @@ def schedule_task(
         run_id = _kb._end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
+        if declared:
+            payload.setdefault('waits', []).extend(declared['waits'])
         _kb._append_event(conn, task_id, "scheduled", payload, run_id=run_id)
         return True

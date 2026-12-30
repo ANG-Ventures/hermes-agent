@@ -1493,7 +1493,8 @@ def run_import(args) -> Optional[int]:
             for pname in gw_profiles:
                 print(f"  hermes -p {pname} gateway install")
 
-        external.unless_rerun(_revive_gateway_after_import, hermes_root)  # a running gateway refuses that run
+        if not (keep_host and keep_host.prune_refused):
+            external.unless_rerun(_revive_gateway_after_import, hermes_root)  # a running gateway refuses that run
         if errors:
             print(external.incomplete(len(errors), args, zip_path))
             return 1

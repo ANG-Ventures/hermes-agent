@@ -560,6 +560,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         # resolution for require_mention (thread replies to our own messages count as addressed — #75826).
         # "restricted: not a channel member").
         self._restricted_channels: set = set()
+        self._group_dms: set = set()  # DMs ``dms list`` names more than one other participant of
         # channel_id -> {"chat_type", "last_ts", "seen": OrderedDict[event_id, None], "event_meta":
         #   OrderedDict[event_id, (author_pubkey, snippet)]}; event_meta backs NIP-10 reply-parent resolution.
         self._channel_state: dict[str, dict] = {}
@@ -1280,6 +1281,8 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
         code, out, _err = await self._run_cli(["dms", "list"])
         for dm in _parse_json_list(out) if code == 0 else []:
             dm_id = str(dm.get("dm_id") or "")
+            others = {str(pk).lower() for pk in dm.get("participants") or ()} - {self._self_pubkey}
+            (self._group_dms.add if len(others) > 1 else self._group_dms.discard)(dm_id)
             if dm_id and dm_id not in self._channel_state and dm_id not in self._restricted_channels:
                 await self._adopt_conversation(dm_id, seed)
                 self._channel_names.setdefault(dm_id, "DM")
@@ -1745,6 +1748,7 @@ class BuzzAdapter(BuzzCursorMixin, BasePlatformAdapter):
             chat_id=chat_id, chat_name=self._channel_names.get(chat_id, chat_id), chat_type=chat_type,
             user_id=user_id, user_name=user_name, thread_id=thread_id, message_id=message_id,
         )
+        source.shared_session = chat_type == "dm" and chat_id in self._group_dms  # keyed "dm", but several people write
         event = MessageEvent(
             text=text, message_type=message_type, source=source, raw_message=raw_message, message_id=message_id,
             media_urls=list(media_urls), media_types=list(media_types), media_text_inlined=[False] * len(media_urls),

@@ -1985,7 +1985,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # Fork: never silently drop it (2026-09-23: 4 follow-ups lost). The draining process
                 # may not start a new turn, so spool it for the next boot's startup-restore replay.
                 await self._preserve_followup_across_restart(
-                    session_key, pending_event, pending, source
+                    session_key, pending_event, pending, source,
+                    writers=inbound_record.leftover_writers(_leftover_steer_meta(result, pending), source)
+                    if result and pending == result.get("pending_steer") else None,
                 )
                 pending_event = None
                 pending = None

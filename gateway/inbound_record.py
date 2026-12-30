@@ -16,6 +16,7 @@ the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row b
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Any, NamedTuple
@@ -23,6 +24,8 @@ from typing import Any, NamedTuple
 from agent.interrupt_control import steer_senders
 from agent.turn_author import NOTICE, UNKNOWN, joined_names, joint_senders, sender_names
 from gateway.run_status_filter import status_chat_type
+
+logger = logging.getLogger(__name__)
 
 KEY = "inbound_record"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
@@ -151,13 +154,32 @@ def drained_words(attrs: dict, text: str) -> Any:
 
 def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
     """The ``MessageEvent`` fields that say who wrote the turn an unread steer becomes. None of them (it is *source*'s own
-    user's) for notices alone and in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an
-    unknown sender's."""
+    user's) in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an unknown sender's, and
+    notices alone are nobody's (``NOTICE``)."""
     if not shared_chat(source):
         return {}
     words = getattr(meta, "words", None) or ()
-    senders = joint_senders(who for who, _text in words) or UNKNOWN
-    return {} if senders == NOTICE else {"_senders": senders, "_parts": words}
+    return {"_senders": joint_senders(who for who, _text in words) or UNKNOWN, "_parts": words}
+
+
+def client_writers(source: Any, text: Any) -> dict[str, Any]:
+    """The ``MessageEvent`` fields of *text* that a Desktop or API client sent into *source*'s idle chat: no sender came
+    with it, and in a ``shared_chat`` the user on *source* is only the last one who opened it."""
+    return {"_senders": UNKNOWN, "_parts": ((UNKNOWN, text),)} if shared_chat(source) else {}
+
+
+def share_as_stored(runner: Any, source: Any) -> Any:
+    """*source*, rebuilt from routing fields for a turn the gateway opens, marked shared when the chat's stored session is:
+    a group DM is keyed ``dm``, so its fields alone read as a chat of one person. A failed lookup leaves *source* as it
+    is: the turn matters more than the name its memory carries."""
+    try:
+        store = getattr(runner, "session_store", None)
+        if store is not None and source.chat_type == "dm" and not source.shared_session:
+            entry = store.lookup_by_session_key(store._generate_session_key(source))
+            source.shared_session = getattr(getattr(entry, "origin", None), "shared_session", False) is True
+    except Exception:  # noqa: BLE001 -- see above
+        logger.warning("could not read whether chat %s is a group DM", getattr(source, "chat_id", None), exc_info=True)
+    return source
 
 
 def turn_writers(source: Any) -> tuple:

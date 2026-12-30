@@ -68,6 +68,7 @@ from agent.memory_provider import ctx_bound
 from agent.session_activity import AwakeIdleMeter
 from agent.turn_failure_copy import is_max_iteration_handoff
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.own_python import own_python
 
 logger = logging.getLogger(__name__)
 
@@ -5120,8 +5121,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # Captured so a worker that dies before its acknowledgement can name the cause (#112729).
     stderr_path = handoff_dir / f"{execution_id}.stderr"
     command = [
-        sys.executable,
-        "-m",
+        own_python(), "-m",
         "cron.scheduler",
         "--external-worker-file",
         str(payload_path),

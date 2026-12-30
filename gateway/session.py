@@ -1553,6 +1553,10 @@ class SessionStore(
                 # Only real inbound messages carry the live name; internal events may replay an
                 # older persisted chat_name and must not roll a rename back.
                 renamed = touch_activity and self._refresh_display_name_locked(entry, source)
+                # A DM that became a group DM, or whose session a wake opened: turns the gateway opens there read it here.
+                if (touch_activity and source is not None and source.shared_session and source.chat_type == "dm"
+                        and entry.origin is not None and not entry.origin.shared_session):
+                    entry.origin, renamed = replace(entry.origin, shared_session=True), True
                 # Creation is the only other writer of origin, so an entry persisted without one
                 # (#146696) stays unroutable for completions, recovery and lane naming until an
                 # inbound turn on this very route fills it.
