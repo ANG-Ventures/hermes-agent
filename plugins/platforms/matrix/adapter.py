@@ -741,6 +741,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         self._room_identity_cached_at: dict[str, float] = {}
         self._room_identity_ttl_seconds = _env_number("MATRIX_ROOM_IDENTITY_TTL_SECONDS", 60.0, float)
         self._room_identity_cache_max = 256
+        self._group_dm_rooms: set[str] = set()   # rooms last counted at more than two members
         self._joined_rooms: set[str] = set()
         from collections import deque
         self._processed_events: deque = deque(maxlen=1000)  # event dedup, newest kept
@@ -2332,7 +2333,10 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         # bypass on) fails closed when the count is unknown.
         members = getattr(identity, "joined_member_count", None)
         source.shared_session = bool(is_dm and (members is None or members > 2))
-        source.shared_unproven = bool(is_dm and members is None)
+        if is_dm and members is not None:
+            (self._group_dm_rooms.add if members > 2 else self._group_dm_rooms.discard)(room_id)
+        # A failed count proves nothing about a room not known as a group DM; a known one is taken as last counted.
+        source.shared_unproven = bool(is_dm and members is None and room_id not in self._group_dm_rooms)
         if thread_id:
             await self._threads.mark_async(thread_id)  # covers real roots and synthetic ones alike
         self._background_read_receipt(room_id, event_id)

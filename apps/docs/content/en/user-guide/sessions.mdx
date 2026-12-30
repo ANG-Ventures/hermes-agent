@@ -1166,6 +1166,10 @@ out, set `group_sessions.memory_capture: false` (default: `true`). Then nothing 
 or thread is handed to the provider: not the turn, not the end of the session, not a delegation result.
 Direct messages, CLI, TUI and Desktop are captured as before.
 
+A direct message can hold turns that count as group chat: somebody joined for a while, or Matrix could not count the
+room's members. Those turns stay out of every later hand-off too, also when a provider is given the whole transcript.
+Turns from before this version carry no mark and are handed over as part of the transcript.
+
 The setting is read at every turn, so no restart is needed. It does not delete what is already stored, does
 not stop memories from being recalled *into* a group chat, and does not block a memory the agent saves on
 purpose with a memory tool. A compaction checkpoint that `compression.checkpoint_required` demands is

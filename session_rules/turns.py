@@ -23,6 +23,7 @@ from session_rules.recovery import (
 from session_rules.replay_blocks import (
     ORDERED_REPLAY_SIDECARS, carry_into_codex_items, carry_into_ordered_sidecar, resync_ordered_sidecar,
 )
+from session_rules.shared_turns import mark_shared, shared_mark
 from session_rules.tool_result_order import (
     drop_stray_tool_results, order_tool_results_by_call, prune_unanswered_tool_calls,
 )
@@ -1093,6 +1094,8 @@ def record_absorbed_message(
         drop_typed_ask(survivor)
         if survivor.get(ORIGIN) != dropped.get(ORIGIN):
             survivor.pop(ORIGIN, None)
+    if shared_mark(dropped):
+        mark_shared(survivor)
     survivor_uid = message_uid_or_none(survivor)
     dropped_uid = message_uid_or_none(dropped)
     own = uid_list(survivor.get(ABSORBED_MESSAGE_UIDS))

@@ -31,6 +31,7 @@ from gateway.platforms.base_asks import reply_reached_turn
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource
+from gateway.session_authorities import all_authorities
 from gateway.wake_kind import DEADMAN_WAKE_NAME
 from gateway.session_identity import receiving_bridge_home
 from gateway.turn_setup_io import ExecutorShutdownError, run_compression_probe_io
@@ -212,7 +213,7 @@ def _render_wake_digest(state: dict) -> str:
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
 # turn's context (Prism e08366573530). Every drain of the buffer MOVES those entries into
-# ``_STEER_DRAINED_ATTR`` as a ``(drained_text, entries, words)`` snapshot, so a leftover is classified from the
+# ``_STEER_DRAINED_ATTR`` as a ``(drained_text, entries, words, shared)`` snapshot, so a leftover is classified from the
 # entries it was built from, never from the live buffer, which a later steer may already have refilled
 # (Prism 83626dd6bc5a, 96e62751d3d9, t_506536db r5). One per-agent lock serialises steer+record against
 # the drain, so no entry can land on the wrong side of a drain.
@@ -266,7 +267,8 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                 if text:
                     entries = _attrs.pop(_STEER_ENTRIES_ATTR, None) or []
                     drained = _attrs.setdefault(_STEER_DRAINED_ATTR, [])
-                    drained.append((text, entries, inbound_record.drained_words(_attrs, text)))
+                    drained.append((text, entries, inbound_record.drained_words(_attrs, text),
+                                    inbound_record.drained_shared(_attrs, text)))
                     del drained[:-_STEER_ENTRIES_MAX]
                     row = getattr(agent, "_turn_user_row", None)
                     if row is not None:
@@ -390,9 +392,9 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
     with lock:
-        for drained_text, entries, words in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
+        for drained_text, entries, words, shared in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
-                return inbound_record.steer_display_metadata(drained_text, entries, words)
+                return inbound_record.steer_display_metadata(drained_text, entries, words, shared)
     return inbound_record.steer_display_metadata(text, ())
 
 
@@ -471,7 +473,7 @@ def leftover_steer_is_internal(agent: Any, leftover: Optional[str]) -> bool:
     remainder = (leftover or "").strip()
     if not remainder or not drained:
         return False
-    text, entries, _words = drained[-1]
+    text, entries, *_rest = drained[-1]
     if (text or "").strip() != remainder or not entries or not all(entry[1] for entry in entries):
         return False
     for entry_text, *_ in entries:
@@ -822,7 +824,7 @@ class GatewayBusySessionMixin:
         if leftover_steer:
             if not pending and not pending_event:
                 pending = leftover_steer
-                logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
+                logger.debug("Delivering leftover /steer as next turn (%d chars)", len(pending))
             elif pending_event and adapter and session_key:
                 # User steered during the turn, but a background event or queued message arrived.
                 # Deliver the user's steer first and restore the pending event to the head of the queue.
@@ -843,15 +845,15 @@ class GatewayBusySessionMixin:
                 pending_event = None
                 pending = leftover_steer
                 logger.debug(
-                    "Delivering leftover /steer before queued event for session %s: '%s...'",
-                    session_key, pending[:40],
+                    "Delivering leftover /steer before queued event for session %s (%d chars)",
+                    session_key, len(pending),
                 )
             elif pending and not pending_event:
                 if session_key:
                     self._enqueue_fifo(session_key, self._carry_over_event(session_key, source, leftover_steer), adapter)
                 logger.debug(
-                    "Enqueued leftover /steer behind pending message for session %s: '%s...'",
-                    session_key or "?", leftover_steer[:40],
+                    "Enqueued leftover /steer behind pending message for session %s (%d chars)",
+                    session_key or "?", len(leftover_steer),
                 )
         return pending_event, pending
 
@@ -2389,6 +2391,10 @@ class GatewayBusySessionMixin:
             from gateway.run_plugin_injection import person_input_joined_turn
             person_input_joined_turn(self, session_key)
             reply_reached_turn(self, event)
+            for authority in all_authorities(self):   # the message is never admitted, which would recount
+                for live in authority.sessions.values():
+                    if live.route == session_key:
+                        inbound_record.recounted(live, event.source)
         turn = self._session_state(session_key).turn
         if turn.agent is not running_agent:
             return None
@@ -2563,6 +2569,7 @@ class GatewayBusySessionMixin:
         if not (self._admit_bot_message_for_source(event.source) and self._admit_bot_chain(event)):
             return True
         event._bot_loop_admitted = True
+        inbound_record.keep_last_count(self, event.source)
         if self._mute_drops(event):  # never steers, interrupts or queues; a bare yes/no still answers
             await self._route_plaintext_approval_while_busy(event, session_key)
             return True

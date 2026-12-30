@@ -13,6 +13,8 @@ from typing import Any, Callable, Literal, NamedTuple, Optional
 
 from agent.interrupt_compat import request_hard_interrupt
 from agent.route_note_ingest import relabel_route_note_text
+from agent.turn_author import turn_is_shared
+from session_rules.shared_turns import mark_shared
 from tools.context import request_yield as _request_yield
 from tools.context import set_interrupt as _set_interrupt
 
@@ -50,19 +52,19 @@ def late_result_nudge():
 
 
 class _Senders(threading.local):
-    now: tuple = (None, ())
+    now: tuple = (None, (), False)
 
 
 _SENDERS = _Senders()
 
 
 @contextlib.contextmanager
-def steer_senders(senders: Optional[tuple], words: tuple = ()):
+def steer_senders(senders: Optional[tuple], words: tuple = (), shared: bool = False):
     """Who wrote the text a ``steer()``/``redirect()`` on this thread inside the block hands over (``turn_author.UNKNOWN``
     has the shape), None when the surface does not say. *words*: ``(senders, text)`` of each message, for a text that
-    joins several. For memory attribution only. A context, not a keyword, for the
-    reason ``late_result_nudge`` is one."""
-    prev, _SENDERS.now = _SENDERS.now, (senders, words)
+    joins several. *shared*: it came from a chat several people write in, or whose members nobody could count. For
+    memory only. A context, not a keyword, for the reason ``late_result_nudge`` is one."""
+    prev, _SENDERS.now = _SENDERS.now, (senders, words, shared)
     try:
         yield
     finally:
@@ -70,7 +72,7 @@ def steer_senders(senders: Optional[tuple], words: tuple = ()):
 
 
 def current_steer_senders() -> tuple:
-    """``steer_senders``'s two arguments, the last fields of a ``SteerPart``."""
+    """``steer_senders``'s arguments, the last fields of a ``SteerPart``."""
     return _SENDERS.now
 
 
@@ -314,12 +316,14 @@ def _ic_slot(agent, lock_attr: str, slot: str):
 class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
     surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed;
-    ``senders`` is who wrote it, ``words`` its messages when it joins several (``steer_senders``)."""
+    ``senders`` is who wrote it, ``words`` its messages when it joins several, ``shared`` whether others could read
+    along (``steer_senders``)."""
     ticket: Any
     text: str
     voice: Optional[str] = None
     senders: Optional[tuple] = None
     words: tuple = ()
+    shared: bool = False
 
 
 def _steer_parts(agent) -> list:
@@ -426,9 +430,22 @@ def reconcile_steer_tickets(agent) -> dict:
     return states
 
 
+def _join_shared_words(agent, row: Optional[dict]) -> None:
+    """*row* brings words from a shared chat into the running turn. In a turn of a private one, memory then leaves out
+    the turn, and the transcript from *row* to the turn's end."""
+    if not turn_is_shared(agent):
+        agent._turn_uncounted = True
+        if manager := vars(agent).get("_memory_manager"):
+            manager.note_turn(shared=False, uncounted=True)
+        if row is not None:
+            mark_shared(row)
+
+
 def _stage_drained_row(agent, drain_attr: str, expected_text: str, row: dict) -> None:
     with _ic_lock(agent, "_pending_steer_lock"):
         drained, parts = vars(agent).get(drain_attr, (None, None))
+        if drained == expected_text and any(part.shared for part in parts or ()):
+            _join_shared_words(agent, row)
         if drained == expected_text and parts and any(part.ticket is not None for part in parts):
             seq = vars(agent).get("_steer_stage_seq", 0) + 1
             vars(agent)["_steer_stage_seq"] = seq
@@ -891,6 +908,8 @@ class InterruptControlMixin:
                 accepted = bool(_native_steer(cleaned))
                 if accepted:
                     _note_input_joined(self)
+                    if current_steer_senders()[2]:   # Codex writes no row for it: the whole turn is left out
+                        _join_shared_words(self, vars(self).get("_turn_user_row"))
                     return True
             except Exception as exc:
                 from agent.transports.codex_app_server import CodexAppServerTransportError
@@ -979,6 +998,7 @@ class InterruptControlMixin:
                     self._redirect_last_drain = (text, parts)
             self._redirect_last_drain_voices = [part.voice for part in parts]
             self._redirect_last_drain_words = [(part.senders, part.text) for part in parts]
+            self._redirect_last_drain_shared = any(part.shared for part in parts)
         return text
 
     def _drain_pending_steer(self) -> Optional[str]:

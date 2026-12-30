@@ -30,6 +30,7 @@ from agent.memory_manager_tools import (inject_memory_provider_tools, memory_pro
 from agent.memory_provider import MemoryProvider, PRE_COMPRESS_CHECKPOINT_API_VERSION, SessionMemory, ctx_bound, spawn_context_thread
 from agent.redact import redact_for_egress
 from agent.secret_served import on_one_reading
+from session_rules.shared_turns import without_shared_turns
 from session_rules.turns import extract_user_instruction_from_skill_message
 from hermes_constants import hermes_home_key
 from agent.hook_output_spill import get_spill_config, spill_if_oversized
@@ -293,6 +294,7 @@ class MemoryManager:
         self._agent_context = "primary"
         self._chat_type = ""  # of the chat this agent answers in; "" outside a messaging chat
         self._chat_shared = False  # the last turn said several people write there: a group DM has chat_type "dm"
+        self._turn_uncounted = False  # this turn alone counts as shared (a failed member count): not the chat
         self._history: SessionHistory | None = None
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
@@ -321,12 +323,28 @@ class MemoryManager:
         and ``on_pre_compress`` (the checkpoint) are not gated."""
         return self._agent_context == "subagent"
 
-    def _group_chat_kept_out(self) -> bool:
+    def note_turn(self, shared: Any, uncounted: Any) -> None:
+        """Whether the running turn is shared; *uncounted*: only because nobody could count who reads along, which says
+        nothing about the chat's other turns."""
+        self._chat_shared, self._turn_uncounted = bool(shared) and not uncounted, bool(uncounted)
+
+    def _group_capture_off(self) -> bool:
+        return not in_owner_home(self._bound_scope, group_memory_capture)()
+
+    def _rows_to_hand_over(self, messages: Any) -> Any:
+        """*messages* without the turns ``group_sessions.memory_capture: false`` keeps out, whatever the turn that hands
+        them over is."""
+        kept = without_shared_turns(messages)
+        return messages if kept is messages or not self._group_capture_off() else kept
+
+    def _group_chat_kept_out(self, *, this_turn: bool = True) -> bool:
         """``group_sessions.memory_capture: false``: what is said in a group, channel or thread is not handed to a
         provider to keep. Asked at every hand-off, so an edit of the config reaches running chats. Recall is not
         gated, nor is a save the agent makes with a memory tool. The config is the bound profile's: a caller may name
-        that profile by its secret scope alone (``caller_scope``), with the process's own home still active."""
-        return (self._chat_shared or self._chat_type not in ("", "dm")) and not in_owner_home(self._bound_scope, group_memory_capture)()
+        that profile by its secret scope alone (``caller_scope``), with the process's own home still active.
+        *this_turn* False: for a hand-off of the whole transcript, whose rows say it (``_rows_to_hand_over``)."""
+        shared = self._chat_shared or self._chat_type not in ("", "dm") or (this_turn and self._turn_uncounted)
+        return shared and self._group_capture_off()
 
     def _tool_call_keywords(self, provider: MemoryProvider) -> Optional[frozenset[str]]:
         """The keywords ``provider.handle_tool_call`` declares; None when it takes any (``**kwargs``, or
@@ -620,7 +638,7 @@ class MemoryManager:
                  turn_author: Optional[dict[str, Any]] = None,
                  turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None,
                  turn_speakers: Optional[list[dict[str, Any]]] = None, turn_shared: Optional[bool] = None,
-                 turn_labelled: Optional[bool] = None) -> None:
+                 turn_labelled: Optional[bool] = None, turn_uncounted: Optional[bool] = None) -> None:
         """Sync a completed turn to all providers on the background worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
@@ -630,12 +648,13 @@ class MemoryManager:
         each message of a user side that several people of a shared chat wrote) and ``turn_shared`` (several people
         write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them. ``turn_labelled``:
         whether the gateway put a ``[Name]`` in front of the user side (``_strip_harness_metadata``).
+        ``turn_uncounted``: ``note_turn``.
 
         Everything forwarded is provider egress: turn strings, the author's name and id AND the ``messages`` transcript slice
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
         verbatim in a provider's store (#115104).
         """
-        self._chat_shared = bool(turn_shared)   # per turn: a room whose members could not be counted is shared for that turn
+        self.note_turn(turn_shared, turn_uncounted)
         if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
         providers = list(self._providers)
@@ -648,8 +667,9 @@ class MemoryManager:
                 s["text"], labelled=turn_labelled if s.get("labelled") else False) or ""} for s in turn_speakers]
         labels = (turn_author, turn_speakers)
         if messages is not None and any(self._may_take_messages(p) for p in providers):
+            kept = self._rows_to_hand_over(messages)
             clean_user_content, assistant_content, redacted_messages, turn_author, turn_speakers = _redact_for_provider(
-                clean_user_content, assistant_content, messages, labels=labels)
+                clean_user_content, assistant_content, kept, unsent=None if kept is messages else messages, labels=labels)
         else:
             clean_user_content, assistant_content, turn_author, turn_speakers = _redact_for_provider(
                 clean_user_content, assistant_content, unsent=messages, labels=labels)
@@ -851,10 +871,12 @@ class MemoryManager:
             result = _note_card_masked(result)
         return result
 
-    def on_turn_start(self, turn_number: int, message: str, **kwargs) -> dict[Any, Any]:
+    def on_turn_start(self, turn_number: int, message: str, *, turn_shared: bool = False, turn_uncounted: bool = False,
+                      **kwargs) -> dict[Any, Any]:
         """Tick every provider. Returns {id(provider): handle} for each provider whose on_turn_start
         returned a non-None handle AND whose prefetch() takes ``turn_handle``; the caller keeps
         this dict for the turn and passes it to prefetch_all(turn_handles=...)."""
+        self.note_turn(turn_shared, turn_uncounted)
         handles: dict[Any, Any] = {}
         if self._fork_turn_hooks_suppressed() or not self._owner_allows("on_turn_start"):
             return handles
@@ -881,9 +903,12 @@ class MemoryManager:
 
     def on_session_end(self, messages: list[dict[str, Any]]) -> None:
         if (self._fork_turn_hooks_suppressed() or not self._cron_retention.admits_session_end(messages)
-                or not self._owner_allows("on_session_end") or self._group_chat_kept_out()):
+                or not self._owner_allows("on_session_end") or self._group_chat_kept_out(this_turn=False)):
             return
-        redacted = _redact_messages_for_egress(messages or []) or []
+        kept = self._rows_to_hand_over(messages or [])
+        if messages and not kept:
+            return
+        redacted = _redact_messages_for_egress(kept) or []
         self._each_provider("on_session_end failed", lambda p: p.on_session_end(redacted), level=logging.WARNING,
                             exc_info=True)
 
@@ -964,8 +989,13 @@ class MemoryManager:
             if require_checkpoint:  # the caller keeps the uncompressed transcript
                 raise RuntimeError("Memory pre-compress checkpoint refused; see `hermes logs errors`")
             return ""
-        if not require_checkpoint and self._group_chat_kept_out():
-            return ""
+        if not require_checkpoint:
+            if self._group_chat_kept_out(this_turn=False):
+                return ""
+            kept, evidence_messages = self._rows_to_hand_over(messages), self._rows_to_hand_over(evidence_messages)
+            if messages and not kept:
+                return ""
+            messages = kept
         parts = []
         checkpoint_succeeded = False
         messages, evidence_messages = _redact_for_provider(
