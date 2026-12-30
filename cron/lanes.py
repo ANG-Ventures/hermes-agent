@@ -50,6 +50,10 @@ RUNNER_SKEW_DRAIN_MAX_S = 120
 # Bounded-drain kill grace: SIGTERM, wait this long, SIGKILL survivors (Prism 9dde2d9f29f3). Inside
 # the runner's 20 s shutdown wait.
 RUNNER_SKEW_KILL_GRACE_S = 15
+# t_43654652: from a drain's start the gateway leaves the script lane to the next runner for this long,
+# then takes it as before. Two owners during a drain put 23-32 gateway threads on ``_jobs_lock`` for
+# 2 minutes per deploy. 122 of 136 drains (2026-12-16..30) had the next runner up inside it.
+RUNNER_HANDOVER_MAX_S = 240
 # t_fa0b5cff: a drain-killed run whose tree outlived SIGKILL re-fires once the tree is gone. A
 # member known only as "may be ours" (unreadable environ, never signalled) holds that re-fire for
 # at most this long after the kill; a real member holds it to the run's own script deadline.
@@ -302,9 +306,9 @@ def _progress_age_s(hb: Dict[str, Any], now) -> Optional[float]:
 
 
 def delegate(home) -> bool:
-    """True when this gateway hands *home*'s script lane to the runner: the knob is on, the
-    runner heartbeat is ``active``, ``last_ok_at`` (progress, not liveness) is within
-    ``RUNNER_PROGRESS_STALE_S`` and the heartbeat pid is alive with a matching start time. Fails
+    """True when this gateway hands *home*'s script lane to the runner: the knob is on and the
+    runner is progressing (``runner_progressing``) or draining for its successor
+    (``runner_handing_over``). Fails
     toward False (the gateway ticks ``"all"``). The knob is the HOST root's, where the runner
     reads it: a profile gateway ticking the root home while root's gateway is down must hand the
     lane to the same runner (t_0faaf89b)."""
@@ -313,7 +317,7 @@ def delegate(home) -> bool:
 
         if not knob_enabled(get_default_hermes_root()):
             return False
-        return runner_progressing(home)
+        return runner_progressing(home) or runner_handing_over(home)
     except Exception:
         return False
 
@@ -331,6 +335,45 @@ def runner_progressing(home) -> bool:
         return runner_pid_alive(hb.get("pid"), hb.get("pid_start"))
     except Exception:
         return False
+
+
+def _drain_age_s(hb: Optional[Dict[str, Any]], now) -> Optional[float]:
+    """Seconds since a draining runner that owned the lane began its drain, else None. A runner writes
+    ``draining`` for every home it lists; one whose last admitted tick was not within
+    ``RUNNER_PROGRESS_STALE_S`` of the drain did not own the lane."""
+    try:
+        if hb is None or hb.get("state") != "draining":
+            return None
+        age = _age_s(hb["draining_since"], now)
+        owned = _age_s(hb["last_ok_at"], now) - age <= RUNNER_PROGRESS_STALE_S
+        return age if owned and age >= 0 else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def runner_handing_over(home) -> bool:
+    """The lane waits for the next runner: the drain is no older than ``RUNNER_HANDOVER_MAX_S`` and
+    its heartbeat was rewritten (every cycle, and at shutdown) within ``RUNNER_PROGRESS_STALE_S``.
+    The pid is not asked: it is dead in every normal restart until the next runner's first tick."""
+    try:
+        hb, now = read_runner_heartbeat(home), _now()
+        age = _drain_age_s(hb, now)
+        return (age is not None and age <= RUNNER_HANDOVER_MAX_S
+                and _age_s(hb["at"], now) <= RUNNER_PROGRESS_STALE_S)
+    except Exception:
+        return False
+
+
+def late_from_handover(job: Dict[str, Any], home, due_at: datetime, now: datetime) -> bool:
+    """A script slot is late only because its lane waited for the next runner, so it runs even when
+    the job does not catch up on misses. The last drain is still in the heartbeat at the first scan
+    after the wait: a runner writes ``active`` after its tick."""
+    if job_lane(job) != "script":
+        return False
+    drain = _drain_age_s(read_runner_heartbeat(home), now)
+    late = (now - due_at).total_seconds()
+    return (drain is not None and late <= drain + RUNNER_CYCLE_S
+            and late <= RUNNER_HANDOVER_MAX_S + 2 * RUNNER_CYCLE_S)
 
 
 def home_label(home) -> str:

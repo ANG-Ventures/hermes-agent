@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from agent.fork_ext.relay_headers import fork_seat_lane, takes_fork_pin
+from agent.fork_ext.relay_headers import credit_pin_url, fork_seat_lane, takes_fork_pin
 from agent.fork_ext.seat_hint import inherit_seat_binding
 from agent.lane_facts import pool_capabilities
 
@@ -335,17 +335,40 @@ def served_since_compaction(parent: Any) -> bool:
     return _last_served(parent) >= getattr(parent, "_fork_compacted_at", 0.0)
 
 
+def _seat_can_move(parent: Any) -> bool:
+    """The pool may serve *parent*'s next call on another seat. The credit relay takes a fork's pin in the URL, not in a
+    header; a parent whose own URL is already pinned stays on its key (``credit_pin_url`` is None for it)."""
+    return takes_fork_pin(parent.provider) or (fork_seat_lane(parent.provider) == "elr" and bool(
+        credit_pin_url(parent.base_url, parent.last_served_by)))
+
+
+def _fork_cut_index(parent: Any, rows: list[dict[str, Any]], finished: int) -> int:
+    """The index in the request's *rows* of the last row a fork would inherit (:func:`fork_cut`), or -1."""
+    prefix = fork_prefix_messages(rows[:finished])
+    if prefix:
+        return len(prefix) - 1
+    compacted, turns = parent._fork_compacted_prefix, parent._fork_turn_prefix or ()
+    # No turn anchor: a fork reads the whole list, so any finished answer in it is the cut, not the compacted rows.
+    if not compacted or (not finished and fork_prefix_messages(rows)):
+        return -1
+    # Replay clean-up can drop rows before the turn's user row (rows[finished]); every row after it is one to one.
+    cut = len(compacted) - 1 + finished - len(turns)
+    same = 0 <= cut < len(rows) and rows[cut].get("tool_call_id") == compacted[-1].get("tool_call_id")
+    return cut if same else -1
+
+
 def mark_fork_cut(parent: Any, rows: list[dict[str, Any]], finished: int) -> list[dict[str, Any]]:
-    """The *rows* of the request being built, a copy of the one a fork would be cut at (among the first *finished*)
-    carrying :data:`FORK_CUT_KEY` when the request must put a cache breakpoint there. t_444f25a0: a cache entry exists only where a breakpoint
+    """The *rows* of the request being built, a copy of the one a fork would be cut at (the last answer among the first
+    *finished*, else the compacted cut) carrying :data:`FORK_CUT_KEY` when the request must put a cache breakpoint
+    there. t_444f25a0: a cache entry exists only where a breakpoint
     was sent. A turn's first request marks the last answer, the later ones only their own newest rows, so a request that
     writes the whole prompt cold inside a turn left the cut uncached and every fork of that turn read nothing. Two
     things cause one: a compaction rewrites the rows, and a pool moves the conversation to another seat (t_fd6a681f,
     17 of 36 misses on 12-29). The move is known only from the answer, so a pooled lane marks the cut every time.
     A lane that never records a serve has no forks and keeps its usual breakpoints."""
-    if not _last_served(parent) or (served_since_compaction(parent) and not takes_fork_pin(parent.provider)):
+    if not _last_served(parent) or (served_since_compaction(parent) and not _seat_can_move(parent)):
         return rows
-    cut = len(fork_prefix_messages(rows[:finished]) or ()) - 1
+    cut = _fork_cut_index(parent, rows, finished)
     return rows if cut < 0 else [*rows[:cut], {**rows[cut], FORK_CUT_KEY: True}, *rows[cut + 1:]]
 
 
@@ -358,12 +381,14 @@ def take_fork_cut(api_messages: list[dict[str, Any]]) -> Optional[int]:
     return found
 
 
-def cut_is_cached(view: Any, turns: Any) -> bool:
-    """Whether a cache can hold the rows *turns* captured mid-turn under the prompt of *view*, a snapshot of the busy
-    parent. t_444f25a0: a compaction rebuilds the system prompt first, the next request captures the new rows, and
-    only its answer means they are cached. A cut in between reads nothing."""
-    prompt = getattr(view, "_fork_turn_prompt", None) if isinstance(turns, list) else None
-    return served_since_compaction(view) and prompt in (None, getattr(view, "_cached_system_prompt", None))
+def cut_is_cached(view: Any, prompt: Any) -> bool:
+    """Whether a cache can hold the rows of *view*, a snapshot of the busy parent. *prompt* is the parent's
+    ``_fork_turn_prompt`` read BEFORE those rows: the system prompt of its last request. A compaction rebuilds the
+    prompt first, the next request captures the new rows, and only its answer means they are cached (t_444f25a0). A
+    cut in between reads nothing, also in a turn's opening compaction, where no row is captured yet and the view holds
+    the last turn's rows (t_13861fa4)."""
+    return (not view._fork_compaction_pending and served_since_compaction(view)
+            and prompt in (None, view._cached_system_prompt))
 
 
 def fork_cut(parent: Any, history: Any) -> tuple[Optional[list[dict[str, Any]]], bool]:
