@@ -761,8 +761,8 @@ def _living_full_id(store, typed):
 
 
 def _resolve_living(id_or_prefix, store):
-    """``resolve_id`` for a delete that shows the user what it found and asks. The full id of a deleted chat can be the start of a living chat's: it
-    never means that one."""
+    """``resolve_id`` for a delete that shows the user what it found and asks. The full id of a deleted chat can be the
+    start of a living chat's: it never means that one."""
     resolved = store.sessions.resolve_id(id_or_prefix)
     return None if resolved != id_or_prefix and store.runtime.retired_session(id_or_prefix) else resolved
 
@@ -809,7 +809,8 @@ def _go_on_with_delete(store, id_or_prefix):
 
 
 def _cmd_delete(args, *, persistence=None):
-    resolved_session_id = _living_full_id(persistence, args.session_id) if args.yes else _resolve_living(args.session_id, persistence)
+    resolved_session_id = (_living_full_id(persistence, args.session_id) if args.yes
+                           else _resolve_living(args.session_id, persistence))
     if not resolved_session_id:
         if args.yes and _refused_as_prefix(persistence, args.session_id):
             return 1

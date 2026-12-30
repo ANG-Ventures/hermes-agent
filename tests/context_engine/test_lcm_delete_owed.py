@@ -778,6 +778,13 @@ def test_ids_that_only_a_summary_removed_by_new_names_stay(chats, ids):
     assert chats.summaries() == set()
 
 
+def test_an_engine_of_a_script_that_names_no_home_does_not_stop_deletes(chats):
+    LCMEngine(config=LCMConfig(database_path=str(chats.home / "lcm.db"))).shutdown()
+    chats.say("a", "the walrus")
+    chats.delete("a")
+    assert chats.rows("a") == 0
+
+
 def test_an_engine_handed_to_another_home_names_that_home_too(chats, tmp_path):
     engine = LCMEngine(config=LCMConfig(database_path=str(chats.home / "lcm.db")), hermes_home=str(chats.home))
     engine.on_session_start("a", platform="cli", context_length=200_000, hermes_home=str(tmp_path))
