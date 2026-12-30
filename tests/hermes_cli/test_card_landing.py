@@ -230,7 +230,6 @@ def test_archive_historical_done(board):
 def test_capture_and_dashboard_share_landing_read(kanban_home):
     from unittest.mock import patch
 
-
     (kanban_home / "config.yaml").write_text("records: {landing: 'off'}\n")
     with kb.connect() as setup:
         parent, child = pair(setup)
@@ -519,14 +518,14 @@ def test_undo_restores_the_old_form_on_every_board(board, capsys):
         with kb.connect_closing(board=slug) as conn:
             assert kb.parent_links(conn, c) == [(p, "derived-from")] and kb._parents_satisfied(conn, c)
             assert not any(records.landing_left(conn).values())
-    backups = list(kb.kanban_home().rglob("*.before-landing-undo-*Z"))
+    backups = list(kb.kanban_home().rglob("*.before-landing-undo-*"))
     assert len(backups) == 2
     for backup in backups:   # each holds its board as it was
         with kb.connect_readonly(backup) as conn:
             assert all(n == 1 for n in records.landing_left(conn).values())
     # Nothing is left: a second run changes nothing and copies nothing.
     assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
-    assert len(list(kb.kanban_home().rglob("*.before-landing-undo-*Z"))) == 2
+    assert len(list(kb.kanban_home().rglob("*.before-landing-undo-*"))) == 2
 
 
 def test_undo_changes_nothing_without_its_backup(board, capsys, monkeypatch):
@@ -537,7 +536,7 @@ def test_undo_changes_nothing_without_its_backup(board, capsys, monkeypatch):
     before = records.landing_left(board)
     monkeypatch.setattr(backup_sqlite, "_safe_copy_db", lambda *a, **kw: False)
     rc, said = undo(capsys, "records", "landing-undo", "--apply")
-    assert rc == 1 and "no backup, nothing changed" in said
+    assert rc == 1 and "nothing changed: OSError: no backup" in said
     assert records.landing_left(board) == before
 
 
@@ -549,3 +548,44 @@ def test_undo_leaves_shadow_edges_alone(board, capsys):
     assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
     assert kb.parent_links(board, c) == [(p, "after-merge")]
     assert not board.execute("SELECT 1 FROM task_link_releases").fetchone()
+
+
+@pytest.mark.parametrize("broken", ["default", "second"])
+def test_undo_goes_on_past_a_broken_board(kanban_home, capsys, broken):
+    switch(kanban_home, "on")
+    kb.create_board("second")
+    healthy = "second" if broken == "default" else "default"
+    with kb.connect_closing(board=healthy) as conn:
+        p, c = pair(conn)
+        assert am.release_merged_edges(conn, query_fn=_oracle("MERGED")) == [(p, c)]
+    bad = kb.kanban_db_path(broken)
+    for side in ("-wal", "-shm"):
+        bad.with_name(bad.name + side).unlink(missing_ok=True)
+    bad.write_bytes(b"not a database" * 500)
+    switch(kanban_home, "off")
+    rc, said = undo(capsys, "records", "landing-undo", "--apply")
+    assert rc == 1 and f"{bad}: nothing changed" in said
+    with kb.connect_closing(board=healthy) as conn:
+        assert kb.parent_links(conn, c) == [(p, "derived-from")]
+
+
+def test_undo_runs_in_the_same_second_keep_their_own_backup(board, capsys, monkeypatch):
+    """The second run starts while the first still copies: its later copy must not replace the first one."""
+    from hermes_cli import backup_sqlite, kanban_records as records
+    p, c = pair(board)
+    assert am.release_merged_edges(board, query_fn=_oracle("MERGED")) == [(p, c)]
+    switch(kb.kanban_home(), "off")
+    copy, targets = backup_sqlite._safe_copy_db, []
+    monkeypatch.setattr(records.time, "strftime", lambda *a: "20270101T000000Z")
+
+    def copy_and_overlap(src, dst):
+        targets.append(dst)
+        if len(targets) == 1:   # the other run finishes between this run's choice of a name and its copy
+            assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
+        return copy(src, dst)
+
+    monkeypatch.setattr(backup_sqlite, "_safe_copy_db", copy_and_overlap)
+    assert undo(capsys, "records", "landing-undo", "--apply")[0] == 0
+    assert len(set(targets)) == 2
+    with kb.connect_readonly(targets[1]) as conn:   # the copy taken before anything changed
+        assert records.landing_left(conn)["released edges"] == 1

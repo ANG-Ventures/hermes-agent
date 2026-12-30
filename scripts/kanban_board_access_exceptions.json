@@ -79,6 +79,10 @@
    "reason": "the SQLite store: card_prs",
    "approved": "t_a8509367"
   },
+  "hermes_cli/kanban_records_rebuild.py": {
+   "reason": "the SQLite store: reconstruct D1 records from board history without replaying lifecycle writes",
+   "approved": "t_41b683e5"
+  },
   "hermes_cli/kanban_records_reviews.py": {
    "reason": "the SQLite store: review_cycles and pr_verdicts",
    "approved": "t_f120b8e5"

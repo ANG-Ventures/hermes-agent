@@ -183,7 +183,7 @@ def resolve(args: argparse.Namespace) -> Optional[str]:
         return None
     if verb == "notify-repair" and getattr(args, "all_boards", False):
         return None
-    if verb == "records" and board is None and getattr(args, "records_all_boards", False):
+    if verb == "records" and board is None and getattr(args, "records_undo", False):
         from hermes_cli import kanban_db as kb
 
         if not kb.pinned_board():

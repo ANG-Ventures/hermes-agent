@@ -20,6 +20,7 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Iterator, Optional, TypeVar
 
@@ -72,6 +73,25 @@ def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable
         conn.execute(f"PRAGMA busy_timeout = {wait}")
 
 
+# Explicit reconstruction runs the same parsers synchronously, even before rollout.
+# Never let the process doing recovery lend its own identity to stored comments.
+_replay_proof: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("records_replay", default=None)
+
+
+_link_proof: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("records_link_proof", default=None)
+
+
+@contextlib.contextmanager
+def replay_as(proof: str, *, copy: bool):
+    token = _replay_proof.set(proof)
+    link = _link_proof.set(None if copy else "rebuilt")
+    try:
+        yield
+    finally:
+        _link_proof.reset(link)
+        _replay_proof.reset(token)
+
+
 def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False,
           when: Optional[Callable[[], object]] = None) -> None:
     """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: in the caller's transaction, and a
@@ -86,7 +106,7 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
 
     ``in_statement``: called by a trigger. A statement outside any transaction has no commit to wait for, so ``fn``
     then runs inside it: small rows only, and each statement of ``fn`` right without the next."""
-    mode = record_switch.mode(name)
+    mode = "on" if _replay_proof.get() else record_switch.mode(name)
     if mode == "off":
         return
     if mode == "on":
@@ -118,7 +138,7 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
 def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
     """``fn()``: what a later :func:`write` needs, read at the time of the board write, or before its lock when it is
     slow. None when ``name`` is off, or when ``fn`` failed in shadow."""
-    mode = record_switch.mode(name)
+    mode = "on" if _replay_proof.get() else record_switch.mode(name)
     if mode == "off":
         return None
     try:
@@ -299,6 +319,8 @@ def comment_proof(author: str, *, run_id: Optional[int], grant_id: Optional[str]
     operator label AND :func:`kanban_identity.operator_label_proven`."""
     from hermes_cli import kanban_identity as ident
 
+    if stored := _replay_proof.get():
+        return stored
     if grant_id:
         return "grant"
     if run_id is not None or ident.worker_ancestor_profile():
@@ -425,10 +447,31 @@ def undo_landing(conn: sqlite3.Connection) -> dict[str, int]:
         return {what: conn.execute(change).rowcount for what, _, change in _LEFT_BY_LANDING}
 
 
-def _cmd_landing_undo(args: argparse.Namespace) -> int:
-    """One board that cannot be backed up is left as it is, and the others are still done."""
+def _undo_board(path, *, apply: bool) -> str:
+    """What the undo changed on one board, or would change. Raises with the board as it was."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.backup_sqlite import _safe_copy_db
+
+    with kb.connect_closing(path) as conn:
+        found = landing_left(conn)
+    backup = ""
+    if apply and any(found.values()):
+        # A name of its own: a second run in the same second must not copy the changed board over this backup.
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        fd, name = tempfile.mkstemp(prefix=f"{path.name}.before-landing-undo-{stamp}-", dir=path.parent)
+        os.close(fd)
+        # No connection of ours is open here: the copy opens the file itself, and closing that drops our locks.
+        if not _safe_copy_db(path, path.with_name(os.path.basename(name))):
+            raise OSError("no backup")
+        backup = f"; backup {name}"
+        with kb.connect_closing(path) as conn:
+            found = undo_landing(conn)
+    return f"{'changed' if apply else 'to change'}: " + ", ".join(f"{n} {what}" for what, n in found.items()) + backup
+
+
+def _cmd_landing_undo(args: argparse.Namespace) -> int:
+    """A board that cannot be read or backed up is named and left as it is, and the others are still done."""
+    from hermes_cli import kanban_db as kb
 
     if args.apply and caller_proof()[1] == "worker_run":
         raise ValueError("landing-undo changes whole boards: an operator runs it, not a card's worker")
@@ -437,22 +480,14 @@ def _cmd_landing_undo(args: argparse.Namespace) -> int:
         paths = [kb.kanban_db_path()]
     else:
         paths = [kb._board_db_path_ignoring_pin(b["slug"]) for b in kb.list_boards(include_archived=False)]
-    refused = False
+    failed = 0
     for path in (p for p in paths if p.is_file()):
-        with kb.connect_closing(path) as conn:
-            found = landing_left(conn)
-        if args.apply and any(found.values()):
-            # No connection of ours is open here: the copy opens the file itself, and closing that drops our locks.
-            backup = path.with_name(f"{path.name}.before-landing-undo-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
-            if backup.exists() or not _safe_copy_db(path, backup):
-                print(f"{path}: no backup, nothing changed")
-                refused = True
-                continue
-            print(f"{path}: backup {backup}")
-            with kb.connect_closing(path) as conn:
-                found = undo_landing(conn)
-        print(f"{path}: {'changed' if args.apply else 'to change'}: " + ", ".join(f"{n} {what}" for what, n in found.items()))
-    return int(refused)
+        try:
+            print(f"{path}: {_undo_board(path, apply=args.apply)}")
+        except (sqlite3.Error, OSError, RuntimeError) as exc:   # RuntimeError: what connect raises for a corrupt board
+            failed = 1
+            print(f"{path}: nothing changed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return failed
 
 
 # --- hermes kanban records ... ------------------------------------------------------------------
@@ -464,15 +499,20 @@ def setup_parser(p: argparse.ArgumentParser) -> None:
     kanban_records_prs.setup_parser(sub)
     kanban_records_pr_state.setup_parser(sub)
     kanban_records_close.setup_parser(sub)
+    from hermes_cli import kanban_records_rebuild
+    kanban_records_rebuild.setup_parser(sub)
     p = sub.add_parser("landing-undo", help="After records.landing went back to off: put released after-merge edges in "
                                             "their old form and clear the landing records, on every board")
     p.add_argument("--apply", action="store_true", help="Back up each board, then change it (default: only count)")
-    p.set_defaults(records_switch="landing", records_undo=True, records_all_boards=True, records_run=_cmd_landing_undo)
+    p.set_defaults(records_switch="landing", records_undo=True, records_run=_cmd_landing_undo)
 
 
 def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
     """``(exit code, why)`` when the verb writes nothing, so the CLI opens no board for it. Else None, with
     ``args.task_id`` set, from which the CLI finds the board."""
+    if getattr(args, "records_verb", None) == "rebuild":
+        # Dispatch before auto-init: neither a dry run nor --into can migrate the selected board.
+        return (0, "")
     mode = record_switch.mode(args.records_switch)
     if getattr(args, "records_undo", False):   # the other way round: a writer still at work would leave new rows
         return None if mode == "off" else (
@@ -483,6 +523,8 @@ def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
 
 
 def cmd_records(args: argparse.Namespace) -> int:
+    if getattr(args, "records_verb", None) == "rebuild":
+        return args.records_run(args)
     nothing = nothing_to_do(args)
     if nothing is None:
         return args.records_run(args)
