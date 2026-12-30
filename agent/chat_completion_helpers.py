@@ -371,10 +371,8 @@ def _api_call_identity(
         provider = route["provider"]
     if seat := route_seat(agent, route):
         return seat, "wire"
-    return _route_identity(
-        str(provider or "").strip().lower(), headers, agent, dispatch=dispatch,
-        base_url=route.get("base_url"),
-    )
+    return _route_identity(str(provider or "").strip().lower(), headers, agent, dispatch=dispatch,
+                           base_url=route.get("base_url"))
 
 
 def _route_identity(
@@ -638,11 +636,9 @@ def _emit_aux_api_call_record(
     try:
         if not turn_id:
             return
-        sub_key, _ = _route_identity(
+        sub_key = self_served_seat(provider, base_url) or _route_identity(
             str(provider or "").strip().lower(), dict(pool_headers or {}), agent,
-            codex_from_agent=False, base_url=base_url,
-        )
-        sub_key = self_served_seat(provider, base_url) or sub_key
+            codex_from_agent=False, base_url=base_url)[0]
         seq = _next_api_call_seq(agent, turn_id)
         from plugins.blackbox import record_api_call
 

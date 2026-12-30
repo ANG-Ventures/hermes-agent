@@ -15,16 +15,18 @@ import pytest
 
 from agent import chat_completion_helpers as cch
 from agent.fork_ext import relay_headers as rh
-from tests.run_agent.test_named_custom_billing import MODEL, URL, _agent, _configure, _response, home  # noqa: F401
+from tests.run_agent import test_named_custom_billing as billing
+from tests.run_agent.test_named_custom_billing import MODEL, URL, _agent, _configure, _response
 
 OTHER_COPY = "http://10.0.0.8:8010/v1"
+home = billing.home   # the fixture: a temporary home with the real Blackbox hooks
 
 
 def _entry(url=URL, **extra):
     return {"base_url": url, "api_key": "k-spark-1234", **extra}
 
 
-def _calls(home):  # noqa: F811
+def _calls(home):
     with sqlite3.connect(home / "blackbox" / "turns.db") as conn:
         return conn.execute("SELECT provider, sub_key, attribution, route_id, route_id_origin, http_status"
                             " FROM turn_api_calls ORDER BY turn_id, seq").fetchall()
@@ -40,7 +42,7 @@ def _sent_ids(agent):
     ("custom:spark-ds41f", {}, OTHER_COPY),   # the same lane on another host: the address decides, not the name
     ("Spark DS", {"name": "Spark DS"}, URL),
 ])
-def test_each_call_records_the_dialled_host_and_its_own_attempt_id(home, requested, entry, url):  # noqa: F811
+def test_each_call_records_the_dialled_host_and_its_own_attempt_id(home, requested, entry, url):
     _configure(home, {"spark-ds41f": _entry(url, **entry)})
     agent = _agent(requested)
     replies = iter([True, False])
@@ -58,7 +60,7 @@ def test_each_call_records_the_dialled_host_and_its_own_attempt_id(home, request
     ("spark-ds41f", "https://api.example.com/v1"),   # nor does the name on somebody else's host
     ("sparkling", URL),
 ])
-def test_any_other_named_endpoint_gets_neither(home, name, url):  # noqa: F811
+def test_any_other_named_endpoint_gets_neither(home, name, url):
     _configure(home, {name: _entry(url)})
     agent = _agent(name)
     agent.run_conversation("hello")
@@ -66,7 +68,7 @@ def test_any_other_named_endpoint_gets_neither(home, name, url):  # noqa: F811
     assert _sent_ids(agent) == [None]
 
 
-def test_an_entry_dialled_at_an_address_it_does_not_name_gets_neither(home):  # noqa: F811
+def test_an_entry_dialled_at_an_address_it_does_not_name_gets_neither(home):
     _configure(home, {"spark-ds41f": _entry()})
     agent = _agent("spark-ds41f", explicit_base_url=OTHER_COPY)
     agent.run_conversation("hello")
@@ -74,7 +76,7 @@ def test_an_entry_dialled_at_an_address_it_does_not_name_gets_neither(home):  # 
     assert _sent_ids(agent) == [None]
 
 
-def test_a_switch_away_mid_call_keeps_the_host_that_was_dialled(home):  # noqa: F811
+def test_a_switch_away_mid_call_keeps_the_host_that_was_dialled(home):
     _configure(home, {"spark-ds41f": _entry()})
     agent = _agent("spark-ds41f")
 
@@ -118,7 +120,7 @@ class _Gate(BaseHTTPRequestHandler):
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-def test_the_gate_receives_the_id_each_attempt_is_recorded_under(home, monkeypatch, streaming):  # noqa: F811
+def test_the_gate_receives_the_id_each_attempt_is_recorded_under(home, monkeypatch, streaming):
     """Over a real socket with the real SDK client: the refused attempt has its own row, id and host."""
     from run_agent import AIAgent
 
