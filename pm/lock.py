@@ -350,6 +350,29 @@ class Facts:
             _write(self.path, {"schema": SCHEMA, "packages": packages})
         self._packages = packages
 
+    def drop_owners(self, gone: set[str], exists) -> None:
+        """Remove the *gone* installs from every row's owners.
+
+        A row left without an owner that ``exists`` (one an automatic sweep removed stays listed) is
+        kept only because this checkout's lock pins it (``drop_dead_pins`` ran first), so this
+        checkout claims it: another checkout's gc would otherwise reclaim the entry."""
+        packages = _read(self.path, strict=True)["packages"]
+        changed = False
+        for fact in packages.values():
+            for row in _tool_rows(fact):
+                owners = row.get("owners") or []
+                kept = [owner for owner in owners if owner not in gone]
+                if kept == owners:
+                    continue
+                if not any(map(exists, kept)):
+                    _record_install_state()
+                    kept.append(install_owner())
+                row["owners"] = kept
+                changed = True
+        if changed:
+            _write(self.path, {"schema": SCHEMA, "packages": packages})
+        self._packages = packages
+
     def entries_in_use(self) -> set[str]:
         return {fact["entry"] for name in self._packages
                 for fact in self.variants(name)}

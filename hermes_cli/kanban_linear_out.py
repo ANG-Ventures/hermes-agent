@@ -62,7 +62,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_parts as pt
-from hermes_cli import kanban_comment_archive as ca, kanban_linear_secret_release as sr
+from hermes_cli import kanban_comment_archive as ca, kanban_linear_secret_release as sr, kanban_linear_switch as lsw
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 from hermes_cli.kanban_linear_quota import PACED
 
@@ -73,6 +73,7 @@ REFUSE_HARD_DELETE = "linear_no_hard_delete"
 REFUSE_ORIGIN_LINE = "linear_origin_line"   # H1: release --stands person over a Linear text led by ``origin:``
 REFUSE_MARK = "linear_mask_mark"   # t_1e895c38: release --stands person over a Linear text with a changed mark
 ORIGIN_LINE = "origin_line_in_linear"        # H1: the hold reason of a Linear description led by ``origin:``
+LOST = " record=lost"   # ends a status hold's reason: our record names no status, so there a release may decide
 REFUSE_REPAIR = "linear_needs_repair"   # enrolled for Linear, but its outbound state belongs to no live enrollment
 TEXT_FIELDS = ("title", "body")  # body = the Linear description
 GUARDED = (*TEXT_FIELDS, "priority")   # B3: the guarded tuple; priority is kept as its Linear bucket (0-4)
@@ -845,16 +846,17 @@ def spend_write_back(conn: sqlite3.Connection, card: str) -> None:
         conn.execute("UPDATE kanban_linear_out_move SET write_back = NULL WHERE card = ?", (card,))
 
 
-def status_request(conn, card, local, live):
+def status_request(conn, card, local, live, lost=False):
     """Record observed drift without applying a workflow transition or clearing a text hold. None, nothing recorded:
-    the next send may write over ``live`` (:func:`write_back`)."""
+    the next send may write over ``live`` (:func:`write_back`). ``lost``: our record does not say whose the status is (:data:`LOST`)."""
     if live == write_back(conn, card):
         return None
-    reason = f"status_request local={local} linear={live}"
+    reason = f"status_request local={local} linear={live}{LOST if lost else ''}"
     with kb.write_txn(conn, allow_nested=True):
         conn.execute("INSERT INTO kanban_linear_out_conflict (kind,key,generation,reason) VALUES ('card',?,0,?) "
-                     "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason, comment_handle=NULL "
-                     "WHERE instr(reason, 'status_request ') = 1 AND reason != excluded.reason", (card, reason))
+                     "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason, "
+                     "comment_handle=CASE WHEN ? AND substr(reason, ?) = ? THEN comment_handle END "   # one lost record is said once
+                     "WHERE instr(reason, 'status_request ') = 1 AND reason != excluded.reason", (card, reason, bool(lost), -len(LOST), LOST))
     return reason
 
 
@@ -955,8 +957,7 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
     text about to be sent is stored first). ``verdict``: of ``kanban_linear_person.judge``, for a ``person_edits`` card."""
     if rev.kind == "card" and remote and remote.get("status_request"):
-        reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
-        if reason:
+        if reason := status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"], remote.get("record_lost")):
             return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
@@ -1009,7 +1010,7 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         if not raised:   # the one write over the person's state went out: a state still off is a new request
             with _txn(conn):
                 spend_write_back(conn, rev.key)
-        held = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+        held = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"], remote.get("record_lost"))
         return (CONFLICT, held) if held else (PENDING, reason)
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
@@ -1206,8 +1207,9 @@ def note_first_send(conn: Any, rev: Revision) -> None:
 
 def _flush_keys(conn: sqlite3.Connection, card: str, transport: Any) -> list:
     keys = unconfirmed(conn, card)
-    if getattr(transport, "pending_issue_ack", lambda _: False)(card):
-        # Repair the issue/attachment pair before an older comment can write the same attachment.
+    if getattr(transport, "pending_issue_ack", lambda _: False)(card) or write_back(conn, card) is not None:
+        # Repair the issue/attachment pair before an older comment can write the same attachment. A released status too:
+        # beside a bare record a large board writes no comment, and a batch of those would stop the card before its turn.
         keys.sort(key=lambda item: item[0] != "card")
     elif keys and keys[0][0] != "card" and _unsent_refusal(conn, transport, card):
         # The refused card stops its queue before the comments and links that would write to its issue. An older link
@@ -1562,8 +1564,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
         reason = str(conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                                   (card,)).fetchone()[0])
-        if reason.startswith("status_request ") or first.get("status_request"):
-            raise LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
+        from hermes_cli import kanban_linear_moves as moves, kanban_linear_person as person
+        if reason.startswith("status_request ") or first.get("status_request") not in (None, write_back(conn, card)):
+            return moves.release(conn, card, reason, first, stands)
         live = _guarded(first)
         # B3: the found tuple becomes the confirmed one. Priority is a held field when the hold named it or Linear's
         # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now
@@ -1573,7 +1576,6 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         held_priority = " priority " in f"{reason} " or (
             prior is not None and prior != _guard("priority", live["priority"]))
         if getattr(transport, "person_edits", False):
-            from hermes_cli import kanban_linear_person as person
             return person.release(conn, transport, card, reason, first, stands)
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
@@ -1742,14 +1744,14 @@ def _same_file(conn: sqlite3.Connection, path: Optional[str]) -> bool:
 
 def linear_settings(conn: sqlite3.Connection) -> Optional[tuple[str, dict, cap.Enrollment]]:
     """THE check whether the file ``conn`` has open is a Linear board, decided by the file itself. No outbound owner
-    row (``kanban_linear_out_meta``, written at enrol): not a Linear board, None. A row: ``(board, settings,
+    row (``kanban_linear_out_meta``, written at enrol), or one of a board ``linear-off`` switched off: not one, None. A row: ``(board, settings,
     enrollment)`` with the settings of the STORED board from the board owner's effective config, else refused as
     :data:`REFUSE_REPAIR`, never treated as unset: OUT tables of no live enrollment, no complete linear config for
     the stored board, a namespace other than the capture's, or a file that is not the stored board's own file (an
     imported copy, a moved board)."""
     from hermes_cli.kanban_backend_setting import linear_enrollment
     owner = _owner_row(conn)
-    if owner is None:
+    if owner is None or lsw.off(owner[1]):
         return None
     enrollment_id, board = owner
 

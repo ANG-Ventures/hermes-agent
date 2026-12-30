@@ -50,7 +50,7 @@ from cron import jobs_time
 from cron.script_findings import failure_key, persisted_error, script_exit
 from cron import runtime_state as _rs
 from cron.scheduler_ownership import _claim_owner_is_dead
-from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, store_health
+from cron import extra_fire, jobs_error_text, occurrence_store, run_outcome, skew_cuts, store_health
 from typing import Optional, Dict, List, Any, Callable, Set, Tuple, Union, Collection
 
 logger = logging.getLogger(__name__)
@@ -6187,7 +6187,8 @@ def drain_finish_seconds(job: Optional[dict[str, Any]]) -> Optional[int]:
     return value if value > 0 else None
 
 
-def restart_refire_refusal(job: Optional[dict[str, Any]], *, run_counted: bool = True) -> Optional[str]:
+def restart_refire_refusal(
+    job: Optional[dict[str, Any]], *, run_counted: bool = True, skew_cut: bool = False) -> Optional[str]:
     """Why a restart re-fire of ``job`` would not happen, or None when it would.
 
     The ONE predicate behind ``request_restart_requeue`` and the script runner's bounded skew drain
@@ -6195,6 +6196,7 @@ def restart_refire_refusal(job: Optional[dict[str, Any]], *, run_counted: bool =
     (True after ``mark_job_run``; False for a run still in flight, which ``mark_job_run`` will
     count). A job on its final finite repetition is retired by that count (enabled=False,
     state=completed), so a marker on it would never fire (Prism cd1ea5071578).
+    ``skew_cut``: cut by a deploy, which has its own bound (``cron/skew_cuts.py``), not this count.
     """
     if job is None:
         return "unknown job"
@@ -6204,7 +6206,7 @@ def restart_refire_refusal(job: Optional[dict[str, Any]], *, run_counted: bool =
     kind = schedule.get("kind") if isinstance(schedule, dict) else None
     if kind not in {"cron", "interval"}:
         return "not recurring"
-    if int(job.get(RESTART_REQUEUE_COUNT_KEY) or 0) >= RESTART_REQUEUE_MAX:
+    if not skew_cut and int(job.get(RESTART_REQUEUE_COUNT_KEY) or 0) >= RESTART_REQUEUE_MAX:
         return "re-fire spent"
     repeat = job.get("repeat")
     times = repeat.get("times") if isinstance(repeat, dict) else None
@@ -6221,14 +6223,18 @@ def request_restart_requeue(job_id: str, reason: str) -> bool:
     Returns True when the marker was written. Refuses (False) for unknown or
     non-recurring jobs, a job whose repeat limit the killed run reached, and once
     ``RESTART_REQUEUE_MAX`` re-fires have been spent without an intervening
-    successful run (``restart_refire_refusal``).
+    successful run (``restart_refire_refusal``). A run cut by the code-skew drain neither checks
+    nor spends that count; its recorded outcome says whether it is re-fired (``cron/skew_cuts.py``).
     """
     with _jobs_lock():
         jobs = load_jobs()
         for job in jobs:
             if job.get("id") != job_id:
                 continue
-            refusal = restart_refire_refusal(job, run_counted=True)
+            cut = skew_cuts.open_cut(job)
+            if cut and not cut.get("refire"):
+                return False
+            refusal = restart_refire_refusal(job, run_counted=True, skew_cut=bool(cut))
             count = int(job.get(RESTART_REQUEUE_COUNT_KEY) or 0)
             if refusal == "re-fire spent":
                 logger.warning(
@@ -6239,7 +6245,8 @@ def request_restart_requeue(job_id: str, reason: str) -> bool:
                 return False
             if refusal is not None:
                 return False
-            job[RESTART_REQUEUE_COUNT_KEY] = count + 1
+            if not cut:
+                job[RESTART_REQUEUE_COUNT_KEY] = count + 1
             job[RESTART_REQUEUE_KEY] = {
                 "at": _hermes_now().isoformat(),
                 "reason": str(reason or "")[:500],
@@ -6519,7 +6526,9 @@ def _record_run_outcome(
     # Consecutive failures carrying the same error (failure_key: the FINDINGS when printed, t_c7381202) — read (before this write) by
     # the scheduler's repeated-error page gate, which pages a stuck no_agent job once instead
     # of per tick (t_04822736). Any success or changed error resets.
-    if success or not error or deferred or cancelled:
+    # Cut by a deploy: no verdict on the job. No streak, no last_failure; it is owed a re-run (t_87765894).
+    skew_cut = not success and outcome is not None and outcome.cut_by == "code_skew"
+    if success or not error or deferred or cancelled or skew_cut:
         job["error_repeat_streak"] = 0
     elif job.get("last_status") == "error" and (
             failure_key(job.get("last_error"), last_outcome) == failure_key(error, outcome)):
@@ -6539,7 +6548,7 @@ def _record_run_outcome(
         job["failure_streak"] = 0
     elif not deferred and status is None and is_declared_findings_exit(job, error):
         job["failure_streak"] = 0  # a delivered finding is the monitor working, not failing (t_ad5e6f81)
-    elif not deferred and not cancelled:
+    elif not deferred and not cancelled and not skew_cut:
         # Consecutive agent-failure streak; delivery failures do NOT count
         # (scheduler._failure_streak_nudge).
         job["failure_streak"] = int(job.get("failure_streak") or 0) + 1
@@ -7287,6 +7296,7 @@ class _DueScan:
     # Miss/catch-up metrics, emitted once the save that persists the scan's repairs lands: an
     # unwritable store re-finds the same miss every tick, so counting before the save over-counts.
     on_saved: list[Callable[[], None]] = field(default_factory=list)
+    lost_cuts: list[tuple[str, str]] = field(default_factory=list)  # skew_cuts.note_lost: (id, line)
 
     def find(self, job_id: Any) -> Optional[dict[str, Any]]:
         return next((rj for rj in self.raw_jobs if rj["id"] == job_id), None)
@@ -7953,6 +7963,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
                 continue
             if _apply_restart_requeue(job, raw_jobs, scan.now, requeue_fired):
                 scan.needs_save = True
+            skew_cuts.note_lost(job, scan)
             decision = done.get(str(job["id"]))
             if decision and decision.blocked:
                 continue
