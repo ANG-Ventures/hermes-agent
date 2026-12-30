@@ -197,7 +197,8 @@ def ruled_board(*comments):
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.executescript("CREATE TABLE tasks(id, status, assignee); CREATE TABLE task_events(id,task_id,kind,payload);"
-                     "CREATE TABLE task_comments(id INTEGER PRIMARY KEY,task_id,author,actor_proof);")
+                     "CREATE TABLE task_comments(id INTEGER PRIMARY KEY,task_id,author,actor_proof);"
+                     "CREATE TABLE board_identity(source_board_id);")
     for parent, author, proof in comments:
         db.execute("INSERT INTO tasks SELECT ?,'triage','coder' WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE id=?)",
                    (parent, parent))
@@ -238,6 +239,21 @@ def test_an_imported_board_brings_no_ruling(home):
     rec.switch(home, actors="on")
     with kb.connect_closing() as own, kb.connect_closing(board=target) as copy:
         assert policy.find_ruled_parent(own, [tid]) and not policy.find_ruled_parent(copy, [tid])
+        copy.execute("UPDATE task_comments SET actor_proof = NULL")   # as the import left it before it stamped rulings
+        assert not policy.find_ruled_parent(copy, [tid])
+
+
+@pytest.mark.parametrize("marker", [
+    "INSERT INTO task_events(task_id,kind) VALUES ('another-card','imported')",
+    "INSERT INTO board_identity VALUES ('brd_source')",
+])
+def test_a_board_imported_before_the_import_stamped_rulings_brings_none(home, marker):
+    """That import left the archive's comments unstamped, as a local ruling from before the switch is."""
+    rec.switch(home, actors="on")
+    with ruled_board(("old", "Apollo", None), ("proven", "apollo", "gateway")) as db:
+        assert policy.find_ruled_parent(db, ["old"])
+        db.execute(marker)
+        assert not policy.find_ruled_parent(db, ["old"]) and policy.find_ruled_parent(db, ["proven"])
 
 
 def test_no_reader_takes_a_decorated_label_as_a_machine_but_one(home, monkeypatch):

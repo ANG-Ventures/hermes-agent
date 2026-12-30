@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import re
+from itertools import chain
 from typing import Optional
 
 from hermes_cli import kanban_actors
@@ -251,14 +252,24 @@ def body_needs_ruling(body: Optional[str]) -> bool:
     return bool(body) and bool(_NEEDS_RULING_RE.search(body))
 
 
-def _may_dispatch(comment) -> bool:
+def _imported_board(conn) -> bool:
+    """Whether this board came from an archive: the import marks every card, or names the source board."""
+    return bool(conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM task_events WHERE kind = 'imported') "
+        "OR EXISTS (SELECT 1 FROM board_identity WHERE source_board_id IS NOT NULL)").fetchone()[0])
+
+
+def _may_dispatch(conn, comment) -> bool:
     """A ruling author's comment, read with ``records.actors`` on. Only direct proof counts: a scoped signing grant
     never authorized dispatch, even if its signer is a ruling author.
 
     No stamp at all is a comment from before the switch: the label was the rule then, and stays it for that comment.
-    A writer under the switch always stamps, and an imported board's comments are stamped 'none'."""
+    A writer under the switch always stamps. On an imported board no stamp says nothing: the archive's comments may
+    have none either, so there a ruling needs proof."""
     proof = comment["actor_proof"]
-    return proof is None or (
+    if proof is None:
+        return not _imported_board(conn)
+    return (
         proof in ("gateway", "token") and kanban_actors.may_rule(resolve_actor(comment["author"]), proof))
 
 
@@ -295,7 +306,7 @@ def find_ruled_parent(conn, parents) -> Optional[dict]:
         )
         ruling = comments.fetchone()
         if ruling is not None and mode != "off":
-            proven = next((c for c in (ruling, *comments) if _may_dispatch(c)), None)
+            proven = next((c for c in chain((ruling,), comments) if _may_dispatch(conn, c)), None)
             if mode == "on":
                 ruling = proven
             else:

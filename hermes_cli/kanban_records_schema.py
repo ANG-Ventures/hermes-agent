@@ -518,7 +518,8 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE pr_holds SET set_proof = 'imported', lifted_at = NULL, lifted_by = NULL, "
                  "lifted_head = NULL, lift_reason = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
-    # An unstamped ruling author would read as a ruling from before the switch (kanban_worker_policy._may_dispatch).
+    # A ruling author without a stamp must not read as a local ruling from before the switch. _may_dispatch asks for the
+    # 'imported' events too, but gc_events prunes those of closed cards.
     from hermes_cli.kanban_worker_policy import RULING_AUTHORS
 
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL OR "
