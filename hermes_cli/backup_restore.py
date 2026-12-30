@@ -517,11 +517,24 @@ def quick_snapshot_entries(state_files, home: Path, manifest):
         logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
 
 
-def quick_walk_leaves_out(path: Path, rel: str) -> bool:
-    """What a quick snapshot does not take of a folder it copies: scratch checkouts and attachments, another reader's
-    private database copies, and every file SQLite keeps beside a live database."""
-    return (not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/"))
-            or is_database_sidecar(path))
+def quick_walk(folder: Path, home: Path, is_rollback_copy: Callable[[Path, Path], bool]) -> Iterator[tuple[Path, str]]:
+    """The files a quick snapshot takes of a ``folder`` it copies, each with its name under ``home``. Not taken: scratch
+    checkouts and attachments, another reader's private database copies, every file SQLite keeps beside a live database,
+    and the rollback copies of a database that is there itself (as in a full backup). Those are never opened, and
+    their number is printed."""
+    rollback_copies = 0
+    for path in folder.rglob("*"):
+        rel = path.relative_to(home)
+        if (not path.is_file() or not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.parts)
+                or is_database_sidecar(path)):
+            continue
+        if is_rollback_copy(home, rel):
+            rollback_copies += 1
+            continue
+        yield path, rel.as_posix()
+    if rollback_copies:
+        print(f"  Snapshot: rollback copies of a database left out of {folder.relative_to(home).as_posix()}: "
+              f"{rollback_copies} (kanban.db.bak-* and the like); the files themselves stay where they are")
 
 
 def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:

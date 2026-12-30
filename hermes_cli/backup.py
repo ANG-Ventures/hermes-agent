@@ -62,7 +62,7 @@ from hermes_cli.backup_restore import (
     _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
-    _validate_backup_zip, _is_database_member, quick_walk_leaves_out, without_listed_sidecars,
+    _validate_backup_zip, _is_database_member, quick_walk, without_listed_sidecars,
 )
 
 logger = logging.getLogger(__name__)
@@ -2079,13 +2079,7 @@ def _create_quick_snapshot_locked(
             # Walk the directory and record each file individually in the
             # manifest so restore can treat them uniformly.  Empty dirs are
             # skipped (nothing to snapshot).
-            for sub in src.rglob("*"):
-                if not sub.is_file():
-                    continue
-                sub_rel = sub.relative_to(home).as_posix()
-                # Only the board databases + their metadata are needed to restore a board.
-                if quick_walk_leaves_out(sub, sub_rel):
-                    continue
+            for sub, sub_rel in quick_walk(src, home, _is_db_rollback_copy):
                 if _too_large(sub, sub_rel):
                     if sub.suffix == ".db":
                         oversized_skipped.append(sub_rel)
