@@ -8028,6 +8028,9 @@ class GatewayRunner(
         chat_id = getattr(source, "chat_id", None)
         if platform is None or chat_id is None:
             return
+        from gateway.drain_notice import restart_notices_off
+        if restart_notices_off(self, source):
+            return
         acked = getattr(self, "_startup_restore_acked_chats", None)
         if acked is None:
             acked = set()

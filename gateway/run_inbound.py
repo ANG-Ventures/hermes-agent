@@ -28,7 +28,7 @@ from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from session_rules.fork_markers import defuse_steer_origin
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import carry_silently, drain_notice
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
 from gateway import inbox_log, owner_inbox_fast_close, owner_inbox_note, session_ingress
@@ -1043,6 +1043,8 @@ class GatewayInboundMixin(
             self._hm_merge_pending_for_source(source, _quick_key, event, merge_text=True)  # picked up after start
             return pending_setup_busy_notice(self, _quick_key, source)
         if self._draining:
+            if await carry_silently(self, event, _quick_key):
+                return None
             queue_during_drain = self._queue_during_drain_enabled(effective_busy_input_mode)
             if queue_during_drain:
                 self._queue_or_replace_pending_event(_quick_key, event)

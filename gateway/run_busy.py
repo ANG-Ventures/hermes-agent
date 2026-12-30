@@ -23,7 +23,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import drain_notice
+from gateway.drain_notice import carry_silently, drain_notice
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -2188,6 +2188,8 @@ class GatewayBusySessionMixin:
         """Busy path while the gateway is restarting/stopping: queue (if allowed) and tell the user."""
         adapter = self._delivery_adapter_for(event.source)
         if not adapter:
+            return
+        if await carry_silently(self, event, session_key):
             return
         if queued := self._queue_during_drain_enabled(effective_mode):
             self._queue_or_replace_pending_event(session_key, event)

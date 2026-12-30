@@ -1227,6 +1227,8 @@ gateway:
 
 Disable it on noisy or low-priority platforms while leaving it on for your primary chat. The notification is sent once per restart, regardless of how many sessions were in flight.
 
+With `gateway_restart_notification: false`, a message sent while the gateway restarts gets no "Gateway is restarting" or "Still starting up" reply either. It is stored and answered once the new process is up. If it cannot be stored, the "Gateway is restarting" reply is still sent, so the sender knows to send it again.
+
 A notice that cannot go out yet is kept, not dropped. This covers the home-channel notice and the "restarted successfully" reply to the chat that sent `/restart`. A platform can still be reconnecting, or Telegram can be waiting for its first successful poll. The gateway sends the notice once that platform reconnects or its send path is ready. A `/restart` reply still undelivered 30 minutes later is discarded.
 
 ### Typing indicators

@@ -1,0 +1,168 @@
+"""``gateway_restart_notification: false`` also silences the replies to a person who writes during a restart.
+
+With it off, a message during the drain was still told "Gateway is restarting and is not accepting new work
+right now" (and lost), and one during the start "Still starting up". It must get no reply and be answered by
+the new process, through the restart follow-up spool. Two real ``GatewayRunner`` lives over one home with the
+real base-adapter intake; only the agent run and the platform transport are stand-ins.
+"""
+
+import asyncio
+
+import pytest
+
+from gateway.config import GatewayConfig, Platform, PlatformConfig
+from gateway.fork_ext import restart_followups as rf
+from gateway.platforms.base import MessageEvent
+from gateway.run import GatewayRunner
+from gateway.session import SessionSource
+from tests.gateway.restart_test_helpers import RestartTestAdapter
+from tests.waiting import async_wait_until
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USERS", "u1")
+    (tmp_path / "logs").mkdir()
+    return tmp_path
+
+
+class _Life:
+    """One gateway process: ``sent`` is what its chats saw."""
+
+    def __init__(self, home, notices):
+        cfg = PlatformConfig(enabled=True, token="t", gateway_restart_notification=notices)
+        self.runner = GatewayRunner(GatewayConfig(platforms={Platform.TELEGRAM: cfg}, sessions_dir=home / "sessions"))
+        self.adapter = RestartTestAdapter()
+        self.adapter.gateway_runner = self.runner
+        self.runner._create_adapter = lambda platform, _cfg: self.adapter
+
+        async def _turn(event, source, quick_key, run_generation):
+            return f"answer to {event.text}"
+
+        self.runner._handle_message_with_agent = _turn
+
+    @property
+    def sent(self):
+        return self.adapter.sent
+
+    async def start(self):
+        await asyncio.wait_for(self.runner.start(), 60)
+        await async_wait_until(lambda: not self.runner._startup_restore_in_progress, what="the startup gate")
+
+    async def stop(self):
+        await asyncio.wait_for(self.runner.stop(), 60)
+
+    def drain(self):
+        self.runner._restart_requested = self.runner._draining = True
+
+    async def write(self, text):
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id="701", chat_type="dm", user_id="u1")
+        await self.adapter.handle_message(MessageEvent(text=text, source=source, message_id=text))
+        await async_wait_until(lambda: not self.adapter._background_tasks, what="the intake of the message")
+
+    async def answered(self, text):
+        await async_wait_until(lambda: f"answer to {text}" in self.sent, what=f"the answer to {text}")
+
+
+def _spooled():
+    return list(rf.spool_dir().glob("*.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True], ids=["idle-chat", "busy-chat"])
+async def test_message_during_the_drain_is_silent_and_answered_by_the_next_process(home, busy):
+    old = _Life(home, notices=False)
+    await old.start()
+    hold = asyncio.Event()
+    if busy:
+        async def _long(event, source, quick_key, run_generation):
+            await hold.wait()
+
+        old.runner._handle_message_with_agent = _long
+        source = SessionSource(platform=Platform.TELEGRAM, chat_id="701", chat_type="dm", user_id="u1")
+        await old.adapter.handle_message(MessageEvent(text="long", source=source, message_id="long"))
+        await async_wait_until(lambda: old.runner._running_agents, what="the running turn")
+        old.drain()
+        await old.adapter.handle_message(MessageEvent(text="hello", source=source, message_id="hello"))
+    else:
+        old.drain()
+        await old.write("hello")
+    assert old.sent == []
+    assert len(_spooled()) == 1
+    hold.set()
+    await old.stop()
+    assert old.sent == []
+
+    new = _Life(home, notices=False)
+    await new.start()
+    await new.answered("hello")
+    await new.stop()
+    assert new.sent == ["answer to hello"]
+    assert _spooled() == []
+
+
+@pytest.mark.asyncio
+async def test_message_during_the_drain_still_gets_the_notice_by_default(home):
+    life = _Life(home, notices=True)
+    await life.start()
+    life.drain()
+    await life.write("hello")
+    assert len(life.sent) == 1 and "not accepting new work" in life.sent[0]
+    assert _spooled() == []
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_message_that_cannot_be_stored_gets_the_notice(home, monkeypatch):
+    life = _Life(home, notices=False)
+    await life.start()
+    life.drain()
+    monkeypatch.setattr(rf, "spool_followup", lambda *a, **k: None)
+    await life.write("hello")
+    assert len(life.sent) == 1 and "not accepting new work" in life.sent[0]
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_called_off_restart_answers_the_message_in_this_process(home):
+    from gateway.restart_when_idle import _reopen_after_restart
+
+    life = _Life(home, notices=False)
+    await life.start()
+    life.drain()
+    await life.write("hello")
+    assert life.sent == []
+    _reopen_after_restart(life.runner, "test")
+    await life.answered("hello")
+    assert life.sent == ["answer to hello"] and _spooled() == []
+    await life.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("notices", [False, True])
+async def test_message_during_the_start_is_answered_and_told_only_with_notices_on(home, notices):
+    life = _Life(home, notices)
+    await life.start()
+    life.runner._startup_restore_in_progress = True  # as from the adapters' connect to the end of the restore
+    await life.write("hello")
+    await async_wait_until(lambda: not life.runner._background_tasks or not notices or life.sent, what="the ack")
+    assert [("Still starting up" in s) for s in life.sent] == ([True] if notices else [])
+    life.runner._startup_restore_in_progress = False
+    life.runner._schedule_startup_restore_queue_drain()
+    await life.answered("hello")
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_the_durable_queue_route_is_silent_too(home, monkeypatch):
+    from tests.gateway.test_wake_during_restart_drain_authority import admissions, authority_route
+
+    executed = []
+    runner, _adapter, authority, source = await authority_route(monkeypatch, executed)
+    runner.config.platforms[Platform.DISCORD] = PlatformConfig(enabled=True, gateway_restart_notification=False)
+    runner._restart_requested = runner._draining = True
+    event = MessageEvent(text="are you there?", source=source, message_id="B")
+    assert await runner._handle_message(event) is None
+    assert executed == [] and admissions(runner, authority, source) == []
+    assert len(_spooled()) == 1

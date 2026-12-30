@@ -76,7 +76,9 @@ async def admit_message(authority, event):
         if exc.reason == 'runtime_draining' and runner._draining:
             # A restart's after-turn wait or a stop refused it before commit: the same notice the
             # in-process path gives, not a turn error that offers a /retry into the drain (#152410).
-            from gateway.drain_notice import drain_notice
+            from gateway.drain_notice import carry_silently, drain_notice
+            if await carry_silently(runner, event, runner._session_key_for_source(event.source)):
+                return None
             return drain_notice(runner, event, 'drain_rejected_new_work')
         if exc.reason == 'admission_conflict' and exc.field == ADMITTED_REQUEST_CONFLICT['field']:
             # The provider id is already admitted with other content (a redelivery of the same message
@@ -439,6 +441,9 @@ def pause_notice(authority, ref, reason):
         runner = getattr(authority, 'runner', None)
         if getattr(runner, '_external_drain_active', False) and not getattr(runner, '_draining', False):
             return '⏳ Hermes is paused for maintenance — your message is saved and will be answered when it is back.'
+        from gateway.drain_notice import restart_notices_off
+        if getattr(runner, '_draining', False) and restart_notices_off(runner, live.source):
+            return None
         return '⏳ Hermes is restarting — your message is saved and will be answered when it is back.'
     if reason == 'session_busy':
         # Transient: queued behind work already running on this conversation (a worker execution).

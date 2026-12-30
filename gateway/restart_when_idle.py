@@ -311,6 +311,8 @@ def _reopen_after_restart(runner, what: str) -> None:
         runner._scale_to_zero_status(runner._serving_state(), f"{what}: status restore failed")
         from gateway.session_ingress import resume_paused_drains
         resume_paused_drains(runner)  # under an operator's drain they would be refused, not answered
+        from gateway.drain_notice import replay_carried
+        replay_carried(runner)
 
 
 def request_restart(runner, *, detached: bool, via_service: bool, requester: str = "unknown") -> bool:
