@@ -174,6 +174,12 @@ def test_a_telegram_forward_an_inline_bots_text_and_an_edit_say_so(book):
         ("message", True, False), ("message", True, False), ("edited", False, True)]
 
 
+def test_two_bots_of_one_gateway_can_hold_the_same_message_id(book):
+    for profile in (None, "chiron", "chiron"):
+        _adapter("telegram", profile).read_receipts(telegram_receipts, _telegram())
+    assert [r["profile"] for r in _rows(book)] == ["default", "chiron"]
+
+
 def test_matrix_messages_edits_and_redactions(book):
     adapter = _adapter("matrix")
     adapter.read_receipts(matrix_receipts, _matrix(
@@ -194,7 +200,7 @@ def test_a_restarted_gateway_still_knows_what_it_signed(book, tmp_path, monkeypa
     again = OwnerReceipts(book.signer, book.ledger, "default", book.owner_ids)
     monkeypatch.setattr(owner_receipts, "_active", again)
     _adapter("discord").read_receipts(discord_receipts, _discord())
-    assert again.knows("discord", "1480524732964270000", "1587494507790729327")
+    assert again.knows("discord", "default", "1480524732964270000", "1587494507790729327")
     again.flush()
     assert book.ledger.read_text().count("\n") == 1
 

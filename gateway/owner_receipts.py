@@ -97,7 +97,7 @@ class OwnerReceipts:
     def __init__(self, signer: Signer, ledger: Path, profile: str, owner_ids: dict[str, frozenset[str]], *,
                  clock: Callable[[], float] = time.time) -> None:
         self.signer, self.ledger, self.profile, self.owner_ids, self.clock = signer, ledger, profile, owner_ids, clock
-        self._seen: dict[tuple[str, str, str, str], float] = {}  # what was signed, so a repeated sync signs nothing twice
+        self._seen: dict[tuple[str, str, str, str, str], float] = {}  # what was signed, so a repeated sync signs nothing twice
         self._disk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="owner-receipts")  # in order, off the loop
         ledger.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         for row in self._tail():
@@ -113,12 +113,13 @@ class OwnerReceipts:
         for line in lines:
             with contextlib.suppress(ValueError, KeyError, TypeError):  # the first line can be cut, the last one torn
                 row = json.loads(json.loads(line)["body"])
-                if self.clock() - float(row["at"]) < REMEMBER_S:
+                # a gate appends the lines it fetched from other hosts to the same file
+                if row["host"] == self.signer.host and self.clock() - float(row["at"]) < REMEMBER_S:
                     yield row
 
     def _remember(self, row: dict, at: float) -> bool:
         """False: this exact event was signed before."""
-        key = (row["platform"], row["chat_id"], row["message_id"], f"{row['event']}:{row['text_sha256']}")
+        key = (row["platform"], row["profile"], row["chat_id"], row["message_id"], f"{row['event']}:{row['text_sha256']}")
         if key in self._seen:
             return False
         for old in [k for k, seen in self._seen.items() if at - seen > REMEMBER_S]:
@@ -126,10 +127,11 @@ class OwnerReceipts:
         self._seen[key] = at
         return True
 
-    def knows(self, platform: str, chat_id: Any, message_id: Any) -> bool:
-        """This host signed that message: a deletion names no author, so it is matched to it."""
-        want = (platform, str(chat_id), str(message_id))
-        return any(k[:3] == want for k in self._seen)
+    def knows(self, platform: str, profile: str, chat_id: Any, message_id: Any) -> bool:
+        """A receipt for that message exists: a deletion names no author, so it is matched to it. By profile, as Telegram
+        counts message ids per bot and his chat id is the same with each."""
+        want = (platform, profile, str(chat_id), str(message_id))
+        return any(k[:4] == want for k in self._seen)
 
     def add(self, platform: str, profile: str, row: dict) -> None:
         now = self.clock()
@@ -169,7 +171,7 @@ def read(adapter: Any, reader: Callable[..., Iterable[dict]], raw: Any) -> None:
         return
     try:
         profile = getattr(adapter, "_hermes_profile_name", None) or book.profile
-        for row in reader(raw, Desk(ids, functools.partial(book.knows, platform))):
+        for row in reader(raw, Desk(ids, functools.partial(book.knows, platform, profile))):
             book.add(platform, profile, row)
     except Exception as exc:  # health: allow BLE001 -- must never reach the intake path; no traceback, it can quote the text
         if platform not in _failed:
