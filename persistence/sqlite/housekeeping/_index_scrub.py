@@ -38,22 +38,22 @@ def scrub_index_step(conn) -> bool:
     if (due := conn.execute(read, (INDEX_SCRUB_DUE,)).fetchone()) is None:
         return True
     saved = conn.execute(read, (PASS_KEY,)).fetchone()
-    state = json.loads(saved[0]) if saved else {"mark": due[0], "left": _present(conn), "begun": False}
     present = _present(conn)
-    while state["left"]:
-        table = state["left"][0]
+    state = json.loads(saved[0]) if saved else {}
+    mark: str = state.get("mark", due[0])
+    left: list[str] = state.get("left", present)
+    begun: bool = state.get("begun", False)
+    while left:
+        table = left[0]
         if table in present:  # else a rebuild dropped it, and its words with it
             before = conn.total_changes
-            conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)",
-                         (STEP_PAGES if state["begun"] else -STEP_PAGES,))
-            if not state["begun"] or conn.total_changes - before >= 2:  # the INSERT itself counts as one
-                state["begun"] = True
+            conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)", (STEP_PAGES if begun else -STEP_PAGES,))
+            if not begun or conn.total_changes - before >= 2:  # the INSERT itself counts as one
                 conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                             (PASS_KEY, json.dumps(state)))
+                             (PASS_KEY, json.dumps({"mark": mark, "left": left, "begun": True})))
                 return False
-        state["left"].pop(0)
-        state["begun"] = False
+        left, begun = left[1:], False
     conn.execute("DELETE FROM state_meta WHERE key=?", (PASS_KEY,))
-    conn.execute("DELETE FROM state_meta WHERE key=? AND value=?", (INDEX_SCRUB_DUE, state["mark"]))
+    conn.execute("DELETE FROM state_meta WHERE key=? AND value=?", (INDEX_SCRUB_DUE, mark))
     mark_wal_scrub_due(conn)  # the log still holds the pages the merge replaced
-    return due[0] == state["mark"]
+    return due[0] == mark

@@ -393,7 +393,7 @@ def test_a_served_profiles_run_leaves_the_store_of_the_gateway_that_ran_it(tmp_p
 
 
 def test_a_profile_with_a_gateway_of_its_own_loses_the_run_from_its_own_store(tmp_path):
-    root, home = tmp_path / 'root', tmp_path / 'root' / 'profiles' / 'other'
+    home = tmp_path / 'root' / 'profiles' / 'other'
     home.mkdir(parents=True)
     runs = RunIdempotencyStore(str(home / 'runs_idempotency.db'))
     with open_persistence(profile_scope(home=home)) as store:

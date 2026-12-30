@@ -112,8 +112,7 @@ def _clear_search_index(store) -> None:
     from session_retention import finish_deletes
     try:
         done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S)
-    except Exception as exc:  # health: allow BLE001 -- the delete has committed, and the mark it left stays
-        logger.debug("the search index was not cleared: %s", exc)
+    except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
         done = False
     if not done:
         print("The words of what you deleted are still in the search index file. A running gateway clears them in the "

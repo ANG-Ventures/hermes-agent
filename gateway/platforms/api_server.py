@@ -2728,14 +2728,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             sessions_dir = Path(get_hermes_home()) / "sessions"
         except Exception:
             logger.debug("sessions dir unavailable for delete of %s", session_id, exc_info=True)
-        from gateway.platforms.api_server_store import delete_session
+        from gateway.platforms.api_server_store import delete_refused, delete_session
         try:
             deleted = await _api_drain.drain_gate(self).to_thread(delete_session, store, session_id, sessions_dir)
-        except SessionWriteGuarded as exc:
-            return _error_response(str(exc), 409, code="session_active_turn")
-        except AuthorityRefusal as exc:  # the turn is queued, starting or settling: it holds no lease the guard sees
-            from gateway.platforms.api_server_authority_runs import store_error_response
-            return store_error_response(_openai_error, exc)
+        except (SessionWriteGuarded, AuthorityRefusal) as exc:
+            return delete_refused(exc)
         if deleted:
             # A hard delete must also drop the gateway's durable channel→session routing entries
             # for the id, or the next inbound message resolves the SAME id and run_agent's

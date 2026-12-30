@@ -65,6 +65,17 @@ def delete_session(store, session_id, sessions_dir) -> bool:
     return bool(removed)
 
 
+def delete_refused(exc):
+    """The HTTP answer to a refused :func:`delete_session`: 409 while the session has work. A turn that is queued,
+    starting or settling holds no lease the write guard sees; its admission refuses the delete (``AuthorityRefusal``)."""
+    from gateway.platforms.api_server import _error_response, _openai_error
+    from gateway.platforms.api_server_authority_runs import store_error_response
+    from persistence import AuthorityRefusal
+    if isinstance(exc, AuthorityRefusal):
+        return store_error_response(_openai_error, exc)
+    return _error_response(str(exc), 409, code="session_active_turn")
+
+
 def close_cached_stores(adapter) -> None:
     """Close the storage interface handles ``adapter``'s profile cache holds."""
     with adapter._session_db_cache_lock:
