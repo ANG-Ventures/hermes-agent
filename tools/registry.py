@@ -18,7 +18,7 @@ from contextvars import Context, ContextVar, copy_context
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
 
-from agent.secret_scope import note_secret_reads, secret_reads_hold, trace_secret_reads
+from agent.secret_scope import note_secret_read, note_secret_reads, secret_reads_hold, trace_secret_reads
 from hermes_constants import hermes_home_key, normalize_scope
 from tools.context import ToolNotStarted, hosted_tool_refusal, run_async
 
@@ -586,6 +586,15 @@ def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verd
         # ``exc_info=True`` would resolve to nothing): a check_fn that raises is a bug in the probe
         # or its resolver, and a bare "raised" verdict reads as "nothing configured" (#87950).
         value, outcome, exc_info = False, "raised", exc
+    if not value:
+        # A probe that fails before it reads its key says nothing about a session with another key: count the
+        # secrets this check is known to read as read.
+        with _check_fn_cache_lock:
+            known = {name for _, good in _check_fn_last_good.get(cache_key, ()) for name in good}
+            known.update(name for entry in _check_fn_cache.get(cache_key, ()) for name in entry.reads)
+        with trace_secret_reads(reads):
+            for name in known:
+                note_secret_read(name)
     # Resolved outside the cache lock: the registry snapshot takes its own lock.
     core_dropped = sorted(_core_tools_gated_by(fn)) if not value else []
     # Stamped at completion: a probe that fails by timing out has spent its timeout, and a window

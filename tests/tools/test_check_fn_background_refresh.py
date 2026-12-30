@@ -271,6 +271,24 @@ def test_a_flake_in_the_first_scoped_session_keeps_the_tool(two_turns, flaky, mo
     assert flaky(two_turns.start()) is True
 
 
+def test_a_probe_that_fails_before_it_reads_its_key_does_not_answer_for_other_keys(two_turns, names, monkeypatch):
+    """The backend is asked first, then the key: the failed probe of a turn without the key read nothing, so its False
+    (and the tool list built on it) stood for every session."""
+    from agent.secret_scope import get_secret
+
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    up = [True]
+    two_turns.check = lambda: up[0] and bool(get_secret("REFRESH_PROBE_KEY"))
+    registry_module.registry.get_entry("refresh_probe_tool").check_fn = two_turns.check
+    old = two_turns.start()
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert names(two_turns.start()) == ["refresh_probe_tool"]
+    up[0] = False
+    assert names(old) == []
+    assert names(two_turns.start()) == ["refresh_probe_tool"]
+    assert two_turns.read(two_turns.start()) is True
+
+
 def test_which_reads_make_a_secret_an_input_of_the_check(two_turns, monkeypatch):
     """A key read by another way than ``get_secret`` counts. One that config.yaml names does not: the config is parsed
     once, so only the check that happened to load it would lose its grace over an edit of a provider's key."""
