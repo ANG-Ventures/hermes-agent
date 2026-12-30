@@ -4994,10 +4994,8 @@ def handle_lcm_command(raw_args: str | None, engine) -> str:
         return _status_text(engine)
 
     if head == "doctor":
-        if not rest:
-            return _doctor_text(engine)
-        if len(rest) == 1 and rest[0].lower() == "deep":
-            return _doctor_text(engine, deep=True)
+        if " ".join(rest).lower() in ("", "deep"):
+            return _doctor_text(engine, deep=bool(rest))
         if len(rest) == 1 and rest[0].lower() == "clean":
             return _doctor_clean_text(engine)
         if len(rest) == 1 and rest[0].lower() == "repair":

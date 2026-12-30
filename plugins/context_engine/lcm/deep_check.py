@@ -15,6 +15,7 @@ import sqlite3
 import time
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 from .dag import build_nodes_fts_spec
 from .db_bootstrap import (
@@ -57,9 +58,9 @@ def record(db_path: str, spec: ExternalContentFtsSpec, result: dict[str, str], *
                      (_key(spec), value))
 
 
-def last_deep_check(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict | None:
+def last_deep_check(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, Any] | None:
     """The newest verdict on record: ``{"status": pass|fail, "detail", "at", "source"}``. A rebuild counts as a pass."""
-    found = []
+    found: list[dict[str, Any]] = []
     if (passed := _load_integrity_checked_at(conn, spec)) is not None:
         found.append({"status": "pass", "detail": "ok", "at": passed, "source": ""})
     flag = load_integrity_failed(conn, spec)
@@ -142,8 +143,7 @@ def _why_refused(copy: Path, live: list[Path]) -> str:
         return "this is a live database; name a copy of it"
     try:  # immutable: creates no files beside it
         with closing(connect_read(f"{copy.resolve().as_uri()}?immutable=1", uri=True)) as conn:
-            for probe in ("SELECT store_id FROM messages LIMIT 1", "SELECT node_id FROM summary_nodes LIMIT 1"):
-                conn.execute(probe).fetchone()
+            conn.execute("SELECT node_id FROM summary_nodes LIMIT 1").fetchone()
     except sqlite3.DatabaseError as exc:
         return f"not a readable copy of lcm.db ({exc})"
     return ""

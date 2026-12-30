@@ -6909,7 +6909,7 @@ def lcm_doctor(args: Dict[str, Any], **kwargs) -> str:
         ("nodes_fts_integrity", engine._dag.connection, build_nodes_fts_spec()),
     ):
         try:
-            fts_integrity = index_report(conn, spec)  # never a clone of the live file
+            fts_integrity = index_report(conn, spec)  # ty: ignore[invalid-argument-type] -- None ends as this check's failure
             status = fts_integrity["status"]
             checks.append({
                 "check": check_name,
