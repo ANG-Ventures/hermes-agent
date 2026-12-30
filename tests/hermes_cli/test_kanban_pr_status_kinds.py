@@ -61,6 +61,26 @@ def test_an_open_review_alone_does_not_send_the_card_back(gh, merge, state):
     assert gh.calls.count("api") == 1  # who set one status is asked once
 
 
+@pytest.mark.parametrize(("app", "merge", "want", "state"), [
+    (kinds.REVIEW_APP, "BLOCKED", None, "BLOCKED"), (kinds.REVIEW_APP, "UNSTABLE", None, "CLEAN"),
+    (15368, "BLOCKED", "CI red", "BLOCKED"), (15368, "UNSTABLE", "UNSTABLE", "UNSTABLE"),
+    (None, "BLOCKED", None, "BLOCKED"), (None, "UNSTABLE", None, None)])
+def test_the_apps_failed_check_run_does_not_send_the_card_back(gh, monkeypatch, app, merge, want, state):
+    """The App posts a check run beside its status; ``gh pr view`` does not say which App made it."""
+    gh.merge, gh.rows = merge, [GREEN, dict(GREEN, name="prism", conclusion="FAILURE", startedAt="t2")]
+    statuses = kb.subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        if "/check-runs?check_name=prism&" not in cmd[2]:
+            return statuses(cmd, *args, **kwargs)
+        return types.SimpleNamespace(returncode=0 if app else 1, stdout=json.dumps(
+            {"check_runs": [{"name": "prism", "conclusion": "failure", "app": {"id": app}}]} if app else ""))
+
+    monkeypatch.setattr(kb.subprocess, "run", run)
+    assert needs() == want
+    assert kb._PR_MERGE_HEALTH_CACHE[("o/r", 5)]["merge_state"] == state
+
+
 def test_the_name_from_another_creator_is_ci_as_before(gh):
     gh.creator, gh.merge = OTHER, "BLOCKED"
     assert needs() == "CI red"

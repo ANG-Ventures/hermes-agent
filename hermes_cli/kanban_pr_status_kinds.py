@@ -20,7 +20,7 @@ REVIEW_CONTEXT = "prism"
 REVIEW_APP_BOT = 333972100  # hermes-home config/landing-policy.json prism_record_reader.bot_id
 REVIEW_APP = 5078964  # the App's own id: ``app.id`` of its check runs
 _GREEN = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
-_SEEN: dict[tuple, bool] = {}  # (repo, head, startedAt) of a rollup's `prism` row -> the review App set it
+_SEEN: dict[tuple, bool] = {}  # (repo, head, kind, startedAt) of a rollup's `prism` row -> the review App set it
 _SEEN_KEEP = 512  # one entry per review of an open PR's head; the oldest goes first
 
 
@@ -50,41 +50,55 @@ def ci_state(current) -> str:
     return "failure" if states & {"failure", "error"} else "pending" if "pending" in states else "success"
 
 
-def _set_by_review_app(repo: str, head: str, timeout: float) -> Optional[bool]:
-    """newest_is_review() of the head's status list."""
+def _set_by_review_app(repo: str, head: str, kind: str, timeout: float) -> Optional[bool]:
+    """Who made the head's current ``prism`` row of `kind` (StatusContext or CheckRun), read from the list that says so:
+    True, the review App. None: unknown."""
+    path = ("check-runs?check_name=" + REVIEW_CONTEXT + "&per_page=100") if kind == "CheckRun" else "statuses?per_page=100"
     try:
         proc = subprocess.run(
-            ["gh", "api", f"repos/{repo}/commits/{head}/statuses?per_page=100"],
+            ["gh", "api", f"repos/{repo}/commits/{head}/{path}"],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, check=False)
         rows = json.loads(proc.stdout or "null") if proc.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    return newest_is_review(rows)
+    if kind != "CheckRun":
+        return newest_is_review(rows)
+    runs = rows.get("check_runs") if isinstance(rows, dict) else None
+    if not runs or not isinstance(runs, list):
+        return None
+    return all(isinstance(r, dict) and is_review_run(r) for r in runs)  # another App's run of that name: CI
+
+
+def _state(row: dict) -> str:
+    return str(row.get("conclusion") or row.get("state") or "").upper()
 
 
 def without_review(payload: dict, repo: str, timeout: float) -> tuple:
-    """``gh pr view``'s (mergeStateStatus, statusCheckRollup) as they are without the review App's status. GitHub calls a
-    PR UNSTABLE for ANY status that is not green; with nothing else in the way it is CLEAN."""
+    """``gh pr view``'s (mergeStateStatus, statusCheckRollup) as they are without the review App's status and check run.
+    GitHub calls a PR UNSTABLE for ANY row that is not green; with nothing else in the way it is CLEAN."""
     state, rollup = str(payload.get("mergeStateStatus") or "").upper() or None, payload.get("statusCheckRollup")
-    if not isinstance(rollup, list):
-        return state, rollup
-    mine = [r for r in rollup if isinstance(r, dict) and r.get("__typename") == "StatusContext"
-            and r.get("context") == REVIEW_CONTEXT]
     head = payload.get("headRefOid")
-    if not head or all(r.get("state") == "SUCCESS" for r in mine):
+    if not isinstance(rollup, list) or not head:
         return state, rollup
-    key = (repo, head, mine[0].get("startedAt"))
-    if key not in _SEEN:
-        answer = _set_by_review_app(repo, head, timeout)
-        if answer is not None:
-            _SEEN[key] = answer
-        while len(_SEEN) > _SEEN_KEEP:
-            _SEEN.pop(next(iter(_SEEN)))
-    if _SEEN.get(key) is False:
+    drop, unknown = [], False
+    for kind, field in (("StatusContext", "context"), ("CheckRun", "name")):
+        mine = [r for r in rollup if isinstance(r, dict) and r.get("__typename") == kind and r.get(field) == REVIEW_CONTEXT]
+        if all(_state(r) in _GREEN for r in mine):
+            continue
+        key = (repo, head, kind, mine[0].get("startedAt"))
+        if key not in _SEEN:
+            answer = _set_by_review_app(repo, head, kind, timeout)
+            if answer is not None:
+                _SEEN[key] = answer
+            while len(_SEEN) > _SEEN_KEEP:
+                _SEEN.pop(next(iter(_SEEN)))
+            unknown |= answer is None
+        if _SEEN.get(key) is not False:
+            drop += mine
+    if not drop:
         return state, rollup
-    rest = [r for r in rollup if r not in mine]
-    if state == "UNSTABLE" and all(isinstance(r, dict) and str(r.get("conclusion") or r.get("state") or "").upper()
-                                   in _GREEN for r in rest):
-        state = "CLEAN" if key in _SEEN else None  # None: unknown, so the guard holds and the next tick asks again
+    rest = [r for r in rollup if r not in drop]
+    if state == "UNSTABLE" and all(isinstance(r, dict) and _state(r) in _GREEN for r in rest):
+        state = None if unknown else "CLEAN"  # None: unknown, so the guard holds and the next tick asks again
     return state, rest
