@@ -26,6 +26,7 @@ from session_rules.turns import (
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
+from ._store.after_turn import append_outside_turn
 from ._store.api_content import set_latest_user_api_content, set_message_api_content
 from ._store.compression import (
     clear_compression_failure_cooldown, get_compression_failure_cooldown_row, record_compression_failure_cooldown,
@@ -334,6 +335,12 @@ class SQLiteMessageRepository:
                 display_metadata=msg.get("display_metadata"),
                 turn_lease_holder=turn_lease_holder, turn_lease_ttl_seconds=turn_lease_ttl_seconds,
                 message_uid=message.message_uid, origin=message.origin))
+
+    def append_outside_turn(self, session_id: SessionId, role: str, content: str) -> Optional[MessageId]:
+        holder = self._store.holder()
+        with _refusals(holder, session_id):
+            row_id = append_outside_turn(holder, session_id, role, content)
+        return None if row_id is None else MessageId(row_id)
 
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *,
                      turn_lease_holder: Optional[str] = None,

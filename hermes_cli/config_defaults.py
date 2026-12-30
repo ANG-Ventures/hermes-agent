@@ -918,18 +918,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # (auto = 1h for human-paced sessions — cli/tui/desktop/messaging — and 5m for subagent, cron,
     # oneshot, webhook, kanban, api_server, tool, batch, curator); falsy ("off", null, ...) disables caching.
     # route_ttl_ceilings {<provider>: "5m"|"1h"} overrides a profile's prompt_cache_max_ttl.
-    # preserve_thinking_window: the thinking replay window
-    # of every preserve_thinking lane (a-family Claude): "contiguous" sends every turn's thinking back
-    # until compaction (each request reads the last one from cache); "latest" is the kill switch back
-    # to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
+    # preserve_thinking_window: the thinking replay window of every preserve_thinking lane (a-family Claude):
+    # "contiguous" sends every turn's thinking back until compaction (each request reads the last one from cache);
+    # "latest" is the kill switch back to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
     # keep_tool_arg_order: Claude relay lanes replay tool-call arguments in the generated key order;
     # false (or "false"/"no"/"off"/"0") sorts them on every lane again (read at agent init).
     # session_tail_split: OpenAI-wire routes send the API-time tail (personality, task brief) as its own
     # system part; false sends two parts everywhere (read per send). Anthropic-wire routes and Claude
     # relay lanes always send two (agent.prompt_caching.session_tail_split_prompt).
+    # relay_seat_hint: name the conversation's last seat to our pool relay, so another relay host keeps it (per send).
     "prompt_caching": {"cache_ttl": "auto", "route_ttl_ceilings": {},
                        "preserve_thinking_window": "contiguous", "keep_tool_arg_order": True,
-                       "session_tail_split": True},
+                       "session_tail_split": True, "relay_seat_hint": True},
     # OpenRouter settings. response_cache: X-OpenRouter-Cache header — identical requests return
     # cached responses at zero billing; independent of Anthropic prompt caching. response_cache_ttl:
     # seconds (1-86400), only used when response_cache is on. min_coding_score (0.0-1.0):
@@ -2326,10 +2326,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         # Undated Apollo todos: remind the oldest quiet cards first.
         "apollo_idle_wake": True,
-        "apollo_idle_wake_per_tick": 3,
-        "apollo_idle_wake_per_day": 12,
+        "apollo_idle_wake_per_tick": 3, "apollo_idle_wake_per_day": 12,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
+        "clone_skills_shared": True,  # `kanban clone` of hermes-home also clones hermes-skills at skills-shared/
         "studio_pin_requires_reason": "notice",
         # Let the dispatcher itself clear a scratch card stranded by mount
         # loss (persisted path gone, root mounted + writable again) when the
@@ -2871,9 +2871,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # rebound per cell — that runtime boundary is the cross-cell enforcement.
         "kernel_idle_timeout": 1800,
         "max_session_kernels": 4,
-        # In-flight tool calls per local session kernel when a script calls stubs from threads.
-        # 1 = the serial one-call-at-a-time wire (kill switch). Read at kernel spawn.
+        # In-flight tool calls per local kernel from script threads; 1 = serial (kill switch). Read at spawn.
         "max_parallel_tool_calls": 4,
+        "git_lane_settings": True,  # script git gets GIT_CONFIG_* useHttpPath/insteadOf/hooksPath; False = helpers only
     },
     # Tool Search replaces deferred tools in the model-facing array with the
     # tool_search / tool_describe / tool_call bridges and surfaces them on demand.

@@ -200,7 +200,7 @@ def test_milestone_only_completes_slice_cards_in_place(kanban_home, monkeypatch)
         assert _events(conn, tid, "review_requested") == []
 
 
-def test_milestone_only_routes_marker_and_parent_cards(kanban_home, monkeypatch):
+def test_milestone_only_ignores_marker_and_parent_links(kanban_home, monkeypatch):
     monkeypatch.setattr(kb, "configured_review_policy", lambda: "milestone_only")
     monkeypatch.setattr(kb, "configured_max_review_rounds", lambda: 0)
     with kb.connect() as conn:
@@ -208,8 +208,9 @@ def test_milestone_only_routes_marker_and_parent_cards(kanban_home, monkeypatch)
         tid = kb.create_task(conn, title="[Milestone] wave 2 done", assignee="builder")
         claimed = kb.claim_task(conn, tid)
         assert kb.request_review(conn, tid, summary="s", reviewer="argus",
+                                 metadata={"tests_run": 1},
                                  expected_run_id=claimed.current_run_id) is True
-        assert kb.get_task(conn, tid).status == "review"
+        assert kb.get_task(conn, tid).status == "done"
         # an unmarked task_links PARENT is NOT a milestone (spec §5.2: under
         # fan-in QA every slice is a parent of its QA card)
         parent = kb.create_task(conn, title="umbrella", assignee="builder")
@@ -328,19 +329,19 @@ def test_unknown_review_policy_fails_to_none(monkeypatch, caplog):
     assert "review_policy_invalid" in caplog.text
 
 
-def test_qa_required_synonym_is_milestone(kanban_home, monkeypatch):
+def test_qa_required_is_not_milestone(kanban_home, monkeypatch):
     monkeypatch.setattr(kb, "configured_review_policy", lambda: "milestone_only")
     monkeypatch.setattr(kb, "configured_max_review_rounds", lambda: 0)
     with kb.connect() as conn:
         in_body = kb.create_task(conn, title="wave 3", body="acceptance... QA:Required", assignee="builder")
         in_title = kb.create_task(conn, title="qa:required integration", assignee="builder")
         plain = kb.create_task(conn, title="slice", body="qa optional", assignee="builder")
-        assert kb.is_milestone_card(conn, in_body) is True
-        assert kb.is_milestone_card(conn, in_title) is True
+        assert kb.is_milestone_card(conn, in_body) is False
+        assert kb.is_milestone_card(conn, in_title) is False
         assert kb.is_milestone_card(conn, plain) is False
         ok, reason = _claim_and_request(conn, in_body, reviewer="argus")
         assert ok is True, reason
-        assert kb.get_task(conn, in_body).status == "review"
+        assert kb.get_task(conn, in_body).status == "done"
 
 
 def test_fanin_slice_parent_is_not_milestone(kanban_home, monkeypatch):
@@ -353,7 +354,7 @@ def test_fanin_slice_parent_is_not_milestone(kanban_home, monkeypatch):
             "SELECT 1 FROM task_links WHERE parent_id = ? AND child_id = ?", (slice_tid, qa)
         ).fetchone() is not None
         assert kb.is_milestone_card(conn, slice_tid) is False
-        assert kb.is_milestone_card(conn, qa) is True
+        assert kb.is_milestone_card(conn, qa) is False
         ok, reason = _claim_and_request(conn, slice_tid, reviewer="argus")
         assert ok is True and "review skipped" in reason
         assert kb.get_task(conn, slice_tid).status == "done"

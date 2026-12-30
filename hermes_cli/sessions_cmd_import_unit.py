@@ -7,7 +7,8 @@ from pathlib import Path
 
 def cmd_import_unit(args) -> int:
     from persistence_assembly import profile_scope
-    from tools.delegation_unit_store import delete_imported, import_pending, left_note, unit_store_dir, waits_for_import
+    from tools.delegation_unit_store import (
+        delete_imported, import_pending, left_note, store_holders, unit_store_dir, waits_for_import)
 
     home = profile_scope().profile_dir
     if args.list or not args.attempt:
@@ -32,10 +33,17 @@ def cmd_import_unit(args) -> int:
     if why := _may_be_written(home, directory):
         if not args.force:
             print(f"✗ {directory} was not touched: {why}. Stop the unit first, then run this again. --force goes "
-                  "on anyway.")
+                  "on anyway, unless a process has the store open.")
+            return 1
+        if (holders := store_holders(directory)) and not args.even_if_held:
+            print(f"✗ {directory} was not touched, though --force was given: {'; '.join(holders)}. What such a process "
+                  "writes after this is acknowledged to it and lost with the store. Stop it first, then run this "
+                  "again. --force --even-if-held goes on anyway.")
             return 1
         print(f"! {why[0].upper()}{why[1:]}. Going on because of --force: what a running unit writes from now on is "
               "refused or lost.")
+        for holder in holders:
+            print(f"! Going on because of --even-if-held: {holder}.")
     if args.set_aside:
         return _set_aside(home, directory, args.yes)
     return _import(home, directory)
@@ -120,7 +128,8 @@ def add_import_unit_parser(sessions_subparsers) -> None:
             "imports it when the unit has ended; with `home` it leaves such stores alone. A store it could not import "
             "stays in delegation-units/, with the reason in delegation-units/<attempt>.left. Run this when the cause is gone; sessions that are "
             "already in the session store are not imported twice. It refuses while nothing proves that the unit's "
-            "process has ended, and always for a unit that ran as another user (under sudo, for one).")
+            "process has ended, and always for a unit that ran as another user (under sudo, for one). --force goes on "
+            "then, but not while a process has the unit's store open.")
     parser.add_argument("attempt", nargs="?", help="The name of the unit's directory under delegation-units/")
     parser.add_argument("--list", action="store_true",
                         help="List the stores that are not imported and the results that were dropped after 48 hours")
@@ -129,4 +138,9 @@ def add_import_unit_parser(sessions_subparsers) -> None:
                              "session store lacks, and asks")
     parser.add_argument("--yes", "-y", action="store_true", help="With --set-aside: do not ask")
     parser.add_argument("--force", action="store_true",
-                        help="Go on although the unit's process may still run; what it writes afterwards can be lost")
+                        help="Go on although nothing proves that the unit's process has ended; what it writes afterwards "
+                             "can be lost. Still refuses while a process has the unit's store open or holds its write "
+                             "lock, and names it")
+    parser.add_argument("--even-if-held", action="store_true",
+                        help="With --force: go on although a process has the unit's store open or holds its write lock. "
+                             "What that process writes afterwards is acknowledged to it and lost")

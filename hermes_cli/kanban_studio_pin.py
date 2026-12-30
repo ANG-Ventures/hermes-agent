@@ -40,7 +40,7 @@ def add_requires_word(body, word, note):
     return _REQUIRES_LINE.sub(one, body, count=1)
 
 
-def prepare_body(body, notices=None):
+def prepare_body(body, notices=None, *, pending=None):
     """Validate against the dispatcher's vocabulary; unknown maps retain the existing safe-local behavior."""
     if notices is not None and body:
         prose = pool.control_plane_prose(body)
@@ -65,15 +65,10 @@ def prepare_body(body, notices=None):
     needs = pool.card_needs(body) & _STUDIO_NEEDS
     if needs and "studio-state" in reasons:
         note = "auto: card names " + ", ".join(sorted(needs))
-        # One line, including when the caller already declared unrelated requirements.
-        if _REQUIRES_LINE.search(body):
-            return add_requires_word(body, "studio-state", note)
-        # After the host directive itself: a provenance header may precede it on a stored body.
-        lines = body.splitlines(keepends=True)
-        at = next(i for i, ln in enumerate(lines) if _FIRST_LINE.fullmatch(ln.rstrip("\r\n")))
-        host = lines[at] if lines[at].endswith("\n") else lines[at] + "\n"
-        return "".join(lines[:at]) + host + requires_line("studio-state", note) \
-            + ("\n" if at + 1 < len(lines) else "") + "".join(lines[at + 1:])
+        if pending is not None:
+            pending.append(note)
+            return body
+        return add_studio_reason(body, note)
     if mode is not True and mode != "refuse":
         if notices is not None:
             notices.append(reasons)
@@ -83,6 +78,18 @@ def prepare_body(body, notices=None):
         + ", ".join(sorted(reasons))
         + ". Add a line `requires: <word>` or remove the host: studio line."
     )
+
+
+def add_studio_reason(body, note):
+    # One line, including when the caller already declared unrelated requirements.
+    if _REQUIRES_LINE.search(body):
+        return add_requires_word(body, "studio-state", note)
+    # After the host directive itself: a provenance header may precede it on a stored body.
+    lines = body.splitlines(keepends=True)
+    at = next(i for i, ln in enumerate(lines) if _FIRST_LINE.fullmatch(ln.rstrip("\r\n")))
+    host = lines[at] if lines[at].endswith("\n") else lines[at] + "\n"
+    return "".join(lines[:at]) + host + requires_line("studio-state", note) \
+        + ("\n" if at + 1 < len(lines) else "") + "".join(lines[at + 1:])
 
 
 class ControlPlaneProse(tuple):

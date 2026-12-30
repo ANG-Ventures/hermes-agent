@@ -53,7 +53,7 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, seal_session_unit, is_session_file, quick_snapshot_entries,
+    _is_store_file, _snapshot_epochs_restorable, copy_out_run, folded_into_copy, is_session_file, quick_snapshot_entries, restorable_store_copy, whole_store_copy,
     restore_session_files, session_files_restorable, snapshot_failure_level,
     _print_replaced_data_warnings,
     _restore_auth_json,
@@ -556,7 +556,8 @@ def _backup_operation_lock(hermes_home: Path, timeout_seconds: float = 0.25):
                 if time.monotonic() >= deadline:
                     raise BackupInProgressError("another Hermes backup is already running")
                 time.sleep(0.05)
-        yield
+        with copy_out_run():  # one holder of the slot is one run: what it folded, it leaves out
+            yield
     finally:
         if acquired:
             with suppress(OSError):
@@ -779,10 +780,10 @@ def _checkout_clean_tracked(checkout: Path, rel_parts: tuple) -> Optional[frozen
 # --- SQLite safe copy ---
 
 def _snapshot_db(src: Path, dst: Path) -> bool:
-    """WAL-safe snapshot of *src* into *dst*. False when none can be made, or, with *dst* kept, when a board lacks its moved comments."""
+    """WAL-safe snapshot of *src* into *dst*, a ``state.db`` with what its session files hold. False when none can be made, or, with *dst* kept, when a board lacks its moved comments."""
     if _is_store_file(src):
         admin = open_store_admin(src)
-        copied = not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+        copied = not isinstance(admin, AdminUnsupported) and whole_store_copy(admin.backup_to, src, dst)
     else:
         copied = _safe_copy_db(src, dst)
     if not copied:
@@ -856,7 +857,7 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
 def _write_zip_entries(
     zf: zipfile.ZipFile, files_to_add: list[tuple[Path, Path]], out_path: Path,
     *, on_db_failure, on_error, on_progress, track_bytes: bool, on_vanished=None) -> int:
-    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived.
+    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived. A session's file this run folded into its copy of ``state.db`` is left out: that copy is made first (a home's own files are listed before its folders).
 
     ``on_db_failure(rel_path)`` runs when a SQLite snapshot fails (may raise to abort);
     ``on_error(rel_path, exc)`` records a read failure; ``on_progress(i)`` fires every 500 files;
@@ -868,7 +869,7 @@ def _write_zip_entries(
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
         try:
             if abs_path.suffix == ".db":
-                size = _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure)
+                size = None if folded_into_copy(abs_path) else _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure)
                 if size is None:
                     continue
                 total_bytes += size
@@ -1962,7 +1963,7 @@ def create_quick_snapshot(
 
 def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str]) -> bool:
     """:func:`_snapshot_db`, a failure named in *failed_dbs*, which stops the rotation. True when there is a copy to keep."""
-    if _snapshot_db(src, dst):
+    if _snapshot_db(src, dst) and restorable_store_copy(src, dst):
         return True
     failed_dbs.append(rel)
     if dst.exists():
@@ -2048,7 +2049,7 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # with each session's own file
+    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # then what sessions/ holds beside it
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
@@ -2128,7 +2129,6 @@ def _create_quick_snapshot_locked(
         except (OSError, PermissionError) as exc:
             logger.warning("Could not snapshot %s: %s", rel, exc)
 
-    session_files = seal_session_unit(manifest, staging_dir, failed_dbs, oversized_skipped)
     if failed_dbs:
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
@@ -2163,7 +2163,7 @@ def _create_quick_snapshot_locked(
         "rotated": keep is not None,  # taken by an automatic rotation, not by a person
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
-        "files": manifest, "session_files": session_files,  # the registry state.db holds: one unit with it
+        "files": manifest, "session_files": [],  # state.db names none: what it named was folded into its copy
         "failed_dbs": failed_dbs,
         "oversized_skipped": oversized_skipped,
     }
