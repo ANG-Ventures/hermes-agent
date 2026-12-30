@@ -238,16 +238,18 @@ def test_input_transformations_logged_at_info_with_replayed_count(caplog):
         {"type": "thinking_dropped", "reason": "prefix_binding_mismatch", "path": "messages.1.content.0"},
     ])
     with caplog.at_level(logging.INFO, logger=pt.logger.name):
-        summary = pt.log_input_transformations(message, api_kwargs, log_prefix="[t] ")
+        summary = pt.log_input_transformations(
+            message, {**api_kwargs, "model": "claude-fable-5-2"}, SimpleNamespace(log_prefix="[t] ", session_id="s1", provider="claude-alr"))
     assert summary == {"replayed_thinking_blocks": 2, "dropped": 1, "reasons": {"prefix_binding_mismatch": 1}}
     record = next(r for r in caplog.records if "input_transformations" in r.getMessage())
     assert record.levelno == logging.INFO
-    assert "replayed=2" in record.getMessage() and "prefix_binding_mismatch" in record.getMessage()
+    assert "session=s1 model=claude-fable-5-2 provider=claude-alr replayed=2" in record.getMessage()
+    assert "prefix_binding_mismatch" in record.getMessage()
 
 
 def test_input_transformations_absent_is_silent(caplog):
     with caplog.at_level(logging.DEBUG, logger=pt.logger.name):
-        assert pt.log_input_transformations(SimpleNamespace(), {"messages": []}, log_prefix="") is None
+        assert pt.log_input_transformations(SimpleNamespace(), {"messages": []}, SimpleNamespace()) is None
     assert not [r for r in caplog.records if r.levelno >= logging.INFO]
 
 

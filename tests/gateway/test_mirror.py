@@ -115,7 +115,7 @@ class TestMirrorToSession:
         })
         broken_db = MagicMock()
         broken_db.routing.session_for_origin.return_value = None  # resolve via sessions.json
-        broken_db.messages.append.side_effect = OSError("disk full")
+        broken_db.messages.append_outside_turn.side_effect = OSError("disk full")
 
         with patch.object(mirror_mod, "_SESSIONS_DIR", sessions_dir), \
              patch.object(mirror_mod, "_SESSIONS_INDEX", index_file), \
@@ -123,7 +123,7 @@ class TestMirrorToSession:
             result = mirror_to_session("telegram", "123", "Hello!")
 
         assert result is Mirror.NOT_WRITTEN
-        broken_db.messages.append.assert_called_once()
+        broken_db.messages.append_outside_turn.assert_called_once()
 
 
 class TestAppendToSqlite:
@@ -136,7 +136,7 @@ class TestAppendToSqlite:
         with patch("persistence_assembly.open_persistence", _fake_open_persistence(mock_db, released)):
             _append_to_sqlite("sess_1", {"role": "assistant", "content": "hello"})
 
-        mock_db.messages.append.assert_called_once()
+        mock_db.messages.append_outside_turn.assert_called_once()
         assert released == [mock_db], (
             "the shared handle must be released exactly once after use"
         )
