@@ -7,13 +7,16 @@ parent that cannot fork gets no child; any other child that cannot fork runs fre
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 import re
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from agent.fork_ext.relay_headers import note_main_turn_served_by
 from gateway import kanban_boomerang_wake as ah
 from tools import delegate_tool_fork as fork
 from agent.subagents.child_run import DETACHED_FROM_PARENT_TURN
@@ -74,6 +77,48 @@ def test_busy_parent_without_a_completed_turn_is_not_cut():
     parent._session_messages = [dict(m) for m in _IN_FLIGHT]
     try:
         assert ah._busy_fork_parent(parent) is None   # resolve_parent queues; it never folds
+    finally:
+        parent.close()
+
+
+def test_busy_parent_is_not_cut_until_an_answer_names_its_seat(monkeypatch):
+    """t_86917191: a parent with no answer since the boot has no seat, and a copy frozen then never gets one:
+    its fork was refused ``seat_known``. The wake polls again and cuts after the first answer."""
+    parent, completed = _busy_parent()
+    parent.last_served_by = parent.last_served_at = None
+    home = SimpleNamespace(session_key="k", session_id=parent.session_id)
+    monkeypatch.setattr(ah, "resolve_home", lambda *_a: home)
+    monkeypatch.setattr(ah, "_live_agent", lambda *_a: (parent, True))
+    polls = []
+
+    async def first_answer(_s):
+        polls.append(1)
+        note_main_turn_served_by(parent, parent.provider, {"x-pool-served-by": _SEAT})
+
+    try:
+        assert ah._busy_fork_parent(parent) is None
+        monkeypatch.setattr(ah.asyncio, "sleep", first_answer)
+        view, mode = asyncio.run(ah.resolve_parent(SimpleNamespace(), {}, wait_s=30))
+        assert (len(polls), mode, view.last_served_by) == (1, "fork", _SEAT)
+        assert view._session_messages == completed
+        rt = {k: getattr(view, k) for k in ("provider", "model", "base_url", "api_mode", "api_key")}
+        assert fork.fork_eligible(view, rt, {}) == (True, "")
+    finally:
+        parent.close()
+
+
+@pytest.mark.parametrize("provider,url,mode", [
+    ("cpa", "https://example.invalid/v1", "codex_responses"),               # OpenAI seat: the session id binds it
+    ("refuseless", "https://example.invalid/v1", "chat_completions"),       # direct lane: one key, one account
+    ("openrouter", "https://openrouter.ai/api/v1", "chat_completions"),     # no forks: refused at once, not waited on
+])
+def test_busy_parent_on_a_lane_that_reports_no_seat_is_cut_without_one(provider, url, mode):
+    parent, completed = _busy_parent()
+    parent.provider, parent.base_url, parent.api_mode = provider, url, mode
+    parent.last_served_by = parent.last_served_at = None
+    try:
+        view = ah._busy_fork_parent(parent)
+        assert view is not None and view._session_messages == completed
     finally:
         parent.close()
 
