@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import sys
 import time
 
 import pytest
@@ -24,7 +23,7 @@ from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, SPLIT
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 from tests.waiting import wait_until
 
-pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+pytestmark = pytest.mark.platforms("posix")   # fcntl board sync lock
 DEFAULT = DEFERRED + SPLIT + ATTR + CHECKPOINT + "        checkpoint_as_of: true\n        withheld_texts: true\n"
 ACTIVE = 1_100   # the live default board had 1,016 active cards on 2026-12-30
 
@@ -363,6 +362,39 @@ def test_one_board_goes_off_and_the_other_stays_on(two):
     assert len(two.requests) == requests
     assert _on("default", "linear-sync")["exit"] == 0 and len(two.requests) > requests
     assert _on(None, "linear-on", "--board", "side")["exit"] == 0 and kb.linear_backend_boards() == ["default", "side"]
+
+
+def test_one_board_goes_off_under_its_running_sync(two, monkeypatch):
+    """No kill file, so only the board's own transport can stop: what it sends after the switch is nothing."""
+    for name in ("default", "side"):
+        with contextlib.closing(kb.connect(board=name)) as conn:
+            kb.create_task(conn, title="new card", body="")
+    seen, build = [], lt.build
+    entry = {"entry": kbs.linear_enrollment("side"), "off_at": 1, "by": "test"}
+
+    def thrown_at_the_second(url, body, *rest):
+        seen.append(json.loads(body)["operationName"])
+        if len(seen) == 2:
+            lsw._write(lsw.record_path(), {"boards": {"side": entry}, "continue": []})
+        return two.post(url, body, *rest)
+    monkeypatch.setattr(lt, "build", lambda e, **kw: _with_post(build(e, **kw), thrown_at_the_second))
+    lsw.record_path().parent.mkdir(parents=True, exist_ok=True)
+    step = _on("side", "linear-sync")
+    assert len(seen) == 2 and step["exit"] == 0 and "switched off for board side" in step["stdout"], (seen, step)
+    assert _on("default", "linear-sync")["exit"] == 0 and len(seen) > 2
+
+
+def test_a_board_off_with_its_tables_in_place_is_no_linear_board_beside_one_that_is(two, monkeypatch):
+    with monkeypatch.context() as m:
+        m.setattr(klr, "unenrol", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk")))
+        assert _on(None, "linear-off", "--board", "side")["exit"] == 3
+    (card,), = _rows("SELECT id FROM tasks", "side")
+    step = _on("side", "comment", card, "a note")
+    assert step["exit"] == 0 and "linear" not in step["stdout"] + step["stderr"], step
+    with contextlib.closing(kb.connect(board="side")) as conn:
+        assert lo.linear_settings(conn) is None and kb.gated_claim(conn, card, kb.claim_task).status == "running"
+    (other,), = _rows("SELECT id FROM tasks", "default")
+    assert "linear: pending" in _on("default", "comment", other, "a note")["stdout"]
 
 
 def test_naming_one_board_to_put_back_keeps_the_others_off(two):
