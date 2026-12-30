@@ -217,7 +217,7 @@ def off(store, monkeypatch):
     (home / "config.yaml").write_text("placement:\n  sessions: local\n", encoding="utf-8")
     for name in ("writing_outside_a_turn", "mirror_lock", "note_mirrored", "note_unseen", "note_when_free",
                  "placed_once", "_note_outside"):
-        monkeypatch.setattr(host_pin, name, _never)
+        monkeypatch.setattr(host_pin, name, _never, raising=False)
     monkeypatch.setattr(fabric_turn, "with_owed_on_leaving", _never)
     return home
 
