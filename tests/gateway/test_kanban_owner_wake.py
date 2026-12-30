@@ -1030,6 +1030,30 @@ def test_a_wake_that_cannot_be_saved_costs_that_wake_only(env, blob_in):
         assert ow.WakeState(state.path).cursors == {"default": kb.max_event_id(conn)}   # and the state is saved
 
 
+def test_a_title_that_turns_into_a_blob_while_its_wake_is_held_costs_nothing(env):
+    """A held wake reads its card again on every tick. With the BLOB in it the state could not be written any more, and
+    no wake of the gateway went out."""
+    held, good = _card(env, title="held"), _card(env, title="good")
+    _event(held, "blocked", {"kind": "needs_input", "reason": "first?"})
+    state, handle = _held_state(env, 0), env["adapter"].handle_message
+
+    async def not_taken(event):
+        event._gateway_accepted = False
+
+    env["adapter"].handle_message = not_taken
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=state)) == 0 and state.pending
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET title = X'FF41' WHERE id = ?", (held,))
+    assert asyncio.run(ow.tick(env["runner"], now=1001.0, state=state)) == 0
+    [card] = ow.WakeState(state.path).pending.values()
+    assert card["title"] == "held"
+    env["adapter"].handle_message = handle
+    _event(good, "blocked", {"kind": "needs_input", "reason": "ruling?"})
+    assert asyncio.run(ow.tick(env["runner"], now=1002.0, state=state)) == 1
+    assert "first?" in (text := _one_turn(env, env["adapter"].handled)) and "ruling?" in text
+    assert ow.WakeState(state.path).pending == {}
+
+
 def test_a_blob_the_held_wake_does_not_keep_costs_nothing(env):
     """The queue's own defaults and routing come first: an empty BLOB title is held as "", a routed wake's home
     is its recipient."""

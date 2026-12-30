@@ -1392,6 +1392,15 @@ def rewind_notify_cursor(
         return _swap_claim(conn, _sub_key(task_id, platform, chat_id, thread_id), held=claim, claim=None,
                            cursor=old_cursor, at=claimed_cursor)
 
+
+def rewind_notify_cursors(conn: sqlite3.Connection, claims: Iterable[Mapping[str, Any]]) -> None:
+    """:func:`rewind_notify_cursor` for each of ``claims`` (its keyword arguments) in one transaction."""
+    with _kb.write_txn(conn):
+        for c in claims:
+            _swap_claim(conn, _sub_key(c["task_id"], c["platform"], c["chat_id"], c["thread_id"]), held=c["claim"],
+                        claim=None, cursor=c["old_cursor"], at=c["claimed_cursor"])
+
+
 def rehome_card(
     conn: sqlite3.Connection, task_id: str, sid: str, row: Optional[Mapping[str, Any]],
     target: Any, *, notifier_profile: Callable[[], str], send: Any = None,
