@@ -25,6 +25,7 @@ from persistence.sqlite._last_active import (
 from persistence.sqlite._schema_ddl import (
     DELETED_ROWS_COUNT_SQL, _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
+from persistence.sqlite.conversation._store.deleted_rows import drop_rows_set_aside, set_rows_aside
 from persistence.sqlite.conversation._store.sql_common import (
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _placeholders,
 )
@@ -717,7 +718,8 @@ def _drop_shadowed_checkpoint_rows(holder: StoreHolder, conn, session_id: str, c
 def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[str, Any]], active_only: bool = False,
     archive_dropped: bool = False, reject_active_turn_lease: bool = False) -> None:
     """Atomically replace a session's messages (/retry, /undo, /compress). DESTRUCTIVE by default (rows
-    DELETEd, leave FTS). ``active_only`` spares soft-archived rows (needed with in-place compaction).
+    DELETEd, leave FTS). ``active_only`` spares soft-archived rows (needed with in-place compaction) and keeps the
+    live rows *messages* repeats, as ``archive_dropped`` does. Replaced rows leave the file in short writes.
     ``archive_dropped`` SOFT-archives live rows rewind-style: what rewind/edit/regenerate must use, since
     DELETE leaves nothing to recover. ``reject_active_turn_lease``: in-txn lease check for user rewrites.
 
@@ -734,19 +736,19 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
     the whole transcript on every rewind). The live view is identical either way; only the durability
     of the dropped turns differs.
     """
-    def _do(conn):
-        replace_messages_in_transaction(holder,
+    if _execute_transcript_write(holder, lambda conn: replace_messages_in_transaction(holder,
             conn, session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
-            reject_active_turn_lease=reject_active_turn_lease)
-    _execute_transcript_write(holder, _do, messages)
+            reject_active_turn_lease=reject_active_turn_lease), messages, foreign_keys=False):
+        drop_rows_set_aside(holder)
 
 
 def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,
                                     active_only: bool = False, archive_dropped: bool = False,
                                     reject_active_turn_lease: bool = False,
-                                    expected_active_ids: Optional[list[int]] = None) -> None:
+                                    expected_active_ids: Optional[list[int]] = None) -> bool:
     """:meth:`replace_messages` inside the caller's write transaction (the gateway ``/retry``
-    rewrite commits in its re-send's own admission). ``expected_active_ids`` pins the active set
+    rewrite commits in its re-send's own admission), which runs with ``foreign_keys=False`` -> whether replaced rows
+    were set aside for ``drop_deleted_rows``. ``expected_active_ids`` pins the active set
     the replacement was computed from: a row committed since refuses (``RuntimeError``)."""
     from persistence.sqlite._state.errors import CompressionSessionClosedError
     if reject_active_turn_lease:
@@ -757,20 +759,25 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, 
     if expected_active_ids is not None and [
             int(row[0]) for row in conn.execute(_ACTIVE_IDS_SQL, (session_id,))] != expected_active_ids:
         raise RuntimeError("active transcript changed before the rewrite could be persisted")
+    if messages and conn.execute("SELECT 1 FROM sessions WHERE id = ?", (session_id,)).fetchone() is None:
+        raise sqlite3.IntegrityError("FOREIGN KEY constraint failed")  # as SQLite says it, for whoever classifies it
     links = snapshot_display_links(conn, session_id) if active_only or archive_dropped else {}
     kept = kept_tool_calls = 0
-    if archive_dropped:
+    aside = False
+    if archive_dropped or active_only:
         # Only the first len(messages)+1 live rows matter: the prefix to match plus the row whose
         # id anchors the archive UPDATE (which itself covers every later row via `id >= ?`).
         live = conn.execute(_LIVE_IDENTITY_SQL, (session_id, len(messages) + 1)).fetchall()
         kept = _stamp_kept_live_prefix(holder, live, messages)
         kept_tool_calls = sum(_tool_calls_len(row[4], scalar=1) for row in live[:kept])
-        if kept < len(live):
+        if kept < len(live) and not archive_dropped:
+            aside = set_rows_aside(conn, session_id, from_id=live[kept][0], active_only=True)
+        elif kept < len(live):
             # FTS triggers don't fire on `active`: replaced turns stay searchable (include_inactive=True).
             conn.execute("UPDATE messages SET active = 0 WHERE session_id = ? AND active = 1 AND id >= ?",
                          (session_id, live[kept][0]))
     else:
-        conn.execute(f"DELETE FROM messages WHERE session_id = ?{' AND active = 1' if active_only else ''}", (session_id,))
+        aside = set_rows_aside(conn, session_id)
     inserted, inserted_tool_calls = _insert_message_rows(holder, conn, session_id, messages[kept:])
     for msg in messages[kept:]:
         _new_occurrence_slot(conn, msg["_row_id"])
@@ -778,6 +785,7 @@ def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, 
     conn.execute(f"{_SET_COUNTERS_SQL} WHERE id = ?",
                  (kept + inserted, kept_tool_calls + inserted_tool_calls, session_id))
     _recompute_effective_last_active_for_session(conn, session_id)
+    return aside
 
 
 def _row_identity(role: str, content: Any, tool_call_id: Any, tool_calls: Any) -> tuple:

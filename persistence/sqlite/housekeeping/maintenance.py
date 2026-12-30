@@ -38,7 +38,7 @@ from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRI
 from .._side_checkpoint import truncating_checkpoint
 from .._state.keys import prefix_range
 from ..conversation._store.core import _delete_unreferenced_system_prompts
-from ..conversation._store.deleted_rows import drop_deleted_rows, leave_rows_behind, owe_hooks, owed_deletes, settle_deletes
+from ..conversation._store.deleted_rows import drop_deleted_rows, leave_rows_behind, owe_hooks, owed_deletes, settle_deletes, while_gone
 from ..conversation._store.retirement import (
     CONTEXT_FORGET_PREFIX, FILE_STORES, INDEX_SCRUB_DUE, WAL_SCRUB_DUE, _local_conversations, retire_prunable,
 )
@@ -650,6 +650,10 @@ class SQLiteSessionMaintenance(SessionPortability):
     def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
         with translated():
             settle_deletes(self._store.holder(), session_ids)
+
+    def while_gone(self, session_ids: Sequence[SessionId], remove: Callable[[list[SessionId]], None]) -> None:
+        with translated():
+            while_gone(self._store.holder(), session_ids, remove)
 
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         with translated():

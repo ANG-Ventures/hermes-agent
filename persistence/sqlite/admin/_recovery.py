@@ -13,17 +13,18 @@ import sqlite3
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Generator, Iterator, Optional
+from typing import Any, Callable, Generator, Iterator, Mapping, Optional
 
 from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyError, SessionRecoverySourceError
 
 from .._holder import StoreHolder
 from . import session_blocks
-from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION, SESSION_FILE_HOME_TABLES, add_session_file_home
+from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION, SESSION_FILE_HOME_TABLES, SET_ASIDE_PREFIX, add_session_file_home
 from ..conversation._store.deleted_rows import drop_all_deleted_rows
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
 from ..gateway._routes import apply_telegram_topic_migration
+from .._state.keys import prefix_range
 from .._state.repair import _db_opens_cleanly
 
 
@@ -751,6 +752,25 @@ def _reconstruct_missing_sessions(destination: sqlite3.Connection) -> dict[str, 
     return result
 
 
+#: What ``/retry`` or a cleared transcript took from a chat that lives on: the id alone says so.
+_DROP_SET_ASIDE_SQL = "DELETE FROM messages WHERE session_id >= ? AND session_id < ?"
+_MAY_BE_DELETED = ("a session rebuilt from its messages may be one you deleted: the list of deletes that were not finished "
+                   "and part of the sessions could not be read")
+
+
+def _drop_rows_of_lost_marks(destination: sqlite3.Connection, copy_report: Mapping[str, Mapping[str, Any]]) -> bool:
+    """Drop the messages of unfinished deletes whose marks were in the unreadable part of ``state_meta`` -> whether some
+    may be left. When every session was copied, a message without one is of a deleted chat: nothing else leaves such a
+    row. When not, it may as well be of a chat whose own row was lost, and its text is worth more than the delete."""
+    destination.execute(_DROP_SET_ASIDE_SQL, prefix_range(SET_ASIDE_PREFIX))
+    if copy_report["state_meta"]["status"] in ("complete", "missing"):  # missing: a store from before there were marks
+        return False
+    if copy_report["sessions"]["status"] != "complete":
+        return True
+    destination.execute("DELETE FROM messages WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id)")
+    return False
+
+
 def _reconcile(destination: sqlite3.Connection, table: str, where: str, mutation: str) -> int:
     """Count rows of ``table`` matching ``where``; run ``mutation WHERE where`` only when there are any."""
     count = int(destination.execute(f'SELECT COUNT(*) FROM "{table}" WHERE {where}').fetchone()[0])
@@ -1122,6 +1142,7 @@ def _recover_via_lost_and_found(
     destination_conn = _fresh_destination(output)
     try:
         mapping = map_lost_and_found_rows(lf_conn, destination_conn)
+        destination_conn.execute(_DROP_SET_ASIDE_SQL, prefix_range(SET_ASIDE_PREFIX))
         stubbing = stub_missing_parent_sessions(destination_conn)
         fts = rebuild_fts_indexes(destination_conn)
         derived_metadata = _finalize_derived_metadata(destination_conn)
@@ -1149,6 +1170,8 @@ def _recover_via_lost_and_found(
         "BEST-EFFORT page-level salvage: the source table schemas were unreadable, so rows were rebuilt from raw "
         "pages and mapped heuristically. Review every count before trusting this output."
     )
+    if stubbing["sessions_stubbed"]:
+        verification["warnings"].append(_MAY_BE_DELETED)
     if cli_report.get("header_zeroed"):
         verification["warnings"].append(
             "header salvage: SQLite refused the source outright (page-1 header damaged, 'file is not a "
@@ -1293,6 +1316,7 @@ def _recover_session_database_output(
             with _immediate_transaction(destination_conn):  # else the cleanup below would bring a deleted chat back
                 copied = _count_rows(destination_conn, "messages")
                 drop_all_deleted_rows(destination_conn)
+                marks_unknown = _drop_rows_of_lost_marks(destination_conn, copy_report)
                 doomed_messages = copied - _count_rows(destination_conn, "messages")
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
             # Before the guards: its timestamp repair rewrites rows, those of a session in a file among them.
@@ -1316,6 +1340,9 @@ def _recover_session_database_output(
             output, expected_counts=expected_counts, copy_report=copy_report, allow_partial=allow_partial,
             orphan_cleanup=orphan_cleanup,
         )
+        if marks_unknown and orphan_cleanup and orphan_cleanup["sessions_reconstructed"]:
+            verification["loss_detected"] = True
+            verification["warnings"].append(_MAY_BE_DELETED)
         return _recovery_report(
             source, output, inspection, disk_space, verification, on_source_change="complete",
             allow_partial=allow_partial, copy=copy_report, orphan_cleanup=orphan_cleanup,

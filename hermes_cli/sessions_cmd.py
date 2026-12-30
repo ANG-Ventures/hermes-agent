@@ -785,7 +785,7 @@ def _refused_as_prefix(store, typed) -> bool:
         fits.add(only)
     if not fits:
         return False
-    names = [repr(sid) for sid in sorted(fits)] + [f"{sid!r} (just deleted)" for sid in _owed_ids(store, typed)]
+    names = [repr(sid) for sid in sorted(fits)] + [f"{sid!r} (deleted)" for sid in _owed_ids(store, typed)]
     more = f" and {len(names) - _NAMED_MATCHES} more" if len(names) > _NAMED_MATCHES else ""
     print(f"'{typed}' is not the full id of a session. It fits: {', '.join(names[:_NAMED_MATCHES])}{more}. "
           "Nothing was deleted; with --yes, type the full id.")

@@ -70,11 +70,11 @@ def _describe_range(sidecar: str, start: int, end: int) -> str:
     return f"db bytes {start}-{end}"
 
 
-def parse_proc_locks(text: str, inodes: dict[tuple[int, int], str]) -> list[tuple[int, str, str]]:
-    """``(pid, lock kind, sidecar)`` for every WRITE lock on one of ``inodes``.
+def parse_proc_locks(text: str, inodes: dict[tuple[int, int], str], *, access: str = "WRITE") -> list[tuple[int, str, str]]:
+    """``(pid, lock kind, sidecar)`` for every lock of class ``access`` on one of ``inodes``.
 
     ``inodes`` maps ``(st_dev, st_ino)`` to ``""`` (main file), ``"-wal"`` or ``"-shm"``. Read locks
-    are dropped: they never block a writer in WAL mode. An OFD lock is reported with pid ``-1``
+    are dropped by default: they never block a writer in WAL mode. An OFD lock is reported with pid ``-1``
     (the kernel does not export its owner).
     """
     found: list[tuple[int, str, str]] = []
@@ -83,8 +83,8 @@ def parse_proc_locks(text: str, inodes: dict[tuple[int, int], str]) -> list[tupl
         # "N: POSIX ADVISORY WRITE <pid> MAJ:MIN:INO <start> <end|EOF>"; a blocked waiter is "N: -> POSIX ...".
         if len(fields) < 8 or fields[1] == "->":
             continue
-        _, _kind, _cls, access, pid_s, ident, start_s, end_s = fields[:8]
-        if access != "WRITE":
+        _, _kind, _cls, held_as, pid_s, ident, start_s, end_s = fields[:8]
+        if held_as != access:
             continue
         try:
             major_s, minor_s, ino_s = ident.split(":")
@@ -107,6 +107,16 @@ def state_db_write_lock_holders(db_path) -> list[str]:
 
     Empty when nothing is held or the platform has no ``/proc/locks``.
     """
+    return _lock_lines(db_path, "WRITE")
+
+
+def wal_reader_lines(db_path) -> list[str]:
+    """Lines naming the processes with an open read on ``db_path``, which keep its ``-wal`` from being emptied; this
+    process is named too. Empty when there is none or the platform has no ``/proc/locks``."""
+    return [line for line in _lock_lines(db_path, "READ") if "WAL read slot" in line]
+
+
+def _lock_lines(db_path, access: str) -> list[str]:
     if not sys.platform.startswith("linux"):
         return []
     base = os.path.realpath(os.fspath(db_path))
@@ -126,7 +136,7 @@ def state_db_write_lock_holders(db_path) -> list[str]:
                 text = handle.read()
         except OSError:
             return []
-        held.extend(entry for entry in parse_proc_locks(text, inodes) if entry not in held)
+        held.extend(entry for entry in parse_proc_locks(text, inodes, access=access) if entry not in held)
     lines = []
     for pid, kind, sidecar in held:
         who = name_holder_pid(pid) if pid > 0 else "OFD lock, owner pid not exported by the kernel"

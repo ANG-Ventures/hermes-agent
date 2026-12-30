@@ -455,6 +455,10 @@ class SessionMaintenance(Protocol):
         """The post-commit work for ``session_ids`` is done: drop every ``owed_deletes`` entry that names none but these."""
         ...
 
+    def while_gone(self, session_ids: Sequence[SessionId], remove: Callable[[list[SessionId]], None]) -> None:
+        """Call ``remove`` with those of ``session_ids`` that name no session, a batch at a time, while no session can take one of them: it deletes files that carry the id, and an id can be used again. ``remove`` must not use the store, and may be called again with the same ids."""
+        ...
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         """Take out of the store the messages of deleted sessions that the delete, of any process, left behind: a delete removes the session at once, and no read finds its messages from then on, but the rows of a large one go after it in short writes. It works for about ``budget_s`` seconds, off the write lock for as long as it was on it, and the next call carries on. True when it took out the last one, False when some are left, None when there was none. A session whose messages cannot be deleted holds up no other: what stopped it is raised once the others are done."""
         ...

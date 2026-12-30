@@ -374,7 +374,7 @@ def test_a_prefix_of_a_living_and_a_just_deleted_chat_deletes_neither(chats, cap
     chats.store.sessions.delete("20261230_a", media_root=str(chats.home / "media"))
     assert _type_delete(chats, "20261230") == 1
     said = capsys.readouterr().out
-    assert "not the full id" in said and "'20261230_a' (just deleted)" in said and "'20261230_b'" in said
+    assert "not the full id" in said and "'20261230_a' (deleted)" in said and "'20261230_b'" in said
     assert chats.store.sessions.get("20261230_b") is not None and chats.rows("20261230_b") == 1
 
 
