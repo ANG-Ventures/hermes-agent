@@ -9,6 +9,7 @@ part of a refused text.
 """
 from __future__ import annotations
 
+import re
 import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -19,6 +20,8 @@ from hermes_cli import kanban_db as kb
 CLOSED = frozenset({"done", "archived", "cancelled"})   # nobody claims these: only their own unsent changes matter
 CLAIMABLE = frozenset({"ready", "review"})
 OVER_CAP = "linear_comment_over_cap"
+# A refusal of the card's own title or body that only an edit or a release ends; unreadable secret stores pass by themselves.
+_TEXT_REFUSED = re.compile(r"card \S+: (egress:(?!secret_store_unreadable:)[a-z_]+:(?:title|body))")
 
 
 @dataclass(frozen=True)
@@ -229,3 +232,34 @@ class _Reader:
         from hermes_cli.kanban_linear_say import utc
         code, at = linear_last_claim_refusal(self.conn, card)
         return Hold(code, _CLAIM_TEXT[code], f"last claim {utc(at)}") if code in _CLAIM_TEXT else None
+
+
+# --- closed cards ---------------------------------------------------------------------------------------------------
+
+def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, str]:
+    """t_49153e95: ``{card: the line linear-sync prints}`` of the flushed cards (``outs``) whose title or body is refused
+    while nobody waits for them: closed, and no open card's prerequisite. They are not pending work. One that has no issue
+    in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does. With it go the links to it: another card
+    that only waits for those has no line ('')."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
+
+    def closed(card: str) -> bool:
+        return (cap._state(conn, "card", card) or {}).get("status") in CLOSED
+
+    lines = {}
+    for card, out in outs.items():
+        refused = _TEXT_REFUSED.fullmatch(out.reason) if out.status == lo.PENDING else None
+        if not refused or not closed(card) or any(
+                not closed(child) and card in lo._gating_parents(conn, child) for child, in conn.execute(
+                    "SELECT child_id FROM task_links WHERE parent_id = ?", (card,)).fetchall()):
+            continue
+        with lo.board_sync_lock(conn):
+            no_issue = bool(lo._unsent_refusal(conn, transport, card))
+            with lo._txn(conn):
+                left_out = no_issue and closed(card) and cap.linear_leave_out(conn, card)
+        lines[card] = f"closed: {card} is not sent ({refused[1]}): " + (
+            "it has no issue in Linear and is out of scope now; a reopen takes it back in" if left_out else
+            "it has no issue in Linear" if no_issue else "its issue in Linear stays as last sent") + "\n"
+    behind = [card for card, out in outs.items() if out.status == lo.PENDING and out.reason.startswith("link ") and all(
+        kind == "link" and key.partition(">")[2] in lines for kind, key, _ in lo.unconfirmed(conn, card))] if lines else []
+    return {**lines, **dict.fromkeys(behind, "")}

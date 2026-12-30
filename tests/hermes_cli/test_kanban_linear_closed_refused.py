@@ -1,0 +1,92 @@
+"""t_49153e95: a closed card whose title or body the send filter refuses is no pending work of ``linear-sync``.
+
+Real ``linear-sync`` against the recorded GraphQL fake; made-up texts and secrets only."""
+from __future__ import annotations
+
+import contextlib
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_linear_out as lo
+from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import (  # noqa: F401  (unswitched: the fixture)
+    KEYED, _link, _switch, _witness, unswitched)
+from tests.hermes_cli.test_kanban_linear_secret_release import (  # noqa: F401  (board: the fixture)
+    BODY, _card, _comment, _edit, _refused, _state, board)
+from tests.hermes_cli.test_kanban_linear_w5 import cli
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+GONE = "it has no issue in Linear and is out of scope now; a reopen takes it back in"
+
+
+def _sync(code):
+    step = cli("linear-sync")
+    assert step["exit"] == code, step
+    return step["stdout"]
+
+
+def _set_status(card, status):
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, card))
+
+
+def _line(card, what, field="body"):
+    return f"closed: {card} is not sent (egress:secret_pattern:{field}): {what}\n"
+
+
+@pytest.mark.parametrize("withheld", [None, "true"])
+@pytest.mark.parametrize("field", ["title", "body"])
+def test_an_archived_card_that_was_never_sent_leaves_the_scope(unswitched, withheld, field):  # noqa: F811
+    _switch(withheld)
+    good, card = _card("good", "plain"), _card(**{"title": "refused", "body": "plain", field: KEYED})
+    _comment(card, "waits for its card")
+    _link(good, card)   # its record would live on the issue that was never made
+    assert _refused(card, field) in _sync(3)
+    assert cli("archive", card)["exit"] == 0
+
+    first = _sync(0)
+    assert _line(card, GONE, field) in first and f"pending {card}" not in first
+    assert "checkpoint: confirmed" in first and "withheld_texts" not in _witness()
+    second = _sync(0)
+    assert card not in second and "secret texts" not in second and "excluded=1 (archived=1)" in second
+
+    _set_status(card, "todo")   # reopened: pending work again, by name
+    assert _refused(card, field) in _sync(3)
+    _edit(card, title="refused", body="plain")
+    assert "checkpoint: confirmed" in _sync(0) and _state(card) == lo.CONFIRMED
+
+
+def test_the_issue_of_a_sent_card_stays_as_last_sent(unswitched):  # noqa: F811
+    _switch("true")
+    card = _card("sent", "plain")
+    _sync(0)
+    _edit(card, body=BODY)
+    assert _refused(card) in _sync(3)
+    assert cli("archive", card)["exit"] == 0
+    for _ in range(2):   # its issue is Linear's: the checkpoint goes on naming the text
+        out = _sync(0)
+        assert _line(card, "its issue in Linear stays as last sent") in out and f"pending {card}" not in out
+        assert "checkpoint: confirmed" in out and "withheld_texts=1" in out
+
+
+def test_a_closed_card_that_an_open_card_waits_for_is_still_pending(board):  # noqa: F811
+    parent, child = _card("parent", BODY), _card("child", "plain")
+    _link(parent, child)
+    _sync(3)
+    _set_status(parent, "done")
+    assert _refused(parent) in _sync(3)
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.linear_gate(conn).claim_refusal(conn, child) == lo.REFUSE_PARENT_PENDING
+    assert cli("archive", child)["exit"] == 0   # nobody waits any more; the child's issue names the parent, so it stays in
+    out = _sync(0)
+    assert _line(parent, "it has no issue in Linear") in out and f"pending {parent}" not in out
+
+
+def test_a_dry_run_says_the_same_and_changes_nothing(board):  # noqa: F811
+    card = _card("refused", BODY)
+    _sync(3)
+    assert cli("archive", card)["exit"] == 0
+    step = cli("linear-sync", "--dry-run")
+    assert step["exit"] == 0 and _line(card, GONE) in step["stdout"], step
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.included(conn, card)
