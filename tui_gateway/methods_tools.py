@@ -759,6 +759,7 @@ def _cmd_retry(rid, params, session, name, arg):
         if err:
             return err
         _prefix, live_view = cc.history_before_user_originated_turn(history, user_indices[-1])
+        retried = history[user_indices[-1]]  # before the rewind, which may cut this list
         try:
             content = cc.retryable_user_text(live_view.get("content"))
         except ValueError as exc:
@@ -768,6 +769,9 @@ def _cmd_retry(rid, params, session, name, arg):
         if err:
             return err
         content = cc.retryable_user_text(rewound[1].get("content"))
+        from gateway.written import note_host_prompt, of_row
+        sent = of_row(retried, content)
+        note_host_prompt(session.setdefault("_host_prompts", {}), content, sent[0].origin if len(sent) == 1 else None)
     _tui_model_friction("retry", session)
     return _ok(rid, {"type": "send", "message": content})
 
@@ -1057,6 +1061,9 @@ def _(rid, params: dict) -> dict:
         for stage in filter(None, stages):
             res = stage(rid, params, session, name, arg)
             if res is not None:
+                if session is not None and name != "retry":  # /retry notes the retried row's own origin
+                    from gateway.written import note_directive
+                    note_directive(session.setdefault("_host_prompts", {}), res.get("result"), arg)
                 if name in _SESSION_CONTROL_SLASHES and "error" not in res:
                     _publish_session_control_snapshot(params.get("session_id", ""), session)
                 return res
@@ -1203,6 +1210,9 @@ def _(rid, params: dict) -> dict:
         if seed := (worker.pop_seed() if hasattr(worker, "pop_seed") else ""):
             # /prompt//blueprint composed a next-turn prompt in the worker; route it as a
             # send dispatch (both Desktop and TUI clients already handle {type:"send"}).
+            if session:
+                from gateway.written import note_host_prompt
+                note_host_prompt(session.setdefault("_host_prompts", {}), seed)
             return _ok(rid, {"type": "send", "message": seed})
         payload = {"output": output or "(no output)"}
         if warning := _mirror_slash_side_effects(sid, session, cmd):

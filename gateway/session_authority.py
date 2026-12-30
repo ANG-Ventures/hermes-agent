@@ -93,6 +93,8 @@ class LiveSession:
     # ``mutation_lock`` because its transcript write cannot be rolled back): no turn is claimed
     # under a compression that is still preparing its replacement transcript.
     claim_gate: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The latest texts a command handed a client to send, with who wrote each (``written.note_directive``).
+    host_prompts: dict = field(default_factory=dict)
     # Set by ``_schedule`` while a drain is alive. The claim commits off-loop, so input admitted
     # after its transaction read the FIFO would otherwise be stranded by a drain that exits idle.
     rescan: bool = False

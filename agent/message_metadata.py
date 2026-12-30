@@ -175,6 +175,21 @@ def drop_request_reasoning_tokens(messages: Any) -> None:
 # (``agent/fork_ext/bridge_envelope.py``). One dict under the store's own key names, so the fold rules apply to it.
 # Set only for such a provider, dropped by ``build_api_kwargs`` and by the chat transport's underscore sweep.
 REQUEST_IDENTITY = "_request_identity"
+# Who wrote a stored user row, on its per-call request copy: the native-compaction prune reads authorship
+# (``session_rules.origin.reader``) after ``build_api_messages`` dropped the stored fields. It holds the stored text too:
+# the copy's own may carry injected context. Set only for the Responses converter, which builds its items without it.
+REQUEST_AUTHOR = "_request_author"
+_AUTHOR_FIELDS = (ORIGIN, "display_metadata", ABSORBED_MESSAGE_UIDS, MERGED_TURN_PREFIX, "_compressed_summary")
+
+
+def attach_author(copied: dict[str, Any], message: Mapping[str, Any]) -> None:
+    """Record on the request copy who wrote the stored user row *message*, when the row says."""
+    metadata = message.get("display_metadata")
+    if message.get(ORIGIN) or (isinstance(metadata, Mapping) and "origin_spans" in metadata):
+        copied[REQUEST_AUTHOR] = {"role": "user", "content": message.get("content"),
+                                  **{key: message[key] for key in _AUTHOR_FIELDS if key in message}}
+
+
 # ``display_metadata`` key: the ``x-hermes-call-id`` of the HTTP attempt that produced an assistant row.
 REPLY_CALL_ID = "reply_call_id"
 
@@ -203,6 +218,7 @@ def fold_request_copy(prev: Mapping[str, Any], later: Mapping[str, Any], content
     Its ids are recorded as the store records a fold (``record_absorbed_message``). When either part has no uid the
     result has none: *prev*'s would vouch for text nobody named."""
     folded = {**prev, "content": content}  # sidecar-exempt: wire copy, the sidecar was substituted before
+    folded.pop(REQUEST_AUTHOR, None)  # two rows' text: no one row's record describes it
     if later.get("_delegated_brief"):  # prefill can end on a user row
         folded["_delegated_brief"] = True
     ours, theirs = folded.pop(REQUEST_IDENTITY, None), later.get(REQUEST_IDENTITY)
@@ -224,7 +240,7 @@ def without_request_identity(messages: list) -> list:
 # Replay carriers the preflight estimate prices at 0, exactly as the compaction tail walk does (opaque signatures,
 # duplicate reasoning copies, ordered sidecars); a mismatch between the two estimates loops compaction.
 _UNPRICED_CORE_FIELDS = frozenset({"_anthropic_content_blocks", "reasoning_details", "extra_content",
-                                   "bedrock_content_blocks", DATA_USE, REQUEST_REASONING_TOKENS, REQUEST_IDENTITY})
+                                   "bedrock_content_blocks", DATA_USE, REQUEST_REASONING_TOKENS, REQUEST_IDENTITY, REQUEST_AUTHOR})
 
 
 def unpriced_replay_fields() -> frozenset[str]:

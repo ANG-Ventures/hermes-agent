@@ -874,6 +874,8 @@ def _claim_submit_turn(
         text = _resolved_resume_text(session, text, token, media=media)  # ty: ignore[unresolved-reference]  # server globals
         if text is None:
             return _ok(rid, {"status": "cancelled"}), {}, None  # ty: ignore[unresolved-reference]  # server globals
+        from gateway.written import note_host_prompt
+        note_host_prompt(session.setdefault("_host_prompts", {}), text, "continuation")
     err, fields = _lock_in_submit_turn(
         rid, sid, session, text, params, has_truncation, requested_rebind_ids, hosted_task, display_kind,
         turn_system_context)
@@ -952,7 +954,10 @@ def _(rid, params: dict) -> dict:
     if has_truncation and isinstance(text, str):
         # A rewind replays what the transcript shows: re-expand a skill invocation or
         # `/work fix it` sends nine literal chars.
-        text = _expand_skill_invocation_for_replay(text, str(session.get("session_key") or ""))
+        typed, text = text, _expand_skill_invocation_for_replay(text, str(session.get("session_key") or ""))
+        if text != typed:
+            from gateway.written import note_host_prompt
+            note_host_prompt(session.setdefault("_host_prompts", {}), text)
     turn_isolation = _session_uses_compute_host(session, _load_dashboard_process_isolation_config())
     if internal_hosted_submit and turn_isolation:
         return _err(rid, 4121, "hosted room turns do not support isolated compute workers yet")

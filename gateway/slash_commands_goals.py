@@ -10,6 +10,7 @@ import weakref
 from agent.i18n import t
 from gateway import inbound_record
 from gateway.platforms.event import MessageEvent, MessageType
+from session_rules.origin import Part
 
 # Log-record parity with gateway/run.py and the origin module.
 logger = logging.getLogger("gateway.run")
@@ -136,6 +137,7 @@ class GatewayGoalCommandsMixin:
                 if not kickoff:
                     from session_rules.automation import goal_round_key
                     turn.wake_kind = "goal"
+                    turn._written = (Part("continuation", None, text),)
                     turn._goal_round = goal_round_key(state) if state is not None else None
                 self._enqueue_fifo(quick_key, turn, adapter)
         except Exception as exc:

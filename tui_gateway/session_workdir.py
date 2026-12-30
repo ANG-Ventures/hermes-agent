@@ -794,6 +794,15 @@ def _submit_row_owner_key(staged: dict, session: dict) -> str:
     return recorded or _submit_row_target_key(session)
 
 
+def _submitted_origin(session: dict, text: Any, display_kind: str | None) -> str | None:
+    """Who wrote a prompt a client submitted: a person, unless a command here handed the client that text, the client
+    sent it off screen (a widget's intent), or it is a hosted room's task."""
+    if session.get("_hosted_room_task"):
+        return "client"
+    from gateway.written import client_origin
+    return None if display_kind else client_origin(session.get("_host_prompts"), text)
+
+
 def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
                            accept_metadata: dict | None = None,
                            display_metadata: dict | None = None) -> dict | None:
@@ -825,7 +834,8 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
     # A dispatch claim also covers a batch replacement (possibly including a notice).
     # Only a direct submit or an individual accept-time envelope proves a single input.
     if accept_metadata or session.get("_notif_turn_claim") is None:
-        staged["origin"] = "client" if session.get("_hosted_room_task") else "human"
+        if origin := _submitted_origin(session, raw_text, display_kind):
+            staged["origin"] = origin
     if display_kind:
         staged["display_kind"] = display_kind
     if accept_metadata or display_metadata:

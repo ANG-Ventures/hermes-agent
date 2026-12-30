@@ -538,6 +538,7 @@ def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any =
         try:
             ev.text = op.text  # D19: text only; attachments stay
             ev._said = inbound_record.retyped(ev, by)   # session_model consent reads the edit
+            ev._written = ()
             inbound_record.mark_edited(ev)
         except Exception:
             return t("gateway.queue.unavailable")
@@ -610,8 +611,6 @@ def merge_user_events(events: list[Any]) -> Any:
     # so the merged turn re-derives from every item (same rule as the adapter merge in base.py).
     for attr in ("_gateway_pending_stt_text", "_gateway_pending_stt_transcripts"):
         head.__dict__.pop(attr, None)
-    texts = [str(getattr(e, "text", "") or "").strip() for e in events]
-    head.text = MERGE_SEPARATOR.join(t for t in texts if t)
     if len(events) > 1:
         inbound_record.mark_merged(head, *events[1:])   # t_118d31b1 / Prism 7fb14e749eb2: no longer one message
         head._leftover_steer = False       # a merged copy is prepared like any message (F1, #698)
@@ -628,6 +627,8 @@ def merge_user_events(events: list[Any]) -> Any:
                 head.absorb_reply_expected(e)
             except Exception:
                 pass
+    texts = [str(getattr(e, "text", "") or "").strip() for e in events]
+    head.text = MERGE_SEPARATOR.join(t for t in texts if t)   # after mark_merged, which reads each event's own text
     return head
 
 

@@ -35,7 +35,7 @@ def row(text, origin, **extra):
 
 @pytest.mark.parametrize("human", [False, True])
 def test_author_not_words(human):
-    text = turns.LEGACY_SUMMARY_PREFIX + " literal" if human else "a new nudge"
+    text = "ship the parser" if human else "a new nudge"
     m = row(text, "human" if human else "continuation")
     assert turns._is_real_user_turn(m) is human
     assert turns._is_actionable_user_turn(m) is human
@@ -111,11 +111,105 @@ def test_persisted_title_and_literal_marker(monkeypatch):
     db = Mock()
     monkeypatch.setattr(title_generator, "_kanban_task_title", lambda: None)
     monkeypatch.setattr(title_generator, "_auto_title_enabled", lambda: True)
-    for m in [row("new prompt", "wake"), row(turns.LEGACY_SUMMARY_PREFIX + " literal", "human")]:
+    for m in [row("new prompt", "wake"), row("ship the parser", "human")]:
         title_generator.maybe_auto_title(db, "title", m["content"], [m], model_upgrade=False)
     db.set_auto_title.assert_called_once_with("title", m["content"], source="derived")
-    pasted = row(turns.COMPRESSION_CONTINUATION_USER_CONTENT, "human")
-    assert _project_for_display([pasted])[0].get("display_kind") != "hidden"
+
+
+
+def test_a_human_stamp_on_a_harness_opening_is_read_by_its_words():
+    """Until t_724da288 ``human`` was the default for an event nobody flagged, a re-sent wake among them."""
+    for text in ("[IMPORTANT: Background process done]", turns.COMPRESSION_CONTINUATION_USER_CONTENT):
+        plain = row(text, None)
+        for reads in (turns._is_real_user_turn, title_generator._is_real_user_turn, is_user_role_scaffolding):
+            assert reads(row(text, "human")) == reads(plain), (text, reads)
+
+
+@pytest.mark.parametrize("origin", ["client", "branch_task", "cron", None])
+def test_a_sessions_own_request_stays_its_request(origin):
+    """An API session, a child run, a cron job and a bot's chat (no origin): the readers that anchor a task find it."""
+    m = row("compile the parser", origin)
+    assert turns._is_real_user_turn(m) and turns._is_actionable_user_turn(m)
+    assert cc.ContextCompressor._transcript_has_real_user_turn([m])
+    assert "compile the parser" in cc._build_verbatim_user_section([m])
+    assert title_generator._is_real_user_turn(m)
+    assert cc.ContextCompressor._find_inflight_user_task([m]) is m
+    assert project_compaction_message_for_display(m) is not None
+    assert _project_for_display([m])[0].get("display_kind") != "hidden"
+
+
+@pytest.mark.parametrize("origin", ["client", "branch_task", "cron"])
+def test_a_sessions_own_request_survives_compaction(origin, monkeypatch):
+    from tests.agent.test_in_place_preflight_rewind import _aux_llm
+    from tests.agent.test_split_turn_compaction import _make_compressor, _oversized_active_turn
+
+    monkeypatch.setattr(cc, "call_llm", _aux_llm)
+    history = _oversized_active_turn("compile the parser")
+    history[3].update(origin=origin)
+    result = _make_compressor().compress(history, current_tokens=90_000, force=True)
+    assert any("compile the parser" in str(m.get("content")).rsplit(turns._SUMMARY_END_MARKER, 1)[-1]
+               for m in result if m.get("role") == "user")
+
+
+def test_a_refused_ask_in_a_stamped_carrier_is_shown():
+    from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND
+
+    head = turns.LEGACY_SUMMARY_PREFIX + " work\n" + turns._SUMMARY_END_MARKER
+    m = row(head + "\n\nship it", "summary", display_kind=CONTENT_REFUSED_DISPLAY_KIND)
+    plain = {k: v for k, v in m.items() if k != "origin"}
+    shown = project_compaction_message_for_display(m)
+    assert shown is not None and shown["content"] == project_compaction_message_for_display(plain)["content"]
+
+
+def test_a_stripped_carrier_says_who_wrote_the_rest():
+    head = turns.LEGACY_SUMMARY_PREFIX + " work\n" + turns._SUMMARY_END_MARKER
+    m = row(head + "\n\nship it", "summary", display_metadata={
+        "reactions": 1, "origin_spans": [["summary", None, len(head)], ["human", None, 7]]})
+    rest = turns._strip_context_summary_handoff_message(m)
+    assert rest["content"] == "ship it" and rest["origin"] == "human"
+    assert rest["display_metadata"] == {"reactions": 1}
+    assert turns._is_real_user_turn(rest) and m["origin"] == "summary"
+
+
+def test_the_wire_path_drops_what_the_direct_path_drops():
+    """The request is built from copies without the stored fields; the prune still has to know who wrote each row."""
+    import json
+    from agent.codex_responses_adapter import _chat_messages_to_responses_input
+    from agent.turn_context import build_api_messages
+    from tests.agent.test_api_content_row_addressed_backfill import TestMidTurnCompactionWireBackfill as Rig
+
+    done = {"role": "assistant", "content": "ok", "codex_reasoning_items": [
+        {"type": "compaction", "id": "cmp_1", "encrypted_content": "checkpoint"}]}
+    rows = [row("a new nudge", "continuation"), row("ship it", "human"), done, row("next", "human")]
+    agent = Rig._send_agent()
+    agent.api_mode = "codex_responses"
+    copies, _ = build_api_messages(agent, rows, current_turn_user_idx=3, ext_prefetch_cache="", plugin_user_context="",
+                                   active_system_prompt="")
+    assert not {"origin", "display_metadata"} & {key for m in copies for key in m}
+    items = _chat_messages_to_responses_input(copies, native_compaction_eligible=True)
+    assert [i["content"] for i in items if i.get("role") == "user"] == ["ship it", "next"], items
+    assert "_request_author" not in json.dumps(items)
+
+
+def test_an_ask_behind_a_tool_output_is_kept():
+    m = row("memo\n\nship it", None, display_metadata={"origin_spans": [["summary", None, 4], ["human", None, 7]]})
+    cp = {"type": "compaction", "encrypted_content": "checkpoint"}
+    out = prune_pre_checkpoint_items(
+        [{"type": "function_call_output", "call_id": "c", "output": "memo\n\nship it"}, cp], item_sources=[m, None])
+    assert {"type": "message", "role": "user", "content": "ship it"} in out
+    assert any(i.get("content") == "memo" for i in out)
+
+
+def test_the_mismatch_log_is_capped(switch, monkeypatch, caplog):
+    from session_rules import origin
+
+    switch("shadow")
+    monkeypatch.setattr(origin, "_seen", set())
+    monkeypatch.setattr(origin, "SEEN_MAX", 3)
+    for i in range(9):
+        assert turns._is_real_user_turn(row("nudge", "wake", id=i))
+    assert len(origin._seen) == 3
+    assert sum("reader=" in r.message for r in caplog.records) == 3
 
 
 def test_old_reviews_keep_the_word_check():

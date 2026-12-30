@@ -20,7 +20,7 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
+from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest, written
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.drain_notice import drain_notice
@@ -2977,6 +2977,7 @@ class GatewayBusySessionMixin:
             internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
             wake_kind=getattr(event, "wake_kind", None), metadata=inbound_record.display_metadata(event),
             inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _senders=event._senders,
+            _written=written.of_command(event, text),
         )
 
     async def _busy_moa_command(self, event: MessageEvent, quick_key: str, source):
@@ -3020,6 +3021,7 @@ class GatewayBusySessionMixin:
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
                 message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
                 metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply,
+                _written=written.of_command(event, steer_text),
                 reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
                 reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
                 reply_to_is_own_message=event.reply_to_is_own_message), adapter, reply):

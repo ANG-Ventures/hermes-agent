@@ -195,7 +195,8 @@ def _admit_prompt_turn(
         if queued_prompt_generation is not None:
             origin = None  # a drained batch can include both people and notices
         elif claim is None:
-            origin = "client" if session.get("_hosted_room_task") else "human"
+            from tui_gateway.session_workdir import _submitted_origin
+            origin = _submitted_origin(session, text, display_kind)
         elif claim is session.pop("_goal_turn_claim", None) or display_kind == "auto_continue":
             origin = "continuation"
         else:

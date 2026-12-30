@@ -46,7 +46,8 @@ def carrier_session(tmp_path):
             seed_messages(
                 db,
                 session_key,
-                {"role": message["role"], "content": message.get("content")},
+                {"role": message["role"], "content": message.get("content"),
+                 **({"origin": message["origin"]} if "origin" in message else {})},
             )
         durable = conversation(db, session_key)
         agent = SimpleNamespace(
@@ -104,6 +105,20 @@ def _assert_scaffold_preserved(
     assert "REAL ASK" not in scaffold["content"]
     assert session["history"][prefix_len]["content"] == scaffold["content"]
     assert session["history"][prefix_len]["display_kind"] == "hidden"
+
+
+@pytest.mark.parametrize("origin", ["wake", "human", None])
+def test_a_retried_row_keeps_its_writer(carrier_session, origin):
+    """The client sends /retry's text back as its next prompt. It is whoever wrote the retried row, not the person."""
+    from tui_gateway.server import _write_submit_user_row
+
+    _db, install = carrier_session
+    row = {"role": "user", "content": "card done", **({"origin": origin} if origin else {})}
+    sid, _key, session = install([row, {"role": "assistant", "content": "failed"}])
+    sent = _dispatch(sid, "retry")["result"]["message"]
+    session.pop("_notif_turn_claim", None)
+    assert _write_submit_user_row(session, sent, None).get("origin") == origin
+    assert _write_submit_user_row(session, "a new ask", None)["origin"] == "human"
 
 
 def test_retry_selects_the_live_ask_inside_a_force_user_leading_carrier(

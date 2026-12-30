@@ -863,6 +863,7 @@ def _strip_context_summary_handoff_message(message):
         return None
     view = {**message, "content": facts.content}
     view.pop(COMPRESSED_SUMMARY_METADATA_KEY, None)
+    origin.record_rest(view, facts)
     drop_stale_api_content(view)
     return view
 

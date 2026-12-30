@@ -26,7 +26,9 @@ from agent.message_metadata import (
     REPAIR_BOOKKEEPING_FIELDS,
     RESTORED_FROM_STORE, TOOL_CALL_UID, TOOL_CALL_UIDS, TOOL_WRITE_RETRY, TURN_TOKEN, copy_identity_fields, message_identity, tool_call_uid_from_history,
 )
-from session_rules.origin import ORIGIN_SPANS, known_origin, spans_of, stamp as stamp_origin
+from session_rules.origin import (
+    JOIN, ORIGIN_SPANS, Part, fit_parts, join_parts, known_origin, parts_of, span_list, spans_of, stamp as stamp_origin,
+)
 from session_rules.shared_turns import SHARED_TURN, mark_shared, shared_mark
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turn_spans import rewrite_user_content, splice_turn_constituent
@@ -107,8 +109,9 @@ def durable_user_row_content(agent, msg: dict, content: Any, api_content: Any) -
 
 
 # --- who wrote which part of a joined user row (``display_metadata.origin_spans``, ``session_rules.origin``) ---
-# ``(origin, message uid, text)`` of one part. ``MERGED_TURN_SPANS`` holds the same layout without the origins, in memory.
-OriginPart = Tuple[Optional[str], Optional[str], str]
+# ``(origin, message uid, text[, gap])`` of one part. ``MERGED_TURN_SPANS`` holds the same layout without the origins, in
+# memory.
+OriginPart = Part
 
 
 def origin_parts(row: dict) -> Optional[List[OriginPart]]:
@@ -117,15 +120,10 @@ def origin_parts(row: dict) -> Optional[List[OriginPart]]:
     content = row.get("content")
     if not isinstance(content, str):
         return None
-    spans = spans_of(row)
-    if spans is None:
-        opaque = uid_list(row.get(ABSORBED_MESSAGE_UIDS)) or MERGED_TURN_PREFIX in row
-        return [(known_origin(row.get(ORIGIN)), None if opaque else message_uid_or_none(row), content)]
-    parts, start = [], 0
-    for origin, uid, length in spans:
-        parts.append((origin, uid, content[start:start + length]))
-        start += length + 2
-    return parts
+    if (parts := parts_of(row)) is not None:
+        return parts
+    opaque = uid_list(row.get(ABSORBED_MESSAGE_UIDS)) or MERGED_TURN_PREFIX in row
+    return [Part(known_origin(row.get(ORIGIN)), None if opaque else message_uid_or_none(row), content)]
 
 
 def origin_parts_without(row: dict, content: Any, origin: str) -> Optional[List[OriginPart]]:
@@ -135,30 +133,30 @@ def origin_parts_without(row: dict, content: Any, origin: str) -> Optional[List[
     if parts is None or not isinstance(content, str):
         return None
     if len(parts) == 1:
-        return [(parts[0][0], parts[0][1], content)]
-    return [part for part in parts if part[0] != origin]  # ``record_origin_parts`` checks them against the text
+        return [parts[0]._replace(text=content)]
+    return [part for part in parts if part.origin != origin]  # ``record_origin_parts`` checks them against the text
 
 
 def common_origin(parts: Optional[List[OriginPart]]) -> Optional[str]:
     """The one origin every part has, else ``None``."""
-    origins = {origin for origin, _uid, _text in parts or ()}
+    origins = {part[0] for part in parts or ()}
     return origins.pop() if len(origins) == 1 else None
 
 
 def record_origin_parts(row: dict, parts: Optional[List[OriginPart]]) -> None:
-    """Record who wrote ``row``, whose content was just built from ``parts`` joined by a blank line.
+    """Record who wrote ``row``, whose content was just built from ``parts``, joined by a blank line or their own gap.
 
     One part: the row has that part's origin. Several: ``origin_spans`` names each, and the row keeps an origin only
     when all share it. Parts that do not add up to the content leave neither, so a reader falls back to the wording
     check and never loses a person's words. A layout of only unknown parts says nothing and is not recorded."""
-    kept = [part for part in parts or () if part[2]]
-    if not kept or "\n\n".join(text for _origin, _uid, text in kept) != row.get("content"):
+    kept = [Part(*part) for part in parts or () if part[2]]
+    if not kept or join_parts(kept) != row.get("content"):
         kept = []
     if (origin := common_origin(kept)) is not None:
         row[ORIGIN] = origin
     else:
         row.pop(ORIGIN, None)
-    spans = [[origin, uid, len(text)] for origin, uid, text in kept]
+    spans = span_list(kept)
     metadata = row.get("display_metadata")
     metadata = metadata if isinstance(metadata, dict) else {}
     if len(spans) > 1 and any(span[0] for span in spans):
@@ -183,7 +181,7 @@ def record_merged_summary(row: dict, before: Optional[List[OriginPart]], leading
     """``row`` had a compaction summary merged into it: *leading* is the text now ahead of its old parts. ``""`` is the
     layout that wraps the old text in a header instead: no parts, so no origin either."""
     if row.get("role") == "user":
-        record_origin_parts(row, [("summary", None, leading.removesuffix("\n\n")), *before] if leading and before else None)
+        record_origin_parts(row, [Part("summary", None, leading.removesuffix("\n\n")), *before] if leading and before else None)
 
 
 def without_summary_part(row: dict, strip: Callable[[dict], Optional[dict]]) -> Optional[dict]:
@@ -202,14 +200,13 @@ def record_restatement(row: dict, request: dict, frame: str, asked: str, before:
         return
     kept: List[OriginPart] = []
     left = len(asked)
-    for origin, uid, text in reversed(origin_parts(request) or [(None, message_uid_or_none(request), asked)]):
+    for part in reversed(origin_parts(request) or [Part(None, message_uid_or_none(request), asked)]):
         if left <= 0:
             break
-        kept.insert(0, (origin, uid, text[-left:]))
-        left -= len(text) + 2  # the blank line that joins two parts
+        kept.insert(0, part._replace(text=part.text[-left:]))
+        left -= len(part.text) + part.gap
     if before is not None and kept:
-        origin, uid, text = kept[0]
-        record_origin_parts(row, [*before, (origin, uid, frame + text), *kept[1:]])
+        record_origin_parts(row, [*before, kept[0]._replace(text=frame + kept[0].text, gap=JOIN), *kept[1:]])
     else:
         record_origin_parts(row, None)
 
@@ -219,7 +216,7 @@ def replace_context_note(row: dict, kept: Any, content: Any, note: Optional[str]
     parts = origin_parts_without(row, kept, "context_note")
     rewrite_user_content(row, content)
     if note:
-        parts = parts and [*parts, ("context_note", None, note)]
+        parts = parts and [*parts, Part("context_note", None, note)]
     if note or parts is not None:
         record_origin_parts(row, parts)
         settle_origin_spans([row])
@@ -288,16 +285,42 @@ def _origin_parts_with_override(agent, msg: dict) -> Optional[List[OriginPart]]:
     """``msg``'s parts with the persist override in place of the current turn's own; ``None`` when no one part is it."""
     turn_uid, override = getattr(agent, "_current_turn_message_uid", None), getattr(agent, "_persist_user_message_override", None)
     parts = origin_parts(msg) or []
-    if [uid for _origin, uid, _text in parts].count(turn_uid) != 1 or not isinstance(override, str):
+    if not isinstance(override, str):
         return None
-    return [(origin, uid, override if uid == turn_uid else text) for origin, uid, text in parts]
+    if (sent := _input_parts(agent, msg)) is not None:
+        return fit_parts(override, sent)
+    if [part.uid for part in parts].count(turn_uid) != 1:
+        return None
+    return [part._replace(text=override) if part.uid == turn_uid else part for part in parts]
+
+
+def _input_parts(agent, msg: dict) -> Optional[List[OriginPart]]:
+    """The parts of the current turn's own input when it was joined from several messages and *msg* holds it alone."""
+    uid = message_uid_or_none(msg)
+    if not uid or uid != getattr(agent, "_current_turn_message_uid", None) or (
+            MERGED_TURN_PREFIX in msg or uid_list(msg.get(ABSORBED_MESSAGE_UIDS))):
+        return None
+    return vars(agent).get("_current_turn_input_parts")
+
+
+def stage_input_parts(agent, msg: dict, parts: Optional[List[OriginPart]]) -> None:
+    """The turn's row *msg* came from the messages *parts*, joined before the turn: record who wrote which. The text the
+    host put around them (a sender's name, a note) is a part of unknown origin."""
+    agent._current_turn_input_parts = parts
+    if parts and (fitted := fit_parts(msg.get("content"), parts)):
+        record_origin_parts(msg, fitted)
 
 
 def _fit_origin_spans(agent, msg: dict, row: dict) -> None:
     """Make the layout on a row about to be written describe the text it stores: the persist override replaces the
     current turn's own part."""
     metadata = msg.get("display_metadata")
-    if row["role"] != "user" or not isinstance(metadata, dict) or not metadata.get(ORIGIN_SPANS):
+    if row["role"] != "user":
+        return
+    if not isinstance(metadata, dict) or not metadata.get(ORIGIN_SPANS):
+        # The sent text did not hold the turn's parts as they were joined; the stored one may.
+        if row["content"] != msg.get("content") and _input_parts(agent, msg) is not None:
+            record_origin_parts(row, _origin_parts_with_override(agent, msg))
         return
     if row["content"] == msg.get("content") or not isinstance(row["content"], str):
         if spans_of(row) is None:
