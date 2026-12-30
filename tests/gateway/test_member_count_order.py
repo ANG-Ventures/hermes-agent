@@ -1,10 +1,12 @@
 """Which source may change whether a stored DM is shared: the newest member count wins, however it arrives."""
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 
 from gateway.config import GatewayConfig, Platform
+from gateway.inbound_record import recounted
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.queue_mgmt import merge_user_events
 from gateway.relay.ws_transport import _event_from_wire
@@ -65,3 +67,12 @@ def test_a_relay_frame_that_says_not_shared_clears_the_flag(shared):
     first = _relayed("$1", shared_session=True)
     said = shared(first, _relayed("$2"), _relayed("$3", shared_session=False), SessionSource.from_dict(first.to_dict()))
     assert said == [True, True, False, False]   # a frame without the field says nothing, a restored one nothing new
+
+
+@pytest.mark.parametrize("unproven", [False, True])
+@pytest.mark.parametrize("flag, after", [({}, None), ({"shared_session": None}, None),
+                                         ({"shared_session": False}, (False, False)), ({"shared_session": True}, (True, False))])
+def test_a_relayed_steer_without_the_flag_leaves_the_running_session_as_it_is(unproven, flag, after):
+    live = SimpleNamespace(source=dataclasses.replace(THREE, shared_unproven=unproven))
+    recounted(live, _relayed("$2", **flag))
+    assert (live.source.shared_session, live.source.shared_unproven) == (after or (True, unproven))

@@ -7,6 +7,7 @@ later turn, the session's end or a compaction hands the transcript over, so it i
 ``display_metadata.shared_turn`` is written where the answer changes, never on every row: ``True`` on the first row of a
 shared stretch, ``False`` on the row that opens the next private turn. A row without it (a steer, a reply, a tool result,
 a nudge) is like the row before it, so a chat of one person carries none. What cannot be told apart counts as shared.
+No turn is marked while ``memory_capture`` is true, the default: a turn from then is handed over as part of the transcript.
 """
 
 from __future__ import annotations

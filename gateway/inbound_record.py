@@ -34,6 +34,8 @@ from gateway.session_identity import counted_alone, replace_source
 logger = logging.getLogger(__name__)
 
 KEY = "inbound_record"
+# result key: the ``steer_display_metadata`` of the turn's leftover steer (t_b8fbfc54).
+LEFTOVER_STEER_META = "_pending_steer_display_metadata"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
 _KINDS = ("voice", "audio", "video_note", "video", "animation", "photo", "document", "sticker", "location",
           "contact", "poll")
@@ -164,9 +166,9 @@ def _share_merged(target: Any, others: tuple) -> None:
 def recounted(live: Any, source: Any) -> None:
     """A person's message whose chat's members could be counted ends the failed count *live* opened with, and one counted
     at two ends an earlier count of more: text a client sends into that session goes by *live*'s source. Only for a
-    message a person sent (``_admit_native``): a wake counts nobody."""
+    message a person sent (``_admit_native``): a wake counts nobody, nor does a relay frame without ``shared_session``."""
     was = getattr(live, "source", None)
-    if was is not None and was.shared_session and (
+    if was is not None and was.shared_session and source.members_counted_at is not None and (
             counted_alone(source) or (was.shared_unproven and not source.shared_unproven)):
         live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False)
 

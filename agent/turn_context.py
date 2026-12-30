@@ -23,6 +23,7 @@ from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.wire_projection import project_tool_calls
 from agent.memory_context import build_memory_context_block, sanitize_context
+from agent.memory_manager import group_capture_off
 from agent.memory_provider import is_trivial_prompt
 from session_rules.shared_turns import open_turn, shared_mark
 from session_rules.turns import (
@@ -1904,7 +1905,9 @@ def build_turn_context(
     _hydrate_from_history(agent, conversation_history)
     # Every estimator this turn prices images at the cost learned from this model's real usage.
     bind_image_token_cost(agent)
-    open_turn(messages, user_msg, turn_is_shared(agent))   # before the flush that stores its row
+    agent._marks_shared_turns = group_capture_off(vars(agent).get("_memory_manager"))
+    if agent._marks_shared_turns:
+        open_turn(messages, user_msg, turn_is_shared(agent))   # before the flush that stores its row
     agent._opener_mark = shared_mark(user_msg)
     # Append the user message now that close persistence is safe.
     append_message(messages, user_msg)

@@ -2,6 +2,7 @@
 reads the history from there for every turn. Real agent loop, flush, compaction and store; only the model is faked."""
 
 import json
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -88,6 +89,17 @@ def test_a_turn_nobody_corrects_stores_no_mark(chat):
     assert "shared_turn" not in json.dumps(chat.history())
 
 
+def test_by_default_a_corrected_turn_stores_no_mark(chat, monkeypatch):
+    """Capture is on unless the config says otherwise: neither the store nor the provider sees the key."""
+    from tools.session_search_tool import group_memory_capture
+    monkeypatch.setattr("agent.memory_manager.group_memory_capture", group_memory_capture)
+    chat("ALPHA")
+    chat("BRAVO", correction="CHARLIE")
+    chat("DELTA")
+    assert "shared_turn" not in json.dumps(chat.history()) + "".join(chat.provider.transcripts)
+    assert "CHARLIE" in chat.provider.transcripts[-1]
+
+
 def test_a_mark_outlives_the_clean_up_of_the_row_that_has_it():
     note = {"role": "user", "content": ""}
     mark_shared(note)
@@ -140,6 +152,27 @@ def test_a_fold_into_a_shared_summary_costs_no_later_private_turn():
     summary = {"role": "user", "content": "summary"}
     mark_shared(summary)
     assert _private(rejoin_compressed_head_and_tail([summary], tail)) == ["reply 1", "ask 2", "reply 2"]
+
+
+@pytest.mark.parametrize("in_place", [True, False])
+def test_compress_marks_what_is_left_of_the_shared_turns(tmp_path, in_place):
+    """``/compress`` (AIAgent._compress_context): the summary takes the row that said it for the shared rows it keeps."""
+    from persistence.conversation.messages import NewMessage
+    agent = _make_agent()
+    db = _attach_real_session_db(agent, tmp_path / "state.db", "s")
+    db.messages.append_batch("s", [NewMessage.from_live(row) for row in _stretch(True, True, True, False)])
+    engine = agent.context_compressor = MagicMock(
+        compression_count=1, last_prompt_tokens=0, last_completion_tokens=0, _last_summary_error=None,
+        _last_compress_aborted=False, _last_aux_model_failure_model=None, _last_aux_model_failure_error=None)
+    engine.compress.side_effect = lambda messages, *a, **k: [
+        {"role": "user", "content": "SUMMARY of ask 0"}, {"role": "assistant", "content": "ok"},
+        *({key: value for key, value in row.items() if not key.startswith("_")} for row in messages[2:])]
+    agent._compression_feasibility_checked, agent.compression_in_place = True, in_place
+    returned, _prompt = agent._compress_context(conversation(db, "s"), "", approx_tokens=100, force=True)
+    assert engine.compress.called
+    for rows in (returned, conversation(db, agent.session_id)):
+        assert any("SUMMARY" in str(row["content"]) for row in rows) and any(row["content"] == "ask 1" for row in rows)
+        assert _private([row for row in rows if row["role"] != "system"]) == ["ask 3", "reply 3"]
 
 
 def test_a_micro_compaction_stores_the_marks_it_moves(tmp_path):

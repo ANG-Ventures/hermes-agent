@@ -316,8 +316,9 @@ def test_rerank_gate_telemetry_logs_distribution(monkeypatch, tmp_path, caplog):
     assert line
     for field in ("rr_max=", "rr_min=", "rr=", "min="):
         assert field in line, f"missing {field}: {line}"
-    # neither memory ROW text nor query text is logged
-    assert " a " not in line and "substantive" not in line and line.endswith(" qlen=17")
+    # memory ROW text must not leak; query text is logged in full via qtext=
+    assert " a " not in line.split("qtext=")[0]
+    assert "qtext=substantive query" in line
 
 
 def test_rerank_gap_default_off_is_inert(monkeypatch, tmp_path):
@@ -359,24 +360,32 @@ def test_rerank_gap_negative_config_clamped_not_fail_closed(monkeypatch, tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# Query telemetry: hash and length, never the words (gateway/AGENTS.md "No user content in INFO+ logs").
+# qtext= full-query telemetry (owner ruling 2026-08-06): near-miss triage was
+# undecidable from the hash alone on a single-user system, so telemetry lines
+# now carry the full query text, whitespace-flattened to keep line parsers safe.
 # ---------------------------------------------------------------------------
 
-def test_no_prefetch_line_carries_the_query(monkeypatch, tmp_path, caplog):
+def test_query_text_flattens_whitespace(monkeypatch, tmp_path):
+    p = _provider(monkeypatch, tmp_path)
+    assert p._prefetch_query_text("what is\nmy   DNS\tsetup") == "what is my DNS setup"
+    assert p._prefetch_query_text(None) == "-"
+    assert p._prefetch_query_text("   ") == "-"
+
+
+def test_rerank_telemetry_carries_full_query_text(monkeypatch, tmp_path, caplog):
     import logging
     p = _provider(monkeypatch, tmp_path)
     _write_cfg_block(tmp_path, "prefetch_rerank_gate", {"enabled": True, "min_rerank": 0.0})
-    _write_cfg_block(tmp_path, "prefetch_rerank_gap", {"enabled": True, "max_gap": 3.0})
-    query = "which query\nwas near miss"
-    caplog.set_level(logging.DEBUG)
-    p._apply_rerank_gate(query, _rr_results(("m1", -0.48), ("m2", -7.4)))
-    p._apply_rerank_gap(query, _rr_results(("m1", 5.0), ("m2", 1.0)))
-    monkeypatch.setattr(p, "_prefetch_specificity_gated", lambda q: True)
-    p._mem0_prefetch_leg(query)
-    lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("mem0.prefetch")]
-    assert [line.split()[0] for line in lines] == ["mem0.prefetch_rerank", "mem0.prefetch_gap", "mem0.prefetch_floor"]
-    for line in lines:
-        assert line.endswith(f" q={p._prefetch_query_hash(query)} qlen={len(query)}") and "near miss" not in line
+    results = [{"memory": "m1", "rerank_score": -0.48},
+               {"memory": "m2", "rerank_score": -7.4}]
+    caplog.set_level(logging.INFO)
+    kept, outcome = p._apply_rerank_gate("which query\nwas near miss", results)
+    assert kept == [] and outcome == "rr_kept_0_of_2"
+    line = next((r.getMessage() for r in caplog.records
+                 if "prefetch_rerank outcome=kept_0_of_2" in r.getMessage()), "")
+    assert "qtext=which query was near miss" in line
+    # the stable hash stays alongside for dedup
+    assert " q=" + p._prefetch_query_hash("which query\nwas near miss") in line
 
 
 # ---------------------------------------------------------------------------

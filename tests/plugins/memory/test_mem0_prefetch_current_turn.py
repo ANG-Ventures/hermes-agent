@@ -949,14 +949,14 @@ def test_the_current_turn_success_line_carries_length_and_hash_never_text(monkey
     assert all("QUERY_CANARY" not in l for l in lines)
 
 
-def test_the_legacy_mode_success_line_carries_length_and_hash_never_text(monkeypatch, tmp_path, caplog):
+def test_legacy_mode_success_line_is_unchanged(monkeypatch, tmp_path, caplog):
     p = _provider(monkeypatch, tmp_path, prefetch_on_current_turn=False)
     monkeypatch.setattr(p, "_get_client", lambda: _Client())
     caplog.set_level(logging.INFO)
     p.queue_prefetch("where is the backup schedule for the nas")
     p._prefetch_future.result(timeout=5)
     ok = [r.getMessage() for r in caplog.records if r.getMessage().startswith("mem0.prefetch injected=")]
-    assert len(ok) == 1 and ok[0].endswith(" qlen=40") and "backup" not in ok[0]
+    assert len(ok) == 1 and "qtext=where is the backup schedule for the nas" in ok[0]
 
 
 def _http_502(**kw):

@@ -1261,6 +1261,17 @@ class Mem0MemoryProvider(MemoryProvider):
         except Exception:
             return "-"
 
+    @staticmethod
+    def _prefetch_query_text(text) -> str:
+        """Full query text for telemetry lines, flattened to one line (newlines/whitespace
+        collapsed so the digest's line-oriented parsers keep working). Owner ruling 2026-08-06:
+        this is a single-user local system — near-miss triage was undecidable from the hash
+        alone, so the query content is logged in full. The hash stays alongside for dedup."""
+        try:
+            return " ".join(str(text or "").split()) or "-"
+        except Exception:
+            return "-"
+
     def _prefetch_specificity_gated(self, query) -> bool:
         """GATE A (INV-7): True → this turn is pure acknowledgment/filler, inject nothing.
         Wrapped fail-open: any error → NOT gated (treat as substantive)."""
@@ -1362,10 +1373,11 @@ class Mem0MemoryProvider(MemoryProvider):
             ordered = sorted(scores, reverse=True)
             logger.info(
                 "mem0.prefetch_rerank outcome=kept_%d_of_%d min=%.2f tier=%s "
-                "rr_max=%.2f rr_min=%.2f rr=%s q=%s qlen=%d",
+                "rr_max=%.2f rr_min=%.2f rr=%s q=%s qtext=%s",
                 len(kept), len(results), floor, tier, ordered[0], ordered[-1],
                 ",".join(f"{s:.2f}" for s in ordered),
-                self._prefetch_query_hash(query), len(query or ""),
+                self._prefetch_query_hash(query),
+                self._prefetch_query_text(query),
             )
             return kept, f"rr_kept_{len(kept)}_of_{len(results)}"
         except Exception as e:
@@ -1403,9 +1415,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 scores.append(float(rs))
             top = max(scores)
             kept = [r for r, s in zip(results, scores) if (top - s) <= gap]
-            logger.info("mem0.prefetch_gap outcome=kept_%d_of_%d gap=%.1f top=%.2f q=%s qlen=%d",
+            logger.info("mem0.prefetch_gap outcome=kept_%d_of_%d gap=%.1f top=%.2f q=%s qtext=%s",
                         len(kept), len(results), gap, top, self._prefetch_query_hash(query),
-                        len(query or ""))
+                        self._prefetch_query_text(query))
             return kept, f"gap_kept_{len(kept)}_of_{len(results)}"
         except Exception as e:
             logger.info("mem0.prefetch_gap outcome=failed_open reason=exc:%s of=%d",
@@ -2177,7 +2189,7 @@ class Mem0MemoryProvider(MemoryProvider):
         try:
             job.result = self._mem0_prefetch_leg(
                 job.query, on_answer=_answered,
-                deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline)
+                deadline=job.started + _TURN_SEARCH_DEADLINE_S, answer_by=job.deadline, log_qtext=False)
         except Exception as e:
             job.error = e
             logger.debug("mem0 turn search failed: %s", _error_fields(e))
@@ -2270,13 +2282,15 @@ class Mem0MemoryProvider(MemoryProvider):
         return gbrain_recall.join_blocks(mem0_block, docs_block)
 
     def _mem0_prefetch_leg(self, query: str, *, on_answer: Optional[Callable[[str], None]] = None,
-                           deadline: Optional[float] = None, answer_by: Optional[float] = None) -> str:
+                           deadline: Optional[float] = None, answer_by: Optional[float] = None,
+                           log_qtext: bool = True) -> str:
         """The mem0 half of a prefetch: Gate A, one /search, L2, L3. Returns the memory
         lines to inject ("" = inject nothing). A store error raises; the caller records it.
         ``on_answer`` replaces the breaker reset when the store answered (current-turn jobs); it gets the
         store's ``late`` mark. ``answer_by``: when the turn stops waiting, told to Hindsight only.
         ``deadline`` (current-turn jobs): the absolute time.monotonic() by which the self-host
-        /search exchange ends."""
+        /search exchange ends; ``log_qtext=False`` logs the query's length instead of its text on
+        the success line."""
         query = _cap_query(query)
         # GATE A (specificity, PRIMARY — spec v0.6): a pure-acknowledgment turn
         # ("yes please","ok do it") carries no recall intent, so inject NOTHING and
@@ -2285,8 +2299,9 @@ class Mem0MemoryProvider(MemoryProvider):
         # can't separate the junk from on-topic; query specificity can). Fail-open:
         # _prefetch_specificity_gated swallows any error → not gated.
         if self._prefetch_specificity_gated(query):
-            logger.info("mem0.prefetch_floor outcome=gated_specificity n_content=0 q=%s qlen=%d",
-                        self._prefetch_query_hash(query), len(query or ""))
+            logger.info("mem0.prefetch_floor outcome=gated_specificity n_content=0 q=%s qtext=%s",
+                        self._prefetch_query_hash(query),
+                        self._prefetch_query_text(query))
             # No request was made, so this is NOT evidence the store is up: never touch
             # the breaker here (an ack turn used to reset the failure count, and in the
             # half-open state it would have closed the breaker without a probe).
@@ -2345,13 +2360,22 @@ class Mem0MemoryProvider(MemoryProvider):
         # substantive turn (past Gate A). `injected` is the number of memory lines
         # placed in front of the model. To judge WHY a turn injected nothing, read
         # `rr_outcome` and the `mem0.prefetch_rerank` line's scores.
-        # Every prefetch line carries the query's hash and length, never its text: INFO logs reach `hermes debug share`.
-        logger.info(
-            "mem0.prefetch injected=%d floor_outcome=%s rr_outcome=%s gap_outcome=%s rerank=%s exact=%s q=%s qlen=%d",
-            _injected, _floor_outcome, _rr_outcome, _gap_outcome, _pf_rerank,
-            self._is_exact_token_query(query),
-            self._prefetch_query_hash(query), len(query),
-        )
+        # Query text logged in full (qtext=); memory ROW text is not. Top-level recall row.
+        if log_qtext:
+            logger.info(
+                "mem0.prefetch injected=%d floor_outcome=%s rr_outcome=%s gap_outcome=%s rerank=%s exact=%s q=%s qtext=%s",
+                _injected, _floor_outcome, _rr_outcome, _gap_outcome, _pf_rerank,
+                self._is_exact_token_query(query),
+                self._prefetch_query_hash(query),
+                self._prefetch_query_text(query),
+            )
+        else:  # current-turn: the line carries the query's hash and length, never its text
+            logger.info(
+                "mem0.prefetch injected=%d floor_outcome=%s rr_outcome=%s gap_outcome=%s rerank=%s exact=%s q=%s qlen=%d",
+                _injected, _floor_outcome, _rr_outcome, _gap_outcome, _pf_rerank,
+                self._is_exact_token_query(query),
+                self._prefetch_query_hash(query), len(query),
+            )
         if on_answer:
             on_answer(str(response.get("late") or "") if isinstance(response, dict) else "")
         else:

@@ -63,8 +63,7 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
-# result key: the inbound record a leftover /steer carries into the user turn it becomes (t_b8fbfc54).
-_LEFTOVER_STEER_META = "_pending_steer_display_metadata"
+_LEFTOVER_STEER_META = inbound_record.LEFTOVER_STEER_META
 
 
 def _leftover_steer_meta(result: Any, pending: Optional[str]) -> dict[str, Any]:

@@ -167,6 +167,7 @@ async def test_capture_on_hands_everything_over(chat, monkeypatch):
     provider, manager, history = await chat(_event("ALPHA"), _event("BRAVO", UNCOUNTED), _event("CHARLIE"))
     manager.on_session_end(history)
     assert [_found(t, *WORDS) for t in (provider.transcripts[-1], provider.ends[0])] == [list(WORDS)] * 2
+    assert "shared_turn" not in json.dumps(history) + provider.transcripts[-1] + provider.ends[0]
 
 
 @pytest.mark.asyncio
@@ -211,10 +212,23 @@ async def test_a_turn_an_uncounted_message_corrects_is_left_out(chat, source, tu
 @pytest.mark.parametrize("source, uncounted", [(COUNTED, None), (UNCOUNTED, True)])
 def test_a_read_steer_marks_its_row_and_its_turn(source, uncounted):
     agent = _agent()
+    agent._marks_shared_turns = True   # as a turn that starts with capture off
     assert steer_with_provenance(agent, agent.steer, "BRAVO", internal=False, event=_event("BRAVO", source))
     row = spoken_steer_row(agent, agent._drain_pending_steer())
     assert (row.get("display_metadata") or {}).get("shared_turn") is uncounted
     assert vars(agent).get("_turn_uncounted") is uncounted
+
+
+@pytest.mark.parametrize("source, delegated", [(COUNTED, ["count parrots"]), (UNCOUNTED, [])])
+def test_what_the_turn_delegates_after_an_uncounted_steer_is_not_handed_over(monkeypatch, source, delegated):
+    """The turn is not over, so the manager has to hear of the steer now."""
+    monkeypatch.setattr("agent.memory_manager.group_memory_capture", lambda: False)
+    agent, provider, agent._memory_manager = _agent(), _Keeps(), MemoryManager()
+    agent._memory_manager.add_provider(provider)
+    steer_with_provenance(agent, agent.steer, "BRAVO", internal=False, event=_event("BRAVO", source))
+    spoken_steer_row(agent, agent._drain_pending_steer())
+    agent._memory_manager.on_delegation("count parrots", "two")
+    assert agent._memory_manager.flush_pending(timeout=10) and provider.delegations == delegated
 
 
 def test_a_steer_put_back_and_read_later_still_counts():
@@ -235,6 +249,129 @@ def test_an_unread_uncounted_steer_runs_as_an_uncounted_turn(source, flags):
     event = GatewayTurnMixin._leftover_steer_event("BRAVO", meta, COUNTED, None)
     assert (event.source.shared_session, event.source.shared_unproven) == flags
     assert inbound_record.leftover_source(meta, GROUP_DM) is GROUP_DM
+
+
+def _left_over(source):
+    """``(agent, result)`` of a turn that ended before it read BRAVO, as the gateway notes it at the turn's end."""
+    agent = _agent()
+    assert steer_with_provenance(agent, agent.steer, "BRAVO", internal=False, event=_event("BRAVO", source))
+    text = agent._drain_pending_steer()
+    return agent, {"messages": [], "pending_steer": text,
+                   inbound_record.LEFTOVER_STEER_META: leftover_steer_display_metadata(agent, text)}
+
+
+def _slot_runner():
+    adapter = _Adapter()
+    runner = _make_runner(adapter)
+    runner._delivery_adapter_for = lambda source: adapter
+    return runner, adapter
+
+
+def _flags(event):
+    return event.text, event.source.shared_session, event.source.shared_unproven, bool(getattr(event, "_senders", None))
+
+
+LEFT_OVER = pytest.mark.parametrize("source, flags", [
+    (COUNTED, ("BRAVO", False, False, False)), (UNCOUNTED, ("BRAVO", True, True, True))], ids=["counted", "uncounted"])
+
+
+@LEFT_OVER
+@pytest.mark.parametrize("way", ["evicted", "exhausted", "behind an interrupt text"])
+def test_an_uncounted_steer_a_failed_turn_leaves_is_an_uncounted_turn(source, flags, way):
+    runner, adapter = _slot_runner()
+    if way == "evicted":   # the steer is still in the agent's buffer
+        agent = _agent()
+        assert steer_with_provenance(agent, agent.steer, "BRAVO", internal=False, event=_event("BRAVO", source))
+        runner._agent_cache = {KEY: (agent, "sig")}
+        runner._queue_steer_after_eviction(KEY, COUNTED, runner._take_steer_before_eviction(KEY, COUNTED))
+        assert agent._pending_steer is None
+    elif way == "exhausted":
+        assert runner._defer_past_failed_settlement(
+            {"compression_exhausted": True, **_left_over(source)[1]}, adapter, COUNTED, KEY, None)
+    else:
+        runner._merge_leftover_steer(_left_over(source)[1], adapter, COUNTED, KEY, None, "stop that")
+    assert _flags(adapter._pending_messages[KEY]) == flags
+
+
+@LEFT_OVER
+def test_an_uncounted_steer_queued_behind_a_follow_up_is_an_uncounted_turn(source, flags):
+    runner, _adapter_ = _slot_runner()
+    runner._queue_leftover_steer_behind(_left_over(source)[1], COUNTED, KEY, None)
+    [event] = runner._session_state(KEY).conversation.queued_events
+    assert _flags(event) == flags
+
+
+@pytest.mark.asyncio
+@LEFT_OVER
+async def test_an_uncounted_steer_spooled_for_a_restart_is_an_uncounted_turn(source, flags):
+    runner, adapter = _slot_runner()
+    runner._draining, spooled = True, []
+
+    async def spool(key, event, text, source, writers=None):
+        spooled.append((text, source.shared_session, source.shared_unproven, bool(writers)))
+    runner._preserve_followup_across_restart = spool
+    assert await runner._run_agent_drain_pending(_left_over(source)[1], adapter, COUNTED, KEY) == (None, None)
+    assert spooled == [flags]
+
+
+@pytest.mark.asyncio
+@LEFT_OVER
+@pytest.mark.parametrize("capped", [False, True], ids=["runs next", "at the depth cap"])
+async def test_an_uncounted_steer_without_an_event_is_an_uncounted_turn(monkeypatch, tmp_path, source, flags, capped):
+    """A leftover the queue did not take (``rewrite_active`` refused) runs from its text alone."""
+    import run_agent
+    monkeypatch.setenv("HERMES_TOOL_PROGRESS_MODE", "off")
+    gateway_run = importlib.import_module("gateway.run")
+    monkeypatch.setattr(gateway_run, "_hermes_home", tmp_path)
+    monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {"api_key": "fake"})
+    runner, adapter = _slot_runner()
+    runner._insert_leftover_steer = lambda *a, **k: False
+    if capped:
+        runner._MAX_INTERRUPT_DEPTH = 0
+    seen = []
+
+    class Agent(type(_agent())):
+        def __init__(self, **_kw):
+            vars(self).update(vars(_agent()), tools=[], _interrupt_requested=False)
+
+        def run_conversation(self, message, conversation_history=None, task_id=None, turn_author=None, **_kw):
+            seen.append((message, self._turn_shared, self._turn_uncounted))
+            out = {"final_response": "ok", "messages": [], "api_calls": 1}
+            if len(seen) == 1:
+                assert steer_with_provenance(self, self.steer, "BRAVO", internal=False, event=_event("BRAVO", source))
+                out["pending_steer"] = self._drain_pending_steer()
+            return out
+
+    monkeypatch.setattr(run_agent, "AIAgent", Agent)
+    event, state = _event("ALPHA"), runner._session_state(KEY).turn
+    state.event, state.started_ts = event, time.time()
+    with scoped_turn_actor(event, state):
+        await runner._run_agent(message="ALPHA", context_prompt="", history=[], source=COUNTED, session_id="s", session_key=KEY)
+    assert seen[0] == ("ALPHA", False, False)
+    if capped:
+        assert len(seen) == 1 and _flags(adapter._pending_messages[KEY]) == flags
+    else:
+        assert seen[1:] == [flags[:3]]
+
+
+@LEFT_OVER
+def test_an_uncounted_redirect_the_restart_cap_hands_back_is_still_uncounted(source, flags):
+    """The correction leaves the redirect buffer for the steer buffer (agent/turn_iteration_prep.py)."""
+    from types import SimpleNamespace
+    from agent.turn_iteration_prep import apply_retry_restarts
+    agent = _agent()
+    agent._interrupt_requested = False
+    agent._model_request_active.set()
+    assert steer_with_provenance(agent, agent.redirect, "BRAVO", internal=False, event=_event("BRAVO", source))
+    assert agent._pending_redirect and not agent._pending_steer
+    verdict = apply_retry_restarts(
+        agent, _retry=SimpleNamespace(restart_with_redirected_messages=True), response=None, interrupted=False, messages=[],
+        conversation_history=[], user_message="ALPHA", api_kwargs={}, current_turn_user_idx=0, final_response=None,
+        retry_count=0, max_retries=3, api_call_count=1, restart_count=3, length_continue_retries=0,
+        _preflight_compression_blocked=False, _turn_exit_reason=None)
+    assert verdict.action == "break"
+    meta = leftover_steer_display_metadata(agent, agent._drain_pending_steer())
+    assert meta.shared is flags[1]
 
 
 # ---- display.queue_release_mode: merged
@@ -262,8 +399,9 @@ async def test_a_count_that_arrives_as_a_steer_ends_the_failed_one(tmp_path, mon
         live.source = dataclasses.replace(live.source, shared_session=True, shared_unproven=True)
         agent, key = _agent(), metadata["gateway_session_key"]
         runner._session_state(key).turn.agent = agent
-        event = MessageEvent(text="again", message_id="human-2",
-                             source=dataclasses.replace(live.source, message_id="human-2", **source))
+        counted_at = None if source["shared_unproven"] else 1.0
+        event = MessageEvent(text="again", message_id="human-2", source=dataclasses.replace(
+            live.source, message_id="human-2", members_counted_at=counted_at, **source))
         assert (await runner._resolve_busy_steer_or_redirect(event, key, "steer", agent)).steered
         assert (live.source.shared_session, live.source.shared_unproven) == flags
     finally:
@@ -351,11 +489,13 @@ async def test_a_counted_message_that_opens_no_turn_is_the_last_count(tmp_path, 
         runner.session_store.close_all_db_handles()
 
 
-@pytest.mark.parametrize("source, mark", [(COUNTED, None), (UNCOUNTED, True), (GROUP_DM, True)])
-def test_an_input_the_gateway_stores_for_a_turn_that_never_ran_says_whether_it_is_shared(source, mark):
+@pytest.mark.parametrize("source, capture, mark", [
+    (COUNTED, False, None), (UNCOUNTED, False, True), (GROUP_DM, False, True), (UNCOUNTED, True, None), (GROUP_DM, True, None)])
+def test_an_input_the_gateway_stores_for_a_turn_that_never_ran_says_whether_it_is_shared(monkeypatch, source, capture, mark):
     from types import SimpleNamespace
     from gateway.run import GatewayRunner
     from session_rules.shared_turns import shared_mark
+    monkeypatch.setattr("agent.memory_manager.group_memory_capture", lambda: capture)
     prepared = SimpleNamespace(persist_user_message=None, message_text="BRAVO", persist_user_timestamp=None,
                                persist_user_display_kind=None, persistence_owner=None)
     assert shared_mark(GatewayRunner._hmwa_user_transcript_entry(_event("BRAVO", source), prepared, 1.0)) is mark

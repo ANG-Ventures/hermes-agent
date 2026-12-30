@@ -439,6 +439,8 @@ def _join_shared_words(agent, row: Optional[dict] = None) -> None:
     agent._turn_uncounted = True
     if manager := vars(agent).get("_memory_manager"):
         manager.note_turn(shared=False, uncounted=True)
+    if not vars(agent).get("_marks_shared_turns"):   # group chats are captured: no hand-off reads a mark
+        return
     for marked in (vars(agent).get("_turn_user_row"), row):
         if marked is not None:
             mark_shared(marked)

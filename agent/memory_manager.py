@@ -261,6 +261,11 @@ class _StuckCallGate:
                 state.pop(key, None)
 
 
+def group_capture_off(manager: Any) -> bool:
+    """``group_sessions.memory_capture: false``, asked for *manager*'s profile (no manager: the active one)."""
+    return not in_owner_home(manager._bound_scope if isinstance(manager, MemoryManager) else None, group_memory_capture)()
+
+
 class MemoryManager:
     """Builtin provider (always first) plus at most one external provider.
 
@@ -341,14 +346,11 @@ class MemoryManager:
         nothing about the chat's other turns."""
         self._chat_shared, self._turn_uncounted = bool(shared) and not uncounted, bool(uncounted)
 
-    def _group_capture_off(self) -> bool:
-        return not in_owner_home(self._bound_scope, group_memory_capture)()
-
     def _rows_to_hand_over(self, messages: Any) -> Any:
         """*messages* without the turns ``group_sessions.memory_capture: false`` keeps out, whatever the turn that hands
         them over is."""
         kept = without_shared_turns(messages)
-        return messages if kept is messages or not self._group_capture_off() else kept
+        return messages if kept is messages or not group_capture_off(self) else kept
 
     def _group_chat_kept_out(self, *, this_turn: bool = True) -> bool:
         """``group_sessions.memory_capture: false``: what is said in a group, channel or thread is not handed to a
@@ -357,7 +359,7 @@ class MemoryManager:
         that profile by its secret scope alone (``caller_scope``), with the process's own home still active.
         *this_turn* False: for a hand-off of the whole transcript, whose rows say it (``_rows_to_hand_over``)."""
         shared = self._chat_shared or self._chat_type not in ("", "dm") or (this_turn and self._turn_uncounted)
-        return shared and self._group_capture_off()
+        return shared and group_capture_off(self)
 
     def _tool_call_keywords(self, provider: MemoryProvider) -> Optional[frozenset[str]]:
         """The keywords ``provider.handle_tool_call`` declares; None when it takes any (``**kwargs``, or

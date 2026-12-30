@@ -12,6 +12,7 @@ import queue
 import threading
 import time
 from agent.i18n import t
+from agent.memory_manager import group_capture_off
 from agent.turn_failure_copy import failed_turn_notice
 from session_rules.shared_turns import mark_shared
 from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE
@@ -686,7 +687,7 @@ class GatewayTurnPersistenceMixin:
                 **inbound_record.display_metadata(event), **_event_meta}
         if getattr(event, "message_id", None):
             _user_entry["message_id"] = str(event.message_id)
-        if isinstance(event, MessageEvent) and inbound_record.shared_chat(event.source):
+        if isinstance(event, MessageEvent) and inbound_record.shared_chat(event.source) and group_capture_off(None):
             mark_shared(_user_entry)   # as the agent does for the turns it stores (open_turn)
         return _user_entry
 

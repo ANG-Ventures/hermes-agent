@@ -639,7 +639,7 @@ class GatewayBusySessionMixin:
             logger.info("Not starting a follow-up dequeued by a superseded turn for %s", session_key or "?")
         return True
 
-    def _carry_over_event(self, session_key: str, source: SessionSource, text: str) -> MessageEvent:
+    def _carry_over_event(self, session_key: str, source: SessionSource, text: str, meta: Any = None) -> MessageEvent:
         """A stand-alone event for input the running turn leaves over (a late /steer, interrupt text).
 
         It continues the active channel context (the pinned prompt and source) and keeps the actor
@@ -647,12 +647,16 @@ class GatewayBusySessionMixin:
         input folded into that turn. Built from the source alone it would run as the turn opener.
         It is the person's literal text (``allow_gateway_control=False``): a steer of ``/help`` or
         ``1`` is never run as a command or taken as a prompt reply when the drain replays it.
+        *meta* (``leftover_steer_display_metadata``): a steer whose chat was shared, or could not be counted, keeps
+        that and its writers in the turn it becomes, also when the turn it was meant for was a private one.
         """
-        prompt, pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
+        own = inbound_record.leftover_source(meta, source)
+        writers = {} if own is source else inbound_record.leftover_writers(meta, own)
+        prompt, pinned_source = self._pinned_channel_inputs(session_key, None, own, internal=True)
         running = self._session_state(session_key).turn.running_event()
         actor = running if getattr(running, "user_id", None) is not None else getattr(running, "source", None)
         return MessageEvent(text=text, source=pinned_source, channel_prompt=prompt, allow_gateway_control=False,
-                            user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None))
+                            user_id=getattr(actor, "user_id", None), user_name=getattr(actor, "user_name", None), **writers)
 
     def _requeue_event_at_front(self, session_key: str, event: MessageEvent, adapter: Any) -> None:
         """Restore *event* at the FIFO head without dropping a staged next turn.
@@ -719,7 +723,8 @@ class GatewayBusySessionMixin:
         if leftover_steer:
             if pending_event is not None:
                 self._session_state(session_key).conversation.queued_events.insert(0, pending_event)
-            pending_event = self._carry_over_event(session_key, source, leftover_steer)
+            pending_event = self._carry_over_event(
+                session_key, source, leftover_steer, result.get(inbound_record.LEFTOVER_STEER_META))
         adapter._pending_messages[session_key] = pending_event
         logger.info("Deferring queued follow-up for session %s until after its compression-exhausted reset", session_key)
         return True
@@ -732,11 +737,11 @@ class GatewayBusySessionMixin:
             return True
         return getattr(self._session_state(session_key).turn.event, "_adapter_drains_after", False) is True  # ty: ignore[missing-attribute]  # GatewayRunner mixin
 
-    def _take_steer_before_eviction(self, session_key: str, source: Any, event: Any = None) -> Optional[str]:
+    def _take_steer_before_eviction(self, session_key: str, source: Any, event: Any = None) -> Optional[tuple]:
         """Take the ticketless steer still buffered on the session's cached agent before a failed
         turn's settlement evicts it (content-policy rewind, compression-exhausted reset), so it can
-        run as the next turn instead of being dropped with the agent. Ticketed transfers stay on the
-        agent for their owner's settlement (``_drain_leftover_steer``).
+        run as the next turn instead of being dropped with the agent: ``(text, display metadata)``. Ticketed
+        transfers stay on the agent for their owner's settlement (``take_unread_person_steer``).
 
         An authority-run row no adapter drain follows (a relay or restart-recovered row, a local
         viewer's or API turn) has no slot to queue into: the steer is handed back visibly instead, as
@@ -757,13 +762,13 @@ class GatewayBusySessionMixin:
         lock = getattr(self, "_agent_cache_lock", None) or contextlib.nullcontext()
         with lock:
             agent = _first_agent((getattr(self, "_agent_cache", None) or {}).get(session_key))
-        drain = getattr(agent, "_drain_leftover_steer", None) or getattr(agent, "_drain_pending_steer", None)
-        text = drain() if callable(drain) else None
-        text = (text.strip() or None) if isinstance(text, str) else None
-        if text and not drains:
-            self._return_steer_on_receipt(session_key, text, newly_drained=True)
+        text, meta, _internal = take_unread_person_steer(agent)
+        if not text:
             return None
-        return text
+        if not drains:
+            self._return_steer_on_receipt(session_key, text.strip(), newly_drained=True)
+            return None
+        return text.strip(), meta
 
     def _return_steer_on_receipt(self, session_key: str, text: str, *, newly_drained: bool = False) -> None:
         """Hand *text* back as ``pending_steer`` on the executing admission's captured result (the
@@ -781,12 +786,12 @@ class GatewayBusySessionMixin:
         result["pending_steer"] = f"{prior}\n{text}" if prior else text
         logger.info("Returned a /steer of session %s on its turn result", session_key)
 
-    def _queue_steer_after_eviction(self, session_key: str, source: SessionSource, steer: Optional[str]) -> None:
+    def _queue_steer_after_eviction(self, session_key: str, source: SessionSource, steer: Optional[tuple]) -> None:
         """Queue a steer ``_take_steer_before_eviction`` took as the session's next turn, at the FIFO
         head, once the failed turn is settled (rewound or reset)."""
         if steer:
             adapter = self._delivery_adapter_for(source)  # ty: ignore[missing-attribute]  # GatewayRunner mixin
-            self._requeue_event_at_front(session_key, self._carry_over_event(session_key, source, steer), adapter)
+            self._requeue_event_at_front(session_key, self._carry_over_event(session_key, source, *steer), adapter)
             logger.info("Queued a /steer left on the evicted agent of session %s as its next turn", session_key)
 
     def _discard_pending_command(
@@ -850,7 +855,8 @@ class GatewayBusySessionMixin:
                 )
             elif pending and not pending_event:
                 if session_key:
-                    self._enqueue_fifo(session_key, self._carry_over_event(session_key, source, leftover_steer), adapter)
+                    self._enqueue_fifo(session_key, self._carry_over_event(
+                        session_key, source, leftover_steer, result.get(inbound_record.LEFTOVER_STEER_META)), adapter)
                 logger.debug(
                     "Enqueued leftover /steer behind pending message for session %s (%d chars)",
                     session_key or "?", len(leftover_steer),
