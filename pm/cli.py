@@ -627,18 +627,26 @@ def _dead_entries(store, keep: set[str], recorded: dict[str, str | None]) -> tup
     return dead, foreign
 
 
-def _remove_dead(store, item: Path) -> bool:
-    """Take *item* out of its name first: a tree deleted part-way in place would no longer match
-    its digest, and no later gc would know it as PM's. What a hold keeps is retried as set aside."""
+def _remove_dead(store, item: Path) -> Path | None:
+    """Remove *item*; returns where its tree still is on disk, None once it is gone.
+
+    It leaves its name first: a tree deleted part-way in place would no longer match its digest,
+    and no later gc would know it as PM's. What a hold keeps is retried as set aside."""
     aside = store.entry(f"{_SET_ASIDE_PREFIX}{uuid.uuid4().hex}")
     try:
         item.rename(aside)
     except OSError as exc:
         print(f"✗ could not remove {item.name}: {exc}")
-        return False
-    with contextlib.suppress(OSError):
+        return item
+    error = None
+    try:
         _remove_entry(store, aside.name, attempts=1)
-    return True
+    except OSError as exc:
+        error = exc
+    if not os.path.lexists(aside):
+        return None
+    print(f"✗ could not remove {item.name} whole, what is left is {native(aside)}: {error}")
+    return aside
 
 
 def _report_left_alone(foreign: list[Path]) -> None:
@@ -649,7 +657,7 @@ def _report_left_alone(foreign: list[Path]) -> None:
               "installed and replaced before it marked its installs looks the same; remove an unused one by hand")
 
 
-def _gc_store(store, facts, *, gone=(), only=None) -> tuple[int, int]:
+def _gc_store(store, facts, *, gone=(), only=None, left: dict[Path, Path] | None = None) -> tuple[int, int]:
     """The sweep core shared by `pm gc` and `pm bundle`.
 
     Removes every store entry PM made that nothing references: fetch-<sha> download-cache
@@ -660,7 +668,8 @@ def _gc_store(store, facts, *, gone=(), only=None) -> tuple[int, int]:
     install. ``gone`` is the install state dirs just removed: their keys leave the owners
     recorded in facts, unless another root still holds that key. ``only`` limits the sweep to
     those paths and the facts rows naming them; ``gone`` is then the state dirs a full run
-    would remove, judged as already removed. Returns (removed, kept).
+    would remove, judged as already removed. ``left`` gets, for each tool that could not be
+    removed whole, where its tree is now. Returns (removed, kept).
     """
     from pm.download_state import collect_partials
     from pm import paths
@@ -691,7 +700,10 @@ def _gc_store(store, facts, *, gone=(), only=None) -> tuple[int, int]:
             if only is not None and item not in only:
                 continue
             print(f"removing {item.name}")
-            removed += _remove_dead(store, item)
+            remains = _remove_dead(store, item)
+            removed += remains is None
+            if remains is not None and left is not None:
+                left[item] = remains
         store.drop_stale_marks()
     if only is None:
         _report_left_alone(foreign)
@@ -821,10 +833,11 @@ def _gc_only(store, requested: list[str], *, dry_run: bool) -> int:
     if dry_run:
         return _print_dry_run(list(chosen.values()))
     only = {path for path, _why in chosen.values()}
+    left: dict[Path, Path] = {}  # item -> where its tree is on disk after the run
     # The store first, right after the plan: removing large installs takes long enough for a
     # planned one to be back in use, and its tools were judged as released.
     for planned, collect in (
-        (plan.store, lambda: _gc_store(store, _store_facts(store), gone=plan.orphans, only=only)),
+        (plan.store, lambda: _gc_store(store, _store_facts(store), gone=plan.orphans, only=only, left=left)),
         (plan.orphans, lambda: _orphan_installs(only=only)),
         (plan.generations, lambda: collect_generations(repo_root(), only=only)),
         (plan.runtimes, lambda: collect_runtime_generations(
@@ -835,10 +848,14 @@ def _gc_only(store, requested: list[str], *, dry_run: bool) -> int:
                 collect()
             except (OSError, RuntimeError, ValueError) as exc:
                 print(f"✗ {exc}")
-    left = {path for path in only if os.path.lexists(path)}
+    left.update({path: path for path in only if os.path.lexists(path)})
     for path in sorted(only):
-        print(f"✗ left {native(path)}: it came into use or could not be removed whole" if path in left
-              else f"removed {native(path)}")
+        if path not in left:
+            print(f"removed {native(path)}")
+        elif left[path] == path:
+            print(f"✗ left {native(path)}: it came into use or could not be removed whole")
+        else:
+            print(f"✗ left {native(left[path])}: what could not be removed of {native(path)}; the next gc retries it")
     print(f"gc: removed {len(only) - len(left)} of {len(only)} item(s)")
     return 1 if left else 0
 

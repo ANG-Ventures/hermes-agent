@@ -539,6 +539,79 @@ def test_pm_gc_only_reports_each_item_when_one_cannot_be_removed(tools_home, mon
     assert all(f"removed {path}\n" in out and not path.exists() for path in removed)
 
 
+def test_pm_gc_reports_the_tree_it_set_aside_and_could_not_remove(tools_home, monkeypatch, capsys):
+    from pm import cli
+
+    _states, store = tools_home
+    remove = cli._remove_entry
+
+    def refuse(store, name, **options):
+        if name.startswith(".reclaim-"):
+            raise PermissionError(13, "in use")
+        remove(store, name, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cli, "_remove_entry", refuse)
+        assert _gc(cli.main, "--only", str(store / "faketool-1"), str(store / "solo-1")) == 1
+        out = capsys.readouterr().out
+        trees = list(store.glob(".reclaim-*"))
+        assert sorted((tree / "bin").read_text(encoding="utf-8") for tree in trees) == ["faketool-1", "solo-1"]
+        assert all(f"✗ left {tree}: " in out for tree in trees) and "removed 0 of 2 item(s)" in out
+        assert f"removed {store / 'faketool-1'}\n" not in out
+    assert _gc(cli.main, "--only", *map(str, trees)) == 0
+    assert "removed 2 of 2 item(s)" in capsys.readouterr().out and not any(tree.exists() for tree in trees)
+
+
+def test_a_full_gc_does_not_count_a_tree_it_could_not_remove(tools_home, monkeypatch, capsys):
+    from pm import cli
+
+    def refuse(*_args, **_options):
+        raise PermissionError(13, "in use")
+
+    _states, store = tools_home
+    monkeypatch.setattr(cli, "_remove_entry", refuse)
+    assert _gc(cli.main) == 0
+    out = capsys.readouterr().out
+    trees = list(store.glob(".reclaim-*"))
+    assert trees and all(f"what is left is {tree}: " in out for tree in trees)
+    assert "gc: removed 0, " in out
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("linked", ["mark", "directory"])
+def test_marking_a_tool_never_writes_or_deletes_through_a_link(tools_home, tmp_path, capsys, linked):
+    from pm.cli import main
+    from pm.store import INSTALLED_MARKS
+
+    _states, store = tools_home
+    marks, outside = store / INSTALLED_MARKS, tmp_path / "outside"
+    outside.mkdir()
+    for name in ("faketool-1", "faketool-2", "no-such-tool"):
+        (outside / name).write_text("not pm's", encoding="utf-8")
+    if linked == "directory":
+        marks.rename(tmp_path / "moved-away")
+        marks.symlink_to(outside)
+    else:
+        (marks / "faketool-2").unlink()
+        (marks / "faketool-2").symlink_to(outside / "faketool-2")
+    before = _tree(outside)
+    assert _gc(main) == 0  # marks every recorded entry, then forgets the marks of missing ones
+    assert _tree(outside) == before
+    assert "not marking faketool-2 as installed by pm" in capsys.readouterr().err
+    assert (store / "faketool-2").is_dir()
+
+
+def test_a_mark_is_replaced_not_written_in_place(tools_home, tmp_path):
+    from pm.store import INSTALLED_MARKS, Store
+
+    _states, store = tools_home
+    mark, other = store / INSTALLED_MARKS / "faketool-2", tmp_path / "other"
+    os.link(mark, other)  # another name for the same file sees an in-place write
+    before = other.read_text(encoding="utf-8")
+    Store(store).mark_installed("faketool-2", "0" * 64)
+    assert mark.read_text(encoding="utf-8") == "0" * 64 and other.read_text(encoding="utf-8") == before
+
+
 def _bare_gc(home, *flags):
     """``pm gc`` as a source checkout runs it: a new process that is not the PM runtime."""
     env = {**os.environ, "HERMES_HOME": str(home), "HERMES_RUNTIME_DIR": str(home / "tools"), "PYTHONUTF8": "1"}

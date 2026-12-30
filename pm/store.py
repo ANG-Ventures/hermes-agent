@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO
 
-from pm.filesystem import inherit_parent_acl, is_junction, long_root, retry_held
+from pm.filesystem import durable_write_bytes, inherit_parent_acl, is_junction, long_root, retry_held
 
 # Inert desktop metadata that must never decide a package's layout or digest.
 JUNK_NAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".localized"})
@@ -475,16 +475,29 @@ class Store:
     def published(self, name: str) -> bool:
         return self.entry(name).is_dir()
 
+    def _mark(self, name: str) -> Path | None:
+        """Where *name*'s mark is or goes; None when something PM did not write is in the way. PM
+        writes regular files in a real directory: a link there leads to a file that is not PM's."""
+        marks = self.root / INSTALLED_MARKS
+        mark = marks / name
+        if marks.is_symlink() or is_junction(marks) or (os.path.lexists(mark) and not stat.S_ISREG(mark.lstat().st_mode)):
+            return None
+        return mark
+
     def mark_installed(self, name: str, digest: str | None) -> None:
         """Record that PM installed the tree with *digest* as entry *name*: ``tools/`` also holds tools
         installed by hand, and gc collects only what PM installed. *digest* is the one recorded at the
         install, never one taken now: the directory may have been replaced since. Beside the entry, not
         in it: a file inside would change the tree digest other checkouts' releases verify. They skip
-        dot-dirs, so they leave it alone."""
+        dot-dirs, so they leave it alone. Without a mark gc keeps the entry, so a refused one is
+        reported and does not fail the install."""
         if digest and name == Path(name).name and self.published(name):
-            marks = self.root / INSTALLED_MARKS
-            marks.mkdir(exist_ok=True)
-            (marks / name).write_text(digest, encoding="utf-8")
+            mark = self._mark(name)
+            if mark is None:
+                print(f"not marking {name} as installed by pm: {self.root / INSTALLED_MARKS / name} is not a "
+                      "regular file in a real directory", file=sys.stderr)
+                return
+            durable_write_bytes(mark, digest.encode("utf-8"))
 
     def installed_by_pm(self, name: str, recorded: str | None = None) -> bool:
         """Whether PM made *name*: a tool whose bytes match the digest *recorded* in facts or in its
@@ -497,8 +510,8 @@ class Store:
                 or (entry / ".pm-stage-pin.json").is_file()):
             return True
         try:
-            mark = self.root / INSTALLED_MARKS / name
-            digests = {recorded, mark.read_text(encoding="utf-8") if mark.is_file() else None} - {None}
+            mark = self._mark(name)
+            digests = {recorded, mark.read_text(encoding="utf-8") if mark and mark.is_file() else None} - {None}
             return any(digest_matches(entry, digest) for digest in digests)
         except OSError:
             return False  # unreadable bytes prove nothing
@@ -506,7 +519,7 @@ class Store:
     def drop_stale_marks(self) -> None:
         """Forget entries that are gone."""
         for mark in (self.root / INSTALLED_MARKS).glob("*"):
-            if not self.published(mark.name):
+            if not self.published(mark.name) and self._mark(mark.name):
                 mark.unlink(missing_ok=True)
 
     def fetch(self, url: str, sha256: str, scratch: Path, progress=None, *, pause_event: threading.Event | None = None) -> Path:
