@@ -26,16 +26,18 @@ _reported: dict[str, tuple[float, list[str]]] = {}
 
 def _needs_database(registry: Path, spill: Path) -> bool:
     """Whether only the database has the record of this result's unit, as far as can be told. Asks the file on disk."""
+    if units.mode(registry) == "off":
+        return False
     spilled = read_spill(spill)
     if spilled is None:
         return True
-    if "lost_unit" in spilled or units.mode(registry) == "off":
-        return False
     try:
-        saved = store.remember_record(registry, spill, spilled)
-        if saved is not None:
-            return not saved
-        # The file has the unit, but perhaps only damaged or at an earlier attempt, and would refuse the result.
+        if "lost_unit" not in spilled:
+            saved = store.remember_record(registry, spill, spilled)
+            if saved is not None:
+                return not saved
+        # A saved record counts only while the JSON file lacks the unit. The file may have it, but only damaged or at an
+        # earlier attempt, and would refuse the result.
         why = refusal(store._load_json(registry, verify_content=True)[0], registry, spilled)
         return why in ("invalid_record", "superseded") and units.has_attempt(
             registry, spilled["delegation_id"], spilled["attempt_id"])
@@ -59,7 +61,7 @@ def report(registry: Path, kept: Sequence[tuple[Path, dict[str, Any], RegistryEr
 def warn_left_behind(registry: Path) -> None:
     """After ``shadow`` or ``on`` the switch is ``off``: name, once, each unfinished unit that only the rows know. Nobody
     asks the rows from here on, so its result will not be delivered."""
-    if units.mode(registry) != "off" or not units.db_path(registry).exists():
+    if units.mode(registry) != "off" or not units.left_behind_unasked(registry):
         return
     try:
         left = units.left_behind(registry, store._load_json(registry)[0], _TERMINAL_STATES, store._ROW_RULES)
