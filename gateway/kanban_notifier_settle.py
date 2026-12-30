@@ -3,21 +3,26 @@
 The collector moves a subscription's cursor before anything is sent and records the batch beside it
 (``open_claim``), so whatever goes wrong afterwards ends here, or, when the process is killed, at the next gateway: it
 delivers a batch nobody settled again, and a wake that has its boomerang claim by then is not run twice
-(:func:`withhold_claimed`). A put-back rewinds the whole claim and remembers which lines were posted
-(``Unfinished``): the next tick skips those lines and still builds the wake from every event of the batch. That
-memory is the process's, like the held lines of the lifecycle digest: after a restart a line may post twice, and
-none is missing.
+(:func:`withhold_claimed`). A put-back rewinds the whole claim, in one write with the others of its tick
+(:func:`write_put_backs`), and remembers which lines were posted (``Unfinished``): the next tick skips those lines and
+still builds the wake from every event of the batch. That memory is the process's, like the held lines of the lifecycle
+digest: after a restart a line may post twice, and none is missing.
 """
 
 from __future__ import annotations
 
 import asyncio
+import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any, Iterator
+from typing import Any, AsyncIterator
 
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
-from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, unwritten_settles
+from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, rewind_together, unwritten_settles
+
+#: A put-back waits this long at most for others to share its write, plus the one delivery that runs then. Until it is
+#: written, a gateway that is killed leaves the claim open, as a try its batch has used up.
+PUT_BACK_WAIT_S = 1.0
 
 
 @dataclass
@@ -29,14 +34,18 @@ class Unfinished:
     broke: dict[int | None, int] = field(default_factory=dict)
 
 
-def each_delivery(deliveries: list) -> Iterator[Any]:
-    """The tick's deliveries not begun yet, each marked while it runs, so ``after_exception`` knows which raised."""
+async def each_delivery(runner: Any, deliveries: list) -> AsyncIterator[Any]:
+    """The tick's deliveries not begun yet, each marked while it runs, so ``after_exception`` knows which raised. Then
+    the put-backs of the tick are written."""
     for d in deliveries:
         if "state" in d:
             continue
         d["state"] = "running"
         yield d
         d["state"] = "done"
+        if (waiting := _put_backs(runner)) and time.monotonic() - waiting[0][0] >= PUT_BACK_WAIT_S:
+            await write_put_backs(runner)
+    await write_put_backs(runner)
 
 
 def _fail_key(sub: dict) -> tuple:
@@ -59,19 +68,49 @@ def unfinished(runner: Any, d: dict) -> Unfinished:
     return _batches(runner).setdefault(_batch_key(d), Unfinished())
 
 
+def passed_over(runner: Any, d: dict) -> tuple[set, set]:
+    """The events of ``d`` that get no line this time: (posted by an earlier try, given up)."""
+    batch = _batches(runner).get(_batch_key(d)) or Unfinished()
+    return batch.posted | set((d.get("wake") or {}).get("replay") or ()), batch.given_up
+
+
 def _event_ids(d: dict) -> list:
     return [ev.id for ev in d["events"]]
 
 
+def _put_backs(runner: Any) -> list:
+    """``(when, delivery)`` of each claim to be put back and not written yet."""
+    if not hasattr(runner, "_kanban_put_backs"):
+        runner._kanban_put_backs = []
+    return runner._kanban_put_backs
+
+
 async def put_back(runner: Any, d: dict) -> None:
-    """Return a claim to its board; the next tick collects it again."""
-    sub, board = d["sub"], d.get("board")
-    try:
-        await _to_thread_process_service(
-            runner._kanban_rewind, sub, d["cursor"], d.get("old_cursor", 0), board)
-    except Exception as exc:  # health: allow BLE001 -- the other deliveries of the tick still go out
-        logger.error("kanban notifier: claim for %s on board %s not put back, events %s may be lost: %s",
-                     sub["task_id"], board, _event_ids(d), exc)
+    """Return a claim to its board, with the tick's others (:func:`write_put_backs`); the next tick collects it again."""
+    _put_backs(runner).append((time.monotonic(), d))
+
+
+async def write_put_backs(runner: Any) -> None:
+    """Write the put-backs that wait, those of one board in one transaction. When that fails each is written by itself:
+    a row the board refuses keeps no other claim."""
+    boards: dict[Any, list[tuple]] = {}
+    waiting = _put_backs(runner)
+    while waiting:
+        d = waiting.pop(0)[1]
+        boards.setdefault(d.get("board"), []).append((d["sub"], d["cursor"], d.get("old_cursor", 0), _event_ids(d)))
+    for board, rows in boards.items():
+        try:
+            if len(rows) > 1 and await _to_thread_process_service(rewind_together, board, [row[:3] for row in rows]):
+                continue
+        except Exception as exc:  # health: allow BLE001 -- each row is written by itself below
+            logger.warning("kanban notifier: %d claims on board %s not put back together, trying each: %s",
+                           len(rows), board, exc)
+        for sub, cursor, old_cursor, event_ids in rows:
+            try:
+                await _to_thread_process_service(runner._kanban_rewind, sub, cursor, old_cursor, board)
+            except Exception as exc:  # health: allow BLE001 -- the other deliveries of the tick still go out
+                logger.error("kanban notifier: claim for %s on board %s not put back, events %s may be lost: %s",
+                             sub["task_id"], board, event_ids, exc)
 
 
 async def delivery_failed(runner: Any, d: dict, what: str, exc: Exception, *, noun: str, gone: bool = False,
@@ -167,7 +206,11 @@ async def after_exception(runner: Any, deliveries: list, exc: Exception) -> list
         logger.warning("kanban notifier tick failed: %s", exc)
         for d in waiting:
             await put_back(runner, d)
+        await write_put_backs(runner)
         return []
     running[0]["state"] = "broke"
     await _broke(runner, running[0], exc)
-    return waiting + [d for d in deliveries if d.get("state") == "broke"] if waiting else []
+    if waiting:
+        return waiting + [d for d in deliveries if d.get("state") == "broke"]
+    await write_put_backs(runner)
+    return []

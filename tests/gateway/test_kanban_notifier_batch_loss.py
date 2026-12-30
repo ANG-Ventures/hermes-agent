@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from gateway import kanban_alerts_home, kanban_lifecycle_inbox, kanban_notify_suppress
+from gateway import kanban_alerts_home, kanban_lifecycle_inbox, kanban_notifier_settle, kanban_notify_failures, kanban_notify_suppress
 from gateway.config import Platform
 from gateway.kanban_watchers_notifier import _Collector
 from gateway.run import GatewayRunner
@@ -351,3 +351,134 @@ def test_with_the_board_away_a_facts_call_that_times_out_costs_no_claim(one_boar
     _run_ticks(monkeypatch, chat, 2)
     assert not timed_out, "the call that times out was never made"
     assert [chat.count(tid) for tid in cards] == [1, 1]
+
+
+def _crash(tid):
+    with kbc.connect() as conn:
+        kb._append_event(conn, tid, "crashed", {"error": "worker unavailable"})
+
+
+def test_a_crash_that_is_posted_already_does_not_silence_a_new_cards(one_board, monkeypatch):
+    """A's crash line is out and the line after it fails, so A's batch comes again. The lane's quiet window has ended
+    by then, and B, collected after A, has crashed for the same cause."""
+    a, b = _card(("crashed", {"error": "worker unavailable"}), ("status", {"status": "later"})), _card()
+    outage = ["later"]
+    chat = Chat(fail=lambda text: bool(outage) and outage[0] in text and bool(outage.pop()))
+    runner = _gateway(chat)
+    _run_ticks(monkeypatch, chat, 1, runner)
+    assert not outage and chat.count("worker unavailable") == 1
+    _crash(b)
+    late = time.time() + kanban_notify_failures.LANE_WINDOW_SECONDS + 1
+    monkeypatch.setattr(kanban_notify_failures, "time", SimpleNamespace(time=lambda: late))
+    _run_ticks(monkeypatch, chat, 1, runner)
+    notices = [line for line in chat.lines if "worker unavailable" in line]
+    assert [(a in line, b in line) for line in notices] == [(True, False), (False, True)]
+    assert chat.count("later") == 1
+
+
+def test_a_crash_whose_line_was_given_up_does_not_silence_a_new_cards(one_board, monkeypatch):
+    """A's own crash line can never be made. The lane notice that B carries names A too: nothing else does."""
+    a = _card(("crashed", {"error": "worker unavailable"}), ("status", {"status": "later"}))
+    b = _card()
+    real = kanban_notify_failures.format_failure_notice
+
+    def not_for_a(*args, **kwargs):
+        if kwargs["task_id"] == a:
+            raise RuntimeError("no line")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(kanban_notify_failures, "format_failure_notice", not_for_a)
+    chat = Chat()
+    runner = _gateway(chat)
+    _run_ticks(monkeypatch, chat, 12, runner)
+    assert not chat.lines
+    _crash(b)
+    _run_ticks(monkeypatch, chat, 1, runner)
+    [notice] = [line for line in chat.lines if "worker unavailable" in line]
+    assert a in notice and b in notice and chat.count("later") == 1
+
+
+@pytest.mark.parametrize("breaks", ["the send fails", "the delivery raises"])
+def test_a_gateway_that_stops_midway_ends_the_deliveries_that_wait(one_board, monkeypatch, breaks):
+    """``_running`` goes False as the first of three deliveries breaks. All three are claimed: the other two go out and
+    are settled, the first is put back for the next gateway."""
+    cards = [_card(("status", {"status": "ready"})) for _ in range(3)]
+    stopped, real = [], kanban_lifecycle_inbox.foreign_card
+
+    def stop_once():
+        if not stopped:
+            stopped.append(1)
+            runner._running = False
+            return True
+        return False
+
+    def foreign_card(kind, home_res, sub):
+        if breaks == "the delivery raises" and stop_once():
+            raise RuntimeError("no route")
+        return real(kind, home_res, sub)
+
+    monkeypatch.setattr(kanban_lifecycle_inbox, "foreign_card", foreign_card)
+    chat = Chat(fail=lambda text: breaks == "the send fails" and stop_once())
+    runner = _gateway(chat)
+    _run_ticks(monkeypatch, chat, 5, runner)
+    assert stopped and [chat.count(tid) for tid in cards] == [0, 1, 1]
+    rows = _subs()
+    assert [rows[tid]["open_claim"] for tid in cards] == [None] * 3
+    assert [rows[tid]["last_event_id"] >= _event_id(tid, "status") for tid in cards] == [False, True, True]
+    _run_ticks(monkeypatch, chat, 2)
+    assert [chat.count(tid) for tid in cards] == [1, 1, 1]
+
+
+def _subs():
+    with kbc.connect() as conn:
+        return {sub["task_id"]: sub for sub in kbn.list_notify_subs(conn)}
+
+
+def test_the_put_backs_of_one_tick_share_one_write(one_board, monkeypatch):
+    cards = [_card(("status", {"status": "ready"})) for _ in range(5)]
+    writes, real, down = [], kb.write_txn, [1] * 5
+
+    def write_txn(*args, **kwargs):
+        writes.append(len(down))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(kb, "write_txn", write_txn)
+    chat = Chat(fail=lambda _text: bool(down) and bool(down.pop()))
+    runner = _gateway(chat)
+    _run_ticks(monkeypatch, chat, 1, runner)
+    assert not down and len([left for left in writes if left < 5]) == 1
+    _run_ticks(monkeypatch, chat, 1, runner)
+    assert [chat.count(tid) for tid in cards] == [1] * 5
+
+
+def test_a_claim_the_board_will_not_take_back_stops_no_other(one_board, monkeypatch, caplog):
+    cards = [_card(("status", {"status": "ready"})) for _ in range(3)]
+    with kbc.connect() as conn:
+        conn.execute("CREATE TRIGGER refuses BEFORE UPDATE OF last_event_id ON kanban_notify_subs "
+                     f"WHEN NEW.task_id = '{cards[1]}' AND NEW.last_event_id < OLD.last_event_id "
+                     "BEGIN SELECT RAISE(ABORT, 'this row is not put back'); END")
+    down = [1] * 3
+    chat = Chat(fail=lambda _text: bool(down) and bool(down.pop()))
+    runner = _gateway(chat)
+    with caplog.at_level(logging.ERROR, logger="gateway.run"):
+        _run_ticks(monkeypatch, chat, 1, runner)
+    rows = _subs()
+    assert [bool(rows[tid]["open_claim"]) for tid in cards] == [False, True, False]
+    assert [cards[1] in r.getMessage() for r in caplog.records if "not put back" in r.getMessage()] == [True]
+    _run_ticks(monkeypatch, chat, 1, runner)
+    assert [chat.count(tid) for tid in cards] == [1, 1, 1]
+
+
+def test_a_put_back_does_not_wait_for_a_long_tick(one_board, monkeypatch):
+    """A gateway killed during slow sends would leave every claim that waits as one its next has to try again."""
+    monkeypatch.setattr(kanban_notifier_settle, "PUT_BACK_WAIT_S", 0)
+    first, second = (_card(("status", {"status": "ready"})) for _ in range(2))
+    seen = []
+
+    def fail(text):
+        if second in text:
+            seen.append(_subs()[first]["open_claim"])
+        return first in text
+
+    _run_ticks(monkeypatch, Chat(fail=fail), 1)
+    assert seen == [None]

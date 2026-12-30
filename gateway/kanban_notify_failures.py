@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 LANE_WINDOW_SECONDS = 300
 FAILURE_KINDS = frozenset({"crashed", "gave_up"})
@@ -82,6 +82,10 @@ class LaneFailureDedupe:
         # lane notice: it speaks for its own card only (t_16b4b185, a fault on a
         # card the chat does not own goes to that card's agent-inbox item).
         self.solo = None
+        # ``passed_over(delivery)``: the events whose line that delivery skips, as (posted by an
+        # earlier try, given up). Neither can carry a lane's notice. A posted one has named its
+        # card already; the card of a given-up one is named by the event that carries.
+        self.passed_over: Callable[[dict], tuple[set, set]] = lambda _d: (set(), set())
 
     def plan(self, deliveries: Iterable[dict], now: Optional[float] = None) -> None:
         """Collapse retry pairs and attach ``failure_directives`` to each delivery.
@@ -95,15 +99,18 @@ class LaneFailureDedupe:
         self._sent = {
             k: t for k, t in self._sent.items() if now - t < self.window_seconds
         }
-        groups: dict[tuple, list[tuple[dict, Any]]] = {}
+        groups: dict[tuple, list[tuple[dict, Any, bool]]] = {}
         for d in deliveries:
             d["events"] = collapse_retry_pairs(list(d["events"]))
             d["failure_directives"] = {}
+            posted, given_up = self.passed_over(d)
             for ev in d["events"]:
                 if ev.kind not in FAILURE_KINDS:
                     continue
                 if (ev.payload or {}).get("stopped_early"):
                     continue  # reproduced no-op: its own needs-input notice
+                if ev.id in posted:
+                    continue
                 classification = failure_classification(ev.payload)
                 key = _lane_key(d, ev.kind, classification) if classification else None
                 if key is not None and solo is not None and solo(ev.kind, d.get("home_res"), d["sub"]):
@@ -115,24 +122,19 @@ class LaneFailureDedupe:
                         "lane_key": None,
                     }
                     continue
-                groups.setdefault(key, []).append((d, ev))
+                groups.setdefault(key, []).append((d, ev, ev.id not in given_up))
         for key, members in groups.items():
-            if key in self._sent:
-                for d, ev in members:
-                    d["failure_directives"][ev.id] = None
+            for d, ev, _speaks in members:
+                d["failure_directives"][ev.id] = None
+            carrier = next(((d, ev) for d, ev, speaks in members if speaks), None)
+            if key in self._sent or carrier is None:
                 continue
-            cards: list[str] = []
-            for d, _ev in members:
-                if d["sub"]["task_id"] not in cards:
-                    cards.append(d["sub"]["task_id"])
-            carrier_d, carrier_ev = members[0]
+            carrier_d, carrier_ev = carrier
             carrier_d["failure_directives"][carrier_ev.id] = {
-                "cards": cards,
+                "cards": list(dict.fromkeys(d["sub"]["task_id"] for d, _ev, _speaks in members)),
                 "classification": key[-1],
                 "lane_key": key,
             }
-            for d, ev in members[1:]:
-                d["failure_directives"][ev.id] = None
 
     def mark_sent(self, key: Optional[tuple], now: Optional[float] = None) -> None:
         """Open the quiet window once a lane notice was actually delivered."""

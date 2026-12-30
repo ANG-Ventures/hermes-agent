@@ -601,3 +601,25 @@ def test_a_block_stays_the_own_wake_of_a_subscriber_that_is_no_chat(monkeypatch,
          "events": [SimpleNamespace(id=1, kind="blocked"), SimpleNamespace(id=2, kind="crashed")]}
     asyncio.run(settle.withhold_claimed(d))
     assert set(d["suppressed"]) == withheld
+
+
+@pytest.mark.parametrize("claimant, at", [("other-host|99:1.0", None), ("here|1234:5.0", 1)])
+def test_a_last_try_in_other_hands_is_not_taken_over_for_news(one_board, monkeypatch, claimant, at):
+    """The count stays at the cap, so each takeover would be one more last try. The claimant is on another computer,
+    or hangs here for an hour; once it is gone the batch is given up, once, and the news go out."""
+    pages, alive = [], ["1234:5.0"]
+    monkeypatch.setattr("gateway.shutdown_forensics.start_page", lambda *a: pages.append(a) or True)
+    monkeypatch.setattr(kwn, "_claim_host", lambda: "here")
+    monkeypatch.setattr(gateway_status, "is_boot_id_alive", lambda boot_id: boot_id in alive)
+    tid = _card(("status", {"status": "old"}))
+    held = _claim(tid, claimant, at=at, tries=kwn.MAX_CLAIMS)
+    chat = Chat()
+    for n in range(3):
+        _news(tid, f"news-{n}")
+        _run_ticks(monkeypatch, chat, 3)
+    assert not chat.lines and _row(tid)[1] == held
+    alive.clear()
+    monkeypatch.setattr(kwn, "FOREIGN_CLAIM_S", -1)
+    _run_ticks(monkeypatch, chat, 4)
+    assert [chat.count(s) for s in ("old", "news-0", "news-1", "news-2")] == [0, 1, 1, 1]
+    assert len(pages) == len(_comments(tid)) == 1 and _row(tid)[1] is None

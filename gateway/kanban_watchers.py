@@ -2294,9 +2294,9 @@ class GatewayKanbanWatchersMixin:
                 # t_16b4b185: a fault on a card the chat does not own is never folded.
                 from gateway import kanban_lifecycle_inbox as _li
 
-                lane_dedupe.solo = _li.foreign_card
+                lane_dedupe.solo, lane_dedupe.passed_over = _li.foreign_card, lambda d: _settle.passed_over(self, d)
                 lane_dedupe.plan(deliveries)
-                for d in _settle.each_delivery(deliveries):
+                async for d in _settle.each_delivery(self, deliveries):
                     sub = d["sub"]
                     task = d["task"]
                     board_slug = d.get("board")
