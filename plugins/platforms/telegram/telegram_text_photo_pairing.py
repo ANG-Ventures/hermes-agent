@@ -59,9 +59,9 @@ def claim_pending_text(adapter: Any, msg: Any, event: MessageEvent) -> None:
     sender = getattr(getattr(msg, "from_user", None), "id", None)
     if not _carries_media(msg) or sender is None:
         return
-    key = adapter._text_batch_key(copy.copy(event))  # topic recovery rewrites in place
+    key = adapter._ingress_key(copy.copy(event), adapter._text_batch_key)  # topic recovery rewrites in place
     pending = adapter._pending_text_batches.get(key)
-    if (pending is None or str(pending.sender_id()) != str(sender)  # observed groups keep the sender off the source
+    if (key is None or pending is None or str(pending.sender_id()) != str(sender)  # observed groups keep the sender off the source
             or pending.message_type != MessageType.TEXT or pending.media_urls
             or getattr(pending, "_photo_claim", None) is not None):
         return

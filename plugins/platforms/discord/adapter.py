@@ -430,6 +430,7 @@ from gateway.platforms.helpers import (
 from gateway.platforms.helpers import cancel_task, inline_document_text, skipped_attachment_notice
 from utils import atomic_json_write, env_float
 from gateway.platforms.base import (
+    ConversationStoreUnavailable,
     BasePlatformAdapter, ExecApprovalPrompt, SendResult, unauthorized_action_notice,
     cache_image_from_url, cache_image_from_bytes_async, cache_audio_from_url, cache_audio_from_bytes_async,
     cache_document_from_bytes_async, SUPPORTED_DOCUMENT_TYPES, _TEXT_INJECT_EXTENSIONS,
@@ -6016,6 +6017,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         )
         try:
             session_key = store._generate_session_key(source)
+        except ConversationStoreUnavailable:
+            raise  # no evidence that the chat has no session: the sweep leaves the channel for the next one
         except Exception:
             logger.debug("[%s] backfill: session-key gen failed", self.name, exc_info=True)
             return None
