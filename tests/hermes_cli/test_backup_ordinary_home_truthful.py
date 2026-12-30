@@ -34,7 +34,6 @@ from persistence.sqlite.admin import _backup
 from hermes_cli import backup, backup_integrity, profiles
 from hermes_cli.backup import (
     _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup, run_import)
-from hermes_cli.backup_atomic import manual_backup_destination
 from hermes_constants import get_default_hermes_root
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home
@@ -541,8 +540,8 @@ def test_an_incomplete_archive_never_replaces_the_one_of_another_output(root, tm
 
 def test_a_name_that_is_taken_is_passed_over(tmp_path):
     out, partial = tmp_path / "latest.zip", tmp_path / "partial"
-    assert manual_backup_destination(partial, out, ["fault"]) == out  # free: nothing to lose
-    names = {manual_backup_destination(partial, out, ["fault"]) for _ in range(20)}  # some within one second
+    assert backup.manual_backup_destination(partial, out, ["fault"]) == out  # free: nothing to lose
+    names = {backup.manual_backup_destination(partial, out, ["fault"]) for _ in range(20)}  # some within one second
     assert len(names) == 20 and names == set(_kept(out))
 
 
