@@ -1744,18 +1744,29 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run) -> Tuple[boo
     return True, (proc.stdout or "").strip()
 
 
+def loop_refused(conn, task_id: str, host_name: str) -> bool:
+    """Whether the port host refused this card's worker loop for the commit a stub would run there now, and the card
+    was declared a worktree: handed back, it is ported again, to a host that has not refused it (Prism dd82f445e06c).
+    A card declared scratch keeps its bind: its hand-over is to the Studio only (:func:`materialize_handover`)."""
+    from hermes_cli.kanban_loop_host import refused_by
+    return host_name.lower() in {h.lower() for h in refused_by(conn, task_id)} \
+        and declared_workspace(conn, task_id)[0] == "worktree"
+
+
 def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts, *, dry_run: bool = False,
-                      runner: Callable = subprocess.run) -> Optional[str]:
-    """Hand a ported card back from ``host_name``, which cannot serve ``missing``. None = handed over (re-pointed,
-    ``worktree_handed_over`` written; simulated under ``dry_run``), else the wait reason that keeps it held."""
+                      runner: Callable = subprocess.run, refused: bool = False) -> Optional[str]:
+    """Hand a ported card back from ``host_name``, which cannot serve ``missing`` or (``refused``) refused its worker
+    loop. None = handed over (re-pointed, ``worktree_handed_over`` written; simulated under ``dry_run``), else the
+    wait reason that keeps it held."""
     from hermes_cli import kanban_db as _kb
     tid, old = row["id"], row["workspace_path"]
     port_id, port = _newest_event(conn, tid, PORTED_EVENT)
     # no str.format: a brace in the path, host or a capability must not raise inside the tick (Prism 1ca2affda3f7)
     def held(why: str) -> str:
-        return (f"{STRANDED_PREFIX}:{host_name} ({old}: {why}; the card needs {', '.join(missing)}, which "
-                f"{host_name} cannot serve. Push or drop that clone's work and the next tick hands the card over to a "
-                f"fresh clone)")
+        cause = f"{host_name} refused the card's worker loop" if refused and not missing else \
+            f"the card needs {', '.join(missing)}, which {host_name} cannot serve"
+        return (f"{STRANDED_PREFIX}:{host_name} ({old}: {why}; {cause}. Push or drop that clone's work and the next "
+                f"tick hands the card over to a fresh clone)")
     memo = _probe_memo.get((tid, port_id))
     if memo is not None and time.monotonic() - memo[0] < PROBE_RETRY_S:
         return memo[1]
@@ -1777,6 +1788,8 @@ def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts,
     payload = {"from_host": host_name, "workspace": old, "path": new, "kind": kind, "repo": port.get("repo"),
                "mirror": port.get("mirror"), "branch": port.get("branch") or f"wt/{tid}", "head": got or None,
                "missing": missing}
+    if refused:
+        payload["refused"] = True
     if not got:
         payload["head_note"] = "no clone at the port path: the branch on origin is used"
     with _kb.write_txn(conn):

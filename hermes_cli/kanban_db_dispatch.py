@@ -5704,12 +5704,14 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         from hermes_cli import kanban_worktree_port as _kwt
         _ported = _kwt.ported_host(conn, row["id"], row["workspace_path"])
         _missing = _kwt.hard_missing(row, caps, _ported) if _ported else []
-        if _missing:
+        _refused = bool(_ported) and not _missing and _kwt.loop_refused(conn, row["id"], _ported)
+        if _missing or _refused:
             # t_f914c529: the card now needs what the port host cannot serve (t_cf13ff3b: re-routed with
-            # requires: studio-state after a ci-box run). Hand it over once the clone there is proven clean and
+            # requires: studio-state after a ci-box run), or that host refused its worker loop (Prism dd82f445e06c).
+            # Hand it over once the clone there is proven clean and
             # pushed; else it waits named on that host and clone. Any other ported card keeps its bind.
             _held = _kwt.release_port_bind(conn, row, _ported, _missing, getattr(plan.config, "pool_hosts", ()) or (),
-                                           dry_run=getattr(plan, "continuation_dry_run", False))
+                                           dry_run=getattr(plan, "continuation_dry_run", False), refused=_refused)
             if _held is not None:
                 if rules_out is not None:
                     rules_out[row["id"]] = _kwt.STRANDED_PREFIX
