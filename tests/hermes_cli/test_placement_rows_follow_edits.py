@@ -281,6 +281,42 @@ def test_an_edit_can_bring_the_generated_reason_back(studio_card, between):
     assert need(conn, tid).hard == ("studio-state",)
 
 
+@pytest.mark.parametrize("source", ["operator", "flag"])
+def test_a_generated_reason_never_replaces_a_persons_soft_word(board, monkeypatch, source):
+    """Prism 46327d2057dd."""
+    conn, _ = board
+    monkeypatch.setattr("hermes_cli.kanban_studio_capability.create_reasons", lambda _: {"studio-state"})
+    tid = card(conn, "work")
+    attrs.set_attr(conn, tid, "requires", "studio-state", source=source, strength="soft", reason="prefer")
+    for body in (STUDIO_WORK, "plain work"):
+        kb.edit_task(conn, tid, body=body)
+        row, = attrs.read_attrs(conn, tid, "requires")
+        assert (row.source, row.strength, row.reason) == (source, "soft", "prefer")
+
+
+BROWSER = "requires: browser-session\n"
+
+
+@pytest.mark.parametrize("old,row,new,refused", [
+    (BROWSER, ("ci-a", "reroute"), "host: studio\n" + BROWSER, True),
+    (BROWSER, ("ci-a", "operator"), "host: studio\n" + BROWSER, False),
+    ("host: ci-a\n" + BROWSER, ("ci-a", "reroute"), BROWSER, False),
+    ("host: studio\n" + BROWSER, None, "host: studio\n" + BROWSER + "more prose", False),
+])
+def test_the_edit_check_reads_the_pin_the_edit_saves(board, monkeypatch, old, row, new, refused):
+    """Prism e511820856fa. Last case: the pin's row was removed by hand, and the edit does not bring it back."""
+    from hermes_cli import kanban_studio_browser_pin as guard
+    conn, _ = board
+    monkeypatch.setattr(guard, "enabled", lambda: True)
+    tid = card(conn, old)
+    attrs.remove_attr(conn, tid, "host")
+    if row:
+        attrs.set_attr(conn, tid, "host", row[0], source=row[1])
+    said = guard.edit_refusal(attrs.read_attrs(conn, tid), new, text(conn, tid))
+    kb.edit_task(conn, tid, body=new)
+    assert (need(conn, tid).host == "studio") == refused == bool(said)
+
+
 # --- 4, 6, 7, 8, 9: the way back to the text -----------------------------------------------------
 
 def test_rollback_keeps_ignored_lines_and_the_header(board, capsys):
@@ -398,6 +434,48 @@ def test_no_difference_after_an_edit(board, capsys, old, row, new):
     assert to_body(capsys, "--apply") == "different=0\n" and text(conn, tid) == stored
 
 
+@pytest.mark.parametrize("readable", [True, False])
+def test_rollback_of_a_reopened_card_whose_text_was_archived(board, capsys, monkeypatch, readable):
+    """Prism 7bbc3d0f50a2: the stub is not the card's text. Rewriting it would cut the link to the original."""
+    from hermes_cli import kanban_archive_read as archive
+    conn, _ = board
+    tid = card(conn, "requires: docker\nthe original")
+    full = text(conn, tid)
+    stub = f"the orig... 900 chars moved to {archive.ARCHIVE_NAME}"
+    conn.execute("UPDATE tasks SET body=? WHERE id=?", (stub, tid))
+
+    def whole_text(conn, task):
+        if readable and task.body == stub:
+            task.body = full
+        return task
+    monkeypatch.setattr(archive, "whole_text", whole_text)
+    out = to_body(capsys, "--apply")
+    assert out.endswith(f"different={int(not readable)}\n")
+    assert conn.execute("SELECT body FROM tasks WHERE id=?", (tid,)).fetchone()[0] == (full if readable else stub)
+
+
+@pytest.mark.parametrize("sep", ["\u2028", "\x0b", "\r"])
+def test_rollback_splits_lines_where_the_parser_does(board, capsys, sep):
+    """Prism 5d12946d1f67, second form: only a line feed ends a line for the parser."""
+    conn, _ = board
+    tid = card(conn, f"Instructions{sep}requires: example-only\nrequires: docker\n")
+    stored = text(conn, tid)
+    attrs.remove_attr(conn, tid, "requires", "docker")
+    assert to_body(capsys, "--apply").endswith("different=0\n")
+    assert text(conn, tid) == stored.replace("requires: docker", "")
+
+
+def test_rollback_writes_a_pin_given_by_alias(board, capsys, monkeypatch):
+    """Prism f144ed0b7d58."""
+    conn, _ = board
+    monkeypatch.setattr(pool, "pin_aliases", lambda *_, **kw: {"build-box": "ci-a"})
+    tid = card(conn, "Work")
+    attrs.set_attr(conn, tid, "host", "build-box", source="operator")
+    out = to_body(capsys, "--apply")
+    assert "not representable" not in out and out.endswith("different=0\n")
+    assert backfill.attrs.board_attrs(text(conn, tid))[-1].value == "ci-a"
+
+
 # --- 10, 12: what shadow costs and says ----------------------------------------------------------
 
 def test_told_difference_takes_no_write_lock(board):
@@ -447,6 +525,27 @@ def test_real_planned_shadow_tick_answers_as_off(board, monkeypatch):
     pair = json.loads(json.loads(conn.execute(
         "SELECT payload FROM task_events WHERE kind='placement_diff' AND task_id=?", (moved,)).fetchone()[0])["pair"])
     assert (pair[0][0][1], pair[1][0][1]) == ("ace-ai", "ace-media")
+
+
+@pytest.mark.parametrize("planned", [True, False])
+@pytest.mark.parametrize("body,row,told", [("host: ci-a", "ci-b", 1), ("host: ci-b", "ci-a", 1), ("host: ci-a", "ci-a", 0)])
+def test_shadow_asks_the_pause_hold_about_the_rows_pin(board, paused, monkeypatch, planned, body, row, told):
+    """Prism db6c98831fa1: the text's pin holds the card and the row's does not, or the other way round."""
+    conn, modes = board
+    modes["placement"] = "shadow"
+    monkeypatch.setattr(pause, "enabled", lambda: True)
+    monkeypatch.setattr(pause, "_fwa_hold", lambda host, cache: ("wait", "pause_hold (ci-a:test)") if host == "ci-a" else None)
+    monkeypatch.setattr(pool.SpilloverPlan, "take", lambda *a, **kw: None)
+    hosts = [rows._host("ci-a"), rows._host("ci-b")]
+    cfg = pool.PoolConfig(hosts=("ci-a", "ci-b"), profiles=("alpha",), pool_hosts=tuple(hosts))
+    tid = card(conn, body)
+    conn.execute("UPDATE tasks SET origin_host='ci-a' WHERE id=?", (tid,))
+    attrs.set_attr(conn, tid, "host", row, source="reroute")
+    for _ in range(2):
+        plan = pool.plan(hosts, {}, probe=lambda h: (1.0, 16), config=cfg) if planned else None
+        waits = tick(conn, plan, dry=False).placement_waits
+        assert waits.get(tid, "").startswith("pause_hold") == (body == "host: ci-a")
+    assert diffs(conn, tid) == told
 
 
 # --- from 2265: root over ssh, and the boot check ------------------------------------------------

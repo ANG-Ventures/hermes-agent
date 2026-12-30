@@ -286,24 +286,40 @@ def _reason_removed_by_hand(conn, task_id, old, before, note):
                              (task_id, note)).fetchone() is not None)
 
 
-def _apply_edit(conn, task_id, old, body, studio):
-    """What an edit changed outranks an older row, except one an operator or a flag set (a soft flag word it
-    declares does turn hard); what it left alone keeps its row, or keeps having none. Returns the declarations of
-    the second kind: their row was removed by hand."""
+def _retired(rows, before, after, body):
+    """The rows an edit takes out: what it changed outranks an older row, except one an operator or a flag set
+    (a soft flag word it declares does turn hard)."""
     from hermes_cli.kanban_studio_pin import studio_note
 
-    before, after = _placement_pairs(old), _placement_pairs(body)
     pins = {value for name, value in after - before if name == "host"}
-    for row in read_attrs(conn, task_id, *PLACEMENT):
+    for row in rows:
         pair = (row.name, row.value)
         generated = row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
         hardened = pair in after - before and row.strength == "soft"
         if row.source == "flag" and hardened or row.source not in ("body", "operator", "flag") and (
                 hardened or pair in before - after or row.name == "host" and pins and row.value not in pins
                 or generated and pair not in after and (("host", "studio") not in after or not studio_note(body))):
-            remove_attr(conn, task_id, *pair)
+            yield row
+
+
+def after_edit(rows, old, body):
+    """The rows an edit will leave, for a check that runs before it. A generated Studio reason is not among them."""
+    before, after = _placement_pairs(old), _placement_pairs(body)
+    gone = set(_retired(rows, before, after, body))
+    kept = [r for r in rows if r.source != "body" and r not in gone]
+    owned, live = {(r.name, r.value) for r in kept}, {(r.name, r.value) for r in rows}
+    return kept + [r for r in board_attrs(body) if (r.name, r.value) not in owned
+                   and ((r.name, r.value) in live or (r.name, r.value) not in before)]
+
+
+def _apply_edit(conn, task_id, old, body, studio):
+    """Retire what the edit outranks; what it left alone keeps its row, or keeps having none. Returns the
+    declarations of the second kind: their row was removed by hand."""
+    before, after = _placement_pairs(old), _placement_pairs(body)
+    for row in _retired(read_attrs(conn, task_id, *PLACEMENT), before, after, body):
+        remove_attr(conn, task_id, row.name, row.value)
     if studio and ("requires", "studio-state") not in after and not any(
-            r.value == "studio-state" and r.source != "body" and r.strength == "hard"
+            r.value == "studio-state" and (r.source in ("operator", "flag") or r.source != "body" and r.strength == "hard")
             for r in read_attrs(conn, task_id, "requires")
     ) and not _reason_removed_by_hand(conn, task_id, old, before, studio):
         set_attr(conn, task_id, "requires", "studio-state", source="reroute", reason=studio)

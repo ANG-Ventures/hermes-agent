@@ -7,6 +7,7 @@ from pathlib import Path
 
 from hermes_cli import kanban_db as kb, kanban_db_attrs as attrs, kanban_host_capabilities as caps
 from hermes_cli import kanban_worker_pool as pool, record_switch
+from hermes_cli.kanban_archive_read import ARCHIVE_NAME
 
 
 def reconcile(conn, *, apply=False, undo=False):
@@ -61,7 +62,7 @@ def _walk(body, words, hosts, aliases):
     """``(line, placement name it declares, place in a code block: "open", "in" or None)``. The parser takes the
     first pin it knows, quoted or not, so a later host line declares nothing: it is the author's text."""
     fence, pinned = None, False
-    for line in body.splitlines(keepends=True):
+    for line in re.findall(r"[^\n]*\n|[^\n]+", body):   # the parser's lines: no other separator ends one
         name = _declared(line, words, hosts, aliases)
         if name == "host":
             name, pinned = None if pinned else name, True
@@ -107,7 +108,7 @@ def _rewrite(body, wanted):
            "requires": wanted.hard + (("none",) if wanted.none_declared else ()), "reach": wanted.reach}
     for where, _, name in sorted(((at.get(n, top), i, n) for i, n in enumerate(attrs.PLACEMENT)
                                   if n in changed and new[n]), reverse=True):
-        if where and not kept[where - 1].endswith(("\n", "\r")):
+        if where and not kept[where - 1].endswith("\n"):
             kept[where - 1] += "\n"
         kept.insert(where, f"{name}: {', '.join(new[name])}\n")
     text = "".join(kept)
@@ -137,9 +138,12 @@ def _differences(conn):
     batch = attrs.batch_requirements(conn, (tid for tid, _ in cards))
     _, hosts, aliases = attrs.pin_registry()
     for tid, body in cards:
-        if (_answer(attrs.from_attrs(attrs.board_attrs(body))) != _answer(batch[tid])
-                or _only_rows_hold(batch[tid], hosts, aliases)):
-            yield tid, body, batch[tid]
+        wanted = batch[tid]
+        if wanted.host:   # by the name the router resolves: a pin given by alias is the same pin
+            wanted = replace(wanted, host=pool.effective_pin(None, hosts, aliases, requirements=wanted)[0] or wanted.host)
+        if (_answer(attrs.from_attrs(attrs.board_attrs(body))) != _answer(wanted)
+                or _only_rows_hold(wanted, hosts, aliases)):
+            yield tid, body, wanted
 
 
 def _keep_unrecorded(ever, body, wanted):
@@ -187,10 +191,15 @@ def _to_body(paths, apply):
                     print(path, tid)
                     if not apply:
                         continue
+                    task = kb.get_task(conn, tid)
+                    whole = task.body if task else body
+                    if whole == body and f" chars moved to {ARCHIVE_NAME}" in (body or ""):
+                        print(tid, "archived text not readable; keep dispatch paused")
+                        continue
                     ever = {tuple(row) for row in conn.execute(
                         "SELECT DISTINCT name, value FROM task_attrs WHERE task_id=? "
                         "AND name IN ('host','requires','reach')", (tid,))}
-                    new = _restored(tid, ever, body, wanted)
+                    new = _restored(tid, ever, whole, wanted)
                     if new is not None:
                         conn.execute("UPDATE tasks SET body=? WHERE id=? AND body IS ? "
                                      "AND status NOT IN ('done','archived')", (new, tid, body))

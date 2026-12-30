@@ -7321,6 +7321,8 @@ def _dispatch_once_locked(
     if _mode == "on":
         ready_rows = _typed
     _pause_held = _kph.held_routes(ready_rows, _pause_cache, conn)
+    # The shadow preview asks the hold about the rows' pin: the text's pin may hold a card they would release.
+    _shadow_held = _kph.held_routes(_typed, dict(_pause_cache), conn) if _mode == "shadow" and not dry_run else {}
     # One route per row (KWLB D-11): with a pool plan, ONE stable sort puts
     # remote pins first, then non-portable cards (first claim on the local
     # budget), then portable ones; the ORDER BY holds inside each class.
@@ -7385,7 +7387,7 @@ def _dispatch_once_locked(
                 tid = candidate["id"]
                 shadow_caps, shadow_ports, shadow_rules = {}, {}, {}
                 answer = _route_row(conn, candidate, preview, _eff_default, _native, _linked, _lineage,
-                                    caps=_caps, caps_out=shadow_caps, binds=_binds, held=_pause_held,
+                                    caps=_caps, caps_out=shadow_caps, binds=_binds, held=_shadow_held,
                                     worktree_out=shadow_ports, board=board, carry_out={}, rules_out=shadow_rules,
                                     pause_cache=dict(_pause_cache),
                                     carry_budget=_kb._kwh.CarryScanBudget(), studio_on=_studio_on)
@@ -7453,20 +7455,18 @@ def _dispatch_once_locked(
             other = _unplanned_routes(conn, _typed, {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed})
             for candidate in _typed:
                 tid = candidate["id"]
-                if tid in _pause_held:
-                    continue
-                if candidate["origin_host"] and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce":
+                if (tid not in _shadow_held and candidate["origin_host"]
+                        and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce"):
                     other[tid] = _kcont_unplanned.origin_route(
                         conn, candidate, _unplanned_pool, config=_root_kanban_cfg(), states={}, dry_run=True,
                         caps=_capability_tick(_unplanned_pool)) or ("local", None)
-                if other.get(tid, ("local", None))[0] == "local":
+                if tid not in _shadow_held and other.get(tid, ("local", None))[0] == "local":
                     why = _studio_deny_unrouted(conn, candidate, _deny_ctx, "ready", default_assignee)
                     if why is not None:
                         other[tid] = ("wait", why)
-                _placement_diff(conn, tid, row_route.get(tid, ("local", None)), other.get(tid, ("local", None)))
-    # Fleet pause hold, layer 1 (t_133d6efd, spec §5.8): after BOTH routing branches, before any spawn. The
-    # pre-route holds win over anything a no-plan branch wrote; the post-route pass applies resume pins and
-    # catches a row whose manifest appeared mid-tick.
+                _placement_diff(conn, tid, _pause_held.get(tid) or row_route.get(tid, ("local", None)),
+                                _shadow_held.get(tid) or other.get(tid, ("local", None)))
+    # Fleet pause hold, layer 1 (t_133d6efd, spec §5.8), after BOTH branches: pre-route holds win, then resume pins.
     row_route.update(_pause_held)
     _kph.gate_rows(conn, ready_rows, result, row_route, dry_run, _pause_cache, lane="ready",
                    planned=spillover is not None, entry=entry,
