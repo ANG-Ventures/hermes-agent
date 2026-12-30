@@ -201,7 +201,7 @@ def _leaves(conn: sqlite3.Connection, task_id: str) -> Iterator[Leave]:
 
 
 def same_path(a: Optional[str], b: Optional[str]) -> bool:
-    return bool(a and b) and os.path.normpath(_key(a or "")) == os.path.normpath(_key(b or ""))
+    return bool(a and b) and (a == b or os.path.normpath(_key(a or "")) == os.path.normpath(_key(b or "")))
 
 
 def last_run_at(conn: sqlite3.Connection, task_id: str, path: str) -> tuple[bool, Optional[int]]:
@@ -432,7 +432,7 @@ def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
         for w in _not_held(conn, seen):
             set_state(conn, w.id, "held")
     if "fresh" in lacks:
-        place(conn, host=STUDIO, **at)
+        place(conn, host=STUDIO, run_id=None, **at)
     return True
 
 
