@@ -1140,7 +1140,7 @@ class _AuxRoute:
     relay answer with its own ``x-pool-route-id``.
     """
 
-    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id")
+    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id", "own")
 
     def __init__(self):
         self.route_id = mint_harness_route_id()
@@ -1152,6 +1152,7 @@ class _AuxRoute:
         # t_0f6922db: the origin the served request was SENT to (request URL), same rule.
         self.origin = None
         self.cpa_trace_id = None   # X-Cpa-Trace-Id of the served response, same rule
+        self.own = None   # self_served.AuxAttempts while the attempt goes to a lane we serve ourselves
 
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
@@ -1173,6 +1174,8 @@ class _AuxRoute:
         if not p or not self.wire:
             return None
         sent, relay_id = self.wire
+        if self.own:   # no relay in front: only the id that attempt carried
+            return self.own.route_id if sent else None
         if p not in self.offered_to:
             # t_0f6922db: a pooled relay we never offered our id to (claude-alr, 4692 aux rows
             # lost) still minted and returned its own: take it, but only from the relay the
@@ -1181,6 +1184,11 @@ class _AuxRoute:
         if relay_id and (p != GEMINI_BRIDGE_LANE or self._trusted_relay(p)):
             return relay_id
         return self.route_id if sent else None
+
+    def receipt(self, route_info):
+        """``route_info`` with what the served response proves: the origin, and the seat of a lane we serve."""
+        seat = self.own.seat if self.own and self.origin == self.own.origin else None
+        return dict(route_info, receipt_origin=self.origin, receipt_seat=seat)
 
     def pool_headers(self, provider):
         """``x-pool-served-by`` and ``x-cpa-trace-id``, each only if the served response carried it.
@@ -1231,13 +1239,27 @@ def aux_route_headers(provider, base_url=None) -> dict:
         route.origin = None
         route.cpa_trace_id = None
         p = provider.strip().lower() if isinstance(provider, str) else ""
-        from agent.fork_ext.self_served import self_served_seat
-        if not (takes_aux_route_id(p) or direct_pinned_face(p, base_url) or self_served_seat(p, base_url)):
+        from agent.fork_ext.self_served import AuxAttempts
+        route.own = None
+        route.own = AuxAttempts.of(p, base_url)   # its ids are minted as each request leaves: stamp_aux_http_request
+        if not (takes_aux_route_id(p) or direct_pinned_face(p, base_url)):
             return {}
         route.offered_to.add(p)
         return {ROUTE_ID_HEADER: route.route_id}
     except Exception:
         return {}
+
+
+def stamp_aux_http_request(request) -> None:
+    """httpx request hook: the attempt id of an aux call to a lane we serve ourselves."""
+    route = _AUX_ROUTE.get()
+    if route is not None and route.own:
+        route.own.stamp(request)
+
+
+async def astamp_aux_http_request(request) -> None:
+    """Async httpx event-hook form of :func:`stamp_aux_http_request`."""
+    stamp_aux_http_request(request)
 
 
 def note_aux_http_response(response) -> None:
@@ -1254,7 +1276,7 @@ def note_aux_http_response(response) -> None:
             return
         request = getattr(response, "request", None)
         req_headers = getattr(request, "headers", None) or {}
-        sent = req_headers.get(ROUTE_ID_HEADER) == route.route_id
+        sent = req_headers.get(ROUTE_ID_HEADER) == (route.own.route_id if route.own else route.route_id)
         relay_id = (getattr(response, "headers", None) or {}).get(_POOL_ROUTE_ID_HEADER)
         if not (isinstance(relay_id, str) and _RELAY_ROUTE_ID_RE.fullmatch(relay_id)):
             relay_id = None
@@ -1269,6 +1291,13 @@ def note_aux_http_response(response) -> None:
 async def anote_aux_http_response(response) -> None:
     """Async httpx event-hook form of :func:`note_aux_http_response`."""
     note_aux_http_response(response)
+
+
+def aux_http_hooks(async_mode) -> dict:
+    """The httpx ``event_hooks`` of an auxiliary client."""
+    if async_mode:
+        return {"request": [astamp_aux_http_request], "response": [anote_aux_http_response]}
+    return {"request": [stamp_aux_http_request], "response": [note_aux_http_response]}
 
 
 # Boomerang v2 P1 (spec D-3 / INV-3): the relay serves a request carrying this header

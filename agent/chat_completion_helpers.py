@@ -105,7 +105,7 @@ from agent.fork_ext.relay_headers import (
     wire_cache_scope,
     wire_session_id,
 )
-from agent.fork_ext.self_served import route_seat, self_served_seat
+from agent.fork_ext.self_served import route_seat
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current, stream_writer_superseded
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
@@ -621,6 +621,7 @@ def _emit_aux_api_call_record(
     route_id: Optional[str] = None,
     pool_headers: Optional[dict[str, str]] = None,
     base_url: Optional[str] = None,
+    seat: Optional[str] = None,
 ) -> None:
     """Ledger one auxiliary-model call under the turn that made it.
 
@@ -628,7 +629,7 @@ def _emit_aux_api_call_record(
     allocator so ``(turn_id, seq)`` never collides. ``attribution='aux:<task>'``
     makes the store tag ``lane_family='aux'``: the row is measurable per aux
     lane but excluded from the turn's main-lane cache statistics. ``sub_key``
-    follows the main-lane rules (t_f2fc31f6): the relay's ``x-pool-served-by``
+    follows the main-lane rules (t_f2fc31f6): ``seat`` (a lane we serve ourselves), else the relay's ``x-pool-served-by``
     on the served response, else the pinned key of a single-account provider,
     else NULL. A Codex / xAI account is never read off the agent here: the aux
     client does not run on the agent's credential. Fail-open.
@@ -636,9 +637,8 @@ def _emit_aux_api_call_record(
     try:
         if not turn_id:
             return
-        sub_key = self_served_seat(provider, base_url) or _route_identity(
-            str(provider or "").strip().lower(), dict(pool_headers or {}), agent,
-            codex_from_agent=False, base_url=base_url)[0]
+        sub_key = seat or _route_identity(str(provider or "").strip().lower(), dict(pool_headers or {}), agent,
+                                          codex_from_agent=False, base_url=base_url)[0]
         seq = _next_api_call_seq(agent, turn_id)
         from plugins.blackbox import record_api_call
 

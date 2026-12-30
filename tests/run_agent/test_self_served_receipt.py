@@ -3,9 +3,11 @@ attempt id the agent mints per upstream attempt (t_8b61acb4).
 
 As in ``test_named_custom_billing``, a turn starts at config.yaml and ends in the real Blackbox store.
 """
+import asyncio
 import json
 import sqlite3
 import threading
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,8 +15,8 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from agent import chat_completion_helpers as cch
-from agent.fork_ext import relay_headers as rh
+from agent import aux_accounting, auxiliary_client as ac, chat_completion_helpers as cch
+from agent.fork_ext import relay_headers as rh, self_served
 from tests.run_agent import test_named_custom_billing as billing
 from tests.run_agent.test_named_custom_billing import MODEL, URL, _agent, _configure, _response
 
@@ -90,14 +92,14 @@ def test_a_switch_away_mid_call_keeps_the_host_that_was_dialled(home):
 
 
 class _Gate(BaseHTTPRequestHandler):
-    """Refuses the first model call with a 503, then answers."""
+    """Refuses the first ``server.refusals`` model calls with a 503, then answers."""
 
     def do_POST(self):  # noqa: N802
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.server.seen.append(self.headers.get(rh.ROUTE_ID_HEADER))
         usage = {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
         base = {"id": "c", "created": 1, "model": MODEL}
-        if len(self.server.seen) == 1:
+        if len(self.server.seen) <= self.server.refusals:
             status, kind, out = 503, "application/json", b'{"error": {"message": "busy"}}'
         elif body.get("stream"):
             chunks = [{**base, "object": "chat.completion.chunk", "choices": [
@@ -112,11 +114,24 @@ class _Gate(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", kind)
         self.send_header("Content-Length", str(len(out)))
+        self.send_header("x-pool-route-id", "0" * 32)   # no relay is in front: only the id we sent counts
         self.end_headers()
         self.wfile.write(out)
 
     def log_message(self, *_a):
         pass
+
+
+@contextmanager
+def _gate(refusals):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Gate)
+    server.seen, server.refusals = [], refusals
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1", server.seen
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -125,11 +140,7 @@ def test_the_gate_receives_the_id_each_attempt_is_recorded_under(home, monkeypat
     from run_agent import AIAgent
 
     monkeypatch.setattr("agent.turn_api_error.jittered_backoff", lambda *_a, **_k: 0.0, raising=False)
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _Gate)
-    server.seen = []
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        url = f"http://127.0.0.1:{server.server_port}/v1"
+    with _gate(refusals=1) as (url, seen):
         _configure(home, {"spark-ds41f": _entry(url)})
         with patch("tools.schemas.get_tool_definitions", return_value=[]):
             agent = AIAgent(model=MODEL, quiet_mode=True, skip_context_files=True, skip_memory=True, session_id="s",
@@ -137,26 +148,44 @@ def test_the_gate_receives_the_id_each_attempt_is_recorded_under(home, monkeypat
                             requested_provider="spark-ds41f", api_mode="chat_completions")
         agent._disable_streaming = not streaming
         assert agent.run_conversation("hello")["final_response"] == "done"
-    finally:
-        server.shutdown()
-        server.server_close()
     rows = _calls(home)
     assert [(r[1], r[5]) for r in rows] == [("local:127.0.0.1", 503), ("local:127.0.0.1", 200)]
-    assert [r[3] for r in rows] == server.seen and len(set(server.seen)) == 2
+    assert [r[3] for r in rows] == seen and len(set(seen)) == 2
 
 
-def test_an_auxiliary_call_on_the_lane_records_both_from_the_wire(monkeypatch):
-    rows = []
-    monkeypatch.setattr("plugins.blackbox.record_api_call", lambda **row: rows.append(row))
-    with rh.aux_route_scope() as route:
-        sent = rh.aux_route_headers("spark-ds41f", URL)
-        rh.note_aux_http_response(httpx.Response(200, request=httpx.Request("POST", URL + "/chat/completions", headers=sent)))
-    cch._emit_aux_api_call_record(
-        SimpleNamespace(session_id="s"), "t1", task="title", provider="spark-ds41f", model=MODEL, usage=None,
-        api_mode="chat_completions", route_id=route.id_for("spark-ds41f"), base_url=route.origin)
-    assert (rows[0]["sub_key"], rows[0]["route_id"]) == ("local:10.0.0.7", sent[rh.ROUTE_ID_HEADER])
-    with rh.aux_route_scope():
-        assert rh.aux_route_headers("spark-ds41f", "https://api.example.com/v1") == {}
+def _aux_call(use_async=False, **route):
+    """One auxiliary call inside a turn, from the public entry point to the Blackbox row."""
+    ask = {"task": "title_generation", "provider": "spark-ds41f", "model": MODEL,
+           "messages": [{"role": "user", "content": "hello"}], **route}
+    token = aux_accounting.set_blackbox_turn(SimpleNamespace(session_id="s"), "t1")
+    try:
+        return asyncio.run(ac.async_call_llm(**ask)) if use_async else ac.call_llm(**ask)
+    finally:
+        aux_accounting.reset_blackbox_turn(token)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_an_auxiliary_retry_sends_a_new_id_and_records_the_one_that_was_served(home, monkeypatch, use_async):
+    monkeypatch.setattr(ac, "_TRANSIENT_RETRY_BACKOFF_BASE", 0.0)
+    with _gate(refusals=1) as (url, seen):
+        _configure(home, {"spark-ds41f": _entry(url)})
+        _aux_call(use_async)
+    assert len(set(seen)) == 2 and all(rh.ROUTE_ID_RE.fullmatch(i or "") for i in seen)
+    (row,) = _calls(home)
+    assert (row[0], row[1], row[3], row[4]) == ("spark-ds41f", "local:127.0.0.1", seen[1], "harness")
+
+
+def test_an_auxiliary_call_at_an_address_the_entry_does_not_name_gets_neither(home):
+    with _gate(refusals=0) as (url, seen):
+        _configure(home, {"spark-ds41f": _entry()})
+        _aux_call(base_url=url)
+    assert seen == [None]
+    (row,) = _calls(home)
+    assert (row[0], row[1], row[3]) == ("spark-ds41f", None, None)
+
+
+def test_an_ipv6_host_is_named_whole():
+    assert self_served.self_served_seat("spark-ds41f", "http://[fd00::7]:8010/v1") == "local:fd00::7"
 
 
 def test_the_glm_gate_keeps_the_call_id_as_its_one_attempt_id():
