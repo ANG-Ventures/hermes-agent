@@ -91,6 +91,16 @@ def test_a_provider_alias_records_the_account_and_keeps_its_label(codex, configu
     assert [(r["provider"], r["sub_key"]) for r in codex.rows] == [(configured, "codex:97ff9716")]
 
 
+def test_the_main_provider_is_the_one_the_call_ran_on_not_the_saved_one(codex):
+    """``main`` resolves inside the call's own runtime; that runtime is gone when the row is written."""
+    from hermes_cli.config import get_hermes_home
+    (get_hermes_home() / "config.yaml").write_text("model:\n  provider: xai-oauth\n  default: grok-4\n")
+    main = {"provider": "main", "model": "gpt-5.5", "main_runtime": {"provider": "openai-codex"}, "messages": MSG}
+    ac.call_llm(task="title_generation", **main)
+    asyncio.run(ac.async_call_llm(task="title_generation", **main))
+    assert [(r["provider"], r["sub_key"]) for r in codex.rows] == [("main", "codex:97ff9716")] * 2
+
+
 def test_a_token_without_an_account_records_null_not_the_agents_account(codex):
     codex.token = "opaque"
     _call()
@@ -108,8 +118,8 @@ def test_a_child_processs_call_replayed_in_the_parent_keeps_its_account_and_no_t
 
 
 def test_only_the_served_attempts_account_counts():
-    def account(route, provider):
-        return route.served_route({"provider": provider})["wire_sub_key"]
+    def account(route):
+        return route.served_route({"provider": "label"})["wire_sub_key"]
 
     def served(token):
         request = httpx.Request("POST", "https://x.test/v1/responses", headers={"Authorization": f"Bearer {token}"})
@@ -119,8 +129,12 @@ def test_only_the_served_attempts_account_counts():
         rh.aux_route_headers("openai-codex")
         served(AGENT)
         served(AUX)                             # a rotated credential answered
-        assert account(route, "openai-codex") == "codex:97ff9716"
-        assert account(route, "xai-oauth") == "aaaaaaaa"
-        assert account(route, "openrouter") is None
+        assert account(route) == "codex:97ff9716"
         rh.aux_route_headers("openai-codex")    # a new attempt that never got an answer
-        assert account(route, "openai-codex") is None
+        assert account(route) is None
+        rh.aux_route_headers("xai-oauth")       # a fallback to the other sign-in lane
+        served(AUX)
+        assert account(route) == "aaaaaaaa"
+        rh.aux_route_headers("openrouter")      # no sign-in lane: a bearer names no account
+        served(AUX)
+        assert account(route) is None

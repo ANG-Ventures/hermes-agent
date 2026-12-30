@@ -1147,7 +1147,7 @@ class _AuxRoute:
     relay answer with its own ``x-pool-route-id``.
     """
 
-    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id", "accounts")
+    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id", "accounts", "lane")
 
     def __init__(self):
         self.route_id = mint_harness_route_id()
@@ -1160,14 +1160,12 @@ class _AuxRoute:
         self.origin = None
         self.cpa_trace_id = None   # X-Cpa-Trace-Id of the served response, same rule
         self.accounts = {}   # t_ca19ebab: _sent_accounts of the served request, same rule; never the token
+        self.lane = ""   # the attempt's provider, resolved while its request is built
 
     def served_route(self, route_info):
         """``route_info`` plus the origin that answered and, on a direct sign-in lane (Codex, xAI: no relay names a
         seat), the account the served request signed in with."""
-        from agent.auxiliary_client import _normalize_aux_provider
-
-        lane = _normalize_aux_provider(route_info.get("provider"))   # the label may be an alias (``codex``)
-        return dict(route_info, receipt_origin=self.origin, wire_sub_key=self.accounts.get(lane))
+        return dict(route_info, receipt_origin=self.origin, wire_sub_key=self.accounts.get(self.lane))
 
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
@@ -1247,6 +1245,10 @@ def aux_route_headers(provider, base_url=None) -> dict:
         route.origin = None
         route.cpa_trace_id = None
         route.accounts = {}
+        from agent.auxiliary_client import _normalize_aux_provider
+
+        # An alias (``codex``) or ``main``, which names a provider only inside the call's own runtime: resolve it here.
+        route.lane = _normalize_aux_provider(provider)
         p = provider.strip().lower() if isinstance(provider, str) else ""
         if not (takes_aux_route_id(p) or direct_pinned_face(p, base_url)):
             return {}
