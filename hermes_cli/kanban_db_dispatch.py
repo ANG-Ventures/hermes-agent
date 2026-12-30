@@ -1602,21 +1602,30 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
         return None
 
     @functools.cache
-    def walk(excluded=frozenset()):
+    def open_page(page):
+        return _gh_json(f"repos/{repo}/pulls?state=open&per_page=100"
+                        f"&sort=updated&direction=desc&page={page}") or []
+
+    def walk(excluded=None):
         if not repo:
             return None
         try:
             for page in range(1, _HANDBACK_PR_MAX_PAGES + 1):
-                pulls = _gh_json(f"repos/{repo}/pulls?state=open&per_page=100"
-                                 f"&sort=updated&direction=desc&page={page}") or []
+                pulls = open_page(page)
                 for pr in pulls:
-                    if pr.get("number") in excluded:
+                    if not op.branch_names_card((pr.get("head") or {}).get("ref"), task_id):
                         continue
-                    if op.branch_names_card((pr.get("head") or {}).get("ref"), task_id):
-                        if answer := proven(repo, pr):
-                            return answer
+                    if excluded is not None and (pr["number"] in excluded or any(
+                        link.role == prs.IMPLEMENTS and link.task_id != task_id
+                        for link in prs.cards_for_pr(repo, pr["number"], conn=conn)
+                    )):
+                        continue
+                    if answer := proven(repo, pr):
+                        return answer
                 if len(pulls) < 100:
                     break
+        except _krec.RecordsUnreadable:
+            raise
         except Exception as exc:
             _kb._log.warning("timed-out handback lookup for %s failed (retrying as before): %s", task_id, exc)
         return None
@@ -1640,8 +1649,7 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
             except Exception as exc:
                 _kb._log.warning("handback probe for %s %s#%s failed: %s", task_id, base, link.number, exc)
         # Discover missing links, never reverse a correction via the branch name.
-        excluded = frozenset(known - active)
-        return walk(excluded) if excluded else walk()
+        return walk(known - active)
 
     return op.read_prs(task_id, "timeout", walk, rows)
 

@@ -122,6 +122,53 @@ def test_walk_does_not_revive_reassigned_pr(board, monkeypatch):
     assert dispatch.timed_out_handback_pr(c, tid, 123)['pr'] == f'{REPO}#33'
 
 
+@pytest.mark.parametrize('mode,expected', [('on', 33), ('shadow', 22), ('off', 22)])
+def test_walk_respects_another_implementer(board, monkeypatch, caplog, mode, expected):
+    c, _, home = board
+    tid = kb.create_task(c, title='timeout', assignee='worker', completion_contract=REPO)
+    boards.switch(home, prs=mode)
+    pulls = [{'number': n, 'head': {'ref': f'wt/{tid}', 'sha': 'pushed'}} for n in (22, 33)]
+    monkeypatch.setattr(dispatch, '_gh_json', lambda _: pulls)
+    monkeypatch.setattr(dispatch, '_pushed_during_run', lambda *_: True)
+    assert dispatch.timed_out_handback_pr(c, tid, 123)['pr'] == f'{REPO}#{expected}'
+    if mode == 'shadow':
+        assert f'record_mismatch name=prs key={tid} field=timeout' in caplog.text
+
+
+def test_walk_propagates_owner_read_failure(board, monkeypatch):
+    c, _, _ = board
+    tid = kb.create_task(c, title='timeout', assignee='worker', completion_contract=REPO)
+    pulls = [{'number': 33, 'head': {'ref': f'wt/{tid}', 'sha': 'pushed'}}]
+    monkeypatch.setattr(dispatch, '_gh_json', lambda _: pulls)
+
+    def unreadable(*args, **kwargs):
+        raise records.RecordsUnreadable('offline')
+
+    monkeypatch.setattr(prs, 'cards_for_pr', unreadable)
+    with pytest.raises(records.RecordsUnreadable):
+        dispatch.timed_out_handback_pr(c, tid, 123)
+
+
+def test_parked_successor_guards_bind_without_ownership(board, monkeypatch):
+    from hermes_cli import kanban_superseded_open as successors
+    from hermes_cli.kanban_pr_acceptance_store import RoutedPrBindError
+
+    c, owner, _ = board
+    tid = kb.create_task(c, title='park', assignee='worker', completion_contract=REPO)
+    prs._link(c, tid, OTHER, role='implements', source='handback')
+    c.commit()
+    targets = [{'closed': str(OTHER), 'successor': str(OWN), 'token': 'SUPERSEDED-BY'}]
+    assert successors.park(c, tid, targets, own_prs=[str(OTHER)])
+    assert prs.implementer_card(REPO, 22).task_id == owner
+    assert kb._routed_own_prs(c, tid) == []
+    monkeypatch.setattr(op, '_default_query', lambda: lambda *_: {'state': 'MERGED'})
+    monkeypatch.setattr('hermes_cli.kanban_pr_acceptance_store.collect_acceptance',
+                        lambda *_args, **_kwargs: pytest.fail('unrelated PR reached receipt collection'))
+    with pytest.raises(RoutedPrBindError):
+        kb.complete_task(c, tid, summary='reviewed', metadata={'published_pr': f'https://github.com/{REPO}/pull/33'})
+    assert kb.get_task(c, tid).completion_contract == REPO
+
+
 def test_timeout_bookkeeping_before_raise(board, monkeypatch):
     from tests.hermes_cli.test_kanban_timeout_handback import _running, _sig
 

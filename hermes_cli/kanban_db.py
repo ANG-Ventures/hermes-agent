@@ -12681,7 +12681,14 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
                 urls = md.get("auto_routed_open_prs")
                 if isinstance(urls, list) and all(isinstance(url, str) for url in urls):
                     routed.update(str(ref).lower() for ref in op.extract_pr_refs(*urls))
-            refs = [ref for ref in refs if str(ref).lower() in routed]
+            # A verified park routes its successor even when another card
+            # implements it. This constrains the bind, not survivor ownership.
+            from hermes_cli import kanban_superseded_open as successors
+            parked = {}
+            closed = successors.superseded_prs(conn, task_id, successors=parked)
+            routed.difference_update(closed)
+            owned = (str(ref) for ref in refs if str(ref).lower() in routed)
+            return list(dict.fromkeys([*owned, *parked]))
         return [str(ref) for ref in refs]
 
     mode = op.record_switch.mode("prs")
