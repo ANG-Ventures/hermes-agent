@@ -804,6 +804,7 @@ _SPECS = [
                        _arg("--ssh", default=""), _arg("--remote-cmd", default=""),
                        _arg("--epoch", type=int, default=0), _arg("--token", default="")], help=argparse.SUPPRESS),
         _cmd("serve", help=argparse.SUPPRESS),
+        _cmd("serve-piped", help=argparse.SUPPRESS),
         _cmd("serve-tool", help=argparse.SUPPRESS),
         _cmd("serve-reader", help=argparse.SUPPRESS),
     ]), help="The computer the board and its dispatcher live on: `status`, and the planned `move`"),

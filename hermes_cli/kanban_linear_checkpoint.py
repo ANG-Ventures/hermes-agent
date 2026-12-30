@@ -569,11 +569,7 @@ def prepare(conn, board, settings, enrollment):
                 conn.executemany(f"INSERT INTO {REMOVALS} VALUES (?, ?, ?)", _proven_removals(conn, old))
             # Requeue mapped retained comments for actual provider readback, not inherited proof.
             for name in retained_before(conn):
-                conn.execute("INSERT OR IGNORE INTO kanban_capture_retained SELECT r.* "
-                             f'FROM "{name}" r '
-                             "JOIN kanban_linear_out_sent s ON s.kind='comment' AND s.key=CAST(r.comment_id AS TEXT) "
-                             "WHERE NOT EXISTS (SELECT 1 FROM kanban_capture_dirty d "
-                             "WHERE d.kind='comment' AND d.key=s.key)")
+                cap.linear_take_over_retained(conn, name)
             conn.execute("INSERT OR IGNORE INTO kanban_capture_dirty(kind,key,generation) "
                          "SELECT 'comment',CAST(comment_id AS TEXT),? FROM kanban_capture_retained", (now.revision,))
             for sql in TRIGGERS.values():
@@ -821,7 +817,7 @@ def visible_rows(bindings, relations, texts, details):
         yield ["active", by_issue[r.parent_issue_id], by_issue[r.child_issue_id], r.kind]
 
 
-def _withheld(links, excluded, cards, sent, known):
+def _withheld(links, excluded, cards, sent, known, *, conn=None):
     """The witness field for the links between an included card and excluded history; {} when there are none.
 
     Only a link that was never sent and gates no included card may be withheld: any other crossing is refused by name.
@@ -835,7 +831,8 @@ def _withheld(links, excluded, cards, sent, known):
         key, kind = f"{parent}>{child}", kb.DEFAULT_LINK_KIND if kind is None else kind
         _require(("link", key) not in sent, f"link {key}: crosses the excluded identity set")
         _require(kind in kb.VALID_LINK_KINDS, f"link {key}: invalid link kind")
-        _require(parent in cards or kind not in kb.GATING_LINK_KINDS,
+        _require(parent in cards or kind not in kb.GATING_LINK_KINDS or
+                 (conn is not None and parent not in kb.gating_parents(conn, child)),
                  f"link {key}: excluded parent gates an included card")
         _require(parent in known and child in known, f"link {key}: withheld link names a missing card")
         kinds[kind] = kinds.get(kind, 0) + 1
@@ -1059,7 +1056,7 @@ def _rows(conn, tr, carried=frozenset(), unproven=None, attributed=frozenset(), 
     carried_removals = {key: (kind, value) for key, kind, value in conn.execute(
         f"SELECT key, kind, digest FROM {REMOVALS}")} if _has_table(conn, REMOVALS) else {}
     # Check before filtering: withheld links may never have entered the sent map.
-    held = _withheld(source.links, excluded, cards, sent, source.records)
+    held = _withheld(source.links, excluded, cards, sent, source.records, conn=conn)
     if withheld is not None:
         withheld.update(held)
     active = {f"{parent}>{child}": (parent, child, kind) for parent, child, kind in source.links
@@ -1204,7 +1201,7 @@ def _receipts(conn, obj, refused, unsent):
     links = cap.linear_crossing_links(conn)
     ends = {end for parent, child, _ in links for end in (parent, child)}
     return out, {"cards": sorted(unread["card"]), "comments": sorted(map(int, unread["comment"])),
-                 "links": sorted(unread["link"])}, _withheld(links, ends - scope_, scope_, sent, ends | scope_)
+                 "links": sorted(unread["link"])}, _withheld(links, ends - scope_, scope_, sent, ends | scope_, conn=conn)
 
 
 def _unsent_by_card(unsent):
