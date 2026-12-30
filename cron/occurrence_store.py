@@ -242,3 +242,86 @@ def stamp_interruption(conn: sqlite3.Connection, jid: str, job: dict, key: str) 
         move(conn, cut.id, expect="due", to="interrupted")
     conn.execute("UPDATE occurrences SET execution_id=coalesce(?, execution_id), updated_at=? WHERE id=?",
                  (marker.get("run_id"), at, cut.id))
+
+
+class ClaimLost(Exception):
+    """The conditional update lost; roll back the job fields with it."""
+
+
+def newest_done(conn: sqlite3.Connection, jid: str) -> Optional[str]:
+    # An extra manual run (including its retries) never consumes a scheduled slot.
+    with _store_errors():
+        return conn.execute("SELECT max(due_at) FROM occurrences WHERE job_id=? AND state='done' "
+                            "AND cause IN ('schedule','catch_up')", (jid,)).fetchone()[0]
+
+
+def _project(job, rows):
+    """Project the waiting slots, preserving the wall-zone spelling of an equal instant.
+    A tick's pending slot precedes the already advanced next slot. Keep the pending
+    owner's stamp so unclaimed_pending_slot can still check liveness.
+    """
+    from cron import extra_fire
+    waiting = [r for r in rows if r.state in ('due', 'held')]
+    pending = job.get('pending_slot') or {}
+    stamp = scheduled_instant(pending.get('scheduled_at'))
+    if stamp and not any(r.due_at == stamp for r in waiting):
+        job.pop('pending_slot', None)
+    elif stamp and len(waiting) > 1:
+        waiting = [r for r in waiting if r.due_at != stamp]
+    if not waiting:
+        return
+    row = next((r for r in waiting if r.cause in ('manual', 'requeue', 'replay')), waiting[0])
+    at = row.not_before or row.due_at
+    if scheduled_instant(job.get('next_run_at')) != at:
+        job['next_run_at'] = at
+    if row.cause in ('manual', 'requeue', 'replay'):
+        job['manual_run_at'] = job['next_run_at']
+        if row.prompt is not None:
+            job['manual_run_prompt'] = row.prompt
+        if other := next((r for r in waiting if r.id != row.id), None):
+            job[extra_fire.RESTORE_KEY] = other.due_at
+    elif row.cause == 'schedule' and (job.get('schedule') or {}).get('kind') == 'cron':
+        from cron.jobs import NEXT_RUN_EXPR_KEY
+        job[NEXT_RUN_EXPR_KEY] = row.schedule_key
+    if row.hold_reason == 'quota':
+        job['quota_hold_until'] = at
+
+
+def _adopt(conn, job, jid):
+    from cron.jobs import _follow_slots, _slots_of
+    slots = _slots_of(job)
+    # A failed shadow release can leave a hold on the right instant.
+    for row in open_for(conn, jid):
+        if row.state == 'held' and row.due_at == slots.next_at and not job.get('quota_hold_until') and not job.get('unreachable_retry'):
+            move(conn, row.id, expect='held', to='due')
+    _follow_slots(conn, jid, slots, {}, job)
+
+
+def reconcile(conn, local, *, enabled):
+    """Per-job authority survives process restarts and partial (runs_on) scans.
+    Publish the direction together with all repairs, never before them.
+    """
+    from cron import runtime_state as rs
+    changed = {}
+    done = {}
+    active = {k for k, in conn.execute("SELECT k FROM mirror_state WHERE k GLOB 'occ:*'")}
+    for job in local:
+        jid = str(job['id'])
+        marker = 'occ:' + jid
+        if marker not in active:
+            if not enabled:
+                continue
+            _adopt(conn, job, jid)
+            conn.execute('INSERT INTO mirror_state(k,v) VALUES (?,1)', (marker,))
+        rows = open_for(conn, jid)
+        copy = dict(job)
+        _project(copy, rows)
+        if copy != job:
+            changed[jid] = rs.split_job(copy)[1]
+        if enabled:
+            done[jid] = newest_done(conn, jid)
+        else:
+            conn.execute('DELETE FROM mirror_state WHERE k=?', (marker,))
+    if changed:
+        rs.upsert_rows(conn, changed)
+    return changed, done
