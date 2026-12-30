@@ -1,17 +1,28 @@
 """D2 card declarations. Only the eleven names below belong to this projection.
 
 In particular, started_by may also have source=body. Never retire it here.
+
+Before a reader decides on rows: code without this module leaves a card it creates with no rows and one it edits with
+stale rows, and no reader can tell. So every gateway and CLI that writes the board must run this module, and
+``python -m hermes_cli.kanban_attr_backfill --check`` must say ``different=0`` on each board, again at the cutover.
+
+A ``repo`` row from a body may be a word that is not ``owner/name`` (``none``, a bare name): :func:`is_repo` is False.
+It means "names something we cannot resolve". It counts when a reader asks whether every repo of the card is in some
+set, so the answer is no. It never matches a repo, and nothing clones it or shows it as one.
 """
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import textwrap
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable, Optional
 
 from hermes_cli import kanban_records as records, record_switch
+
+_log = logging.getLogger(__name__)
 
 NAMES = ("repo", "work_kind", "scope_path", "no_pr", "keep_alive", "publish_ok", "factory_fallback",
          "capability_gap", "requires", "host", "reach")
@@ -85,6 +96,49 @@ def _check(name: str, value: str) -> str:
     return value
 
 
+def is_repo(value: str) -> bool:
+    return bool(_VALIDATORS["repo"](value))
+
+
+_FENCE_OPEN = re.compile(r" {0,3}((?:(?:[-+*]|[0-9]{1,9}[.)]) +)*)(`{3,}|~{3,})")
+
+
+def outside_fences(body: Optional[str]) -> list[str]:
+    """The lines outside fenced code blocks: an example declares nothing. A fence, also one that opens a list item,
+    closes on its own marker, at least as long, with no info string and indented at most 3 columns (CommonMark)."""
+    out: list[str] = []
+    fence, column = "", 0
+    for line in (body or "").splitlines():
+        text = line.expandtabs(4)
+        mark = text.strip()
+        if fence:
+            if mark.startswith(fence) and not mark.strip(fence[0]) and len(text) - len(text.lstrip()) <= column + 3:
+                fence = ""
+        elif m := _FENCE_OPEN.match(text):
+            fence, column = m[2], m.start(2) if m[1] else 0
+        else:
+            out.append(line)
+    return out
+
+
+def declared_no_pr(body: Optional[str]) -> Optional[str]:
+    """The reason of the card's own ``no-pr`` line, or None. A line in a code block, fenced or indented, is an example."""
+    for line in outside_fences(body):
+        if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
+            return (m[1] or "").strip() or "no-pr"
+    return None
+
+
+_DIFFERED: set[tuple[str, str]] = set()
+
+
+def differs(name: str, task_id: str) -> None:
+    """Shadow found another answer in the rows: one line per card and name in a process, not one per call."""
+    if (name, task_id) not in _DIFFERED:
+        _DIFFERED.add((name, task_id))
+        _log.warning("records.attrs shadow: %s differs for %s", name, task_id)
+
+
 def _declarations(text, aliases, pin):
     from hermes_cli import kanban_db as kb, kanban_worker_pool as pool, kanban_host_capabilities as caps
     from hermes_cli import kanban_publish_line as publish, kanban_resources, kanban_studio_gap
@@ -109,8 +163,8 @@ def _declarations(text, aliases, pin):
             yield "factory_fallback", m[1].strip()
     if m := publish._PUBLISH_OK.search(text):
         yield "publish_ok", text[m.end():].partition("\n")[0].strip() or "publish-ok"
-    if m := _NO_PR.search(text):
-        yield "no_pr", (m[1] or "").strip() or "no-pr"
+    if reason := declared_no_pr(text):
+        yield "no_pr", reason
     if m := kanban_studio_gap._GAP_LINE.search(text):
         yield "capability_gap", m[1].strip()
     if reason := kanban_resources.keep_alive_reason(text):
@@ -150,6 +204,8 @@ def pin_registry():
     # No-plan placement still knows registry pins when pool validation fails.
     hosts = cfg.hosts or pool.known_host_ids(fleet)
     aliases = cfg.pin_aliases or pool.pin_aliases(fleet)
+    if not cfg.reach_aliases:   # nor may it drop the reach words: a rewrite would retire their rows
+        cfg = replace(cfg, reach_aliases=(*pool.read_reach(fleet)[1], *hosts))
     return cfg, hosts, aliases
 
 
@@ -271,7 +327,11 @@ def remove_attr(conn: sqlite3.Connection, task_id: str, name: str, value: Option
 
 
 def projection(conn, task_id, body):
-    rows = read_attrs(conn, task_id)
+    return project(read_attrs(conn, task_id), body)
+
+
+def project(rows, body):
+    """``(body rows there are, body rows the text asks for)``."""
     owned = {(r.name, r.value) for r in rows if r.source != "body"}
     actual = [(r.name, r.value, r.strength) for r in rows if r.source == "body"]
     wanted = [(r.name, r.value, r.strength) for r in board_attrs(body) if (r.name, r.value) not in owned]

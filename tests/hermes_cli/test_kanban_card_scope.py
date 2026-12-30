@@ -90,6 +90,8 @@ def test_fenced_examples_do_not_declare_scope():
     "````\n```\nscope: any\n````\n",
     # a fence line with an info string never closes
     "```\n```python\nscope: any\n```\n",
+    # an indented marker is a line of the example
+    "```\n    ```\nscope: any\n```\n",
 ])
 def test_fence_closes_only_on_matching_delimiter(example):
     body = f"## Declared file scope\n- hermes_cli/a.py\n## Examples\n{example}"
@@ -253,3 +255,8 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
                                        "body": HEADING_BODY, "unhomed": True}))
     assert d2["ok"] is True, d2
     assert "scope_warning" not in d2
+
+
+def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it():
+    body = "- ```\n  scope: any\n  ```\n## Declared file scope\n- hermes_cli/a.py\n"
+    assert kb.card_declared_scope(body) == (["hermes_cli/a.py"], "heading")

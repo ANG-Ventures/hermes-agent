@@ -3282,34 +3282,12 @@ _NO_PR_RE = re.compile(r"\bno[- ]pr\b", re.IGNORECASE)
 _WORKER_UPLOADERS = frozenset({"worker", "agent"})
 
 
-def _declared_no_pr(rows, body):
-    # A body row may have been projected from a fenced example. Typed
-    # declarations need no corroboration. Match card_declared_scope fences.
-    if not rows or any(row.source != "body" for row in rows):
-        return bool(rows)
-    fence = None
-    for line in (body or "").splitlines():
-        # List markers can open a fence; only whitespace precedes its close.
-        candidate = line.lstrip() if fence else re.sub(
-            r"^\s*(?:(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*", "", line)
-        marker = kb._FENCE_RE.match(candidate)
-        if fence is None:
-            if marker:
-                fence = marker[1]
-            elif attrs._NO_PR.fullmatch(line):
-                return True
-        elif marker and marker[1].startswith(fence) and not candidate[marker.end():].strip():
-            fence = None
-    return False
-
-
 def _no_pr(conn, task, metadata):
     mode = record_switch.mode("attrs")
     explicit = bool((metadata or {}).get("no_pr"))
     if mode != "off":
         try:
-            rows = attrs.read_attrs(conn, task.id, "no_pr")
-            declared = explicit or _declared_no_pr(rows, task.body)
+            declared = explicit or bool(attrs.read_attrs(conn, task.id, "no_pr"))
         except records.RecordsUnreadable as exc:
             if mode == "on":
                 raise SurvivorUnavailable(f"survivor_unavailable: cannot read no_pr for {task.id}") from exc
@@ -3318,7 +3296,7 @@ def _no_pr(conn, task, metadata):
             if mode == "on":
                 return declared
             if declared != (explicit or bool(_NO_PR_RE.search(task.body or ""))):
-                _log.warning("records.attrs shadow: no_pr differs for %s", task.id)
+                attrs.differs("no_pr", task.id)
     return explicit or bool(_NO_PR_RE.search(task.body or ""))
 
 

@@ -1,4 +1,7 @@
-"""Reconcile open cards only. Dry run by default; --undo removes the D2 body projection only."""
+"""Reconcile open cards only. Dry run by default; --undo removes the D2 body projection only.
+
+--check exits 1 until every open card has the rows its text asks for. It also names a card whose row was taken out with
+``hermes kanban attr rm`` while its text still has the line, and --apply writes that row again: take out the line."""
 import argparse
 import re
 from contextlib import closing
@@ -7,11 +10,29 @@ from pathlib import Path
 
 from hermes_cli import kanban_db as kb, kanban_db_attrs as attrs, kanban_host_capabilities as caps
 from hermes_cli import kanban_worker_pool as pool, record_switch
+from hermes_cli.config_backend import config_exists
 from hermes_cli.kanban_archive_read import ARCHIVE_NAME
 
 
+def _wrong_home(db):
+    """Why this home may not judge the board's rows, or None. Its config and its fleet files decide what they are."""
+    home = kb.kanban_home()
+    owners = [p for p in db.resolve().parents if config_exists(p / "config.yaml")]
+    if owners and home.resolve() not in owners:
+        return f"{db} belongs to {owners[0]}, not to {home}: run this in the board owner's home"
+    if not pool.known_host_ids(home / "fleet"):
+        return (f"{home / 'fleet' / pool.ROLES_FILE} names no host, so host and reach rows would be wrong: "
+                "run this in the board owner's home")
+    return None
+
+
 def reconcile(conn, *, apply=False, undo=False):
-    changed = []
+    """``(open cards, ids that differ, {card: repo words that are no owner/name})``."""
+    changed, words, rows = [], {}, attrs.read_attrs
+    if not (apply or undo or conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_attrs'").fetchone()):
+        print("this board has no task_attrs table yet; --apply adds it")
+        rows = lambda *_: ()  # noqa: E731
     cards = conn.execute("SELECT id, CAST(body AS BLOB) FROM tasks WHERE status NOT IN ('done','archived') ORDER BY id").fetchall()
     for tid, body in cards:
         if undo:
@@ -19,13 +40,15 @@ def reconcile(conn, *, apply=False, undo=False):
                 continue
             wanted = []
         else:
-            actual, wanted = attrs.projection(conn, tid, kb._lossy_text(body))
+            actual, wanted = attrs.project(rows(conn, tid), kb._lossy_text(body))
+            if odd := [value for name, value, _ in wanted if name == "repo" and not attrs.is_repo(value)]:
+                words[tid] = odd
             if actual == wanted:
                 continue
         changed.append(tid)
         if apply or undo:
             attrs.replace_body(conn, tid, wanted)
-    return len(cards), changed
+    return len(cards), changed, words
 
 
 def _declared(line, words, hosts, aliases):
@@ -234,15 +257,19 @@ def main(argv=None):
         parser.error("set records.attrs to off before --undo")
     if args.apply and record_switch.mode("attrs") == "off":
         parser.error("set records.attrs to shadow or 'on' before --apply")
+    if (writing or args.check) and args.db.is_file() and (why := _wrong_home(args.db)):
+        parser.error(why)
     with closing(kb.connect(args.db) if writing else kb.connect_readonly(args.db)) as conn:
         if writing:
             with kb.write_txn(conn):
-                total, ids = reconcile(conn, apply=args.apply, undo=args.undo)
+                total, ids, _ = reconcile(conn, apply=args.apply, undo=args.undo)
         else:
             conn.execute("BEGIN")
-            total, ids = reconcile(conn)
+            total, ids, words = reconcile(conn)
     for tid in ids:
         print(tid)
+    if not writing:
+        print(f"repo words that are not owner/name: {sum(map(len, words.values()))} on {len(words)} cards")
     print(f"open={total} {'changed' if writing else 'different'}={len(ids)}")
     return int(args.check and bool(ids))
 

@@ -42,7 +42,7 @@ def _no_pr(conn, task_id):
         return True
     from hermes_cli import kanban_db as kb
     task = kb.get_task(conn, task_id)
-    if task and attrs._NO_PR.search(task.body or ""):
+    if task and attrs.declared_no_pr(task.body):
         return True
     run = kb.latest_run(conn, task_id)
     meta = run.metadata if run else None
