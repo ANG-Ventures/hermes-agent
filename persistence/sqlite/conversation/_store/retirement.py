@@ -22,6 +22,9 @@ WAL_SCRUB_DUE = 'wal.scrub.due.v1'
 #: Its twin for the full-text indexes, which keep the words of a deleted row until their segments merge.
 #: ``SQLiteSessionMaintenance.scrub_index`` takes it back.
 INDEX_SCRUB_DUE = 'fts.scrub.due.v1'
+#: One row per chat a user deleted, ``<prefix><session id>``: the context engine's own store may still hold it.
+#: ``SQLiteSessionMaintenance.settle_context_forget`` takes it back.
+CONTEXT_FORGET_PREFIX = 'context.forget.due.v1.'
 logger = logging.getLogger("hermes_state")
 #: The holders of the stores opened under ``sqlite-sessions``, which have the home-file pieces: a delete on one gives
 #: up a session's own file first (``files=holder in FILE_STORES``). On any other store no statement is run for them.
@@ -153,20 +156,21 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
     The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon. Without *swept* the
     marker of every other id says ``deleted``: the user's own delete (``deleted_sessions``), and the text it removes
-    is marked as still being in the ``-wal`` (``WAL_SCRUB_DUE``) and the search indexes (``INDEX_SCRUB_DUE``). *files*: the store has session files
-    (``FILE_STORES``), so each id gives up its own first."""
-    from persistence.sqlite.conversation._store.media import retire_spillover
+    is marked as still being in the ``-wal`` (``WAL_SCRUB_DUE``), the search indexes (``INDEX_SCRUB_DUE``) and the
+    context engine's store (``CONTEXT_FORGET_PREFIX``). *files*: the store has session files (``FILE_STORES``), so each
+    id gives up its own first."""
     if files:
         _give_up_files(conn, session_ids)
-    retire_spillover(conn, session_ids)  # before the caller's DELETEs take the pointers away
     retire_terminal_receipts(conn, session_ids, media_root=media_root)
     _drop_answers_admitted_elsewhere(conn, session_ids)
     retire_mutation_receipts(conn, session_ids)
     retire_routes(conn, session_ids, expiring=expiring, swept=swept)
     from persistence.sqlite.conversation._store.local import retire_local_receipts
     retire_local_receipts(conn, session_ids)
-    if not swept and set(session_ids).difference(expiring):
+    if not swept and (deleted := set(session_ids).difference(expiring)):
         mark_wal_scrub_due(conn)
+        for sid in deleted:
+            _mark_due(conn, CONTEXT_FORGET_PREFIX + sid)
         # Not for an empty chat: a pass over the indexes rewrites them whole.
         if conn.execute('SELECT 1 FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) LIMIT 1',
                         (json.dumps(list(session_ids)),)).fetchone():

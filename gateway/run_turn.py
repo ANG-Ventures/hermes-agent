@@ -23,6 +23,7 @@ from agent.turn_failure_copy import FAILED_TURN_DISPLAY_KIND, FAILED_TURN_NOTICE
 from contextlib import nullcontext, suppress
 from contextvars import Context, copy_context
 from agent.async_utils import consume_detached_task_result
+from session_rules.shared_turns import each_shared_row_marked
 from gateway import inbound_record, inbox_log, owner_inbox_note
 from gateway.bot_peer_notices import automatic_notices_allowed
 from gateway.config import Platform
@@ -62,8 +63,7 @@ if TYPE_CHECKING:  # string annotations only; never imported at runtime (cycle)
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
-# result key: the inbound record a leftover /steer carries into the user turn it becomes (t_b8fbfc54).
-_LEFTOVER_STEER_META = "_pending_steer_display_metadata"
+_LEFTOVER_STEER_META = inbound_record.LEFTOVER_STEER_META
 
 
 def _leftover_steer_meta(result: Any, pending: Optional[str]) -> dict[str, Any]:
@@ -131,6 +131,7 @@ def bound_model_input_without_hygiene(history: list[Any], limit: int) -> list[An
     """
     if len(history) <= limit:
         return history
+    history = each_shared_row_marked(history)   # the row that says it for the kept ones may be dropped
     head_end = 0
     while (head_end < len(history) and isinstance(history[head_end], dict)
            and history[head_end].get("role") in _HYGIENE_SETUP_ROLES):
@@ -1726,6 +1727,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                         "commands must not be passed as agent input", cmd_word,
                     )
                     return
+        source = inbound_record.leftover_source(display_metadata, source)
         self._session_state(session_key).conversation.queued_events.append(
             MessageEvent(text=text, message_type=MessageType.TEXT, source=source, internal=internal,
                          wake_kind=STEER if internal else None, metadata=dict(display_metadata or {}),
@@ -1770,6 +1772,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
     def _leftover_steer_event(text: str, meta: Any, source: Any, channel_prompt: Optional[str]) -> MessageEvent:
         """A person's unread steer as the queued event it becomes: its inbound record, the turn's channel
         prompt (R6), and ``_leftover_steer`` (its text runs as-is)."""
+        source = inbound_record.leftover_source(meta, source)
         leftover = MessageEvent(text=text, message_type=MessageType.TEXT, source=source, metadata=dict(meta or {}),
                                 message_id=_leftover_steer_message_id(meta), channel_prompt=channel_prompt,
                                 _said=inbound_record.leftover_said(meta, source) or (), **inbound_record.leftover_writers(meta, source))
@@ -1950,7 +1953,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 else:
                     pending = _pending_text or _build_media_placeholder(pending_event)
                 if pending:
-                    logger.debug("Processing queued message after agent completion: '%s...'", pending[:40])
+                    logger.debug("Processing queued message after agent completion (%d chars)", len(pending))
             if not owns_queue():  # invalidated during STT: the event left with the stopped conversation
                 return None, None
 
@@ -1969,7 +1972,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 inbox_log.log_disposition("requeued-leftover-steer", session_key, None, source=source,
                                           depth=lambda: self._queue_depth(session_key, adapter=adapter),
                                           path="leftover_steer")
-            logger.debug("Delivering leftover /steer as next turn: '%s...'", pending[:40])
+            logger.debug("Delivering leftover /steer as next turn (%d chars)", len(pending))
         elif result and result.get("pending_steer") and adapter and session_key:
             # Fork (2026-09-29): a follow-up already owns the next turn. Queue the leftover steer
             # behind it instead of dropping it.
@@ -1984,9 +1987,10 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             if getattr(pending_event, "_admitted_before_drain", False) is not True:
                 # Fork: never silently drop it (2026-09-23: 4 follow-ups lost). The draining process
                 # may not start a new turn, so spool it for the next boot's startup-restore replay.
+                source = inbound_record.leftover_source(_leftover_steer_meta(result, pending), source)
                 await self._preserve_followup_across_restart(
                     session_key, pending_event, pending, source,
-                    writers=inbound_record.leftover_writers(_leftover_steer_meta(result, pending), source)
+                    writers={**inbound_record.leftover_writers(_meta := _leftover_steer_meta(result, pending), source), **({"metadata": dict(_meta), "message_id": _leftover_steer_message_id(_meta)} if _meta else {})}
                     if result and pending == result.get("pending_steer") else None,
                 )
                 pending_event = None
@@ -2107,7 +2111,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         from gateway import queue_mgmt
         source, session_id, session_key, run_generation = (turn_ctx.source, turn_ctx.session_id, turn_ctx.session_key, turn_ctx.run_generation)
         _interrupt_depth, history, _status_thread_metadata = (turn_ctx._interrupt_depth, turn_ctx.history, turn_ctx._status_thread_metadata)
-        logger.debug("Processing pending message: '%s...'", (pending or "")[:40])
+        logger.debug("Processing pending message (%d chars)", len(pending or ""))
 
         # Clear the interrupt event so the recursive _run_agent isn't re-interrupted (infinite loop).
         _active = getattr(adapter, "_active_sessions", None) if adapter else None
@@ -2128,6 +2132,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 # steered into the capped turn after its last tool batch was lost (t_97a879af).
                 # It keeps the session's pinned channel inputs, as every eventless follow-up does.
                 _meta = _leftover_steer_meta(result, pending)
+                source = inbound_record.leftover_source(_meta, source)
                 _prompt, _pinned_source = self._pinned_channel_inputs(session_key, None, source, internal=True)
                 pending_event = MessageEvent(text=pending, message_type=MessageType.TEXT, source=_pinned_source,
                                              channel_prompt=_prompt, metadata=dict(_meta),
@@ -2213,6 +2218,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
         else:
             # Event-less interrupt/steer follow-ups continue the effective prompt of the turn they follow.
             next_channel_prompt = turn_ctx.channel_prompt
+            next_source = inbound_record.leftover_source(_leftover_steer_meta(result, pending), next_source)
             with self._follow_up_turn_event(next_source, session_key, source, None, pending) as (_hook_adapter, _turn_event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 pass  # no text to prepare: the claim is for the turn's processing hooks
             # A leftover /steer that becomes this turn keeps its platform message id on the row (t_b8fbfc54).
@@ -2596,9 +2602,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             )
 
         result = await run_off_host(  # the conversation's pinned pool host, else the proxy; None: it runs here
-            self, message=message, context_prompt=context_prompt, history=history, source=source,
-            session_id=session_id, session_key=session_key, run_generation=run_generation,
-            event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt)
+            self, message=message, context_prompt=context_prompt, history=history, source=source, session_id=session_id, session_key=session_key,
+            run_generation=run_generation, event_message_id=event_message_id, scheduled_heartbeat=scheduled_heartbeat, channel_prompt=channel_prompt, inbound_message_id=inbound_message_id,
+            persist={"message": persist_user_message, "timestamp": persist_user_timestamp, "display_kind": persist_user_display_kind, "display_metadata": persist_user_display_metadata})
         if result is not None:
             # The remote turn is this admission's executed turn (``TurnRunner.run_sync`` records
             # the local one): without it a finite run would settle as a no-execution refusal.

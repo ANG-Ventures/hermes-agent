@@ -606,6 +606,7 @@ gateway:
       message: "the last message"
     now_empty: "↦ Now at — start of the thread (no messages left)."
   update:
+    admin_managed: "Opdaterings op hierdie rekenaar word deur jou administrateur geïnstalleer"
     platform_not_messaging: "✗ /update is slegs beskikbaar vanaf boodskapplatforms. Voer `hermes update` vanaf die terminale uit."
     not_git_repo: "✗ Nie 'n git-bewaarplek nie — kan nie opdateer nie."
     hermes_cmd_not_found: "✗ Kon nie die `hermes`-opdrag vind nie. Hermes loop, maar die opdateeropdrag kon nie die uitvoerbare lêer op PATH of via die huidige Python-vertolker vind nie. Probeer `hermes update` met die hand in jou terminale uitvoer."
@@ -777,6 +778,7 @@ gateway:
     page_info: " ({start}–{end} van {total})"
   clarify:
     hint_single: "Antwoord met die nommer, die opsieteks, of jou eie antwoord."
+    hint_several: 'Antwoord met die vraagnommer en opsieletter, verskeie op een slag as jy wil (bv. "1a, 2b"), of in jou eie woorde.'
     hint_multi: "Veelvuldige keuses toegelaat — antwoord met die nommers geskei deur kommas of spasies (bv. \"1, 3\"), die opsieteks, of jou eie antwoord."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"

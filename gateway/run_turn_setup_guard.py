@@ -24,6 +24,7 @@ from typing import Any, Literal, Optional
 
 from agent.i18n import t
 from agent.stream_diag import turn_trace_begin, turn_trace_mark
+from gateway.run_runtime import note_turn_timeout
 from gateway.turn_setup_io import run_store_setup
 
 logger = logging.getLogger("gateway.run")
@@ -121,6 +122,7 @@ async def preagent_setup_guard(runner, session_key: str):
             if task is not None:
                 task.uncancel()
             if reason == _TIMEOUT:
+                note_turn_timeout(runner)
                 raise PreagentSetupTimeout from None
             raise PreagentSetupStopped from None
     finally:

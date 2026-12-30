@@ -19,7 +19,7 @@ def has_event_gate(body: str | None, conn=None, task_id=None) -> bool:
     if conn is None or task_id is None:
         return legacy
     return waits.answer('event', task_id, lambda: legacy,
-                        lambda: legacy or any(w.kind == 'event' for w in waits.park(conn, task_id)), hold=False)
+                        lambda: legacy or waits.event_gate(conn, task_id) is not None, hold=False)
 
 
 def install(conn: sqlite3.Connection) -> None:
@@ -101,7 +101,10 @@ def _trigger_definitions() -> dict[str, str]:
     from hermes_cli import record_switch
     definitions = {}
     typed = """AND NOT EXISTS (SELECT 1 FROM task_waits WHERE task_id=NEW.id
-                    AND scope='park' AND kind='event' AND state='open')""" if record_switch.mode('waits') == 'on' else ''
+                    AND scope='park' AND kind='event' AND state='open'{})""" if record_switch.mode('waits') == 'on' else ''
+    # A card enters scheduled on the wait schedule_task opened for this very park (its event binds the wait in the
+    # same transaction). Any other open wait belongs to a park that this write ends.
+    entered = " AND (OLD.status='scheduled' OR (opened_event_id IS NULL AND opened_by='schedule_task'))"
     # Existing legacy rows remain readable/repairable. Only entering scheduled,
     # or clearing an existing wake, is rejected; unrelated edits stay possible.
     for operation in ("INSERT", "UPDATE OF status, next_eligible_at, body"):
@@ -109,7 +112,7 @@ def _trigger_definitions() -> dict[str, str]:
         definitions[f"tasks_scheduled_wake_{name}"] = f"""
             CREATE TRIGGER tasks_scheduled_wake_{name}
             BEFORE {operation} ON tasks
-            WHEN NEW.status = 'scheduled' AND NEW.next_eligible_at IS NULL {typed}
+            WHEN NEW.status = 'scheduled' AND NEW.next_eligible_at IS NULL {typed.format(entered if name == 'update' else '')}
               AND NOT EXISTS (
                 WITH RECURSIVE lines(line, rest) AS (
                     SELECT '', COALESCE(NEW.body, '') || char(10)

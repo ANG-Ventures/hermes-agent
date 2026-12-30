@@ -173,9 +173,15 @@ class Fence:
 
     def install(self) -> None:
         from hermes_cli.plugins import get_plugin_manager
-        hooks = get_plugin_manager()._hooks
+        manager = get_plugin_manager()
+        hooks = manager._hooks
         hooks.setdefault("pre_api_request", []).append(self.before_model_call)
         hooks.setdefault("pre_tool_call", []).append(self.before_tool_call)
+        # A forced reload empties the hook table, these two checks with it, and wires the gate again from the
+        # home's config.yaml, which the agent's shell can write. This process never reloads: a tool that asks
+        # for one (a provider plugin it does not find) gets the plugins the process started with.
+        load = manager.discover_and_load
+        manager.discover_and_load = lambda force=False: load()  # ty: ignore[invalid-assignment]
 
 
 class SessionHost:
@@ -456,7 +462,8 @@ class SessionHost:
             if ran.get("failure_reason") == "content_policy_blocked":
                 self._retain_refused(session_id, ran.get("refused_turn_boundary_row_id"))
             result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error",
-                                                       "failure_reason")}
+                                                       "failure_reason", "compression_exhausted",
+                                                       "context_overflow")}
             result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None))
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):

@@ -1,0 +1,423 @@
+"""The gateway's own record of a turn that ran on a pool computer (card t_0147a99f, fault F-A).
+
+Seen on real hosts: a gateway that was killed, or stopped, while a turn was on a pool computer had no row of that
+message. The pool computer had it and answered it with the next one; once the chat ran in the gateway again
+(`/host clear`), the message was not in what the model was sent. A turn the gateway runs itself has its message in
+the transcript from the start of the turn (the agent writes it); a turn sent to a pool computer had it only when the
+turn's result came back."""
+import asyncio
+
+import pytest
+
+from gateway import fabric_turn, host_pin
+from gateway.config import GatewayConfig
+from gateway.session import SessionStore
+from tests.fabric.test_session_host import ALICE, Rig, Runner, async_wait_until, shown
+from tests.fabric.test_session_placement_paths import persisted
+
+
+def users(history):
+    return [row.get("content") for row in history if row.get("role") == "user"]
+
+
+def chat(tmp_path, monkeypatch, steps):
+    """*steps*(rig, store, key, session_id, turn): a chat pinned to host-b, and ``turn(text, history)``, the turn path
+    a message takes (``fabric_turn.run_off_host``)."""
+    import gateway.run
+    rigs = []
+    monkeypatch.setattr(gateway.run, "_load_gateway_config", lambda: rigs[0].config)
+    monkeypatch.setattr(gateway.run, "_get_channel_override", lambda found, *_a, **_k: found)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+
+    async def run():
+        rig = Rig(tmp_path, monkeypatch)
+        rigs.append(rig)
+        store = SessionStore(tmp_path / "sessions", GatewayConfig())
+        entry = store.get_or_create_session(ALICE)
+        host_pin.set_session_pin(store, entry.session_key, "host-b")
+        runner = Runner(store, rig.hosts)
+        rig.computer("host-b")
+
+        def turn(text, history, message_id="m1"):
+            return asyncio.ensure_future(fabric_turn.run_off_host(
+                runner, history=history, event_message_id=None, scheduled_heartbeat=False, message=text,
+                inbound_message_id=message_id, source=ALICE, session_id=entry.session_id,
+                session_key=entry.session_key, run_generation=1, context_prompt=""))
+        await steps(rig, store, entry.session_key, entry.session_id, turn)
+    asyncio.run(run())
+
+
+async def sent_to(rig, waiting, count=1):
+    there = rig.conns["host-b"]
+    await async_wait_until(lambda: waiting.done() or sum(m["op"] == "turn" for m in there.sent) >= count)
+    assert not waiting.done(), waiting.result()
+    return [m for m in there.sent if m["op"] == "turn"][-1]
+
+
+async def answered(rig, waiting, reply="host-b answers", result=None, count=1):
+    sent = await sent_to(rig, waiting, count)
+    if result is None:
+        await shown(rig.hosts, rig.conns["host-b"], rig.coord.row["epoch"])
+    rig.hosts._turns[sent["turn"]]["reply"] = reply
+    rig.hosts._done({"turn": sent["turn"], "result": result or {}})
+    return await waiting
+
+
+def test_a_message_sent_to_a_pool_computer_is_in_the_gateways_record_before_its_turn_ends(tmp_path, monkeypatch):
+    """F-A. The gateway dies while the turn is on host-b (here: the wait is cancelled, as a stop of the gateway
+    does it; a kill leaves the same state). Its record must hold the message: host-b has it."""
+    async def steps(rig, store, _key, session_id, turn):
+        waiting = turn("the code word is BANANA", [])
+        await sent_to(rig, waiting)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        # written by a thread the stop does not end
+        history = await async_wait_until(lambda: users(store.load_transcript(session_id)) and store.load_transcript(session_id))
+        assert users(history) == ["the code word is BANANA"]
+        assert [row.get("message_id") for row in history if row.get("role") == "user"] == ["m1"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_turn_that_was_answered_is_in_the_gateways_record_once(tmp_path, monkeypatch):
+    """The row written when the turn was sent is the turn's own: its end writes the reply and no second copy."""
+    async def steps(rig, store, key, session_id, turn):
+        result = await answered(rig, turn("hello", []))
+        history = await persisted(store, key, session_id, result)
+        assert [(row["role"], row["content"]) for row in history if row["role"] in ("user", "assistant")] == [
+            ("user", "hello"), ("assistant", "host-b answers")]
+    chat(tmp_path, monkeypatch, steps)
+
+
+@pytest.mark.parametrize("result", [{"failed": True, "error": "RuntimeError: the model call failed"}, {}],
+                         ids=["the turn failed there", "the turn gave no reply"])
+def test_a_turn_that_failed_on_the_pool_computer_is_in_the_gateways_record_once(tmp_path, monkeypatch, result):
+    """The gateway's writer adds the message of a failed turn itself, for a turn it ran: not a second time here."""
+    async def steps(rig, store, key, session_id, turn):
+        failed = await answered(rig, turn("hello", []), reply="", result=result)
+        assert failed["failed"] is True
+        assert users(await persisted(store, key, session_id, failed)) == ["hello"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_the_turn_a_restart_resumes_adds_no_empty_message_to_the_gateways_record(tmp_path, monkeypatch):
+    """F-A as the kill showed it: the gateway resumes the interrupted turn with an empty message (the message is the
+    transcript's last row, where the turn runs). Its record had ``user: ''`` in the place of the message."""
+    async def steps(rig, store, key, session_id, turn):
+        waiting = turn("the code word is BANANA", [])
+        await sent_to(rig, waiting)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        await async_wait_until(lambda: users(store.load_transcript(session_id)))
+        rig.conns["host-b"].sent.clear()
+        resumed = await answered(rig, turn("", store.load_transcript(session_id), message_id=None),
+                                 reply="host-b answers: BANANA")
+        history = await persisted(store, key, session_id, resumed)
+        assert [(row["role"], row["content"]) for row in history if row["role"] in ("user", "assistant")] == [
+            ("user", "the code word is BANANA"), ("assistant", "host-b answers: BANANA")]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_was_not_sent_is_not_in_the_gateways_record(tmp_path, monkeypatch):
+    """A turn refused before it was sent ran nowhere: the row is written only for a turn a computer was sent."""
+    async def steps(rig, store, _key, session_id, turn):
+        del rig.conns["host-b"]         # the session process does not start
+        refused = await turn("hello", [])
+        assert "did not start" in refused["final_response"]
+        assert users(store.load_transcript(session_id)) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+# ---- round three (the independent read): P1-1, P1-2, P2-1
+
+
+def spoken_rows(history):
+    return [(row["role"], row["content"]) for row in history if row["role"] in ("user", "assistant")]
+
+
+@pytest.mark.parametrize("verdict", [{"failed": True, "failure_reason": "content_policy_blocked"},
+                                     {"failed": True, "compression_exhausted": True}],
+                         ids=["the provider refused the message", "the conversation is too long"])
+def test_a_message_the_provider_refused_is_not_sent_to_the_model_again(tmp_path, monkeypatch, verdict):
+    """P1-1. The row written when the turn was sent stayed after a refusal: once the chat ran in the gateway again
+    (`/host clear`) the refused text was sent with every later message, and each was refused. A turn the gateway
+    runs itself leaves no such row (the refused turn is taken out, an overflow writes nothing)."""
+    async def steps(rig, store, key, session_id, turn):
+        first = await answered(rig, turn("hello", []))
+        await persisted(store, key, session_id, first)
+        refused = await answered(rig, turn("REFUSE this", store.load_transcript(session_id), message_id="m2"),
+                                 reply="The provider refused that message.", result=verdict, count=2)
+        history = await persisted(store, key, session_id, refused)
+        assert spoken_rows(history) == [("user", "hello"), ("assistant", "host-b answers")]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_is_too_long_keeps_its_placeholder_in_the_gateways_record(tmp_path, monkeypatch):
+    """Prism dc0eec10a9c2. The full text written at the send is taken back, and the row a turn that runs here
+    leaves in its place (the placeholder, the text kept for display only) was skipped as "written already"."""
+    from agent.message_metadata import OVERSIZED_USER_PROMPT, WITHHELD_PROMPT
+
+    async def steps(rig, store, key, session_id, turn):
+        refused = await answered(rig, turn("FAR TOO LONG", []), reply="That message is too long.",
+                                 result={"failed": True, "failure_reason": "oversized_user_message"})
+        history = await persisted(store, key, session_id, refused)
+        rows = [row for row in history if row["role"] == "user"]
+        assert [row["content"] for row in rows] == [OVERSIZED_USER_PROMPT]              # what the model is sent
+        assert rows[0]["display_metadata"][WITHHELD_PROMPT] == "hello"                  # what the owner is shown
+        assert "FAR TOO LONG" not in str([row["content"] for row in history])
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_refused_message_is_taken_out_of_the_session_it_was_sent_for(tmp_path, monkeypatch):
+    """Prism d29b8c1cf770. "The conversation is too long" resets the chat to a new session before the turn is
+    written, and the take-back looked for the row in the new one: the old conversation kept the refused text."""
+    async def steps(rig, store, key, session_id, turn):
+        await persisted(store, key, session_id, await answered(rig, turn("hello", [])))
+        refused = await answered(rig, turn("REFUSE this", store.load_transcript(session_id), message_id="m2"),
+                                 reply="Too long.", result={"failed": True, "compression_exhausted": True}, count=2)
+        assert store.reset_session(key).session_id != session_id        # the auto-reset comes first
+        history = await persisted(store, key, session_id, refused)
+        assert spoken_rows(history) == [("user", "hello"), ("assistant", "host-b answers")]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_an_error_after_a_placed_turn_was_sent_writes_its_message_once(tmp_path, monkeypatch):
+    """P2-1. The writer of a turn that ended in an error looks for the mark of the turn's input and writes the
+    message when it finds none. The row written at the send had no mark: the message was in the record twice."""
+    from types import SimpleNamespace
+
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import AsyncSessionStore
+    from gateway.session_context import _SESSION_TURN_EVENT
+
+    async def steps(rig, store, key, session_id, turn):
+        event = MessageEvent(text="buy one ticket", source=ALICE, message_id="m1")
+        bound = _SESSION_TURN_EVENT.set(event)      # as the gateway binds the turn's event around its run
+        try:
+            await answered(rig, turn("buy one ticket", []))
+        finally:
+            _SESSION_TURN_EVENT.reset(bound)
+        writer = object.__new__(GatewayRunner)
+        writer.session_store, writer._session_db = store, store._db
+        writer._async_session_store = AsyncSessionStore(store)
+
+        async def nothing(*_a, **_k):
+            return None
+        writer._hmwa_stop_typing_for_turn = nothing
+        prepared = SimpleNamespace(history=[], persist_user_message=None, message_text="buy one ticket",
+                                   persist_user_timestamp=None, persist_user_display_kind=None,
+                                   persistence_owner=None, persistence_session_id=None)
+        await writer._hmwa_agent_error_reply(RuntimeError("between the result and its writing"), event, ALICE,
+                                             store.entry_for(key), key, prepared)
+        assert users(store.load_transcript(session_id)) == ["buy one ticket"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+async def killed_while_it_waits(rig, store, session_id, turn, text="the code word is BANANA"):
+    """A message whose turn waits for host-b's session process when the gateway dies (the wait is cancelled; a
+    kill leaves the same on disk). host-b's process starts after it."""
+    asked, start = asyncio.Event(), rig.hosts._process
+
+    async def slow(*_where):
+        asked.set()
+        await asyncio.Event().wait()    # the process is still starting when the gateway dies
+    rig.hosts._process = slow
+    waiting = turn(text, [])
+    await asyncio.wait_for(asked.wait(), 10)
+    assert users(store.load_transcript(session_id)) == []       # sent nowhere: no transcript has it
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    rig.hosts._process = start
+
+
+@pytest.mark.parametrize("next_message", ["", "and the next one"], ids=["the restart resumes", "the user writes again"])
+def test_a_message_that_waited_for_its_computer_when_the_gateway_died_is_sent_once(tmp_path, monkeypatch, next_message):
+    """P1-2. Nothing held the message until its turn was sent, and the wait for the computer takes up to minutes:
+    a gateway killed in it lost the message, and the turn its restart resumed sent the computer an empty one."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_while_it_waits(rig, store, session_id, turn)
+        resumed = turn(next_message, [], message_id="m2" if next_message else None)
+        sent = await sent_to(rig, resumed)
+        want = ["the code word is BANANA", next_message] if next_message else ["the code word is BANANA"]
+        assert sent["message"] == "\n\n".join(want)
+        history = await persisted(store, key, session_id, await answered(rig, resumed, reply="BANANA it is"))
+        # each message a row of its own (read as stored: a reader for the model joins two user rows in a row)
+        assert spoken_rows(store.load_transcript(session_id, repair_alternation=False)) == [
+            *(("user", text) for text in want), ("assistant", "BANANA it is")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+        again = turn("one more", history, message_id="m3")
+        assert (await sent_to(rig, again, count=2))["message"] == "one more"    # recovered once
+        again.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_was_refused_before_it_was_sent_waits_no_more(tmp_path, monkeypatch):
+    """The chat was told that nothing ran: the message is not kept for a later turn to send."""
+    async def steps(rig, store, _key, session_id, turn):
+        del rig.conns["host-b"]
+        assert "did not start" in (await turn("hello", []))["final_response"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_waited_is_in_the_gateways_record_when_the_chat_runs_here_again(tmp_path, monkeypatch):
+    """`/host clear` after the kill: the next turn runs in the gateway, whose record is the chat's from then on."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_while_it_waits(rig, store, session_id, turn)
+        host_pin.clear(store, key)
+        history = []                                                    # read before the turn, as the gateway reads it
+        assert await turn("and here", history, message_id="m2") is None      # it runs here
+        assert users(store.load_transcript(session_id)) == ["the code word is BANANA"]
+        # Prism f94754b0bed1: the turn that runs here now is handed the message, not the history read before it
+        assert users(history) == ["the code word is BANANA"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_the_user_stopped_while_it_waited_is_not_sent_with_the_next_one(tmp_path, monkeypatch):
+    """Prism 62d5d6af6b1c: `/stop` cancels the turn's task after it made the run no longer current; the message
+    stayed on disk and went out joined to the next message."""
+    async def steps(rig, store, _key, session_id, turn):
+        current = [True]
+        monkeypatch.setattr(Runner, "_run_still_current_fn", lambda *_a: lambda: current[0])
+        asked = asyncio.Event()
+
+        async def slow(*_where):
+            asked.set()
+            await asyncio.Event().wait()
+        start, rig.hosts._process = rig.hosts._process, slow
+        waiting = turn("stop me", [])
+        await asyncio.wait_for(asked.wait(), 10)
+        current[0] = False
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+        current[0], rig.hosts._process = True, start
+        again = turn("the next one", [], message_id="m2")
+        assert (await sent_to(rig, again))["message"] == "the next one"
+        again.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_line_a_kill_cut_short_does_not_take_the_next_message_with_it(tmp_path):
+    """Prism 26fadc4b6943: the next message was appended to the damaged line and both were read as nothing."""
+    first = fabric_turn._entry("s1", "one", "m1", None)
+    fabric_turn.hold(tmp_path, "s1", first)
+    with open(fabric_turn._waiting_file(tmp_path, "s1"), "a", encoding="utf-8") as torn:
+        torn.write('{"owner":')
+    second = fabric_turn._entry("s1", "two", "m2", None)
+    assert [entry["message"] for entry in fabric_turn.hold(tmp_path, "s1", second)] == ["one", "two"]
+    fabric_turn.release(tmp_path, "s1", {first["owner"]})
+    assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, "s1")] == ["two"]
+
+
+@pytest.mark.parametrize("next_message", ["", "and the next one"], ids=["the restart resumes", "the user writes again"])
+def test_a_message_whose_row_is_written_is_not_sent_again_after_a_kill(tmp_path, monkeypatch, next_message):
+    """The second read (half of Prism 9fbd1cc49104): a gateway killed after it wrote the sent message's row and
+    before it took the waiting line away sent the pool computer that message a second time after the restart."""
+    async def steps(rig, store, key, session_id, turn):
+        release, fabric_turn.release = fabric_turn.release, lambda *_a: None    # the kill comes before the line is removed
+        try:
+            history = await persisted(store, key, session_id, await answered(rig, turn("pay the invoice once", [])))
+        finally:
+            fabric_turn.release = release
+        # what that kill leaves: the message's row in the record, and its line still in the waiting file
+        assert users(history) == ["pay the invoice once"]
+        assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, session_id)] == ["pay the invoice once"]
+        resumed = turn(next_message, history, message_id="m2" if next_message else None)
+        assert (await sent_to(rig, resumed, count=2))["message"] == next_message
+        await async_wait_until(lambda: fabric_turn.waiting(tmp_path, session_id) == [])
+        assert users(store.load_transcript(session_id, repair_alternation=False)) == [
+            "pay the invoice once", *([next_message] if next_message else [])]
+        resumed.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_new_says_that_a_message_of_the_conversation_it_ends_was_never_sent(tmp_path):
+    """The second read: the turn a restart resumes did not run and the user typed `/new`; the message stayed in
+    the ended conversation's waiting file and the reply of `/new` said nothing of it."""
+    assert fabric_turn.with_owed_on_leaving("reset", "s1", tmp_path) == "reset"
+    assert not (tmp_path / fabric_turn.WAITING_DIR).exists()                    # a profile with no such file: one look
+    fabric_turn.hold(tmp_path, "s1", fabric_turn._entry("s1", "the code word is BANANA", "m1", None))
+    assert fabric_turn.with_owed_on_leaving("reset", "s2", tmp_path) == "reset"     # another conversation's
+    said = fabric_turn.with_owed_on_leaving("reset", "s1", tmp_path)
+    assert said.startswith("reset\n\n(One message of the conversation that just ended had not reached")
+    assert "Send it again" in said and fabric_turn.waiting(tmp_path, "s1") == []
+    assert fabric_turn.with_owed_on_leaving("reset", "s1", tmp_path) == "reset"     # said once
+
+
+def test_a_coordinator_that_refuses_the_gateways_token_is_said_at_once(tmp_path, monkeypatch):
+    """Seen on the rig (round four): the profile had no FABRIC_COORDINATOR_TOKEN, the coordinator answered 403 to
+    every ask, and the chat waited the whole pin wait (600 s) with nothing said."""
+    import io
+    import urllib.error
+
+    async def steps(rig, _store, _key, session_id, turn):
+        def refuses(path, _body):
+            raise urllib.error.HTTPError(path, 403, "Forbidden", {}, io.BytesIO(b'{"error": "consumer token mismatch"}'))
+        rig.coord.post = refuses
+        said = (await asyncio.wait_for(turn("hello", []), 20))["final_response"]
+        assert "FABRIC_COORDINATOR_TOKEN" in said and "HTTP 403" in said and "Nothing ran" in said
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_waiting_line_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
+    """Prism 5e190caf409b: a write that takes half the line and an fsync that succeeds left half an entry, which
+    no reader takes for one: the message was not recovered and nobody was told."""
+    import os
+    whole = os.write
+    monkeypatch.setattr(fabric_turn.os, "write", lambda fd, data: whole(fd, data[:max(1, len(data) // 2)]))
+    entry = waiting_entry("the code word is BANANA", "o1")
+    assert fabric_turn.hold(tmp_path, "s1", entry) == [entry]
+    monkeypatch.setattr(fabric_turn.os, "write", lambda fd, data: 0)
+    with pytest.raises(OSError):
+        fabric_turn.hold(tmp_path, "s1", waiting_entry("two", "o2"))
+
+
+def waiting_entry(text, owner):
+    return {"owner": owner, "message": text, "row": {"role": "user", "content": text}}
+
+
+def test_an_event_that_is_delivered_again_is_one_message(tmp_path, monkeypatch):
+    """Prism d6977551b198: the gateway died while `m1` waited for its computer, and the platform, which had no
+    answer, delivered `m1` again before the restart's own turn ran. It was sent as two messages."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_while_it_waits(rig, store, session_id, turn)
+        again = turn("the code word is BANANA", [], message_id="m1")
+        assert (await sent_to(rig, again))["message"] == "the code word is BANANA"
+        await persisted(store, key, session_id, await answered(rig, again, reply="BANANA it is"))
+        assert spoken_rows(store.load_transcript(session_id, repair_alternation=False)) == [
+            ("user", "the code word is BANANA"), ("assistant", "BANANA it is")]
+    chat(tmp_path, monkeypatch, steps)
+    # one message by the platform's id of it, in its session; a message with no id is its own
+    assert (fabric_turn._entry("s1", "a", "m1", None)["owner"] == fabric_turn._entry("s1", "a", "m1", None)["owner"]
+            != fabric_turn._entry("s2", "a", "m1", None)["owner"])
+    assert fabric_turn._entry("s1", "a", None, None)["owner"] != fabric_turn._entry("s1", "a", None, None)["owner"]
+
+
+def test_a_message_whose_row_was_not_written_keeps_waiting(tmp_path):
+    """Prism e7283f4d5b49: every waiting message was released when the write of one failed, and the waiting file
+    was the only copy the gateway had of the ones that were not written."""
+    one, two = waiting_entry("one", "o1"), waiting_entry("two", "o2")
+    fabric_turn.hold(tmp_path, "s1", one)
+    fabric_turn.hold(tmp_path, "s1", two)
+
+    class Store:
+        rows: list = []
+
+        def has_input_owner(self, _session_id, _owner):
+            return False
+
+        def append_to_transcript(self, _session_id, row):
+            if row["content"] == "two":
+                raise RuntimeError("the store is gone")
+            self.rows.append(row)
+    with pytest.raises(RuntimeError):
+        fabric_turn._write_held(Store(), tmp_path, "s1", [one, two])
+    assert [row["content"] for row in Store.rows] == ["one"]
+    assert fabric_turn.waiting(tmp_path, "s1") == [two]

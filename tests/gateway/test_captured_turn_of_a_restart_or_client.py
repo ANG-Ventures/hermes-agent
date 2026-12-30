@@ -235,7 +235,8 @@ async def test_client_text_after_an_uncounted_opener_goes_by_the_next_count(tmp_
             assert authority.register(dataclasses.replace(opened, shared_session=False, shared_unproven=False)) == ref
             return
         human = MessageEvent(text="again", message_id="human-2", source=replace_source(
-            opened, message_id="human-2", shared_session=shared, shared_unproven=unproven))
+            opened, message_id="human-2", shared_session=shared, shared_unproven=unproven,
+            members_counted_at=None if unproven else 1.0))
         with native_callback(authority.runner, human, tmp_path):
             await authority.admit_native(human)
     dm = dict(chat_id="7", chat_type="dm", user_id="42", user_name="Dana Example")

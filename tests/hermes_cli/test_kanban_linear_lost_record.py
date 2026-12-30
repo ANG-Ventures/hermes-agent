@@ -476,6 +476,63 @@ def test_a_link_of_the_same_batch_is_not_the_cards_record(b):
     assert list(record["metadata"]["links"]) == [f"{parent}>{b.card}"] and _record(b)["status"] == "blocked"
 
 
+def _linked_alone(b):
+    """A sync that sends only a link leaves an attachment that names no card; a large board's link waits for the card's record."""
+    parent = _id(b.run("create", "bravo card", "--assignee", "lane-a", "--json"))
+    assert b.sync()["exit"] == 0
+    with kb.connect_closing() as conn:
+        kb.link_tasks(conn, parent, b.card, kind="derived-from")
+    steps = _syncs(b)
+    left = [(list(a["metadata"]["links"]), "card" in a["metadata"]) for a in b.fake.issues[b.iid]["attachments"].values()]
+    assert left == ([] if b.name == "large" else [([f"{parent}>{b.card}"], False)]), steps
+    return f"{parent}>{b.card}"
+
+
+@pytest.mark.parametrize("mover", ["board", "person", "both"])
+def test_a_link_of_an_earlier_sync_is_not_the_cards_record(b, mover):
+    """Prism 472822e82a9c."""
+    link = _linked_alone(b)
+    if mover != "board":
+        b.fake.person_edit(b.iid, state="state-done")
+    if mover != "person":
+        _block(b)
+    ours, theirs = "ready" if mover == "person" else "blocked", "Ready" if mover == "board" else "Done"
+    _change(b)
+    steps = _syncs(b)
+    assert b.fake.issues[b.iid]["state"] == f"state-{theirs.lower()}" and b.sent("IssueUpdate") == [], steps
+    assert b.state == lo.CONFLICT and b.held[0].startswith(f"status_request local={ours} linear={theirs}"), steps
+    held = b.held
+    if b.name != "large":   # there the hold is of a record that says the first one was lost, and has a release
+        written = len(b.sent("AttachmentCreate"))
+        assert _release(b)["exit"] == 2 and b.held == held and len(b.sent("AttachmentCreate")) == written
+    b.fake.person_edit(b.iid, state=f"state-{ours}")
+    steps = _syncs(b)
+    assert (b.state, b.held, b.sent("IssueUpdate")) == (lo.CONFIRMED, [], []), steps
+    (record,) = b.fake.issues[b.iid]["attachments"].values()
+    assert list(record["metadata"]["links"]) == [link] and _record(b)["status"] == ours
+
+
+def test_a_move_between_the_check_and_the_send_is_not_written_over_beside_a_link_alone(b):
+    """The flush looked while both sides agreed. What the send itself reads has no record of ours, so it sends no status."""
+    _linked_alone(b)
+    _block(b)
+    b.fake.person_edit(b.iid, state="state-blocked")
+    b.edit("--priority", "10")
+    collect = lt.LinearTransport._collect_revisions
+
+    def moved_first(self, revs):
+        if self._pre is not None and self._pre["issue"].get(b.iid):
+            b.fake.person_edit(b.iid, state="state-done")
+            self._pre["issue"][b.iid]["state"] = {"name": "Done"}
+        return collect(self, revs)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(lt.LinearTransport, "_collect_revisions", moved_first)
+        step = b.sync()
+    assert b.fake.issues[b.iid]["state"] == "state-done" and b.sent("IssueUpdate") == [], step
+    steps = _syncs(b)
+    assert b.held == _asked("blocked", "Done") and b.fake.issues[b.iid]["state"] == "state-done", steps
+
+
 def test_a_persons_priority_is_imported_when_the_boards_did_not_move(b):
     b.fake.person_edit(b.iid, priority=1)
     _change(b)

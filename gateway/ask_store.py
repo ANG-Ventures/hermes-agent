@@ -130,13 +130,15 @@ def void_tap(directory: Path, ref: str) -> None:
 
 
 def typed_text(questions: list[dict]) -> str:
-    """Questions as numbered text, for a chat without buttons."""
+    """Questions as numbered text, for a chat without buttons. The options of a numbered question are lettered, so one
+    reply can answer several ("1a, 2b"); a bare "2" would not say which question it means."""
     lines: list[str] = []
     for q in questions:
         lines += [t("gateway.clarify.question", question=f"{q['prefix']}{q['question']}"),
-                  *(t("gateway.clarify.option_line", index=i, choice=choice)
-                    for i, choice in enumerate(q["choices"], start=1)), ""]
-    return "\n".join([*lines, t("gateway.clarify.hint_single")])
+                  *(t("gateway.clarify.option_line", index="abcd"[i] if q["prefix"] else i + 1, choice=choice)
+                    for i, choice in enumerate(q["choices"])), ""]
+    several = any(q["prefix"] for q in questions)
+    return "\n".join([*lines, t("gateway.clarify.hint_several" if several else "gateway.clarify.hint_single")])
 
 
 def save_typed(directory: Path, questions: list[dict], *, user_id: Any, session_key: str) -> None:

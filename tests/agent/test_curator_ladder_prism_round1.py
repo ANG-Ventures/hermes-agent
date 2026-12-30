@@ -102,7 +102,7 @@ def test_gate_cache_is_keyed_by_fleet_root(env, tmp_path):
     cs = env["cs"]
     gate = ("import argparse, json, os\nap = argparse.ArgumentParser(); ap.add_argument('--home');"
             " ap.add_argument('--json', action='store_true'); ap.add_argument('names', nargs='+')\n"
-            "a = ap.parse_args(); bl = json.load(open(os.path.join(a.home, 'bl.json')))\n"
+            "a = ap.parse_args(); bl = json.load(open(os.path.join(a.home, 'bl.json'), encoding='utf-8-sig'))\n"
             "print(json.dumps({'ok': True, 'skills': {n: {'archivable': not bl.get(n), 'blockers': bl.get(n, [])}"
             " for n in a.names}}))\n")
     roots = []

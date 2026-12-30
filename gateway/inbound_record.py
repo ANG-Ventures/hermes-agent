@@ -14,7 +14,9 @@ Readers (hermes-home ``scripts/shopper-codex/chat_gate.py``, Amazon chat-buy
 approvals) treat a row without the record, or with ``forwarded``/``edited``/``merged`` set, as no proof.
 Internal (self-injected) events never carry one. A message steered into a running turn keeps its record on
 the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row built from several steers is
-``merged``.
+``merged``. So does one that redirects the turn while the model writes (its correction row), and the turn a
+command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) makes of its message: ``text`` is the
+message as sent, command included (t_a93e8c07).
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ import os
 import re
 from typing import Any, NamedTuple
 
-from agent.interrupt_control import steer_senders
+from agent.interrupt_control import current_steer_senders, steer_senders
 from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
 from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
@@ -34,6 +36,8 @@ from gateway.session_identity import counted_alone, replace_source
 logger = logging.getLogger(__name__)
 
 KEY = "inbound_record"
+# result key: the ``steer_display_metadata`` of the turn's leftover steer (t_b8fbfc54).
+LEFTOVER_STEER_META = "_pending_steer_display_metadata"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
 _KINDS = ("voice", "audio", "video_note", "video", "animation", "photo", "document", "sticker", "location",
           "contact", "poll")
@@ -153,18 +157,20 @@ def _share_merged(target: Any, others: tuple) -> None:
     the messages keep their own source."""
     said = [(e.source.shared_session, e.source.shared_unproven) for e in (target, *others)]
     flags = (True, (True, False) not in said) if any(shared for shared, _unproven in said) else said[0]
-    if flags != said[0]:
-        counts = [at for e in (target, *others) if (at := e.source.members_counted_at) is not None]
+    # As new as the newest count that says the same: a newer one of two is news the next message still brings.
+    counts = [at for e in (target, *others) if e.source.shared_session == flags[0]
+              and (at := e.source.members_counted_at) is not None]
+    if (*flags, counted := max(counts, default=None)) != (*said[0], target.source.members_counted_at):
         target.source = replace_source(target.source, shared_session=flags[0], shared_unproven=flags[1],
-                                       members_counted_at=max(counts, default=None))
+                                       members_counted_at=counted)
 
 
 def recounted(live: Any, source: Any) -> None:
     """A person's message whose chat's members could be counted ends the failed count *live* opened with, and one counted
     at two ends an earlier count of more: text a client sends into that session goes by *live*'s source. Only for a
-    message a person sent (``_admit_native``): a wake counts nobody."""
+    message a person sent (``_admit_native``): a wake counts nobody, nor does a relay frame without ``shared_session``."""
     was = getattr(live, "source", None)
-    if was is not None and was.shared_session and (
+    if was is not None and was.shared_session and source.members_counted_at is not None and (
             counted_alone(source) or (was.shared_unproven and not source.shared_unproven)):
         live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False)
 
@@ -212,8 +218,15 @@ def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
 
 
 def steering(event: Any, internal: bool) -> Any:
-    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn: unknown without an event."""
-    return steer_senders(NOTICE if internal else _senders(event))
+    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn, with its record: unknown
+    without an event."""
+    return steer_senders(NOTICE if internal else _senders(event), shared=event is not None and shared_chat(event.source),
+                         record=display_metadata(event).get(KEY))
+
+
+def steered_record() -> Any:
+    """The record ``steering`` (or a redirect handed back as a steer) names for the text now being steered."""
+    return current_steer_senders()[3]
 
 
 def shared_chat(source: Any) -> bool:
@@ -226,6 +239,20 @@ def drained_words(attrs: dict, text: str) -> Any:
     matching words, which two people may share. None for a drain that kept no parts (a stand-in agent)."""
     drained, parts = attrs.get("_steer_last_drain") or (None, None)
     return tuple(w for part in parts for w in part.words or ((part.senders, part.text),)) if parts and drained == text else None
+
+
+def drained_shared(attrs: dict, text: str) -> bool:
+    """Whether a message in *text*, the agent's last steer drain, came from a ``shared_chat``."""
+    drained, parts = attrs.get("_steer_last_drain") or (None, None)
+    return drained == text and any(part.shared for part in parts or ())
+
+
+def leftover_source(meta: Any, source: Any) -> Any:
+    """*source* for the turn an unread steer becomes. It is the running turn's: when the steer's own chat was shared, or
+    its members could not be counted, that holds for the new turn too."""
+    if not getattr(meta, "shared", False) or shared_chat(source):
+        return source
+    return replace_source(source, shared_session=True, shared_unproven=True)
 
 
 def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
@@ -259,12 +286,24 @@ def share_as_stored(runner: Any, source: Any) -> Any:
     return source
 
 
+def keep_last_count(runner: Any, source: Any) -> None:
+    """A message whose room members could not be counted (Matrix) goes by the last count: in a known group DM the session
+    prompt and the ``[Name]`` stay as they are. In any other DM it stays unproven, shared for that message alone. A
+    counted one is noted at once: a steer opens no turn, which would note it."""
+    if getattr(source, "shared_unproven", False) is True:
+        share_as_stored(runner, source)
+    elif source.platform == Platform.MATRIX and (store := getattr(runner, "session_store", None)) is not None:
+        store.note_shared(source)
+
+
 def turn_writers(source: Any) -> tuple:
-    """``(MessageEvent._parts, shared_chat, labelled)`` of the turn this context runs. Per turn: people join a room while
-    its agent is cached. *labelled*: whether the gateway put a ``[Name]`` in front of its text, None when nobody noted it."""
+    """``(MessageEvent._parts, shared_chat, labelled, uncounted)`` of the turn this context runs. Per turn: people join a
+    room while its agent is cached. *labelled*: whether the gateway put a ``[Name]`` in front of its text, None when nobody
+    noted it. *uncounted*: shared only because the members could not be counted."""
     from gateway.session_context import _SESSION_TURN_EVENT
     event = _SESSION_TURN_EVENT.get()
-    return getattr(event, "_parts", None), shared_chat(source), getattr(event, "_sender_labelled", None)
+    return (getattr(event, "_parts", None), shared_chat(source), getattr(event, "_sender_labelled", None),
+            getattr(source, "shared_unproven", False) is True)
 
 
 def turn_author(api: Any, source: Any) -> tuple:
@@ -384,10 +423,12 @@ def _words(recorded: Any) -> tuple:
 class SteerMetadata(dict):
     """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words per message)`` of each steer in the text
     that the gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
-    gateway. ``words``: ``drained_words`` of the text. Attributes, so they are never persisted."""
+    gateway. ``words``, ``shared``: ``drained_words`` and ``drained_shared`` of the text. Attributes, so they are never
+    persisted."""
 
     said: Any = None
     words: Any = None
+    shared: bool = False
 
 
 def leftover_said(meta: Any, source: Any) -> Any:
@@ -403,7 +444,7 @@ def followup_words(event: Any, meta: Any, source: Any) -> tuple:
     return sender_words(event) if event is not None else _words(leftover_said(meta, source))
 
 
-def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None) -> dict:
+def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, shared: bool = False) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only
     when it is exactly one entry, that entry is the whole drained text and it has a record; a row built from
@@ -412,7 +453,7 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None) -
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
-    out.words = words
+    out.words, out.shared = words, shared
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out
@@ -424,6 +465,11 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None) -
         rec["merged"] = True
     out[KEY] = rec
     return out
+
+
+def redirect_display_metadata(text: Any, parts: Any) -> dict:
+    """``steer_display_metadata`` of the row an applied redirect becomes, from the ``SteerPart`` s it joins."""
+    return steer_display_metadata(text, [(part.text, False, part.record) for part in parts])
 
 
 def display_metadata(event: Any) -> dict:

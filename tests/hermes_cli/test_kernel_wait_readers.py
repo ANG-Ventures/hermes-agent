@@ -4,7 +4,8 @@ import time
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_db_waits as waits
+from hermes_cli import kanban_db as kb, kanban_db_waits as waits, kanban_pr_gate as gate
+from hermes_cli.kanban_status_move import _set_status_direct
 from tests.hermes_cli import kanban_records_board as rec
 
 
@@ -303,3 +304,113 @@ def test_shadow_unreadable_promotes(c, home):
     rec.switch(home, waits='shadow')
     c.execute('DROP TABLE task_waits')
     assert kb.recompute_ready(c) == 1
+
+
+def paged(c):
+    return [r['task_id'] for r in kb.needs_input_page_candidates(c)]
+
+
+@pytest.mark.parametrize('release', [
+    lambda c, t: kb.requeue_host_transient_blocks(c, note='ok', min_blocked_seconds=0),
+    lambda c, t: kb.unblock_task(c, t)])
+def test_pruned_review_block_resumes_in_review(c, release):
+    t = card(c, assignee='coder')
+    assert kb.request_review(c, t, summary='ready', reviewer='argus', force=True)
+    assert kb.block_task(c, t, kind='transient', reason='EAGAIN')
+    prune(c)
+    assert release(c, t)
+    assert kb.get_task(c, t).status == 'review'
+
+
+@pytest.mark.parametrize('pruned', [False, True])
+@pytest.mark.parametrize('kind, reason', [
+    ('needs_input', 'unblock_when: ruling:choice'), ('needs_input', 'Which colour?'),
+    ('needs_input', 'Which colour?\nunblock_when: card_done:t_1'), ('capability', 'unblock_when: ruling:choice')])
+def test_question_survives_a_move_to_triage(c, kind, reason, pruned):
+    t = card(c)
+    assert kb.block_task(c, t, kind=kind, reason=reason)
+    assert _set_status_direct(c, t, 'triage')
+    if pruned:
+        prune(c)
+    for _ in range(2):
+        kb.recompute_ready(c)
+        assert paged(c) == [t]
+    assert not waits.pending_repairs(c)
+    kb.add_comment(c, t, 'apollo', 'APOLLO RULED yes')
+    assert not paged(c)
+
+
+def test_released_question_does_not_return_in_triage(c):
+    t = card(c)
+    assert kb.block_task(c, t, kind='needs_input', reason='unblock_when: ruling:choice')
+    assert kb.unblock_task(c, t)
+    assert _set_status_direct(c, t, 'triage')
+    kb.recompute_ready(c)
+    assert not paged(c)
+
+
+@pytest.mark.parametrize('declared', [False, True])
+def test_raw_move_cannot_take_the_wait_of_the_block(c, declared):
+    t = card(c)
+    assert kb.block_task(c, t, kind='capability', reason='x' if declared else 'unblock_when: event:build.done')
+    if declared:
+        waits.open_wait(c, t, scope='park', kind='event', target='build.done')
+    with sqlite3.connect(kb.kanban_db_path()) as raw, pytest.raises(sqlite3.IntegrityError, match='wake time'):
+        raw.execute("UPDATE tasks SET status='scheduled', next_eligible_at=NULL WHERE id=?", (t,))
+    assert kb.schedule_task(c, t)
+    waits.reconcile(c)
+    assert [(w.kind, w.target) for w in waits.park(c, t)] == [('event', 'build.done')]
+
+
+def test_event_of_a_left_park_gates_nothing(c):
+    t = card(c)
+    assert kb.schedule_task(c, t, event='build.done')
+    assert _set_status_direct(c, t, 'todo')
+    with pytest.raises(ValueError, match='wake time'):
+        kb.schedule_task(c, t)
+    assert kb.schedule_task(c, t, event='build.done')
+    wait, = waits.park(c, t)
+    assert wait.opened_event_id == c.execute("SELECT MAX(id) FROM task_events WHERE kind='scheduled'").fetchone()[0]
+
+
+def test_question_with_a_machine_release(c, monkeypatch):
+    monkeypatch.setenv('HERMES_KANBAN_SANDBOX', '1')
+    gate.clear_cache()
+    t = card(c)
+    assert kb.block_task(c, t, kind='needs_input', reason='Merge it?\nunblock_when: pr_merged:o/r#1')
+    for _ in range(2):
+        assert paged(c) == [t]
+        c.execute('DELETE FROM task_waits')
+        waits.reconcile(c)
+    # Asking does not hold the card: the merge still releases it.
+    merged = {'state': 'MERGED', 'mergeCommit': {'oid': 'a' * 40}}
+    assert [o.action for o in gate.reevaluate_pr_gates(c, query_fn=lambda *_: merged)] == ['unblocked']
+    gate.clear_cache()
+
+
+def test_answered_question_with_a_machine_release(c):
+    t = card(c)
+    assert kb.block_task(c, t, kind='needs_input', reason='Merge it?\nunblock_when: card_done:t_1')
+    kb.add_comment(c, t, 'apollo', 'APOLLO RULED yes')
+    assert kb._ruled_since_block(c, t) and not paged(c)
+
+
+def test_first_shadow_tick_logs_no_difference(c, home, caplog):
+    rec.switch(home, waits='off')
+    for kw in ({'initial_status': 'blocked'}, {'initial_status': 'blocked', 'parents': [card(c)]}):
+        card(c, **kw)
+    assert kb.block_task(c, card(c), kind='needs_input', reason='Which?\nunblock_when: card_done:t_1')
+    rec.switch(home, waits='shadow')
+    kb.recompute_ready(c)
+    assert len(paged(c)) == 1
+    assert 'shadow difference' not in caplog.text
+
+
+def test_pager_reads_only_its_cards_events(c):
+    assert kb.block_task(c, card(c), kind='needs_input', reason='Which?')
+    seen = []
+    c.set_trace_callback(seen.append)
+    assert paged(c)
+    c.set_trace_callback(None)
+    plans = [row[3] for sql in seen if 'task_events' in sql for row in c.execute('EXPLAIN QUERY PLAN ' + sql)]
+    assert plans and not [p for p in plans if 'task_events' in p and 'task_id=?' not in p]

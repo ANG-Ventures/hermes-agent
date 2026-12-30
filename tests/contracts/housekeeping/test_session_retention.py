@@ -113,14 +113,15 @@ def test_delete_runs_hook_then_media_collection_then_transcript_removal(backend,
     session_retention.after_sessions_removed(store, scope_a.profile_dir, removed, reason="delete", primary="s-del", sessions_dir=sessions_dir)
     every_file = ["request_dump_s-del_1.json", "request_dump_s-other_1.json", "s-del.json", "s-del.jsonl", "s-other.json", "s-other.jsonl",
                   "session_s-del.json", "session_s-other.json"]
-    # CONTRACT: the hook names the requested session, runs under the store's own profile home, and both it and the media collection see the transcript files still present.
+    others = [name for name in every_file if "s-other" in name]
+    # CONTRACT: the hook names the requested session, runs under the store's own profile home and sees the transcript files still present; the media collection waits for the chat's rows, and runs after they are gone.
     assert events == [
         ["hook", "on_session_delete", {"session_id": "s-del", "reason": "delete", "profile": "profile-a", "sessions_dir": str(sessions_dir)},
          str(scope_a.profile_dir), every_file],
-        ["collect", every_file],
+        ["collect", others],
     ]
-    # CONTRACT: every file of the removed session goes afterwards; other sessions' files stay.
-    assert _files(sessions_dir) == ["request_dump_s-other_1.json", "s-other.json", "s-other.jsonl", "session_s-other.json"]
+    # CONTRACT: every file of the removed session goes; other sessions' files stay.
+    assert _files(sessions_dir) == others
 
 
 def test_nothing_removed_still_collects_media(backend, scope_a, sessions_dir, events):
@@ -146,7 +147,7 @@ def test_prune_payload_carries_every_removed_id(backend, scope_a, sessions_dir, 
     assert events == [
         ["hook", "on_session_delete", {"session_id": "s-p1", "reason": "prune", "profile": "profile-a", "deleted_ids": ["s-p1", "s-p2"],
                                        "sessions_dir": str(sessions_dir)}, str(scope_a.profile_dir), files],
-        ["collect", files],
+        ["collect", []],
     ]
     assert _files(sessions_dir) == []
 
@@ -244,11 +245,11 @@ def test_run_auto_prune_prunes_closes_and_vacuums(backend, scope_a, sessions_dir
     result = _prune(store, scope_a, admin, retention_days=90, sessions_dir=sessions_dir, min_vacuum_freelist_ratio=-1.0)
     assert result == {"skipped": False, "pruned": 2, "reaped_open_empty": 0, "closed": 1, "vacuumed": True, "freelist_ratio": 0.0}
     files = ["request_dump_s-old1_1.json", "s-old1.json", "s-old1.jsonl", "session_s-old1.json"]
-    # CONTRACT: the prune's post-commit work in order, the transcript files last.
+    # CONTRACT: the prune's post-commit work in order, the media collection last.
     assert events == [
         ["hook", "on_session_delete", {"session_id": "s-old1", "reason": "prune", "profile": "profile-a", "deleted_ids": ["s-old1", "s-old2"],
                                        "sessions_dir": str(sessions_dir)}, str(scope_a.profile_dir), files],
-        ["collect", files],
+        ["collect", []],
     ]
     assert _files(sessions_dir) == []
     rows = {sid: store.sessions.get(SessionId(sid)) for sid in ("s-old1", "s-old2", "s-open-cli", "s-open-tui", "s-recent")}
@@ -404,7 +405,8 @@ def test_collect_retired_spillover_unlinks_unreferenced_archives(backend, scope_
         return {"files": sorted(p.name for p in spill.iterdir()),
                 "candidates": [key[len(SPILLOVER_PREFIX):] for key, _value in store.admissions.retired_candidates("spillover")]}
 
-    # CONTRACT: the delete recorded both archives its rows named, the shared one included.
+    store.maintenance.drop_deleted_rows(budget_s=60)
+    # CONTRACT: the delete's rows, as they went, recorded both archives they named, the shared one included.
     assert state() == {"files": ["gone.txt", "kept.txt"], "candidates": ["gone.txt", "kept.txt"]}
     monkeypatch.setattr("tools.results.referenced_spillover_names", lambda d: scanned.append(d))
     session_retention.collect_retired_spillover(store, tmp_path)
