@@ -223,6 +223,42 @@ def _key_participant(session_key: str, chat_id: str, thread_id: str) -> str:
     return f":{parts[4]}".partition(f":{lane}:")[2] if len(parts) == 5 and lane else ""
 
 
+@dataclass(frozen=True)
+class Address:
+    platform: str
+    scope_id: str
+    chat_id: str
+    thread_id: str
+    participant_id: str
+
+
+def address_of(source: SessionSource, *, shared: bool) -> Address:
+    """A shared lane has no participant, even when the last sender is known."""
+    from gateway.session import _canonical_participant, canonical_whatsapp_identifier, receiving_bridge_home
+
+    platform = source.platform.value
+    dm = source.chat_type == "dm"
+    chat = str(source.chat_id or "")
+    if dm and platform == "whatsapp":
+        chat = canonical_whatsapp_identifier(chat, receiving_bridge_home(source)) or ""
+    thread = str(source.thread_id or (not dm and source.prospective_thread_id) or "")
+    if platform == "discord" and thread:
+        chat, thread = thread, ""
+    participant = "" if shared or dm or source.shared_session else str(_canonical_participant(source) or "")
+    return Address(platform, str(source.scope_id or "") if platform == "slack" else "", chat, thread, participant)
+
+
+def by_address(profile: str, address: Address) -> Optional[Conversation]:
+    """Look up an addressed live chat, never a keyless or merged row."""
+    with _read() as conn:
+        row = conn.execute(
+            f"SELECT {_COLUMNS} FROM conversations c WHERE profile = ? AND platform = ? AND scope_id = ? "
+            "AND chat_id = ? AND chat_id <> '' AND thread_id = ? AND participant_id = ? AND state = 'live'",
+            (profile, address.platform, address.scope_id, address.chat_id, address.thread_id, address.participant_id),
+        ).fetchone()
+    return Conversation(**dict(row)) if row else None
+
+
 def _describe(source: SessionSource, session_key: Optional[str]) -> dict[str, Optional[str]]:
     """The row's columns that come from *source*. Local and keyless conversations have no address."""
     from gateway.session_identity import transport_profile_of  # here: `kanban show` reads this store and loads no gateway
@@ -240,7 +276,12 @@ def _describe(source: SessionSource, session_key: Optional[str]) -> dict[str, Op
     participant = _key_participant(session_key, chat, thread)
     if source.platform.value == "discord" and thread:
         chat, thread = thread, ""  # a thread is a channel, named with or without its parent (routing_owner_identity)
-    row.update(scope_id=str(source.scope_id or ""), chat_id=chat, thread_id=thread)
+    from hermes_cli import record_switch
+    if record_switch.mode("conversation_address") == "off":
+        row.update(scope_id=str(source.scope_id or ""), chat_id=chat, thread_id=thread)
+    else:
+        # The saved key, not today's isolation settings, decides which member owns this route.
+        row.update(asdict(address_of(source, shared=True)))
     if participant:
         row["participant_id"] = participant
         ids = (str(i) for i in (source.user_id_alt, source.user_id) if i)

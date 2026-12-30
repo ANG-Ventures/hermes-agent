@@ -20,7 +20,7 @@ from utils import atomic_json_write, file_signature
 
 from gateway.session_routing_state import SessionStoreHost
 from hermes_cli import conversations, record_switch
-from hermes_constants import profile_name_for_home
+from hermes_constants import get_process_hermes_home, profile_name_for_home
 
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
@@ -228,6 +228,30 @@ def _under_new_name(item: _Transition, old_prefix: str, new_prefix: str) -> _Tra
 # Transitions that wait for a store that cannot be written: about 2 MB. Past it the oldest session change goes, or the
 # oldest key change when there is no other. The log says when that starts and how many were lost.
 _MAX_WAITING = 10_000
+
+
+def conversation_key(source: SessionSource, legacy: str, profile: Optional[str], *, shared: bool) -> str:
+    """Resolve before admission, so the adapter, single-flight and route writer use the same key."""
+    mode = record_switch.mode("conversation_address")
+    if mode == "off" or not source.chat_id or source.platform.value == "local":
+        return legacy
+    owner = profile or profile_name_for_home(get_process_hermes_home()) or "default"
+    address = conversations.address_of(source, shared=shared)
+    try:
+        row = conversations.by_address(owner, address)
+    except conversations.ConversationStoreUnavailable:
+        if mode == "on":
+            raise
+        logger.warning("conversation_address shadow: store unavailable", exc_info=True)
+        return legacy
+    if row is None:
+        return legacy  # D3-08 records the new route once its save succeeds.
+    key = row.session_key
+    if not key or key.split(":", 3)[:3] != legacy.split(":", 3)[:3]:
+        raise conversations.ConversationStoreUnavailable("conversation_address: wrong route namespace or platform")
+    if key != legacy:
+        logger.warning("conversation_address %s: %s differs for %s", mode, address.platform, row.conversation_id)
+    return key if mode == "on" else legacy
 
 
 class ConversationWriter:
