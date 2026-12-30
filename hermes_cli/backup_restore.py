@@ -831,7 +831,8 @@ def restored_snapshot_state(files, entry_paths):
                 # Not a file SQLite reads at all: the restore refuses it below in its own words, as before.
                 yield _RestoredSnapshotState(True, None, None, [])
                 return
-            print(f"  ✗ Restore: {not_whole_reason('the snapshot\'s state.db', exc)}; nothing was restored")
+            why = not_whole_reason("the snapshot's state.db", exc)
+            print(f"  ✗ Restore: {why}; nothing was restored")
             logger.error("The snapshot's state.db cannot be made whole; nothing was restored: %s", exc)
             yield _RestoredSnapshotState(False, None, None, [])
             return

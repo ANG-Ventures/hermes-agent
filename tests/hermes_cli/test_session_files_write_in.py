@@ -679,7 +679,8 @@ def test_a_restore_carries_a_session_file_the_snapshots_state_db_does_not_name(h
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     manifest["files"][rel] = (folder / rel).stat().st_size
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    held = _tree(folder)
+    # A snapshot state.db that names no file is read where it lies, as on main: SQLite's -wal/-shm may stay there.
+    held = {name: data for name, data in _tree(folder).items() if not name.startswith("state.db-")}
     _written(home, "after the snapshot")
 
     with caplog.at_level("WARNING"):
@@ -688,7 +689,8 @@ def test_a_restore_carries_a_session_file_the_snapshots_state_db_does_not_name(h
     assert _texts(home / "state.db") == ["before the heat"] and _named(home) == [] and not _place(home).exists()
     assert sorted(map(_texts, _replaced(home))) == [  # the snapshot's file, carried, and the live one, set aside
         ["before the heat", "turn only in the file"], ["before the heat", "turn only in the file", "after the snapshot"]]
-    assert "does not name" in caplog.text and _tree(folder) == held and not list(home.glob(".import-session-*"))
+    assert "does not name" in caplog.text and not list(home.glob(".import-session-*"))
+    assert {name: data for name, data in _tree(folder).items() if not name.startswith("state.db-")} == held
 
 
 def test_a_restore_in_a_process_that_loaded_the_storage_code_before_the_update_is_refused_in_words(
