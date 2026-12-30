@@ -1200,6 +1200,10 @@ class MessageRepository(Protocol):
         """Append one row and bump the session counters in one transaction; returns its id. With ``turn_lease_holder`` the turn lease on the session's conversation must still name that holder (an expired row that still names it is renewed for ``turn_lease_ttl_seconds``), else ``TurnLeaseLost``; ``None`` or an empty holder appends unfenced. A live compression lock never blocks an append. A session ended by compression raises ``CompressionClosed`` and a missing session row ``SessionRowMissing``."""
         ...
 
+    def append_outside_turn(self, session_id: SessionId, role: str, content: str) -> Optional[MessageId]:
+        """Append one row that no turn wrote (the mirror of a message sent to the chat) and return its id, with the refusals of an unfenced ``append``. While a live turn lease is held on the conversation the row waits instead (``None``): the release of that lease appends the waiting rows, in the order they came, behind the turn's own rows on the live continuation, so history the turn already sent to the model never changes. Rows a dead turn left waiting go in before the next row appended here."""
+        ...
+
     def append_batch(self, session_id: SessionId, messages: Sequence[NewMessage], *, turn_lease_holder: Optional[str] = None, chunk_rows: Optional[int] = None, turn_lease_ttl_seconds: float = 300.0, recompute_last_active: bool = False) -> BatchAppendResult:
         """Append the batch in one transaction (one per ``chunk_rows`` rows when given) with the same guards as ``append``, resolving each row that names a stored row to a repair or adoption instead of a duplicate insert. Returns one ``RowOutcome`` per row; an empty batch writes nothing. A chunked batch stamps its tool-call uids over the whole batch first, so a result pairs with its call across a chunk boundary. With ``recompute_last_active`` each transaction also recomputes the session's list recency; a failure there never loses the rows.
 

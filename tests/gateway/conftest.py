@@ -32,6 +32,7 @@ incident.
 """
 
 import ast
+import asyncio
 import importlib.util
 import os
 import sys
@@ -72,6 +73,20 @@ def durable_chat_queue(monkeypatch):
     from gateway.run import GatewayRunner
 
     monkeypatch.setattr(GatewayRunner, "_load_chat_queue_in_process", staticmethod(lambda: False))
+
+
+@pytest.fixture
+def later(monkeypatch):
+    """``later(seconds)`` moves the loop's clock: every timer due by then fires now."""
+    loop_offset = [0.0]
+
+    def move(seconds):
+        loop = asyncio.get_running_loop()
+        if not loop_offset[0]:
+            real = loop.time
+            monkeypatch.setattr(loop, 'time', lambda: real() + loop_offset[0], raising=False)
+        loop_offset[0] += seconds
+    return move
 
 
 @pytest.fixture(autouse=True)
@@ -1018,7 +1033,6 @@ def api(owner, tmp_path, monkeypatch):
 @pytest.fixture
 def hosted_owner(tmp_path, monkeypatch):
     """A hosted-room source authority on its own loop thread: ``(authority, loop, principal, agent)``."""
-    import asyncio
     import threading
     from types import SimpleNamespace
 

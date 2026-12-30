@@ -216,3 +216,40 @@ def test_a_transcript_still_being_moved_in_delays_the_resume_and_does_not_end_it
         tick(_scheduler(parent, dispatched), capacity=3)
         assert len(dispatched) == 1
         _settled(dispatched[0])
+
+
+def test_a_leftover_store_with_no_readable_file_holds_back_only_the_children_of_its_unit(tmp_path):
+    """Nothing in such a store says whose it is. The child's record names the unit it ran in; a store of any other
+    unit does not refuse its continue, with ``delegation.unit_store: home`` too (t_0ce5befd, reader fault 7)."""
+    import shutil
+
+    from agent.subagents.continuation import continue_subagent
+    from agent.subagents.spawn import delegate_task
+    from persistence_assembly import profile_scope
+    from tools.delegation_unit_store import STILL_MOVING, unit_store_dir
+    from tools.terminal_tool import record_session_cwd
+
+    def _unreadable(unit_id):
+        directory = unit_store_dir(profile_scope().profile_dir, f"{unit_id}:g0:0000aaaa")
+        directory.mkdir(parents=True)
+        for name in ("state.db", "unit.json"):
+            (directory / name).write_bytes(b"not a database" * 500)
+        return directory
+
+    _enable()
+    model, parent = _AlwaysLimited(), _parent()
+    parent._current_task_id = "parent-task"
+    record_session_cwd("parent-task", str(_repo(tmp_path, "repo")))
+    with patch("run_agent.AIAgent", side_effect=model):
+        out = json.loads(delegate_task(tasks=[{"goal": "write the parser"}], background=True, parent_agent=parent))
+        _settled(out["delegation_id"])
+        sid = out["subagent_ids"][0]
+        record = _db_rows(parent)[sid][2]
+        own = _unreadable(record.get("unit_id") or record["delegation_id"])
+        refused = json.loads(continue_subagent(sid, "go on", parent, background=True))
+        assert STILL_MOVING in refused["error"] and own.name in refused["error"]
+        shutil.rmtree(own)
+        _unreadable("deleg_of_another_parent")
+        went_on = json.loads(continue_subagent(sid, "go on", parent, background=True))
+        assert "error" not in went_on, went_on
+        _settled(went_on["delegation_id"])

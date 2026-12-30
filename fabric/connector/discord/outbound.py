@@ -293,6 +293,8 @@ class DiscordOutbound:
                     custom_id=f"hp1:{action['prompt_id']}:{option['id']}"))
             # discord.py stores no finished view, so presses reach on_interaction only and survive a restart.
             view.stop()
+            if clarify:  # as in the adapter's own card, the question is the heading
+                return {"content": content, "view": view}, None
             title = _prefix_within_utf16_limit(self._card_title(action), _TITLE_LIMIT)
             return {"content": content, "embed": discord.Embed(title=title, color=discord.Color.orange()),
                     "view": view}, None
@@ -304,8 +306,6 @@ class DiscordOutbound:
     @staticmethod
     def _card_title(action: Frame) -> str:
         """The adapter's own card titles. A slash confirmation carries its title as a bold first line."""
-        if action["prompt_kind"] == "clarify":
-            return f"❓ {t('platform.discord.prompt.clarify_title')}"
         if bold := re.match(r"\*\*(.+?)\*\*\n", action["content"]):
             return bold[1]
         return f"⚠️ {t('gateway.exec_approval.header')}"
