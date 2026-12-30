@@ -2889,7 +2889,9 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
-""" + _krs.TABLES_SQL
+""" + _krs.TABLES_SQL + """
+CREATE INDEX IF NOT EXISTS idx_review_cycles_task ON review_cycles(task_id, id);
+"""
 
 
 def _read_dispatch_lock_holder(db_path: Path) -> dict:
@@ -11607,7 +11609,10 @@ def fill_open_run_roles(conn: sqlite3.Connection, *, apply: bool = False) -> lis
             event = _latest_event(conn, tid, "claimed", run)
             if event is None:
                 continue
-            payload = json.loads(event["payload"])
+            payload = _json_or(event["payload"], None)
+            if not isinstance(payload, dict):
+                _log.warning("Skipping unreadable claim run=%s", run)
+                continue
             role = "review" if payload.get("source_status") == "review" else "implement"
             if not apply or conn.execute("UPDATE task_runs SET role=? WHERE id=? AND ended_at IS NULL AND role IS NULL",
                                          (role, run)).rowcount:
@@ -17240,11 +17245,22 @@ def _missing_implementer(conn, task_id):
 def _assignment_in_review(conn, task_id):
     def recorded():
         cycle = _last_cycle(conn, task_id)
-        if cycle is None or cycle["closed_at"] is None:
+        if cycle is None:
             return True
-        # A post-cycle operator assignment wins, even to the same reviewer.
-        return not conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='assigned' AND id>? LIMIT 1",
-                                (task_id, cycle["close_event"] or 0)).fetchone()
+        # A parent demotion leaves the cycle open. The assignment's own
+        # status distinguishes an operator choice from a reviewer swap.
+        assigned = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id=? AND kind='assigned' AND id>? ORDER BY id DESC LIMIT 1",
+            (task_id, cycle["open_event"] or 0),
+        ).fetchone()
+        if assigned is None:
+            return True
+        status = _kes.status_after(assigned["payload"])
+        if status is not None:
+            return status == "review"
+        # Older assignments have no stamp. Compare event ids, not wall time.
+        exit_id = _krv._newest(conn, task_id, *_REVIEW_EXIT_KINDS)
+        return assigned["id"] <= max(exit_id or 0, cycle["close_event"] or 0)
 
     return _review_answer(task_id, "assignment", lambda: _review_cycle_scan(conn, task_id)[1], recorded)
 
@@ -17324,6 +17340,12 @@ def request_sendback(
             implementer = _review_handoff_implementer(conn, task_id)
             if implementer is None and record_switch.mode("reviews") == "on" and _last_cycle(conn, task_id):
                 return False, _missing_implementer(conn, task_id)
+            # A block withdrew the review before unblock landed behind a
+            # parent. Reopen it before restoring the worker so record_end
+            # records changes_requested against the original reviewer.
+            if (status == "todo" and record_switch.mode("reviews") != "off"
+                    and _cycle_resume(conn, task_id) == "review"):
+                _krv.record_resume(conn, task_id)
             extra: dict = {}
             if implementer is not None:
                 extra["implementer"] = implementer
@@ -24916,12 +24938,15 @@ def gc_status_audit(
     conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600,
 ) -> int:
     """Delete ``task_status_audit`` rows older than ``older_than_seconds``
-    (any task status: the audit is read by a run's post-run reconciliation,
-    which never looks back further than its own run). Returns rows deleted."""
+    except the last phase boundary of a parked card, needed by both
+    _cycle_resume and record_resume. Returns rows deleted."""
     cutoff = int(time.time()) - int(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM task_status_audit WHERE changed_at < ?", (cutoff,),
+            "DELETE FROM task_status_audit WHERE changed_at < ? AND id NOT IN ("
+            "SELECT max(a.id) FROM task_status_audit a JOIN tasks t ON t.id=a.task_id "
+            "WHERE t.status IN ('blocked','scheduled','todo','triage') AND a.old_status IS NOT a.new_status "
+            "AND a.old_status NOT IN ('blocked','scheduled','todo','triage') GROUP BY a.task_id)", (cutoff,),
         )
     return int(cur.rowcount or 0)
 
