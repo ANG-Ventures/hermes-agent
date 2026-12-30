@@ -63,6 +63,19 @@ _MAX_INFLIGHT_CALLS = 16
 
 
 
+def _would_mask(args: dict[str, Any], names: tuple[str, ...]) -> bool:
+    """Whether the archival scrub or the card mask changes one of these arguments. They are stored as text: one word
+    and a text that begins with ``data:`` are checked too."""
+    from agent.redact_cards import card_knob, mask_card_numbers
+    texts = [str(args[n]) for n in names if n in args]
+    return any(_scrub(t) != t or (card_knob("mask_card_numbers_memory_capture") and mask_card_numbers(t) != t) for t in texts)
+
+
+def _masked_text_refused(tool_name: str) -> str:
+    return (f"not applied: an argument of {tool_name} holds a credential, a link with one in it, or a card number, and this tool "
+            "replaces stored text by exactly what it is given. Name where the secret is kept instead.")
+
+
 def _note_card_masked(result: Any) -> Any:
     """A memory tool result with a plain note that card numbers in the call were masked (t_0171c33b)."""
     note = "A card number in this call was masked to its last four digits before it reached memory; anything this call saved holds the masked number."
@@ -825,6 +838,7 @@ class MemoryManager:
         accepted = self._tool_call_keywords(provider)
         if accepted is not None:
             kwargs = {k: v for k, v in kwargs.items() if k in accepted}
+        given = args
         args = _redact_for_provider(args, urls=False)  # the provider may fetch a URL argument
         from hermes_cli.observability.shared_metrics_loop import record_provider_memory_call
         # t_0171c33b: card numbers in a memory tool call (a saved fact, a search) are masked before any provider.
@@ -833,6 +847,8 @@ class MemoryManager:
         try:
             from agent.redact_cards import card_knob, mask_card_numbers
             card_masked = False
+            if _would_mask(given, getattr(provider, "exact_text_args", {}).get(tool_name, ())):
+                return tool_error(_masked_text_refused(tool_name))
             if isinstance(args, dict) and card_knob("mask_card_numbers_memory_capture"):
                 masked_args = {k: mask_card_numbers(v) if isinstance(v, str) and len(v.split()) > 1 else v
                                for k, v in args.items()}
