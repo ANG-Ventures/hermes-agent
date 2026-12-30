@@ -182,6 +182,8 @@ class OwnerReceipts:
             task = asyncio.get_running_loop().create_task(self._confirm(key, row, read_back))
             self._reading.add(task)
             task.add_done_callback(self._reading.discard)
+        elif key not in self._pending:
+            self._disk.submit(self._append)  # signed before: only write what the disk refused then
 
     async def _confirm(self, key: tuple[str, str, str, str], row: dict, read_back: ReadBack) -> None:
         platform, profile, chat_id, message_id = key

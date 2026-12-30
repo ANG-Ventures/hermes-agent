@@ -453,6 +453,22 @@ async def test_an_event_the_api_does_not_confirm_gets_no_receipt(book, caplog, a
 
 
 @pytest.mark.asyncio
+async def test_a_confirmed_receipt_the_disk_refused_is_written_when_the_event_comes_again(book, monkeypatch):
+    receive = _discord_socket(book, _live())
+
+    def full(fd, data):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(owner_receipts.os, "write", full)
+        await receive(_discord())
+        assert _rows(book) == []
+    await receive(_discord())
+    assert _events(book) == [("message", "1587494507790729327")]
+    assert len(receive.asked) == 1
+
+
+@pytest.mark.asyncio
 async def test_an_api_that_never_answers_gives_no_receipt(book, caplog, monkeypatch):
     monkeypatch.setattr(owner_receipts, "READ_BACK_S", 0.01)
     await _discord_socket(book, asyncio.Event().wait)(_discord())
