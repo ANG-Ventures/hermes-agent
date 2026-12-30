@@ -10429,9 +10429,11 @@ def _cycle_resume(conn, task_id):
         if cycle["closed_at"] is None:
             return "review"
         # A block withdraws the cycle. A later implementation block must not revive it.
-        if cycle["outcome"] == _krv.WITHDRAWN and _krv._was_review(
+        if (cycle["outcome"] == _krv.WITHDRAWN and conn.execute(
+                "SELECT 1 FROM tasks WHERE id=? AND status IN ('blocked','scheduled','todo','triage')",
+                (task_id,)).fetchone() and _krv._was_review(
                 conn, task_id, "old_status NOT IN ('blocked','scheduled','todo','triage') AND id <= ?",
-                sys.maxsize):
+                sys.maxsize)):
             return "review"
     return "ready"
 
@@ -11578,9 +11580,7 @@ def release_unbound_review_claim(
 def _retry_status_for_run(
     conn: sqlite3.Connection, task_id: str, run_id: Optional[int] = None,
 ) -> str:
-    """``review`` when the run's ``claimed`` event says ``source_status=review``,
-    else ``ready`` — one place, so crash/timeout/reclaim can't silently turn a
-    reviewer run into an implementation run."""
+    """Route crash, timeout and reclaim alike. Legacy runs have no role."""
     if run_id is None:
         run_id = _current_run_id(conn, task_id)
     if run_id is None:
@@ -12386,8 +12386,7 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str):
 
 
 def _review_swaps(conn: sqlite3.Connection, task_id: str) -> list:
-    """Assignees of the ``assigned`` events made while the latest review cycle was open, oldest first
-    (:func:`_review_cycle_scan`)."""
+    """Legacy swap history, or the one reviewer still recorded by the cycle."""
     return _review_answer(task_id, "swaps", lambda: _review_cycle_scan(conn, task_id)[0] or [],
                           lambda: _cycle_reviewers(conn, task_id))
 
@@ -17221,7 +17220,7 @@ def _review_cycle_reviewers(conn: sqlite3.Connection, task_id: str) -> set:
 
 
 def _review_handoff_implementer(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    """The implementer recorded by the latest ``review_requested``, or ``None``."""
+    """Who built the latest review handoff, or None if unknown."""
     def legacy():
         requested = _latest_event(conn, task_id, "review_requested")
         return _nonblank_str(_json_dict(_row_get(requested, "payload")).get("implementer"))

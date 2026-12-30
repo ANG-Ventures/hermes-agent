@@ -28,6 +28,7 @@ def test_handoffs_and_unblock_without_events(conn):
     assert kb.unblock_task(conn, tid)
     assert kb.get_task(conn, tid).status == "review"
     assert kb._latest_review_provenance(conn, tid) == "human:three"
+    conn.execute("DELETE FROM task_events WHERE task_id=?", (tid,))
     board._send_back(conn, tid)
     task = kb.get_task(conn, tid)
     assert (task.status, task.assignee) == ("ready", "worker")
@@ -52,8 +53,8 @@ def test_claim_role_and_switch(conn, tmp_path, caplog):
 def test_unknown_implementer_refuses_both_sendbacks(conn):
     tid = board._in_review(conn)
     conn.execute("UPDATE review_cycles SET implementer=NULL")
-    for ok, error in (kb.request_sendback(conn, tid, payload={"reason": "redo", "source": next(iter(kb.SENDBACK_SOURCES)),
-                                                               "summary": "fix"}),
+    payload = {"reason": "redo", "source": next(iter(kb.SENDBACK_SOURCES)), "summary": "fix"}
+    for ok, error in (kb.request_sendback(conn, tid, payload=payload),
                       kb.request_changes(conn, tid, reason="redo", claimer="reviewer",
                                          coverage=json.dumps(board.LENSES))):
         assert not ok and "name" in error
