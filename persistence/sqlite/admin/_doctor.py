@@ -19,7 +19,7 @@ from persistence.sqlite._state.repair import (
 from persistence import PermanentStoreError, StoreContention
 from persistence.core.admin import WRITE_PROBE_SKIPPED, HealthCheckUnavailable, RepairGuard
 from sqlite_support import (
-    _on_disk_journal_mode, _set_journal_mode_no_wait, is_sqlite_wal_reset_vulnerable, path_on_cross_vm_fs,
+    _on_disk_journal_mode, _set_journal_mode_no_wait, is_sqlite_wal_reset_vulnerable, path_on_cross_vm_fs, zero_freed_pages,
 )
 
 from .._backend import translated
@@ -267,6 +267,7 @@ class DoctorAdmin(AdminFile):
         except (OSError, sqlite3.Error) as exc:
             raise PermanentStoreError(f"Cannot open {db_path}: {exc}") from exc
         try:
+            zero_freed_pages(conn)  # as every writer of state.db (``dbfile._connect_tracked_db``)
             try:
                 reported = _set_journal_mode_no_wait(conn, target.upper())
             except sqlite3.OperationalError as exc:

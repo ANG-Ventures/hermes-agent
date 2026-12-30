@@ -994,6 +994,17 @@ def owner(tmp_path):
 
 
 @pytest.fixture
+def home_state_db():
+    """The profile home has a ``state.db``, as the home of every running gateway: the API server serves no stored
+    answer without one, since nothing could say whether the user deleted its chat."""
+    from persistence_assembly import open_persistence, profile_scope
+    from hermes_constants import get_hermes_home
+
+    with open_persistence(profile_scope(home=get_hermes_home()), eager=True):
+        yield
+
+
+@pytest.fixture
 def api_store(monkeypatch):
     """``api_store(db)``: a storage interface handle on the file of ``db`` (a storage interface handle or a store
     with a ``db_path``), which every API server session lookup in the test answers with (an adapter opens none beside

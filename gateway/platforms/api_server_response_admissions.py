@@ -182,6 +182,8 @@ async def prepare_context(adapter, request, body, gateway_session_key, durable_k
     if not history and previous:
         stored = await response_store.off_loop(response_store.get, previous)
         if stored is None:
+            if await response_store.off_loop(response_store.was_deleted, previous):
+                raise AuthorityRefusal('session_deleted')
             return None, _error_response(f'Previous response not found: {previous}', 404)
         history = list(stored.get('conversation_history', []))
         chain_root = await gate.to_thread(_stored_owner, adapter, stored.get('session_id'))

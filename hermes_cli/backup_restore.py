@@ -203,7 +203,7 @@ def before_store_publish(fn: Callable[[], None]):
 
 def held_db_message(db: Path, waited_seconds: float, *, action: str = "restore") -> str:
     """Why *action* could not use *db* for *waited_seconds*, naming the processes that have it open and what to do."""
-    from sqlite_support import describe_holder_pid
+    from sqlite_support import name_holder_pid
 
     try:
         admin = open_store_admin(db)
@@ -211,7 +211,7 @@ def held_db_message(db: Path, waited_seconds: float, *, action: str = "restore")
     except Exception as exc:  # health: allow BLE001 -- who holds it is extra; failing to find out must not replace the refusal
         logger.warning("Could not look up what holds %s: %s", db, exc)
         holders = []
-    named = ", ".join(describe_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
+    named = ", ".join(name_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
     who = f"another process holds the database: {named}" if named else "a process that could not be named holds the database"
     return (f"{db} stayed locked for {waited_seconds:g} s: {who}. Stop it (a gateway: `hermes gateway stop`) "
             f"and run the {action} again")
@@ -300,7 +300,8 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
         dst_conn = connect_tracked(str(dst), tracking_path=dst, timeout=LOCK_WAIT_SECONDS)
         # This connection checkpoints (TRUNCATE, then again at close) and rewrites every page of a possibly
         # live state.db: it needs the same macOS F_FULLFSYNC barrier as the owner's writer (t_e8c62e86).
-        from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full
+        from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full, zero_freed_pages
+        zero_freed_pages(dst_conn)  # as the stores' own connections: the pages it frees may hold a deleted chat's text
         _apply_macos_checkpoint_barrier(dst_conn)
         _enforce_macos_synchronous_full(dst_conn)
         try:

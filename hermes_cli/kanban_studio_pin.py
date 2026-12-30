@@ -40,6 +40,12 @@ def add_requires_word(body, word, note):
     return _REQUIRES_LINE.sub(one, body, count=1)
 
 
+def studio_note(body):
+    """The reason the work in ``body`` gives a bare Studio pin; "" when it names nothing only the Studio has."""
+    needs = pool.card_needs(body) & _STUDIO_NEEDS
+    return "auto: card names " + ", ".join(sorted(needs)) if needs else ""
+
+
 def prepare_body(body, notices=None, *, pending=None):
     """Validate against the dispatcher's vocabulary; unknown maps retain the existing safe-local behavior."""
     if notices is not None and body:
@@ -62,9 +68,8 @@ def prepare_body(body, notices=None, *, pending=None):
     reasons = ksc.create_reasons(caps.load_map(kb.kanban_home() / "fleet"))  # dispatch's vocabulary (t_9965b8d5)
     if reasons is None or pool.studio_pin_justified(body, reasons):
         return body
-    needs = pool.card_needs(body) & _STUDIO_NEEDS
-    if needs and "studio-state" in reasons:
-        note = "auto: card names " + ", ".join(sorted(needs))
+    note = studio_note(body)
+    if note and "studio-state" in reasons:
         if pending is not None:
             pending.append(note)
             return body

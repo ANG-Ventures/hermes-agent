@@ -2207,7 +2207,7 @@ def routable_home_target(home_sid: Optional[str], *,
     if not home_sid or _kb.is_operator_home(home_sid):
         return None
     try:
-        row = _hr.read_session_row(home_sid)
+        row = _hr.read_owned_session_row(home_sid)
     except _hr.SessionLookupError as exc:
         logger.warning("kanban: home %s unreadable (%s); no home default", home_sid, exc)
         return None
@@ -2240,7 +2240,7 @@ def _home_target(task_id: str, home_sid: str, caller_sid: Optional[str],
             or (caller_sid and home_sid in _kb.home_ids(caller_sid))):
         return target
     try:
-        row = _hr.read_session_row(home_sid)
+        row = _hr.read_owned_session_row(home_sid)
     except _hr.SessionLookupError as exc:
         logger.warning("kanban: %s home %s unreadable (%s); not subscribing caller chat %s",
                        task_id, home_sid, exc, target["chat_id"])

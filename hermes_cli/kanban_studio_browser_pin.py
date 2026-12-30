@@ -130,15 +130,12 @@ def edit_preflight(body, override, read_old, read_rows) -> tuple[Optional[str], 
 
 
 def edit_refusal(rows, body, old_body):
-    """An edit replaces body-owned rows but retains operator requirements."""
+    """Judge the rows the edit will leave (``kanban_db_attrs.after_edit``), or the text when there are none to read."""
     from hermes_cli import kanban_db_attrs as attrs
     old = proposed = None
     if rows is not None:
         old = attrs.from_attrs(rows)
-        retained = [r for r in rows if r.source != "body"]
-        owned = {(r.name, r.value) for r in retained}
-        proposed = attrs.from_attrs(retained + [r for r in attrs.board_attrs(body)
-                                                 if (r.name, r.value) not in owned])
+        proposed = attrs.from_attrs(attrs.after_edit(rows, old_body, body))
     if verdict(old_body, requirements=old) is not None:
         return None
     return refusal(body, requirements=proposed)
@@ -163,12 +160,13 @@ def refusal(body: Optional[str], *, requirements=None) -> Optional[str]:
 
 def record_override(conn, task_id: str, body: Optional[str], reason: str, *,
                     actor: Optional[str] = None) -> Optional[dict]:
-    """One :data:`OVERRIDE_EVENT` when the body really would have been refused; else nothing."""
+    """One :data:`OVERRIDE_EVENT` when the body really would have been refused; else nothing. When the rows cannot
+    be read nobody can tell, and the override was used: the event says so, with the pins the text names."""
     try:
         req = placement_requirements(conn, task_id)
+        rule = verdict(body, requirements=req)
     except RecordsUnreadable:
-        return None
-    rule = verdict(body, requirements=req)
+        req, rule = None, "attrs_unreadable"
     if rule is None:
         return None
     from hermes_cli import kanban_db as kb

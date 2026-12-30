@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple
 
-from hermes_cli import kanban_db_attrs as attrs, record_switch
+from hermes_cli import kanban_records, record_switch
 from hermes_cli import kanban_load_gate as klg
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import placement_ledger as pledger
@@ -183,11 +183,8 @@ def any_remote_pin(boards, connect, known_hosts=(), aliases=None) -> bool:
             for (body,) in conn.execute(_REMOTE_PIN_SQL).fetchall()))
 
     def pinned(conn):
-        from hermes_cli import kanban_db as kb
-        ready = kb.SqliteRecordStore(conn).list_tasks(status="ready")
-        batch = attrs.batch_requirements(conn, (task.id for task in ready if task.claim_lock is None))
         pins = (kwp.effective_pin(None, known_hosts, aliases, requirements=req)[0]
-                for req in batch.values())
+                for req in kanban_records.ready_requirements(conn).values())
         return any(pin not in (None, kwp.PIN_ANY, kwp.PIN_STUDIO) for pin in pins)
 
     return _any_board(boards, connect, pinned)

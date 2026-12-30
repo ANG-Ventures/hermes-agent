@@ -32,6 +32,7 @@ def _approval_agent(decisions):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("home_state_db")
 async def test_streamed_completion_approval_resolves_via_runs_endpoint(monkeypatch):
     # Bound the agent thread's blocking wait so a regression fails fast instead of holding teardown.
     monkeypatch.setattr("approval.context._get_approval_timeout", lambda: 5)
