@@ -368,7 +368,7 @@ def test_an_import_of_a_state_db_no_release_reads_says_that_and_not_session_file
 
     assert _import(archive) == 1
     out = capsys.readouterr().out
-    assert "cannot be read as a session database" in out and "names a session in a file of its own" not in out
+    assert "failed its integrity check" in out and "names a session in a file of its own" not in out
     assert _texts(home / "state.db") == before
 
 

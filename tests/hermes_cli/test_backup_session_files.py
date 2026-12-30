@@ -396,9 +396,13 @@ def test_a_full_backup_with_a_restore_between_its_scan_and_its_copy_of_state_db_
 
     monkeypatch.setattr(backup, "_iter_backup_files", scan_then_restore)
     complete, archive = _backup(root, tmp_path)
-    assert complete and _member_texts(archive, tmp_path) == (["before the heat"], [])
-    archive.extract(_rel(root), tmp_path / "carried")
-    assert _file_texts(tmp_path / "carried") == ["before the heat", "acknowledged after the snapshot"]
+    # The restore set the file aside (design step 3): it is no longer where the scan listed it, so the archive is
+    # said to be incomplete, and the turns are in the home's ``sessions/.trash``.
+    assert not complete and _member_texts(archive, tmp_path) == (["before the heat"], [])
+    (kept,) = (root / "sessions" / ".trash").glob("*.replaced")
+    with closing(sqlite3.connect(kept)) as conn:
+        assert [row[0] for row in conn.execute("SELECT content FROM messages ORDER BY id")] == [
+            "before the heat", "acknowledged after the snapshot"]
 
 
 def test_an_export_with_a_restore_between_its_copy_of_the_tree_and_its_copy_of_state_db_holds_the_turns(home, tmp_path, monkeypatch):
