@@ -123,7 +123,7 @@ def _clear_search_index(store) -> None:
         left = True
     if left:
         print("Text of what you deleted is still in the context engine's store, which was busy or is large. A running "
-              "gateway removes it in the next minutes; without one, run 'hermes sessions delete' with the same id again")
+              "gateway removes it in the next minutes; without one, run 'hermes sessions delete' with its full id again")
 
 
 def _print_dry_run_preview(candidates, filters) -> None:
@@ -745,6 +745,10 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
 
 # -- delete / prune / archive -------------------------------------------------
 
+def _is_a_deleted_one(store, session_id) -> bool:
+    return session_id in store.maintenance.context_forget_due()
+
+
 def _go_on_with_delete(store, id_or_prefix):
     """The delete command repeated: the chat is gone, and what the context engine still holds of it goes now."""
     owed = [sid for sid in store.maintenance.context_forget_due() if sid.startswith(id_or_prefix)]
@@ -756,7 +760,9 @@ def _go_on_with_delete(store, id_or_prefix):
 
 def _cmd_delete(args, *, persistence=None):
     resolved_session_id = persistence.sessions.resolve_id(args.session_id)
-    if not resolved_session_id:
+    # A deleted chat's full id can also be the start of a living chat's.
+    if not resolved_session_id or (resolved_session_id != args.session_id
+                                   and _is_a_deleted_one(persistence, args.session_id)):
         return _go_on_with_delete(persistence, args.session_id)
     # The delete is honored (explicit id), but a pin is a "keep" flag: say so instead of silently destroying it.
     record = persistence.sessions.get(resolved_session_id)

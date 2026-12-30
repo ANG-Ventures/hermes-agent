@@ -14,7 +14,7 @@ import time
 from collections.abc import Collection
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from .sqlite_util import GuardedConnection, guard_connection
 
@@ -54,9 +54,10 @@ class MovedRows:
                     (json.dumps(left[at:at + 10_000]),)))
         return {i for i, session_id in owner.items() if session_id not in session_ids}, set(left).difference(owner)
 
-    def forget(self, session_ids: Collection[str], budget_s: float) -> bool:
+    def forget(self, session_ids: Collection[str], budget_s: float,
+               still_deleted: Callable[[Collection[str]], set[str]]) -> bool:
         """Delete the moved messages of these chats, a short transaction at a time -> whether none is left. It stops
-        after about *budget_s* seconds."""
+        after about *budget_s* seconds, and at a chat that *still_deleted* no longer names: that one came back."""
         if self._conn is None:
             return True
         deadline, deleted = time.monotonic() + budget_s, 0
@@ -66,7 +67,9 @@ class MovedRows:
                                          (session_id,)).fetchone():
                     if deleted and time.monotonic() >= deadline:
                         return False
-                    rows, held = _delete_for_a_moment(self._conn, session_id)
+                    rows, held = _delete_for_a_moment(self._conn, session_id, still_deleted)
+                    if not rows:
+                        break
                     deleted += rows
                     # Off the write lock for as long as it was held, but not past the budget.
                     time.sleep(max(0.0, min(held, deadline - time.monotonic())))
@@ -76,15 +79,18 @@ class MovedRows:
                 logger.info("LCM forgot %d message(s) in %s", deleted, ARCHIVE_NAME)
 
 
-def _delete_for_a_moment(conn: GuardedConnection, session_id: str) -> tuple[int, float]:
+def _delete_for_a_moment(conn: GuardedConnection, session_id: str,
+                         still_deleted: Callable[[Collection[str]], set[str]]) -> tuple[int, float]:
     """-> the rows deleted, and the seconds the write lock was held."""
     conn.execute("BEGIN IMMEDIATE")
     began, deleted = time.monotonic(), 0
     try:
-        while rows := conn.execute(
+        owed = still_deleted([session_id])
+        # Asked under the lock: what a chat that comes back after this moves here waits until the lock is off.
+        while owed and (rows := conn.execute(
                 "DELETE FROM archived_messages WHERE store_id IN"
                 " (SELECT store_id FROM archived_messages WHERE session_id = ? LIMIT ?)",
-                (session_id, _STEP_ROWS)).rowcount:
+                (session_id, _STEP_ROWS)).rowcount):
             deleted += rows
             if time.monotonic() - began >= STEP_S:
                 break

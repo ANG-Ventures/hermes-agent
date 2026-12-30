@@ -352,7 +352,7 @@ def forget_sessions(session_ids, hermes_home: str, budget_s: float, still_delete
         logger.info("LCM forgot %d deleted session(s): %d message(s), %d summary node(s), %d payload file(s)",
                     len(session_ids), counts["messages_deleted"], counts["nodes_deleted"], files)
         # Last: until lcm.db has let go of the chats, these rows say whose a summary's sources are.
-        return moved.forget(still_deleted(session_ids), budget_s)
+        return moved.forget(session_ids, budget_s, still_deleted)
 
 
 @lru_cache(maxsize=1)

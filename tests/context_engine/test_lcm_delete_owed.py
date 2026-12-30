@@ -193,7 +193,7 @@ def test_a_very_long_chat_leaves_in_short_writes_and_the_tick_goes_on(chats, mon
     chats.move("gone")
     with moved_rows.moved_rows(chats.home / "lcm.db") as moved:
         monkeypatch.setattr(moved_rows, "STEP_S", 0)  # one batch of rows in each write
-        assert not moved.forget(["gone"], 0)
+        assert not moved.forget(["gone"], 0, set)
     assert len(chats.moved()["gone"]) == 60 - moved_rows._STEP_ROWS
     monkeypatch.setattr(session_retention, "CONTEXT_FORGET_BUDGET_S", 0)
     assert sessions_cmd._delete(chats.store, "gone")
@@ -240,6 +240,24 @@ def test_what_a_chat_stores_after_it_came_back_during_the_retry_stays(chats, mon
     assert chats.summaries() == {"of back", "of both"} and pasted[0].exists() and chats.rows("gone") == 0
 
 
+def test_a_chat_that_comes_back_between_two_archive_writes_keeps_the_rest(chats, monkeypatch):
+    chats.say("back", *(f"the walrus {n}" for n in range(60)))
+    chats.move("back")
+    chats.store.sessions.delete("back", media_root=str(chats.home / "media"))
+    monkeypatch.setattr(moved_rows, "STEP_S", 0)  # one batch of rows in each write
+    write, writes = moved_rows._delete_for_a_moment, []
+
+    def then_it_comes_back(*how):
+        writes.append(write(*how))
+        if len(writes) == 1:
+            _come_back(chats, "back")
+        return writes[-1]
+    monkeypatch.setattr(moved_rows, "_delete_for_a_moment", then_it_comes_back)
+    housekeeping_settled_results()
+    assert len(chats.moved()["back"]) == 60 - moved_rows._STEP_ROWS
+    assert not chats.store.maintenance.context_forget_due()
+
+
 def test_a_delete_is_still_owed_after_the_profile_switched_to_another_engine(chats):
     chats.say("gone", "the walrus")
     chats.store.sessions.delete("gone", media_root=str(chats.home / "media"))
@@ -275,6 +293,16 @@ def test_the_same_delete_command_again_goes_on_with_a_busy_store(chats, capsys, 
     assert capsys.readouterr().out == "Session '20261230_gone' is already deleted.\n" and chats.moved() == {}
     assert sessions_cmd._cmd_delete(command, persistence=chats.store) == 1
     assert "No session" in capsys.readouterr().out
+
+
+def test_the_full_id_of_a_deleted_chat_never_means_a_living_chat_it_is_the_start_of(chats, capsys):
+    chats.say("20261230_a", "the walrus")
+    chats.say("20261230_ab", "the heron")
+    chats.store.sessions.delete("20261230_a", media_root=str(chats.home / "media"))
+    assert not sessions_cmd._cmd_delete(SimpleNamespace(session_id="20261230_a", yes=True), persistence=chats.store)
+    assert capsys.readouterr().out == "Session '20261230_a' is already deleted.\n"
+    assert chats.rows("20261230_a") == 0 and chats.rows("20261230_ab") == 1
+    assert chats.store.sessions.get("20261230_ab") is not None
 
 
 def test_a_failed_look_at_what_is_owed_does_not_stop_the_index_pass(chats, monkeypatch):
