@@ -1777,6 +1777,67 @@ def test_compaction_commit_after_a_resume_leaves_the_resumed_route_and_usage(tmp
         reopened.close_all_db_handles()
 
 
+@pytest.mark.parametrize("resumed", [False, True], ids=["route-kept", "resume-during-summary"])
+def test_dispatched_compress_survives_a_reopen_of_the_real_store(tmp_path, resumed):
+    """/compress through the message dispatcher on a real store; only the model side is faked. After a reopen the
+    original transcript is intact, the child holds the summary, and the chat is on the child (or on the session
+    a /resume picked while the summary ran, with that session's token count)."""
+    from gateway.session import SessionStore
+    from tests.fixtures.storage_read import transcript_rows
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    from tests.gateway.restart_test_helpers import make_restart_runner
+
+    def _open():
+        return SessionStore(sessions_dir=tmp_path / "sessions", config=GatewayConfig())
+
+    history = _make_history()
+    summary = [history[0], {"role": "assistant", "content": "SUMMARY"}, history[-1]]
+    store = _open()
+    entry = store.get_or_create_session(_make_source())
+    parent, key = entry.session_id, entry.session_key
+    db = store._persistence_for_key(key)
+    seed_messages(db, parent, *history)
+    seed_session(db, "newer", "telegram")
+    store.update_session(key, last_prompt_tokens=43_210)
+    runner, _adapter = make_restart_runner()
+    runner.session_store = store
+    agent = _ack_agent(history)
+    agent.session_id = parent
+    agent._last_compaction_in_place = False
+
+    def _compress(*_args, **_kwargs):
+        seed_session(db, "child", "telegram", parent_session_id=parent)
+        agent.session_id = "child"
+        if resumed:
+            store.switch_session(key, "newer")
+            store.update_session(key, last_prompt_tokens=777)
+        return summary, ""
+
+    agent._compress_context.side_effect = _compress
+    try:
+        with (
+            patch("gateway.run._resolve_runtime_agent_kwargs", return_value={"api_key": "***"}),
+            patch("gateway.run._resolve_gateway_model", return_value="test-model"),
+            patch("run_agent.AIAgent", return_value=agent),
+        ):
+            reply = asyncio.run(runner._handle_message(_make_event()))
+    finally:
+        runner._shutdown_executor()
+        store.close_all_db_handles()
+
+    agent._compress_context.assert_called_once()
+    reopened = _open()
+    try:
+        db = reopened._persistence_for_key(key)
+        stored = {sid: [(m["role"], m["content"]) for m in transcript_rows(db, sid)] for sid in (parent, "child")}
+        assert stored[parent] == [(m["role"], m["content"]) for m in history], "original transcript changed"
+        assert stored["child"] == [(m["role"], m["content"]) for m in summary], reply
+        route = reopened.lookup_by_session_key(key)
+        assert (route.session_id, route.last_prompt_tokens) == (("newer", 777) if resumed else ("child", 0)), reply
+    finally:
+        reopened.close_all_db_handles()
+
+
 @pytest.mark.parametrize("agent_sid", ["parent", "child"], ids=["in-place", "rotated"])
 def test_a_route_that_moves_during_the_summary_is_neither_rewritten_nor_repointed(agent_sid):
     """The entry is live: when /resume moves it mid-summary, its new id is not the session that was compressed."""
