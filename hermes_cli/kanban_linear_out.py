@@ -147,7 +147,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
               "kanban_linear_out_move", "kanban_linear_out_history", cap.LINEAR_PANEL_TABLE, "kanban_linear_out_put_back",
               "kanban_linear_out_drift", "kanban_linear_out_drift_at",   # by the first finding (kanban_linear_drift)
-              "kanban_linear_out_person_proof", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # each created by its first row
+              "kanban_linear_out_person_proof", "kanban_linear_out_hold_end", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # by their first row
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 

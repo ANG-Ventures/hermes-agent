@@ -70,12 +70,13 @@ def _down(b, landed=False):
 # --- the one rule -----------------------------------------------------------------------------------------------------
 
 def _seen(b, step):
-    """Everything a sync or a release left, without the ids that are random and without what a hold's comment costs."""
-    asked = [op for op in b.fake.http[b.start:] if op not in ("Issue", "CommentCreate")]
+    """Everything a sync or a release left, without the ids that are random and without what a hold's comments cost. Only with
+    the switch a person release asks who the person was and writes an event (``test_kanban_linear_person_edits_said``)."""
+    asked = [op for op in b.fake.http[b.start:] if op not in ("Issue", "CommentCreate", "IssueEditors")]
     seen = [step["exit"], step["stdout"], step["stderr"], b.local, b.issue, b.fake.issues[b.iid], b.held, b.state, asked,
             b.rows("SELECT hash, sent_hash FROM kanban_linear_out_text WHERE field = 'priority'"),
-            b.rows("SELECT kind, payload, actor_profile FROM task_events WHERE kind = 'reprioritized' "
-                   "AND actor_profile LIKE 'linear:%' ORDER BY id")]
+            [row[1:] for row in b.rows("SELECT id, kind, payload, actor_profile FROM task_events WHERE kind = 'reprioritized' "
+                                       "AND actor_profile LIKE 'linear:%' ORDER BY id") if row[0] not in b.released]]
     text = json.dumps(seen, default=str, sort_keys=True).replace(b.card, "CARD")
     return re.sub(r"[0-9a-f]{8}-[0-9a-f-]{27}|enrollment [0-9a-f]{32}|quota: \d+|\d{4}-\d\d-\d\dT[\d:.]+Z?", "X", text)
 
@@ -83,7 +84,7 @@ def _seen(b, step):
 def _walk(b, seed, rounds=10):
     """Both sides change the priority, sends fail in every way, our record is lost, and holds are released."""
     rng, log = random.Random(seed), []
-    b.start = len(b.fake.http)
+    b.start, b.released, events = len(b.fake.http), set(), "SELECT id FROM task_events"
     for _ in range(rounds):
         op = rng.choice(("mine", "theirs", "both", "down", "landed", "unread", "dropped", "record_lost", "crossed", "release"))
         if op not in ("theirs", "release"):
@@ -96,7 +97,9 @@ def _walk(b, seed, rounds=10):
             b, priority=rng.randrange(5)), "dropped": lambda b: _drop(b, "_IssueUpdate", "_AttachmentCreate")}.get(op)
         up = up(b) if up else lambda: None
         release = op == "release" or b.held and rng.random() < 0.3
+        before = set(b.rows(events))
         step = b.run("linear-release", b.card, "--stands", rng.choice(("person", "agent"))) if release else b.sync()
+        b.released |= {n for n, in set(b.rows(events)) - before} if release else set()
         log.append((op, _seen(b, step)))
         up()
     return log
@@ -132,7 +135,7 @@ def test_a_priority_both_changed_is_held_until_a_release(b, stands, both):
     for title in (b.issue[0], HUMAN):
         b.fake.person_edit(b.iid, title=title)
         for _ in range(2):
-            assert b.sync()["exit"] == 3 and b.held == ["person_edit priority local=10 linear=1"] and b.said() == []
+            assert b.sync()["exit"] == 3 and b.held == ["person_edit priority local=10 linear=1"] and len(b.said()) == 1
             assert (b.local[2], b.issue[2]) == (10, 1) and b.local[0] != HUMAN
     _release(b, stands)
     for _ in range(2):
@@ -192,19 +195,22 @@ def test_a_priority_on_a_card_that_was_never_confirmed_is_the_boards(tmp_path, m
 @OFF_AND_ON
 @pytest.mark.parametrize("stands", ["person", "agent"])
 @pytest.mark.parametrize("mine", [75, 40], ids=["person_only", "both"])
-def test_a_priority_waits_while_a_text_is_held_and_the_release_decides_it_too(tmp_path, monkeypatch, all_assignees_spawnable,
-                                                                              mine, stands, on):
+def test_a_priority_waits_while_a_text_is_held_and_the_release_decides_one_both_changed(
+        tmp_path, monkeypatch, all_assignees_spawnable, mine, stands, on):
+    """One that only the person changed is imported after either release (t_7967fb54), but on a board without the switch."""
     b = Board(tmp_path, monkeypatch, on=on)
     b.edit("--title", AGENT, "--priority", str(mine))
     b.fake.person_edit(b.iid, title=HUMAN, priority=1)
     for _ in range(3):
-        assert b.sync()["exit"] == 3 and b.held == [f"person_edit title priority local={mine} linear=1"]
+        named = "" if on and mine == 75 else f" priority local={mine} linear=1"
+        assert b.sync()["exit"] == 3 and b.held == [f"person_edit title{named}"]
         assert (b.local[0], b.local[2], b.issue[0], b.issue[2]) == (AGENT, mine, HUMAN, 1) and len(b.said()) == on
     _release(b, stands)
-    for _ in range(2):
+    for sent in (False, True):   # beside a title of the agent's: by the poll after its send, as with no hold
         assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and b.local[0] == b.issue[0]
-        assert (b.local[0], b.local[2], b.issue[2]) == ((HUMAN, 90, 1) if stands == "person" else
-                                                        (AGENT, mine, lo.priority_bucket(mine)))
+        assert b.local[0] == (HUMAN if stands == "person" else AGENT)
+        assert (b.local[2], b.issue[2]) == ((90, 1) if stands == "person" else (mine, lo.priority_bucket(mine)) if named else
+                                            (90 if sent else 75, 1))
 
 
 @OFF_AND_ON
@@ -232,7 +238,7 @@ def test_a_text_hold_that_ends_by_itself_settles_no_priority(b, mine):
     """The same title on both sides ends it. What is left is as if there had been none: imported, or a collision."""
     b.edit("--title", AGENT, "--priority", str(mine))
     b.fake.person_edit(b.iid, title=HUMAN, priority=1)
-    assert b.sync()["exit"] == 3 and b.held == [f"person_edit title priority local={mine} linear=1"]
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title" + " priority local=40 linear=1" * (mine == 40)]
     b.fake.person_edit(b.iid, title=AGENT)
     for _ in range(2):
         b.sync()

@@ -254,7 +254,7 @@ def test_a_priority_a_rule_refuses_as_well_stops_no_sync(b):
     b.fake.person_edit(b.iid, title=HUMAN, priority=4)
     b.monkeypatch.setattr(kb, "edit_task", never)
     for _ in range(2):
-        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken priority local=75 linear=4"]
+        assert b.sync()["exit"] == 3 and b.held == ["person_edit title untaken"]
         assert b.local == (OLD, "alpha note", 75)
     b.monkeypatch.setattr(kb, "edit_task", edit)
     for _ in range(2):                                             # the priority by the poll after it
