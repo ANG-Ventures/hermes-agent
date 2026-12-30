@@ -41,8 +41,8 @@ WORKER_ENV = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE")
 _CARD = re.compile(r"(?:^|/)(?:kb-)?(t_[0-9a-f]{8})(?=/|$|[-_.])")
 _BLOCK = re.compile(r"^=== (\S+) \((failed|ok)\) ===$")
 _SNAPSHOT = re.compile(r"\S*hermes-check-tree-[^/\\\s]+[/\\]tree[/\\]?")
-# ``:27:5`` or ``:27,31`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits inside a name, a
-# rule id or an address (``test_case2.py``, ``E402``, ``10.0.0.5:8080``) say which finding it is and stay.
+# ``:27:5`` or ``:27,31`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits
+# inside a name, a rule id or an address (``test_case2.py``, ``E402``, ``10.0.0.5:8080``) say which finding it is and stay.
 _POSITION = re.compile(r"(?<!\d):\d+(?::\d+|(?:,\d+)+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")
 # Closing lines whose words change with the findings: "1 error" against "2 errors", "docs stale" against "docs current".
 _SUMMARY = re.compile(r"Found \d+ errors?\b|\[\*\] \d+ fixable\b|No fixes available \(|desktop design tokens: \d+ findings\b")

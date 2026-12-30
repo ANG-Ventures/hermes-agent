@@ -383,7 +383,8 @@ def _slice(changed: list[str], base: str, root: Path) -> list[str]:
     ledgers = [path.relative_to(root).as_posix() for path in (root / "fleet").glob("*.json")]
     texts = [(root / rel).read_text(encoding="utf-8", errors="replace") for rel in ledgers]
     texts += [gitio.git(REPO, "show", f"{base}:{rel}", check=False) for rel in changed if re.fullmatch(r"fleet/[^/]+\.json", rel)]
-    named = {text for ledger in texts for text in re.findall(r'"([^"\\\n]+)"', ledger) if not os.path.isabs(text)}
+    named = {text for ledger in texts for text in re.findall(r'"([^"\\\n]+)"', ledger)
+             if not os.path.isabs(text) and ".." not in text}
     return sorted(rel for rel in {*changed, *ledgers, *named} if os.path.isfile(root / rel))
 
 
