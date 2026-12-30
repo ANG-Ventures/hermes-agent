@@ -1876,19 +1876,19 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, moved=
         archive_chunks = getattr(engine, "_archive_chunks_for_messages", None)
         if callable(archive_chunks) and deleted_store_ids:
             archive_chunks(deleted_store_ids, connection=conn)
+        if moved is not None:
+            SummaryDAG.note_deleted_messages(conn, deleted_store_ids)
         nodes_deleted = 0
         purge = getattr(engine, "_purge_embeddings_for_nodes", None)
         while True:
-            deleted_ids = SummaryDAG.delete_node_batch(
-                conn,
-                (),
-                staged_scope=True,
-            )
+            deleted_ids = SummaryDAG.delete_node_batch(conn, (), staged_scope=True, users_delete=moved is not None)
             if not deleted_ids:
                 break
             nodes_deleted += len(deleted_ids)
             if callable(purge):
                 purge(deleted_ids, connection=conn)
+        if moved is not None:
+            SummaryDAG.note_shared_leftovers(conn, sure=moved.failure is None)
 
         lifecycle_scope = "temp_lcm_delete_lifecycle_scope"
         conn.execute(

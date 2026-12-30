@@ -109,7 +109,7 @@ _INDEX_BUDGET_S = 2.0
 
 def _clear_search_index(store) -> None:
     """A gateway does this on its next minute; a command may be the only process there is."""
-    from session_retention import finish_deletes
+    from session_retention import context_text_left, finish_deletes
     try:
         done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S)
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
@@ -118,12 +118,12 @@ def _clear_search_index(store) -> None:
         print("The words of what you deleted are still in the search index file. A running gateway clears them in the "
               "next minutes; without one, run: hermes sessions optimize")
     try:
-        left = store.maintenance.context_forget_due()
-    except Exception:  # health: allow BLE001 -- the store that cannot be read now was just as busy above
-        left = True
+        left = context_text_left(store)
+    except Exception as exc:  # health: allow BLE001 -- the store that cannot be read now was just as busy above
+        left = str(exc)
     if left:
-        print("Text of what you deleted is still in the context engine's store, which was busy or is large. A running "
-              "gateway removes it in the next minutes; without one, run 'hermes sessions delete' with its full id again")
+        print(f"Text of what you deleted is still in the context engine's store: {left}. A running gateway tries again "
+              "every minute; without one, run 'hermes sessions delete' with its full id again")
 
 
 def _print_dry_run_preview(candidates, filters) -> None:
@@ -456,7 +456,8 @@ def _cmd_export(args, *, persistence=None):
         # A backup includes protected rows; prune's keep rules must not omit them.
         filters["archived"] = None
         filters["include_pinned"] = True
-    if args.session_id and not persistence.sessions.resolve_id(args.session_id):
+    resolve = partial(_resolve_living, store=persistence) if getattr(args, "delete_after_verified", False) else persistence.sessions.resolve_id
+    if args.session_id and not resolve(args.session_id):
         return _not_found(args.session_id)
 
     def _redact(data):
@@ -745,25 +746,39 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
 
 # -- delete / prune / archive -------------------------------------------------
 
-def _is_a_deleted_one(store, session_id) -> bool:
-    return session_id in store.maintenance.context_forget_due()
+def _resolve_living(id_or_prefix, store):
+    """``resolve_id`` for a verb that deletes. The full id of a deleted chat can be the start of a living chat's: it
+    never means that one."""
+    resolved = store.sessions.resolve_id(id_or_prefix)
+    return None if resolved != id_or_prefix and store.runtime.retired_session(id_or_prefix) else resolved
+
+
+def _owed_ids(store, prefix) -> list[str]:
+    """The deleted chats the context engine's store is not known to be done with, whose id starts with *prefix*."""
+    return sorted(sid for sid in store.maintenance.context_forget_due() if sid.startswith(prefix))
 
 
 def _go_on_with_delete(store, id_or_prefix):
     """The delete command repeated: the chat is gone, and what the context engine still holds of it goes now."""
-    owed = [sid for sid in store.maintenance.context_forget_due() if sid.startswith(id_or_prefix)]
-    if id_or_prefix not in owed and len(owed) != 1:
+    if store.runtime.retired_session(id_or_prefix):
+        deleted = id_or_prefix
+    elif len(owed := _owed_ids(store, id_or_prefix)) == 1:
+        deleted = owed[0]
+    else:
         return _not_found(id_or_prefix)
-    print(f"Session '{id_or_prefix if id_or_prefix in owed else owed[0]}' is already deleted.")
+    print(f"Session '{deleted}' is already deleted.")
     _clear_search_index(store)
 
 
 def _cmd_delete(args, *, persistence=None):
-    resolved_session_id = persistence.sessions.resolve_id(args.session_id)
-    # A deleted chat's full id can also be the start of a living chat's.
-    if not resolved_session_id or (resolved_session_id != args.session_id
-                                   and _is_a_deleted_one(persistence, args.session_id)):
+    resolved_session_id = _resolve_living(args.session_id, persistence)
+    if not resolved_session_id:
         return _go_on_with_delete(persistence, args.session_id)
+    if args.yes and resolved_session_id != args.session_id and (owed := _owed_ids(persistence, args.session_id)):
+        # Nobody is asked, and the same command may have meant the deleted chat a minute ago.
+        print(f"'{args.session_id}' is ambiguous: session '{resolved_session_id}' exists, and {', '.join(map(repr, owed))} "
+              "was just deleted. Nothing was deleted; use the full id.")
+        return 1
     # The delete is honored (explicit id), but a pin is a "keep" flag: say so instead of silently destroying it.
     record = persistence.sessions.get(resolved_session_id)
     _pinned_note = " (this session is PINNED)" if record is not None and record.pinned else ""

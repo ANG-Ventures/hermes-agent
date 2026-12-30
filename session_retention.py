@@ -32,6 +32,14 @@ INDEX_SCRUB_BUDGET_S = 10.0
 #: Seconds a delete itself spends on what the context engine set aside of the chat; only a very long chat needs more.
 CONTEXT_FORGET_BUDGET_S = 2.0
 
+#: A chat stays on the list of what the context engine owes until a look this many seconds after the first clean one is
+#: clean too. The job that moves old messages to ``lcm-archive.db`` reads up to 2,000, then writes them there 0.5 s later,
+#: or after the 30 s it waits for a lock: a chat deleted in between is written back after the delete looked.
+CONTEXT_FORGET_CONFIRM_S = 120.0
+
+#: ``state_meta`` key: for each token of ``context_forget_due``, when the engine first held nothing of the chat, or why it still does.
+CONTEXT_FORGET_PROGRESS = "context.forget.progress.v1"
+
 
 @contextmanager
 def _bound_to_profile_of(store_home) -> Iterator[tuple[str, Optional[str]]]:
@@ -81,7 +89,7 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
 def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float) -> None:
     """A chat the user deleted also leaves the context engine's own store. The other reasons keep it there: an archived chat can come back, a repaired one lives on in another profile, and a retention prune only trims ``state.db``.
 
-    The delete's own transaction noted its chats in *store*. The note goes when the engine has dropped them; until then ``finish_deletes`` comes back, without *ids*. Runs under the store's profile."""
+    The delete's own transaction noted its chats in *store*. The note goes when the engine has dropped them and, ``CONTEXT_FORGET_CONFIRM_S`` later, still holds nothing; until then ``finish_deletes`` comes back, without *ids*. Runs under the store's profile."""
     due: Mapping[SessionId, str] = {}
     try:
         if store is not None:
@@ -92,13 +100,53 @@ def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float
 
         if owed := sorted({*ids, *due}):
             from plugins.context_engine import forget_sessions
-            if not forget_sessions(owed, budget_s, still_deleted):
-                logger.info("the context engine is still dropping the text of %d deleted session(s)", len(owed))
-            elif due:
-                store.maintenance.settle_context_forget(due)
+            left = None
+            try:
+                if not forget_sessions(owed, budget_s, still_deleted):
+                    left = "there is a lot of it"
+                    logger.info("the context engine is still dropping the text of %d deleted session(s)", len(owed))
+            except Exception as exc:
+                left = str(exc) or repr(exc)
+                raise
+            finally:
+                if due:
+                    _note_progress(store, due, left)
     except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
         logger.log(logging.WARNING if ids else logging.INFO,
                    "the context engine still holds the text of %d deleted session(s): %s", len({*ids, *due}), exc)
+
+
+def _progress(store) -> dict[str, float | str]:
+    return json.loads(store.state_meta.get(CONTEXT_FORGET_PROGRESS) or "{}")
+
+
+def _note_progress(store, due: Mapping[SessionId, str], left: Optional[str]) -> None:
+    """After a look at the chats in *due*: *left* says why the engine still holds text of them, None that it does not."""
+    before, now = _progress(store), time.time()
+    after: dict[str, float | str] = {}
+    confirmed = {}
+    for session_id, token in due.items():
+        clean_since = before.get(token)
+        if left is not None:
+            after[token] = left
+        elif not isinstance(clean_since, float) or clean_since > now:
+            after[token] = now
+        elif now - clean_since < CONTEXT_FORGET_CONFIRM_S:
+            after[token] = clean_since
+        else:
+            confirmed[session_id] = token
+    if confirmed:
+        store.maintenance.settle_context_forget(confirmed)
+    if after != before:
+        store.state_meta.set(CONTEXT_FORGET_PROGRESS, json.dumps(after))
+
+
+def context_text_left(store) -> Optional[str]:
+    """Why the context engine still holds text of a chat the user deleted; None when the last look found none."""
+    if not (due := store.maintenance.context_forget_due()):
+        return None
+    progress = _progress(store)
+    return next((why for token in due.values() if isinstance(why := progress.get(token, "it was not looked at yet"), str)), None)
 
 
 def _forget_in_api_stores(store_home: str | Path) -> bool:

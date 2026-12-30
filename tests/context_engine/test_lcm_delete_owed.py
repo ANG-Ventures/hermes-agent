@@ -36,20 +36,23 @@ class Chats:
             self.store.sessions.create(NewSession(session_id=session_id, source="cli"))
         return [self.engine._store.append(session_id, {"role": "user", "content": text}, source="cli") for text in texts]
 
-    def summarize(self, session_id, text, source_ids, source_type="messages"):
+    def summarize(self, session_id, text, source_ids, source_type="messages", depth=None):
         return self.engine._dag.add_node(SummaryNode(
-            session_id=session_id, depth=int(source_type == "nodes"), summary=text, source_ids=source_ids,
+            session_id=session_id, depth=int(source_type == "nodes") if depth is None else depth, summary=text, source_ids=source_ids,
             source_type=source_type, created_at=1.0))
 
-    def move(self, session_id):
-        """What ``lcm-archive-retention.py`` does with an idle chat."""
+    def move(self, session_id, then=lambda: None):
+        """What ``lcm-archive-retention.py`` does with an idle chat. *then* happens after it read the chat."""
         with closing(sqlite3.connect(self.home / "lcm.db")) as lcm, \
                 closing(sqlite3.connect(self.home / "lcm-archive.db")) as archive:
             columns = [row[1] for row in lcm.execute("PRAGMA table_info(messages)")]
             archive.execute("CREATE TABLE IF NOT EXISTS archived_messages(" + ", ".join(
                 name + (" INTEGER PRIMARY KEY" if name == "store_id" else "") for name in columns) + ", zcols TEXT)")
             archive.execute("CREATE INDEX IF NOT EXISTS idx_arc_session ON archived_messages(session_id, store_id)")
-            for row in lcm.execute("SELECT * FROM messages WHERE session_id = ?", (session_id,)).fetchall():
+            archive.commit()
+            rows = lcm.execute("SELECT * FROM messages WHERE session_id = ?", (session_id,)).fetchall()
+            then()
+            for row in rows:
                 packed = [zlib.compress(value.encode()) if name in PACKED and isinstance(value, str) else value
                           for name, value in zip(columns, row)]
                 archive.execute(f"INSERT INTO archived_messages VALUES ({','.join('?' * len(packed))}, ?)",
@@ -65,6 +68,13 @@ class Chats:
             for session_id, content in archive.execute("SELECT session_id, content FROM archived_messages"):
                 said.setdefault(session_id, []).append(zlib.decompress(content).decode())
         return said
+
+    def delete(self, *session_ids):
+        for session_id in session_ids:
+            assert sessions_cmd._delete(self.store, session_id)
+
+    def text_left(self):
+        return session_retention.context_text_left(self.store)
 
     def rows(self, session_id):
         return self.engine._store.connection.execute(
@@ -152,7 +162,7 @@ def test_a_delete_takes_the_chats_moved_messages_and_no_others(chats):
     assert sessions_cmd._delete(chats.store, "gone")
 
     assert chats.moved() == {"kept": ["the heron", "a second heron"]} and chats.rows("gone") == 0
-    assert chats.summaries() == {"of kept"} and not chats.store.maintenance.context_forget_due()
+    assert chats.summaries() == {"of kept"} and not chats.text_left()
     chats.engine.on_session_start("kept", platform="cli", context_length=200_000)
     assert "error" not in json.loads(lcm_expand({"node_id": kept}, engine=chats.engine))
 
@@ -200,7 +210,7 @@ def test_a_very_long_chat_leaves_in_short_writes_and_the_tick_goes_on(chats, mon
     assert len(chats.moved()["gone"]) == 60 - 2 * moved_rows._STEP_ROWS
     assert set(chats.store.maintenance.context_forget_due()) == {"gone"}
     housekeeping_settled_results()
-    assert chats.moved() == {} and not chats.store.maintenance.context_forget_due()
+    assert chats.moved() == {} and not chats.text_left()
 
 
 def test_a_chat_moved_by_the_weekly_job_and_not_deleted_keeps_everything(chats):
@@ -255,7 +265,7 @@ def test_a_chat_that_comes_back_between_two_archive_writes_keeps_the_rest(chats,
     monkeypatch.setattr(moved_rows, "_delete_for_a_moment", then_it_comes_back)
     housekeeping_settled_results()
     assert len(chats.moved()["back"]) == 60 - moved_rows._STEP_ROWS
-    assert not chats.store.maintenance.context_forget_due()
+    assert not chats.text_left()
 
 
 def test_a_delete_is_still_owed_after_the_profile_switched_to_another_engine(chats):
@@ -263,7 +273,7 @@ def test_a_delete_is_still_owed_after_the_profile_switched_to_another_engine(cha
     chats.store.sessions.delete("gone", media_root=str(chats.home / "media"))
     (chats.home / "config.yaml").write_text("context:\n  engine: compressor\n", encoding="utf-8")
     housekeeping_settled_results()
-    assert chats.rows("gone") == 0 and not chats.store.maintenance.context_forget_due()
+    assert chats.rows("gone") == 0 and not chats.text_left()
 
 
 def test_the_archive_of_another_store_in_the_folder_is_not_touched(chats, monkeypatch):
@@ -287,12 +297,10 @@ def test_the_same_delete_command_again_goes_on_with_a_busy_store(chats, capsys, 
     with closing(sqlite3.connect(chats.home / "lcm-archive.db", isolation_level=None)) as other:
         other.execute("BEGIN IMMEDIATE")
         assert not sessions_cmd._cmd_delete(command, persistence=chats.store)
-        assert "still in the context engine's store" in capsys.readouterr().out and chats.moved()
+        assert "still in the context engine's store: lcm-archive.db is busy" in capsys.readouterr().out and chats.moved()
         other.execute("ROLLBACK")
     assert not sessions_cmd._cmd_delete(command, persistence=chats.store)
     assert capsys.readouterr().out == "Session '20261230_gone' is already deleted.\n" and chats.moved() == {}
-    assert sessions_cmd._cmd_delete(command, persistence=chats.store) == 1
-    assert "No session" in capsys.readouterr().out
 
 
 def test_the_full_id_of_a_deleted_chat_never_means_a_living_chat_it_is_the_start_of(chats, capsys):
@@ -318,4 +326,229 @@ def test_a_chat_that_exists_again_is_not_cleared_by_the_tick(chats):
     chats.store.sessions.delete("back", media_root=str(chats.home / "media"))
     _come_back(chats, "back")
     housekeeping_settled_results()
-    assert chats.rows("back") == 1 and not chats.store.maintenance.context_forget_due()
+    assert chats.rows("back") == 1 and not chats.text_left()
+
+
+def _type_delete(chats, typed, **more):
+    return sessions_cmd._cmd_delete(SimpleNamespace(session_id=typed, yes=True, **more), persistence=chats.store)
+
+
+def _settle(chats, monkeypatch):
+    monkeypatch.setattr(session_retention, "CONTEXT_FORGET_CONFIRM_S", 0)
+    housekeeping_settled_results()
+    assert not chats.store.maintenance.context_forget_due()
+
+
+def test_the_full_id_of_a_deleted_chat_stays_its_own_after_the_cleanup(chats, capsys, monkeypatch):
+    chats.say("proj", "the walrus")
+    chats.say("proj-2", "the heron")
+    with closing(sqlite3.connect(chats.home / "lcm.db", isolation_level=None)) as other:
+        other.execute("BEGIN IMMEDIATE")
+        assert not _type_delete(chats, "proj")
+        assert "lcm.db is busy" in capsys.readouterr().out
+        other.execute("ROLLBACK")
+    housekeeping_settled_results()
+    _settle(chats, monkeypatch)
+    assert not _type_delete(chats, "proj")
+    assert capsys.readouterr().out == "Session 'proj' is already deleted.\n"
+    assert chats.store.sessions.get("proj-2") is not None and chats.rows("proj-2") == 1
+
+
+def test_an_export_that_deletes_does_not_take_a_deleted_chats_full_id_for_a_living_one(chats, capsys, tmp_path):
+    chats.say("proj", "the walrus")
+    chats.say("proj-2", "the heron")
+    chats.delete("proj")
+    assert sessions_cmd._cmd_export(SimpleNamespace(
+        session_id="proj", yes=True, delete_after_verified=True, format="md", output=str(tmp_path / "out"), only=None,
+        redact=False, dry_run=False, force=False, lineage="single"), persistence=chats.store) == 1
+    assert "No session 'proj'" in capsys.readouterr().out and chats.store.sessions.get("proj-2") is not None
+
+
+def test_a_prefix_of_a_living_and_a_just_deleted_chat_deletes_neither(chats, capsys):
+    chats.say("20261230_a", "the walrus")
+    chats.say("20261230_b", "the heron")
+    chats.store.sessions.delete("20261230_a", media_root=str(chats.home / "media"))
+    assert _type_delete(chats, "20261230") == 1
+    said = capsys.readouterr().out
+    assert "ambiguous" in said and "'20261230_a'" in said and "'20261230_b'" in said
+    assert chats.store.sessions.get("20261230_b") is not None and chats.rows("20261230_b") == 1
+
+
+def test_rows_the_weekly_job_commits_after_the_delete_go_on_a_later_tick(chats, monkeypatch):
+    chats.say("gone", *(f"the walrus {n}" for n in range(50)))
+    chats.move("gone", then=lambda: chats.delete("gone"))
+    assert len(chats.moved()["gone"]) == 50 and chats.rows("gone") == 0
+    housekeeping_settled_results()
+    assert chats.moved() == {} and set(chats.store.maintenance.context_forget_due()) == {"gone"}
+    _settle(chats, monkeypatch)
+
+
+@pytest.mark.parametrize("order", ["ab", "ba", "abc", "bca", "cba"])
+@pytest.mark.parametrize("moved", ["", "ab"])
+def test_a_summary_goes_with_the_last_chat_it_covers(chats, monkeypatch, order, moved):
+    own = chats.summarize("a", "of a", chats.say("a", "the walrus"))
+    others = [message for chat in sorted(order)[1:] for message in chats.say(chat, "the heron")]
+    chats.summarize("a", "of all", [own, chats.summarize("a", "of the others", others)], "nodes")
+    chats.say("living", "x")
+    for chat in moved:
+        chats.move(chat)
+    for chat in order[:-1]:
+        chats.delete(chat)
+        _settle(chats, monkeypatch)
+        assert "of all" in chats.summaries()
+        assert ("of a" in chats.summaries()) == ("a" not in order[:order.index(chat) + 1])
+    chats.delete(order[-1])
+    assert chats.summaries() == set()
+    assert chats.engine._store.connection.execute("SELECT COUNT(*) FROM lcm_deleted_chats").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("order", [("old", "new"), ("new", "old")])
+def test_a_summary_that_new_carried_over_goes_with_the_last_chat_it_covers(chats, monkeypatch, order):
+    chats.engine.on_session_start("old", platform="cli", context_length=200_000)
+    leaf = chats.summarize("old", "low", chats.say("old", "the walrus"))
+    middle = chats.summarize("old", "middle", [leaf], "nodes")
+    chats.summarize("old", "high", [middle], "nodes", depth=2)
+    chats.engine.on_session_reset()
+    chats.engine.on_session_start("new", platform="cli", context_length=200_000)
+    assert chats.engine.carry_over_new_session_context("old", "new") == 1
+    chats.say("new", "x")
+    assert chats.summaries() == {"high"}
+    chats.delete(order[0])
+    _settle(chats, monkeypatch)
+    assert chats.summaries() == {"high"}
+    chats.delete(order[1])
+    assert chats.summaries() == set()
+
+
+def test_a_deleted_chat_that_came_back_keeps_the_summary_it_left(chats, monkeypatch):
+    """It stayed for ``b``; when that goes, the chat it is in is a living one again."""
+    chats.summarize("a", "of both", chats.say("a", "the walrus") + chats.say("b", "the heron"))
+    chats.delete("a")
+    _settle(chats, monkeypatch)
+    _come_back(chats, "a")
+    chats.delete("b")
+    assert chats.summaries() == {"of both"}
+
+
+@pytest.mark.parametrize("sound", [0, 4096])  # 4096: the file opens, and the rows cannot be read
+def test_a_damaged_archive_does_not_keep_the_chat_in_lcm_db(chats, capsys, monkeypatch, sound):
+    chats.summarize("gone", "of both", chats.say("kept", "the heron") + chats.say("gone", "the walrus"))
+    chats.summarize("gone", "of gone", chats.say("gone", "the walrus again"))
+    for chat in ("kept", "gone"):
+        chats.move(chat)
+    chats.say("gone", "the walrus came back")
+    archive = chats.home / "lcm-archive.db"
+    whole = archive.read_bytes()
+    archive.write_bytes(whole[:sound] + b"not a database, " * ((len(whole) - sound) // 16))
+    assert not _type_delete(chats, "gone")
+    assert chats.rows("gone") == 0 and "of both" in chats.summaries()
+    said = capsys.readouterr().out
+    assert "lcm-archive.db could not be read" in said and "busy" not in said
+    archive.write_bytes(whole)
+    housekeeping_settled_results()
+    assert chats.moved() == {"kept": ["the heron"]} and chats.summaries() == {"of both"} and not chats.text_left()
+    _settle(chats, monkeypatch)
+    chats.delete("kept")
+    assert chats.summaries() == set()
+
+
+def test_a_tick_clears_another_profiles_store_and_not_its_own(chats):
+    chats.say("same-id", "the heron")
+    home = chats.home / "profiles" / "other"
+    home.mkdir(parents=True)
+    (home / "config.yaml").write_text("context:\n  engine: lcm\n", encoding="utf-8")
+    engine = LCMEngine(config=LCMConfig(), hermes_home=str(home))
+    with open_persistence(profile_scope(home=home)) as store:
+        store.sessions.create(NewSession(session_id="same-id", source="cli"))
+        engine._store.append("same-id", {"role": "user", "content": "the walrus"}, source="cli")
+        store.sessions.delete("same-id", media_root=str(home / "media"))
+        session_retention.finish_deletes(store)
+    assert engine._store.connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    engine.shutdown()
+    assert chats.rows("same-id") == 1
+
+
+def test_the_archive_is_locked_while_it_asks_if_the_chat_is_still_deleted(chats):
+    chats.say("gone", "the walrus")
+    chats.move("gone")
+    asked = []
+
+    def still_deleted(session_ids):
+        with closing(sqlite3.connect(chats.home / "lcm-archive.db", timeout=0, isolation_level=None)) as job:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                job.execute("BEGIN IMMEDIATE")
+        asked.append(set(session_ids))
+        return set(session_ids)
+    with moved_rows.moved_rows(chats.home / "lcm.db") as moved:
+        assert moved.forget(["gone"], 10, still_deleted)
+    assert asked == [{"gone"}] and chats.moved() == {}
+
+
+def test_the_archive_is_free_between_two_writes_for_as_long_as_it_was_locked(chats, monkeypatch):
+    chats.say("gone", *(f"the walrus {n}" for n in range(60)))
+    chats.move("gone")
+    now, paused = [0.0], []
+
+    def monotonic():
+        now[0] += 0.05
+        return now[0]
+    monkeypatch.setattr(moved_rows, "time", SimpleNamespace(monotonic=monotonic, sleep=paused.append))
+    monkeypatch.setattr(moved_rows, "STEP_S", 0)
+    write, held = moved_rows._delete_for_a_moment, []
+
+    def noting(*how):
+        rows, seconds = write(*how)
+        held.append(seconds)
+        return rows, seconds
+    monkeypatch.setattr(moved_rows, "_delete_for_a_moment", noting)
+    with moved_rows.moved_rows(chats.home / "lcm.db") as moved:
+        assert moved.forget(["gone"], 1000, set)
+    assert len(held) == 3 and paused == held and min(held) > 0
+
+
+def test_a_summary_over_a_summary_of_a_living_chat_stays_though_all_messages_are_the_deleted_chats(chats):
+    carried = chats.summarize("kept", "carried", chats.say("gone", "the walrus"))
+    chats.say("kept", "x")
+    chats.summarize("gone", "over it", [carried], "nodes")
+    chats.delete("gone")
+    assert chats.summaries() == {"carried", "over it"}
+    chats.delete("kept")
+    assert chats.summaries() == set()
+
+
+@pytest.mark.parametrize("verb", ["delete", "delete_many"])
+def test_no_commit_shows_a_chat_as_owed_while_its_session_is_there(chats, monkeypatch, verb):
+    """A look at what is owed drops the note of a chat that has a session, and nothing would clear the stores then."""
+    for session_id in ("one", "two"):
+        chats.say(session_id, "the walrus")
+    holder = raw_holder(chats.store)
+    write, noted = type(holder)._execute_write, []
+
+    def then_look(self, *args, **kwargs):
+        result = write(self, *args, **kwargs)
+        with closing(sqlite3.connect(chats.home / "state.db")) as reader:
+            noted.append({key.rpartition(".")[2] for (key,) in reader.execute(
+                "SELECT key FROM state_meta WHERE key LIKE 'context.forget.due.v1.%'")})
+            assert not noted[-1] & {row[0] for row in reader.execute("SELECT id FROM sessions")}
+        return result
+    monkeypatch.setattr(type(holder), "_execute_write", then_look)
+    if verb == "delete":
+        chats.delete("one", "two")
+    else:
+        chats.store.sessions.delete_many(["one", "two"], media_root=str(chats.home / "media"))
+    assert set().union(*noted) == {"one", "two"}
+
+
+def test_a_damaged_archive_at_the_last_delete_does_not_lose_track_of_the_summary(chats, monkeypatch):
+    chats.summarize("first", "of both", chats.say("first", "the walrus") + chats.say("last", "the heron"))
+    chats.move("last")
+    chats.delete("first")
+    _settle(chats, monkeypatch)
+    archive = chats.home / "lcm-archive.db"
+    whole = archive.read_bytes()
+    archive.write_bytes(b"not a database, " * 1024)
+    chats.delete("last")
+    assert chats.summaries() == {"of both"}
+    archive.write_bytes(whole)
+    housekeeping_settled_results()
+    assert chats.summaries() == set() and chats.moved() == {} and not chats.text_left()

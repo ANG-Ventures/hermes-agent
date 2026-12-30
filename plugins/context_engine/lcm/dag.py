@@ -219,6 +219,15 @@ class SummaryDAG:
             CREATE INDEX IF NOT EXISTS idx_nodes_session_depth_node
                 ON summary_nodes(session_id, depth, node_id);
 
+            -- Whose a summary is, once its sources are gone (fork, t_5b429613): ids, no text.
+            -- A node that went: its sources, or none when all it was made from is of chats a user deleted.
+            CREATE TABLE IF NOT EXISTS lcm_gone_nodes (
+                node_id INTEGER PRIMARY KEY, source_type TEXT NOT NULL, source_ids TEXT NOT NULL);
+            -- The messages of the chats a user deleted.
+            CREATE TABLE IF NOT EXISTS lcm_deleted_messages (store_id INTEGER PRIMARY KEY);
+            -- The deleted chats that still have a node here, because it also covers a living chat.
+            CREATE TABLE IF NOT EXISTS lcm_deleted_chats (session_id TEXT PRIMARY KEY) WITHOUT ROWID;
+
             CREATE TABLE IF NOT EXISTS metadata (
                 key TEXT PRIMARY KEY,
                 value TEXT
@@ -314,7 +323,8 @@ class SummaryDAG:
                 f"INSERT INTO {_DELETE_SESSION_SCOPE_TABLE}(session_id) VALUES(?)",
                 ((value,) for value in normalized[offset:offset + _DELETE_SESSION_SCOPE_INSERT_CHUNK]),
             )
-        conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_SHARED_NODES_TABLE}(node_id INTEGER PRIMARY KEY)")
+        conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_SHARED_NODES_TABLE}("
+                     "node_id INTEGER PRIMARY KEY, unknown INTEGER NOT NULL DEFAULT 0)")
         conn.execute(f"DELETE FROM {_SHARED_NODES_TABLE}")
         if moved is not None:
             SummaryDAG._stage_shared_nodes(conn, moved, set(normalized))
@@ -326,22 +336,50 @@ class SummaryDAG:
         """Open the write transaction of a delete with its scope staged. Staging reads every source of every node, which
         took 4.6 s for a chat of 400,000 messages, so it runs before the lock is taken, and again under it only when
         the scope has other nodes by then. ``still_deleted`` is asked under the lock, where no chat can store anything:
-        one that has come back leaves the scope with all it has."""
+        one that has come back leaves the scope with all it has. With ``moved``, the scope takes in the chats deleted
+        earlier that left a shared node here: this delete may take the last living chat it covers."""
+        def scope() -> set[str]:
+            asked = set(session_ids)
+            if moved is not None:
+                asked.update(row[0] for row in conn.execute("SELECT session_id FROM lcm_deleted_chats"))
+            return asked if still_deleted is None else set(still_deleted(asked))
+
         scoped = (f"SELECT n.node_id FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope "
                   "JOIN summary_nodes AS n ON n.session_id = scope.session_id ORDER BY n.node_id")
+        if moved is not None:
+            theirs = moved.noted()
+            for at in range(0, len(theirs), 10_000):  # a write each; what a chat that comes back has is found before this
+                SummaryDAG.note_deleted_messages(conn, theirs[at:at + 10_000])
+                conn.commit()
+        before = scope()
         conn.execute("BEGIN")
-        SummaryDAG.stage_delete_session_scope(conn, session_ids, moved=moved)
+        SummaryDAG.stage_delete_session_scope(conn, before, moved=moved)
         staged = conn.execute(scoped).fetchall()
         conn.commit()
         conn.execute("BEGIN IMMEDIATE")
-        left = set(session_ids) if still_deleted is None else still_deleted(session_ids)
-        if left != set(session_ids) or conn.execute(scoped).fetchall() != staged:
+        left = scope()
+        if left != before or conn.execute(scoped).fetchall() != staged:
             SummaryDAG.stage_delete_session_scope(conn, left, moved=moved)
+
+    @staticmethod
+    def note_deleted_messages(conn: sqlite3.Connection, store_ids: Collection[int]) -> None:
+        conn.executemany("INSERT OR IGNORE INTO lcm_deleted_messages(store_id) VALUES(?)", ((i,) for i in store_ids))
+
+    @staticmethod
+    def note_shared_leftovers(conn: sqlite3.Connection, *, sure: bool) -> None:
+        """Of the scope, whose nodes were just deleted, keep the chats that left one because of a living chat. A node
+        whose sources are nowhere never goes, so it is not looked at again; unless not *sure*: the archive could not be
+        read."""
+        if sure:
+            conn.execute("DELETE FROM lcm_deleted_chats")
+        conn.execute(f"INSERT OR IGNORE INTO lcm_deleted_chats(session_id) SELECT n.session_id FROM {_SHARED_NODES_TABLE} "
+                     "AS shared JOIN summary_nodes AS n ON n.node_id = shared.node_id WHERE NOT (shared.unknown AND ?)", (sure,))
 
     @staticmethod
     def _stage_shared_nodes(conn: sqlite3.Connection, moved: MovedRows, session_ids: set[str]) -> None:
         """Walk each scoped node's whole source tree. It is shared when a node or a message in there is of another
-        session. A source that is nowhere proves nothing: the node stays too, because a wrong delete cannot be undone."""
+        session. A source that is gone counts as what the delete or ``/new`` that took it noted. One without a note
+        proves nothing: the node stays too, because a wrong delete cannot be undone."""
         conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {_NODE_SOURCES_TABLE}("
                      "root_id INTEGER, source_type TEXT, source_id INTEGER)")
         conn.execute(f"DELETE FROM {_NODE_SOURCES_TABLE}")
@@ -353,10 +391,12 @@ class SummaryDAG:
                 JOIN summary_nodes AS n ON n.session_id = scope.session_id
                 JOIN json_each(n.source_ids) AS j
                 UNION
-                SELECT walk.root_id, child.source_type, CAST(j.value AS INTEGER)
+                SELECT walk.root_id, COALESCE(child.source_type, gone.source_type), CAST(j.value AS INTEGER)
                 FROM walk
-                JOIN summary_nodes AS child ON walk.source_type = 'nodes' AND child.node_id = walk.source_id
-                JOIN json_each(child.source_ids) AS j
+                LEFT JOIN summary_nodes AS child ON child.node_id = walk.source_id
+                LEFT JOIN lcm_gone_nodes AS gone ON gone.node_id = walk.source_id
+                JOIN json_each(COALESCE(child.source_ids, gone.source_ids, '[]')) AS j
+                WHERE walk.source_type = 'nodes'
             )
             INSERT INTO {_NODE_SOURCES_TABLE} SELECT root_id, source_type, source_id FROM walk
             """
@@ -375,21 +415,25 @@ class SummaryDAG:
             f"AND NOT EXISTS (SELECT 1 FROM {table} AS source WHERE source.{key} = walk.source_id)", (source_type,),
         ).fetchall()] for source_type, table, key in (
             ("messages", "messages", "store_id"), ("nodes", "summary_nodes", "node_id"))}
+        # lcm-archive.db before the notes: a deleted chat that came back can have messages there again.
         others, nowhere = moved.not_theirs(absent["messages"], session_ids)
         SummaryDAG._keep_nodes_over(conn, "messages", others)
-        unknown = (SummaryDAG._keep_nodes_over(conn, "messages", nowhere)
-                   + SummaryDAG._keep_nodes_over(conn, "nodes", absent["nodes"]))
+        unknown = sum(SummaryDAG._keep_nodes_over(conn, source_type, source_ids, but_in=noted) for source_type, source_ids, noted in (
+            ("messages", nowhere, "SELECT store_id FROM lcm_deleted_messages"),
+            ("nodes", absent["nodes"], "SELECT node_id FROM lcm_gone_nodes")))
         if unknown:
             logger.info("LCM keeps %d summary node(s) of deleted session(s): what they were made from is in neither "
                         "lcm.db nor lcm-archive.db, so they may also cover another session", unknown)
 
     @staticmethod
-    def _keep_nodes_over(conn: sqlite3.Connection, source_type: str, source_ids: Collection[int]) -> int:
-        """Stage the scoped nodes with one of these sources as shared; returns how many were not yet."""
+    def _keep_nodes_over(conn: sqlite3.Connection, source_type: str, source_ids: Collection[int], *, but_in: str = "") -> int:
+        """Stage the scoped nodes with one of these sources as shared; returns how many were not yet. With *but_in*,
+        the ids that are noted, the other sources are of an unknown chat."""
         return conn.execute(
-            f"INSERT OR IGNORE INTO {_SHARED_NODES_TABLE}(node_id) SELECT root_id FROM {_NODE_SOURCES_TABLE} "
-            "WHERE source_type = ? AND source_id IN (SELECT value FROM json_each(?))",
-            (source_type, json.dumps(sorted(source_ids))),
+            f"INSERT OR IGNORE INTO {_SHARED_NODES_TABLE}(node_id, unknown) SELECT root_id, ? FROM {_NODE_SOURCES_TABLE} "
+            "WHERE source_type = ? AND source_id IN (SELECT value FROM json_each(?))"
+            + (f" AND source_id NOT IN ({but_in})" if but_in else ""),
+            (bool(but_in), source_type, json.dumps(sorted(source_ids))),
         ).rowcount
 
     @staticmethod
@@ -400,8 +444,12 @@ class SummaryDAG:
         min_depth: int | None = None,
         batch_size: int = 256,
         staged_scope: bool = False,
+        users_delete: bool = False,
     ) -> list[int]:
         """Delete and return one deterministic, SQL-bounded node-id batch.
+
+        A node that goes leaves its sources in ``lcm_gone_nodes`` when a summary above it stays (``min_depth``), and
+        with ``users_delete`` only that it is gone: a node that is deleted then covers no chat but deleted ones.
 
         The caller owns transaction boundaries. Temporal invalidation remains
         trigger-owned; the returned exact ids are for external consumers such
@@ -427,6 +475,13 @@ class SummaryDAG:
         node_ids = [int(row[0]) for row in rows]
         if node_ids:
             id_placeholders = ",".join("?" for _ in node_ids)
+            if users_delete or (min_depth is not None and conn.execute(
+                    f"SELECT 1 FROM {_DELETE_SESSION_SCOPE_TABLE} AS scope JOIN summary_nodes AS n "
+                    "ON n.session_id = scope.session_id WHERE n.depth >= ? LIMIT 1", (int(min_depth),)).fetchone()):
+                conn.execute(
+                    "INSERT OR REPLACE INTO lcm_gone_nodes(node_id, source_type, source_ids) SELECT node_id, source_type, "
+                    f"iif(?, '[]', source_ids) FROM summary_nodes WHERE node_id IN ({id_placeholders})",
+                    (users_delete, *node_ids))
             conn.execute(
                 f"DELETE FROM summary_nodes WHERE node_id IN ({id_placeholders})",
                 node_ids,
