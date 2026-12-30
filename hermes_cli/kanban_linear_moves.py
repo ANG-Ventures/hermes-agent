@@ -21,7 +21,7 @@ import sqlite3
 from types import SimpleNamespace
 from typing import Any, Iterable, NamedTuple, Optional
 
-from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo
+from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_person as person
 from hermes_cli import kanban_status_move as status_move
 from hermes_cli.kanban_workflow import ARCHIVED, DEFAULT_STATUSES, DEFAULT_WORKFLOW
 
@@ -89,7 +89,35 @@ def reconcile_status_requests(conn: sqlite3.Connection, transport: Any) -> None:
             with lo._txn(conn):
                 state = cap._state(conn, "card", card)
                 if state and state["status"].capitalize() == live:
+                    if lo.status_hold(conn, card).endswith(lo.LOST):   # this one is said in Linear, so its end is too
+                        person._end_hold(conn, card, "the status here in Linear and on the kanban board is the same now")
                     lo.drop_status_hold(conn, card)
+
+
+def bare(card: dict) -> bool:
+    """``card``, the entry of our record, names neither status nor priority: written after the record before it was lost."""
+    return bool(card) and not {"status", "priority"} & card.keys()
+
+
+def release(conn: sqlite3.Connection, card: str, reason: str, first: dict, stands: str) -> dict:
+    """``linear-release`` on a status hold. Refused, but for ``agent`` beside a lost record (``lo.LOST``): nothing there says
+    which side moved, so no sync ends the hold when only the board did. The next send may then write the board's status over
+    the state the hold names, once, and its record is whole. A state seen only now is put in the hold and asked about.
+    Returns the status that was found."""
+    from hermes_cli.kanban_linear_transport import linear_id
+    live, task = str(first.get("status_request")), kb.get_task(conn, card)
+    if stands != "agent" or task is None or not first.get("record_lost") or not reason.startswith("status_request "):
+        raise lo.LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
+    if live != lo.write_back(conn, card) and not reason.endswith(f" linear={live}{lo.LOST}"):
+        now = lo.status_request(conn, card, task.status, live, True)
+        raise lo.LinearOutRefused("linear_status_request", f"refused: {card} is held for something else by now ({now}). Look at "
+                                  "it, then release again")
+    (rid,) = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?", (card,)).fetchone()
+    with lo._txn(conn):
+        _save(conn, card, linear_id(rid), None, live, write_back=live)   # no entry: an answer is not what lets it be written
+        person._end_hold(conn, card, "it was released with `--stands agent`, which keeps the board's status")
+        lo.mark_card(conn, card)
+    return {"status": live}
 
 
 def _moved_again(conn: sqlite3.Connection, card: str, move: Any, dry_run: bool) -> str:

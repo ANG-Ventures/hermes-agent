@@ -185,7 +185,7 @@ def test_create_answered_duplicate_leaves_a_persons_status_and_asks(board):
     fake.person_edit(iid, state="state-done")
     fake.hide[iid] = len(lt.READ_DELAYS) + 1
     out = lo.flush(board, a, tr)
-    assert (out.status, out.reason) == (lo.CONFLICT, f"status_request local={kb.get_task(board, a).status} linear=Done")
+    assert (out.status, out.reason) == (lo.CONFLICT, f"status_request local={kb.get_task(board, a).status} linear=Done record=lost")
     assert fake.issues[iid]["state"] == "state-done" and "IssueUpdate" not in fake.ops()
     (record,) = fake.issues[iid]["attachments"].values()
     assert not {"status", "priority"} & record["metadata"]["card"].keys()   # neither was ever sent, so none is named

@@ -73,6 +73,7 @@ REFUSE_HARD_DELETE = "linear_no_hard_delete"
 REFUSE_ORIGIN_LINE = "linear_origin_line"   # H1: release --stands person over a Linear text led by ``origin:``
 REFUSE_MARK = "linear_mask_mark"   # t_1e895c38: release --stands person over a Linear text with a changed mark
 ORIGIN_LINE = "origin_line_in_linear"        # H1: the hold reason of a Linear description led by ``origin:``
+LOST = " record=lost"   # ends a status hold's reason: our record names no status, so there a release may decide
 REFUSE_REPAIR = "linear_needs_repair"   # enrolled for Linear, but its outbound state belongs to no live enrollment
 TEXT_FIELDS = ("title", "body")  # body = the Linear description
 GUARDED = (*TEXT_FIELDS, "priority")   # B3: the guarded tuple; priority is kept as its Linear bucket (0-4)
@@ -851,12 +852,12 @@ def spend_write_back(conn: sqlite3.Connection, card: str) -> None:
         conn.execute("UPDATE kanban_linear_out_move SET write_back = NULL WHERE card = ?", (card,))
 
 
-def status_request(conn, card, local, live):
+def status_request(conn, card, local, live, lost=False):
     """Record observed drift without applying a workflow transition or clearing a text hold. None, nothing recorded:
-    the next send may write over ``live`` (:func:`write_back`)."""
+    the next send may write over ``live`` (:func:`write_back`). ``lost``: our record does not say whose the status is (:data:`LOST`)."""
     if live == write_back(conn, card):
         return None
-    reason = f"status_request local={local} linear={live}"
+    reason = f"status_request local={local} linear={live}{LOST if lost else ''}"
     with kb.write_txn(conn, allow_nested=True):
         conn.execute("INSERT INTO kanban_linear_out_conflict (kind,key,generation,reason) VALUES ('card',?,0,?) "
                      "ON CONFLICT(kind,key) DO UPDATE SET reason=excluded.reason, comment_handle=NULL "
@@ -961,8 +962,7 @@ def _before_send(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict]
     ``CONFLICT`` when a person changed the card's text or a confirmed comment has diverged, None = send it (card
     text about to be sent is stored first). ``verdict``: of ``kanban_linear_person.judge``, for a ``person_edits`` card."""
     if rev.kind == "card" and remote and remote.get("status_request"):
-        reason = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
-        if reason:
+        if reason := status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"], remote.get("record_lost")):
             return CONFLICT, reason
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
@@ -1015,7 +1015,7 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         if not raised:   # the one write over the person's state went out: a state still off is a new request
             with _txn(conn):
                 spend_write_back(conn, rev.key)
-        held = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+        held = status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"], remote.get("record_lost"))
         return (CONFLICT, held) if held else (PENDING, reason)
     if _matches(remote, rev.payload, _loose(conn, rev)):
         _confirm(conn, rev, remote)
@@ -1568,8 +1568,9 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
         reason = str(conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                                   (card,)).fetchone()[0])
-        if reason.startswith("status_request ") or first.get("status_request"):
-            raise LinearOutRefused("linear_status_request", "Resolve the workflow state, not the text")
+        from hermes_cli import kanban_linear_moves as moves, kanban_linear_person as person
+        if reason.startswith("status_request ") or first.get("status_request") not in (None, write_back(conn, card)):
+            return moves.release(conn, card, reason, first, stands)
         live = _guarded(first)
         # B3: the found tuple becomes the confirmed one. Priority is a held field when the hold named it or Linear's
         # bucket is off the confirmed one now: ``person`` takes Linear's value (its bucket, read whatever it now
@@ -1579,7 +1580,6 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         held_priority = " priority " in f"{reason} " or (
             prior is not None and prior != _guard("priority", live["priority"]))
         if getattr(transport, "person_edits", False):
-            from hermes_cli import kanban_linear_person as person
             return person.release(conn, transport, card, reason, first, stands)
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.

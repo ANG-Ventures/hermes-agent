@@ -134,7 +134,12 @@ class _Reader:
 
     def hold(self, card: str, status: str) -> Optional[Hold]:
         from hermes_cli import kanban_linear_drift as drift, kanban_linear_out as lo
-        if (reason := self.conflicts.get(card)) is not None:
+        if (reason := self.conflicts.get(card)) is not None and reason.endswith(lo.LOST):
+            from hermes_cli.kanban_linear_person import _command
+            return Hold(lo.REFUSE_CONFLICT, "The card's record in Linear was lost, so nothing says which side moved the status, "
+                        "and the card cannot be claimed or sent until both sides show the same status or "
+                        f"{_command(self.conn, card, 'agent')} lets the board's stand.", reason)
+        if reason is not None:
             return Hold(lo.REFUSE_CONFLICT, _CONFLICT_TEXT.get(reason.split(" ")[0], _CONFLICT_OTHER), reason)
         if (drifted := drift.hold(self.conn, card)) is not None:   # t_45676716: what the last sync found done in Linear
             return Hold(*drifted)

@@ -63,7 +63,7 @@ from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_mask as km, kanban_linear_person as person, kanban_linear_secret_release as sr
-from hermes_cli import kanban_linear_split_index as si
+from hermes_cli import kanban_linear_moves as moves, kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_attribution import AttributionUpgrade
@@ -1242,7 +1242,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 or meta.get("task_id") != task or card.get("id") != task
                 or ("native" in meta and meta["native"] != issue["id"])
                 or not isinstance(card.get("title"), str) or not isinstance(card.get("body"), str)
-                or not (bare and not {"status", "priority"} & card.keys()) and (
+                or not (bare and moves.bare(card)) and (
                     card.get("status") not in eg.STATUSES or type(card.get("priority")) is not int)
                 or any(not isinstance(meta.get(k), dict) for k in ("comments", "links"))):
             return None
@@ -1421,7 +1421,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
     def _lost_record(self: Any, rev: lo.Revision, issue: dict, fields: dict) -> bool:
         """Our issue has no record of ours: only the record goes back, or it is refused. True: Linear's state is off the card's.
         That is not sent, for only the lost record said whose move it is, and the new one names neither status nor priority, so
-        no person's move is judged by it: the read-back holds the card (``status_request``) until both sides agree."""
+        no person's move is judged by it: the read-back holds the card (``status_request``) until both sides agree or a release."""
         live = issue.get("priority")
         if (self.large and issue.get("title") != fields["title"]) or not (
                 _same(issue.get("title"), fields["title"])
@@ -1768,7 +1768,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         facts = {}
         request = self._status_request(issue, meta, local.get("status"))
         if request:
-            facts["status_request"] = request
+            facts.update(status_request=request, record_lost=moves.bare(card))
         from hermes_cli import kanban_linear_checkpoint as cp
         checkpoint = self.conn is not None and cp._present(self.conn)
         if self.large or native or checkpoint:
@@ -2192,7 +2192,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                               updated_at=(revision or "") if native else (revision or EPOCH),
                               actor=str(actor or "unknown"), task_id=task, title=title, description=description,
                               priority=priority, comments=comments, native_record=native, creator=creator, hold=hold,
-                              comment_changes=changes,
+                              comment_changes=changes, record_lost=moves.bare(card),
                               verified_human=intake._provider_human(creator, n.get("id"), app, active) if native else None,
                               status_request=request, observed_status=(state.get("name") or "unknown") if rid else None,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)

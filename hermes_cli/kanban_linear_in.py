@@ -128,6 +128,7 @@ class RemoteIssue:
     verified_human: Optional[object] = None
     native_record: bool = False     # already bound by an OUT record: never fall back to generic intake
     status_request: Optional[str] = None
+    record_lost: bool = False       # our record names neither status nor priority (LinearTransport._lost_record)
     observed_status: Optional[str] = None
     # t_5ec46d74, only on a ``person_comments`` board (None: any other): kanban_linear_person.CommentChanges of this read.
     comment_changes: Any = None
@@ -604,7 +605,7 @@ def _apply_seen(conn, it: RemoteIssue, task) -> None:
     from hermes_cli import kanban_linear_out as lo
     if it.observed_status and lo.included(conn, task.id):
         if it.status_request:
-            lo.status_request(conn, task.id, task.status, it.status_request)
+            lo.status_request(conn, task.id, task.status, it.status_request, it.record_lost)
         elif it.native_record and lo.status_hold(conn, task.id):
             # back on the state the card was taken in with, which is not the local one: reconcile cannot see that
             with kb.write_txn(conn):

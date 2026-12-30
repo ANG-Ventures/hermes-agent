@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 
 import pytest
@@ -61,6 +62,20 @@ def _block(b):
         assert kb.block_task(conn, b.card, reason="synthetic", kind="needs_input")
 
 
+def _unblock(b):
+    with kb.connect_closing() as conn:
+        assert kb.unblock_task(conn, b.card)
+
+
+def _asked(ours, theirs):
+    return [f"status_request local={ours} linear={theirs} record=lost"]
+
+
+def _record(b):
+    (record,) = b.fake.issues[b.iid]["attachments"].values()
+    return record["metadata"]["card"]
+
+
 def _change(b, sql=None):
     """The card is unsent again, its priority as it was."""
     with kb.connect_closing() as conn, kb.write_txn(conn):
@@ -95,7 +110,7 @@ def test_a_status_that_moved_too_is_not_sent_and_is_asked_about(b, mover):
         _block(b)
     ours, theirs = ("ready", "Done") if mover == "person" else ("blocked", "Ready")
     steps = _syncs(b)
-    assert b.held == [f"status_request local={ours} linear={theirs}"], steps
+    assert b.held == _asked(ours, theirs), steps
     assert b.fake.issues[b.iid]["state"] == f"state-{theirs.lower()}" and b.sent("IssueUpdate") == []
     b.fake.person_edit(b.iid, state=f"state-{ours}")   # both sides agree on it: the priority is judged next
     steps = _syncs(b)
@@ -111,7 +126,7 @@ def test_a_persons_priority_is_imported_once_the_statuses_agree(b):
     _block(b)
     b.fake.person_edit(b.iid, priority=1)
     steps = _syncs(b)
-    assert b.held == ["status_request local=blocked linear=Ready"] and b.issue[2] == 1, steps
+    assert b.held == _asked("blocked", "Ready") and b.issue[2] == 1, steps
     b.fake.person_edit(b.iid, state="state-blocked")
     steps = _syncs(b)
     assert (b.local[2], b.issue[2], b.state, b.held) == (90, 1, lo.CONFIRMED, []), steps
@@ -128,20 +143,172 @@ def test_a_status_that_moved_alone_is_not_sent_and_is_asked_about(b, mover, agre
         _change(b)
     ours, theirs = ("blocked", "Ready") if mover == "board" else ("ready", "Blocked")
     steps = _syncs(b)
-    assert (b.state, b.held) == (lo.CONFLICT, [f"status_request local={ours} linear={theirs}"]), steps
+    assert (b.state, b.held) == (lo.CONFLICT, _asked(ours, theirs)), steps
     assert b.fake.issues[b.iid]["state"] == f"state-{theirs.lower()}" and b.sent("IssueUpdate") == []
     if agree == "linear":
         b.fake.person_edit(b.iid, state=f"state-{ours}")
     elif mover == "person":
         _block(b)
     else:
-        with kb.connect_closing() as conn:
-            assert kb.unblock_task(conn, b.card)
+        _unblock(b)
     steps = _syncs(b)
     assert (b.state, b.held, b.sent("IssueUpdate")) == (lo.CONFIRMED, [], []), steps
-    (record,) = b.fake.issues[b.iid]["attachments"].values()   # whole again
-    assert (record["metadata"]["card"]["status"], record["metadata"]["card"]["priority"]) == (
-        ours if agree == "linear" else theirs.lower(), 75)
+    assert (_record(b)["status"], _record(b)["priority"]) == (ours if agree == "linear" else theirs.lower(), 75)   # whole again
+
+
+# --- a release ends the hold for the status -----------------------------------------------------------------------------
+
+@pytest.fixture
+def moved(b):
+    """The board alone moved the card, from blocked to ready, after the record was lost."""
+    attachments = b.fake.issues[b.iid]["attachments"]
+    attachments.update(b.record)
+    _block(b)
+    assert b.sync()["exit"] == 0 and (b.state, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, "state-blocked")
+    attachments.clear()
+    _unblock(b)
+    b.start = len(b.fake.requests)
+    steps = _syncs(b)
+    assert b.held == _asked("ready", "Blocked") and b.sent("IssueUpdate") == [], steps
+    return b
+
+
+def _release(b, stands="agent"):
+    return b.run("linear-release", b.card, "--stands", stands)
+
+
+def test_an_agent_release_sends_the_boards_status_once(moved):
+    b = moved
+    assert b.run("claim", b.card)["exit"] != 0
+    step = _release(b)
+    assert step["exit"] == 0 and "the agent's status stands" in step["stdout"], step
+    steps = _syncs(b)
+    assert (b.state, b.held, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, [], "state-ready"), steps
+    assert len(b.sent("IssueUpdate")) == 1 and (_record(b)["status"], _record(b)["priority"]) == ("ready", 75)
+    b.fake.person_edit(b.iid, state="state-blocked")   # the release was for that one send: this move is asked about
+    steps = _syncs(b)
+    assert b.held == ["status_request local=ready linear=Blocked"], steps
+    b.fake.person_edit(b.iid, state="state-ready")
+    _syncs(b)
+    step = b.run("claim", b.card)
+    assert step["exit"] == 0, step
+
+
+def test_the_hold_says_that_the_record_was_lost_and_names_the_release(moved):
+    b, command = moved, "linear-release {} --stands agent"
+    held = json.loads(b.run("show", b.card, "--json")["stdout"])["linear_hold"]
+    assert "record" in held["text"] and "lost" in held["text"] and command.format(b.card) in held["text"], held
+    said = [c["body"] for c in b.fake.comments.values()]
+    if b.name != "person_edits":   # only there is a hold said in Linear
+        assert said == []
+        return
+    (text,) = said
+    assert text.startswith("On hold: ") and "lost" in text and command.format(b.card) in text and "--stands person" not in text
+    assert _release(b)["exit"] == 0
+    _syncs(b)
+    said = [c["body"] for c in b.fake.comments.values()]
+    assert len(said) == 2 and said[1].startswith("Hold ended: "), said
+
+
+def test_the_end_of_the_hold_is_said_too_when_the_statuses_agree(moved):
+    b = moved
+    b.fake.person_edit(b.iid, state="state-ready")
+    steps = _syncs(b)
+    said = [c["body"] for c in b.fake.comments.values()]
+    assert (b.state, b.held) == (lo.CONFIRMED, []), steps
+    assert [t.partition(": ")[0] for t in said] == (["On hold", "Hold ended"] if b.name == "person_edits" else []), said
+
+
+@pytest.mark.parametrize("ours,stands", [("75", None), ("10", "agent"), ("10", "person")], ids=["same", "agent", "person"])
+def test_a_release_of_the_status_decides_nothing_about_the_priority(moved, ours, stands):
+    """A priority both changed is asked about next, before the status is sent, and has a release of its own."""
+    b = moved
+    b.fake.person_edit(b.iid, priority=1)
+    b.edit("--priority", ours)
+    assert _release(b)["exit"] == 0
+    steps = _syncs(b)
+    assert b.issue[2] == 1, steps
+    if stands is None:
+        assert (b.local[2], b.state, b.held) == (90, lo.CONFIRMED, []), steps
+    else:
+        assert b.held == ["person_edit priority local=10 linear=1"], steps
+        assert _release(b, stands)["exit"] == 0
+        steps = _syncs(b)
+        assert (b.issue[2], b.state, b.held) == (4 if stands == "agent" else 1, lo.CONFIRMED, []), steps
+    assert b.fake.issues[b.iid]["state"] == "state-ready"
+
+
+def test_a_release_is_only_for_the_state_the_hold_names(moved):
+    """The person moved the issue again since the last sync."""
+    b = moved
+    b.fake.person_edit(b.iid, state="state-done")
+    step = _release(b)
+    assert step["exit"] == 2 and "linear_status_request" in step["stderr"] and b.held == _asked("ready", "Done"), step
+    steps = _syncs(b)
+    assert b.held == _asked("ready", "Done") and b.fake.issues[b.iid]["state"] == "state-done", steps
+    assert _release(b)["exit"] == 0
+    steps = _syncs(b)
+    assert (b.state, b.held, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, [], "state-ready"), steps
+
+
+def test_a_released_state_that_comes_back_after_another_can_be_released_again(moved):
+    b = moved
+    assert _release(b)["exit"] == 0
+    b.fake.person_edit(b.iid, state="state-done")   # before the send
+    steps = _syncs(b)
+    assert b.held == _asked("ready", "Done") and b.sent("IssueUpdate") == [], steps
+    b.fake.person_edit(b.iid, state="state-blocked")
+    _syncs(b)
+    step = _release(b)
+    assert step["exit"] == 0, step
+    steps = _syncs(b)
+    assert (b.state, b.held, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, [], "state-ready"), steps
+
+
+def test_a_release_stands_beside_an_earlier_answer_to_the_same_move(moved):
+    """``person_moves`` keeps the last entry it answered; the move the release is about has a later one."""
+    b = moved
+    cfg = kb.kanban_home() / "config.yaml"
+    text = cfg.read_text(encoding="utf-8")
+    cfg.write_text(text + (REAL if "real_text" not in text else "") + f'        person_moves: ["{PERSON}"]\n', encoding="utf-8")
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("INSERT INTO kanban_linear_out_move (card, entry, state) VALUES (?, 'synthetic-entry', 'Blocked')", (b.card,))
+    assert _release(b)["exit"] == 0
+    steps = _syncs(b)
+    assert (b.state, b.held, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, [], "state-ready"), steps
+
+
+def test_a_hold_from_before_it_named_the_lost_record_is_named_first(moved):
+    b, old = moved, "status_request local=ready linear=Blocked"
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE kanban_linear_out_conflict SET reason = ?", (old,))
+    assert _release(b)["exit"] == 2 and b.held == _asked("ready", "Blocked")
+    assert _release(b)["exit"] == 0 and b.held == []
+
+
+@pytest.mark.parametrize("stands", ["agent", "person"])
+def test_a_status_hold_beside_a_whole_record_is_not_released(b, stands):
+    b.fake.issues[b.iid]["attachments"].update(b.record)
+    b.fake.person_edit(b.iid, state="state-done")
+    _syncs(b)
+    held = ["status_request local=ready linear=Done"]
+    assert b.held == held
+    step = _release(b, stands)
+    assert step["exit"] == 2 and "linear_status_request" in step["stderr"] and b.held == held, step
+    _syncs(b)
+    assert b.held == held and b.fake.issues[b.iid]["state"] == "state-done" and b.sent("IssueUpdate") == []
+
+
+def test_a_persons_move_beside_a_lost_record_is_taken_by_moving_the_card(b):
+    b.fake.person_edit(b.iid, state="state-blocked")
+    _change(b)
+    _syncs(b)
+    step = _release(b, "person")
+    assert step["exit"] == 2 and "linear_status_request" in step["stderr"] and b.held == _asked("ready", "Blocked"), step
+    _block(b)
+    steps = _syncs(b)
+    assert (b.state, b.held, b.sent("IssueUpdate")) == (lo.CONFIRMED, [], []), steps
+    assert b.fake.issues[b.iid]["state"] == "state-blocked" and _record(b)["status"] == "blocked"
 
 
 @pytest.mark.parametrize("priority", ["10", "75"], ids=["differs", "same"])
@@ -176,7 +343,7 @@ def test_a_listed_persons_move_is_not_applied_when_the_board_may_have_moved_too(
     b.fake.person_edit(b.iid, priority=1, state="state-done")
     steps = _syncs(b)
     assert b.rows("SELECT status FROM tasks WHERE id = ?", b.card) == [("blocked",)], steps
-    assert b.held == ["status_request local=blocked linear=Done"] and b.fake.issues[b.iid]["state"] == "state-done"
+    assert b.held == _asked("blocked", "Done") and b.fake.issues[b.iid]["state"] == "state-done"
     b.fake.person_edit(b.iid, state="state-blocked")   # agreed: the priority is judged, and the record is whole again
     _syncs(b)
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0

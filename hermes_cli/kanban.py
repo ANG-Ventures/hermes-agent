@@ -6331,11 +6331,11 @@ def _cmd_linear_release(args: argparse.Namespace) -> int:
             return rc
         _board, _settings, capture, tr = bound
         try:
-            lo.clear_conflict(conn, card, tr, stands=args.stands)
+            found = lo.clear_conflict(conn, card, tr, stands=args.stands)
         except lo.LinearOutRefused as exc:
             return _err(f"kanban: linear-release: {exc.code}: {exc}", 2)
         if args.stands == "agent":
-            print(f"released {card}: the agent's text stands; the next flush sends it over Linear's")
+            print(f"released {card}: the agent's {'status' if 'status' in found else 'text'} stands; the next flush sends it over Linear's")
             return 0
         print(f"released {card}: the person's text in Linear stands and is now the card's")
         out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, yields=True)[card]

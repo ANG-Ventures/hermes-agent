@@ -594,7 +594,8 @@ def _judge_again(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, rem
             _end_hold(conn, rev.key, f"the {' and the '.join(texts)} here in Linear and on the kanban board are the same now"
                       if texts else "nothing is left to release")
             if moved:   # the poll could not record it over the hold that ends here
-                lo.status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+                lo.status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"],
+                                  remote.get("record_lost"))
 
 
 def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, first: dict, stands: str) -> dict:
@@ -659,6 +660,12 @@ def _command(conn: sqlite3.Connection, card: str, stands: str) -> str:
 
 
 def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, reason: str) -> str:
+    if reason.endswith(lo.LOST):
+        return ("On hold: The kanban board's record on this issue was lost, and the status here in Linear is not the one on the "
+                "board, so nothing says which side changed it. Nothing was overwritten: this issue keeps its status and the board "
+                f"keeps its own. Until the hold ends, changes on the board to {card} do not reach this issue.\n\n"
+                "It ends when both sides have the same status. To use the board's status, run this on the board's host: "
+                f"{_command(conn, card, 'agent')}")
     fields, untaken = [f for f in lo.TEXT_FIELDS if f in _held_words(reason)], UNTAKEN in _held_words(reason)
     named, texts = _named(reason), [_NAMES[f] for f in fields]
     unsure = reason == MISMATCH and _priority_sent(conn, card)   # a release decides the priority too
@@ -753,8 +760,9 @@ def _say_holds(conn: sqlite3.Connection, transport: Any) -> None:
         "SELECT c.key, c.reason, c.comment_handle, s.remote_id FROM kanban_linear_out_conflict c JOIN "
         "kanban_linear_out_sent s ON s.kind = c.kind AND s.key = c.key WHERE c.kind = 'card' ORDER BY c.key").fetchall()
     for card, reason, handle, rid in rows:
-        if card in later or reason != MISMATCH and not _named(reason) or handle and not handle.startswith(_UNSAID):
-            continue   # its turn is later, no field is held, or it is said
+        named = reason == MISMATCH or _named(reason) or reason.endswith(lo.LOST)
+        if card in later or not named or handle and not handle.startswith(_UNSAID):
+            continue   # its turn is later, there is nothing to release, or it is said
         cid, _, refused = handle.removeprefix(_UNSAID).partition(":") if handle else (str(uuid.uuid4()), "", "")
         text = _hold_text(conn, transport, card, rid, reason)
         if refused == _digest(text):
