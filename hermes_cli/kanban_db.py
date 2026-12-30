@@ -17424,23 +17424,14 @@ def _missing_implementer(conn, task_id):
 
 def _assignment_in_review(conn, task_id):
     def recorded():
-        cycle = _last_cycle(conn, task_id)
-        if cycle is None:
-            return True
-        # A parent demotion leaves the cycle open. The assignment's own
-        # status distinguishes an operator choice from a reviewer swap.
-        assigned = conn.execute(
-            "SELECT id, payload FROM task_events WHERE task_id=? AND kind='assigned' AND id>? ORDER BY id DESC LIMIT 1",
-            (task_id, cycle["open_event"] or 0),
+        # A legacy cycle without a stamp cannot authorize replacing an
+        # operator's choice. A later cycle must not inherit an older stamp.
+        row = conn.execute(
+            "SELECT a.in_review FROM review_cycles c LEFT JOIN review_assignments a "
+            "ON a.task_id=c.task_id AND a.cycle_id=c.id WHERE c.task_id=? ORDER BY c.id DESC LIMIT 1",
+            (task_id,),
         ).fetchone()
-        if assigned is None:
-            return True
-        status = _kes.status_after(assigned["payload"])
-        if status is not None:
-            return status == "review"
-        # Older assignments have no stamp. Compare event ids, not wall time.
-        exit_id = _krv._newest(conn, task_id, *_REVIEW_EXIT_KINDS)
-        return assigned["id"] <= max(exit_id or 0, cycle["close_event"] or 0)
+        return row is not None and row[0] == 1
 
     return _review_answer(task_id, "assignment", lambda: _review_cycle_scan(conn, task_id)[1], recorded)
 
