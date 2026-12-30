@@ -114,7 +114,8 @@ def test_a_card_whose_link_waits_for_one_still_in_scope_is_named():
 
 @pytest.mark.parametrize("known", [False, True])
 @pytest.mark.parametrize("sent", [False, True])
-def test_a_released_card_is_kept_while_the_secret_stores_cannot_be_read(board, sent, known):
+@pytest.mark.usefixtures("board")
+def test_a_released_card_is_kept_while_the_secret_stores_cannot_be_read(request, sent, known):
     """The flush repeats the remembered refusal then: only a verdict on the text as it is now lets the card go."""
     body = f"{BODY} and {OPAQUE}"
     card = _card("released", "plain" if sent else body)
@@ -131,13 +132,14 @@ def test_a_released_card_is_kept_while_the_secret_stores_cannot_be_read(board, s
         assert lo.included(conn, card)
 
     bad.unlink()
+    fake = request.getfixturevalue("board")
     if known:   # the release does not cover a value a store knows by now
         _vault(OPAQUE)
         assert _line(card, "its issue in Linear stays as last sent" if sent else GONE) in _sync(0)
-        assert OPAQUE not in board.sent_text()
+        assert OPAQUE not in fake.sent_text()
     else:
         assert card not in _sync(0) and _state(card) == lo.CONFIRMED
-        assert [i["description"] for i in board.issues.values()] == [body]
+        assert [i["description"] for i in fake.issues.values()] == [body]
 
 
 @pytest.mark.usefixtures("board")
