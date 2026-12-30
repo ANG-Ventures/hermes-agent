@@ -299,7 +299,7 @@ def test_delegate_reads_the_host_root_knob_from_a_profile_gateway(root, clock, m
 def test_knob_default_is_false():
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-    assert DEFAULT_CONFIG["cron"]["script_runner"] == {"enabled": False}
+    assert DEFAULT_CONFIG["cron"]["script_runner"]["enabled"] is False
 
 
 # --- the published field ---------------------------------------------------------------------------

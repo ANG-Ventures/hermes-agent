@@ -1990,7 +1990,7 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
                 source = inbound_record.leftover_source(_leftover_steer_meta(result, pending), source)
                 await self._preserve_followup_across_restart(
                     session_key, pending_event, pending, source,
-                    writers=inbound_record.leftover_writers(_leftover_steer_meta(result, pending), source)
+                    writers={**inbound_record.leftover_writers(_meta := _leftover_steer_meta(result, pending), source), **({"metadata": dict(_meta), "message_id": _leftover_steer_message_id(_meta)} if _meta else {})}
                     if result and pending == result.get("pending_steer") else None,
                 )
                 pending_event = None

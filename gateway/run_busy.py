@@ -175,7 +175,7 @@ def digest_released_wakes(events: list[Any]) -> list[Any]:
 
 
 def _is_failsafe(event: Any) -> bool:
-    return "FAILSAFE" in (getattr(event, "text", None) or "")
+    return (getattr(event, "metadata", None) or {}).get("wake_sub") == "deadman-failsafe"
 
 
 def _keeps_full_text(event: Any) -> bool:
@@ -289,8 +289,8 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
             with _lock:
                 fresh = _steer_buffer_empty(agent)
                 accepted = _orig(text, **kwargs)   # a client's queued steer has a ticket, a spoken one its voice
-                if accepted:
-                    _record_steer_entry(agent, text, internal=False, fresh=fresh)
+                if accepted:   # a redirect the turn could not apply comes back with its record
+                    _record_steer_entry(agent, text, internal=False, fresh=fresh, record=inbound_record.steered_record())
             return accepted
 
         prev_requeue = attrs.get("_steer_requeue_sink")
@@ -321,11 +321,11 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
         attrs["_steer_wipe_sink"] = _wipe_with_entries
         attrs[_STEER_LOCK_ATTR] = lock
 
-        def _row_display_metadata(text, _attrs=attrs, _lock=lock):
+        def _row_display_metadata(text, redirect_parts=None, _attrs=attrs, _lock=lock):
             """The agent's steer row for drained *text* asks here for its ``display_metadata``
             (``agent.prompt_builder.steer_user_row``): the inbound record of the one message it is,
-            or a merged record (t_b8fbfc54)."""
-            return _drained_display_metadata(_attrs, _lock, text)
+            or a merged record (t_b8fbfc54). A redirect is no steer drain: it hands over its parts."""
+            return _drained_display_metadata(_attrs, _lock, text) if redirect_parts is None else inbound_record.redirect_display_metadata(text, redirect_parts)
 
         attrs[STEER_ROW_DISPLAY_METADATA_ATTR] = _row_display_metadata
         return lock
@@ -1041,8 +1041,6 @@ class GatewayBusySessionMixin:
     def _is_goal_continuation_event(event_or_text: Any) -> bool:
         """True for synthetic /goal turns, continuations and idle check-ins (so pause/clear can spare
         real /queue items and drop a check-in queued behind the command, Prism eb13daf988ed)."""
-        if getattr(event_or_text, "_goal_round", None):
-            return True
         from hermes_cli.goals import is_goal_synthetic_event
         return is_goal_synthetic_event(event_or_text)
 
@@ -2975,7 +2973,7 @@ class GatewayBusySessionMixin:
             reply_to_is_own_message=event.reply_to_is_own_message, native_reply=event.native_reply,
             auto_skill=event.auto_skill, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
             internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
-            wake_kind=getattr(event, "wake_kind", None),
+            wake_kind=getattr(event, "wake_kind", None), metadata=inbound_record.display_metadata(event),
             inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _senders=event._senders,
         )
 
@@ -3019,7 +3017,7 @@ class GatewayBusySessionMixin:
                 # object such as a Discord interaction is no chat message, so the turn gets none.
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
                 message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
-                edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply,
+                metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply,
                 reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
                 reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
                 reply_to_is_own_message=event.reply_to_is_own_message), adapter, reply):

@@ -1452,6 +1452,55 @@ def test_a_held_result_that_the_file_would_refuse_needs_the_database(home, compl
     assert _drain(home) == 1 and completions.get_nowait()["summary"] == "a" and never_lost._unclaimed() == []
 
 
+@pytest.mark.parametrize("in_file", ["an earlier attempt", "damaged", "the same attempt", "nothing"])
+def test_a_saved_record_does_not_make_a_result_safe_that_the_file_would_refuse(home, completions, monkeypatch, caplog, in_file):
+    """The waiting file has the unit's record (``lost_unit``), which counts only while the JSON file lacks the unit."""
+    _switch(home, "on")
+    _dispatch(home, "a", runtime="in_process")
+    earlier = store.registry_path(home).read_text(encoding="utf-8")
+    assert _rerun() == ["a"]
+    data = json.loads(earlier if in_file == "an earlier attempt" else store.registry_path(home).read_text(encoding="utf-8"))
+    assert data["records"]["a"]["attempt"]["generation"] == (0 if in_file == "an earlier attempt" else 1)
+    del data[units.STAMP]
+    if in_file == "damaged":
+        data["records"]["a"]["note"] = "damaged"
+    elif in_file == "nothing":
+        del data["records"]["a"]
+    store.registry_path(home).unlink()
+    _switch(home, "shadow")
+    _held_result(home, monkeypatch)
+    (waiting,) = never_lost._undelivered()
+    assert "lost_unit" in json.loads(waiting.read_text(encoding="utf-8"))
+    _switch(home, "on")
+    if in_file == "the same attempt":  # what makes ``on`` refuse the file is another unit, which it lacks
+        _dispatch(home, "b")
+    store.registry_path(home).write_text(json.dumps(data), encoding="utf-8")
+    monkeypatch.setattr(held, "_reported", {})
+    assert _drain(home) == 0
+    (line,) = [r.message for r in caplog.records if "async_delegation_results_held" in r.message]
+    safe = in_file in ("the same attempt", "nothing")
+    assert f"count=1 need_database={0 if safe else 1} " in line and (waiting.name in line) is not safe
+    if safe:
+        _switch(home, "off")
+    else:
+        store.registry_path(home).unlink()
+    assert _drain(home) == 1 and completions.get_nowait()["summary"] == "a" and never_lost._unclaimed() == []
+
+
+@pytest.mark.parametrize("mode, count", [("off", 0), ("on", 1)])
+def test_off_never_says_that_an_unreadable_waiting_file_needs_the_database(home, monkeypatch, caplog, mode, count):
+    _switch(home, "on")
+    _dispatch(home, "a")
+    _switch(home, mode)
+    path = store.registry_path(home)
+    waiting = spill.spill_path(path, "a")
+    waiting.parent.mkdir()
+    waiting.write_text("half a res", encoding="utf-8")
+    monkeypatch.setattr(held, "_reported", {})
+    held.report(path, [(waiting, {}, store.RegistryError("refused"))])
+    assert f"need_database={count} " in caplog.text and ("do not switch to 'off'" in caplog.text) is bool(count)
+
+
 def test_only_a_holder_of_the_registry_lock_lets_sqlite_open_the_database(home, monkeypatch):
     """SQLite locks a database to read, open and close it: a process stopped there blocked every writer."""
     _switch(home, "on")
@@ -1515,6 +1564,19 @@ def test_off_names_once_each_unfinished_unit_that_only_the_rows_know(home, compl
     _drain(home)
     assert sorted(re.search(r"delegation_id=(.+?) state", r.message)[1] for r in left()[1:]) == sorted(
         ["a", "new", *(["in both"] if before == "shadow" else [])]), "asked again after the next switch"
+
+
+def test_off_reads_no_registry_once_the_rows_were_asked(home, monkeypatch):
+    _switch(home, "on")
+    _dispatch(home, "a")
+    _switch(home, "off")
+    read, real = [], store._load_json
+    monkeypatch.setattr(store, "_load_json", lambda *a, **kw: read.append(a) or real(*a, **kw))
+    _drain(home)
+    assert len(read) == 1 and units._left_marker(store.registry_path(home)).exists()
+    for _ in range(2):
+        _drain(home)
+    assert len(read) == 1
 
 
 def test_off_says_when_it_cannot_read_the_rows(home, caplog):
