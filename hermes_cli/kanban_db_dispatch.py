@@ -4928,7 +4928,7 @@ def _workspace_binds(conn, rows, *, dry_run: bool = False) -> dict:
         tid = r["id"]
         of = _kb._row_get(r, "workspace_of")
         if of:
-            owner, host = _kbw.resolve_bind(conn, of)
+            owner, host = _kbw.resolve_bind(conn, of, r["workspace_path"])
             prow = conn.execute("SELECT status, workspace_path FROM tasks WHERE id = ?",
                                 (owner,)).fetchone()
             gone = prow is None or (host is None and prow[0] in _kbw._TERMINAL_STATUSES and not (
