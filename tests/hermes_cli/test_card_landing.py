@@ -7,7 +7,7 @@ from gateway import kanban_owner_wake as wake
 from hermes_cli import kanban_after_merge as am, kanban_db as kb, kanban_db_capture as cap
 from hermes_cli import kanban_continuation as continuation, kanban_db_dispatch as dispatch
 from hermes_cli import kanban_db_graph as graph, kanban_linear_out as out, kanban_linear_relations as relations
-from hermes_cli import kanban_session_closeout as closeout, kanban_status_move as move
+from hermes_cli import kanban_release_readers as release_readers, kanban_session_closeout as closeout, kanban_status_move as move
 from tests.hermes_cli.test_kanban_after_merge import kanban_home, _oracle, _parent_with_pr
 
 
@@ -234,7 +234,7 @@ def test_capture_and_dashboard_share_landing_read(kanban_home):
     with kb.connect() as setup:
         parent, child = pair(setup)
     # The age: a slow machine must not add a read.
-    with (kb.connect() as conn, patch.object(kb, "_LANDING_AGE_S", 3600),
+    with (kb.connect() as conn, patch.object(release_readers, "_LANDING_AGE_S", 3600),
           patch.object(kb.record_switch, "mode", wraps=kb.record_switch.mode) as mode):
         for _ in range(50):
             assert set(cap.linear_required_by(conn, child)) == {parent, child}
@@ -256,7 +256,7 @@ def test_landing_reads_per_tick(board, kanban_home, monkeypatch):
         return mode(name, **kwargs)
 
     monkeypatch.setattr(kb.record_switch, "mode", count)
-    monkeypatch.setattr(kb, "_LANDING_AGE_S", 3600)
+    monkeypatch.setattr(release_readers, "_LANDING_AGE_S", 3600)
     for value in ("off", "on"):
         (kanban_home / "config.yaml").write_text(f"records: {{landing: '{value}'}}\n")
         reads.clear()

@@ -184,8 +184,8 @@ def test_positive_handoff_still_completes_in_place(kanban_home, monkeypatch):
         assert _events(conn, tid, "review_negative_result") == []
 
 
-def test_milestone_card_negative_keeps_its_named_reviewer(kanban_home, monkeypatch):
-    """Milestone cards already reach a reviewer; the guard does not reroute them."""
+def test_milestone_card_negative_routes_to_human(kanban_home, monkeypatch):
+    """The retired marker does not bypass the negative-result guard."""
     monkeypatch.setattr(kb, "configured_review_policy", lambda: "milestone_only")
     monkeypatch.setattr("hermes_cli.profiles.profile_exists", lambda name: True, raising=False)
     with kb.connect() as conn:
@@ -194,8 +194,8 @@ def test_milestone_card_negative_keeps_its_named_reviewer(kanban_home, monkeypat
         assert kb.request_review(conn, tid, summary="AC-4 NOT met", reviewer="argus",
                                  expected_run_id=claimed.current_run_id) is True
         task = kb.get_task(conn, tid)
-        assert task.status == "review" and task.assignee == "argus"
-        assert _events(conn, tid, "review_negative_result") == []
+        assert task.status == "review" and task.assignee == "human"
+        assert [e["match"] for e in _events(conn, tid, "review_negative_result")] == ["NOT met"]
 
 
 def test_failed_negative_result_event_rolls_back_with_the_transition(kanban_home, monkeypatch):
