@@ -27,19 +27,26 @@ from .._schema import _FTS_TABLES
 from .._side_checkpoint import truncating_checkpoint
 from ..conversation._store.retirement import INDEX_SCRUB_DUE, mark_wal_scrub_due
 
-__all__ = ["CHECKPOINT_STEPS", "room_for_steps", "scrub_index_step", "spread_segments"]
+__all__ = ["CHECKPOINT_STEPS", "optimize_index", "room_for_steps", "scrub_index_step"]
 
 logger = logging.getLogger("hermes_state")
 
-#: How far the pass is: ``{"mark": the due mark it answers, "left": [table, ...], "begun": whether the first one is}``.
+#: How far the pass is: ``{"mark": the due mark it answers, "left": [table, ...], "begun": whether the first one is,
+#: "version": PASS_VERSION}``.
 PASS_KEY = "fts.scrub.pass.v1"
+#: A pass that another version of ``scrub_index_step`` left open starts again on every index: before 2, a merge began
+#: without ``spread_segments`` and could keep the markers.
+PASS_VERSION = 2
+#: The structure record of an index when ``optimize_index`` was last through with it, as hex; the table's name follows.
+_OPTIMIZED_PREFIX = "fts.optimized.v1."
 #: Index pages one step writes: 12 ms of write lock at the median, 26 ms at most, on a 330 MB pair of indexes.
 STEP_PAGES = 100
-#: Steps between two looks at the disk and the ``-wal`` (``room_for_steps``); they add some 40 MB to it.
+#: Steps between two looks at the disk and the ``-wal`` (``room_for_steps``). On a store of 800 MB beside two writers
+#: the log reaches 100 to 150 MB; the most measured is 168 MB, after a look that a reader kept from emptying it.
 CHECKPOINT_STEPS = 20
 #: The size of a ``-wal`` that could not be emptied, because a reader holds it, at which the pass waits.
 WAL_BYTES_MAX = 64 << 20
-#: Free disk below which the pass waits.
+#: Free disk below which the pass waits: more than those 168 MB, all of them new.
 FREE_BYTES_MIN = 256 << 20
 #: How long emptying the ``-wal`` may hold other writers up while it waits for a reader.
 _CHECKPOINT_WAIT_MS = 20
@@ -65,6 +72,21 @@ def spread_segments(conn, table: str) -> None:
         conn.execute(f"DELETE FROM {table} WHERE rowid=0")
     else:
         conn.execute(f"INSERT INTO {table}({table}, rowid, content) VALUES('delete', 0, ?)", (_FILLER,))
+
+
+def optimize_index(conn, table: str) -> None:
+    """Merge *table* into one segment without delete markers, inside the caller's write transaction, which lasts as long
+    as the index is large. One that nothing has written to since the last time is left alone: ``spread_segments`` would
+    have it rewritten whole again. Its structure record tells, which counts every page ever written to the index."""
+    def structure() -> str:
+        return conn.execute(f"SELECT hex(block) FROM {table}_data WHERE id=10").fetchone()[0]
+    key = _OPTIMIZED_PREFIX + table
+    if conn.execute("SELECT 1 FROM state_meta WHERE key=? AND value=?", (key, structure())).fetchone():
+        return
+    spread_segments(conn, table)  # else 'optimize' can keep the words of deleted messages
+    conn.execute(f"INSERT INTO {table}({table}) VALUES('optimize')")
+    conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 (key, structure()))
 
 
 def room_for_steps(holder) -> bool:
@@ -93,6 +115,8 @@ def scrub_index_step(conn) -> bool:
     saved = conn.execute(read, (PASS_KEY,)).fetchone()
     present = _present(conn)
     state = json.loads(saved[0]) if saved else {}
+    if state.get("version") != PASS_VERSION:
+        state = {}
     mark: str = state.get("mark", due[0])
     left: list[str] = state.get("left", present)
     begun: bool = state.get("begun", False)
@@ -106,7 +130,7 @@ def scrub_index_step(conn) -> bool:
             conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)", (STEP_PAGES if begun else -STEP_PAGES,))
             if not begun or conn.total_changes - before >= 2:  # the INSERT itself counts as one
                 conn.execute("INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                             (PASS_KEY, json.dumps({"mark": mark, "left": left, "begun": True})))
+                             (PASS_KEY, json.dumps({"mark": mark, "left": left, "begun": True, "version": PASS_VERSION})))
                 return False
         left, begun = left[1:], False
     conn.execute("DELETE FROM state_meta WHERE key=?", (PASS_KEY,))
