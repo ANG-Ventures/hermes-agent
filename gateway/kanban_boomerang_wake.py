@@ -1698,12 +1698,14 @@ def _surface_result(live: dict, summary: str, finding: dict, *, reason: str = "c
 def _yes_surface(live: dict, action: str, why: str, summary: str, finding: dict) -> dict:
     """t_671c1ea1: a guarded yes verb whose re-check failed is a surface naming the failed check, through the same
     surface path as a child's own (Prism 4b2446a7ac31: an approve refused because the PR merged mid-read still
-    reaches the owner while the card is open on a human)."""
+    reaches the owner while the card is open on a human). ``merge_held`` (t_6586667c): the operator's merge-hold refused
+    it, so an owner comment newer than the handback does not say the review was answered."""
     logger.info("kanban boomerang-wake: %s verdict degraded to surface: %s", action, why)
     text = f"{action} not taken: {why}; child said: {summary}"
-    res = _surface_result(live, _comment_text(text), {**finding, "detail": text[:600]},
+    held = {"merge_held": why == _yes.MERGE_HOLD_REFUSAL}
+    res = _surface_result({**live, **held}, _comment_text(text), {**finding, "detail": text[:600]},
                           reason=f"{action} degraded: {why}")
-    return {**res, "degraded": why}
+    return {**res, **held, "degraded": why}
 
 
 #: t_d3089ea9: how the ruling-citation lint's refusal of a comment begins (hermes-home
@@ -1927,7 +1929,8 @@ def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool
     is NOT the timestamp of the review handback it is summarizing.
 
     ``fork_died``: skip ONLY the "owner comment newer than handback" rule (a dead fork's original
-    wake is still owed, t_525de3f0); the release/hold and merged-PR rules are still evaluated.
+    wake is still owed, t_525de3f0); the release/hold and merged-PR rules are still evaluated. The entry's
+    ``merge_held`` does the same for a review whose approve the operator's merge-hold refused (t_6586667c).
     An EVENT_CURSOR_ROWS wake is never refused by the merged-PR rule, and a release/hold line refuses it only
     when posted after its own event (t_59d62680).
 
@@ -1983,11 +1986,12 @@ def stale_surface_reason(entry: dict, *, fork_died: bool = False, surfaced: bool
                     and (hold_cursor is None or newest.created_at > hold_cursor)):
                 return "owner release/hold line"
             if cursor_at is not None and newest.created_at > cursor_at:
-                if not fork_died:
+                if not (fork_died or entry.get("merge_held")):
                     return _OWNER_COMMENT_NEWER
                 logger.info("kanban boomerang-wake: stale rule bypassed task=%s reason=%s "
-                            "(fork died; original wake re-delivered) delegation=%s",
-                            entry.get("task_id"), _OWNER_COMMENT_NEWER, entry.get("delegation_id"))
+                            "(%s) delegation=%s", entry.get("task_id"), _OWNER_COMMENT_NEWER,
+                            "fork died; original wake re-delivered" if fork_died else "approve refused by a merge-hold",
+                            entry.get("delegation_id"))
         refs = []
         # t_59d62680: the merged-PR rule is about the HANDBACK (its review is moot once merged). An own-event row
         # carries its own occurrence: a deploy probe / watcher queued after the merge that failed is still owed.
@@ -2287,6 +2291,7 @@ def handback_row(entry: dict, result: dict, *, turn_text: Optional[str] = None) 
         "assignee": entry.get("assignee"), "pr": entry.get("pr"),
         "claim_key": entry.get("key"), "path": entry.get("path"), "parts": parts, "action": result.get("action"),
         "merged_open": bool(result.get("merged")),   # t_c9540659: the deliver-stage guard re-reads with surfaced=True
+        "merge_held": bool(result.get("merge_held")),   # t_6586667c: read from the row by the deliver-stage guard
         "line": f"{HANDLED_PREFIX}{entry['task_id']} ({row}): {summary}", "turn": turn_text,
         "attempts": 0, "created_at": _time.time()}
 
