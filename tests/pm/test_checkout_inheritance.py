@@ -41,6 +41,30 @@ def test_foreign_child_drops_checkout_contract(tmp_path):
         assert result.stdout.strip() == "child started"
 
 
+def test_supervisor_interpreter_on_another_tree_keeps_its_own_packages(tmp_path):
+    """The supervisor's Python running a scratch copy: the live tree goes, its own packages stay."""
+    live = tmp_path / "live"
+    (live / ".git").mkdir(parents=True)
+    owned = live / "venv"
+    venv.EnvBuilder(with_pip=False).create(owned)
+    python = owned / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    repo = Path(__file__).resolve().parents[2]
+    code = (f"import sys, os; sys.path.insert(0, {str(repo)!r}); "
+            "from pathlib import Path; from pm.environments import activate_dependencies, site_packages; "
+            "own = site_packages(Path(sys.prefix)); (own / 'supervisor_only.py').touch(); "
+            f"activate_dependencies(Path({str(copy)!r})); "
+            "import supervisor_only; "
+            f"assert {str(live)!r} not in sys.path, sys.path; "
+            "assert os.environ['PYTHONPATH'] == '', os.environ['PYTHONPATH']")
+    result = subprocess.run([str(python), "-c", code],
+                            env=dict(os.environ, HERMES_CHECKOUT_VENV=str(owned), HERMES_HOME=str(tmp_path / "home"),
+                                     PYTHONPATH=str(live)),
+                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+
+
 def test_owned_interpreter_removes_inherited_checkout(tmp_path):
     root = tmp_path / "repo"
     (root / ".git").mkdir(parents=True)

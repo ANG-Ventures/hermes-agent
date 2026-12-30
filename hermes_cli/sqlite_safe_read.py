@@ -336,6 +336,24 @@ def read_header_bytes_preopen(path: Path | str, *, length: int = 100, force: boo
             return None
 
 
+SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+
+
+def is_database_file(path: Path) -> bool:
+    """Whether *path* is to be copied as a SQLite database: named ``*.db``, or a file with SQLite's header under any
+    other name (``kanban.db.bak-<tag>``, ``history.sqlite``)."""
+    if path.suffix == ".db" or has_live_connection(path):
+        return True
+    return (read_header_bytes_preopen(path, length=16) or b"") == b"SQLite format 3\0"
+
+
+def is_database_sidecar(path: Path) -> bool:
+    """Whether *path* is the ``-wal``, ``-shm`` or ``-journal`` of a database. It belongs to the live file alone: a
+    copy made with the backup API already holds what is in it, and SQLite replays one found beside a copy over it."""
+    return any(path.name.endswith(side) and is_database_file(path.with_name(path.name.removesuffix(side)))
+               for side in SQLITE_SIDECARS)
+
+
 @contextlib.contextmanager
 def offline_file_access(path: Path | str, *, what: str = "read"):
     """Hold the connection-lifecycle lock across a raw read of a database file: checking

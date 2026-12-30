@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -259,6 +260,107 @@ def test_a_launchd_job_is_paused_through_launchd_and_restarted_through_it(tmp_pa
         assert pid() and pid() != first, "the restart did not bring the job back under launchd"
     finally:
         subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], capture_output=True, check=False)
+
+
+@pytest.fixture
+def launchd_pause(tmp_path, monkeypatch):
+    """The invoking profile's loaded launchd job with an out-of-date plist; launchctl is a recorder."""
+    from hermes_cli import gateway as gw, gateway_service_owner, update_cmd_posix_pause as pause
+    plist = tmp_path / "Launch Agents" / "ai.hermes.gateway.plist"
+    plist.parent.mkdir()
+    plist.write_text("<old/>", encoding="utf-8")
+    calls: list[str] = []
+    job = {"kind": "launchd", "label": "ai.hermes.gateway", "domain": "gui/501", "plist": str(plist), "pid": 999999999,
+           "home": None}
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERMES_GATEWAY_INSTALL_DISABLED", raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *_a, **_k: calls.append(" ".join(cmd[:2]))
+                        or subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(gw, "get_launchd_label", lambda: job["label"])
+    monkeypatch.setattr(gw, "get_launchd_plist_path", lambda: plist)
+    monkeypatch.setattr(gw, "_launchd_domain", lambda: job["domain"])
+    monkeypatch.setattr(gw, "generate_launchd_plist", lambda: "<new/>")
+    monkeypatch.setattr(gw, "_service_definition_is_protected", lambda *_a: False)
+    monkeypatch.setattr(gw, "_refuse_foreign_service_overwrite", lambda *_a, **_k: False)
+    monkeypatch.setattr(gw, "_prepare_service_launcher", lambda: None)
+    monkeypatch.setattr(gw, "_launchctl_bootstrap", lambda *_a, **_k: calls.append("launchctl bootstrap"))
+    monkeypatch.setattr(gw, "_wait_for_launchd_service_pid", lambda *_a, **_k: "launchctl bootstrap" in calls)
+    monkeypatch.setattr(gateway_service_owner, "assert_may_mutate", lambda *_a, **_k: None)
+    monkeypatch.setattr(gateway_service_owner, "refuse_service_write", lambda *_a: False)
+    monkeypatch.setattr(pause, "_discover_systemd", list)
+    monkeypatch.setattr(pause, "_discover_launchd", lambda: [dict(job)])
+    monkeypatch.setattr(pause, "_discover_bare", lambda _pids: ([], []))
+    monkeypatch.setattr(pause, "_RUN", pause._empty_token())
+    yield plist, calls, monkeypatch
+    if plist.exists():
+        _lock(plist, False)  # first: macOS refuses a chmod while the file is immutable
+        plist.chmod(0o644)
+
+
+def _lock(path, locked):
+    """What a Mac owner does on purpose (``chflags uchg``); the file mode where there are no file flags."""
+    if hasattr(os, "chflags"):
+        os.chflags(path, stat.UF_IMMUTABLE if locked else 0)
+    else:
+        path.chmod(0o444 if locked else 0o644)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("force", [False, True], ids=["drain", "force"])
+def test_a_locked_plist_refuses_the_update_before_the_job_is_booted_out(launchd_pause, force):
+    """The bootout came first, then the rewrite before the reload raised PermissionError: gateway down."""
+    from hermes_cli import update_cmd_posix_pause as pause
+    plist, calls, _ = launchd_pause
+    if force:
+        pause._RUN["force"] = True
+    _lock(plist, True)
+    if os.access(plist, os.W_OK):
+        pytest.skip("this account (root) can write a read-only file")
+    refused = pause.pause_at_commit_point()
+    assert calls == []
+    assert refused and str(plist) in refused and f"chflags nouchg '{plist}'" in refused
+    assert not pause.gateways_paused() and not pause._RUN["resume_needed"]
+    assert plist.read_text(encoding="utf-8") == "<old/>"
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("why", ["no permission", "UTF-16"])
+def test_a_plist_the_restart_cannot_read_refuses_the_update(launchd_pause, why):
+    """The restart compares the plist before it loads the job, so an unreadable one left the gateway down.
+    The real protection check runs here: it calls an unreadable file protected, which skipped the refusal."""
+    from hermes_cli import gateway as gw, update_cmd_posix_pause as pause
+    from hermes_cli.gateway_service_launcher import _service_definition_is_protected
+    plist, calls, monkeypatch = launchd_pause
+    monkeypatch.setattr(gw, "_service_definition_is_protected", _service_definition_is_protected)
+    if why == "UTF-16":
+        plist.write_text("<old/>", encoding="utf-16")
+    else:
+        plist.chmod(0)
+        if os.access(plist, os.R_OK):
+            pytest.skip("this account (root) can read any file")
+    refused = pause.pause_at_commit_point()
+    assert calls == []
+    assert refused and f"{plist} cannot be read" in refused
+    assert not pause.gateways_paused()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("why", ["writable", "left alone by the refresh", "service writes disabled", "another profile's", "missing"])
+def test_only_a_plist_the_restart_must_rewrite_can_refuse_the_update(launchd_pause, why):
+    from hermes_cli import gateway as gw, update_cmd_posix_pause as pause
+    plist, calls, monkeypatch = launchd_pause
+    if why == "missing":
+        plist.unlink()
+    elif why != "writable":
+        _lock(plist, True)
+    if why == "left alone by the refresh":
+        monkeypatch.setattr(gw, "_service_definition_is_protected", lambda *_a: True)
+    if why == "service writes disabled":
+        monkeypatch.setenv("HERMES_GATEWAY_INSTALL_DISABLED", "1")
+    if why == "another profile's":
+        monkeypatch.setattr(gw, "get_launchd_label", lambda: "ai.hermes.gateway-work")
+    assert pause.pause_at_commit_point() is None
+    assert "launchctl bootout" in calls and pause.gateways_paused()
 
 
 @pytest.mark.platforms("posix")

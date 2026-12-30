@@ -32,10 +32,12 @@ answered with the first one's result and not sent again.
 ``bufferId``; ``inbound_ack`` forgets it. A host that dials again gets what it has not acknowledged, in order.
 
 **A message its host cannot take.** With *dead_letter*, a host's ``{"type": "inbound_failed", "bufferId", "error"}``
-is one failed offer of that entry, kept in the buffer's file. It counts only on the link the entry was last written
-to, and once for that link: a report that arrives after its link went says nothing of the offer made since. The
-entry stays for the host's next link, and the chat's later messages overtake it. It is handed to *dead_letter* and
-then forgotten (offered no more, and never acknowledged by anyone) at a failed offer that leaves all three true:
+is one failed offer of that entry, kept in the buffer's file and logged with its chat. It counts only on the link
+the entry was last written to, and once for each offer: a report that arrives after its link went says nothing of
+the offer made since. The entry is offered again on the host's next link, and on the same link after
+``OFFER_AGAIN_S`` (a link that stays up for days would otherwise hold it for days); the chat's later messages
+overtake it. It is handed to *dead_letter* and then forgotten (offered no more, and never acknowledged by anyone)
+at a failed offer that leaves all three true:
 
 * ``MAX_OFFERS`` offers of it have failed;
 * the first and the last of them lie ``SET_DOWN_SPAN_S`` or more apart;
@@ -78,7 +80,7 @@ import sqlite3
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Mapping, Optional
+from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 from aiohttp import web
 
@@ -87,7 +89,7 @@ from fabric.lease.client import STOP_AFTER_S
 from fabric.lease.clock import sleep_counting_clock
 
 from .buffer import Buffer, Chat, Entry
-from .core.contract import FrameTooLarge
+from .core.contract import FrameTooLarge, encode_frame
 from .core.server import ConnectorServer, Frame, Link, OutboundHandler
 
 logger = logging.getLogger(__name__)
@@ -101,6 +103,8 @@ FENCED = "fenced"
 COORDINATOR_DOWN_LINE = "The coordinator is down. Conversations already running continue; this one waits."
 TOO_LARGE_LINE = "That message is too large to hand on (over 1 MiB with its context), so it was not read. " \
                  "Please send it in parts, or as a file."
+DROPPED_LINE = "Too many messages were waiting here, and an earlier one of this chat was dropped unread. " \
+               "Please send it again."
 #: Actions that change nothing on the platform and so need no frame header.
 READ_ONLY_OPS = frozenset({"get_chat_info"})
 #: Actions that post a new message: a repeat of one is dropped by its key.
@@ -111,6 +115,10 @@ MAX_KEYS = 4096
 MAX_OFFERS = 5
 #: The least time from the first of them to the last: five failures inside it are one outage's.
 SET_DOWN_SPAN_S = 600.0
+#: How long after a failed offer the entry is offered again on the same link: after the first failure, the second,
+#: and so on; the last value for every later one. With these the sixth failure on a link that stays up comes
+#: 750 s after the first, past ``SET_DOWN_SPAN_S``.
+OFFER_AGAIN_S = (30.0, 60.0, 120.0, 240.0, 300.0)
 
 
 def chat_of(platform: str, where: Mapping[str, Any]) -> Chat:
@@ -139,7 +147,8 @@ class ChatOwnership:
                  coordinator_up: Callable[[], Awaitable[bool]], home: str = "", buffer: Optional[Buffer] = None,
                  dead_letter: Optional[Callable[[Entry], None]] = None,
                  clock: Optional[Callable[[], float]] = None,
-                 wall_ms: Callable[[], int] = lambda: int(time.time() * 1000)) -> None:
+                 wall_ms: Callable[[], int] = lambda: int(time.time() * 1000),
+                 offer_again_s: Sequence[float] = OFFER_AGAIN_S) -> None:
         self._server, self._keys, self._send, self._say = server, keys, send, say
         self._coordinator_up, self._clock, self._wall_ms = coordinator_up, clock or sleep_counting_clock(), wall_ms
         self.buffer, self._home, self._dead_letter = buffer or Buffer(), home, dead_letter
@@ -155,6 +164,8 @@ class ChatOwnership:
         self._idle: set[str] = set()
         self._draining: dict[str, asyncio.Lock] = {}
         self._sent: OrderedDict[str, asyncio.Future[dict[str, Any]]] = OrderedDict()
+        self._offer_again_s = tuple(offer_again_s)
+        self._again: dict[str, tuple[Link, asyncio.Future[Any]]] = {}  # buffer id -> the wait, on its link, before its next offer
         for session_id, held_host, epoch, chat, lost_chat, grant in self.buffer.held():  # what the holder before knew
             if lost_chat:
                 self._lost.add(session_id)
@@ -321,7 +332,9 @@ class ChatOwnership:
         if link.gateway_id != self._home or "frame_header" in action:
             return False
         ids = {str(action.get("chat_id")), str((action.get("metadata") or {}).get("thread_id"))}
-        return not any(chat[0] == platform and chat[2] in ids and self.owner(chat) != self._home
+        # A session of the home computer itself whose kept grant no longer verifies keeps its chat from
+        # everyone, the home's headerless frame included, until it shows a grant that does.
+        return not any(chat[0] == platform and chat[2] in ids and (self.owner(chat) != self._home or self._unproven(chat))
                        for chat in self._owners)
 
     async def _outbound(self, link: Link, frame: Frame) -> dict[str, Any]:
@@ -362,7 +375,19 @@ class ChatOwnership:
         event = inbound.wire
         source = event["source"]
         chat = chat_of(source["platform"], {"scope_id": inbound.session_key, "chat_id": source["chat_id"]})
-        self.buffer.add(chat, event, getattr(inbound, "message_ids", ()))
+        message_ids = getattr(inbound, "message_ids", ())
+        try:
+            encode_frame(self._server.inbound_frame(event, "9" * 19))
+        except FrameTooLarge as too_large:
+            # No link can ever carry it. Said now: kept for the next link, the sender heard nothing for as long
+            # as the host was away.
+            logger.error("connector: a message in chat %s is dropped: %s", chat, too_large)
+            self.buffer.note_taken(message_ids)
+            await self._say(event, TOO_LARGE_LINE)
+            return
+        self.buffer.add(chat, event, message_ids)
+        while self.buffer.dropped:  # the bound dropped the oldest: its chat is told, whoever its host is
+            await self._say(self.buffer.dropped.pop(0).event, DROPPED_LINE)
         host = self.owner(chat)
         if host is not None:
             if self._server.link_for(host) is None:
@@ -419,11 +444,45 @@ class ChatOwnership:
         entry.failed_on = link
         now = self._wall_ms() / 1000
         tries = self.buffer.note_failed(entry.buffer_id, str(frame.get("error") or "")[:300], now, MAX_OFFERS)
+        entry.failed += 1
+        logger.warning("connector: %s could not take message %s of chat %s (failed offer %d): held, and offered "
+                       "again", link.gateway_id, entry.buffer_id, entry.chat, entry.failed)
         if (len(tries) >= MAX_OFFERS and now - tries[0]["at"] >= SET_DOWN_SPAN_S
                 and self._took.get(link.gateway_id, float("-inf")) >= tries[0]["at"]):
-            # The line first: a write that fails raises, and the entry is still here for its next failed offer.
-            dead_letter(entry)
+            # The line first: a write that fails raises, and the entry is still here for its next failed offer,
+            # which it gets on this link too (it got none: held without end on a link that stayed up).
+            try:
+                dead_letter(entry)
+            except BaseException:
+                self._again_later(entry, link)
+                raise
             self.buffer.ack(entry.buffer_id)
+            return
+        self._again_later(entry, link)
+
+    def _again_later(self, entry: Entry, link: Link) -> None:
+        """One next offer of *entry* on *link*. A wait still pending for a link that went is replaced: it would
+        end without an offer, and with it in the way this link's failed offer got none."""
+        pending = self._again.get(entry.buffer_id)
+        if not self._offer_again_s or (pending is not None and pending[0] is link):
+            return
+        if pending is not None:
+            pending[1].cancel()
+        wait = self._offer_again_s[min(entry.failed, len(self._offer_again_s)) - 1]
+        self._again[entry.buffer_id] = link, self._server.spawn(self._offer_again(entry, link, wait))
+
+    async def _offer_again(self, entry: Entry, link: Link, wait: float) -> None:
+        """Offer *entry* once more on *link*, *wait* seconds after its offer there failed. A link that went
+        meanwhile needs none: the next one was written the entry as it came."""
+        try:
+            await asyncio.sleep(wait)
+        finally:
+            if self._again.get(entry.buffer_id, (None,))[0] is link:  # not the wait that replaced this one
+                del self._again[entry.buffer_id]
+        if self.buffer.get(entry.buffer_id) is entry and entry.sent_on is link \
+                and self._server.link_for(link.gateway_id) is link:
+            entry.sent_on = entry.failed_on = None
+            await self._drain(link.gateway_id)
 
     async def _on_going_idle(self, link: Link, _frame: Frame) -> None:
         self._idle.add(link.gateway_id)

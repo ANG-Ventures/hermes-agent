@@ -167,14 +167,14 @@ def _assignee_profile_home(assignee: str | None) -> str | None:
 
 
 def collect_acceptance(contract: str, published_pr: str | None,
-                       assignee: str | None = None) -> dict:
+                       assignee: str | None = None, *, checks_wait: bool = False) -> dict:
     receipt = {"ok": False, "classification": "missing", "head_sha": None,
                "pr_url": published_pr, "checks": [],
                "recovery": "Fix required failures, rerun infrastructure checks or wait, then retry completion. "
                            "Use kanban_block if human input is needed; receipts remain on the task event log."}
     human_lane = bool(assignee) and _is_human_lane(assignee)
-    review_hold = bool(assignee) and not human_lane and _is_review_hold(assignee)
-    if human_lane:
+    review_hold = checks_wait or (bool(assignee) and not human_lane and _is_review_hold(assignee))
+    if human_lane and not checks_wait:
         receipt["login"] = "ambient (human lane)"
     elif review_hold:
         receipt["login"] = "ambient (review hold)"

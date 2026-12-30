@@ -164,7 +164,7 @@ _WIRE_BODY = "src"   # the card body's key in the metadata record as Linear hold
 _MUTATION = re.compile(r"\s*(?:#[^\n]*\n\s*)*mutation\b")
 # W7: what a mutation answers with (the stored form of the text it wrote); a batch alias asks for the same
 _RETURNS = {"IssueCreate": "success issue { id description }", "IssueUpdate": "success issue { id description }"}
-_ISSUE_ACK_RETURNS = "success issue { id title description priority state { name } team { id } }"
+_ISSUE_ACK_RETURNS = "success issue { id title description priority updatedAt state { name } team { id } }"
 
 
 def is_mutation(doc: str) -> bool:
@@ -715,7 +715,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
     def status_moves(self, cards: dict) -> dict:
         """t_4ddd96ba: ``{card: StatusMove}`` for ``{card: issue id}``, one read per :meth:`batch_size` cards: the live
         state, our record and the newest history entry that changed the state, all from one answer. A card whose issue or
-        record does not read is left out. The entry counts only when it leads to the live state: an older one says who
+        record does not read is left out, and one read from before our last write of it. The entry counts only when it leads to the live state: an older one says who
         made an earlier move, and Linear may show the newest late."""
         found: dict = {}
         order = sorted(cards)
@@ -733,15 +733,18 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     meta = self._card_record(self._scoped(node), card) if node and local else None
                 except TransportRefused:
                     continue   # moved out of the team
-                if meta is None:
+                if meta is None or node is None:
+                    continue
+                ack = self._issue_ack(node["id"])   # our state write landed and the record did not
+                if self._behind(node, ack):
                     continue
                 state = node.get("state") or {}
                 entries = [h for h in (node.get("history") or {}).get("nodes") or []
                            if isinstance(h, dict) and h.get("toStateId")]
                 last = max(entries, key=lambda h: h.get("createdAt") or "", default={})
                 seen = bool(last.get("id")) and "botActor" in last and last["toStateId"] == state.get("id")
-                ack = self._issue_ack(node["id"])   # our state write landed and the record did not
-                sent = ack[2].lower() if ack and "stateId" in ack[4].split() else meta["card"]["status"]
+                sent = ack[2].lower() if ack and ("stateId" in ack[4].split() or state.get("name") != ack[2]) else (
+                    meta["card"]["status"])   # what ``_status_request`` judges the live state against
                 kept = meta.get("native_kept") if meta.get("native") == node["id"] else None
                 found[card] = StatusMove(
                     state=state.get("name"), request=self._status_request(node, meta, local["status"]), sent=sent,
@@ -817,7 +820,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         return failed, alias_error
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
-        failed, owners, self.turned_away, self.put_back_refused, self._reread = {}, [], set(), set(), None
+        failed, owners, self.turned_away, self.put_back_refused, self.priority_taken, self._reread = {}, [], set(), set(), set(), None
         for i, rev in enumerate(revs):
             start = len(self._collect)
             owned = self.owned.copy() if self.large else None
@@ -982,6 +985,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                         written.update(set(inp) & {"title", "description", "stateId", "priority"})
                         self.conn.execute("INSERT OR REPLACE INTO kanban_linear_out_issue_ack VALUES (?, ?, ?, ?, ?, ?)",
                                           (oid, *acknowledged, " ".join(sorted(written))))
+                        li.mark_written(self.conn, oid, node.get("updatedAt"))
                         if "description" in inp:
                             self._save_stored("card", oid, self._exact(inp["description"]), acknowledged[1])
                     return
@@ -1382,23 +1386,6 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             self.last_refusal = f"{rev.kind} {rev.key}: {type(exc).__name__}: {exc}"
             raise
 
-    def _status_request(self, issue, meta, local):
-        """A native state off both the last projection and the local target is a request."""
-        live = self._native_values(issue)[0]
-        prior = (meta.get("card") or {}).get("status")
-        # Native intake retains the person's workflow: the state it was taken in with is no request, a later one is.
-        # The claim door still requires the actual state to match local execution.
-        kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
-        baseline = (kept or {}).get("status", str(prior).capitalize())
-        if not isinstance(live, str) or not live.strip():
-            return "unknown"
-        if live in (baseline, str(local).capitalize()):
-            return None
-        ack = self._issue_ack(issue["id"]) if self.large else None
-        if ack and "stateId" in ack[4].split() and live == ack[2]:
-            return None  # our own prior split write, before attachment publication
-        return live
-
     def _first_kept(self: Any, rev: lo.Revision, status: str, priority: int) -> dict:
         """What a new record on a person's issue keeps of its values. The priority only where neither side has moved it since
         both were last settled: a kept one says that Linear's may stay. One the person moved is imported by the next poll;
@@ -1439,7 +1426,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if self.large and previous is not None and self._card_record(issue, rev.key) is None:
             raise TransportRefused("card_record_unverified")
         ack = self._issue_ack(iid)
-        if ack is not None and (issue is None or self._issue_tuple(issue) != ack[:4]):
+        if ack is not None and (ack := self._receipt_now(issue, ack, previous, rev)) is None:
             raise TransportRefused("acknowledged_issue_changed")
         if native and issue is not None and not self.person_edits:   # there ``judge`` or a release has decided on its texts
             refused = _native_egress(issue.get("title"), issue.get("description"), real_text=self.real_text,
@@ -1786,16 +1773,13 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         live_title = issue.get("title") if self.large else self._live_title(issue, card, native)
         body = self._body(issue, card, local.get("body"))
         if ack is not None:
-            actual = self._issue_tuple(issue)
-            changes = [f for f, got, expected in zip(("title", "body", "status", "priority"),
-                                                     actual or (None,) * 4, ack) if got != expected]
-            facts.update(ack_issue=issue["id"], ack_changes=changes, ack_observed=actual)
+            facts.update(self._receipt_facts(issue, ack))
             if "priority" in ack[4].split():
                 facts["ack_priority"] = True
             if "description" in ack[4].split() and card and not self._stored_is(
                     "card", issue["id"], self._exact(card.get("body")), issue.get("description")):
                 facts["partial_record"] = True
-            if not changes:
+            if facts["ack_observed"] == ack[:4]:
                 # Use the exact wire baseline (not today’s draft) to recognise an older acknowledged revision.
                 # Only decode the current source if the stored-form receipt also proves that exact source.
                 status = ack[2].lower() if "status" not in kept else status

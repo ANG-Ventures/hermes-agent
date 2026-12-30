@@ -20,6 +20,9 @@ from datetime import UTC
 
 from hermes_cli import gateway_service_owner
 from hermes_cli.gateway_launcher_viability import definition_launcher_failure
+from hermes_cli.gateway_service_file import (
+    ServiceFileWriteError, keeps_installed_definition, publish_or_exit, publish_service_definition)
+from hermes_cli.gateway_service_launcher import _protected_plist_report
 
 from agent.deadline import poll_until
 
@@ -690,7 +693,8 @@ def _bootout_drain_and_rebootstrap(domain, plist_path, label, old_pid, budget: f
 
 def _rewrite_stale_launchd_plist(*, reload_follows: bool = False) -> bool:
     """Write the generated plist over a stale installed one this home owns; True when written. ``reload_follows``: the
-    caller reloads the job next, which is recorded as pending before the write."""
+    caller reloads the job next, which is recorded as pending before the write. ``ServiceFileWriteError`` when the
+    write failed: the installed plist is unchanged."""
     if _gw()._launchd_domain() == "system":
         _refuse_operator_daemon_write()
     plist_path = _gw().get_launchd_plist_path()
@@ -711,10 +715,14 @@ def _rewrite_stale_launchd_plist(*, reload_follows: bool = False) -> bool:
     if _gw()._refuse_foreign_service_overwrite(plist_path, "launchd plist"):
         return False
 
-    _gw()._prepare_service_launcher()
     if reload_follows:
         _mark_launchd_reload_pending()
-    plist_path.write_text(new_plist, encoding="utf-8")
+    try:
+        publish_service_definition(plist_path, new_plist, _gw()._prepare_service_launcher)
+    except ServiceFileWriteError:
+        if reload_follows:
+            _clear_launchd_reload_pending()
+        raise
     return True
 
 
@@ -731,9 +739,11 @@ def refresh_unloaded_launchd_plist() -> bool:
     return True
 
 
-def refresh_launchd_plist_if_needed() -> bool:
+@keeps_installed_definition
+def refresh_launchd_plist_if_needed() -> bool | None:
     """Rewrite the installed plist when the generated one differs, then bootout/bootstrap so launchd
-    re-reads it immediately. Also finishes a reload that an earlier call was cut off in."""
+    re-reads it immediately. Also finishes a reload that an earlier call was cut off in. None: the write
+    failed and was reported; neither the plist nor the job was touched."""
     if not _rewrite_stale_launchd_plist(reload_follows=True) and not _launchd_reload_is_due():
         return False
     plist_path = _gw().get_launchd_plist_path()
@@ -822,7 +832,10 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
             if _gw()._refuse_foreign_service_overwrite(plist_path, "launchd plist"):
                 sys.exit(1)  # a normal return let callers START the protected plist / migrate past it
             print(f"↻ Repairing outdated launchd service at: {plist_path}")
-            if _gw().refresh_launchd_plist_if_needed():
+            refreshed = _gw().refresh_launchd_plist_if_needed()
+            if refreshed is None:
+                sys.exit(1)  # the failed write is already reported; --force would fail the same way
+            if refreshed:
                 print("✓ Service definition updated")
             else:
                 # The plist was rewritten but launchd never registered it (or the write was refused):
@@ -835,7 +848,6 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
                 )
             return
 
-    plist_path.parent.mkdir(parents=True, exist_ok=True)
     new_plist = _gw().generate_launchd_plist()
     if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
         sys.exit(1)
@@ -843,8 +855,7 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
             plist_path, "launchd plist", force=force, force_unit_path=force_unit_path):
         sys.exit(1)
     print(f"Installing launchd service to: {plist_path}")
-    _gw()._prepare_service_launcher()
-    plist_path.write_text(new_plist, encoding="utf-8")
+    publish_or_exit(plist_path, new_plist, _gw()._prepare_service_launcher)
 
     if not load:
         # A job left loaded but idle (a parked clean exit) keeps its old definition, and that is
@@ -936,9 +947,7 @@ def launchd_start():
         if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
             sys.exit(1)
         print("↻ launchd plist missing; regenerating service definition")
-        plist_path.parent.mkdir(parents=True, exist_ok=True)
-        _gw()._prepare_service_launcher()
-        plist_path.write_text(new_plist, encoding="utf-8")
+        publish_or_exit(plist_path, new_plist, _gw()._prepare_service_launcher)
         if _launchd_bootstrap_and_kickstart(plist_path, label):
             _launchd_ok("✓ Service started")
         return
@@ -1089,7 +1098,7 @@ def launchd_restart() -> int | None:
                     return pid  # the budget bounds the wait, never the work: KeepAlive relaunches it once idle
                 print(f"⚠ Gateway drain timed out after {wait_budget:.0f}s — forcing launchd restart")
         if (
-            not refresh_ok
+            refresh_ok is False  # None: the plist could not be written, and its job is still registered
             and _gw().get_launchd_plist_path().exists()
             and not _gw().launchd_plist_is_current()
             # A foreign plist the refresh deliberately left alone is still registered: a raw bootstrap
@@ -1177,7 +1186,7 @@ def wait_for_launchd_gateway_supervision(
     return poll_until(_supervised, max(timeout, 0.0), max(poll_interval, 0.01))
 
 
-_FLEET_MANAGED_HINT = "fleet-managed: use the fleet restart path (skill safe-gateway-restart)"
+_LEFT_ALONE_START_HINT = "Start it with the install or tool that wrote its service definition"
 
 
 def launchd_status(deep: bool = False):
@@ -1203,16 +1212,16 @@ def launchd_status(deep: bool = False):
     # Marker from a 5/125 bootstrap/kickstart failure explains *why* launchd can't supervise.
     launchd_unsupported = _gw()._launchd_unsupported_marker_exists()
 
-    # A plist this CLI did not write (the fleet's hardened LaunchAgents) never matches the generated one, and
-    # `hermes gateway start` must not be offered for it: it would replace the definition (t_50b186c7).
-    fleet_managed = _gw()._service_definition_is_protected(plist_path, "launchd plist")
-    start_hint = f"  {_FLEET_MANAGED_HINT}" if fleet_managed else "  Run: hermes gateway start"
+    # Another install's plist, or one this CLI did not write, never matches the generated one, and
+    # `hermes gateway start` is not offered for it: that would start someone else's definition (t_50b186c7).
+    left_alone = _gw()._service_definition_is_protected(plist_path, "launchd plist")
+    start_hint = f"  {_LEFT_ALONE_START_HINT}" if left_alone else "  Run: hermes gateway start"
 
     # Named from the label this report is about, so the line and the report cannot disagree (t_50b186c7).
     print(f"Profile: {label.removeprefix('ai.hermes.gateway-') if label != 'ai.hermes.gateway' else 'default'}")
     print(f"Launchd plist: {plist_path}")
-    if fleet_managed:
-        print("ℹ Service definition is fleet-managed (not written by this CLI); not compared with the generated plist")
+    if left_alone:
+        print(_protected_plist_report(plist_path))
     elif _gw().launchd_plist_is_current():
         print("✓ Service definition matches the current Hermes install")
     else:

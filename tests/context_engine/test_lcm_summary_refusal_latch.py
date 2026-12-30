@@ -509,22 +509,30 @@ def test_huge_prompt_skips_flash_bridge_with_truncated_tail(monkeypatch):
     assert (summary, level) == ("A summary from luna", 1)
 
 
-# --- t_cdf67f57 (Apollo 18:20): all routes refuse => explicit marker + one page per session ---
+# --- t_cdf67f57: all routes refuse => explicit marker; t_9edec8ad: a log line, never a page ---
 
 
 @pytest.fixture
-def pages(monkeypatch):
-    sent: list[str] = []
-    monkeypatch.setattr(escalation, "_send_summary_unavailable_page", sent.append)
-    monkeypatch.setattr(escalation, "_PAGED_SUMMARY_UNAVAILABLE", set())
-    return sent
+def spawned(monkeypatch, tmp_path):
+    """Processes started while a notify.py is installed: a page is one."""
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts" / "notify.py").write_text("")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    started: list = []
+    monkeypatch.setattr("subprocess.Popen", lambda argv, **kw: started.append(argv))
+    return started
+
+
+def _unavailable_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records
+            if r.levelname == "WARNING" and "LCM summary_unavailable" in r.getMessage()]
 
 
 def _segment(n: int) -> str:
     return f"user: segment {n} " + ("detail " * 400)
 
 
-def test_refusal_shaped_200_is_never_stored_as_the_summary(monkeypatch, pages):
+def test_refusal_shaped_200_is_never_stored_as_the_summary(monkeypatch, spawned, caplog):
     seen: list[str] = []
 
     def route(**kw):
@@ -542,10 +550,12 @@ def test_refusal_shaped_200_is_never_stored_as_the_summary(monkeypatch, pages):
     assert "classifier" not in summary and "I won't" not in summary
     # One hop to the other provider, never a same-route resend (latch contract).
     assert seen == ["claude-sonnet-5-5", "gpt-6-luna-900k"]
-    assert len(pages) == 1 and "sess-a" in pages[0]
+    (line,) = _unavailable_lines(caplog)
+    assert "sess-a" in line and "claude-sonnet-5-5" in line
+    assert spawned == []
 
 
-def test_summary_unavailable_pages_once_per_session(monkeypatch, pages):
+def test_every_unavailable_segment_is_logged_and_none_pages(monkeypatch, spawned, caplog):
     monkeypatch.setattr("agent.auxiliary_client.call_llm", lambda **kw: _ok(NODE_946_REPLY))
     for n in (2, 3):
         summary, _ = summarize_with_escalation(
@@ -553,15 +563,12 @@ def test_summary_unavailable_pages_once_per_session(monkeypatch, pages):
             model="claude-sonnet-5-5", session_id="sess-b",
         )
         assert summary.startswith(escalation.SUMMARY_UNAVAILABLE_MARKER)
-    assert len(pages) == 1
-    summarize_with_escalation(
-        text=_segment(4), source_tokens=1200, token_budget=600,
-        model="claude-sonnet-5-5", session_id="sess-c",
-    )
-    assert len(pages) == 2 and "sess-c" in pages[1]
+    lines = _unavailable_lines(caplog)
+    assert len(lines) == 2 and all("sess-b" in line for line in lines)
+    assert spawned == []
 
 
-def test_non_refusal_l3_has_no_marker_and_no_page(monkeypatch, pages):
+def test_non_refusal_l3_has_no_marker_and_no_line(monkeypatch, caplog):
     def route(**kw):
         raise RuntimeError("502 upstream")
 
@@ -572,7 +579,7 @@ def test_non_refusal_l3_has_no_marker_and_no_page(monkeypatch, pages):
     )
     assert level == 3
     assert not summary.startswith(escalation.SUMMARY_UNAVAILABLE_MARKER)
-    assert pages == []
+    assert _unavailable_lines(caplog) == []
 
 
 # --- t_bcd38cd1: the >200k guard keys on the RESOLVED route, not the model name ---
@@ -689,12 +696,10 @@ def _content_filter():
     )
 
 
-def test_refused_primary_hops_to_compression_fallback_chain_without_paging(monkeypatch):
+def test_refused_primary_hops_to_compression_fallback_chain_and_logs_nothing(monkeypatch, caplog):
     """Live 10-07 14:22 shape: no LCM fallback models, Sonnet content_filter,
     luna declared only in auxiliary.compression.fallback_chain."""
     _pin_compression_chain(monkeypatch, [LUNA])
-    pages: list[str] = []
-    monkeypatch.setattr(escalation, "_send_summary_unavailable_page", pages.append)
     seen: list[tuple] = []
 
     def route(**kw):
@@ -707,7 +712,7 @@ def test_refused_primary_hops_to_compression_fallback_chain_without_paging(monke
     summary, level = _run(session_id="s-hop")
     assert (summary, level) == ("luna summary of the segment", 1)
     assert seen == [(None, None), ("cpa", "gpt-6-luna")]
-    assert pages == []
+    assert _unavailable_lines(caplog) == []
 
     # Next pass on the same segment: primary is latched, luna is sent directly.
     seen.clear()
@@ -715,11 +720,8 @@ def test_refused_primary_hops_to_compression_fallback_chain_without_paging(monke
     assert seen == [("cpa", "gpt-6-luna")]
 
 
-def test_hop_is_one_hop_then_summary_unavailable(monkeypatch):
+def test_hop_is_one_hop_then_summary_unavailable(monkeypatch, caplog):
     _pin_compression_chain(monkeypatch, [LUNA])
-    pages: list[str] = []
-    monkeypatch.setattr(escalation, "_send_summary_unavailable_page", pages.append)
-    escalation._PAGED_SUMMARY_UNAVAILABLE.discard("s-both")
     seen: list[tuple] = []
 
     def refuse(**kw):
@@ -732,7 +734,8 @@ def test_hop_is_one_hop_then_summary_unavailable(monkeypatch):
     assert summary.startswith(escalation.SUMMARY_UNAVAILABLE_MARKER)
     # Each route sent once: L2 skips both latched routes.
     assert seen == [(None, None), ("cpa", "gpt-6-luna")]
-    assert len(pages) == 1 and "cpa/gpt-6-luna" in pages[0]
+    (line,) = _unavailable_lines(caplog)
+    assert "cpa/gpt-6-luna" in line
 
 
 def test_no_hop_without_a_refusal(monkeypatch):

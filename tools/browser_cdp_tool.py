@@ -16,6 +16,7 @@ from typing import Any, Callable, Dict, Optional
 
 from agent.redaction.cdp_path import redact_cdp_url
 from browser import named
+from browser.supervisor import SUPERVISOR_REGISTRY, CDPSupervisor
 from tools.browser_tool_session import sync_named_browser
 from tools.registry import registry, tool_error
 
@@ -323,16 +324,9 @@ def _redact_cdp_method_result(method: str, result: Any) -> Any:
                               flagged_paths=_CDP_FLAGGED_BINARY_PATHS.get(method, ()))
 
 
-def _browser_cdp_via_supervisor(task_id: str, frame_id: str, method: str, params: Optional[dict[str, Any]],
-                                timeout: float) -> str:
-    """Route a CDP call through the live supervisor session for an OOPIF frame."""
-    try:
-        from browser.supervisor import SUPERVISOR_REGISTRY  # type: ignore[import-not-found]
-    except Exception as exc:  # pragma: no cover — defensive
-        return tool_error(f"CDP supervisor is not available: {exc}. frame_id routing requires a running "
-                          "supervisor attached via /browser connect or an active Browserbase session.")
-
-    supervisor = SUPERVISOR_REGISTRY.get(task_id)
+def _browser_cdp_via_supervisor(*, supervisor: Optional[CDPSupervisor], task_id: str, frame_id: str, method: str,
+                                params: Optional[dict[str, Any]], timeout: float) -> str:
+    """Route a CDP call through ``supervisor``, the one the caller's guard judged, for an OOPIF frame."""
     if supervisor is None:
         return tool_error(f"No CDP supervisor is attached for task={task_id!r}. Call browser_exec or "
                           "/browser connect first so the supervisor can attach; Page.getFrameTree lists the "
@@ -388,13 +382,15 @@ def browser_cdp(method: str, params: Optional[dict[str, Any]] = None, target_id:
 
     if frame_id:
         sync_named_browser(effective_task_id)  # the supervisor may still be on the chat's previous browser
+        # Looked up once: the guard reads the browser the call then runs in, never another one.
+        supervisor = SUPERVISOR_REGISTRY.get(effective_task_id)
+        endpoint = supervisor.cdp_url if supervisor is not None else _resolve_cdp_endpoint() if _WS_AVAILABLE else ""
         # An OOPIF's frame id is its iframe target id, so the guard judges that frame (or fails closed).
-        blocked = _browser_cdp_private_guard(method=method, params=params or {}, target_id=frame_id,
-                                             endpoint=_resolve_cdp_endpoint() if _WS_AVAILABLE else "")
+        blocked = _browser_cdp_private_guard(method=method, params=params or {}, target_id=frame_id, endpoint=endpoint)
         if blocked:
             return blocked
-        return _browser_cdp_via_supervisor(task_id=effective_task_id, frame_id=frame_id, method=method,
-                                           params=params, timeout=timeout)
+        return _browser_cdp_via_supervisor(supervisor=supervisor, task_id=effective_task_id, frame_id=frame_id,
+                                           method=method, params=params, timeout=timeout)
 
     if not method or not isinstance(method, str):
         return tool_error("'method' is required (e.g. 'Target.getTargets')", cdp_docs=CDP_DOCS_URL)
@@ -518,10 +514,10 @@ registry.register(
     name="browser_cdp",
     toolset="browser-cdp",
     schema=BROWSER_CDP_SCHEMA,
-    handler=lambda args, **kw: browser_cdp(
+    handler=lambda args, **kw: named.note_ended_pick(browser_cdp(
         method=args.get("method", ""), params=args.get("params"), target_id=args.get("target_id"),
         frame_id=args.get("frame_id"), timeout=args.get("timeout", 30.0), task_id=kw.get("task_id"),
-    ),
+    )),
     check_fn=_browser_cdp_check,
     emoji="🧪",
 )

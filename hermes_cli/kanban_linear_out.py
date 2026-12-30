@@ -1027,8 +1027,8 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"
-    if remote is None or (raised and (remote == before or remote.get("ack_issue") or _incomplete_record(remote, rev.payload))):
-        return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
+    if remote is None or remote.get("ack_issue") or (raised and (remote == before or _incomplete_record(remote, rev.payload))):
+        return PENDING, reason  # nothing (of our accepted write) visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card" or li.later_save(conn, transport, rev, remote) or (   # t_608c7a7b: a person did, during a send without a text
             held := person.off_new_record(conn, rev, before, remote)) is None:
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
@@ -1516,8 +1516,9 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                     tally[card][2] = tally[card][2] or raised[i]
                     tally[card][3].add(rev.key)
                 continue
+            if after.get(i) is None:   # not read, or a good reply without its issue: neither says anything of the send
+                person.landed_unread(conn, transport, rev, i in getattr(transport, "priority_taken", ()), i in raised or alias_error)
             if i not in after:
-                person.landed_unread(conn, transport, rev, i in raised or alias_error)
                 stop(card, PENDING, "read_failed")
                 continue
             # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole

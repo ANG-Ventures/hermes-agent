@@ -254,6 +254,7 @@ def _session_browse_picker(sessions: list, store=None) -> Optional[str]:
         print("No sessions found.")
         return None
     _annotate_session_statuses(sessions, store)
+    deleted = []
 
     def _delete_session(session_id: str) -> bool:
         try:
@@ -265,6 +266,7 @@ def _session_browse_picker(sessions: list, store=None) -> Optional[str]:
             from gateway.session_ingress_media import native_inputs_root
             from session_retention import after_sessions_removed
             removed = store.sessions.delete(session_id, refuse_guarded=True, media_root=str(native_inputs_root()))
+            deleted.extend(removed)
             after_sessions_removed(store, store.scope.profile_dir, removed, reason="delete", primary=session_id,
                                    sessions_dir=sessions_dir)
             return bool(removed)
@@ -276,6 +278,10 @@ def _session_browse_picker(sessions: list, store=None) -> Optional[str]:
         import curses
         browser = _CursesBrowser(curses, sessions, _delete_session if store is not None else None)
         curses.wrapper(browser.run)
-        return browser.result
+        picked = browser.result
     except Exception:
-        return _fallback_picker(sessions)
+        picked = _fallback_picker(sessions)
+    if deleted:  # once for all of them, and after the screen is given back: it may print
+        from hermes_cli.sessions_cmd import _clear_search_index
+        _clear_search_index(store)
+    return picked

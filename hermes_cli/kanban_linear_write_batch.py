@@ -3,14 +3,19 @@
 Linear takes 2,000 comments on an issue and 200 new ones a minute. When a write request goes over either, it names the
 first comment that did and undoes the request. The comments of that issue then wait for a later run; everything else of the
 request goes again without them, once.
+
+And the receipt of a large board's issue write (``kanban_linear_out_issue_ack``: what Linear answered it holds) beside a
+later read of the issue. Reads lag writes, at times by more than a read-back waits (``READ_DELAYS``), so a read that differs is
+a person's only when it is not older than the write (t_c1caab00).
 """
 from __future__ import annotations
 
 import re
 from collections import deque
-from typing import Any
+from datetime import datetime
+from typing import Any, Optional
 
-from hermes_cli import kanban_linear_out as lo
+from hermes_cli import kanban_linear_in as li, kanban_linear_out as lo, kanban_linear_quota as lq
 
 _FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"rate ?limit")   # Linear's own words
 
@@ -39,10 +44,57 @@ class WriteBatch:
     """Mixed into ``LinearTransport``. ``turned_away``: the indexes in the last batch of the comments and links that the
     refused title or body of their card stopped, with nothing of them queued (t_96dcb9ca). ``put_back_refused``: of the
     comments of ours that Linear refuses, for the input or for a permission, to put back over a person's edit
-    (t_5ec46d74)."""
+    (t_5ec46d74). ``priority_taken``: of the cards whose priority Linear said it took (t_989554ba)."""
 
     turned_away: set
     put_back_refused: set
+    priority_taken: set
+
+    def _behind(self: Any, issue: dict, ack: Optional[tuple]) -> bool:
+        """``issue`` was read from before our last accepted write of it, so it says nothing of what Linear holds now. Never
+        one that shows the write: whatever its date, a card is not kept waiting for that. Nor one ``li.BEHIND_WITHIN``
+        after the write: the wait ends."""
+        at = issue.get("updatedAt")
+        if not ack or not at or self._issue_tuple(issue) == ack[:4]:
+            return False
+        written = li.written_at(self.conn, issue["id"])
+        return at < written and lq.now() - datetime.fromisoformat(written).timestamp() < li.BEHIND_WITHIN
+
+    def _receipt_facts(self: Any, issue: dict, ack: tuple) -> dict:
+        """``ack_changes``: the guarded fields a person changed since our write. Never the status: one off the receipt is
+        :meth:`_status_request`'s to judge, as on a card without a receipt."""
+        behind, actual = self._behind(issue, ack), self._issue_tuple(issue)
+        got = actual or (None,) * 4
+        changes = [] if behind else [f for f, i in (("title", 0), ("body", 1), ("priority", 3)) if got[i] != ack[i]]
+        return {"ack_issue": issue["id"], "ack_changes": changes, "ack_observed": actual, **({"ack_behind": True} if behind else {})}
+
+    def _receipt_now(self: Any, issue: Optional[dict], ack: tuple, meta: Optional[dict], rev: lo.Revision) -> Optional[tuple]:
+        """The receipt with the status Linear has now, for a send over it. None: another field is off it, nothing says what
+        Linear has, or a person's move is not decided yet (it may have come after the read the send was decided on)."""
+        live = issue and not self._behind(issue, ack) and self._issue_tuple(issue)
+        if not live or (live[0], live[1], live[3]) != (ack[0], ack[1], ack[3]):
+            return None
+        asked = self._status_request(issue, meta or {}, rev.payload["state"]["status"])
+        return (*live, ack[4]) if asked in (None, lo.write_back(self.conn, rev.key)) else None
+
+    def _status_request(self: Any, issue: dict, meta: dict, local: Any) -> Optional[str]:
+        """A native state off both the last projection and the local target is a request."""
+        live = self._native_values(issue)[0]
+        prior = (meta.get("card") or {}).get("status")
+        # Native intake retains the person's workflow: the state it was taken in with is no request, a later one is.
+        # The claim door still requires the actual state to match local execution.
+        kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
+        baseline = (kept or {}).get("status", str(prior).capitalize())
+        if not isinstance(live, str) or not live.strip():
+            return "unknown"
+        ack = self._issue_ack(issue["id"]) if self.large else None
+        if live == str(local).capitalize() or self._behind(issue, ack):
+            return None
+        if ack and live != ack[2]:
+            return live   # moved since our write, also when it is back on what the older record has
+        if ack and "stateId" in ack[4].split():
+            return None   # our own later split write, before attachment publication
+        return None if live == baseline else live
 
     def _note_turned_away(self: Any, i: int, rev: lo.Revision, exc: Exception, start: int) -> None:
         code, queued = getattr(exc, "code", ""), len(self._collect) > start   # the code of a TransportRefused
@@ -90,7 +142,9 @@ class WriteBatch:
                 err, paths = self._not_applied(op, data, err, paths, alias_of)
             for alias, n in alias_of.items():
                 if not err:   # W7: any error may have rolled back this request
-                    self._keep_stored(*queued[n], (data or {}).get(alias))
+                    self._keep_stored(*queued[n], reply := (data or {}).get(alias))
+                    if queued[n][0] == "IssueUpdate" and "priority" in queued[n][1]["input"] and (reply or {}).get("success") is True:
+                        self.priority_taken.add(owners[n])
                 if alias in paths:
                     self._name_failed(revs, failed, owners, queued, n)
                     if queued[n][0] == "CommentUpdate" and alias in self.refused:

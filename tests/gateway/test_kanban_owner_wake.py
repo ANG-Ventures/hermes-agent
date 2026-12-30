@@ -1030,6 +1030,30 @@ def test_a_wake_that_cannot_be_saved_costs_that_wake_only(env, blob_in):
         assert ow.WakeState(state.path).cursors == {"default": kb.max_event_id(conn)}   # and the state is saved
 
 
+def test_a_title_that_turns_into_a_blob_while_its_wake_is_held_costs_nothing(env):
+    """A held wake reads its card again on every tick. With the BLOB in it the state could not be written any more, and
+    no wake of the gateway went out."""
+    held, good = _card(env, title="held"), _card(env, title="good")
+    _event(held, "blocked", {"kind": "needs_input", "reason": "first?"})
+    state, handle = _held_state(env, 0), env["adapter"].handle_message
+
+    async def not_taken(event):
+        event._gateway_accepted = False
+
+    env["adapter"].handle_message = not_taken
+    assert asyncio.run(ow.tick(env["runner"], now=1000.0, state=state)) == 0 and state.pending
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET title = X'FF41' WHERE id = ?", (held,))
+    assert asyncio.run(ow.tick(env["runner"], now=1001.0, state=state)) == 0
+    [card] = ow.WakeState(state.path).pending.values()
+    assert card["title"] == "held"
+    env["adapter"].handle_message = handle
+    _event(good, "blocked", {"kind": "needs_input", "reason": "ruling?"})
+    assert asyncio.run(ow.tick(env["runner"], now=1002.0, state=state)) == 1
+    assert "first?" in (text := _one_turn(env, env["adapter"].handled)) and "ruling?" in text
+    assert ow.WakeState(state.path).pending == {}
+
+
 def test_a_blob_the_held_wake_does_not_keep_costs_nothing(env):
     """The queue's own defaults and routing come first: an empty BLOB title is held as "", a routed wake's home
     is its recipient."""
@@ -1962,3 +1986,15 @@ def test_cards_held_by_the_start_line_share_one_home_turn_and_start_no_child(env
         _event(tid, "mechanical_wake", {"source": WAKE_SOURCE, "text": f"{tid} is ready and has waited 31 min"})
     text = _one_turn(env, _tick(env))
     assert all(f"{tid} is ready and has waited 31 min" in text for tid in tids)
+
+
+@pytest.mark.parametrize(("app", "title", "want"), [
+    (5078964, "Open P1", None), (5078964, "Round cap reached: no further review", "Prism: no further review at this head"),
+    (15368, "Open P1", "red: prism")])
+def test_an_open_review_is_not_red_ci_in_the_owner_wake(monkeypatch, app, title, want):
+    """t_ba39110a: on green CI the review App's failing run woke the owner with ``red: prism``."""
+    _fake_gh(monkeypatch, [{"id": 1, "name": "ci", "conclusion": "success", "check_suite": {"id": 1}},
+                           {"id": 2, "name": "prism", "conclusion": "failure", "check_suite": {"id": 2},
+                            "app": {"id": app}, "output": {"title": title}, "html_url": "u"}], {})
+    said = ow.pr_is_red_or_dirty(ow.query_pr_health("ANG-Ventures/hermes-home", 2694))
+    assert (said or "").startswith(want) if want else said is None
