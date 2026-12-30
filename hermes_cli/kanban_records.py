@@ -359,6 +359,26 @@ def own_run(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
 
 # --- read ---------------------------------------------------------------------------------------
 
+def answer(name: str, key: str, field: str, legacy: Callable[[], T], recorded: Callable[[], T]) -> T:
+    """``legacy()`` while ``records.<name>`` is off or in shadow, ``recorded()`` when it is on. Shadow reads both and
+    logs a difference; rows it cannot read are one line in the log, never a different answer. ``on`` raises."""
+    mode = record_switch.mode(name)
+    if mode == "off":
+        return legacy()
+    if mode == "on":
+        return recorded()
+    old = legacy()
+    try:
+        new = recorded()
+    except (RecordsUnreadable, sqlite3.Error) as exc:
+        _log.warning("record_mismatch name=%s key=%s field=%s old=%r new=unreadable (%s: %s)",
+                     name, key, field, old, type(exc).__name__, exc)
+        return old
+    if old != new:
+        _log.warning("record_mismatch name=%s key=%s field=%s old=%r new=%r", name, key, field, old, new)
+    return old
+
+
 @contextlib.contextmanager
 def _reading(what) -> Iterator[None]:
     try:

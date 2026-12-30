@@ -93,22 +93,31 @@ def _unwrap(line: str) -> str:
 
 
 def _parse(line: str) -> tuple[str, str, str] | None:
-    from hermes_cli.kanban_db import MODEL_FORCE_COMMENT_PREFIX, _is_ruling_answer
-    from hermes_cli.model_policy import FLAGSHIP_OVERRIDE_COMMENT_PREFIX
-
     if re.match(r"OPERATOR OVERRIDE: round cap\b", line):
         return "round_cap", "card", "lifted"
-    if _OVERRIDE.match(line) or _is_ruling_answer(line):
+    if _OVERRIDE.match(line):
         return "ruling", "card", "answered"
-    if line.casefold().startswith(FLAGSHIP_OVERRIDE_COMMENT_PREFIX):
-        return "model_route", "flagship", "allowed"
-    if line.startswith(MODEL_FORCE_COMMENT_PREFIX):
-        words = line[len(MODEL_FORCE_COMMENT_PREFIX):].split()
-        if words:
-            return "model_route", words[0], "allowed"
     if match := _WAIVER.match(line):
         return "waiver", match[1], "waived"
     return None
+
+
+def _opening(body: str) -> list[tuple[str, str, str, str]]:
+    """The markers that count only at the start of the whole comment, as their write gates and text readers judge
+    them. On a later line they are a quote."""
+    from hermes_cli.kanban_db import MODEL_FORCE_COMMENT_PREFIX, _is_ruling_answer
+    from hermes_cli.model_policy import FLAGSHIP_OVERRIDE_COMMENT_PREFIX
+
+    line = body.strip().split("\n", 1)[0].strip()
+    if line.casefold().startswith(FLAGSHIP_OVERRIDE_COMMENT_PREFIX):
+        return [("model_route", "flagship", "allowed", line)]
+    if line.startswith(MODEL_FORCE_COMMENT_PREFIX):
+        rest = line[len(MODEL_FORCE_COMMENT_PREFIX):].strip()
+        # The kernel's own comment names the exact pair, and a model id may hold a space. By hand: the first word.
+        pair, by_kernel, _ = rest.partition(" not on the lane list; reason=")
+        pair = pair if by_kernel else rest.split(" ", 1)[0]
+        return [("model_route", pair, "allowed", line)] if pair else []
+    return [("ruling", "card", "answered", line)] if _is_ruling_answer(line) else []
 
 
 def _lines(body: str) -> list[tuple[str, str, str, str]]:
@@ -138,7 +147,7 @@ def _lines(body: str) -> list[tuple[str, str, str, str]]:
 def read_comment(author: str, body: str, *, run_id: int | None, grant_id: str | None) -> Comment | None:
     """Preserve indentation before storage strips it. Resolve caller proof before taking the board lock."""
     def read() -> Comment | None:
-        found = _lines(body)
+        found = _opening(body) + _lines(body)
         prefix = "Edited in Linear: "
         edit = body[len(prefix):] if body.startswith(prefix) else None
         if body.startswith("Withdrawn in Linear: comment "):
@@ -172,7 +181,9 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
             row = conn.execute("SELECT comment_id FROM linear_in_comments WHERE task_id=? AND local_id=? AND external=1",
                                (task_id, comment_id)).fetchone()
             if row and (match := re.fullmatch(r"([^:]+):[0-9]+:([0-9a-f]{32}|withdrawn)", row[0])):
-                return ([] if match[2] == "withdrawn" else _lines(comment.edit)), match[1]
+                # No write gate judged an edit as a flagship override, so it cannot carry one.
+                opening = [found for found in _opening(comment.edit) if found[1] != "flagship"]
+                return ([] if match[2] == "withdrawn" else opening + _lines(comment.edit)), match[1]
         return comment.lines, None
 
     source = rec.prepare("decisions", source_lines) if comment.edit is not None else (comment.lines, None)
@@ -186,8 +197,9 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
         from hermes_cli.kanban_db import _BLOCK_REASON_EVENTS
 
         if any(kind == "ruling" for kind, *_ in lines):
-            block = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id=? AND kind IN (?,?)",
-                                 (task_id, *_BLOCK_REASON_EVENTS)).fetchone()[0]
+            # A replayed comment answers the block of its own time, not today's.
+            block = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id=? AND kind IN (?,?) AND created_at<=?",
+                                 (task_id, *_BLOCK_REASON_EVENTS, now)).fetchone()[0]
             if block is not None:
                 return str(block)
         return "card"
@@ -205,11 +217,11 @@ def record_comment(conn: sqlite3.Connection, task_id: str, comment: Comment | No
                          "AND (comment_id=? OR instr(comment_id, ? || ':')=1))",
                          (task_id, task_id, comment_id, remote, remote))
         for kind, subject, value, reason in lines:
-            if kind == "ruling" and comment.home_citation is not None:
-                source_msg = str(comment.home_citation)
-            else:
-                citation = _DISCORD.search(reason)
-                source_msg = citation[1] if citation else None
+            # A line's own citation is its source; a home ruling without one takes the comment's.
+            cited = [reason] if subject == "home" else _DISCORD.findall(reason)
+            if not cited and kind == "ruling" and comment.home_citation is not None:
+                cited = [str(comment.home_citation)]
+            source_msg = max(cited, key=int, default=None)
             conn.execute("INSERT INTO decisions (task_id, kind, subject, value, reason, by_actor, proof, source_msg, "
                          "comment_id, grant_id, run_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                          (task_id, kind, block if kind == "ruling" and subject == "card" else subject, value, reason, comment.author,
