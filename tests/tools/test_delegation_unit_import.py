@@ -682,7 +682,7 @@ def test_a_shortage_of_file_handles_does_not_give_up_on_a_healthy_store(home, un
             for fd in [taken.pop() for _ in range(free)]:
                 os.close(fd)
             done = dus.import_unit_store(home, own, deadline=time.monotonic() + 5.0)
-        except dus.HOME_STORE_FAILURES:
+        except (*dus.HOME_STORE_FAILURES, OSError):  # both callers go on after either; OSError: no handle for the note
             done = None
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
