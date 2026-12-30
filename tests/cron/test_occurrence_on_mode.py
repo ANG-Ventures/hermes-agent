@@ -88,6 +88,27 @@ def test_a_retry_fire_is_one_in_every_mode(home, clock, schedule):
         assert unreachable_retry.is_retry_fire(job, job["next_run_at"]), mode
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_run_ahead_of_its_slot_does_not_use_the_slot_up(home, clock, monkeypatch, mode):
+    """A job in error is run at once under the name of its next slot. That run ends before the slot, so it is no
+    proof that the slot, or a retry before it, is over (``occurrences.proves_slot``)."""
+    monkeypatch.setattr(occurrence_store, "_now", lambda: clock["now"].isoformat())
+    _switch(home, mode)
+    jid = _hold(clock, schedule="every 5m")
+    clock["now"] = datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) + timedelta(minutes=1)
+    jobs.update_job(jid, {"schedule": "every 15m"})
+    clock["now"] += timedelta(minutes=15)
+    assert _dispatch() == [jid]
+    assert _claim(jid)  # and it hangs
+    clock["now"] += timedelta(minutes=5)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), model_unreachable=True)
+    retry = datetime.fromisoformat(jobs.get_job(jid)["next_run_at"])
+    assert _sql(home, "SELECT max(due_at) FROM occurrences WHERE state='done'")[0][0] > retry.isoformat()
+    clock["now"] = retry
+    assert _dispatch() == [jid]
+
+
 # --- cost, and a store that cannot be read ---
 
 

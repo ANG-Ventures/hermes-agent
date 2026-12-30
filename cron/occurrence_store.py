@@ -263,12 +263,16 @@ def retryable_attempt(jid, instant):
 
 
 def newest_done(conn: sqlite3.Connection, jid: Optional[str]) -> dict[str, str]:
-    """The newest scheduled slot that is over, by job: of *jid*, or of every job (None)."""
+    """The newest scheduled slot that is over, by job: of *jid*, or of every job (None). A run that ended well before
+    the slot it is booked on proves nothing about that slot, as in ``occurrences.proves_slot``."""
+    from cron.constants import FIRE_CLAIM_SKEW_SECONDS
+
     # An extra manual run (including its retries) never consumes a scheduled slot.
     with _store_errors():
         return dict(conn.execute("SELECT job_id, max(due_at) FROM occurrences WHERE state='done' "
-                                 "AND cause IN ('schedule','catch_up') AND (? IS NULL OR job_id=?) GROUP BY job_id",
-                                 (jid, jid)).fetchall())
+                                 "AND cause IN ('schedule','catch_up') AND (? IS NULL OR job_id=?) "
+                                 "AND unixepoch(updated_at) >= unixepoch(due_at) - ? GROUP BY job_id",
+                                 (jid, jid, FIRE_CLAIM_SKEW_SECONDS)).fetchall())
 
 
 @dataclass(frozen=True)
