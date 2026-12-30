@@ -34,8 +34,6 @@ _ASK_BUTTONS = (
 _ASK_LETTERED = (
     " Where the questions appear as text without buttons, the options are lettered and one message can answer "
     "several: \"2b\" is question 2, second option.")
-# A caller's own number in front of a question ("1. ", "2) ", "(3) ", "Q1: ", "Question 1: "): the UI numbers them.
-_ORDINAL = re.compile(r"(?:\(?(?:Q(?:uestion)?\s*)?\d{1,2}[.):]\s+)+", re.IGNORECASE)
 # Applied to the first choice here (not per-surface) so every adapter renders it identically.
 RECOMMENDED_LABEL = "(Recommended)"
 _UNAVAILABLE = "Clarify tool is not available in this execution context."
@@ -86,8 +84,9 @@ def _normalize_questions(questions) -> tuple:
         if not isinstance(item, dict):
             return None, f"questions[{index}] must be an object. {_SHAPE}"
         text = str(item.get("question") or "").strip()
-        if ordinal := _ORDINAL.match(text):
-            text = text[ordinal.end():]
+        # The UI numbers the questions, so drop the caller's own "1. ", "2) ", "(3) ", "Q1: ", "Question 1: ". Only this
+        # question's position: any other number is content ("12. März: ...", "Q3: ...").
+        text = re.sub(rf"^(?:\(?(?:Q(?:uestion)?\s*)?{index + 1}[.):]\s+)+", "", text, flags=re.IGNORECASE)
         if not text:
             return None, f"questions[{index}].question must be non-empty text."
         choices = item.get("choices")

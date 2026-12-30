@@ -54,7 +54,7 @@ class TestClarifyToolBasics:
 class TestCallerNumbering:
     """The UI numbers the questions, so a number the caller wrote in front would show twice."""
 
-    @pytest.mark.parametrize("ordinal", ["1. ", "1) ", "(1) ", "1: ", "Q1: ", "q1. ", "Question 1: ", "12. ", "1. 1. "])
+    @pytest.mark.parametrize("ordinal", ["1. ", "1) ", "(1) ", "1: ", "Q1: ", "q1. ", "Question 1: ", "1. 1. "])
     def test_leading_ordinal_is_removed_before_any_surface_sees_it(self, ordinal):
         shown = []
         result = _ask(lambda questions: shown.extend(questions) or _reply({"q0": "yes"}),
@@ -62,10 +62,16 @@ class TestCallerNumbering:
         assert shown[0]["question"] == result["responses"][0]["question"] == "Ship it?"
 
     @pytest.mark.parametrize("text", [
-        "1.5 GB or 2 GB?", "3 days or 5?", "2027. Too late?", "Q1 revenue or Q2?", "10:30 or 11:00?", "1.", "Quit 1. now?"])
+        "1.5 GB or 2 GB?", "3 days or 5?", "2027. Too late?", "Q1 revenue or Q2?", "10:30 or 11:00?", "1.", "Quit 1. now?",
+        "12. März: passt das?", "Q3: hire or wait?"])
     def test_a_number_that_belongs_to_the_question_stays(self, text):
         result = _ask(lambda questions: _reply({"q0": "yes"}), [{"question": text}])
         assert result["responses"][0]["question"] == text
+
+    def test_only_each_questions_own_position_is_removed(self):
+        result = _ask(lambda questions: _reply({"q0": "ja", "q1": "ja", "q2": "ja"}), [
+            {"question": "1. 12. März: passt das?"}, {"question": "2. 19. März: passt das?"}, {"question": "Q3: Und jetzt?"}])
+        assert [r["question"] for r in result["responses"]] == ["12. März: passt das?", "19. März: passt das?", "Und jetzt?"]
 
 
 class TestClarifyToolCallbackHandling:
