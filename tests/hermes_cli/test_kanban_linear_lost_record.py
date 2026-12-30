@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_out as lo
+from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_transport as lt
 from tests.hermes_cli import test_kanban_linear_person_edits as cards
 from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS, Linear
 from tests.hermes_cli.test_kanban_linear_person_edits import Board
@@ -21,6 +21,14 @@ LOCAL = {1: 90, 2: 70}             # the local priority of an imported bucket
 
 class Answers(Linear):
     """Each issue mutation answers with what a large board asks for: that reply is its receipt."""
+
+    later_page = False   # every attachment of an issue is on a page after the one a read returns
+
+    def _node(self, i):
+        node = super()._node(i)
+        if self.later_page:
+            node["attachments"] = {"nodes": [], "pageInfo": {"hasNextPage": True}}
+        return node
 
     def _stored(self, iid):
         return {**super()._stored(iid), **{k: v for k, v in self._node(self.issues[iid]).items()
@@ -36,7 +44,9 @@ def b(request, tmp_path, monkeypatch, all_assignees_spawnable):
                   extra=BOARDS.get(request.param, "").replace(SEND, ""))
     board.name = request.param
     assert (board.local[2], board.issue[2], board.state, board.held) == (75, 2, lo.CONFIRMED, [])
-    board.fake.issues[board.iid]["attachments"].clear()
+    attachments = board.fake.issues[board.iid]["attachments"]
+    board.record = dict(attachments)
+    attachments.clear()
     return board
 
 
@@ -67,17 +77,51 @@ def test_the_card_is_held_and_a_release_ends_it(b, theirs, stands):
     assert (b.local[2], b.issue[2]) == ((10, 4) if stands == "agent" else (LOCAL[theirs], theirs))
 
 
-def test_a_status_that_moved_too_goes_out_without_the_priority(b):
+@pytest.mark.parametrize("mover", ["board", "person"])
+def test_a_status_that_moved_too_is_not_sent_and_is_asked_about(b, mover):
+    """Only the lost record said whose move it was. Linear's state stays, and the card is held for it like any other."""
     if b.name == "large":
-        pytest.skip("a large board sends no status over an issue without our record")
-    b.fake.person_edit(b.iid, priority=1)
+        pytest.skip("a large board refuses a differing status over an issue without our record")
     b.edit("--priority", "10")
-    with kb.connect_closing() as conn:
-        assert kb.block_task(conn, b.card, reason="synthetic", kind="needs_input")
+    if mover == "person":
+        b.fake.person_edit(b.iid, priority=1, state="state-done")
+    else:
+        b.fake.person_edit(b.iid, priority=1)
+        with kb.connect_closing() as conn:
+            assert kb.block_task(conn, b.card, reason="synthetic", kind="needs_input")
+    ours, theirs = ("ready", "Done") if mover == "person" else ("blocked", "Ready")
+    steps = _syncs(b)
+    assert b.held == [f"status_request local={ours} linear={theirs}"], steps
+    assert b.fake.issues[b.iid]["state"] == f"state-{theirs.lower()}" and b.sent("IssueUpdate") == []
+    b.fake.person_edit(b.iid, state=f"state-{ours}")   # both sides agree on it: the priority is judged next
     steps = _syncs(b)
     assert b.held == ["person_edit priority local=10 linear=1"], steps
-    assert b.fake.issues[b.iid]["state"] == "state-blocked" and b.issue[2] == 1
-    assert ["priority" in v["input"] for v in b.sent("IssueUpdate")] == [False]
+    assert b.issue[2] == 1 and b.sent("IssueUpdate") == []
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    steps = _syncs(b)
+    assert (b.state, b.held, b.issue[2]) == (lo.CONFIRMED, [], 4), steps
+
+
+@pytest.mark.parametrize("priority", ["10", "75"], ids=["differs", "same"])
+@pytest.mark.parametrize("seen", ["later_page", "foreign"])
+def test_no_record_is_written_over_one_that_may_be_there(b, seen, priority):
+    attachments = b.fake.issues[b.iid]["attachments"]
+    if seen == "later_page":
+        attachments.update(b.record)
+        b.fake.later_page = True
+    else:   # another board's
+        url = f"{lt.URL_ROOT}synthetic-other/t_00000009"
+        attachments[url] = {**next(iter(b.record.values())), "url": url}
+    before = dict(attachments)
+    b.edit("--priority", priority)
+    _change(b)
+    steps = _syncs(b)
+    assert b.sent("AttachmentCreate") == b.sent("IssueUpdate") == [] and attachments == before, steps
+    assert (b.state, b.held) == (lo.PENDING, [])
+    if seen == "later_page":
+        b.fake.later_page = False   # the record is seen again: the ordinary rule
+        steps = _syncs(b)
+        assert (b.state, b.held, b.issue[2]) == (lo.CONFIRMED, [], 4 if priority == "10" else 2), steps
 
 
 def test_a_persons_priority_is_imported_when_the_boards_did_not_move(b):

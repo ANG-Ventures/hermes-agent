@@ -1498,9 +1498,11 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 # our create landed without its record and the text has changed since: never update over it. Nor over a
                 # priority (B3) when none was ever confirmed: after a lost read-back nothing would hold a person's
                 raise TransportRefused("unconfirmed_create_differs")
-            if live != fields["priority"]:   # a lost record: this one leaves it alone, and its read-back holds the card
-                del fields["priority"]
-            if moved:
+            if not self._complete_attachments(issue) or self._foreign_record(issue):
+                raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never an empty one over it
+            # A priority that differs is of a lost record: nothing else is sent, for nothing tells whose move a status is.
+            # The read-back of the new record then holds the card for either.
+            if moved and live == fields["priority"]:
                 self._mutate("IssueUpdate", {"id": iid, "input": fields})
             # else: the create landed whole (a process lost before its record went): only the record is sent
         else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
