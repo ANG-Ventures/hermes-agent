@@ -255,10 +255,15 @@ def credit_face_url(base_url):
 
 
 def _provider_base_url(name):
+    """Where the lane ``name`` dials: its registry entry, else the entry config.yaml gives that name (a client that
+    names its lanes by address registers none: t_fd2e93eb)."""
     from hermes_cli.auth import PROVIDER_REGISTRY
 
     cfg = PROVIDER_REGISTRY.get(name)
-    return getattr(cfg, "inference_base_url", None) if cfg is not None else None
+    if cfg is not None:
+        return getattr(cfg, "inference_base_url", None)
+    from agent.fork_ext.lane_settings import entry_origin
+    return entry_origin(name)
 
 
 def reset_affinity_relay_origins() -> None:
@@ -1020,9 +1025,15 @@ def _registered_on_this_machine(provider, origin) -> bool:
     return bool(origin) and origin == _registered_origin(provider) and _is_loopback_literal(urlsplit(origin).hostname)
 
 
+def _is_unnamed(provider) -> bool:
+    """A ``providers:`` entry runs as ``custom``: only its address says which lane it is."""
+    return str(provider or "").strip().lower() == "custom"
+
+
 def credit_seat_ok(provider, seat) -> bool:
-    """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay."""
-    rx = _ELR_SEAT_RES.get(str(provider or "").strip().lower())
+    """``seat`` is the role-scoped seat grammar of ``provider``'s own credit relay. An unnamed route has a credit
+    receipt only at claude-elr's address (:func:`receipt_relay_class`), so that relay's grammar is its own."""
+    rx = _ELR_SEAT_RES.get(_CREDIT_LANE if _is_unnamed(provider) else str(provider or "").strip().lower())
     return bool(rx) and isinstance(seat, str) and bool(rx.fullmatch(seat))
 
 
@@ -1082,6 +1093,8 @@ def receipt_relay_class(provider, base_url=None) -> str:
     if duet_shim_dial(p, base_url):
         return RECEIPT_SEAT
     origin = _relay_origin(url) if url else ""
+    if _is_unnamed(p) and _registered_on_this_machine(_CREDIT_LANE, origin):
+        return RECEIPT_CREDIT   # t_fd2e93eb: its replies name a key (credit:<persona>), which is no pool seat
     if origin and origin in _relay_origins_of(named | {_CREDIT_LANE}):
         return RECEIPT_SEAT
     from agent.usage_pricing import proxy_lane

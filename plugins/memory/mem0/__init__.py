@@ -2838,12 +2838,12 @@ class Mem0MemoryProvider(MemoryProvider):
         if side._is_breaker_open() and not (tool_name in ("memory_forget", "memory_delete") and self._window_open()) and not (
                 tool_name in ("memory_forget", "memory_delete") and self._save_waits(args)):
             if tool_name == "memory_conclude" and args.get("conclusion"):
-                queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
-                if queued is not None:
+                if (queued := self._queue_conclude(args["conclusion"], "circuit breaker open")) is not None:
                     return queued
             left = max(0, int(side._breaker_open_until - time.monotonic()))
+            store = self._host if side is self else str((self._config or {}).get("hindsight_host") or "").strip()
             return tool_error(
-                f"memory store is DOWN ({self._host or 'mem0 cloud'}: {side._consecutive_failures} "
+                f"memory store is DOWN ({_url_origin(store) if store else 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
                 f"do not answer as if nothing was stored."

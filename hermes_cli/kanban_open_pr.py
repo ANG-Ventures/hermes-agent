@@ -1109,6 +1109,8 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     the completion gate."""
     if query_fn is None:
         query_fn = _prg.query_pr
+    from hermes_cli import kanban_card_state as landing, kanban_records as records, record_switch
+    use_rows = record_switch.mode("landing") == "on"
     cutoff = int((now if now is not None else time.time()) - days * 86400)
     rows = conn.execute(
         "SELECT id, title, result, completed_at FROM tasks "
@@ -1131,6 +1133,16 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
             meta = None
         refs = split_fleet(extract_pr_refs(row["result"], summary,
                                            metadata=meta if isinstance(meta, dict) else None))[0]
+        if use_rows:
+            try:
+                implemented = landing.implementing(conn, row["id"])
+            except records.RecordsUnreadable:
+                implemented = []  # keep the legacy lint rather than hide a possible open PR
+            if implemented:
+                # Typed endings supersede only the matching legacy reference.
+                known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}
+                refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]
+                refs.extend(split_fleet([ref for ref, reason in implemented if not reason])[0])
         opened = []
         for ref in refs:
             key = (ref.repo.lower(), ref.number)
