@@ -17,6 +17,7 @@ A generated definition that starts ANOTHER install is foreign too. Incident 2026
 bundled agent shared ``~/.hermes`` with the installed runtime, saw a "stale" gateway, and its restart
 rewrote the LaunchAgent to start itself.
 """
+import json
 import plistlib
 import subprocess
 from pathlib import Path
@@ -385,29 +386,53 @@ def _wrapped(command, *, applescript=False):
 
 
 def _plist_forms(root):
-    module = ["--run-module", "hermes_cli.stderr_timestamp", "--error-log", "/l/e", "--"]
+    log = ["--error-log", "/l/e", "--"]
     python = str(root / "venv" / "bin" / "python")
+    launcher, sealed = str(root / ".hermes/bin/hermes"), str(root.parent / "bin/hermes")
+    stamp = ["--run-module", "hermes_cli.stderr_timestamp", *log]
+    inline = runtime_command(root, ["gateway", "run"], python="/usr/bin/python3")
     return {
-        "store launcher": _wrapped([str(root / ".hermes/bin/hermes"), *module, "hermes", "gateway", "run"]),
-        "inline bootstrap": _wrapped(runtime_command(root, ["gateway", "run"], python="/usr/bin/python3")),
-        "applescript, python -m": _wrapped([python, "-m", "hermes_cli.stderr_timestamp"], applescript=True),
+        "store launcher": _wrapped([launcher, *stamp, launcher, "gateway", "run"]),
+        "macOS app launcher": _wrapped([sealed, *stamp, sealed, "gateway", "run"]),
+        "inline bootstrap": _wrapped(runtime_command(
+            root, [*log, *inline], module="hermes_cli.stderr_timestamp", python="/usr/bin/python3")),
+        "applescript, python -m": _wrapped([python, "-m", "hermes_cli.stderr_timestamp", *log,
+                                            python, "-m", "hermes_cli.main", "gateway", "run"], applescript=True),
     }
 
 
-@pytest.mark.parametrize("form", ["store launcher", "inline bootstrap", "applescript, python -m"])
+@pytest.mark.parametrize("form", ["store launcher", "macOS app launcher", "inline bootstrap", "applescript, python -m"])
 def test_every_form_the_generator_has_written_names_its_install(tmp_path, monkeypatch, form):
     """One install's command changes form across releases; its own older plist must still be refreshed."""
-    mine, other = tmp_path / "it's mine", tmp_path / "other"
+    mine, other = (tmp_path / name / "agent-payload" / "repo" for name in ("it's mine", "other"))
     monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", mine)
+    assert gateway_cli._service_definition_is_hermes_generated(_plist_forms(mine)[form], "launchd plist")
     assert gateway_service_launcher._foreign_launcher(_plist_forms(mine)[form], "launchd plist") is None
     foreign = gateway_service_launcher._foreign_launcher(_plist_forms(other)[form], "launchd plist")
-    assert foreign is not None and foreign[0].startswith(str(other)) and foreign[1].startswith(str(mine))
+    assert foreign is not None and foreign[0].startswith(str(other.parent)) and foreign[1].startswith(str(mine))
 
 
-def test_an_osascript_job_whose_launcher_cannot_be_read_is_foreign(monkeypatch):
-    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", MAC_ROOT)
-    plist = GENERATED_PLIST.replace("$.system(", "$.other(")
-    assert gateway_service_launcher._foreign_launcher(plist, "launchd plist") is not None
+@pytest.mark.parametrize("wrapper, gateway", [("/opt/a", "/opt/b"), ("/opt/b", "/opt/a")])
+def test_the_gateway_inside_the_stderr_wrapper_counts_too(monkeypatch, wrapper, gateway):
+    """Prism P1 694b273f1476: the outer launcher only stamps stderr; the command after ``--`` is the gateway."""
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path("/opt/a"))
+    plist = _wrapped([f"{wrapper}/.hermes/bin/hermes", "--run-module", "hermes_cli.stderr_timestamp",
+                      "--error-log", "/l/e", "--", f"{gateway}/.hermes/bin/hermes", "gateway", "run"])
+    assert gateway_service_launcher._foreign_launcher(plist, "launchd plist")[0] == "/opt/b/.hermes/bin/hermes"
+
+
+@pytest.mark.parametrize("args", [
+    ["-l", "JavaScript", "/Users/me/bin/gateway.js"],
+    ["-e", 'do shell script "/Users/me/bin/gateway.sh"'],
+    ["-e", 'do shell script ""'],
+])
+def test_force_unit_path_leaves_a_hand_managed_osascript_job_alone(launchd, args):
+    """Prism P1 c0b898b6fd2b: ``osascript`` alone does not make a plist ours; replacing this one takes --force."""
+    plist = plistlib.dumps({"Label": LABEL, "ProgramArguments": ["/usr/bin/osascript", *args]}).decode()
+    launchd.plist.write_text(plist, encoding="utf-8")
+    with pytest.raises(SystemExit):
+        gateway_cli.launchd_install(force_unit_path=True)
+    assert launchd.plist.read_text(encoding="utf-8") == plist
 
 
 @pytest.mark.platforms("posix")
@@ -419,17 +444,40 @@ def test_this_install_through_a_symlink_is_not_foreign(tmp_path, monkeypatch):
     assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is None
 
 
-@pytest.mark.parametrize("old, new", [
-    ("/nix/store/aaa-hermes-1/lib", "/nix/store/bbb-hermes-2/lib"),
-    ("/home/a/.local/share/hermes/bundles/1/agent-payload/repo", "/home/a/.local/share/hermes/bundles/2/agent-payload/repo"),
-])
-def test_an_updated_package_build_still_refreshes_its_unit(monkeypatch, old, new):
-    """A Nix or AppImage update installs the same package at a new path; its old unit must follow."""
-    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path(new))
-    unit = f"[Service]\nExecStart={old}/.hermes/bin/hermes gateway run\n"
+def test_an_updated_nix_build_still_refreshes_its_unit(monkeypatch):
+    """A Nix update installs the same package at a new path; its old unit must follow."""
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path("/nix/store/bbb-hermes-2/lib"))
+    unit = "[Service]\nExecStart=/nix/store/aaa-hermes-1/lib/.hermes/bin/hermes gateway run\n"
     assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is None
     monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", LINUX_ROOT)
     assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is not None
+
+
+@pytest.mark.parametrize("old_image, old_channel, old_image_exists, same", [
+    ("Hermes.AppImage", "stable", True, True),  # updated in place
+    ("Hermes-1.0.0.AppImage", "stable", False, True),  # a versioned file: the update deleted it
+    ("Hermes-1.0.0.AppImage", "stable", True, False),  # a second AppImage, still installed
+    ("Hermes-Canary.AppImage", "canary", False, False),
+    (None, "stable", False, False),  # no marker: owner unknown
+])
+def test_only_the_same_appimages_older_copy_is_this_install(
+        tmp_path, monkeypatch, old_image, old_channel, old_image_exists, same):
+    """Prism P1 ef997783e1a8: independent AppImages share the bundle store; ``complete.json`` names the owner."""
+    store = tmp_path / "hermes" / "bundles"
+
+    def copy(key, image, channel):
+        (store / key / "agent-payload" / "repo").mkdir(parents=True)
+        if image:
+            (store / key / "complete.json").write_text(json.dumps(
+                {"key": key, "appImagePath": str(tmp_path / image), "channel": channel}), encoding="utf-8")
+        return store / key / "agent-payload" / "repo"
+
+    old, new = copy("1", old_image, old_channel), copy("2", "Hermes.AppImage", "stable")
+    if old_image_exists:
+        (tmp_path / old_image).touch()
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", new)
+    unit = f"[Service]\nExecStart={old}/.hermes/bin/hermes gateway run\n"
+    assert (gateway_service_launcher._foreign_launcher(unit, "systemd unit") is None) is same
 
 
 def test_a_system_unit_is_compared_with_the_service_accounts_checkout(monkeypatch):
