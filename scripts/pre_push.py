@@ -311,7 +311,7 @@ def _scripts_check_names(repo: Path) -> list[str]:
     for node in tree.body:
         if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Dict):
             continue
-        if not any(isinstance(t, ast.Name) and t.id in {"_GUARDS", "_DIFF_GUARDS"} for t in node.targets):
+        if not any(isinstance(t, ast.Name) and t.id in {"_GUARDS", "_DIFF_GUARDS", "_CI_ELSEWHERE"} for t in node.targets):
             continue
         for key in node.value.keys:
             if isinstance(key, ast.Constant) and isinstance(key.value, str) and key.value not in names:

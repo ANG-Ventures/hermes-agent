@@ -2326,10 +2326,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         # Undated Apollo todos: remind the oldest quiet cards first.
         "apollo_idle_wake": True,
-        "apollo_idle_wake_per_tick": 3,
-        "apollo_idle_wake_per_day": 12,
+        "apollo_idle_wake_per_tick": 3, "apollo_idle_wake_per_day": 12,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
+        "clone_skills_shared": True,  # `kanban clone` of hermes-home also clones hermes-skills at skills-shared/
         "studio_pin_requires_reason": "notice",
         # Let the dispatcher itself clear a scratch card stranded by mount
         # loss (persisted path gone, root mounted + writable again) when the
@@ -2871,9 +2871,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # rebound per cell — that runtime boundary is the cross-cell enforcement.
         "kernel_idle_timeout": 1800,
         "max_session_kernels": 4,
-        # In-flight tool calls per local session kernel when a script calls stubs from threads.
-        # 1 = the serial one-call-at-a-time wire (kill switch). Read at kernel spawn.
+        # In-flight tool calls per local kernel from script threads; 1 = serial (kill switch). Read at spawn.
         "max_parallel_tool_calls": 4,
+        "git_lane_settings": True,  # script git gets GIT_CONFIG_* useHttpPath/insteadOf/hooksPath; False = helpers only
     },
     # Tool Search replaces deferred tools in the model-facing array with the
     # tool_search / tool_describe / tool_call bridges and surfaces them on demand.
