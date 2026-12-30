@@ -40,7 +40,7 @@ def _forget(engine):
 
 
 def _age_messages(engine, seconds):
-    engine._store._conn.execute("UPDATE messages SET timestamp = ?", (time.time() - seconds,))
+    engine._store._conn.execute("UPDATE messages SET timestamp = ?1, ingested_at = ?1", (time.time() - seconds,))
     engine._store._conn.commit()
 
 
@@ -179,8 +179,40 @@ def test_an_older_copy_does_not_hide_a_newer_failure(engine, tmp_path, capsys):
     failed = {"status": "fail", "detail": "checksum mismatch"}
     deep_check.record(str(tmp_path / "home" / "lcm.db"), SPEC, failed, data_at=time.time() - 3600)
     assert _check_copy(old) == 0  # its mtime is now
-    assert "a check of newer data is on record" in capsys.readouterr().out
+    assert "a check of newer data, or a failure of equally old data, is on record" in capsys.readouterr().out
     assert "messages_fts: fail: last deep check 1.0 hours ago" in handle_lcm_command("doctor", engine)
+
+
+def test_of_two_equally_old_copies_the_failure_stays_in_either_order(engine, tmp_path):
+    """Prism 471d42f31e08: nothing in them says which was made first, so the later check won."""
+    _forget(engine)
+    healthy = _copy(engine, tmp_path / "healthy.db")
+    damaged = _copy(engine, tmp_path / "damaged.db", damaged=True)
+    for order in ((damaged, healthy), (healthy, damaged)):
+        _forget(engine)
+        assert sorted(_check_copy(copy) for copy in order) == [0, 1]
+        assert "messages_fts: fail: last deep check on the copy" in handle_lcm_command("doctor", engine)
+
+
+def test_a_replayed_message_does_not_make_a_newer_copy_look_older(engine, tmp_path):
+    """Prism 4ccc89b82a82: the age came from the message's own timestamp, which a replay keeps."""
+    _forget(engine)
+    old = _copy(engine, tmp_path / "old.db")
+    yesterday = {"role": "user", "content": "replayed", "timestamp": time.time() - 86400}
+    engine._store.append_batch("s", [yesterday])
+    assert _check_copy(_copy(engine, tmp_path / "new.db", damaged=True)) == 1
+    assert _check_copy(old) == 0
+    assert "messages_fts: fail: last deep check on the copy" in handle_lcm_command("doctor", engine)
+
+
+def test_a_copy_from_before_write_times_is_as_old_as_its_last_message(engine, tmp_path):
+    copy = _copy(engine, tmp_path / "legacy.db")
+    with closing(sqlite3.connect(copy)) as conn:
+        conn.execute("ALTER TABLE messages DROP COLUMN ingested_at")
+        conn.execute("UPDATE messages SET timestamp = 1000.0")
+        conn.execute("DELETE FROM metadata WHERE key LIKE 'fts_%'")
+        conn.commit()
+        assert deep_check._data_at(conn, SPEC) == 1000.0
 
 
 def test_a_failing_copy_made_after_a_passed_check_counts_without_newer_messages(engine, tmp_path):

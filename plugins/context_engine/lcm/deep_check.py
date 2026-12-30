@@ -49,15 +49,18 @@ def _key(spec: ExternalContentFtsSpec) -> str:
 def record(db_path: str, spec: ExternalContentFtsSpec, result: dict[str, str], *, data_at: float, source: str = "") -> bool:
     """Keep *result* for the doctors. *data_at*: when the checked data was current; *source*: the copy, if it was one.
 
-    False when the result on record is of newer data, which stays. Only a report: it neither turns search away from
-    the index nor moves the next background check.
+    False when the result on record stays: it is of newer data, or a failure of equally old data, because nothing says
+    which of two such copies was made first. Only a report: it neither turns search away from the index nor moves the
+    next background check.
     """
     value = json.dumps({"status": result["status"], "detail": result["detail"][:2000], "at": data_at, "source": source})
     with closing(_open_background_connection(db_path)) as conn, conn:
         ensure_metadata_table(conn)
         return conn.execute(
             "INSERT INTO metadata(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value "
-            "WHERE json_extract(excluded.value, '$.at') >= json_extract(metadata.value, '$.at')",
+            "WHERE json_extract(excluded.value, '$.at') > json_extract(metadata.value, '$.at') "
+            "OR (json_extract(excluded.value, '$.at') = json_extract(metadata.value, '$.at') "
+            "AND (json_extract(excluded.value, '$.status') = 'fail' OR json_extract(metadata.value, '$.status') != 'fail'))",
             (_key(spec), value)).rowcount > 0
 
 
@@ -158,10 +161,13 @@ def _why_refused(copy: Path, live: list[Path]) -> str:
 def _data_at(copy: sqlite3.Connection, spec: ExternalContentFtsSpec) -> float | None:
     """How recent a copy's data is, from the data: the file's own time may be that of a later ``cp``.
 
-    The newest message, or the last check on record in it. So a check of the live file made before the copy never
-    counts as newer than the copy, and one made after it always does.
+    When its last message was written, or the last check on record in it. So a check of the live file made before the
+    copy never counts as newer than the copy, and one made after it always does. ``timestamp`` is no write time: a
+    replayed message keeps its first one. It was the write time in a copy from before there was ``ingested_at``.
     """
-    newest = copy.execute("SELECT timestamp FROM messages ORDER BY store_id DESC LIMIT 1").fetchone()
+    has_write_time = any(column[1] == "ingested_at" for column in copy.execute("PRAGMA table_info(messages)"))
+    written = "COALESCE(ingested_at, timestamp)" if has_write_time else "timestamp"
+    newest = copy.execute(f"SELECT {written} FROM messages ORDER BY store_id DESC LIMIT 1").fetchone()
     last = last_deep_check(copy, spec)
     known = [float(at) for at in (newest[0] if newest else None, last["at"] if last else None) if at]
     return min(max(known), time.time()) if known else None
@@ -195,7 +201,7 @@ def run(home: Path, copy: Path) -> int:
             continue
         try:
             if not record(str(own), spec, result, data_at=ages[0], source=source):
-                print("Not kept for /lcm doctor: a check of newer data is on record.")
+                print("Not kept for /lcm doctor: a check of newer data, or a failure of equally old data, is on record.")
         except sqlite3.OperationalError as exc:
             print(f"Not kept for /lcm doctor: {exc}.")
             code = code or 3
