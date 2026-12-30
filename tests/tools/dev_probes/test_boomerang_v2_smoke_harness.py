@@ -200,10 +200,12 @@ def test_step4_redispatch_arm_without_the_shutdown_interrupt_is_incomplete(env, 
     assert "child interrupted by gateway shutdown` (drain timeout cut it) | INCOMPLETE" in text
 
 
-def test_step4_redispatch_arm_fails_on_any_lost_line(env, monkeypatch):
-    """t_870c1fba: a redispatched card posts NOTHING to chat; one `lost` line fails the arm."""
-    rc, text = _step4_with(env, monkeypatch, add_chat=[
-        (1792379775.0, "\u26a0\ufe0f boomerang-wake lost t_5m0ce007 (reason: gateway restart)")])
+@pytest.mark.parametrize("line", [
+    "\u26a0\ufe0f boomerang-wake lost t_5m0ce007 (reason: gateway restart)",
+    "boomerang-wake t_5m0ce007: helper cut by a gateway restart (card moved); the wake was delivered to this session"])
+def test_step4_redispatch_arm_fails_on_any_lost_line(env, monkeypatch, line):
+    """t_870c1fba: a redispatched card posts NOTHING to chat; one `lost` or `helper cut` line fails the arm."""
+    rc, text = _step4_with(env, monkeypatch, add_chat=[(1792379775.0, line)])
     assert rc == 1
     assert "ZERO `warning boomerang-wake lost t_5m0ce007` lines in the origin chat | FAIL" in text
 
@@ -283,10 +285,10 @@ def test_step4_fallback_arm_fails_without_resurface(env, monkeypatch):
 def test_step4_fallback_arm_needs_the_retry_spent_reason(env, monkeypatch):
     fx = _copy_fixtures(env["tmp"])
     chat = fx / "fake_origin_chat.jsonl"
-    chat.write_text(chat.read_text().replace("(reason: gateway restart, retry spent)", "(reason: gateway restart)"))
+    chat.write_text(chat.read_text().replace("gateway restart (retry spent)", "gateway restart (card moved)"))
     monkeypatch.setenv("BV2_ORIGIN_CHAT", str(chat))
     assert run.main(["--step", "4", "--dry-run"]) == 1
-    assert "(reason: gateway restart, retry spent)` | FAIL" in env["evidence"].read_text()
+    assert "(retry spent); the wake was delivered to this session` | FAIL" in env["evidence"].read_text()
 
 
 def test_step4_fallback_prespend_writes_only_the_cards_retry(env, tmp_path, monkeypatch):
