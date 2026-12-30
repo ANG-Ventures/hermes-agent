@@ -31,4 +31,5 @@ def retire_spillover(conn, message_id):
     for content, api_content in conn.execute(
             f"SELECT content, api_content FROM messages WHERE id=? AND {SPILLOVER_SQL_FILTER}", (message_id,)).fetchall():
         conn.executemany('INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)',
-                         [(SPILLOVER_PREFIX + n, json.dumps(n)) for n in retirement_candidates_in_text(content, api_content)])
+                         [(SPILLOVER_PREFIX + n, json.dumps(n)) for n in retirement_candidates_in_text(
+                             *(text for text in (content, api_content) if isinstance(text, str)))])  # not a damaged row's bytes

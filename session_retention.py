@@ -1,6 +1,6 @@
 """Post-commit work of the session delete, prune and archive verbs, and the automatic archive and prune passes, over the persistence contracts.
 
-A delete or prune verb returns the ids it removed; its caller runs ``after_sessions_removed`` right after the verb commits: the ``on_session_delete`` plugin hook, then retired-media collection, then transcript-file removal. An archive that hid rows runs ``emit_session_deleted`` with ``reason="archive"``. The plugin dispatch, the media release and the spillover reference scan are application services, imported where they run.
+A delete or prune verb returns the ids it removed; its caller runs ``after_sessions_removed`` right after the verb commits: the ``on_session_delete`` plugin hook and the context engine, the chat's files, then the message rows the verb left in the store, then retired-media collection. A process that dies before the hooks leaves the delete to ``finish_deletes``. An archive that hid rows runs ``emit_session_deleted`` with ``reason="archive"``. The plugin dispatch, the media release and the spillover reference scan are application services, imported where they run.
 """
 
 from __future__ import annotations
@@ -24,6 +24,9 @@ logger = logging.getLogger("hermes_state")
 
 #: The automatic VACUUM runs only when more than this fraction of the store's pages is free.
 AUTO_VACUUM_MIN_FREELIST_RATIO = 0.25
+
+#: Seconds the call that deletes a chat stays to take its message rows out of the store. The gateway's tick does the rest.
+CALLER_ROWS_BUDGET_S = 2.0
 
 #: Seconds one gateway tick spends on the message rows a deleted chat left behind; half of it is spent waiting.
 ROWS_BUDGET_S = 10.0
@@ -58,10 +61,10 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
         # health: allow HX016 -- main's on_session_delete dispatch binds the store's whole profile, as it does at the pin
         token = set_hermes_home_override(home) if rebind else None
         try:
-            invoke_hook("on_session_delete", **payload)
-            if reason == "delete":
+            if reason == "delete":  # before the hooks: a process that only deletes loads every plugin for those, a second or more
                 _forget_in_context_engine(ids)
                 forgotten = _forget_in_api_stores(home)
+            invoke_hook("on_session_delete", **payload)
         finally:
             if token is not None:
                 reset_hermes_home_override(token)
@@ -106,12 +109,17 @@ def _scrub_wal(store, *, settle: bool) -> None:
 
 
 def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_budget_s: float = ROWS_BUDGET_S) -> bool:
-    """Take the text of deleted chats out of the API server's stores and ``state.db-wal`` when a delete, of any process,
-    died before it did or was stopped by a reader or a lock, and the message rows a large chat left behind; then their
-    words out of the search index, which no delete does itself -> whether the index is done. A read each when nothing
-    is due."""
+    """Run the hooks of a delete, of any process, that died before it did, and take the text of deleted chats out of the
+    API server's stores and ``state.db-wal`` when it did not get to that or was stopped by a reader or a lock, and the
+    message rows a large chat left behind; then their words out of the search index, which no delete does itself ->
+    whether the index is done. A read each when nothing is due. Raises, at the end, what keeps a chat's rows there."""
+    finish_hooks(store)
     _finish_due(store)
-    rows_gone = store.maintenance.drop_deleted_rows(budget_s=rows_budget_s)
+    failure = None
+    try:
+        rows_gone = store.maintenance.drop_deleted_rows(budget_s=rows_budget_s)
+    except Exception as exc:  # health: allow BLE001 -- raised below: it holds up neither the other chats nor the index
+        rows_gone, failure = True, exc
     if rows_gone is False:
         return False  # the index pass would start over once the last row is gone
     if rows_gone:  # the last row that pointed at a file is gone too
@@ -124,7 +132,23 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_
             store.maintenance.scrub_wal(settle=False)
     if done:
         _finish_due(store)
+    if failure is not None:
+        raise failure
     return done
+
+
+def finish_hooks(store) -> None:
+    """Do for each delete that nobody has reported done what its caller does right after the commit (``_tell``). A caller
+    that is at it in this moment does it too: a hook may run twice, as its documentation says."""
+    owed = store.maintenance.owed_deletes()
+    if not owed:
+        return
+    from gateway.config import gateway_sessions_dir
+    home = store.scope.profile_dir
+    for delete in owed:
+        gone = [sid for sid in delete.session_ids if store.sessions.get(sid) is None]  # a pruned id can be used again
+        _tell(store, home, gone, reason=delete.reason, primary=delete.primary, sessions_dir=gateway_sessions_dir(home),
+              settles=delete.session_ids)
 
 
 def _finish_due(store) -> None:
@@ -189,11 +213,41 @@ def remove_session_stores(store, session_ids: Sequence[str]) -> None:
 
 def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
     """What the canonical ``session.mutate`` owes after a commit that made sessions go (``MutationOutcome.gone``): the plugin hook, and for a delete the SQLite file of each deleted session, which would otherwise stay readable in its shard. The retired media is the caller's, after its projections."""
-    forgotten = emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
-    if gone.reason == "delete":
-        remove_session_stores(store, gone.session_ids)
-        _remove_spawn_trees(store.scope.profile_dir, gone.session_ids)
+    if gone.reason != "delete":
+        emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
+        return
+    forgotten = _tell(store, store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
+    try:
+        _take_rows_out(store)
+    finally:
         _scrub_wal(store, settle=forgotten)
+
+
+def _tell(store, store_home, ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
+          sessions_dir: Optional[Path] = None, settles: Optional[Sequence[str]] = None) -> bool:
+    """All that is outside the store and still holds a deleted chat, before the chat's rows go, which can take minutes:
+    the plugin hook and the context engine, the transcript files under *sessions_dir*, the chat's own SQLite file and
+    its delegation snapshots. Then the store is told that it is done -> ``emit_session_deleted``."""
+    forgotten = emit_session_deleted(store_home, ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
+    if ids:
+        remove_session_files(sessions_dir, ids)
+        remove_session_stores(store, ids)
+        if reason == "delete":
+            _remove_spawn_trees(store_home, ids)
+    if (settles := ids if settles is None else settles):
+        try:
+            store.maintenance.settle_deletes(settles)
+        except Exception as exc:  # health: allow BLE001 -- the delete has committed, and the next tick does this again
+            logger.warning("the delete of %d session(s) could not be noted as finished: %s", len(settles), exc)
+    return forgotten
+
+
+def _take_rows_out(store) -> None:
+    """The delete has committed, so nothing here fails it: what is left goes in the next ticks, which say what stops them."""
+    try:
+        store.maintenance.drop_deleted_rows(budget_s=CALLER_ROWS_BUDGET_S)
+    except Exception as exc:  # health: allow BLE001 -- see above
+        logger.debug("the messages of deleted sessions are not all out of the store yet: %s", exc)
 
 
 #: Above this many bytes of set-aside session files and staging files, each maintenance pass (one a day) logs one WARNING.
@@ -253,18 +307,15 @@ def collect_retired_media(store, store_home) -> None:
 
 def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, reason: str, primary: Optional[str] = None,
                            sessions_dir: Optional[Path] = None) -> None:
-    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir* and its SQLite file of its own, if it has one."""
-    forgotten = False
+    """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, the transcript files of every removed id under *sessions_dir* and its SQLite file of its own, if it has one (``_tell``), the messages the verb left in the store, then retired-media collection (also when nothing was removed)."""
+    forgotten = _tell(store, store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
     try:
-        forgotten = emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
+        if removed_ids:
+            _take_rows_out(store)
         collect_retired_media(store, store_home)
     finally:
-        if removed_ids:
-            remove_session_files(sessions_dir, removed_ids)
-            remove_session_stores(store, removed_ids)
-            if reason == "delete":
-                _remove_spawn_trees(store_home, removed_ids)
-                _scrub_wal(store, settle=forgotten)
+        if removed_ids and reason == "delete":
+            _scrub_wal(store, settle=forgotten)
 
 
 def _finish_prune(store, store_home, sessions_dir, ids):

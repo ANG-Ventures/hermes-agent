@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, fields
 from datetime import timedelta
-from typing import Any, Collection, Iterable, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Collection, Iterable, Literal, Mapping, Optional, Protocol, Sequence, runtime_checkable
 
 from ..conversation.messages import TranscriptRow
 from ..core.identity import JsonValue, SessionId
@@ -37,6 +37,7 @@ __all__ = [
     "ForeignOrigin",
     "ForeignTurn",
     "ImportResult",
+    "OwedDelete",
     "PruneCandidate",
     "PruneCriteria",
     "PruneReclaimEstimate",
@@ -239,6 +240,15 @@ class PruneResult:
 
 
 @dataclass(frozen=True, slots=True)
+class OwedDelete:
+    """One committed delete whose work outside the store is not reported done (``SessionMaintenance.owed_deletes``). ``primary`` is the session the caller asked for, None when it asked for several."""
+
+    session_ids: tuple[SessionId, ...]
+    reason: Literal["delete", "prune"]
+    primary: Optional[SessionId] = None
+
+
+@dataclass(frozen=True, slots=True)
 class PruneReclaimEstimate:
     """Outcome of ``prune_reclaim_estimate``: the rows the prune selects, every row, the stored bytes of the selected rows' messages and of every message row. ``prunable_bytes`` is 0 and ``total_bytes`` None when nothing is selected; ``total_bytes`` is None when not measured."""
 
@@ -437,8 +447,16 @@ class SessionMaintenance(Protocol):
         """Reclaim what deleted sessions left, in one write and without deleting any session: retry receipts retired more than ``RETRY_HORIZON_S`` ago (``prune_sessions`` ends with the same pass), and any chat text (a stored result, a goal, loop or heartbeat) an earlier release's delete kept: at once when the session has a retirement marker, else, for an id with no session row, once the text is that old too. Returns the rows of such text dropped."""
         ...
 
+    def owed_deletes(self) -> tuple[OwedDelete, ...]:
+        """The deletes (``SessionRepository.delete`` and ``delete_many``, ``prune_sessions``, the ``delete`` mutation), of any process, whose caller has not reported its post-commit work done with ``settle_deletes``. Each notes itself in its own transaction, so one whose process died before that work is still here. It may also be one whose caller is at that work right now."""
+        ...
+
+    def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
+        """The post-commit work for ``session_ids`` is done: drop every ``owed_deletes`` entry that names none but these."""
+        ...
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
-        """Take out of the store the messages of deleted sessions that the delete, of any process, left behind: a delete removes the session at once, and no read finds its messages from then on, but the rows of a large one go after it in short writes. It works for about ``budget_s`` seconds, off the write lock for as long as it was on it, and the next call carries on. True when it took out the last one, False when some are left, None when there was none."""
+        """Take out of the store the messages of deleted sessions that the delete, of any process, left behind: a delete removes the session at once, and no read finds its messages from then on, but the rows of a large one go after it in short writes. It works for about ``budget_s`` seconds, off the write lock for as long as it was on it, and the next call carries on. True when it took out the last one, False when some are left, None when there was none. A session whose messages cannot be deleted holds up no other: what stopped it is raised once the others are done."""
         ...
 
     def scrub_due(self) -> bool:

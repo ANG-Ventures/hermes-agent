@@ -112,12 +112,7 @@ def mutate_runtime_session(holder, *, epoch: int, principal_id: str, session_id:
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (key, _sqlite_text(_json({'digest': digest, 'result': result}))))
         return result, gone, False
-    if operation != 'delete':
-        return holder._execute_write(write)
-    from ..conversation._store.deleted_rows import drop_deleted_rows_now
-    outcome = holder._execute_write(write, foreign_keys=False)
-    drop_deleted_rows_now(holder)
-    return outcome
+    return holder._execute_write(write, foreign_keys=operation != 'delete')
 
 
 def apply_action(holder, conn, session_id, operation, payload, *, prepared=None, media_root=None, owner=None,

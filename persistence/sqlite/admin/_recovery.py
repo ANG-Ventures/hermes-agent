@@ -1291,7 +1291,9 @@ def _recover_session_database_output(
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
             with _immediate_transaction(destination_conn):  # else the cleanup below would bring a deleted chat back
+                copied = _count_rows(destination_conn, "messages")
                 drop_all_deleted_rows(destination_conn)
+                doomed_messages = copied - _count_rows(destination_conn, "messages")
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
             # Before the guards: its timestamp repair rewrites rows, those of a session in a file among them.
             derived_metadata = _finalize_derived_metadata(destination_conn)
@@ -1308,6 +1310,8 @@ def _recover_session_database_output(
             for table in (*_CANONICAL_TABLES, *_AUXILIARY_TABLES, *_OPTIONAL_TABLES)
             if table in _CANONICAL_TABLES or inspection["tables"].get(table, {}).get("available")
         }
+        if expected_counts["messages"] is not None:  # those of a delete that was not finished are not missing
+            expected_counts["messages"] -= doomed_messages
         verification = _verify_recovered_database(
             output, expected_counts=expected_counts, copy_report=copy_report, allow_partial=allow_partial,
             orphan_cleanup=orphan_cleanup,

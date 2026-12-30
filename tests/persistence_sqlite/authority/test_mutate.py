@@ -12,7 +12,6 @@ import pytest
 
 from persistence.authority import runtime as rt
 from persistence.authority.bindings import local_session_id
-from persistence.sqlite.conversation._store import deleted_rows
 from tests.persistence_sqlite.authority._support import counted_transactions
 from tests.persistence_sqlite.authority.test_binding_local import make_binding, reserved
 from tests.persistence_sqlite.authority.test_binding_local import seed as seed_store
@@ -92,14 +91,12 @@ def _policy(**changes: Any) -> dict:
 # ── one transaction ───────────────────────────────────────────────────────────
 
 
-def test_each_command_is_one_write_that_rolls_back_whole(store, frozen, monkeypatch):
+def test_each_command_is_one_write_that_rolls_back_whole(store, frozen):
     seed_store(store, lineage, transcript(), reserved(make_binding()))
     second = _user_ids(store)[1]
     assert_one_write(store, lambda: mutate(store, rt.Sidebar(archived=True, pinned=True), session_id="s-tip"))
     assert_one_write(store, lambda: mutate(store, rt.Rewind(second), session_id="s-plain", expected_generation=0))
     assert_one_write(store, lambda: mutate(store, rt.Reset(), session_id=LOCAL, expected_generation=0))
-    # The rows a deleted chat leaves behind go in writes of their own, after it (test_deleted_rows.py).
-    monkeypatch.setattr(deleted_rows, "drop_deleted_rows_now", lambda holder: None)
     assert_one_write(store, lambda: mutate(store, rt.Delete(), session_id="s-plain", request_id="del", expected_revision=1, expected_generation=1))
 
 

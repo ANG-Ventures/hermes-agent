@@ -23,7 +23,7 @@ from persistence.sqlite._last_active import (
     _bump_effective_last_active_for_message, _recompute_effective_last_active_for_session,
 )
 from persistence.sqlite._schema_ddl import (
-    _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
+    DELETED_ROWS_COUNT_SQL, _MERGE_DISPLAY_META, _RESET_END_REASONS, _RESET_END_REASONS_SQL, _legacy_reset_child_sql, _sql_json_extract,
 )
 from persistence.sqlite.conversation._store.sql_common import (
     _COMPRESSION_LOCK_ROW_SQL, _ENDED_ROW_SQL, _RESUME_SUBAGENT_CHILD_CLAUSE, _id_chunks, _in_one_read, _placeholders,
@@ -2161,7 +2161,8 @@ def rewind_to_message(holder: StoreHolder, session_id: str, target_message_id: i
 
 def message_count(holder: StoreHolder, session_id: str | None = None) -> int:
     """Count messages, optionally for a specific session."""
-    sql = "SELECT COUNT(*) FROM messages" + (" WHERE session_id = ?" if session_id else "")
+    sql = ("SELECT COUNT(*) FROM messages WHERE session_id = ?" if session_id else
+           f"SELECT (SELECT COUNT(*) FROM messages) - ({DELETED_ROWS_COUNT_SQL})")
     row = holder._read_one(sql, (session_id,) if session_id else ())
     return int(row[0]) if row is not None else 0
 

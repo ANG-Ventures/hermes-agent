@@ -116,8 +116,8 @@ def _clear_search_index(store) -> None:
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
         done = False
     if not done:
-        print("The words of what you deleted are still in the search index file. A running gateway clears them in the "
-              "next minutes; without one, run: hermes sessions optimize")
+        print("Some text of what you deleted is still in state.db or its search index. No list or search shows it. A running "
+              "gateway clears it in the next minutes; without one, run: hermes sessions optimize")
 
 
 def _print_dry_run_preview(candidates, filters) -> None:
@@ -1113,6 +1113,22 @@ def _print_size_change(admin, db_path, before_mb, prefix=""):
     print(f"{prefix}Database size: {before_mb:.1f} MB -> {after_mb:.1f} MB ({delta})")
 
 
+def _finish_rows(persistence) -> bool:
+    """Take the messages of deleted chats out before the merge, which would keep their words -> False when another
+    process keeps the store too busy. A chat whose messages cannot be deleted does not stop the merge for the others."""
+    from session_retention import finish_hooks
+    finish_hooks(persistence)
+    try:
+        if persistence.maintenance.drop_deleted_rows(budget_s=float("inf")) is not False:
+            return True
+    except Exception as exc:  # health: allow BLE001 -- said here, and tried again by every later pass
+        print(f"Warning: some messages of deleted sessions could not be removed: {exc}")
+        return True
+    print("Error: messages of deleted sessions are still in state.db: another process keeps it busy, or the disk is "
+          "nearly full. Nothing was optimized; run this again")
+    return False
+
+
 def _cmd_optimize(args, *, persistence=None):
     admin, db_path = _store_admin(persistence)
     if admin is None:
@@ -1120,7 +1136,8 @@ def _cmd_optimize(args, *, persistence=None):
     before_mb = _size_mb(db_path)
     print("Optimizing session store (FTS merge + VACUUM)…")
     try:
-        persistence.maintenance.drop_deleted_rows(budget_s=float("inf"))  # else the merge keeps their words
+        if not _finish_rows(persistence):
+            return 1
         n = admin.vacuum()  # merges FTS5 segments then VACUUMs; returns indexes merged
     except Exception as e:
         print(f"Error: optimization failed: {e}")

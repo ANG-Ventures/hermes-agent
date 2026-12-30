@@ -27,7 +27,8 @@ from persistence.core.identity import SessionId
 from persistence.housekeeping.maintenance import (
     SESSION_CHANGE_JOURNAL, SESSION_PROJECTION_FIELDS,
     STALE_OPEN_EMPTY_MIN_AGE, STALE_OPEN_EMPTY_SOURCES,
-    PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, SessionChangeWindow, SessionFingerprint, TreeServeFacts,
+    OwedDelete, PruneCandidate, PruneCriteria, PruneReclaimEstimate, PruneResult, SessionChangeWindow, SessionFingerprint,
+    TreeServeFacts,
     session_fingerprints,
 )
 
@@ -36,7 +37,7 @@ from .._last_active import _collect_orphan_effective_last_active_targets, _recom
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
 from .._side_checkpoint import truncating_checkpoint
 from ..conversation._store.core import _delete_unreferenced_system_prompts
-from ..conversation._store.deleted_rows import drop_deleted_rows, drop_deleted_rows_now, leave_rows_behind
+from ..conversation._store.deleted_rows import drop_deleted_rows, leave_rows_behind, owe_hooks, owed_deletes, settle_deletes
 from ..conversation._store.retirement import FILE_STORES, INDEX_SCRUB_DUE, WAL_SCRUB_DUE, _local_conversations, retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
@@ -441,6 +442,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                                 ph = _placeholders(chunk)
                                 conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
                             leave_rows_behind(conn, retired)
+                            owe_hooks(conn, retired, reason="prune")
                             _recompute_effective_last_active_many(conn, affected_root_ids + orphaned_child_ids)
                             return retired
                         removed_ids.extend(holder._execute_write(_do_batch, foreign_keys=False))
@@ -461,7 +463,6 @@ class SQLiteSessionMaintenance(SessionPortability):
                         raise
                     incomplete = True
                     logger.warning("prune_sessions deferred post-delete cleanup after %d committed deletes", len(removed_ids))
-                drop_deleted_rows_now(holder)
         return PruneResult(count=len(removed_ids), deleted_ids=tuple(SessionId(sid) for sid in removed_ids),
                            incomplete=incomplete)
 
@@ -639,6 +640,14 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             return self._store.holder()._execute_write(prune_retired_tombstones)
 
+    def owed_deletes(self) -> tuple[OwedDelete, ...]:
+        with translated():
+            return owed_deletes(self._store.holder())
+
+    def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
+        with translated():
+            settle_deletes(self._store.holder(), session_ids)
+
     def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
         with translated():
             return drop_deleted_rows(self._store.holder(), budget_s)
@@ -808,7 +817,8 @@ class SQLiteSessionMaintenance(SessionPortability):
             return 0
         with translated():
             row = self._store.holder()._read_one(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE session_id = ? LIMIT ?)",
+                "SELECT COUNT(*) FROM (SELECT 1 FROM messages WHERE session_id = ? "
+                "AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id) LIMIT ?)",
                 (session_id, max_messages + 1),
             )
         message_count = int(row[0] if row else 0)

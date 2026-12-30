@@ -100,6 +100,9 @@ def display_generations(holder: StoreHolder, session_id: str, lineage_ids: list[
     The rows are read into dicts first: the dedupe and the decode read ~30 columns of each row by name, a
     linear scan on a ``sqlite3.Row`` (10-30 ms of a ~4,800-row lineage, more with longer messages)."""
     first_ids: dict[int, int] = {}
+    listed = {row[0] for row in holder._read_all(  # not a deleted one: the rows it left are still going (``deleted_rows``)
+        "SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(lineage_ids),))}
+    lineage_ids = [sid for sid in lineage_ids if sid in listed]
     fetched = _fetch_conversation_rows(holder, lineage_ids, "", with_session_id=False, with_compacted=True)
     rows = _dedupe_display_generations(holder, [row_dict(row) for row in fetched], drop_removed=True, first_ids=first_ids)
     messages = _rows_to_conversation(holder, rows, session_id=session_id, include_ancestors=True,
