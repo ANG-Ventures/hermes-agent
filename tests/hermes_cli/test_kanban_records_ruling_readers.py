@@ -133,8 +133,13 @@ def test_renew_in_shadow(board, monkeypatch):
     assert kb._route_flagship_reason(c, tid, "worker", "renew", "apollo", verb="assign") == "renew"
 
 
-def test_newest_on_one_line(board):
+@pytest.mark.parametrize("body", [
+    "APOLLO ACE RULED: msg 999999999999999999 superseded by msg 1000000000000000000",
+    "APOLLO ACE RULED: msg 1000000000000000000 replaces msg 999999999999999999",
+    "APOLLO ACE RULED: msg 999999999999999999\nsee msg 1000000000000000000",
+])
+def test_newest_on_one_line(board, body):
     _, c, tid = board
-    kb.add_comment(c, tid, "apollo", "APOLLO ACE RULED: msg 999999999999999999 superseded by msg 1000000000000000000",
-                   session_ref=kb.derive_session_ref("home"))
+    kb.add_comment(c, tid, "apollo", body, session_ref=kb.derive_session_ref("home"))
+    assert c.execute("SELECT source_msg FROM decisions").fetchone()[0] == str(kb.ruling_msg_id(body))
     assert kb.home_ruling_msg_id(c, tid, "home") == 1000000000000000000
