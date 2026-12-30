@@ -63,6 +63,11 @@ _MAX_INFLIGHT_CALLS = 16
 
 
 
+def _masked_text_refused(tool_name: str) -> str:
+    return (f"not applied: an argument of {tool_name} holds a credential, a link with one in it, or a card number, and this tool "
+            "replaces stored text by exactly what it is given. Name where the secret is kept instead.")
+
+
 def _note_card_masked(result: Any) -> Any:
     """A memory tool result with a plain note that card numbers in the call were masked (t_0171c33b)."""
     note = "A card number in this call was masked to its last four digits before it reached memory; anything this call saved holds the masked number."
@@ -825,6 +830,9 @@ class MemoryManager:
         accepted = self._tool_call_keywords(provider)
         if accepted is not None:
             kwargs = {k: v for k, v in kwargs.items() if k in accepted}
+        exact = tool_name in getattr(provider, "exact_args_tools", ())
+        if exact and _redact_for_provider(args) != args:
+            return tool_error(_masked_text_refused(tool_name))
         args = _redact_for_provider(args, urls=False)  # the provider may fetch a URL argument
         from hermes_cli.observability.shared_metrics_loop import record_provider_memory_call
         # t_0171c33b: card numbers in a memory tool call (a saved fact, a search) are masked before any provider.
@@ -840,6 +848,8 @@ class MemoryManager:
                 args = masked_args
         except Exception as e:
             return tool_error(f"Memory tool '{tool_name}' refused: card-number mask failed ({e})")
+        if exact and card_masked:
+            return tool_error(_masked_text_refused(tool_name))
         try:
             result = provider.handle_tool_call(tool_name, args, **kwargs)
         except Exception as e:

@@ -1,8 +1,12 @@
 """memory_update: what the agent sends and is told. The edit itself runs against the real store in mem0-selfhost-deploy
 hindsight/e2e/tests/memory_edit.py."""
+import json
+
 import pytest
 
+from agent.memory_manager import MemoryManager
 from plugins.memory.mem0 import _DEFAULT_DESTRUCTIVE
+from tests.agent.test_redact_cards_memory import VISA
 from tests.plugins.memory import test_mem0_hindsight_atomic_delete as atomic
 from tests.plugins.memory.test_mem0_hindsight_backend import _call, _ledger
 
@@ -18,6 +22,8 @@ def edits(store, stores, monkeypatch):
 
     def handle(method, path, body, params):
         action = body.get("action")
+        if action == "history":
+            return 200, {"events": [], "memories": {}}
         if action not in ("replace", "undo"):
             return plain(method, path, body, params)
         store.actions.append(body)
@@ -78,6 +84,25 @@ def test_a_bad_or_secret_text_never_leaves(edits, make, change):
     p = make("hindsight", **ON)
     out = _call(p, "memory_update", **{**EDIT, **change})
     assert out["error"].startswith("not applied") and "ghp_" not in out["error"] and not edits.actions and not p._ledger_path().exists()
+
+
+@pytest.mark.parametrize("change", [
+    {"text": "see https://example.invalid/doc?X-Amz-Signature=" + "0123456789abcdef" * 4}, {"text": "the header is Bearer " + "a1B2c3D4" * 4},
+    {"text": f"the work card is {VISA} now"}, {"reason": "moved to https://bob:hunter2hunter2@example.invalid/x"}])
+def test_the_manager_refuses_an_edit_it_would_mask(edits, make, change):
+    """Masked, the text would replace the old one as "[redacted]"."""
+    p, manager = make("hindsight", **ON), MemoryManager()
+    manager.add_provider(p)
+    out = json.loads(manager.handle_tool_call("memory_update", {**EDIT, **change}))
+    assert out["error"].startswith("not applied") and not edits.actions
+    assert json.loads(manager.handle_tool_call("memory_update", dict(EDIT)))["updated"] == 1
+
+
+def test_a_read_only_profile_reads_the_history_and_nothing_else_of_the_route(edits, make):
+    client = make("hindsight", **ON, read_only=True)._get_client()
+    client.history("turn")
+    with pytest.raises(PermissionError):
+        client._request("POST", "/ext/fleet/memory-change", body={"id": "turn", "action": "inspect"})
 
 
 @pytest.mark.parametrize("reply,told", [

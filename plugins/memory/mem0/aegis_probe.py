@@ -107,7 +107,9 @@ def _run():
 
 def _found(provider, label):
     """The words BEFORE and AFTER of the made-up memory that a search shows now."""
-    rows = json.loads(provider.handle_tool_call("memory_search", {"query": f"what powers the test observatory {label}"})).get("results", [])
+    said = json.loads(provider.handle_tool_call("memory_search", {"query": f"what powers the test observatory {label}"}))
+    _check("error" not in said, "the search failed")
+    rows = said.get("results", [])
     texts = [f["memory"] for r in rows for f in (r, *r.get("same_document", ())) if label in f["memory"]]
     return {w for w in (BEFORE, AFTER) if any(w in x for x in texts)}
 
@@ -147,7 +149,8 @@ def _run_edit():
     _check(_found(p, label) == {BEFORE}, "the undo did not bring back the old text alone")
     for mid in (new, old):
         gone = json.loads(p.handle_tool_call("memory_delete", {"memory_id": mid}))
-        _check(gone.get("deleted") == 1 and not _inspect(client, mid)["stored"], "cleanup incomplete")
+        left = _inspect(client, mid)
+        _check(gone.get("deleted") == 1 and not any(left[k] for k in ("stored", "facts", "live", "queued")), "cleanup incomplete")
     _check(not _found(p, label), "cleanup incomplete")
     print("PASS edit=1 old_hidden=1 history=2 undo=1 cleanup=2")
 

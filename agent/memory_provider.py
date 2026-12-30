@@ -153,6 +153,10 @@ class MemoryProvider(ABC):
     # PRE_COMPRESS_CHECKPOINT_API_VERSION; 1 = best-effort legacy.
     pre_compress_checkpoint_api_version = 1
 
+    # Tools that replace stored text by their argument. MemoryManager masks credentials and card numbers in tool
+    # arguments; for these it refuses the call instead, or the mask would take the place of the old text.
+    exact_args_tools: frozenset[str] = frozenset()
+
     @property
     @abstractmethod
     def name(self) -> str:

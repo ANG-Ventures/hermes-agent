@@ -502,6 +502,10 @@ class _DirectRestMem0Client:
     read_only = False
     _READ_POSTS = ("/search", "/ext/fleet/recall")
 
+    def _reads(self, path: str, body: Optional[dict]) -> bool:
+        """Whether this body makes a read of a POST route that also writes."""
+        return False
+
     def _require_writable(self) -> None:
         if self.read_only:
             raise PermissionError("memory is read-only for this profile (mem0.json read_only): nothing was sent")
@@ -588,7 +592,7 @@ class _DirectRestMem0Client:
                       headers: Optional[Dict[str, str]] = None,
                       follow_redirects: bool = True,
                       deadline: Optional[float] = None, timeout: float = 30) -> Any:
-        if method != "GET" and not (method == "POST" and path in self._READ_POSTS):
+        if method != "GET" and not (method == "POST" and (path in self._READ_POSTS or self._reads(path, body))):
             self._require_writable()
         clean_params = {k: v for k, v in (params or {}).items()
                         if v is not None and v != ""}
@@ -844,6 +848,7 @@ class Mem0MemoryProvider(MemoryProvider):
     # nothing in hindsight_backend is imported.
     _backend = "mem0"
     _recall_backend = "mem0"
+    exact_args_tools = frozenset({"memory_update"})
     _recall_client = None   # writes on mem0, search on Hindsight: that search client ...
     _recall_breaker = None  # ... and its own breaker, so a mem0 outage does not pause it
     _replay_at = None       # hindsight_hold replays a held write: when the agent made it

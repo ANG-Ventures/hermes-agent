@@ -286,9 +286,9 @@ On `backend: hindsight` (`hindsight_backend.py`):
   named. A store without that route (`FLEET_RECORDS` not `read`) means restore is switched off: the reply says so, for each
   ID of a list, and the attempt is given back to the hourly cap.
 - **Edit** (`hindsight_update: true`, needs the two switches of the keyed tools). `memory_update(memory_id, text, reason)`: one ID per
-  call, a `fact:` ID for one fact, a document ID for a whole save (refused for a turn with several live facts). In one transaction of
+  call, a `fact:` ID for one fact, a document ID for a whole save (refused for a turn with several live facts; search shows `fact:` IDs only with `hindsight_curate`). In one transaction of
   the store the old text is hidden as superseded by the new one, the new one can be found, and the receipt names the agent. The new
-  text has an ID of its own, `new_id`. At most 3,000 characters; a text or reason that looks like a secret, and an owner rule without its
+  text has an ID of its own, `new_id`. At most 3,000 characters; a text or reason that looks like a secret or that the memory manager would mask (a signed link, a card number), and an owner rule without its
   message ID, are refused before anything is sent. It counts as one forget. Undo: `memory_forget` with the **old** ID and `restore=true`;
   that hides the new text. Edits of edits are undone last one first. The store must have `HINDSIGHT_API_FLEET_CURATE` and
   `HINDSIGHT_API_FLEET_INSTANT_DELIBERATE` on. Both texts, and who changed them when: `HindsightClient.history(memory_id)`; no tool

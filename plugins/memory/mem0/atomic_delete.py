@@ -127,7 +127,8 @@ def _hard(mid):
 
 
 _REASONS = {"nothing": "this memory has no live fact to forget; delete removes it", "changed": "memory changed since inspection",
-            "several": "this id is a whole conversation turn with several facts; name the one fact by its fact: id",
+            "several": "this id is a whole conversation turn with several facts; name the one fact by its fact: id "
+                       "(memory_search shows those only with hindsight_curate on)",
             "instant": "the store could not make the new text searchable at once; ask again later",
             "unedited": "this memory was not hidden by an edit", "later": "the edited text was itself edited or replaced since; undo that first",
             "isolation": "the store's database is at the wrong isolation level; an operator has to correct it"}
