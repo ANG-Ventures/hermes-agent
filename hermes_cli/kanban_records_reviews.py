@@ -466,6 +466,18 @@ def record_blocked_again(conn: sqlite3.Connection, task_id: str) -> None:
     rec.write(conn, "reviews", rows)
 
 
+def close_ended(conn: sqlite3.Connection, task_id: str) -> None:
+    """For the rebuild: an earlier one left the card's last cycle open or parked, and a verb ended that review while
+    nothing was recorded."""
+    row = conn.execute("SELECT id, open_event, opened_at, close_event, outcome FROM review_cycles WHERE task_id = ? "
+                       "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+    if row is None or row[1] is None or row[4] not in (None, WITHDRAWN):   # with no hand-off, an older end is no end
+        return
+    end = _ended_by_event(conn, task_id, row[3] or row[1], sys.maxsize)
+    if end is not None and (row[4] is None or end[0] == CHANGES_REQUESTED):
+        _close(conn, task_id, tuple(row[:3]), end[0], _seen(conn, task_id)._replace(event=end[1]), None)
+
+
 def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str, parked: bool = False) -> None:
     """A verb ended the review, if the card was in one, with the newest event of ``kinds``. ``parked``: also one that a
     block has withdrawn and that still waits to go on. Its reviewer stays the one who held it: whoever the card was

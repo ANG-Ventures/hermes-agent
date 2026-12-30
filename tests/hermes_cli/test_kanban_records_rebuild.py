@@ -325,6 +325,97 @@ def test_parked_review_is_seeded_and_goes_on(board, tmp_path, capsys, how, statu
             ('worker', 'reviewer-a', None)]
 
 
+RED = {'source': 'ci-red', 'reason': 'red', 'summary': 'x'}
+
+
+def _behind_a_parent(c, tid):
+    parent = kb.create_task(c, title='parent', assignee='worker')
+    kb.link_tasks(c, parent, tid)
+    return parent
+
+
+@pytest.mark.parametrize('how', ['needs_input', 'demoted'])
+@pytest.mark.parametrize('to,builder', [('ready', 'builder-b'), ('review', 'worker')])
+def test_a_reopened_card_is_seeded_with_who_built_this_round(board, tmp_path, how, to, builder):
+    from tests.hermes_cli.test_kanban_records_reviews import _in_review, _review
+
+    c, _ = board
+    tid = _in_review(c, reviewer='reviewer-a')
+    assert kb.complete_task(c, tid, summary='done')
+    assert kb.reopen_task(c, tid, actor='apollo', reason='more', to_status=to)[0]
+    if to == 'ready':
+        assert kb.assign_task(c, tid, 'builder-b')
+        assert kb.claim_task(c, tid)
+        _review(c, tid, reviewer='reviewer-a')
+    if how == 'demoted':
+        _behind_a_parent(c, tid)
+        assert not kb.claim_review_task(c, tid)
+    else:
+        assert kb.block_task(c, tid, kind=how, reason='x')
+        _behind_a_parent(c, tid)
+        assert kb.unblock_task(c, tid)
+    assert kb.get_task(c, tid).status == 'todo'
+    assert rebuild('--open-cards', '--apply') == 0
+    assert [r[0] for r in c.execute('SELECT implementer FROM review_cycles')] == [builder]
+    if to == 'ready':
+        boards.switch(tmp_path / '.hermes', reviews='on')
+        assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+        assert kb.get_task(c, tid).assignee == builder
+
+
+@pytest.mark.parametrize('mode', ['off', 'on'])
+def test_a_worker_named_during_a_scheduled_park_stands(board, tmp_path, mode):
+    c, _ = board
+    tid = _park(c, 'deferred')
+    assert kb.assign_task(c, tid, 'builder-b')
+    _behind_a_parent(c, tid)
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'todo'
+    assert rebuild('--open-cards', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT implementer,reviewer FROM review_cycles')] == [('worker', 'reviewer-a')]
+    boards.switch(tmp_path / '.hermes', reviews=mode)
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
+
+
+@pytest.mark.parametrize('how', ['deferred', 'needs_input'])
+def test_a_second_rebuild_ends_a_review_sent_back_since(board, tmp_path, how):
+    c, _ = board
+    tid = _park(c, how)
+    assert rebuild('--open-cards', '--apply') == 0
+    parent = _behind_a_parent(c, tid)
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'todo'
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert [tuple(r) for r in c.execute('SELECT implementer,outcome FROM review_cycles')] == [('worker', 'changes_requested')]
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.complete_task(c, parent, summary='done')
+    kb.recompute_ready(c)
+    task = kb.get_task(c, tid)
+    assert (task.status, task.assignee) == ('ready', 'worker')
+
+
+def test_a_second_rebuild_seeds_the_round_parked_since(board, tmp_path):
+    from tests.hermes_cli.test_kanban_records_reviews import _review
+
+    c, _ = board
+    tid = _park(c, 'needs_input')
+    assert rebuild('--open-cards', '--apply') == 0
+    assert kb.unblock_task(c, tid)
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.assign_task(c, tid, 'builder-b') and kb.claim_task(c, tid)
+    _review(c, tid, reviewer='reviewer-a')
+    assert kb.block_task(c, tid, kind='capability', reason='again')   # the same kind twice is a loop, for triage
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert [tuple(r) for r in c.execute('SELECT implementer,outcome FROM review_cycles ORDER BY id')] == [
+            ('worker', 'changes_requested'), ('builder-b', 'withdrawn')]
+    boards.switch(tmp_path / '.hermes', reviews='on')
+    assert kb.unblock_task(c, tid) and kb.get_task(c, tid).status == 'review'
+    assert kb.request_sendback(c, tid, payload=RED) == (True, 'requeued')
+    assert kb.get_task(c, tid).assignee == 'builder-b'
+
+
 def test_reviews_the_records_cannot_place_are_listed(board, capsys):
     from tests.hermes_cli.test_kanban_records_reviews import _raw
 

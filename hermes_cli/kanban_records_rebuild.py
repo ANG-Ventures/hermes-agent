@@ -97,13 +97,15 @@ def _cycle(c, tid, assignee, created):
         return
     first = None
     for eid, kind, payload, at in c.execute(
-            "SELECT id,kind,payload,created_at FROM task_events WHERE task_id=? AND kind IN "
-            "('review_requested','changes_requested','sendback','archived') ORDER BY id", (tid,)):
+            "SELECT id,kind,payload,created_at FROM task_events WHERE task_id=? AND kind IN ('review_requested',"
+            "'changes_requested','sendback','archived','reopened') ORDER BY id", (tid,)):
+        said = kb._json_dict(payload)
         if kind != 'review_requested':
-            first = None
-        elif first is None or (kb._json_dict(payload).get('source') == 'lifecycle_entry_repair'
+            if kind != 'reopened' or said.get('to_status') != 'review':   # that one goes on with the same review
+                first = None
+        elif first is None or (said.get('source') == 'lifecycle_entry_repair'
                                and reviews._entered_again(c, tid, first[0], eid + 1)):
-            first = (eid, kb._json_dict(payload).get('implementer'), at)
+            first = (eid, said.get('implementer'), at)
     event, implementer, at = first or (None, None, created)
     reviewer = kb._event_reviewer(c, tid) or assignee
     c.execute('INSERT INTO review_cycles(task_id,implementer,reviewer,opened_at,open_event) VALUES(?,?,?,?,?)',
@@ -114,11 +116,12 @@ def _review(c, tid, status, assignee, created):
     """Seed the review the card is in, or waits to go back to, and say what the records still cannot tell about it."""
     from hermes_cli import kanban_db as kb
 
+    reviews.close_ended(c, tid)
     parked = status in ('blocked', 'scheduled', 'todo', 'triage')
     if not (status == 'review' or status == 'running' and kb._retry_status_for_run(c, tid) == 'review'
             or parked and kb._event_resume(c, tid) == 'review'):
         return None
-    if not parked or kb._cycle_resume(c, tid) != 'review':
+    if not parked or not (reviews._open_row(c, tid) or reviews._parked(c, tid, reviews._seen(c, tid))):
         _cycle(c, tid, assignee, created)
         row = reviews._open_row(c, tid)
         assert row is not None
@@ -131,9 +134,9 @@ def _review(c, tid, status, assignee, created):
             if kb._cycle_resume(c, tid) != 'review':   # the status move that took it out of review is gone
                 c.execute('DELETE FROM review_cycles WHERE id=?', (row[0],))
                 return 'lost'
-    if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND cycle_id='
-                     '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, tid)).fetchone():
-        given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
+    given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
+    if not c.execute('SELECT 1 FROM review_assignments WHERE task_id=? AND event_id>=? AND cycle_id='
+                     '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, given, tid)).fetchone():
         reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1])
     return None if kb._row_get(kb._last_cycle(c, tid), 'implementer') else 'unnamed'
 

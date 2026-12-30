@@ -12546,8 +12546,9 @@ class ExternalCloseError(ValueError):
 # reviewer swap.
 # ``descendant_invalidated``: a reopened parent demotes the card to todo (Prism f696ae12d330).
 # ``gave_up``: the failure breaker blocks the card, untyped path without a ``blocked`` event (f696ae12d330).
+# ``scheduled``: a deferred review waits outside review (8b9c9d5fc015).
 _REVIEW_EXIT_KINDS = ("dependency_wait", "changes_requested", "sendback", "blocked", "completed", "unblocked",
-                      "reopened", "requeued", "archived", "triage_resolved", "descendant_invalidated", "gave_up")
+                      "reopened", "requeued", "archived", "triage_resolved", "descendant_invalidated", "gave_up", "scheduled")
 # Of those, the kinds that can also put the card BACK in review, and the payload key naming the destination:
 # ``unblocked`` / ``promoted`` with ``status: review`` (a parked or dependency-held review card resuming its review
 # phase; Prism 2a08733c4d2a); ``reopened`` with ``to_status: review`` (``reopen_task(to_status="review")``, no new
@@ -17555,18 +17556,21 @@ def _missing_implementer(conn, task_id):
     return "review handoff has no valid implementer provenance"
 
 
-def _assignment_in_review(conn, task_id):
-    def recorded():
-        # A legacy cycle without a stamp cannot authorize replacing an
-        # operator's choice. A later cycle must not inherit an older stamp.
-        row = conn.execute(
-            "SELECT a.in_review FROM review_cycles c LEFT JOIN review_assignments a "
-            "ON a.task_id=c.task_id AND a.cycle_id=c.id WHERE c.task_id=? ORDER BY c.id DESC LIMIT 1",
-            (task_id,),
-        ).fetchone()
-        return row is not None and row[0] == 1
+def _assignment_stamp(conn, task_id):
+    """Was the card given to its assignee in review: 1, 0, or None when the last cycle has no stamp.
+    A later cycle must not inherit an older stamp."""
+    row = conn.execute(
+        "SELECT a.in_review FROM review_cycles c LEFT JOIN review_assignments a "
+        "ON a.task_id=c.task_id AND a.cycle_id=c.id WHERE c.task_id=? ORDER BY c.id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return row[0] if row else None
 
-    return _review_answer(task_id, "assignment", lambda: _review_cycle_scan(conn, task_id)[1], recorded)
+
+def _assignment_in_review(conn, task_id):
+    # A legacy cycle without a stamp cannot authorize replacing an operator's choice.
+    return _review_answer(task_id, "assignment", lambda: _review_cycle_scan(conn, task_id)[1],
+                          lambda: _assignment_stamp(conn, task_id) == 1)
 
 
 @_home_session_guarded("request-changes")
@@ -17643,11 +17647,13 @@ def request_sendback(
             # overwrites an assignment it did not set.
             implementer = _review_handoff_implementer(conn, task_id)
             # Nobody to restore is a refusal only when no worker holds the card: a human or nobody does, or the
-            # reviewer it was given to in review. Any other worker's name stands, as it does with a known implementer.
+            # reviewer it was given to in review (while the review still waits, also with no stamp that says when).
+            # Any other worker's name stands, as it does with a known implementer.
             if (implementer is None and record_switch.mode("reviews") == "on" and _last_cycle(conn, task_id)
                     and (not is_worker_assignee(row["assignee"])
-                         or _assignment_in_review(conn, task_id)
-                         and row["assignee"] in _review_cycle_reviewers(conn, task_id))):
+                         or row["assignee"] in _review_cycle_reviewers(conn, task_id)
+                         and (_assignment_stamp(conn, task_id) == 1 or _assignment_stamp(conn, task_id) is None
+                              and _cycle_resume(conn, task_id) == "review"))):
                 return False, _missing_implementer(conn, task_id)
             extra: dict = {}
             if implementer is not None:

@@ -253,6 +253,20 @@ def test_demoted_review_without_implementer_needs_a_name(conn, stamped):
     assert kb.get_task(conn, tid).assignee == "worker"
 
 
+def test_worker_reviewer_with_no_stamp_never_gets_its_own_sendback(conn):
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    conn.execute("UPDATE tasks SET status='review', assignee='reviewer-a' WHERE id=?", (tid,))
+    kb.link_tasks(conn, kb.create_task(conn, title="parent", assignee="worker"), tid)
+    assert not kb.claim_review_task(conn, tid)
+    assert kb.get_task(conn, tid).status == "todo"
+    assert not conn.execute("SELECT 1 FROM review_assignments").fetchone()
+    ok, why = kb.request_sendback(conn, tid, payload=RED)
+    assert not ok and f"hermes kanban assign {tid} <worker>" in why
+    assert kb.assign_task(conn, tid, "reviewer-a")   # the operator may name the same worker
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "reviewer-a"
+
+
 def test_sendback_without_implementer_needs_a_worker_on_the_card(conn):
     tid = board._card(conn)
     board._raw(conn, tid, "review")
