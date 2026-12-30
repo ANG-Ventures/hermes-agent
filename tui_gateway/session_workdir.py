@@ -822,6 +822,10 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
     staged = stamp_message_timestamp({"role": "user", "content": text})
     # Adoption matches on the RAW submit: two different submits can relabel to the same text.
     staged[_SUBMIT_ROW_RAW_KEY] = raw_text
+    # A dispatch claim also covers a batch replacement (possibly including a notice).
+    # Only a direct submit or an individual accept-time envelope proves a single input.
+    if accept_metadata or session.get("_notif_turn_claim") is None:
+        staged["origin"] = "client" if session.get("_hosted_room_task") else "human"
     if display_kind:
         staged["display_kind"] = display_kind
     if accept_metadata or display_metadata:
@@ -832,7 +836,7 @@ def _write_submit_user_row(session: dict, text: Any, display_kind: str | None,
         target = _submit_row_target_key(session)
         try:
             staged["_row_id"] = persistence.messages.append(target, NewMessage(
-                role="user", content=text, display_kind=display_kind, timestamp=staged["timestamp"],
+                role="user", content=text, display_kind=display_kind, timestamp=staged["timestamp"], origin=staged.get("origin"),
                 message_uid=stamp_message_uid(staged),  # the live dict the turn adopts carries the row's uid
                 display_metadata=staged.get("display_metadata")))
         except Exception as exc:

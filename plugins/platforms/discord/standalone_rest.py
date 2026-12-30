@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable, Iterator, Optional
 
 from agent.retry_utils import parse_retry_after_seconds
+from gateway.platforms import on_behalf
 from gateway.platforms._shared import send_error
 
 logger = logging.getLogger(__name__)
@@ -185,6 +186,10 @@ async def post_paced(session: Any, url: str, read: Any, error_prefix: str, *,
     (``(data, err)``) of the final answer, or the 429 as the error once the retry or wait budget is
     spent. ``form`` (see ``multipart``) builds a fresh multipart body per attempt: an aiohttp
     ``FormData`` is consumed by the request that sends it."""
+    if on_behalf.current() and "json" in kwargs:  # a message, or a forum thread with its first message inside
+        body = kwargs["json"]
+        quiet = {**body.get("message", body), "allowed_mentions": {"parse": []}}
+        kwargs["json"] = {**body, "message": quiet} if "message" in body else quiet
     lock = _url_lock(url)
     await _acquire(lock)
     try:

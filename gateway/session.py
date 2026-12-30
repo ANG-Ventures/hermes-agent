@@ -128,6 +128,9 @@ class SessionSource:
     # ``shared_session`` is only the safe answer: the adapter could not count the room's members (Matrix).
     # Such a message shares its own turn; it is not stored on the session and puts no name before a text.
     shared_unproven: bool = False
+    # Wire-INVISIBLE: ``time.monotonic()`` of the member count (Matrix) this source goes by, on a stored origin the newest
+    # one applied. A source restored from a row has none: its count was applied when the message was admitted.
+    members_counted_at: Optional[float] = field(default=None, repr=False, compare=False)
     # Wire-INVISIBLE trust signal (never in to_dict/from_dict, so a peer cannot forge it): came
     # over the authenticated relay WebSocket. ``platform`` is the UNDERLYING platform, not
     # ``relay``, so authz must key upstream trust off THIS flag.
