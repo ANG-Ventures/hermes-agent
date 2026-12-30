@@ -119,3 +119,13 @@ def test_the_sweep_takes_a_killed_runs_root_and_nothing_else_of_the_workers(work
 
     assert not killed.exists()
     assert live.is_dir() and foreign.is_dir()
+
+
+def test_a_temp_root_with_an_unreadable_directory_is_removed(tmp_path: Path) -> None:
+    """A test run under umask 0o777 leaves one; its cleanup raised, and the whole file read as crashed."""
+    locked = tmp_path / "root" / "pytest" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "file").write_text("x")
+    locked.chmod(0)
+    runner._rmtree_force(str(tmp_path / "root"))
+    assert not (tmp_path / "root").exists()

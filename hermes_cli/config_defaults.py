@@ -2301,6 +2301,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "changes": "off",
         "close": "off",
         "conversations": "off",
+        "conversation_address": "off",
         "cron_occurrences": "off",
         "decisions": "off",
         "delegation_units": "off",
