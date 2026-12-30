@@ -253,3 +253,57 @@ def test_a_manual_run_is_refused_on_a_computer_the_row_does_not_name(rig, monkey
     assert rig.on("setup", home, jobs.load_jobs) == before
     assert rig.on("msa2-1", home, scheduler.run_job_now, "named")["success"]
     assert rig.on("mac-studio", home, scheduler.run_job_now, "plain")["success"]
+
+
+def test_a_moved_row_takes_its_last_run_along_and_repeats_no_slot(rig):
+    """Without the carry each store catches up its own old slot the minute it gets the row (t_087e291a)."""
+    moved, daily = {"runs_on": "msa2-1"}, row("daily", "0 3 * * *", at=T0 + timedelta(hours=3))
+    studio, pool = rig.store("studio", [daily]), rig.store("pool", [{**daily, **moved}])
+
+    def last(home):
+        return {k: v for k, v in rig.on("setup", home, jobs.get_job, "daily").items() if k in jobs.CARRIED_FIELDS}
+
+    def carry(source, target):
+        return rig.on("setup", target, jobs.carry_run, "daily", last(source))
+
+    def hours(host, home, start, end, **kwargs):
+        for hour in range(start, end):
+            rig.now = T0 + timedelta(hours=hour, seconds=30)
+            rig.tick(host, home, **kwargs)
+
+    hours("mac-studio", studio, 0, 12)                                      # day 1: runs at 03
+    assert carry(studio, pool)
+    hours("msa2-1", pool, 12, 60, named_rows_only=True)                     # days 2 and 3
+    assert not carry(studio, pool), "an older run never replaces a newer one"
+    assert carry(pool, studio)
+    hours("mac-studio", studio, 60, 84)                                     # back at noon of day 3
+    assert [((at - T0) // timedelta(hours=1), host) for at, _, host in rig.ran] == [
+        (3, "mac-studio"), (27, "msa2-1"), (51, "msa2-1"), (75, "mac-studio")]
+    assert not rig.on("setup", pool, jobs.carry_run, "nobody", last(studio))
+
+
+def test_a_named_rows_tick_frees_its_lock_while_a_job_runs(rig, monkeypatch):
+    """The next tick is another process a minute later: a slow job must not make it skip the others."""
+    home = rig.store("pool", [row("slow", runs_on="msa2-1")])
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: datetime.now(UTC))
+    started, end, free = threading.Event(), threading.Event(), []
+
+    def submit(_job, _pool, _fn):
+        def run():
+            started.set()
+            end.wait(30)
+        return scheduler._get_parallel_pool(None).submit(run)
+    monkeypatch.setattr(scheduler, "_submit_with_guard", submit)
+    first = threading.Thread(target=rig.cli, args=("msa2-1", home, "--named-rows-only", "--lane", "script"))
+    first.start()
+    assert started.wait(30)
+    for _ in range(300):
+        lock = rig.on("msa2-1", home, lambda: scheduler._acquire_tick_lock(scheduler._get_lock_paths("script")[1]))
+        if lock is not None:
+            free.append(first.is_alive())
+            scheduler._release_tick_lock(lock)
+            break
+        end.wait(0.1)
+    end.set()
+    first.join(30)
+    assert free == [True] and not first.is_alive(), "the command itself waits for its job"

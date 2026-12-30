@@ -24,14 +24,16 @@ class Filed:
     landed: bool = False
 
 
-def file_elsewhere(job: dict, target: dict, *, success: bool, has_media: bool,
-                   prefix: Optional[str], planned: Optional[dict], text: str, posted: str,
+def file_elsewhere(job: dict, target: dict, handed: dict, *, success: bool, for_failure: bool, has_media: bool,
+                   prefix: Optional[str], planned: Optional[dict], text: str,
                    get_home: Callable[[], Path]) -> Optional[Filed]:
-    """``text`` is the output alone, ``posted`` the message with the cron footer; ``prefix`` marks a host-down copy."""
+    """``text`` is the output alone; ``prefix`` marks a host-down copy.
+    ``handed``: see studio_delivery.hand_over."""
     # A pool host has no platform of its own: the Studio's notifier decides and delivers. First, because the gates
     # below would file on this computer.
     handed = studio_delivery.hand_over(
-        job, target, success=success, has_media=has_media, text=f"{prefix} {text}" if prefix else text, posted=posted)
+        job, target, handed, success=success, for_failure=for_failure, has_media=has_media,
+        text=text)
     if handed is not None:
         return Filed(error=handed, landed=not handed)
     line = {"platform": target["platform"], "chat_id": target["chat_id"], "thread_id": target.get("thread_id"),

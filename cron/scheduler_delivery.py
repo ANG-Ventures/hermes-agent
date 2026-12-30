@@ -1996,6 +1996,7 @@ def _deliver_result(
             _sched._host_down_write_ledger(host_down_ledger)
             host_down_ledger.clear()
 
+    _handed: dict = {}  # one hand-over covers every chat of this delivery (fork_ext/studio_delivery.py)
     _unprefixed_delivery_content = cleaned_delivery_content
     for target in targets:
         # Per target: only the host-down demoted copies wear the prefix.
@@ -2010,13 +2011,14 @@ def _deliver_result(
         )
         # A line the fleet files off the channel, or a pool host hands to the Studio (fork_ext/delivery_gates.py).
         _filed = delivery_gates.file_elsewhere(
-            job, target, success=success, has_media=bool(requested_media),
+            job, target, _handed, success=success, for_failure=for_failure, has_media=bool(requested_media),
             prefix=_host_down_prefix, planned=_host_down_planned,
-            text=mirror_text, posted=cleaned_delivery_content,  # both redacted; the first is unwrapped
+            text=mirror_text,  # redacted + unwrapped
             get_home=lambda: _sched.get_hermes_home())
         if _filed is not None:
             if _filed.error:
-                _note_target_error(job, _filed.error, delivery_errors)
+                if _filed.error not in delivery_errors:
+                    _note_target_error(job, _filed.error, delivery_errors)
             reached += not _filed.error  # filed: the output is not lost
             if _filed.landed:
                 _note_delivered(target["platform"], target["chat_id"])

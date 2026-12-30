@@ -313,6 +313,12 @@ def build_cron_parser(subparsers, *, cmd_cron: Callable) -> None:
         "--named-rows-only", action="store_true",
         help="A second scheduler beside the main one: run only the jobs whose runs_on names this "
              "computer. Refused (exit 2) when this computer is not in config/fleet-hosts.json")
+    cron_subparsers.add_parser(
+        "deliver-run", help="Deliver the output of a run another computer made of a job here (JSON on stdin); the "
+                            "job's own deliver setting says where")
+    cron_subparsers.add_parser(
+        "carry-run", help="Take over jobs' last runs from another computer (JSON on stdin), so a job whose "
+                          "runs_on changed does not run an old slot again")
     cron_runner = cron_subparsers.add_parser(
         "runner", help="Run the cron script runner (plain-script jobs outside the gateway)")
     cron_runner.add_argument(

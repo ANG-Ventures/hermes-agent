@@ -389,8 +389,10 @@ def cron_tick(lane="all", named_rows_only=False):
     ``cron.scheduler_tick.tick``. ``named_rows_only``: this computer's scheduler runs beside the
     main one and takes only the jobs whose ``runs_on`` names it (cron/runs_on.py). A computer the
     host registry does not carry cannot be named by any job, so the tick is refused (exit 2)
-    before the store or its locks are touched."""
-    from cron.scheduler import CronTickYielded, tick
+    before the store or its locks are touched. That tick starts its jobs, gives the tick lock back and then waits
+    for them: the next one, another process a minute later, must not wait for a slow job (t_087e291a). What keeps a
+    job from running twice is its fire claim."""
+    from cron.scheduler import CronTickYielded, _shutdown_parallel_pool, tick
     from hermes_cli.observability.shared_metrics_process import begin_process
 
     scope = {}
@@ -401,10 +403,12 @@ def cron_tick(lane="all", named_rows_only=False):
             print(f"✗ cron tick --named-rows-only refused: this computer is not a host in {HOSTS_REL}; "
                   "no job was run", file=sys.stderr)
             return 2
-        scope["named_rows_only"] = True
+        scope.update(named_rows_only=True, sync=False)
     begin_process("cron")
     try:
         tick(verbose=True, lane=lane, headless=True, **scope)
+        if named_rows_only:
+            _shutdown_parallel_pool()  # returns when every job started above has ended
     except CronTickYielded as exc:
         # Inert for a one-shot CLI (no boot fingerprint); report cleanly rather than traceback.
         print(color(f"✗ {exc}", Colors.YELLOW))
@@ -418,6 +422,25 @@ def cron_tick(lane="all", named_rows_only=False):
         print(color(f"✗ Cron tick failed: {exc}", Colors.RED))
         print("  Check `hermes cron status` and the gateway log for details.")
         return 1
+    return 0
+
+
+def cron_deliver_run():
+    """Deliver the output of a run another computer made of a job of this store (JSON on stdin, t_087e291a)."""
+    from cron.fork_ext.studio_delivery import deliver_here
+
+    if error := deliver_here(json.load(sys.stdin)):
+        print(f"not delivered: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cron_carry_run():
+    """Take over jobs' last runs from another computer: ``{job id: runtime fields}`` as JSON on stdin (t_087e291a)."""
+    from cron.jobs import carry_run
+
+    for job_id, runtime in json.load(sys.stdin).items():
+        print(f"{job_id}: {'taken over' if carry_run(job_id, runtime) else 'kept: the run known here is newer'}")
     return 0
 
 
@@ -1565,6 +1588,8 @@ _CRON_SUBCOMMANDS = {
     "doctor": lambda a: cron_doctor(),
     "runtime-export": lambda a: cron_runtime_export(a),
     "tick": lambda a: cron_tick(getattr(a, "lane", "all"), getattr(a, "named_rows_only", False)),
+    "deliver-run": lambda a: cron_deliver_run(),
+    "carry-run": lambda a: cron_carry_run(),
     "runner": lambda a: cron_runner(a),
     "runs": lambda a: cron_runs(getattr(a, "job_id", None), getattr(a, "limit", 20)) or 0,
     "incidents": lambda a: cron_incidents(a),

@@ -5017,6 +5017,27 @@ def _with_job(
     return missing
 
 
+# What a job's last run leaves behind and its next computer needs: when it ran, how, and what is due next.
+CARRIED_FIELDS = (
+    "last_run_at", "next_run_at", "next_run_expr", "last_status", "last_error", "last_failure", "last_delivery_error",
+    "last_outcome", "failure_streak", "error_repeat_streak")
+
+
+def carry_run(job_id: str, runtime: dict[str, Any]) -> bool:
+    """Take over the last run a job made on another computer (``runs_on``, t_087e291a), so this scheduler does not run
+    that slot again. False, with nothing written, when this store knows a newer run or has no such job."""
+    def apply(jobs, _i, job):
+        theirs, ours = _parse_aware(runtime.get("last_run_at")), _parse_aware(job.get("last_run_at"))
+        if theirs is None or (ours is not None and _instant_after(ours, theirs)):
+            return False
+        job.pop("pending_slot", None)
+        job.update({k: runtime.get(k) for k in CARRIED_FIELDS})
+        save_jobs(jobs)
+        return True
+
+    return bool(_with_job(job_id, apply, False))
+
+
 def _complete_job_record(job: dict[str, Any]) -> None:
     """Retire *job* in place as a terminal completion (record kept for `cronjob list`)."""
     job.update(enabled=False, state="completed", next_run_at=None)
