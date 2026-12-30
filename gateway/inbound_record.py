@@ -3,8 +3,10 @@
 A Telegram user turn's ``display_metadata`` carries ``inbound_record``, built by the adapter from the
 update itself, never from message text: ``from_id`` (the update's sender), ``chat_id``, ``message_id``,
 ``date`` (Telegram's server time), ``kind`` (what the message is: ``voice``, ``audio``, ``photo``, ... or
-``text``), ``text`` (the raw message text or caption), ``forwarded`` (the message carries a forward origin) and
-``edited``. A voice/audio message whose one clip the gateway transcribed itself also carries ``transcript`` and
+``text``), ``text`` (the raw message text or caption), ``forwarded`` (the message carries a forward origin),
+``edited`` and ``quoted`` (it holds words that are not the sender's own, ``_quoted``; None when the update cannot say,
+and a reader takes only False as "no quote").
+A voice/audio message whose one clip the gateway transcribed itself also carries ``transcript`` and
 ``transcript_source`` (the STT provider), set by ``attach_transcript`` from the STT result, never from the
 composed turn text (t_239103a9). A batch that absorbed a second message is ``merged``: it is no
 longer one message. Readers (hermes-home ``scripts/shopper-codex/chat_gate.py``, Amazon chat-buy
@@ -34,6 +36,23 @@ _KINDS = ("voice", "audio", "video_note", "video", "animation", "photo", "docume
 TRANSCRIBED_KINDS = ("voice", "audio")
 
 
+def _quoted(message: Any, forwarded: bool) -> bool | None:
+    """Whether a Telegram ``Message`` holds words its sender did not write (t_8c269c7b): a forward, an inline bot's
+    text (``via_bot``), a reply that quotes a part of the other message, a blockquote. A reply that quotes nothing is
+    False. None: a field is missing, or there is no text or caption to judge (a ``rich_message`` has its own blocks)."""
+    try:
+        if (forwarded or message.forward_origin is not None or message.via_bot is not None
+                or message.quote is not None):
+            return True
+        text, entities = ((message.text, message.entities) if message.text
+                          else (message.caption, message.caption_entities))
+        if any(str(e.type).rsplit(".", 1)[-1].lower().endswith("blockquote") for e in entities):
+            return True
+    except (AttributeError, TypeError):
+        return None
+    return False if isinstance(text, str) else None
+
+
 def telegram_record(message: Any) -> dict:
     """JSON-safe record of one Telegram ``Message``. Any field it cannot read is ``None``."""
     def ident(value: Any) -> Any:
@@ -52,7 +71,7 @@ def telegram_record(message: Any) -> dict:
             "chat_id": ident(getattr(getattr(message, "chat", None), "id", None)),
             "message_id": ident(getattr(message, "message_id", None)), "date": date,
             "kind": kind, "text": text if isinstance(text, str) else None, "forwarded": bool(forwarded),
-            "edited": getattr(message, "edit_date", None) is not None}
+            "edited": getattr(message, "edit_date", None) is not None, "quoted": _quoted(message, bool(forwarded))}
 
 
 # Record fields that hold what the sender said; the gateway's inbound card mask applies to each.

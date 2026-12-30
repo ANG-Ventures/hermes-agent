@@ -29,9 +29,10 @@ WHEN = datetime(2026, 11, 18, 23, 0, 5, tzinfo=timezone.utc)
 
 def _msg(text="place it", *, message_id=4242, user_id=571820863, **extra):
     chat = SimpleNamespace(id=571820863, type="private", title=None, full_name="Ace")
+    says = {"quote": None, "via_bot": None, "forward_origin": None, "entities": (), "caption_entities": (), **extra}
     return SimpleNamespace(chat=chat, from_user=SimpleNamespace(id=user_id, full_name="Ace"), text=text,
                            message_thread_id=None, is_topic_message=False, message_id=message_id,
-                           reply_to_message=None, date=WHEN, forum_topic_created=None, **extra)
+                           reply_to_message=None, date=WHEN, forum_topic_created=None, **says)
 
 
 def _event(**kw):
@@ -44,7 +45,8 @@ def test_a_typed_dm_message_carries_its_own_sender_and_no_forward():
     _, ev = _event()
     assert ev.metadata[inbound_record.KEY] == {
         "platform": "telegram", "from_id": "571820863", "chat_id": "571820863", "message_id": "4242",
-        "date": WHEN.timestamp(), "kind": "text", "text": "place it", "forwarded": False, "edited": False}
+        "date": WHEN.timestamp(), "kind": "text", "text": "place it", "forwarded": False, "edited": False,
+        "quoted": False}
     assert inbound_record.display_metadata(ev) == {inbound_record.KEY: ev.metadata[inbound_record.KEY]}
 
 
@@ -58,6 +60,14 @@ def test_a_forwarded_message_is_recorded_as_forwarded(field, value):
 def test_an_edited_message_is_recorded_as_edited():
     _, ev = _event(edit_date=WHEN)
     assert ev.metadata[inbound_record.KEY]["edited"] is True
+
+
+@pytest.mark.parametrize("unreadable", ["quote", "via_bot", "forward_origin", "entities"])
+def test_a_message_that_cannot_say_is_not_recorded_as_free_of_quotes(unreadable):
+    """t_8c269c7b. Telegram's own shapes: ``tests/plugins/test_telegram_record_quoted_ptb.py``."""
+    message = _msg()
+    delattr(message, unreadable)
+    assert inbound_record.telegram_record(message)["quoted"] is None
 
 
 def test_internal_events_never_carry_a_record():
