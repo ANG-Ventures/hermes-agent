@@ -370,14 +370,14 @@ APPROVES = _event("U2", "Lee", "I approve the refill", "m2", *GROUP_DM)
 async def test_words_left_over_in_a_group_dm_are_their_writers(documents, mode, rounds):
     *_, document = await documents(mode, APPROVES, rounds=rounds, opener=(*DANA, *GROUP_DM))
     first, user = _parts(document)
-    assert first == "Telegram, sender Lee" and user == "user: > I approve the refill"
+    assert first == "Telegram, sender Lee" and user == "user: > [Lee] I approve the refill"
 
 
 @pytest.mark.asyncio
 async def test_a_correction_in_a_group_dm_stands_beside_its_senders_name(documents):
     [document] = await documents("interrupt", APPROVES, opener=(*DANA, *GROUP_DM))
     assert _parts(document) == ("Telegram, sender Dana Example and Lee", "user: Dana Example: > I ordered gloves\n\n"
-                                "Lee, during the turn: > I approve the refill")
+                                "Lee, during the turn: > [Lee] I approve the refill")
 
 
 @pytest.mark.asyncio

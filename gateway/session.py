@@ -24,7 +24,7 @@ from .whatsapp_identity import canonical_whatsapp_identifier
 from utils import atomic_replace
 from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
-from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, transport_profile_of
+from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, replace_source, transport_profile_of
 from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, RESUME_RESET, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
@@ -85,7 +85,7 @@ def _is_path_unsafe(value: object, *, strict: bool = True) -> bool:
     return len(s) >= 2 and s[0].isalpha() and s[1] == ":"
 
 
-_CHAT_TYPE_PREFIX = {"group": "group: ", "channel": "channel: "}
+_CHAT_TYPE_PREFIX = {"group": "group: ", "channel": "channel: ", "group dm": "group DM: "}
 
 
 @dataclass
@@ -124,6 +124,9 @@ class SessionSource:
     # The adapter declares this chat's session shared by every participant even though the
     # sender id is kept (Telegram observe mode: commands keep user_id for slash access checks).
     shared_session: bool = False
+    # ``shared_session`` is only the safe answer: the adapter could not count the room's members (Matrix).
+    # Such a message shares its own turn; it is not stored on the session and puts no name before a text.
+    shared_unproven: bool = False
     # Wire-INVISIBLE trust signal (never in to_dict/from_dict, so a peer cannot forge it): came
     # over the authenticated relay WebSocket. ``platform`` is the UNDERLYING platform, not
     # ``relay``, so authz must key upstream trust off THIS flag.
@@ -147,12 +150,17 @@ class SessionSource:
         return f"{_CHAT_TYPE_PREFIX.get(chat_type, '')}{chat_label}"
 
     @property
+    def _described_type(self) -> str:
+        """``chat_type``, but a group DM is no "DM with" whoever wrote last: the session prompt would change per sender."""
+        return "group dm" if self.chat_type == "dm" and self.shared_session and not self.shared_unproven else self.chat_type
+
+    @property
     def description(self) -> str:
         """Human-readable description of the source."""
         if self.platform == Platform.LOCAL:
             return "CLI terminal"
         user, chat = self.user_name or self.user_id or "user", self.chat_name or self.chat_id
-        desc = self._describe(self.chat_type, user, chat)
+        desc = self._describe(self._described_type, user, chat)
         return f"{desc}, thread: {self.thread_id}" if self.thread_id else desc
 
     # Wire layout (order matters for byte-stable JSON): always-present, then truthy-only
@@ -180,6 +188,8 @@ class SessionSource:
         _optional(self._OPTIONAL_TAIL)
         if self.shared_session:
             d["shared_session"] = True
+        if self.shared_unproven:
+            d["shared_unproven"] = True
         return d
 
     @classmethod
@@ -194,7 +204,8 @@ class SessionSource:
             chat_type=data.get("chat_type", "dm"),
             scope_id=data.get("scope_id", data.get("guild_id")),
             auto_thread_created=bool(data.get("auto_thread_created", False)),
-            shared_session=bool(data.get("shared_session", False)), **plain,
+            shared_session=bool(data.get("shared_session", False)),
+            shared_unproven=bool(data.get("shared_unproven", False)), **plain,
         )
 
 
@@ -496,7 +507,7 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
             # Safe description without raw IDs (note: no thread suffix).
             user = src.user_name or (_hash_sender_id(src.user_id) if src.user_id else "user")
             chat = src.chat_name or _chat_label(src.chat_id)
-            desc = SessionSource._describe(src.chat_type, user, chat)
+            desc = SessionSource._describe(src._described_type, user, chat)
         lines.append(f"**Source:** {platform_name} ({_format_untrusted_prompt_value(desc)})")
 
     if src.chat_topic:
@@ -902,12 +913,13 @@ def is_shared_multi_user_session(
     source: SessionSource, *, group_sessions_per_user: bool = True,
     thread_sessions_per_user: bool = False,
 ) -> bool:
-    """True when a non-DM session is shared across participants (mirrors the
-    isolation rules in :func:`build_session_key`)."""
+    """True when a session is shared across participants (mirrors the isolation rules in
+    :func:`build_session_key`). A DM is when its adapter says several people write in it (a Slack group DM);
+    not on a failed count: the session prompt would change for that one message."""
+    if getattr(source, "shared_session", False) and not getattr(source, "shared_unproven", False):
+        return True
     if source.chat_type == "dm":
         return False
-    if getattr(source, "shared_session", False):
-        return True
     return not (thread_sessions_per_user if source.thread_id else group_sessions_per_user)
 
 
@@ -1413,6 +1425,8 @@ class SessionStore(
         """One routing transition for the single-flight owner. All blocking I/O (SQLite SELECTs,
         index rewrite + fsync, recovery queries) runs *outside* ``self._lock``, which protects
         only ``_entries`` / ``_loaded`` mutations."""
+        if source.shared_unproven:
+            source = replace_source(source, shared_session=False, shared_unproven=False)
         session_key = self._generate_session_key(source)
         now = _now()
         # Before any write: a Matrix room whose shape changed (dm <-> group) still owns a route

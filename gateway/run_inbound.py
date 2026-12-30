@@ -1897,8 +1897,9 @@ class GatewayInboundMixin(
         if getattr(event, "internal", False) is not True:
             from gateway.config import session_isolation_flags
             group_per_user, thread_per_user = session_isolation_flags(self.config, source.platform)
-            message_text = label_shared_sender(
+            unlabelled, message_text = message_text, label_shared_sender(
                 source, message_text, group_sessions_per_user=group_per_user, thread_sessions_per_user=thread_per_user)
+            event._sender_labelled = message_text != unlabelled   # memory takes off only a label put here
         # After the sender-prefix so the prefix applies only to the trigger message, not the backfill.
         if getattr(event, "channel_context", None):
             message_text = f"{event.channel_context}\n\n[New message]\n{message_text}"

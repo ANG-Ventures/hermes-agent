@@ -278,15 +278,15 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
 
         orig_steer = getattr(agent, "steer", None)
 
-        def _steer_recorded(text, _orig=orig_steer, _attrs=attrs, _lock=lock):
+        def _steer_recorded(text, *, _orig=orig_steer, _attrs=attrs, _lock=lock, **kwargs):
             """Any producer that bypasses :func:`steer_with_provenance` (kanban comment-inject, the
             redirect re-steer, ``api_server``) is recorded as a HUMAN entry, so a stale internal
             entry can never cover its text (t_3572d4df (c))."""
             if getattr(_RECORDING, "active", False):
-                return _orig(text)  # steer_with_provenance holds the lock and records the entry itself
+                return _orig(text, **kwargs)  # steer_with_provenance holds the lock and records the entry itself
             with _lock:
                 fresh = _steer_buffer_empty(agent)
-                accepted = _orig(text)
+                accepted = _orig(text, **kwargs)   # a client's queued steer has a ticket, a spoken one its voice
                 if accepted:
                     _record_steer_entry(agent, text, internal=False, fresh=fresh)
             return accepted
@@ -887,6 +887,8 @@ class GatewayBusySessionMixin:
         event = pending_event if pending_event is not None else self._carry_over_event(session_key, source, pending)
         if private is not None:
             event._reply_private = private
+        if getattr(event, "_sender_labelled", None) is None:   # a leftover runs as it is: nothing put a name before it
+            event._sender_labelled = False
         return scoped_turn_actor(event, self._session_state(session_key).turn)
 
     async def _rotate_durable_active_turn(

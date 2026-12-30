@@ -202,19 +202,21 @@ def share_as_stored(runner: Any, source: Any) -> Any:
     is: the turn matters more than the name its memory carries."""
     try:
         store = getattr(runner, "session_store", None)
-        if store is not None and source.chat_type == "dm" and not source.shared_session:
+        if store is not None and source.chat_type == "dm" and (not source.shared_session or source.shared_unproven):
             entry = store.lookup_by_session_key(store._generate_session_key(source))
-            source.shared_session = getattr(getattr(entry, "origin", None), "shared_session", False) is True
+            if getattr(getattr(entry, "origin", None), "shared_session", False) is True:
+                source.shared_session, source.shared_unproven = True, False
     except Exception:  # noqa: BLE001 -- see above
         logger.warning("could not read whether chat %s is a group DM", getattr(source, "chat_id", None), exc_info=True)
     return source
 
 
 def turn_writers(source: Any) -> tuple:
-    """``(MessageEvent._parts, shared_chat)`` of the turn this context runs. Per turn: people join a room while its agent
-    is cached."""
+    """``(MessageEvent._parts, shared_chat, labelled)`` of the turn this context runs. Per turn: people join a room while
+    its agent is cached. *labelled*: whether the gateway put a ``[Name]`` in front of its text, None when nobody noted it."""
     from gateway.session_context import _SESSION_TURN_EVENT
-    return getattr(_SESSION_TURN_EVENT.get(), "_parts", None), shared_chat(source)
+    event = _SESSION_TURN_EVENT.get()
+    return getattr(event, "_parts", None), shared_chat(source), getattr(event, "_sender_labelled", None)
 
 
 def turn_author(api: Any, source: Any) -> tuple:

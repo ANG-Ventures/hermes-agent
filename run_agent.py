@@ -1133,6 +1133,8 @@ class AIAgent(
                 sync_kwargs["turn_speakers"] = speakers
             if shared:
                 sync_kwargs["turn_shared"] = True
+            if getattr(self, "_turn_labelled", None) is False:
+                sync_kwargs["turn_labelled"] = False
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
             if not is_trivial_prompt(user_text):

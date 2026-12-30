@@ -507,8 +507,10 @@ async def _execute_claimed(authority, ref, row):
     else:
         from gateway.session_ingress_media import restore_attachments
         text = row['payload']['text']
-        writers = {} if row_turn_author(local_policy, row) else inbound_record.client_writers(live.source, text)
-        event = MessageEvent(text=text, source=live.source, message_id=row['admission_id'],
+        # The session may have opened before its chat was known to be shared: a wake came first, somebody joined.
+        source = inbound_record.share_as_stored(authority.runner, live.source)
+        writers = {} if row_turn_author(local_policy, row) else inbound_record.client_writers(source, text)
+        event = MessageEvent(text=text, source=source, message_id=row['admission_id'],
                              **restore_attachments(row['payload']), **writers)
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation

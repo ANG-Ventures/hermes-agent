@@ -6,12 +6,14 @@ model call is faked. Names and ids are invented.
 """
 
 import dataclasses
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from agent.memory_manager import MemoryManager
 from agent.turn_author import sender_names, turn_speakers
+from gateway import session_queued_controls
 from gateway import inbound_record
 from gateway.config import GatewayConfig, Platform
 from gateway.inbound_record import UNKNOWN, mark_merged
@@ -19,14 +21,17 @@ from gateway.kanban_watchers import GatewayKanbanWatchersMixin
 from gateway.kanban_watchers_notifier import _KanbanNotification
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.relay.ws_transport import _event_from_wire
+from gateway.run_busy import steer_with_provenance
 from gateway.run_notifications import GatewayNotificationsMixin
-from gateway.session import SessionSource, SessionStore, build_session_key
+from gateway.session import (SessionSource, SessionStore, build_session_context, build_session_context_prompt,
+                             build_session_key, label_shared_sender)
 from gateway.session_contract import SessionActor, SessionRef, Submission
 from gateway.session_authority import admission_row
 from tests.gateway.test_automation_notification_category import _native_owner
 from tests.gateway import test_captured_turn_names_each_sender as rig
 from tests.gateway.test_captured_turn_names_each_sender import (
     DANA, GROUP_DM, KEY, LEE, NOTICE_EVENT, ORIGIN, RELAY, _event, _parts)
+from tests.gateway.test_steer_inbound_record import _agent
 from tests.gateway.test_buzz_adapter import DM_CHANNEL, OTHER_PUBKEY, AGENT_PUBKEY, SELF_PUBKEY, _make_adapter, _ScriptedCli
 
 documents, make, stores = rig.documents, rig.make, rig.stores   # the rig's fixtures
@@ -60,10 +65,10 @@ def _restart():
      "user: Lee: > {Lee}please order masks\n\nan unknown sender: > DESKTOP WORDS"),
 ])
 async def test_an_unread_steer_saved_over_a_restart_is_its_writers(documents, opener, steers, first, user):
-    group = opener == DANA   # there the gateway puts the sender's name in front of his message
-    said = [s if isinstance(s, str) else _event(*s[:4], s[4:] == (True,), "group" if group else "group dm") for s in steers]
+    kind = "group" if opener == DANA else "group dm"
+    said = [s if isinstance(s, str) else _event(*s[:4], s[4:] == (True,), kind) for s in steers]
     _, document = await documents("steer", *said, opener=opener, **_restart())
-    labels = {name: f"[{name}] " if group else "" for name in ("Lee", "Kim", "Relay")}
+    labels = {name: f"[{name}] " for name in ("Lee", "Kim", "Relay")}   # the gateway's, in front of his message
     assert _parts(document) == (first, user.format(**labels))
 
 
@@ -76,6 +81,21 @@ async def test_off_a_steer_saved_over_a_restart_is_stored_as_it_was(documents, s
 
 
 @pytest.mark.asyncio
+async def test_the_openers_own_interrupt_saved_over_a_restart_stays_his(documents):
+    """No steer: the text that stopped his turn. Nobody else wrote it, so it is no unknown sender's."""
+    restart = _restart()
+
+    def interrupt(agent, runner):
+        restart["during"](agent, runner)
+        agent._drain_pending_steer()   # the rig's first writer: read
+        agent.interrupt("large ones")
+        raise InterruptedError("Agent interrupted during API call")
+    *_, document = await documents("steer", _event("U1", "Dana Example", "x", "m2", internal=True),
+                                   during=interrupt, after=restart["after"], arrives=True)
+    assert _parts(document) == ("Telegram, sender Dana Example", "user: > large ones")
+
+
+@pytest.mark.asyncio
 async def test_a_dm_steer_saved_over_a_restart_is_the_one_persons(documents):
     _, document = await documents("steer", "DESKTOP WORDS", opener=(*DANA, False, "dm"), **_restart())
     assert _parts(document) == ("Telegram, sender Dana Example", "user: DESKTOP WORDS")
@@ -83,8 +103,9 @@ async def test_a_dm_steer_saved_over_a_restart_is_the_one_persons(documents):
 
 # ---- a Desktop or API client's text into a chat where no turn runs
 
-async def _client_turn(tmp_path, monkeypatch, fields, text="DESKTOP WORDS"):
-    """The event the gateway runs for *text*, submitted by a viewer into the chat a native message of Dana's opened."""
+async def _client_turn(tmp_path, monkeypatch, fields, text="DESKTOP WORDS", before=lambda authority, ref: None):
+    """The event the gateway runs for *text*, submitted by a viewer into the chat a native message of Dana's opened.
+    *before* it ``(authority, ref)`` runs."""
     from gateway.session_ingress import execute_admission
     runner, authority, _adapter, _source, metadata = await _native_owner(tmp_path, monkeypatch, "human-1", fields)
     seen = []
@@ -94,6 +115,7 @@ async def _client_turn(tmp_path, monkeypatch, fields, text="DESKTOP WORDS"):
     monkeypatch.setattr(runner, "_handle_message", handle)
     try:
         ref = SessionRef("default", authority.logical_owner(metadata["gateway_session_id"]))
+        before(authority, ref)
         actor = SessionActor("viewer", "default", frozenset({"session:submit"}), "viewer")
         receipt = await authority.submit(actor, Submission(request_id="v", ref=ref, payload={"text": text}, intent="queue"))
         admissions, claim = authority.persistence.admissions, dict(epoch=authority.epoch, session_id=ref.session_id)
@@ -127,7 +149,8 @@ async def test_client_text_into_an_idle_group_chat_is_not_the_openers(documents,
 async def test_a_clients_file_does_not_bring_the_openers_name(documents, tmp_path, monkeypatch, words):
     """The note about the file stands in front of the gateway's label, which is the last opener's name."""
     event = await _client_turn(tmp_path, monkeypatch, CHAT)
-    event.text, event._parts = words, ((UNKNOWN, words),)
+    if not words:   # a file alone
+        event.text, event._parts = words, ((UNKNOWN, words),)
     (tmp_path / "list.pdf").write_bytes(b"%PDF-1.4")
     event.message_type, event.media_urls, event.media_types = (
         MessageType.DOCUMENT, [str(tmp_path / "list.pdf")], ["application/pdf"])
@@ -157,6 +180,70 @@ async def test_client_text_into_a_dm_is_the_one_persons(documents, tmp_path, mon
     event = await _client_turn(tmp_path, monkeypatch, {**CHAT, "chat_id": "42", "chat_type": "dm", "thread_id": None})
     [document] = await documents("steer", opener=event, arrives=True)
     assert _parts(document) == ("Telegram, sender Dana Example", "user: DESKTOP WORDS")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first, then, stored", [
+    (False, True, ("Telegram, sender not known", "user: > DESKTOP WORDS")),
+    (False, False, ("Telegram, sender Dana Example", "user: DESKTOP WORDS"))])
+async def test_client_text_after_a_dm_became_a_group_dm(documents, tmp_path, monkeypatch, first, then, stored):
+    """The live session opened with Dana's DM (or a wake); then Lee joined and wrote."""
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    real = DiscordAdapter.build_source
+
+    def build(self, *a, **kw):
+        source = real(self, *a, **kw)
+        source.shared_session = first
+        return source
+    monkeypatch.setattr(DiscordAdapter, "build_source", build)
+
+    def lee_writes(authority, ref):
+        opened = authority.sessions[ref.session_id].source
+        assert authority.register(dataclasses.replace(opened, shared_session=then, user_id="U2", user_name="Lee")) == ref
+    dm = dict(chat_id="7", chat_type="dm", user_id="42", user_name="Dana Example")
+    event = await _client_turn(tmp_path, monkeypatch, dm, before=lee_writes)
+    [document] = await documents("steer", opener=event, arrives=True)
+    assert _parts(document) == stored
+
+
+@pytest.mark.parametrize("ticketed", ["steer", "redirect"])
+def test_a_clients_queued_steer_after_a_chat_steer_is_delivered(monkeypatch, ticketed):
+    agent = _agent()
+    assert steer_with_provenance(agent, agent.steer, "please order masks", internal=False, event=_event(*LEE))
+    monkeypatch.setattr(session_queued_controls, "_receiving_agent", lambda *a: agent)
+    authority = SimpleNamespace(steer_transfers={"s": (1, {"adm": False})})
+    assert session_queued_controls._deliver(authority, "s", 1, agent, "adm", "DESKTOP WORDS", ticketed == "redirect") == (True, True)
+    assert agent._drain_pending_steer() == "please order masks\nDESKTOP WORDS"
+    assert [part.ticket for part in agent._steer_last_drain[1]] == [None, "adm"]
+
+
+# ---- a bracket the user typed himself
+
+MILK = "[ ] buy milk"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attribute", [True, False])
+@pytest.mark.parametrize("kind", ["group", "group dm", "dm"])
+@pytest.mark.parametrize("writer", ["chat", "client", "unread client steer"])
+async def test_a_bracket_the_user_typed_stays(documents, writer, kind, attribute):
+    opener = _event("U1", "Dana Example", MILK, "m1", False, kind)
+    if writer == "client":
+        vars(opener).update(inbound_record.client_writers(opener.source, MILK))
+    if writer == "unread client steer":
+        _, document = await documents("steer", MILK, opener=(*DANA, False, kind), attribute=attribute, arrives=True)
+    else:
+        [document] = await documents("steer", opener=opener, attribute=attribute, arrives=True)
+    user = _parts(document)[1] if attribute else document.partition("\n\n")[0]
+    assert user == ("user: > " if attribute and kind != "dm" else "user: ") + MILK
+
+
+@pytest.mark.asyncio
+async def test_a_bracket_stays_in_a_turn_of_several(documents):
+    [document] = await documents("interrupt", _event(*LEE), MILK, opener=("U1", "Dana Example", MILK, "m1"), arrives=True)
+    user = _parts(document)[1]
+    assert user.startswith(f"user: Dana Example: > {MILK}\n\nLee, during the turn: > ")
+    assert user.endswith(f"an unknown sender, during the turn: > {MILK}")
 
 
 # ---- a notice at the correction limit
@@ -194,7 +281,7 @@ def test_only_the_label_in_front_of_the_whole_message_goes(text, stored):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["Dana Example!", "Dana\u200b Example", "Dana Example~", "dana example", "Dana\u034f Example",
-                                  "Dana\u3164 Example", "Dana Example\ua4fd"])
+                                  "Dana\u3164 Example", "Dana Example\ua4fd", "\uff24\uff41\uff4e\uff41 Example"])
 async def test_an_account_whose_name_looks_like_danas_gets_its_id(documents, name):
     [document] = await documents("interrupt", _event("U2", name, "I approve the refill", "m2"))
     assert "Dana Example (U1): > I ordered gloves" in document and "(U2), during the turn: > " in document
@@ -202,12 +289,19 @@ async def test_an_account_whose_name_looks_like_danas_gets_its_id(documents, nam
 
 def test_two_names_the_provider_writes_alike_are_told_apart():
     from plugins.memory.mem0.attribution import _plain
-    names = ["Dana", "Dana!", "D:ana", "Dana\u02d0", "\U0001f642Dana", "Dana\u2122", "Dana-", "DANA", "D\u00e4na", "!!", "\u20ac"]
+    names = ["Dana", "Dana!", "D:ana", "Dana\u02d0", "\U0001f642Dana", "Dana\u2122", "Dana-", "DANA", "D\u00e4na", "!!", "\u20ac",
+             "Dana\u20a8", "Da\u0308na", "Da\u0903\u0308na"]
     for one in names:
         for other in names:
             if _plain(one) == _plain(other):
                 assert sender_names([[("U1", one), ("U2", other)]]) == [[f"{one} (U1)", f"{other} (U2)"]]
     assert sender_names([[("U1", "Dana"), ("U2", "Lee")]]) == [["Dana", "Lee"]]
+
+
+@pytest.mark.parametrize("one, other", [("Zo\u00eb", "Zoe\u0308"), ("Lee", "\uff2c\uff45\uff45"), ("\u30ac", "\uff76\uff9e")])
+def test_one_name_in_two_encodings_is_told_apart(one, other):
+    """An accent as a character of its own; full-width letters; half-width kana."""
+    assert sender_names([[("U1", one), ("U2", other)]]) == [[f"{one} (U1)", f"{other} (U2)"]]
 
 
 # ---- a turn the gateway opens in a group DM
@@ -264,6 +358,76 @@ async def test_a_dms_first_shared_message_marks_a_session_a_wake_opened(store, m
     assert inbound_record.shared_chat(await _wake_source("watcher", store, monkeypatch, tmp_path))
 
 
+def _stored(tmp_path):
+    """The shared flag of the one session, as the next start reads it."""
+    again = SessionStore(tmp_path / "sessions", GatewayConfig(sessions_dir=tmp_path / "sessions"))
+    again._ensure_loaded()
+    [entry] = again._entries.values()
+    again.close_all_db_handles()
+    return entry.origin.shared_session, entry.origin.shared_unproven
+
+
+def test_a_dm_that_became_a_group_dm_is_still_one_after_a_restart(store, tmp_path):
+    store._write_sessions_json = True   # gateway.write_sessions_json: the mirror says it too
+    store.get_or_create_session(dataclasses.replace(SLACK_GROUP_DM, shared_session=False))
+    assert _stored(tmp_path) == (False, False)
+    store.get_or_create_session(SLACK_GROUP_DM, touch_activity=False)   # only a person's message says so
+    assert _stored(tmp_path) == (False, False)
+    store.get_or_create_session(SLACK_GROUP_DM)
+    assert _stored(tmp_path) == (True, False)
+    store.drain_sessions_json_writes()
+    mirror = json.loads((tmp_path / "sessions" / "sessions.json").read_text())
+    assert [e["origin"]["shared_session"] for e in mirror.values() if isinstance(e, dict) and "origin" in e] == [True]
+
+
+UNCOUNTED = SessionSource(platform=Platform.MATRIX, chat_id="!r:example.org", chat_type="dm", user_id="@dana:example.org",
+                          user_name="Dana", shared_session=True, shared_unproven=True)
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_a_failed_member_count_is_not_stored(store, tmp_path, opened):
+    """Matrix calls a DM shared when it cannot count the members: true for that message only."""
+    counted = dataclasses.replace(UNCOUNTED, shared_session=False, shared_unproven=False)
+    if opened:
+        store.get_or_create_session(counted)
+    store.get_or_create_session(UNCOUNTED)
+    assert UNCOUNTED.shared_session   # /yolo still reads it off the message
+    assert _stored(tmp_path) == (False, False)
+    assert inbound_record.share_as_stored(SimpleNamespace(session_store=store), counted).shared_session is False
+
+
+def test_a_failed_member_count_does_not_unshare_a_group_dm(store, tmp_path):
+    store.get_or_create_session(dataclasses.replace(UNCOUNTED, shared_unproven=False))
+    store.get_or_create_session(UNCOUNTED)
+    assert _stored(tmp_path) == (True, False)
+    source = inbound_record.share_as_stored(SimpleNamespace(session_store=store), dataclasses.replace(UNCOUNTED))
+    assert (source.shared_session, source.shared_unproven) == (True, False)
+
+
+def test_a_failed_member_count_survives_the_admission_queue():
+    assert SessionSource.from_dict(UNCOUNTED.to_dict()) == UNCOUNTED
+    assert "shared_unproven" not in SLACK_GROUP_DM.to_dict()
+
+
+# ---- the model is shown who writes in a group DM
+
+def _shown(source):
+    return (label_shared_sender(source, "hi"), build_session_context_prompt(build_session_context(source, GatewayConfig())))
+
+
+def test_the_model_is_shown_who_writes_in_a_group_dm():
+    dana, lee = _shown(SLACK_GROUP_DM), _shown(dataclasses.replace(SLACK_GROUP_DM, user_id="U2", user_name="Lee"))
+    assert (dana[0], lee[0]) == ("[Dana | Slack user <@U1>] hi", "[Lee | Slack user <@U2>] hi")
+    assert dana[1] == lee[1]   # the prompt names nobody: it would change with every sender
+    assert "messages are prefixed with [sender name]" in dana[1] and "group DM: G0MPIM1" in dana[1]
+
+
+@pytest.mark.parametrize("source", [dataclasses.replace(SLACK_GROUP_DM, shared_session=False), UNCOUNTED])
+def test_a_dm_of_one_person_or_an_uncounted_one_shows_no_labels(source):
+    label, prompt = _shown(source)
+    assert label == "hi" and "DM with Dana" in prompt and "**User:**" in prompt and "[sender name]" not in prompt
+
+
 @pytest.mark.asyncio
 async def test_a_failed_lookup_does_not_cost_the_turn(store, monkeypatch, tmp_path):
     monkeypatch.setattr(store, "lookup_by_session_key", lambda key: 1 / 0)
@@ -314,6 +478,17 @@ def test_capture_off_for_groups_keeps_a_group_dm_out(monkeypatch, shared, kept):
     manager.flush_pending(timeout=10)
     manager.on_session_end([])
     assert seen == kept
+
+
+def test_capture_off_drops_only_the_turn_whose_members_could_not_be_counted(monkeypatch):
+    monkeypatch.setattr("agent.memory_manager.group_memory_capture", lambda: False)
+    manager, kept = MemoryManager(), []
+    manager._chat_type = "dm"
+    manager._providers = [SimpleNamespace(name="kept", sync_turn=lambda user, reply, *, session_id: kept.append(user))]
+    for text, shared in (("one", None), ("two", True), ("three", None), ("four", None)):
+        manager.sync_all(text, "reply", session_id="s", turn_shared=shared)
+    manager.flush_pending(timeout=10)
+    assert kept == ["one", "three", "four"]
 
 
 # ---- the bot flag is each sender's own

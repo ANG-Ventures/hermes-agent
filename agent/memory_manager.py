@@ -292,7 +292,7 @@ class MemoryManager:
         # construction path keeps writing.
         self._agent_context = "primary"
         self._chat_type = ""  # of the chat this agent answers in; "" outside a messaging chat
-        self._chat_shared = False  # a turn said several people write there: a group DM has chat_type "dm"
+        self._chat_shared = False  # the last turn said several people write there: a group DM has chat_type "dm"
         self._history: SessionHistory | None = None
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
@@ -441,8 +441,8 @@ class MemoryManager:
     # ``[<sender>]`` prefix in group chats. Judging recall gates or embedding capture on the
     # decorated text instead of the user's words breaks both (observed live 2026-08-08, fork #518).
     @staticmethod
-    def _strip_skill_scaffolding(text: str):
-        return extract_user_instruction_from_skill_message(MemoryManager._strip_harness_metadata(text))
+    def _strip_skill_scaffolding(text: str, *, labelled: bool = True):
+        return extract_user_instruction_from_skill_message(MemoryManager._strip_harness_metadata(text, labelled=labelled))
 
     _HARNESS_LEADING_PATTERNS = (
         re.compile(r"^\[\w{3} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d [^\]\n]{1,8}\]\s*"),
@@ -454,8 +454,9 @@ class MemoryManager:
     _HARNESS_SENDER_PREFIX = re.compile(r"^\[(?!IMPORTANT: )[^\]\n]{1,80}\] ")
 
     @staticmethod
-    def _strip_harness_metadata(text: str) -> str:
-        """Remove gateway per-turn decoration, returning the user's own text.
+    def _strip_harness_metadata(text: str, *, labelled: bool = True) -> str:
+        """Remove gateway per-turn decoration, returning the user's own text. *labelled* False: the gateway put no
+        ``[Name]`` in front of it, so a leading bracket is the user's.
 
         Fail-safe: any error — or a strip that would leave nothing — returns
         the input unchanged (better to gate on decorated text than to lose the
@@ -479,7 +480,7 @@ class MemoryManager:
                         cleaned = cleaned[m.end():]
                         stripped_something = True
             cleaned = cleaned.lstrip()
-            m = MemoryManager._HARNESS_SENDER_PREFIX.match(cleaned)
+            m = MemoryManager._HARNESS_SENDER_PREFIX.match(cleaned) if labelled else None
             if m:
                 cleaned = cleaned[m.end():]
             cleaned = cleaned.strip()
@@ -616,7 +617,8 @@ class MemoryManager:
                  messages: Optional[list[dict[str, Any]]] = None,
                  turn_author: Optional[dict[str, Any]] = None,
                  turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None,
-                 turn_speakers: Optional[list[dict[str, Any]]] = None, turn_shared: Optional[bool] = None) -> None:
+                 turn_speakers: Optional[list[dict[str, Any]]] = None, turn_shared: Optional[bool] = None,
+                 turn_labelled: Optional[bool] = None) -> None:
         """Sync a completed turn to all providers on the background worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
@@ -624,22 +626,25 @@ class MemoryManager:
         ``turn_author``, ``turn_user_at`` (when this turn's user message arrived), ``turn_is_machinery`` (the
         runtime wrote the user side, not ``turn_author``), ``turn_speakers`` (``agent.turn_author.turn_speakers``:
         each message of a user side that several people of a shared chat wrote) and ``turn_shared`` (several people
-        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them.
+        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them. ``turn_labelled``
+        False: the gateway put no ``[Name]`` in front of the user side (``_strip_harness_metadata``).
 
         Everything forwarded is provider egress: turn strings, the author's name and id AND the ``messages`` transcript slice
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
         verbatim in a provider's store (#115104).
         """
-        self._chat_shared = self._chat_shared or bool(turn_shared)
+        self._chat_shared = bool(turn_shared)   # per turn: a room whose members could not be counted is shared for that turn
         if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
         providers = list(self._providers)
-        clean_user_content = self._strip_skill_scaffolding(user_content) if providers else None
+        labelled = turn_labelled is not False
+        clean_user_content = self._strip_skill_scaffolding(user_content, labelled=labelled) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn") or self._group_chat_kept_out():
             return
         redacted_messages = None  # never the raw transcript
         if turn_speakers:
-            turn_speakers = [{**s, "text": self._strip_skill_scaffolding(s["text"]) or ""} for s in turn_speakers]
+            turn_speakers = [{**{k: v for k, v in s.items() if k != "labelled"}, "text": self._strip_skill_scaffolding(
+                s["text"], labelled=labelled and bool(s.get("labelled"))) or ""} for s in turn_speakers]
         labels = (turn_author, turn_speakers)
         if messages is not None and any(self._may_take_messages(p) for p in providers):
             clean_user_content, assistant_content, redacted_messages, turn_author, turn_speakers = _redact_for_provider(
