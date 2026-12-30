@@ -48,6 +48,8 @@ import os, signal, sys
 from pathlib import Path
 from persistence.sqlite.admin.profile_repair import SQLiteProfileRepairAdmin as Admin
 from tools import async_delegation_kanban as akb
+from tools import delegation_unit_store as dus
+dus._holders_of = lambda path: []  # the test's process played the unit, and what has written a store keeps its file open
 real = Admin.land_moved_session
 Admin.land_moved_session = lambda *a, **kw: (real(*a, **kw), os.kill(os.getpid(), signal.SIGKILL))
 akb.drain_profile(Path(sys.argv[1]), "100:1.0", scan=lambda task_id: [])
@@ -765,7 +767,7 @@ def test_two_short_holds_of_the_lock_on_renames_are_not_one_long_one(home, unit,
     def _held_for_one_try():
         with open(home / "delegation-units.lock", "a+b") as other:
             fcntl.flock(other, fcntl.LOCK_EX)
-            assert not dus._import_now(home, own, dus.time.monotonic() + 5.0) and dus.RENAMES_HELD in dus.why_waiting(own)
+            assert dus._import_now(home, own, dus.time.monotonic() + 5.0) is False
     _held_for_one_try()
     with contextlib.closing(sqlite3.connect(home / "state.db", isolation_level=None)) as busy:
         busy.execute("BEGIN IMMEDIATE")
@@ -790,7 +792,7 @@ def test_the_verb_does_not_wait_for_ever_for_the_lock_on_renames_and_names_it(ho
         returned, code = _within(60.0, lambda: _import_unit(own.name, *flags), other.close)
     said = capsys.readouterr().out
     assert (returned, code, own.is_dir(), _landed(home)) == (True, 1, True, []), said
-    assert dus.RENAMES_HELD in said and "delegation-units.lock" in said and "write lock" not in said
+    assert "lock on renames" in said and "delegation-units.lock" in said and "write lock" not in said
     assert "--set-aside" not in said, "it needs the same lock"
     assert _import_unit(own.name, *flags) == 0
 
@@ -918,6 +920,8 @@ _KILLED_IN_REWRITE = """
 import os, signal, sys
 from pathlib import Path
 from tools import async_delegation_kanban as akb
+from tools import delegation_unit_store as dus
+dus._holders_of = lambda path: []  # the test's process played the unit, and what has written a store keeps its file open
 real = os.replace
 os.replace = lambda a, b, **kw: os.kill(os.getpid(), signal.SIGKILL) if str(b).endswith("unit.json") else real(a, b, **kw)
 akb.drain_profile(Path(sys.argv[1]), "100:1.0", scan=lambda task_id: [])

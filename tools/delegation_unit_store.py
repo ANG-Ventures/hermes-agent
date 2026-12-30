@@ -28,8 +28,8 @@ No caller waits longer than its deadline (and ``OVERRUN_SECONDS``) for an import
 own (``import_unit_store``). The three readings that grow with the unit's store and cannot be cut short (the first
 check of its file, the comparison after a restart, the last look) go on there when the caller has left, and the next
 call takes what they found. The wait for the lock on renames ends with the deadline too, so the home store's write
-lock is not held for another importer. What may pass by itself (a held lock, no free file handle) is tried again by
-the later calls for ``LOCKED_STORE_SECONDS`` before the store is left.
+lock is not held for another importer. What may pass by itself (another process that has the file open, a held lock, no
+free file handle) is tried again by the later calls for ``LOCKED_STORE_SECONDS`` before the store is left.
 
 Not moved: ``tool_attempts``, the marks that a tool call had started, and the sessions' rows in ``state_meta``. The first
 name message rows by number, and the import numbers the rows anew: in the home store such a call reads as one without a

@@ -168,10 +168,9 @@ def _segment_tip(db: Any, sid: str, session_id: str) -> str:
 
 
 def _wrote_to(record: dict[str, Any]) -> Optional[list[Any]]:
-    """What the child's record says of the store it last wrote to, for ``transcript_hold``; None when it says nothing. Only
-    a unit's own child has a ``unit_id``: without one, a record from before ``unit_store`` may be a child's child's, whose
-    ``delegation_id`` is not the unit's."""
-    if "unit_store" not in record and not record.get("unit_id"):
+    """What the child's record says of the store it last wrote to, for ``transcript_hold``; None when it was written before
+    ``unit_store`` was: its two ids are those of the child's own delegation, which may have run inside another unit's."""
+    if "unit_store" not in record:
         return None
     return [record.get(key) for key in ("unit_store", "unit_id", "delegation_id")]
 
