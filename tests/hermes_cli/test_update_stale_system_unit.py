@@ -115,9 +115,10 @@ def test_left_running_unit_gets_no_generic_systemctl_restart_advice(monkeypatch,
     advise it for the unit the restart phase left running (its own warning names the root repair)."""
     from hermes_cli import gateway
 
-    def restart_units(restarted, failed, _scoped, _budget, _pending, left_running):
+    def restart_units(restarted, failed, _scoped, _budget, _pending, left_running, failed_scoped):
         failed.extend(["hermes-gateway", "hermes-gateway"])  # a failed user unit, then the system one
         left_running.add("hermes-gateway")
+        failed_scoped.update({"user/hermes-gateway", "system/hermes-gateway"})
 
     monkeypatch.setattr(gateway, "find_gateway_pids", lambda **kw: [MAIN_PID])
     monkeypatch.setattr(fleet, "_scoped_manual_gateway_pids", lambda pids, **kw: list(pids))
@@ -133,6 +134,7 @@ def test_left_running_unit_gets_no_generic_systemctl_restart_advice(monkeypatch,
 
     assert (restart.failed_or_stale_units, restart.unrestarted_units, restart.incomplete) == (
         ["hermes-gateway", "hermes-gateway"], ["hermes-gateway"], True)
+    assert restart.failed_scoped_units == {"user/hermes-gateway", "system/hermes-gateway"}
     capsys.readouterr()
     fleet._warn_incomplete_gateway_fleet_restart(restart.unrestarted_units, restart.left_running_units)
     advice = capsys.readouterr().out

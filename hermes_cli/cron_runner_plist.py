@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from hermes_cli._startup_fast import project_root_str
+from hermes_cli.gateway_service_file import ServiceFileWriteError, write_service_file
 
 PROJECT_ROOT = Path(project_root_str())
 
@@ -171,14 +172,13 @@ def install(*, dry_run: bool = False, launchctl: Callable = _run_launchctl) -> i
     env = _read_env(gateway_plist_path(home))
     (_hermes_home(home, env) / "logs").mkdir(parents=True, exist_ok=True)
     domain = f"gui/{_uid()}"
-    launchctl("bootout", f"{domain}/{LABEL}")  # re-install: unload the old definition first
-    tmp = path.with_suffix(".plist.tmp")
-    # 0600 regardless of umask: the env copied from the gateway plist may hold credentials.
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as fh:
-        os.fchmod(fh.fileno(), 0o600)  # a stale tmp keeps its old mode through O_CREAT
-        fh.write(body)
-    tmp.replace(path)
+    try:
+        # 0600 regardless of umask: the env copied from the gateway plist may hold credentials.
+        write_service_file(path, body, private=True)
+    except OSError as exc:  # before the bootout: a loaded runner keeps running
+        print(f"cron runner install: {ServiceFileWriteError(path, exc)}")
+        return 1
+    launchctl("bootout", f"{domain}/{LABEL}")  # re-install: unload the old definition, then load the new one
     res = launchctl("bootstrap", domain, str(path))
     if res.returncode != 0:
         print(f"cron runner install: wrote {path}; launchctl bootstrap {domain} failed "

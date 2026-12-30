@@ -242,22 +242,72 @@ def test_lint_exit_2_when_runner_plist_missing(scratch):
     assert crp.lint() == 2
 
 
-def test_install_writes_runner_plist_0600_under_permissive_umask(scratch):
+@pytest.mark.parametrize("umask", [0o022, 0o777])
+def test_install_writes_runner_plist_0600_under_any_umask(scratch, umask):
     """The runner plist carries the gateway env (maybe credentials): never world-readable (t_5a9e1629)."""
     import os
     import stat
     home, _vhome, env = scratch
     _write_gateway(home, env)
-    stale = _runner_path(home).with_suffix(".plist.tmp")
-    stale.write_bytes(b"old")
-    stale.chmod(0o644)
-    old = os.umask(0o022)
+    old = os.umask(umask)
     try:
-        assert crp.install(launchctl=FakeLaunchd().launchctl) == 0
+        for _first_then_over_a_wide_one in range(2):
+            assert crp.install(launchctl=FakeLaunchd().launchctl) == 0
+            assert stat.S_IMODE(_runner_path(home).stat().st_mode) == 0o600
+            _runner_path(home).chmod(0o644)
     finally:
         os.umask(old)
-    assert stat.S_IMODE(_runner_path(home).stat().st_mode) == 0o600
-    assert not stale.exists()
+
+
+@pytest.mark.platforms("posix")
+def test_a_failed_write_leaves_the_loaded_runner_and_its_plist(scratch, monkeypatch, capsys):
+    import errno
+    import os
+    home, _vhome, env = scratch
+    _write_gateway(home, env)
+    assert crp.install(launchctl=FakeLaunchd().launchctl) == 0
+    before = _runner_path(home).read_bytes()
+    _write_gateway(home, dict(env, EXTRA="1"))
+
+    def full(fd):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(os, "fsync", full)
+    fake = FakeLaunchd()
+    assert crp.install(launchctl=fake.launchctl) == 1
+    assert fake.calls == [], "the loaded job was touched"
+    assert _runner_path(home).read_bytes() == before
+    assert sorted(p.name for p in _runner_path(home).parent.iterdir()) == [f"{crp.LABEL}.plist", "ai.hermes.gateway.plist"]
+    out = capsys.readouterr().out
+    assert "NOT updated" in out and "Free disk space" in out
+
+
+@pytest.mark.platforms("posix")
+def test_a_linked_runner_plist_is_replaced_and_its_target_left_alone(scratch):
+    """The link can lead to the gateway's own plist, which must not become the runner's."""
+    import stat
+    home, _vhome, env = scratch
+    _write_gateway(home, env)
+    target = _runner_path(home).with_name("ai.hermes.gateway.plist")
+    before = target.read_bytes()
+    _runner_path(home).symlink_to(target)
+    assert crp.install(launchctl=FakeLaunchd().launchctl) == 0
+    assert target.read_bytes() == before
+    assert not _runner_path(home).is_symlink() and stat.S_IMODE(_runner_path(home).stat().st_mode) == 0o600
+
+
+@pytest.mark.platforms("posix")
+def test_a_reinstall_writes_then_unloads_then_loads(scratch):
+    home, _vhome, env = scratch
+    _write_gateway(home, env)
+    assert crp.install(launchctl=FakeLaunchd().launchctl) == 0
+    _write_gateway(home, dict(env, EXTRA="1"))
+    seen = []
+
+    def launchctl(*args):
+        seen.append((args[0], plistlib.loads(_runner_path(home).read_bytes())["EnvironmentVariables"].get("EXTRA")))
+        return subprocess.CompletedProcess(args, 0, "", "")
+    assert crp.install(launchctl=launchctl) == 0
+    assert seen == [("bootout", "1"), ("bootstrap", "1")]
 
 
 @pytest.mark.skipif(sys.platform == "win32" or not shutil.which("pgrep"), reason="needs pgrep")
