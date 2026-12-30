@@ -36,6 +36,9 @@ from gateway.platforms.api_server import (
     security_headers_middleware,
 )
 
+# Stored answers are read back here, which needs the home's state.db.
+pytestmark = pytest.mark.usefixtures("home_state_db")
+
 
 # ---------------------------------------------------------------------------
 # check_api_server_requirements
