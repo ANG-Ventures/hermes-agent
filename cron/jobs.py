@@ -2832,7 +2832,7 @@ def _runtime_txn(*, lands: bool = True, busy_timeout_s: Optional[float] = None):
     fresh = not all(Path(str(base) + s).exists() for s in ("", "-wal", "-shm"))
     cron_dir = _current_cron_store().cron_dir
     try:
-        with _rs.transaction(cron_dir, busy_timeout_s=busy_timeout_s) as conn:
+        with _rs.transaction(cron_dir, **({} if busy_timeout_s is None else {"busy_timeout_s": busy_timeout_s})) as conn:
             yield conn
     except sqlite3.Error as exc:
         unwritable = _unwritable_store_error(exc)
