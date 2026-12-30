@@ -139,7 +139,9 @@ def _lines(body: str) -> list[tuple[str, str, str, str]]:
     for i, line in enumerate(prose):
         if i in excluded or line.expandtabs(4).startswith("    "):
             continue
-        if parsed := _parse(line.strip()):
+        parsed = _parse(line.strip())
+        # "changes requested (...): OPERATOR OVERRIDE: one more round" orders work. It is not a ruling that stops it.
+        if parsed and not (parsed[0] == "ruling" and line != lines[i]):
             found.append((*parsed, line.strip()))
     return found
 
