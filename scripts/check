@@ -169,7 +169,8 @@ _PY = (".py", "scripts/")
 # the script (the fixture repos of tests/scripts/test_code_health_cli.py, an older commit) has
 # nothing for it to judge; lint-parity fails when lint.yml names a script that is gone.
 #   kanban-board-access, slots-vocabulary: graded against the base's copy of their exceptions file;
-#   boundary: no lint.yml step, the test suite runs it (tests/scripts/test_boundary_lint.py).
+#   boundary, census: no lint.yml step, the test suite runs them (tests/scripts/test_boundary_lint.py; the tests census
+#   names, which need the test environment the lint job has not).
 _CI_ELSEWHERE = {
     "kanban-board-access": _CiStep(("scripts/check_kanban_board_access.py",), base_flag="--base-ref"),
     "boundary": _CiStep(("scripts/boundary_lint.py", "--check")),
@@ -189,6 +190,7 @@ _CI_ELSEWHERE = {
     "service-writers": _CiStep(("scripts/check_service_definition_writers.py",), scope=_PY),
     "pause-hold": _CiStep(("scripts/check_pause_hold_route_entries.py",), selftest=True, scope=_PY),
     "agent-pause": _CiStep(("scripts/check_studio_agent_pause_sites.py",), selftest=True, scope=_PY),
+    "census": _CiStep(("scripts/check_census_tests.py",), scope=(*_PY, "tests/hermes_cli/", "tests/gateway/")),
     "loop-hold": _CiStep(("scripts/check_loop_hold_sites.py",), selftest=True, scope=_PY),
 }
 # Reports, not gates, in the fork's lint.yml (`continue-on-error`): --blocking leaves them out.
@@ -485,7 +487,7 @@ def _print_results(results: dict[str, tuple[int, str]]) -> None:
             if code != 0 and "::error" not in output:
                 first_line = next((line.strip() for line in output.splitlines() if line.strip()), f"{name} failed")
                 print(f"::error title=scripts/check ({name})::{first_line}")
-        elif code != 0 or name in ("health", "ty"):  # ty: always show its local scope note
+        elif code != 0 or name in ("health", "ty", "census"):  # ty: its local scope note; census: its seconds
             print(f"\n=== {name} ({label}) ===\n{output.rstrip()}")
 
 
