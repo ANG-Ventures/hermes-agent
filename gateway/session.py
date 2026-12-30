@@ -1029,11 +1029,11 @@ def build_session_key(
         parts.append(str(source.scope_id))
     if chat_id:
         parts.append(chat_id)
-    # DMs put the participant before the thread; groups/threads put it after.
     user_part = [str(participant_id)] if isolate_user and participant_id else []
     thread_part = [thread_id] if thread_id else []
     parts += user_part + thread_part if is_dm else thread_part + user_part
-    return ":".join(str(part) for part in parts)
+    from hermes_cli.conversations import conversation_key
+    return conversation_key(source, ":".join(map(str, parts)), profile, shared=not isolate_user)
 
 
 # Slack types its ids by first letter: workspace ``T`` (``E`` for an Enterprise org), channel/DM
@@ -1736,6 +1736,16 @@ class SessionStore(
         with self._lock:
             entry = self._entries.get(session_key)
             return default if entry is None else entry.metadata.get(key, default)
+
+    def note_shared(self, source: SessionSource) -> bool:
+        """Note on *source*'s route whether several people write in its DM (``refresh_shared``); saves only a change. A
+        failed save is logged: the next counted message or turn saves the route again."""
+        try:
+            return self._update_entry_metadata(
+                self._generate_session_key(source), lambda e: refresh_shared(e, source, counted_alone(source)))
+        except Exception:  # noqa: BLE001 -- the message matters more
+            logger.warning("could not save whether a DM is shared", exc_info=True)
+            return False
 
     def set_session_metadata(self, session_key: str, key: str, value: Any) -> bool:
         """Persist a small JSON-serializable metadata value. Deliberately does NOT advance

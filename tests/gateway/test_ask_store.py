@@ -62,11 +62,21 @@ async def test_off_saves_nothing_new_and_keeps_the_stock_schema():
 
 @pytest.mark.asyncio
 async def test_typed_form_puts_each_questions_choices_under_it():
-    """Telegram and every other chat without lasting buttons."""
+    """Telegram, Matrix and every other chat without lasting buttons: "1a, 2b" in one reply names question and option."""
     adapter, call = _chat()
-    await _ask(adapter, call, QUESTION, {**QUESTION, "question": "Q2?", "choices": ["A", "B"]})
-    assert adapter.send.await_args.kwargs["content"].split("\n")[:7] == [
-        "❓ 1. Pay $400?", "  1. Yes", "  2. No", "", "❓ 2. Q2?", "  1. A", "  2. B"]
+    result = await _ask(adapter, call, {**QUESTION, "question": "1. Pay $400?"},
+                        {**QUESTION, "question": "2. Which?", "choices": ["A", "B"]})
+    lines = adapter.send.await_args.kwargs["content"].split("\n")
+    assert lines[:7] == ["❓ 1. Pay $400?", "  a. Yes", "  b. No", "", "❓ 2. Which?", "  a. A", "  b. B"]
+    assert '"1a, 2b"' in lines[-1] and '"2b" is question 2, second option' in result["notice"]
+
+
+@pytest.mark.asyncio
+async def test_a_single_typed_question_keeps_numbered_choices():
+    adapter, call = _chat()
+    result = await _ask(adapter, call, QUESTION)
+    assert adapter.send.await_args.kwargs["content"].split("\n")[:3] == ["❓ Pay $400?", "  1. Yes", "  2. No"]
+    assert "lettered" not in result["notice"]
 
 
 @pytest.mark.asyncio

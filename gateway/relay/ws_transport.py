@@ -16,6 +16,7 @@ import contextlib
 import json
 import logging
 import os
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional
@@ -266,6 +267,8 @@ def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
         prospective_thread_id=src.get("prospective_thread_id"),
         # A group DM is typed ``dm``: only this flag says that several people write in it.
         shared_session=src.get("chat_type") == "dm" and src.get("shared_session") is True,
+        # A frame that says it either way is news about the chat; one without the field says nothing.
+        members_counted_at=time.monotonic() if isinstance(src.get("shared_session"), bool) else None,
         # Stamped here, never read off the wire: this event arrived over the
         # authenticated relay WS. Authz keys upstream trust off THIS flag, not
         # ``platform`` (which is the UNDERLYING platform, not ``relay``).

@@ -2301,6 +2301,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "changes": "off",
         "close": "off",
         "conversations": "off",
+        "conversation_address": "off",
         "cron_occurrences": "off",
         "decisions": "off",
         "delegation_units": "off",
@@ -2666,13 +2667,11 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # python -m hermes_cli.kanban_receipt --days 7
         "receipt_gate": True,
         # "all" (default): every request_review routes to review_assignee.
-        # "milestone_only": only cards whose title/body carry "[milestone]"
-        # or "qa:required" get a reviewer session (being a task_links parent
-        # does NOT count — fan-in QA makes every slice a parent); every
-        # other card that asks for review is completed in place with a
-        # review_skipped event (CI is the gate for slice work) — even when
-        # the worker names a reviewer profile; only reviewer=human or
-        # --force bypasses it.
+        # "milestone_only": the name is kept, the "[milestone]" and
+        # "qa:required" markers are retired and select nothing. A card that
+        # asks for review is completed in place with a review_skipped event
+        # (CI is the gate), even when the worker names a reviewer profile;
+        # only reviewer=human or --force bypasses it.
         # "none": no card gets a reviewer session (same bypasses).
         # A present-but-unknown/empty value fails to "none" (never "all")
         # and logs review_policy_invalid.
@@ -3272,6 +3271,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 
     "updates": {
+        # True on a host whose administrator installs updates: /update answers that in every chat and
+        # starts nothing. Read from the ROOT config for all profiles; `hermes update` still runs.
+        "managed": False,
         # Passive version/banner checks only; explicit `hermes update --check` remains enabled.
         "check": True,
         # Pre-update backup. quick = snapshot small critical state (pairing JSONs, cron jobs,

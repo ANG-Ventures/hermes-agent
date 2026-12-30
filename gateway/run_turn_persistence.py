@@ -12,7 +12,9 @@ import queue
 import threading
 import time
 from agent.i18n import t
+from agent.memory_manager import group_capture_off
 from agent.turn_failure_copy import failed_turn_notice
+from session_rules.shared_turns import mark_shared
 from session_rules.turns import FAILED_TURN_DISPLAY_KIND, OPEN_TURN_TAIL_ROLES, PARTIAL_FAILED_TURN_NOTICE
 from agent.session_activity import format_iteration_progress
 from contextlib import nullcontext, suppress
@@ -675,6 +677,9 @@ class GatewayTurnPersistenceMixin:
         if prepared.persist_user_display_kind:
             _user_entry["display_kind"] = prepared.persist_user_display_kind
         from gateway.response_filters import persisted_user_metadata_for_event
+        from gateway.session_results import event_origin
+        if origin := event_origin(event):
+            _user_entry["origin"] = origin
         _event_meta = persisted_user_metadata_for_event(event)
         if prepared.persistence_owner or _event_meta:
             _user_entry["display_metadata"] = {
@@ -682,6 +687,8 @@ class GatewayTurnPersistenceMixin:
                 **inbound_record.display_metadata(event), **_event_meta}
         if getattr(event, "message_id", None):
             _user_entry["message_id"] = str(event.message_id)
+        if isinstance(event, MessageEvent) and inbound_record.shared_chat(event.source) and group_capture_off(None):
+            mark_shared(_user_entry)   # as the agent does for the turns it stores (open_turn)
         return _user_entry
 
     async def _hmwa_persist_turn_transcript(

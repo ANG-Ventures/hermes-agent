@@ -39,6 +39,7 @@ from gateway.platforms.api_server_room_grants import _json_error, _room_grant_er
 from gateway.turn_executor import _UnboundedThreadExecutor
 from gateway.platforms.api_server_run_busy import apply_if_busy, cancel_queued_run, parse_if_busy
 from gateway.platforms.api_server_run_idempotency import TERMINAL_STATUSES
+from hermes_cli.update_contract import admin_managed_update_reply
 from hermes_constants import get_hermes_home
 from persistence import AuthorityRefusal
 
@@ -745,6 +746,7 @@ class _RunLaunch:
     turn_author: Optional[dict[str, Any]] = None  # memory-attribution label only; grants nothing
     admission: Any = None
     walked_from: Optional[str] = None  # the swept stored session the chain moved past (``bind_api_steps``)
+    managed_reply: Optional[str] = None  # ``/update`` on an administrator-managed host: the whole answer, no turn
 
     @property
     def approval_session_key(self) -> str:
@@ -1039,15 +1041,17 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
                 route=route, room_dispatch=room_dispatch, room_execution_policy=room_execution_policy,
                 **{k: agent_overrides.get(k) for k in ("requested_model", "requested_provider", "model_options")}),
             request_profile=_api_server._api_request_profile.get(),
-            turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None)
+            turn_author=turn_author, walked_from=walked_from if session_id == stored_session_id else None,
+            managed_reply=await asyncio.to_thread(admin_managed_update_reply, user_message))
+        no_turn = launch.managed_reply is not None
         # A canonical Bot Chat that a Desktop holds live is that Desktop's to run: executing here would
         # be a second writer beside its lease (#114959). The owner's mailbox takes the turn and its
         # receipt drives this run's status, so `peer run` keeps its run_id and `peer status` still works.
         # Under session authority the same call admits the turn to the Bot Chat's own FIFO, which is
         # why it is decided BEFORE ``admit_api_turn`` would bind the chat as an API conversation.
-        admitted = await self._admit_to_live_bot_chat(session_id, user_message, turn_author) if selected_session_id else None
+        admitted = await self._admit_to_live_bot_chat(session_id, user_message, turn_author) if selected_session_id and not no_turn else None
         _retarget_to_delivered_chat(self, launch, admitted)
-        if admitted is None and getattr(self.gateway_runner, 'session_authority', None) is not None:
+        if admitted is None and not no_turn and getattr(self.gateway_runner, 'session_authority', None) is not None:
             refused = await _admit_run_to_authority(
                 self, launch, run_id, session_history_delivery, _declared_selected,
                 idempotency_scope, idempotency_key, _openai_error)
@@ -1066,7 +1070,7 @@ async def _handle_runs(self, request: web.Request, *, _api_server) -> web.Respon
             task.add_done_callback(self._background_tasks.discard)
         # After the launch: the admitted run executes (and its drain is scheduled) whatever the busy
         # policy step does. The decision is recorded so an exact keyed retry reports it again.
-        delivery = await apply_if_busy(launch, if_busy)
+        delivery = await apply_if_busy(launch, None if no_turn else if_busy)
     return _accepted_response(run_id, "started", gateway_session_key, replayed=False, delivery=delivery)
 
 
@@ -1310,6 +1314,9 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
         self._set_run_status(run_id, "running")
         if run_id in self._stopping_run_ids:
             _finish("cancelled")
+            return
+        if run.managed_reply is not None:
+            _finish("completed", output=run.managed_reply, usage=_run_usage(None), runtime={})
             return
         if run.admission is not None:
             from gateway.session_api_turn import observe_api_controls, observe_api_turn

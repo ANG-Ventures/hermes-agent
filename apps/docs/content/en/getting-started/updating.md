@@ -521,6 +521,8 @@ fleet caused only by the deferral does not make the update `partial`.
 
 If an earlier update pulled code but did not finish restarting the fleet, the next `hermes update` retries even when the checkout is already current. An empty process scan does not prove recovery: failed systemd units and installed launchd jobs may have no live PID. If discovery or restart fails, or a requested service cannot be verified active, the marker stays pending: the update still exits 0 (the new code is in place), prints a `⚠` line and a `gateway_restart` follow-up in its receipt, every CLI start warns about the owed restart, and the next `hermes update` retries it. Recover the affected services with the printed commands, or rerun `hermes update`.
 
+A service definition (systemd unit or launchd plist) that is locked, read-only or on a full disk is left as it is, and its gateway starts on the old definition. The update records a `launch_files` follow-up and ends with one line that names the file, the reason and the fix. It exits 0 while that gateway runs on the old definition, and 1 when the gateway is not confirmed running. `/update` in a chat reports that the update finished once the new code is in place, before the gateways restart; the warning and the receipt still name the file.
+
 A failed historical receipt alone does not prove that gateways are still stale. Startup and gateway-status warnings, as well as update catch-up, check for a live successor on the current checkout for every gateway agent recorded in that receipt. A manual gateway restart can settle receipt-only advice without rewriting the historical outcome. Manual backend obligations must first transfer to their separate reminders.
 
 A pending restart marker records its own pre-update runtime inventory and target commit. Recovery checks that inventory, never an older receipt's inventory. Settlement requires a nonempty verified current fleet, a successor at the target commit for every recorded gateway agent, and successful handling of any identified manual backend obligations. A manual backend that is still alive or whose liveness is unknown needs a saved reminder; a confirmed exited process needs no reminder. Missing gateways, unsupported runtimes, or failed reminder writes keep the marker pending.
@@ -635,7 +637,7 @@ You can also update directly from Telegram, Discord, Slack, WhatsApp, or Teams b
 /update
 ```
 
-This pulls the latest code, updates dependencies, and restarts running gateways. The bot will briefly go offline during the restart (typically 5–15 seconds) and then resume.
+This pulls the latest code, updates dependencies, and restarts running gateways. The bot will briefly go offline during the restart (typically 5–15 seconds) and then resume. Where an administrator installs updates, set `updates.managed: true` in the root `config.yaml`: `/update` then says so and starts nothing.
 
 ### Manual source maintenance and rollback
 

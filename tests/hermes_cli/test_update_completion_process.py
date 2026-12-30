@@ -106,6 +106,9 @@ def transition(tmp_path):
     (package / "update_launch_files.py").write_text(
         "from hermes_cli.probe import event\n"
         "def refresh_launch_files(): event('launch_files')\n"
+        "def report_not_updated():\n"
+        "    event('report_not_updated')\n"
+        "    return False\n"
     )
     (package / "source_stamp.py").write_text(
         "from hermes_cli.probe import event\n"
@@ -268,6 +271,7 @@ def test_old_process_new_git_tree_completes_in_fresh_python(transition, tmp_path
     assert by_name["maintenance"]["pre_update_version"] == "日本 café"
     assert by_name["restart"]["profiles"] == ["work"]
     assert [e["name"] for e in events].index("exit_marker") < [e["name"] for e in events].index("restart")
+    assert names[-1] == "report_not_updated"  # the update's last lines, after the fleet check
 
 
 def _run_cmd_update(monkeypatch, request, capsys):

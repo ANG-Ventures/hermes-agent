@@ -1946,6 +1946,9 @@ class GatewaySlashCommandsMixin(
         from gateway.approval_actor import opener_authority
         from gateway.run import _hermes_home, _resolve_hermes_bin
         from hermes_cli.config import is_managed, format_managed_message
+        from hermes_cli.update_contract import admin_managed_update_notice
+        if notice := await asyncio.to_thread(admin_managed_update_notice):
+            return notice
         # Block non-messaging platforms (API server, webhooks, ACP); plugin platforms with
         # allow_update_command=True are also allowed.
         src = event.source

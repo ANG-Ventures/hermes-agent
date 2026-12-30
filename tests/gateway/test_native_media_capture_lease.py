@@ -4,6 +4,7 @@ or is refused (andrexibiza-7, JoaoMarcos44-R2), and a refused admission leaves n
 import asyncio
 from pathlib import Path
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -116,6 +117,6 @@ async def test_refused_native_admission_leaves_no_fresh_capture(tmp_path, monkey
         raise AuthorityRefusal('admission_conflict')
     monkeypatch.setattr(authority_persistence(authority).admissions, 'admit', refused)
     with pytest.raises(AuthorityRefusal, match='admission_conflict'):
-        await authority.admit_native(object())
+        await authority.admit_native(SimpleNamespace(source=authority.sessions['s'].source))
     assert not [p for p in _media_root().rglob('*') if p.is_file()], 'a refused capture stayed retained'
     assert Path(_media_root()).is_dir()

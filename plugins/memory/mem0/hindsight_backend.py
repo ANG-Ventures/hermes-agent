@@ -333,7 +333,7 @@ class HindsightClient(_DirectRestMem0Client):
         """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
         sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
         ``rerank_off`` / ``keyword_off`` leave that leg out of this one search; the store's other legs still
-        answer it (its ``skip_legs``; ``use_rerank`` / ``use_keywords`` would give up all of the fleet's own legs).
+        answer it (its ``skip_legs``).
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
         ``reference_date``: the user's own time with its UTC offset; Hindsight reads "yesterday" and "last week" from
@@ -624,11 +624,17 @@ class HindsightClient(_DirectRestMem0Client):
     def _retire_route(self, doc: str, facts: List[dict], answer: str, **body) -> Optional[List[str]]:
         """``POST /ext/fleet/retire`` (hindsight/ext/fleet_ops.py): the ids it moved. None when it moved nothing and the facts are
         to be changed one by one: the store has no such route now, or one that takes no ``note`` (either can change at any
-        time, so every call asks), or the document or one of the facts is gone. An error has ``facts``, as ``_split`` gives them."""
+        time, so every call asks), or the document or one of the facts is gone. An error has ``facts``, as ``_split`` gives them.
+        A 200 without a list of ids, for a forget of ids that were asked, is no clear answer."""
         try:
             done = self._request("POST", "/ext/fleet/retire", body={"bank_id": self.bank, "document_id": doc, **body},
                                  missing_ok=True, timeout=_RETIRE_TIMEOUT_S)
-            return None if done is None else list(done[answer])
+            if done is None:
+                return None
+            moved = done[answer]
+            if not isinstance(moved, list) or not all(isinstance(i, str) for i in moved) or facts and not {f["id"] for f in facts}.issuperset(moved):
+                raise ValueError(f"a 200 whose {answer!r} is not a list of the ids")
+            return moved
         except Exception as e:
             if getattr(e, "no_route", False):
                 return None

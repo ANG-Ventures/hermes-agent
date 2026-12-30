@@ -606,6 +606,7 @@ gateway:
       assistant: "my reply"
       tool: "a tool result"
   update:
+    admin_managed: "このコンピューターの更新は管理者がインストールします"
     platform_not_messaging: "✗ /update はメッセージングプラットフォームでのみ利用可能です。ターミナルで `hermes update` を実行してください。"
     not_git_repo: "✗ Git リポジトリではありません — 更新できません。"
     hermes_cmd_not_found: "✗ `hermes` コマンドが見つかりません。Hermes は実行中ですが、更新コマンドは PATH 上にも現在の Python インタープリタ経由でも実行可能ファイルを見つけられませんでした。ターミナルで `hermes update` を手動で実行してみてください。"
@@ -777,6 +778,7 @@ gateway:
     page_info: " ({total} 件中 {start}–{end})"
   clarify:
     hint_single: "番号、選択肢のテキスト、または自由回答で返信してください。"
+    hint_several: '質問番号と選択肢の文字で返信してください。まとめて回答もできます（例: "1a, 2b"）。自由回答でもかまいません。'
     hint_multi: "複数選択できます — カンマまたはスペース区切りの番号 (例: \"1, 3\")、選択肢のテキスト、または自由回答で返信してください。"
     option_line: "  {index}. {choice}"
     question: "❓ {question}"

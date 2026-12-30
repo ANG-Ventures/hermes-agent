@@ -274,7 +274,7 @@ def read(path):
     return obj
 
 
-def _store(path, obj):
+def _store(path, obj, written_ns=None):
     _require(_secure_io(), 'secure checkpoint I/O unsupported')
     data = _json(obj)
     _require(_size_ok(obj, len(data)), "checkpoint exceeds its size bound")
@@ -283,6 +283,8 @@ def _store(path, obj):
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
+            if written_ns is not None:
+                os.utime(f.fileno(), ns=(written_ns, written_ns))
             os.fsync(f.fileno())
         os.replace(tmp, path)
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -305,6 +307,23 @@ def _changed(path, obj, state, **fields):
         new.pop("previous", None)
     _store(path, new)
     return new
+
+
+def _refiled(path, obj, file):
+    """The same witness for the same board file under its new number: nothing is confirmed anew, so the file keeps the
+    time it was written at (:func:`published_at`)."""
+    new = {**obj, "file": file, "serial": uuid.uuid4().hex}
+    _store(path, new, os.stat(path).st_mtime_ns)
+    return new
+
+
+def published_at(board, witness):
+    """When the clean ``witness`` that :func:`publish` returned was written, by this sync or an earlier one; None: it has
+    ended since."""
+    from hermes_cli import kanban_db as kb
+    path = _path(operational_path(kb.kanban_db_path(board)))
+    with _now(path) as last:
+        return int(os.stat(path).st_mtime) if last is not None and last["serial"] == witness["serial"] else None
 
 
 def _mark_pending(path, obj):
@@ -426,7 +445,7 @@ def _check_owner(path, obj, incarnation, expected_scope, file):
     """
     _require(obj is not None and obj["incarnation"] == incarnation and obj["scope"] == expected_scope
              and _same_file(obj, file), "checkpoint owner or board file does not match (missing, moved, or restored)")
-    return obj if obj["file"] == file else _changed(path, obj, obj["state"], file=file)
+    return obj if obj["file"] == file else _refiled(path, obj, file)
 
 
 def rebind_moved(board, inode):
@@ -443,7 +462,7 @@ def rebind_moved(board, inode):
             _log.warning("linear checkpoint of the moved board %s was not readable: %s", db, exc)
             return
         if obj["file"][1] == inode:
-            _changed(path, obj, obj["state"], file=_file(db))
+            _refiled(path, obj, _file(db))
 
 
 def bind_writer(conn, db):
@@ -588,9 +607,7 @@ def retained_before(conn):
 
 
 def _drop_guard(conn):
-    for name in TRIGGERS:
-        conn.execute(f"DROP TRIGGER {name}")
-    for name in PART_TRIGGERS:
+    for name in (*TRIGGERS, *PART_TRIGGERS):   # one may be gone already: that must not keep the others in place
         conn.execute(f"DROP TRIGGER IF EXISTS {name}")
     conn.execute(f"DROP TABLE {TABLE}")
 
@@ -672,13 +689,21 @@ def retire(conn, enrollment):
         # Retire before SQLite commits. If that commit fails, recovery
         # continues to refuse and the operator can retry unenrol.
         _changed(path, obj, "retired")
-        # Archive the exact proofs with the outbound tables so a same-scope
-        # re-enrollment can revalidate proven typed removals; cold recovery
-        # never reads these archives.
-        _drop_guard(conn)
-        conn.execute(f"ALTER TABLE {PROOF} RENAME TO {PROOF}_{enrollment.enrollment_id}")
-        if _has_table(conn, REMOVALS):
-            conn.execute(f"ALTER TABLE {REMOVALS} RENAME TO {REMOVALS}_{enrollment.enrollment_id}")
+        archive_local(conn, enrollment.enrollment_id)
+
+
+def archive_local(conn, incarnation):
+    """The board's own side of :func:`retire`: from here on no write asks the witness. ``linear-off`` takes this step also
+    when the witness is lost or not the board's: until then every write to such a board is refused."""
+    if not _present(conn):
+        return
+    # Archive the exact proofs with the outbound tables so a same-scope
+    # re-enrollment can revalidate proven typed removals; cold recovery
+    # never reads these archives.
+    _drop_guard(conn)
+    conn.execute(f"ALTER TABLE {PROOF} RENAME TO {PROOF}_{incarnation}")
+    if _has_table(conn, REMOVALS):
+        conn.execute(f"ALTER TABLE {REMOVALS} RENAME TO {REMOVALS}_{incarnation}")
 
 
 def invalidate(conn):

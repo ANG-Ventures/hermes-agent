@@ -469,6 +469,10 @@ gateway:
   compares the sender with an id of its own.
 - The key protects against a line written by anybody who cannot read it. A process that runs as the gateway's own account
   can read it.
+- On Discord the gateway first asks the API for the message (one GET per message of his, so the bot needs Read Message
+  History) and signs only if the live message has his author id and the same words and no bot or webhook wrote it. The line
+  then has `read_back`. If the API does not confirm it within 15 seconds, no line is written and the gateway log says why.
+  On Telegram and Matrix the author is the one the platform's event names.
 - Encrypted Matrix messages get no line, and neither does a message the gateway fetched after it had been offline on Discord.
 
 ### Open asks in the owner's inbox
@@ -1006,6 +1010,8 @@ hermes ALL=(root) NOPASSWD: /usr/bin/systemctl --no-ask-password reset-failed he
 Avoid keeping both the user and system gateway units installed at once unless you really mean to. Hermes will warn if it detects both because start/stop/status behavior gets ambiguous.
 
 An installed unit (or launchd plist) belongs to the `HERMES_HOME` it pins. A gateway started from a different home, such as a test or scratch home that happens to resolve to the same service name, never rewrites it: `gateway run`, `start`, `restart` and `install --force` refuse with a message naming both homes and leave the file alone. To deliberately point an existing service at the current home, run `hermes gateway install --force-unit-path`. A service that starts another Hermes install is left alone too, even when both installs share one `HERMES_HOME`; the message names both launchers, and `hermes gateway install --force` moves the service to the install you run it from.
+
+Hermes updates the file by writing a new one and renaming it into place. The owner and mode are kept; an access control list (ACL) you set on the file is not, so set it again after an update. `hermes gateway uninstall` refuses, and leaves the gateway running, when the file is locked, or its folder is locked or read-only.
 
 Moving an install to another folder counts as another install: run `hermes gateway install --force` once from the new folder.
 

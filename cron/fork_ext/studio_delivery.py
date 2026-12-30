@@ -54,11 +54,11 @@ def deliver_here(request: dict, host: str) -> tuple[Optional[str], int]:
     """Deliver what a run on ``host`` printed, as this scheduler would its own. ``{id, success, failure, text}``;
     returns the delivery error and how many messages went out."""
     with on_behalf.sending_for(host) as behalf:
-        error = _deliver(request)
+        error = _deliver(request, behalf)
     return error, behalf.posted
 
 
-def _deliver(request: dict) -> Optional[str]:
+def _deliver(request: dict, behalf: on_behalf.OnBehalf) -> Optional[str]:
     from cron.jobs import get_job
     from cron.scheduler_delivery import _deliver_result, _resolve_delivery_targets
     from gateway.platforms.base import BasePlatformAdapter
@@ -74,6 +74,7 @@ def _deliver(request: dict) -> Optional[str]:
              if str(t["platform"]).lower() in PLATFORMS]
     if not chats:
         return "; ".join(["this job has no Discord or Telegram chat here", *skipped])
+    behalf.chats = len(chats)
     job = {**job, "deliver": ",".join(chats), "failure_deliver": None, "attach_to_session": False}
     return _deliver_result(job, text, success=bool(request["success"]), for_failure=failure)
 

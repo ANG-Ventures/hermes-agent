@@ -95,8 +95,7 @@ def apply_auxiliary_usage(store: Any, session_id: str, payload: Mapping[str, Any
     route = BillingRoute(model=payload.get("model") or "unknown", billing_provider=payload.get("billing_provider") or None,
                          billing_base_url=payload.get("billing_base_url") or None)
     delta = UsageDelta(tokens=_tokens(payload), api_call_count=payload.get("api_call_count", 1), estimated_cost_usd=payload.get("estimated_cost_usd"), route=route,
-                       actual_cost_usd=payload.get("actual_cost_usd"), cost_status=payload.get("cost_status"), cost_source=payload.get("cost_source"),
-                       billing_name=payload.get("billing_name"))
+                       actual_cost_usd=payload.get("actual_cost_usd"), cost_status=payload.get("cost_status"), cost_source=payload.get("cost_source"))
     usage._attribute(usage._tables(store.scope), session_id, payload["task"], delta, gated=False)
 
 

@@ -245,9 +245,13 @@ Keep the quotes: YAML reads a bare `on` as `true`, which counts as `off`. A chan
 
 To take `records.landing` back, set it to `"off"` and then run `hermes kanban records landing-undo --apply`. A child card whose after-merge dependency was already satisfied waits again until you do. The command copies each board to `kanban.db.before-landing-undo-<time>-<random>` next to it, gives satisfied dependencies the form they have with the switch off, and clears the stored close reasons. It covers every board; `--board` limits it to one, and without `--apply` it only counts.
 
+Before you set `records.attrs` to `"on"`, set it to `"shadow"`, run `python -m hermes_cli.kanban_attr_backfill --apply` once per board (`--db <file>` for another than the default), and then run `hermes kanban records scope-check`. With `"on"`, a worker's handback is limited only by the rows, so an open card that declares a file scope but has no row would be unrestricted. The check reads every board, names those cards and exits with 1 until there are none. A card that only mentions paths in its text never gets a row: `--list-prose` names these cards too.
+
 `records.workspaces` starts empty. After you set it to `shadow`, run `python -m hermes_cli.kanban_workspaces backfill --apply` once to write the rows of the open cards, and again after any time in `off`. `python -m hermes_cli.kanban_workspaces compare` lists the cards for which the rows and the old source disagree.
 
 For `records.conversations`, `shadow` and `on` do the same: a row that fails is logged, the message is still answered, and the next save of that route writes the row again.
+
+`records.conversation_address` defaults to `"off"`. Enable `records.conversations` and set the address switch to `"shadow"` together before backfill. Shadow logs differences but keeps the old routing key. Check the logs for competing stores and verify each live chat's key and session before switching to `"on"`. Then the gateway uses the saved key even if a room changes type. An unreadable conversation store stops the lookup. Return to `"off"` to use the old routing keys.
 
 `records.card_homes` needs `records.conversations`: without it the chat of a card stays empty. A card whose chat cannot be read is still saved, in `on` too. After you set it to `shadow`, run `python -m hermes_cli.kanban_db_notify backfill-homes` to see what it would write for the open cards of a board (`--board <slug>` for another than the default), then the same with `--apply`. Run it again after any time in `off`.
 
@@ -372,11 +376,14 @@ an override that permits prompting can still interrupt a background check.
 
 ```yaml
 updates:
+  managed: false                 # true: an administrator installs updates; /update starts nothing
   pre_update_backup: quick       # quick (state snapshot, default) | full (snapshot + HERMES_HOME zip) | off
   backup_keep: 5                 # Keep this many full pre-update backup zips
   non_interactive_local_changes: stash  # stash | discard
   auto_switch_parked_branch: true       # auto-switch a clean, fully merged parked branch back to main
 ```
+
+Set `managed: true` in the root `config.yaml` when an administrator installs updates on the machine. `/update` in any messaging chat or terminal chat, and a message that is exactly `/update` sent to the API server, then answers that the administrator installs updates and starts nothing. It covers every profile and needs no restart. `hermes update` itself still runs, so the administrator can use it.
 
 `pre_update_backup` is the single pre-update safety knob: `quick` (default) snapshots critical state files (pairing data, cron jobs, config, auth; files over 1 GiB are skipped) into `state-snapshots/`; `full` additionally zips all of `HERMES_HOME` into `backups/` and can add minutes on large homes; `off` disables both. Legacy booleans are honored (`true` → `full`, `false` → `off`).
 
