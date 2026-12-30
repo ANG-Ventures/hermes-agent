@@ -50,7 +50,7 @@ from gateway.run_turn_setup_guard import (
     DurableCleanupKey, cancel_preagent_setup, drop_turn_marker_attrs, mark_durable_active_turn,
     pending_setup_busy_notice, run_bounded_durable_cleanup,
 )
-from gateway.session import SessionSource, build_session_context, label_shared_sender
+from gateway.session import SessionSource, build_session_context
 from gateway.turn_lease import TurnLeaseTimeoutError
 from hermes_cli.observability.shared_metrics_busy import (
     note_busy_admitting, note_busy_outcome, settle_busy_arrival, stamp_busy_arrival)
@@ -1895,10 +1895,7 @@ class GatewayInboundMixin(
         # must never impersonate the user — stamping "[<user>] " onto an EMPTY internal event turned it
         # non-empty and skipped the reason-aware recovery note downstream (2026-07-10 live incident).
         if getattr(event, "internal", False) is not True:
-            from gateway.config import session_isolation_flags
-            group_per_user, thread_per_user = session_isolation_flags(self.config, source.platform)
-            unlabelled, message_text = message_text, label_shared_sender(
-                source, message_text, group_sessions_per_user=group_per_user, thread_sessions_per_user=thread_per_user)
+            unlabelled, message_text = message_text, inbound_record.label_sender(self.config, event, source, message_text)
             event._sender_labelled = message_text != unlabelled   # memory takes off only a label put here
         # After the sender-prefix so the prefix applies only to the trigger message, not the backfill.
         if getattr(event, "channel_context", None):

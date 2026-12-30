@@ -161,7 +161,7 @@ def _messages(parts: Any, text: str) -> list:
 
 
 def _unlabelled(parts: Any, text: str) -> str:
-    """*text* without the name the gateway put in front of it (``[Name] ``, ``gateway.session.label_shared_sender``), when
+    """*text* without the name the gateway put in front of it (``[Name] ``, ``gateway.inbound_record.label_sender``), when
     *parts* (its messages, as they were written) says who wrote it: the name is the chat's opener's, whoever wrote. Any
     other text is returned as it is."""
     for gap in _PART_GAPS if parts else ():

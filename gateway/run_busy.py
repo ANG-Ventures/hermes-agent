@@ -2123,14 +2123,10 @@ class GatewayBusySessionMixin:
         if not text.strip():
             return text
         import json
-        from gateway.session import label_shared_sender
 
         source = event.source
         if not getattr(event, "internal", False):   # a wake never speaks as the user (2026-07-10)
-            from gateway.config import session_isolation_flags
-            group_per_user, thread_per_user = session_isolation_flags(self.config, source.platform)
-            text = label_shared_sender(
-                source, text, group_sessions_per_user=group_per_user, thread_sessions_per_user=thread_per_user)
+            text = inbound_record.label_sender(self.config, event, source, text)
         origin = {
             "platform": source.platform.value,
             **{key: getattr(source, key) for key in (

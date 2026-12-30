@@ -20,11 +20,13 @@ from gateway.inbound_record import UNKNOWN, mark_merged
 from gateway.kanban_watchers import GatewayKanbanWatchersMixin
 from gateway.kanban_watchers_notifier import _KanbanNotification
 from gateway.platforms.base import MessageEvent, MessageType
+from gateway.queue_mgmt import merge_user_events
 from gateway.relay.ws_transport import _event_from_wire
 from gateway.run_busy import steer_with_provenance
 from gateway.run_notifications import GatewayNotificationsMixin
 from gateway.session import (SessionSource, SessionStore, build_session_context, build_session_context_prompt,
-                             build_session_key, label_shared_sender)
+                             build_session_key)
+from gateway.session_identity import replace_source
 from gateway.session_contract import SessionActor, SessionRef, Submission
 from gateway.session_authority import admission_row
 from tests.gateway.test_automation_notification_category import _native_owner
@@ -115,14 +117,14 @@ async def _client_turn(tmp_path, monkeypatch, fields, text="DESKTOP WORDS", befo
     monkeypatch.setattr(runner, "_handle_message", handle)
     try:
         ref = SessionRef("default", authority.logical_owner(metadata["gateway_session_id"]))
-        before(authority, ref)
+        if (waits := before(authority, ref)) is not None:
+            await waits
         actor = SessionActor("viewer", "default", frozenset({"session:submit"}), "viewer")
         receipt = await authority.submit(actor, Submission(request_id="v", ref=ref, payload={"text": text}, intent="queue"))
         admissions, claim = authority.persistence.admissions, dict(epoch=authority.epoch, session_id=ref.session_id)
-        human = admissions.claim(**claim)
-        admissions.settle(epoch=authority.epoch, admission_id=human.admission_id, generation=human.generation,
-                          outcome="completed")
-        assert admissions.claim(**claim).admission_id == receipt.admission_id
+        while (claimed := admissions.claim(**claim)).admission_id != receipt.admission_id:   # the people's messages
+            admissions.settle(epoch=authority.epoch, admission_id=claimed.admission_id, generation=claimed.generation,
+                              outcome="completed")
         await execute_admission(authority, ref, admission_row(admissions.get(admission_id=receipt.admission_id)))
     finally:
         runner.session_store.close_all_db_handles()
@@ -204,6 +206,36 @@ async def test_client_text_after_a_dm_became_a_group_dm(documents, tmp_path, mon
     event = await _client_turn(tmp_path, monkeypatch, dm, before=lee_writes)
     [document] = await documents("steer", opener=event, arrives=True)
     assert _parts(document) == stored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("members_then", ["two", "three", "not counted", "not asked"])
+async def test_client_text_after_an_uncounted_opener_goes_by_the_next_count(tmp_path, monkeypatch, members_then):
+    """The live session opened with a Matrix message whose member count failed. Only a person's message brings a new count."""
+    from gateway.session_ingress_context import native_callback
+    from plugins.platforms.discord.adapter import DiscordAdapter
+    real = DiscordAdapter.build_source
+
+    def build(self, *a, **kw):
+        source = real(self, *a, **kw)
+        source.shared_session = source.shared_unproven = True
+        return source
+    monkeypatch.setattr(DiscordAdapter, "build_source", build)
+    shared, unproven = {"two": (False, False), "three": (True, False)}.get(members_then, (True, True))
+
+    async def next_message(authority, ref):
+        opened = authority.sessions[ref.session_id].source
+        assert opened.shared_unproven
+        if members_then == "not asked":   # a wake: its source says nothing about the members
+            assert authority.register(dataclasses.replace(opened, shared_session=False, shared_unproven=False)) == ref
+            return
+        human = MessageEvent(text="again", message_id="human-2", source=replace_source(
+            opened, message_id="human-2", shared_session=shared, shared_unproven=unproven))
+        with native_callback(authority.runner, human, tmp_path):
+            await authority.admit_native(human)
+    dm = dict(chat_id="7", chat_type="dm", user_id="42", user_name="Dana Example")
+    event = await _client_turn(tmp_path, monkeypatch, dm, before=next_message)
+    assert (event.source.shared_session, event.source.shared_unproven) == (shared, unproven)
 
 
 @pytest.mark.parametrize("ticketed", ["steer", "redirect"])
@@ -412,7 +444,7 @@ def test_a_failed_member_count_survives_the_admission_queue():
 # ---- the model is shown who writes in a group DM
 
 def _shown(source):
-    return (label_shared_sender(source, "hi"), build_session_context_prompt(build_session_context(source, GatewayConfig())))
+    return (inbound_record.label_sender(GatewayConfig(), _message(source), source, "hi"), build_session_context_prompt(build_session_context(source, GatewayConfig())))
 
 
 def test_the_model_is_shown_who_writes_in_a_group_dm():
@@ -426,6 +458,15 @@ def test_the_model_is_shown_who_writes_in_a_group_dm():
 def test_a_dm_of_one_person_or_an_uncounted_one_shows_no_labels(source):
     label, prompt = _shown(source)
     assert label == "hi" and "DM with Dana" in prompt and "**User:**" in prompt and "[sender name]" not in prompt
+
+
+@pytest.mark.parametrize("client", [True, False])
+def test_the_model_is_not_told_the_opener_wrote_a_clients_text(client):
+    from gateway.run_inbound import GatewayInboundMixin
+    runner = type("R", (GatewayInboundMixin,), {"config": GatewayConfig()})()
+    event = _message(SLACK_GROUP_DM, **(inbound_record.client_writers(SLACK_GROUP_DM, "x") if client else {}))
+    shown = runner._prefix_inbound_sender_context(event, event.source, "x")
+    assert (shown, event._sender_labelled) == (("x", False) if client else ("[Dana | Slack user <@U1>] x", True))
 
 
 @pytest.mark.asyncio
@@ -489,6 +530,21 @@ def test_capture_off_drops_only_the_turn_whose_members_could_not_be_counted(monk
         manager.sync_all(text, "reply", session_id="s", turn_shared=shared)
     manager.flush_pending(timeout=10)
     assert kept == ["one", "three", "four"]
+
+
+COUNTED = dataclasses.replace(UNCOUNTED, shared_session=False, shared_unproven=False)
+PROVEN = dataclasses.replace(UNCOUNTED, shared_unproven=False)
+
+
+@pytest.mark.parametrize("sources, flags", [
+    ((COUNTED, UNCOUNTED), (True, True)), ((UNCOUNTED, COUNTED), (True, True)), ((COUNTED, COUNTED), (False, False)),
+    ((COUNTED, PROVEN), (True, False)), ((UNCOUNTED, PROVEN), (True, False)), ((COUNTED, UNCOUNTED, PROVEN), (True, False))])
+def test_a_merged_turn_is_shared_when_one_of_its_messages_is(sources, flags):
+    """display.queue_release_mode: merged. The queued messages keep what their own count said."""
+    events = [_message(source) for source in sources]
+    merged = merge_user_events(events)
+    assert (merged.source.shared_session, merged.source.shared_unproven) == flags
+    assert [e.source for e in events] == list(sources) and (COUNTED.shared_session, UNCOUNTED.shared_unproven) == (False, True)
 
 
 # ---- the bot flag is each sender's own
