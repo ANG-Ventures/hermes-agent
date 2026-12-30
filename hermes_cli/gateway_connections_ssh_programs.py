@@ -53,7 +53,7 @@ def marker_judge(text,env):
     return ('ours' if 'ours' in states else 'live' if live else 'dead'),(live[0] if live else None)
 
 def marker_stat(pid):
-    raw=open('/proc/%d/stat'%pid,encoding='utf-8').read()
+    raw=open('/proc/%d/stat'%pid,encoding='utf-8',errors='surrogateescape').read()
     return raw[raw.rfind(')')+2:].split()
 
 def marker_win(pid):

@@ -4144,7 +4144,7 @@ def prove(d):
   if w:raise E(w)
   if (g/'modules').is_dir() and os.listdir(g/'modules') or re.search('^160000 ',git(d,'ls-files','-s'),re.M):raise E('unsupported:submodules')
   for x in g.glob('worktrees/*/gitdir'):
-   try:os.lstat(x.parent/x.read_text(encoding='utf-8-sig').strip())
+   try:os.lstat(x.parent/os.fsdecode(x.read_bytes()).strip())
    except(FileNotFoundError,NotADirectoryError):continue
    raise E('a linked worktree still uses this checkout')
   git(d,'rev-parse','--verify','HEAD')

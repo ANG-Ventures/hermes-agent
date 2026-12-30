@@ -41,6 +41,7 @@ import subprocess
 import sys
 import textwrap
 import warnings
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -744,7 +745,7 @@ def _parse(source: str) -> ast.Module | Exception:
 
 
 # Position of the mode and of the encoding among the positional arguments, and the mode when none is given.
-# An omitted mode on a method `.open()` stays unknown: the receiver may be anything.
+# An omitted mode on a method `.open()` stays unknown unless the receiver is spelled as a Path: it may be anything.
 _FILE_CALLS: dict[str, tuple[int | None, int, str | None]] = {
     "open": (1, 3, "r"),
     "fdopen": (1, 3, "r"),
@@ -754,12 +755,26 @@ _FILE_CALLS: dict[str, tuple[int | None, int, str | None]] = {
 }
 _FILE_CALL_HINT = re.compile(r"\b(?:open|fdopen|read_text|write_text)\s*\(")
 # Prose writes "failed open (no holders)" and "the open() call"; code has the bracket on the name and an argument.
-_EMBEDDED_CALL = re.compile(r"(?:\.|(?<!\w))(?:open|fdopen)\((?!\s*\))")
+# "Path.read_text() needs encoding=" is prose too: a real call is on an instance.
+_EMBEDDED_CALL = re.compile(r"(?:\.|(?<!\w))(?:open|fdopen)\((?!\s*\))|(?<!\bPath)\.(?:read_text|write_text)\(")
+# The Python (or nested shell) text of `-c '...'`, `-c "..."` and `<<'EOF' ... EOF` in a shell command.
+_SHELL_PAYLOAD = re.compile(
+    r"""\s-\w*c\s+(?:'(?P<single>[^']*)'|"(?P<double>(?:\\.|[^"\\])*)")"""
+    r"""|<<-?\s*(?P<q>['"]?)(?P<tag>\w+)(?P=q)[^\n]*\n(?P<heredoc>.*?)\n[ \t]*(?P=tag)[ \t]*(?=\n|$)""",
+    re.DOTALL,
+)
 _MODE_LITERAL = re.compile(r"[rwaxbtU+]{1,4}")
+_PATH_CLASSES = {"Path", "PosixPath", "WindowsPath"}
+_PATH_METHODS = {
+    "absolute", "cwd", "expanduser", "home", "joinpath", "relative_to", "resolve", "with_name", "with_stem", "with_suffix",
+}
 
 
 def _file_calls(nodes: list[ast.AST]) -> list[FileCall]:
-    return [call for node in nodes if isinstance(node, ast.Call) and (call := _file_call(node))]
+    """In the order they are written."""
+    calls = [node for node in nodes if isinstance(node, ast.Call)]
+    calls.sort(key=lambda node: (node.func.end_lineno or 0, node.func.end_col_offset or 0))
+    return [call for node in calls if (call := _file_call(node))]
 
 
 def _file_call(node: ast.Call) -> FileCall | None:
@@ -771,6 +786,12 @@ def _file_call(node: ast.Call) -> FileCall | None:
     else:
         return None
     mode_at, encoding_at, default_mode = _FILE_CALLS[name]
+    if isinstance(func, ast.Attribute) and name != "fdopen":
+        opened = func.value
+        if name == ".open" and _is_path(opened):
+            default_mode = "r"
+    else:
+        opened = node.args[0] if node.args else next((k.value for k in node.keywords if k.arg == "file"), None)
     # Behind *args or **kwargs anything can be passed.
     splat = any(isinstance(arg, ast.Starred) for arg in node.args) or any(k.arg is None for k in node.keywords)
     mode = None if mode_at is None else _argument(node, "mode", mode_at)
@@ -783,8 +804,29 @@ def _file_call(node: ast.Call) -> FileCall | None:
         modes=(None if splat and mode_at is not None else default_mode,) if mode is None else _modes(mode),
         encoding=_literal(encoding),
         may_set_encoding=encoding is not None or splat,
-        names_pseudo_file=any((_literal(n) or "").startswith(("/proc/", "/sys/")) for n in ast.walk(node)),
+        names_pseudo_file=opened is not None
+        and any((_literal(n) or "").startswith(("/proc/", "/sys/")) for n in ast.walk(opened)),
     )
+
+
+def _is_path(node: ast.expr) -> bool:
+    """Is this expression spelled as a ``pathlib.Path``: ``Path(a)``, ``Path.home() / "x"``, ``Path(a).parent``?"""
+    if isinstance(node, ast.BinOp):
+        return isinstance(node.op, ast.Div) and _is_path(node.left)
+    if isinstance(node, ast.Attribute):
+        return node.attr == "parent" and _is_path(node.value)
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Attribute) and func.attr in _PATH_METHODS:
+        return _names_path_class(func.value) or _is_path(func.value)
+    return _names_path_class(func)
+
+
+def _names_path_class(node: ast.expr) -> bool:
+    if isinstance(node, ast.Attribute):
+        return node.attr in _PATH_CLASSES and isinstance(node.value, ast.Name) and node.value.id == "pathlib"
+    return isinstance(node, ast.Name) and node.id in _PATH_CLASSES
 
 
 def _quoted_file_calls(nodes: list[ast.AST], lines: list[str]) -> list[FileCall]:
@@ -805,16 +847,69 @@ def _quoted_file_calls(nodes: list[ast.AST], lines: list[str]) -> list[FileCall]
         if not _FILE_CALL_HINT.search(script):
             continue
         first, last = node.lineno, node.end_lineno or node.lineno
-        for call in _script_calls(script):
-            # A script written line for line is aligned with the literal's end; else its first line that names the call.
+        spans = _script_line_spans(node, script, lines)
+        script_calls = _script_calls(script)
+        same_line = Counter((call.name, call.first_line) for call in script_calls)
+        met: Counter[tuple[str, int]] = Counter()
+        for call in script_calls:
+            start, stop = spans[call.first_line - 1] if spans else (first, last)
+            # One line of the script can be written over several source lines: take the one that names the call.
             spelled = re.compile(rf"\b{call.name.lstrip('.')}\s*\(")
-            aligned = [last - text.count("\n") + call.first_line - 1 for text in (script, script.rstrip("\n"))]
-            at = next(
-                (n for n in (*aligned, *range(first, last + 1)) if first <= n <= last and spelled.search(lines[n - 1])),
-                first,
-            )
-            calls.append(replace(call, first_line=at, last_line=min(last, at + call.last_line - call.first_line)))
+            named = [n for n in range(start, stop + 1) for _ in spelled.finditer(lines[n - 1])] or [start]
+            key = (call.name, call.first_line)
+            at = named[met[key]] if len(named) == same_line[key] else named[0]
+            met[key] += 1
+            end = spans[call.last_line - 1][0] if spans else at + call.last_line - call.first_line
+            calls.append(replace(call, first_line=at, last_line=max(at, min(last, end))))
     return calls
+
+
+_STRING_START = re.compile(r"""(?P<prefix>[A-Za-z]{0,2})(?P<quote>\"{3}|'{3}|"|')""")
+
+
+def _script_line_spans(node: ast.Constant | ast.JoinedStr, script: str, lines: list[str]) -> list[tuple[int, int]] | None:
+    """For each line of a string's value, the first and last source line it is written on.
+
+    None when the literal cannot be followed (a newline spelled ``\\x0a``, quotes nested in an f-string).
+    """
+    first, last = node.lineno, node.end_lineno or node.lineno
+    # ast counts columns in UTF-8 bytes. The text after the literal on its last line is cut off first.
+    written = [line.encode("utf-8", "replace") for line in lines[first - 1:last]]
+    written[-1] = written[-1][:node.end_col_offset]
+    written[0] = written[0][node.col_offset:]
+    source = b"\n".join(written).decode("utf-8", "replace")
+    spans: list[tuple[int, int]] = []
+    line, pos = first, 0
+    start: int | None = None  # where the current line of the value has its first character
+    while pos < len(source):
+        opening = _STRING_START.match(source, pos)
+        if opening is None:  # between two adjacent literals
+            if source[pos] == "#":
+                pos = source.find("\n", pos)
+                if pos < 0:
+                    return None
+            line += source[pos] == "\n"
+            pos += 1
+            continue
+        quote, raw = opening["quote"], "r" in opening["prefix"].lower()
+        pos = opening.end()
+        while not source.startswith(quote, pos):
+            if pos >= len(source):
+                return None
+            size = 2 if source[pos] == "\\" else 1
+            piece = source[pos:pos + size]
+            if piece != "\\\n" or raw:
+                start = start or line
+            if piece == "\n" or (piece == "\\n" and not raw) or (piece == "\\\n" and raw):
+                spans.append((start or line, line))
+                line += piece[-1] == "\n"
+                start = None
+            elif piece == "\\\n":
+                line += 1
+            pos += size
+        pos += len(quote)
+    spans.append((start or last, last))
+    return spans if len(spans) == script.count("\n") + 1 else None
 
 
 def _script_calls(script: str) -> list[FileCall]:
@@ -823,20 +918,28 @@ def _script_calls(script: str) -> list[FileCall]:
         tree = _parse(textwrap.dedent(text))
         if not isinstance(tree, Exception):
             return _file_calls(list(ast.walk(tree)))
-    # Python inside a shell command, or a piece of a script: read each call that is whole.
+    # Python inside a shell command is a script of its own.
     calls: list[FileCall] = []
+    for m in _SHELL_PAYLOAD.finditer(filled):
+        group = next(name for name in ("single", "double", "heredoc") if m[name] is not None)
+        payload = re.sub(r'\\(["\\$`])', r"\1", m[group]) if group == "double" else m[group]
+        if not _FILE_CALL_HINT.search(payload):
+            continue
+        calls += _on_later_lines(_script_calls(payload), filled.count("\n", 0, m.start(group)))
+        filled = filled[:m.start(group)] + re.sub(r"[^\n]", " ", m[group]) + filled[m.end(group):]
+    # A piece of a script: read each call that is whole.
     for m in _EMBEDDED_CALL.finditer(filled):
         end: int | None = m.end()
         while (end := _first_arg_end(filled, end)) is not None and filled[end] == ",":
             end += 1
         tree = _parse("x" * m.group().startswith(".") + filled[m.start():end + 1]) if end is not None else None
         if isinstance(tree, ast.Module):
-            line = filled.count("\n", 0, m.start())
-            calls += [
-                replace(call, first_line=call.first_line + line, last_line=call.last_line + line)
-                for call in _file_calls(list(ast.walk(tree)))
-            ]
+            calls += _on_later_lines(_file_calls(list(ast.walk(tree))), filled.count("\n", 0, m.start()))
     return calls
+
+
+def _on_later_lines(calls: list[FileCall], by: int) -> list[FileCall]:
+    return [replace(call, first_line=call.first_line + by, last_line=call.last_line + by) for call in calls]
 
 
 def _argument(call: ast.Call, keyword: str, position: int) -> ast.expr | None:
@@ -1092,10 +1195,12 @@ def scan_file(
     seen = {(ln, fg.name) for ln, _, fg in matches}
     for report, first, last, fg in found:
         line = lines[report - 1]
-        # Suppression marker anywhere in the call's span counts.
         if (
             (report, fg.name) in seen
-            or any(SUPPRESS_MARKER.search(ln) for ln in lines[first - 1:last])
+            or any(
+                SUPPRESS_MARKER.search(lines[n - 1]) and (n == report or not _in_nested_finding(n, first, last, found))
+                for n in range(first, last + 1)
+            )
             or any(hint in line for hint in GUARD_HINTS)
         ):
             continue
@@ -1103,6 +1208,14 @@ def scan_file(
         matches.append((report, line.rstrip(), fg))
     matches.sort(key=lambda m: m[0])
     return matches
+
+
+def _in_nested_finding(line: int, first: int, last: int, found: list[tuple[int, int, int, Footgun]]) -> bool:
+    """A suppression marker counts anywhere in its call, but one on a flagged inner call is that call's own."""
+    return any(
+        first <= inner_first <= line <= inner_last <= last and (inner_first, inner_last) != (first, last)
+        for _, inner_first, inner_last, _ in found
+    )
 
 
 def _line_matches(footguns: list[Footgun], text: str) -> list[tuple[int, str, Footgun]]:
@@ -1142,7 +1255,6 @@ def _code_lines(text: str) -> list[tuple[int, str, str]]:
     # triple-quote we see; we don't try to handle nested or f-string cases.
     in_triple: str | None = None  # None, "'''", or '"""'
 
-    guard_hints = [hint for hint in GUARD_HINTS if hint in text]
     for i, line in enumerate(text.splitlines(), start=1):
         # Update triple-quote state based on this line's occurrences.
         code_for_scan = line
@@ -1184,7 +1296,7 @@ def _code_lines(text: str) -> list[tuple[int, str, str]]:
         # Skip if the line has an obvious guard — e.g. hasattr/getattr/
         # shutil.which or a platform check. False negatives are acceptable;
         # the inline suppression marker is the authoritative override.
-        if any(hint in line for hint in guard_hints):
+        if any(hint in line for hint in GUARD_HINTS):
             continue
         code = _strip_code(code_for_scan)
         if code.strip():

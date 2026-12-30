@@ -159,6 +159,30 @@ def test_nested_call_is_judged_by_the_outer_call(linter, tmp_path, source, expec
     ("run(f\"{py} -c \\\"import json; json.load(open(r'{p}', 'rb'))\\\"\")", []),
     ("log(f'3 processes hold the DB open (the host gateway (PID {pid}) and others)')", []),
     ("def f():\n    'open(p)'", []),
+    # Python inside a shell command is a script of its own, whatever it calls (Prism 33efc0da2298, 8c0843e88344).
+    ("s = \"python - <<'PY'\\nfrom pathlib import Path\\nPath('a').read_text()\\nPY\"", [(1, BARE)]),
+    ('s = """\npython - <<PY\nimport sys\nopen(a, "rb")\nopen(b)\nPY\necho done\n"""', [(5, OPEN)]),
+    ("s = \"python3 -c \\\"print('open(p)'); Path('out').write_text('x', encoding='utf-8-sig')\\\"\"", [(1, WRITE)]),
+    ("s = \"python3 -c \\\"print('open(p)')\\\"\"", []),
+    ("s = \"bash -c 'python3 -c \\\"open(p)\\\"'\"", [(1, OPEN)]),
+    # A receiver spelled as a Path opens for reading by default; any other stays unknown (Prism 7c6901372569).
+    ('Path("a").open(encoding="utf-8")', [(1, READ)]),
+    ('(pathlib.Path.home() / "a").parent.joinpath("b").open(encoding="utf-8")', [(1, READ)]),
+    ('Path("a").open("w", encoding="utf-8")', []),
+    ('Path("a").open(encoding="utf-8-sig")', []),
+    # A marker on a flagged inner call is not the outer call's (Prism f9436018147e).
+    ('dst.write_text(\n    src.read_text(),  # windows-footgun: ok\n    encoding="utf-8-sig",\n)', [(1, WRITE)]),
+    ('dst.write_text(\n    str(src),  # windows-footgun: ok\n    encoding="utf-8-sig",\n)', []),
+    ('dst.write_text(src.read_text(), encoding="utf-8-sig")  # windows-footgun: ok', []),
+    # Each call of a script is on the line of the literal that spells it (Prism ef5727dbbf10).
+    ("s = ('open(\"a\")\\n'  # windows-footgun: ok\n     'open(\"b\")\\n\\n'\n     'pass')", [(2, OPEN)]),
+    ("s = ('import sys; '\n     'open(\"b\")\\n')", [(2, OPEN)]),
+    ("s = ('open(\"a\"); '  # windows-footgun: ok\n     'open(\"b\")')", [(2, OPEN)]),
+    ('log("Path.read_text()/write_text() without encoding= is refused")', []),
+    # Only the file that is opened makes a pseudo-file read (Prism 829ef82b250d).
+    ('open(p, encoding="utf-8", errors="strict" if Path("/proc/version").exists() else "replace")', [(1, READ)]),
+    ('open(f"/proc/{pid}/stat", encoding="utf-8")', []),
+    ('open(file="/sys/a", encoding="utf-8")', []),
 ])
 def test_calls_are_read_from_the_syntax_tree(linter, tmp_path, source, expected):
     path = tmp_path / "input.py"
