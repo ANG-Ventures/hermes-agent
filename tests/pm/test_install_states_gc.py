@@ -6,13 +6,16 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
+from pathlib import Path
 
 import pm.environments
 import pytest
 from hermes_cli.worktree_ops import _prune_stale_worktrees
 from pm.filesystem import lock_fd
 from pm.install_states import collect_orphan_install_states, orphan_install_states
+from pm.store import tree_digest
 
 
 def _state(installs, key, project_root):
@@ -129,6 +132,13 @@ def test_retention_days_from_config_yaml_decides_reclaim(tmp_path, days, reclaim
     assert state.exists() is not reclaimed
 
 
+def _tool(path):
+    """A tool directory; returns the digest an install of it records."""
+    path.mkdir(parents=True)
+    (path / "bin").write_text(path.name, encoding="utf-8")
+    return tree_digest(path)
+
+
 def _age(state, days):
     then = time.time() - days * 86400
     for path in sorted(state.rglob("*"), reverse=True) + [state]:
@@ -238,8 +248,7 @@ def gc_home(tmp_path, monkeypatch):
     _age(states["gone"], 2)
 
     def row(entry, *owners):
-        (store / entry).mkdir(parents=True)
-        return {"entry": entry, "version": "1", "env": {}, "owners": list(owners)}
+        return {"entry": entry, "version": "1", "env": {}, "owners": list(owners), "digest": _tool(store / entry)}
 
     (store / "facts.json").parent.mkdir(parents=True, exist_ok=True)
     (store / "facts.json").write_text(json.dumps({"schema": 1, "packages": {
@@ -383,10 +392,10 @@ def tools_home(gc_home):
     from pm.lock import Facts
 
     states, store = gc_home
-    for name in ("by-hand/v0.5.0", "faketool-1", "faketool-2"):
-        (store / name).mkdir(parents=True)
+    _tool(store / "by-hand" / "v0.5.0")
     for version in ("1", "2"):
-        Facts(store / "facts.json").record("faketool", version, f"faketool-{version}", {}, store)
+        Facts(store / "facts.json").record("faketool", version, f"faketool-{version}", {}, store,
+                                           digest=_tool(store / f"faketool-{version}"))
     return states, store
 
 
@@ -404,9 +413,26 @@ def test_pm_gc_collects_only_tools_pm_installed(tools_home, capsys):
     assert left_alone in capsys.readouterr().out
     assert (store / "by-hand" / "v0.5.0").is_dir() and (store / "faketool-2").is_dir()
     assert not (store / "faketool-1").exists()
-    # The mark went with the entry: a directory made there by hand later is not PM's.
-    (store / "faketool-1").mkdir()
-    assert _gc(main) == 0 and (store / "faketool-1").is_dir()
+
+
+@pytest.mark.parametrize("superseded", [True, False])
+def test_pm_gc_leaves_a_tool_put_by_hand_under_the_name_of_one_pm_installed(tools_home, tmp_path, superseded):
+    from pm.cli import main
+    from pm.lock import Facts
+
+    _states, store = tools_home
+    name = "faketool-1" if superseded else "faketool-2"  # 2 is still recorded when it is replaced
+    (store / name).rename(tmp_path / "moved-away")
+    _tool(store / name / "v0.5.0")
+    if not superseded:
+        assert _gc(main) == 0  # must not vouch for the replacement
+        Facts(store / "facts.json").record("faketool", "3", "faketool-3", {}, store, digest=_tool(store / "faketool-3"))
+    assert _gc(main, "--only", str(store / name)) == 1
+    assert _gc(main) == 0 and (store / name / "v0.5.0" / "bin").is_file()
+    # What the mark vouches for is the tree PM installed: back under its name, it is collected.
+    (store / name).rename(tmp_path / "by-hand")
+    (tmp_path / "moved-away").rename(store / name)
+    assert _gc(main) == 0 and not (store / name).exists()
 
 
 def test_a_tool_recorded_before_marks_existed_is_collected_once_superseded(tools_home):
@@ -418,8 +444,7 @@ def test_a_tool_recorded_before_marks_existed_is_collected_once_superseded(tools
 
     _states, store = tools_home
     shutil.rmtree(store / INSTALLED_MARKS)  # what a store written by an earlier release looks like
-    (store / "faketool-3").mkdir()
-    Facts(store / "facts.json").record("faketool", "3", "faketool-3", {}, store)
+    Facts(store / "facts.json").record("faketool", "3", "faketool-3", {}, store, digest=_tool(store / "faketool-3"))
     assert _gc(main) == 0
     # faketool-2 was still on record when 3 replaced it; nothing vouches for 1 any more.
     assert not (store / "faketool-2").exists() and (store / "faketool-1").is_dir()
@@ -473,3 +498,66 @@ def test_pm_gc_only_collects_exactly_the_listed_items(tools_home, capsys, monkey
     assert _gc(main, "--only", str(states["gone"]), "--only", str(store / "faketool-1")) == 0
     assert not states["gone"].exists() and not (store / "faketool-1").exists()
     assert (store / "by-hand").is_dir() and (store / "faketool-2").is_dir()
+
+
+@pytest.mark.platforms("posix")  # Windows itself drops ``link/..`` before it follows the link
+def test_pm_gc_only_follows_a_link_before_dotdot(tools_home, tmp_path, capsys):
+    from pm.cli import main
+
+    _states, store = tools_home
+    other = tmp_path / "other"
+    (other / "subdir").mkdir(parents=True)
+    _tool(other / "faketool-1")
+    (store / "link").symlink_to(other / "subdir")
+    before = _tree(store), _tree(other)
+    named = [f"{store}/link/../faketool-1", f"{store}/missing/../faketool-1", ""]  # the first is other/faketool-1
+    for path, reason in zip(named, ("a full gc would keep it", "no such path", "no such path")):
+        assert _gc(main, "--only", path) == 1
+        assert f"✗ {path}: {reason}\n" in capsys.readouterr().out
+    assert (_tree(store), _tree(other)) == before
+
+
+def test_pm_gc_only_reports_each_item_when_one_cannot_be_removed(tools_home, monkeypatch, capsys):
+    from pm import install
+    from pm.cli import main
+
+    states, store = tools_home
+    held = store / ".reclaim-held"
+    _tool(held)
+    remove = install._remove_entry
+
+    def refuse(store, name, **options):
+        if name == held.name:
+            raise PermissionError(13, "in use")
+        remove(store, name, **options)
+
+    monkeypatch.setattr(install, "_remove_entry", refuse)
+    removed = (states["gone"], store / "faketool-1")
+    assert _gc(main, "--only", str(held), *map(str, removed)) == 1
+    out = capsys.readouterr().out
+    assert held.is_dir() and f"✗ left {held}: " in out and "removed 2 of 3 item(s)" in out
+    assert all(f"removed {path}\n" in out and not path.exists() for path in removed)
+
+
+def _bare_gc(home, *flags):
+    """``pm gc`` as a source checkout runs it: a new process that is not the PM runtime."""
+    env = {**os.environ, "HERMES_HOME": str(home), "HERMES_RUNTIME_DIR": str(home / "tools"), "PYTHONUTF8": "1"}
+    return subprocess.run([sys.executable, "-m", "pm.cli", "gc", *flags], env=env, capture_output=True, text=True,
+                          encoding="utf-8", cwd=Path(__file__).parents[2], timeout=120, check=False)
+
+
+@pytest.mark.parametrize("flags", [("--dry-run",), ("--installs", "--dry-run"), ("--installs",),
+                                   ("--only", "nothing", "--dry-run")])
+def test_a_gc_that_must_not_touch_tools_prepares_no_runtime(tmp_path, flags):
+    store = tmp_path / "home" / "tools"
+    store.mkdir(parents=True)
+    ran = _bare_gc(store.parent, *flags)
+    assert ran.returncode == ("--only" in flags), ran.stderr
+    assert "gc: " in ran.stdout and "Preparing" not in ran.stderr
+    assert list(store.iterdir()) == []
+
+    (store / "facts.json").write_text("{broken", encoding="utf-8")
+    ran = _bare_gc(store.parent, *flags)
+    assert ran.returncode == ("--installs" not in flags) and "Traceback" not in ran.stderr
+    assert ("cannot read" in ran.stderr) == ("--installs" not in flags)
+    assert [(p.name, p.read_text(encoding="utf-8")) for p in store.iterdir()] == [("facts.json", "{broken")]

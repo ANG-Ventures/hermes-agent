@@ -458,7 +458,7 @@ def fetch_entry_name(digest: str) -> str:
     return f"fetch-{digest}"
 
 
-# Holds one empty file per tool entry PM installed, named like the entry.
+# Holds one file per tool entry PM installed: named like the entry, holding the digest of its bytes.
 INSTALLED_MARKS = ".installed-by-pm"
 
 
@@ -475,23 +475,36 @@ class Store:
     def published(self, name: str) -> bool:
         return self.entry(name).is_dir()
 
-    def mark_installed(self, name: str) -> None:
-        """Record that PM installed entry *name*: ``tools/`` also holds tools installed by hand, and
-        gc collects only what PM installed. Beside the entry, not in it: a file inside would change
-        the tree digest other checkouts' releases verify. They skip dot-dirs, so they leave it alone."""
-        if name == Path(name).name and self.published(name):
+    def mark_installed(self, name: str, digest: str | None) -> None:
+        """Record that PM installed the tree with *digest* as entry *name*: ``tools/`` also holds tools
+        installed by hand, and gc collects only what PM installed. *digest* is the one recorded at the
+        install, never one taken now: the directory may have been replaced since. Beside the entry, not
+        in it: a file inside would change the tree digest other checkouts' releases verify. They skip
+        dot-dirs, so they leave it alone."""
+        if digest and name == Path(name).name and self.published(name):
             marks = self.root / INSTALLED_MARKS
             marks.mkdir(exist_ok=True)
-            (marks / name).touch()
+            (marks / name).write_text(digest, encoding="utf-8")
 
-    def installed_by_pm(self, name: str) -> bool:
-        """Whether PM made *name*: a marked tool, a cross-target stage, a cached archive or scratch."""
-        return (name.startswith(".staging-") or re.fullmatch(r"fetch-[a-f0-9]{64}", name) is not None
-                or (self.root / INSTALLED_MARKS / name).is_file()
-                or (self.entry(name) / ".pm-stage-pin.json").is_file())
+    def installed_by_pm(self, name: str, recorded: str | None = None) -> bool:
+        """Whether PM made *name*: a tool whose bytes match the digest *recorded* in facts or in its
+        mark, a cross-target stage, a cached archive or scratch. A tool put there by hand under the
+        name of one PM installed does not match, so it is not PM's."""
+        entry = self.entry(name)
+        if entry.is_symlink():
+            return False
+        if (name.startswith(".staging-") or re.fullmatch(r"fetch-[a-f0-9]{64}", name)
+                or (entry / ".pm-stage-pin.json").is_file()):
+            return True
+        try:
+            mark = self.root / INSTALLED_MARKS / name
+            digests = {recorded, mark.read_text(encoding="utf-8") if mark.is_file() else None} - {None}
+            return any(digest_matches(entry, digest) for digest in digests)
+        except OSError:
+            return False  # unreadable bytes prove nothing
 
     def drop_stale_marks(self) -> None:
-        """Forget entries that are gone, so a mark never vouches for a later directory of that name."""
+        """Forget entries that are gone."""
         for mark in (self.root / INSTALLED_MARKS).glob("*"):
             if not self.published(mark.name):
                 mark.unlink(missing_ok=True)
@@ -588,11 +601,17 @@ class Store:
         return target
 
     @contextmanager
-    def install_lock(self):
-        """Serialize writers using the same advisory lock as runtime publication."""
+    def install_lock(self, *, create: bool = True):
+        """Serialize writers using the same advisory lock as runtime publication.
+
+        ``create=False`` is for a reader that must write nothing: a store without the lock file
+        has had no writer to wait for."""
         from pm.filesystem import lock_fd
-        self.root.mkdir(parents=True, exist_ok=True)
         lock = self.root / ".install.lock"
+        if not create and not lock.exists():
+            yield
+            return
+        self.root.mkdir(parents=True, exist_ok=True)
         fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             # A second `hermes pm install` behind an sdist build otherwise sits

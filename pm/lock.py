@@ -381,13 +381,16 @@ class Facts:
 
         store = Store(self.path.parent)
         for row in rows:
-            store.mark_installed(row["entry"])
+            store.mark_installed(row["entry"], row.get("digest"))
 
-    def mark_recorded(self) -> set[str]:
-        """Reread the file, mark every entry it records and return their names."""
+    def mark_recorded(self) -> None:
+        """Reread the file and mark every entry it records."""
         self.reload()
         self._mark_installed(row for name in self._packages for row in self.variants(name))
-        return self.entries_in_use()
+
+    def recorded_digests(self) -> dict[str, str | None]:
+        """The digest recorded for each entry when it was installed."""
+        return {row["entry"]: row.get("digest") for name in self._packages for row in self.variants(name)}
 
     def entries_in_use(self) -> set[str]:
         return {fact["entry"] for name in self._packages

@@ -19,7 +19,7 @@ from pm import registry
 from pm.lock import Facts, Lockfile
 from pm.package import InstallError, compose_env
 from pm.packages import BinaryPackage, Venv
-from pm.store import Store, current_target
+from pm.store import Store, current_target, tree_digest
 from tests.pm._fixtures import make_tar, served as served  # noqa: PLC0414 -- the self-alias is load-bearing: it suppresses F811 for the pytest fixture parameter shadowing this import
 
 
@@ -511,7 +511,7 @@ def test_gc_keeps_used_removes_orphans(pm_env):
     ensure("faketool", base_env={})
     orphan = runtime / "orphan-9.9-nowhere"
     orphan.mkdir()
-    Store(runtime).mark_installed(orphan.name)
+    Store(runtime).mark_installed(orphan.name, tree_digest(orphan))
     # A killed installer's scratch dir; its restore point must survive gc.
     (runtime / ".staging-abandoned" / "tree").mkdir(parents=True)
     (runtime / ".previous-faketool-1.0").mkdir()

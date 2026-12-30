@@ -12,12 +12,14 @@ import sys
 import tempfile
 import time
 import urllib.error
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from pm import termux_libs
 from pm.filesystem import long_root, native
-from pm.install import _SET_ASIDE_PREFIX, _facts, _lockfile, _reclaim_set_aside, _store, ensure, stage_only
+from pm.install import (_SET_ASIDE_PREFIX, _facts, _lockfile, _reclaim_set_aside, _remove_entry, _store, ensure,
+                        stage_only)
 from pm.operations import lock_project
 from pm.package import InstallError
 from pm.paths import repo_root
@@ -603,11 +605,12 @@ def _live_pin(store, lockfile, gone=()):
     return live
 
 
-def _dead_entries(store, keep: set[str], recorded: set[str]) -> tuple[list[Path], list[Path]]:
+def _dead_entries(store, keep: set[str], recorded: dict[str, str | None]) -> tuple[list[Path], list[Path]]:
     """``(dead, foreign)``: PM's entries nothing keeps, and the directories PM did not install.
 
     ``tools/`` also holds tools installed by hand. An unreferenced directory is garbage only when
-    PM made it: ``recorded`` in facts as this sweep began, or marked (``Store.installed_by_pm``)."""
+    PM made it, judged by its bytes (``Store.installed_by_pm``): ``recorded`` holds the digests in
+    facts as this sweep began."""
     dead, foreign = [], []
     for item in sorted(store.root.iterdir()):
         if not item.is_dir():
@@ -619,9 +622,23 @@ def _dead_entries(store, keep: set[str], recorded: set[str]) -> tuple[list[Path]
         if item.name.startswith(".") and not item.name.startswith(".staging-"):
             continue
         if item.name not in keep:
-            ours = item.name in recorded or store.installed_by_pm(item.name)
+            ours = store.installed_by_pm(item.name, recorded.get(item.name))
             (dead if ours else foreign).append(item)
     return dead, foreign
+
+
+def _remove_dead(store, item: Path) -> bool:
+    """Take *item* out of its name first: a tree deleted part-way in place would no longer match
+    its digest, and no later gc would know it as PM's. What a hold keeps is retried as set aside."""
+    aside = store.entry(f"{_SET_ASIDE_PREFIX}{uuid.uuid4().hex}")
+    try:
+        item.rename(aside)
+    except OSError as exc:
+        print(f"✗ could not remove {item.name}: {exc}")
+        return False
+    with contextlib.suppress(OSError):
+        _remove_entry(store, aside.name, attempts=1)
+    return True
 
 
 def _report_left_alone(foreign: list[Path]) -> None:
@@ -655,7 +672,8 @@ def _gc_store(store, facts, *, gone=(), only=None) -> tuple[int, int]:
     with store.install_lock():
         from pm.defaults import RETIRED_DEFAULTS
 
-        recorded = facts.mark_recorded()
+        facts.mark_recorded()
+        recorded = facts.recorded_digests()
         if only is None:
             facts.forget(RETIRED_DEFAULTS)
             facts.drop_dead_pins(_live_pin(store, _lockfile()))
@@ -673,8 +691,7 @@ def _gc_store(store, facts, *, gone=(), only=None) -> tuple[int, int]:
             if only is not None and item not in only:
                 continue
             print(f"removing {item.name}")
-            shutil.rmtree(item, ignore_errors=True)
-            removed += 1
+            removed += _remove_dead(store, item)
         store.drop_stale_marks()
     if only is None:
         _report_left_alone(foreign)
@@ -683,9 +700,9 @@ def _gc_store(store, facts, *, gone=(), only=None) -> tuple[int, int]:
     return (removed, len(keep))
 
 
-def _store_garbage(store, facts, gone: list[Path]) -> tuple[list[Path], list[Path]]:
+def _store_garbage(store, gone: list[Path]) -> tuple[list[Path], list[Path]]:
     """What ``_gc_store`` would remove once the ``gone`` installs are, judged on a copy of facts,
-    and the directories it would leave alone as not PM's."""
+    and the directories it would leave alone as not PM's. Writes nothing to the store."""
     from pm.defaults import RETIRED_DEFAULTS
     from pm.download_state import collect_partials
     from pm.lock import Facts
@@ -694,12 +711,15 @@ def _store_garbage(store, facts, gone: list[Path]) -> tuple[list[Path], list[Pat
     garbage = collect_partials(paths.partials_root(), dry_run=True)
     if not store.root.is_dir():
         return garbage, []
-    with store.install_lock(), tempfile.TemporaryDirectory() as scratch:
-        copy = Path(scratch) / "facts.json"
-        if facts.path.is_file():
-            shutil.copyfile(facts.path, copy)
-        planned = Facts(copy)
-        recorded = planned.entries_in_use()
+    with store.install_lock(create=False), tempfile.TemporaryDirectory() as scratch:
+        facts, copy = store.root / "facts.json", Path(scratch) / "facts.json"
+        if facts.is_file():
+            shutil.copyfile(facts, copy)
+        try:
+            planned = Facts(copy, strict=True)
+        except ValueError as exc:
+            raise InstallError("gc", f"cannot read {native(facts)}, so nothing was judged or removed") from exc
+        recorded = planned.recorded_digests()
         planned.forget(RETIRED_DEFAULTS)
         planned.drop_dead_pins(_live_pin(store, _lockfile(), gone))
         dead, foreign = _dead_entries(store, planned.entries_in_use(), recorded)
@@ -742,13 +762,13 @@ def _orphan_installs(**options) -> list[Path]:
     return collect_orphan_install_states(installs_root(), unused_for=GONE_CHECKOUT_MIN_AGE_SECONDS, **options)
 
 
-def _gc_plan(store, facts) -> _GcPlan:
+def _gc_plan(store) -> _GcPlan:
     from hermes_cli.runtime_state import collect_generations
     from pm.environments import install_state_dir
     from pm.runtime import collect_runtime_generations
 
     orphans = _orphan_installs(dry_run=True)
-    garbage, foreign = _store_garbage(store, facts, orphans)
+    garbage, foreign = _store_garbage(store, orphans)
     return _GcPlan(orphans, garbage, collect_generations(repo_root(), dry_run=True),
                    collect_runtime_generations(install_state_dir(repo_root()) / "pm-runtime", dry_run=True), foreign)
 
@@ -763,30 +783,37 @@ def _print_dry_run(items: list[tuple[Path, str]]) -> int:
     return 0
 
 
-def _gc_path_key(path) -> str:
-    """One spelling per item: its parent's links resolved, its own name as given."""
-    spelled = Path(os.path.abspath(Path(native(path)).expanduser()))
-    return os.path.normcase(spelled.parent.resolve() / spelled.name)
+def _gc_path_key(path) -> str | None:
+    """Where *path* leads, every link and ``..`` followed as the system does; None when nowhere."""
+    spelled = os.path.expanduser(native(path))
+    try:
+        os.stat(spelled)
+    except OSError:
+        return None
+    return os.path.normcase(os.path.realpath(spelled))
 
 
-def _gc_only(store, facts, requested: list[str], *, dry_run: bool) -> int:
-    """Collect exactly the *requested* items; if a full run would keep any of them, collect none."""
+def _gc_only(store, requested: list[str], *, dry_run: bool) -> int:
+    """Collect exactly the *requested* items; if a full run would keep any of them, collect none.
+
+    A planned item can still fail to go (a file held open, a new use): the others are removed all
+    the same, and each one's outcome is reported."""
     from hermes_cli.runtime_state import collect_generations
     from pm.environments import install_state_dir
     from pm.runtime import collect_runtime_generations
 
-    plan = _gc_plan(store, facts)
-    known = {_gc_path_key(path): (path, why) for path, why in plan.items()}
+    plan = _gc_plan(store)
+    known = {_gc_path_key(path): (path, why) for path, why in plan.items() if not path.is_symlink()}
     foreign = {_gc_path_key(path) for path in plan.foreign}
     chosen, refused = {}, 0
     for name in requested:
         key = _gc_path_key(name)
-        if key in known:
+        if key is not None and key in known:
             chosen[key] = known[key]
             continue
         refused += 1
-        reason = ("not installed by pm" if key in foreign
-                  else "a full gc would keep it" if os.path.lexists(key) else "no such path")
+        reason = ("no such path" if key is None else "not installed by pm" if key in foreign
+                  else "a full gc would keep it")
         print(f"✗ {name}: {reason}")
     if refused:
         print(f"gc: nothing removed; {refused} of the paths given are not a full gc's to collect")
@@ -796,19 +823,30 @@ def _gc_only(store, facts, requested: list[str], *, dry_run: bool) -> int:
     only = {path for path, _why in chosen.values()}
     # The store first, right after the plan: removing large installs takes long enough for a
     # planned one to be back in use, and its tools were judged as released.
-    if only.intersection(plan.store):
-        _gc_store(store, facts, gone=plan.orphans, only=only)
-    if only.intersection(plan.orphans):
-        _orphan_installs(only=only)
-    if only.intersection(plan.generations):
-        collect_generations(repo_root(), only=only)
-    if only.intersection(plan.runtimes):
-        collect_runtime_generations(install_state_dir(repo_root()) / "pm-runtime", only=only)
-    left = sorted(path for path in only if os.path.lexists(path))
-    for path in left:
-        print(f"✗ {native(path)}: still there; it came into use or could not be removed")
+    for planned, collect in (
+        (plan.store, lambda: _gc_store(store, _store_facts(store), gone=plan.orphans, only=only)),
+        (plan.orphans, lambda: _orphan_installs(only=only)),
+        (plan.generations, lambda: collect_generations(repo_root(), only=only)),
+        (plan.runtimes, lambda: collect_runtime_generations(
+            install_state_dir(repo_root()) / "pm-runtime", only=only)),
+    ):
+        if only.intersection(planned):
+            try:
+                collect()
+            except (OSError, RuntimeError, ValueError) as exc:
+                print(f"✗ {exc}")
+    left = {path for path in only if os.path.lexists(path)}
+    for path in sorted(only):
+        print(f"✗ left {native(path)}: it came into use or could not be removed whole" if path in left
+              else f"removed {native(path)}")
     print(f"gc: removed {len(only) - len(left)} of {len(only)} item(s)")
     return 1 if left else 0
+
+
+def _store_facts(store):
+    from pm.lock import Facts
+
+    return _facts() if store.root == _store().root else Facts(store.root / "facts.json")
 
 
 def _gc_installs(*, dry_run: bool) -> int:
@@ -821,24 +859,32 @@ def _gc_installs(*, dry_run: bool) -> int:
     return 0
 
 
+def _gc_without_runtime(args) -> int:
+    """Run a gc that must not touch a tool in the calling interpreter: preparing the PM runtime
+    can install uv and Python into the store and rewrite facts.json."""
+    try:
+        return cmd_gc(args)
+    except ModuleNotFoundError as exc:
+        raise InstallError("gc", f"this Python has no {exc.name}, and this command installs nothing",
+                           "run it as `hermes pm gc`, from the installed Hermes") from exc
+
+
 def cmd_gc(args) -> int:
     from pm.paths import writable_store_root
-    from pm.lock import Facts
     from pm.store import Store
-    store = Store(writable_store_root())
-    facts = _facts() if store.root == _store().root else Facts(store.root / "facts.json")
     dry_run = getattr(args, "dry_run", False)
     if getattr(args, "installs", False):
         return _gc_installs(dry_run=dry_run)
+    store = Store(writable_store_root())
     if only := getattr(args, "only", None):
-        return _gc_only(store, facts, only, dry_run=dry_run)
+        return _gc_only(store, only, dry_run=dry_run)
     if dry_run:
-        plan = _gc_plan(store, facts)
+        plan = _gc_plan(store)
         _report_left_alone(plan.foreign)
         return _print_dry_run(plan.items())
     # Orphans first: a deleted checkout's tool pins are released in this same pass.
     orphans = _orphan_installs()
-    removed, kept = _gc_store(store, facts, gone=orphans)
+    removed, kept = _gc_store(store, _store_facts(store), gone=orphans)
     from hermes_cli.runtime_state import collect_generations
     from pm.environments import install_state_dir
     from pm.paths import repo_root
@@ -1361,6 +1407,8 @@ def main(argv=None) -> int:
             # sync this command ends in is refused for a process whose launcher named its state.
             refuse_dependency_change()
         if not is_runtime():
+            if args.cmd == "gc" and (args.dry_run or args.installs):
+                return _gc_without_runtime(args)
             return run_cli(list(sys.argv[1:] if argv is None else argv))
         return args.func(args)
     except InstallError as exc:
