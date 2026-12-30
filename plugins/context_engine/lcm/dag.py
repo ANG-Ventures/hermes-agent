@@ -27,9 +27,8 @@ from .db_bootstrap import (
     configure_connection,
     ensure_external_content_fts,
     integrity_flagged,
-    refuse_schema_version_too_new,
 )
-from .migrate_once import migrate_once
+from .migrate_once import Opening, index_wants_a_look, migrate_once
 
 _DELETE_SESSION_SCOPE_TABLE = "temp_lcm_delete_session_scope"
 _DELETE_SESSION_SCOPE_INSERT_CHUNK = 512
@@ -169,7 +168,6 @@ class SummaryDAG:
 
     def __init__(self, db_path: str | Path, *, ingest_protection_config=None):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         ensure_lcm_file_permissions(self.db_path)
         self._ingest_protection_config = ingest_protection_config or LCMConfig(database_path=str(self.db_path))
         self._conn: Optional[sqlite3.Connection] = None
@@ -190,8 +188,12 @@ class SummaryDAG:
 
     def _init_db(self):
         self._conn = guard_connection(sqlite3.connect(str(self.db_path), timeout=5.0, check_same_thread=False))
-        refuse_schema_version_too_new(self._conn)
-        configure_connection(self._conn)
+        assert self._conn is not None
+        conn = self._conn
+        opening, index = Opening(conn, self.db_path, "nodes"), build_nodes_fts_spec()
+        configure_connection(conn)
+        if opening.known and not index_wants_a_look(conn, index):
+            return
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS summary_nodes (
                 node_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -219,14 +221,11 @@ class SummaryDAG:
                 value TEXT
             );
         """)
-        ensure_external_content_fts(
-            self._conn,
-            build_nodes_fts_spec(),
-        )
-        assert self._conn is not None
-        migrate_once(self._conn)
+        repair = ensure_external_content_fts(conn, index)
+        migrate_once(conn)
         self._ensure_source_window_columns()
-        self._conn.commit()
+        conn.commit()
+        opening.finish(index, repair)
         ensure_lcm_file_permissions(self.db_path)
 
     def _ensure_source_window_columns(self) -> None:

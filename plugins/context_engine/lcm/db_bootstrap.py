@@ -3345,15 +3345,15 @@ def _defer_structural_rebuild(
 
 def ensure_external_content_fts(
     conn: sqlite3.Connection, spec: ExternalContentFtsSpec, *, now: float | None = None
-) -> None:
+) -> dict[str, Any]:
     # Startup path: throttle the deep integrity-check. Explicit repair callers
     # use ``repair_external_content_fts(..., throttle=False)`` for a forced check.
-    db_path = _database_path_for_connection(conn)
-    if db_path:
+    if db_path := _database_path_for_connection(conn):
         remove_leftover_clones_in_background(db_path)
-    repair_external_content_fts(conn, spec, now=now, throttle=True)
+    result = repair_external_content_fts(conn, spec, now=now, throttle=True)
     if db_path:
         _finish_interrupted_rebuild(conn, spec, db_path)
+    return result
 
 
 def ensure_messages_dedup_columns(conn: sqlite3.Connection) -> None:

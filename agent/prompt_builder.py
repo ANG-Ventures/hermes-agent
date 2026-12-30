@@ -25,6 +25,7 @@ from hermes_constants import (
 
 from agent import skill_folders, skills_refresh
 from agent.cache_bounds import publish_lru
+from agent.git_root import exists_or_denied as _exists_or_denied, find_git_root as _find_git_root, one_git_root_lookup
 from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from hermes_cli import kanban_review_schema as _review_schema
@@ -147,20 +148,6 @@ def _scan_context_content(content: str, filename: str, *, user_authored: bool = 
         return content
     logger.warning("Context file %s blocked: %s", filename, ", ".join(findings))
     return f"[BLOCKED: {filename} contained potential prompt injection ({', '.join(findings)}). Content not loaded.]"
-
-
-def _find_git_root(start: Path) -> Optional[Path]:
-    """Nearest ancestor (or *start* itself) containing ``.git``, else None."""
-    current = start.resolve()
-    # A parent the process may not stat (locked-down /home on shared hosts) is "no .git here", not a crash.
-    return next((p for p in (current, *current.parents) if _exists_or_denied(p / ".git")), None)
-
-
-def _exists_or_denied(path: Path) -> bool:
-    try:
-        return path.exists()
-    except OSError:
-        return False
 
 
 def _is_file_or_denied(path: Path) -> bool:
@@ -2148,8 +2135,9 @@ _CONTEXT_FILE_CANDIDATES = {
 def discover_context_files(cwd_path: Path) -> list[tuple[str, str, Path, Optional[str]]]:
     """Every project-context file on disk as ``(kind, label, path, content)`` in priority order.
     ``content == ""`` means empty or unreadable, ``None`` refused by containment; neither is ever loaded."""
-    return [(kind, label, path, content)
-            for kind, finder in _CONTEXT_FILE_CANDIDATES.items() for label, path, content in finder(cwd_path)]
+    with one_git_root_lookup():
+        return [(kind, label, path, content)
+                for kind, finder in _CONTEXT_FILE_CANDIDATES.items() for label, path, content in finder(cwd_path)]
 
 
 def _context_cwd_path(cwd: Optional[str]) -> Optional[Path]:
@@ -2252,8 +2240,9 @@ def build_context_files_prompt(
         )
         sections = []
     else:
-        sections = [_load_hermes_md(cwd_path, context_length) or _load_agents_md(cwd_path, context_length)
-                    or _load_claude_md(cwd_path, context_length) or _load_cursorrules(cwd_path, context_length)]
+        with one_git_root_lookup():
+            sections = [_load_hermes_md(cwd_path, context_length) or _load_agents_md(cwd_path, context_length)
+                        or _load_claude_md(cwd_path, context_length) or _load_cursorrules(cwd_path, context_length)]
     if not skip_soul:
         sections.append(load_soul_md(context_length, home_override=home_override))
     sections = [s for s in sections if s]
