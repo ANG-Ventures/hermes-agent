@@ -1833,8 +1833,8 @@ def _doctor_retention_text(engine) -> str:
     return "\n".join(lines)
 
 
-def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, keep_shared: bool = False) -> dict[str, int]:
-    """Delete cleanup candidates in one SQLite transaction (``keep_shared``: see ``stage_delete_session_scope``).
+def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, moved=None, still_deleted=None) -> dict[str, int]:
+    """Delete cleanup candidates in one SQLite transaction (``moved``, ``still_deleted``: see ``begin_delete``).
 
     All LCM tables live in the same SQLite database, but the store, DAG, and
     lifecycle helpers use separate connections and commit internally. Cleanup
@@ -1858,8 +1858,7 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, keep_s
         }
 
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        SummaryDAG.stage_delete_session_scope(conn, session_ids, keep_shared=keep_shared)
+        SummaryDAG.begin_delete(conn, session_ids, moved=moved, still_deleted=still_deleted)
         scope_table = SummaryDAG.DELETE_SESSION_SCOPE_TABLE
         # Capture the store_ids about to be deleted so their raw-history chunks
         # can be archived in this same transaction (chunks map to messages by
@@ -1877,19 +1876,19 @@ def _delete_clean_candidates_atomically(engine, session_ids: set[str], *, keep_s
         archive_chunks = getattr(engine, "_archive_chunks_for_messages", None)
         if callable(archive_chunks) and deleted_store_ids:
             archive_chunks(deleted_store_ids, connection=conn)
+        if moved is not None:
+            SummaryDAG.note_deleted_messages(conn, deleted_store_ids)
         nodes_deleted = 0
         purge = getattr(engine, "_purge_embeddings_for_nodes", None)
         while True:
-            deleted_ids = SummaryDAG.delete_node_batch(
-                conn,
-                (),
-                staged_scope=True,
-            )
+            deleted_ids = SummaryDAG.delete_node_batch(conn, (), staged_scope=True, users_delete=moved is not None)
             if not deleted_ids:
                 break
             nodes_deleted += len(deleted_ids)
             if callable(purge):
                 purge(deleted_ids, connection=conn)
+        if moved is not None:
+            SummaryDAG.note_shared_leftovers(conn, sure=moved.failure is None)
 
         lifecycle_scope = "temp_lcm_delete_lifecycle_scope"
         conn.execute(

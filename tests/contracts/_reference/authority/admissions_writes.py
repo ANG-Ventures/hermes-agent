@@ -18,6 +18,17 @@ from ..gateway.turn_facts import drop_open_turn, end_open_turn, hold_overtaking,
 from . import admissions_rows as rows
 from .admissions_results import close_discarded_turn, compact_result, encode_result
 
+def _check_resume_parent(staged, session_id, epoch, cause, parent):
+    turn = staged.scope.get("turn_facts", {}).get(parent) if isinstance(parent, str) else None
+    row = turn and staged.authority["admissions"].get(turn.head_admission_id)
+    if not (cause == "resume" and turn and row and turn.session_id == session_id == row["target_session_id"]
+            and turn.generation == row["generation"] and max(turn.owner_epoch, row["owner_epoch"]) < epoch
+            and row["status"] == "terminal" and row["outcome"] == "interrupted" and turn.reply_row is None
+            and turn.stop_cause in (None, "restart", "crash")
+            and rows._result_key(turn.head_admission_id) not in staged.authority["meta"]):
+        raise AuthorityRefusal("invalid_params", field="resume_of")
+
+
 #: Failpoint between claim's generation bump and the admission start.
 CLAIM_FAILPOINT = "admissions.between-generation-and-start"
 #: Failpoint between worker retirement and the terminal writes in settle and resolve_unknown.
@@ -28,7 +39,7 @@ class AdmissionWritesMixin:
     """The lifecycle writes; mixed into ``InMemoryAdmissionRepository``."""
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None, head: Any = ANY_HEAD,
-              batch: tuple[str, ...] = (), turn_cause: str | None = None) -> ClaimedAdmission | Literal[False] | None:
+              batch: tuple[str, ...] = (), turn_cause: str | None = None, resume_of: str | None = None) -> ClaimedAdmission | Literal[False] | None:
         check_turn_cause(turn_cause)
         batch = check_batch(None if head is ANY_HEAD else head, batch)
         state = self._state()
@@ -58,6 +69,8 @@ class AdmissionWritesMixin:
             if rows.held_requests(authority, session_id) & {row["request_id"] for row in (first, *siblings)}:
                 raise AuthorityRefusal("queue_held")
             entry = session_runtime(authority, rows._bound_id(session_id))
+            if resume_of is not None:
+                _check_resume_parent(staged, session_id, epoch, turn_cause, resume_of)
             queued_epochs = [row["owner_epoch"] for row in (first, *siblings)]
             entry["generation"] += 1
             state.failpoints.hit(CLAIM_FAILPOINT)
@@ -68,7 +81,7 @@ class AdmissionWritesMixin:
             claimed_siblings = tuple(rows.claimed(row, mark, queued_epoch) for row, queued_epoch in zip(siblings, queued_epochs[1:]))
             turn_id = None if turn_cause is None else start_turn(
                 staged.scope, session_id=session_id, head_admission_id=first["admission_id"], owner_epoch=epoch,
-                generation=entry["generation"], cause=turn_cause)
+                generation=entry["generation"], cause=turn_cause, resume_of=resume_of)
             return rows.claimed(first, mark, queued_epochs[0], claimed_siblings, turn_id)
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int, queued_owner_epoch: int | None,

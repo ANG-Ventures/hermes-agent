@@ -1,0 +1,92 @@
+"""A quick snapshot of a board folder that also holds an old database copy nobody can read (t_d821b0b8).
+
+2026-12-30: one ``kanban.db.corrupt.<hash>.bak`` from September cost the whole snapshot and the nightly backup.
+"""
+
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+import hermes_cli.backup as bk
+
+BOARD = "kanban/boards/work/kanban.db"
+SIDE = "kanban/boards/work/kanban.db.corrupt.6222b99ffc7b98de.bak"
+
+
+@pytest.fixture
+def home(tmp_path):
+    root = tmp_path / ".hermes"
+    _database(root / BOARD)
+    return root
+
+
+def _database(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE tasks (id INTEGER PRIMARY KEY, data TEXT)")
+    conn.executemany("INSERT INTO tasks(data) VALUES (?)", [("x" * 900,)] * 200)
+    conn.commit()
+    conn.close()
+
+
+def _unreadable(path: Path) -> None:
+    """SQLite's header and nothing behind it: the backup API refuses to copy it."""
+    path.write_bytes(b"SQLite format 3\0" + b"\xa5" * 8176)
+
+
+def _damaged(path: Path) -> None:
+    """Copied without an error; the copy then fails the integrity check a restore makes."""
+    path.unlink(missing_ok=True)
+    _database(path)
+    data = bytearray(path.read_bytes())
+    data[4096 * 5:4096 * 8] = b"\xa5" * 4096 * 3
+    path.write_bytes(data)
+
+
+def _snapshot(home: Path) -> tuple[Path, dict]:
+    snap = home / "state-snapshots" / str(bk.create_quick_snapshot(hermes_home=home))
+    return snap, json.loads((snap / "manifest.json").read_text())
+
+
+@pytest.mark.parametrize("spoil", [_unreadable, _damaged])
+def test_an_old_copy_beside_a_board_is_left_out_by_name_and_the_rest_is_a_recovery_point(home, capsys, spoil):
+    spoil(home / SIDE)
+    snap, manifest = _snapshot(home)
+
+    assert manifest["left_out"] == [SIDE] and manifest["failed_dbs"] == []
+    assert SIDE in capsys.readouterr().out
+    assert list(manifest["files"]) == [BOARD] and not (snap / SIDE).exists()
+    (home / BOARD).unlink()
+    assert bk.restore_quick_snapshot(snap.name, hermes_home=home) is True
+    assert bk.verify_sqlite_integrity(home / BOARD)["valid"]
+
+
+@pytest.mark.parametrize("spoil", [_unreadable, _damaged])
+def test_a_live_board_that_cannot_be_copied_is_still_a_failed_database(home, capsys, spoil):
+    _database(home / "kanban/boards/other/kanban.db")
+    spoil(home / BOARD)
+    _, manifest = _snapshot(home)
+    assert manifest["failed_dbs"] == [BOARD] and not manifest.get("left_out")
+    assert f"CRITICAL: could not snapshot DB file(s): {BOARD}" in capsys.readouterr().out
+
+
+def test_an_incomplete_snapshot_is_stored_beside_folders_that_are_no_snapshots(home):
+    """Two folders a person put there sort after every date, and took both places kept for incomplete snapshots."""
+    _database(home / "kanban/boards/other/kanban.db")
+    _unreadable(home / BOARD)
+    notes = [home / "state-snapshots" / name for name in ("phantoms-1", "subs-2", "zz-3")]
+    for folder in notes:
+        folder.mkdir(parents=True)
+    snap, _ = _snapshot(home)
+    assert snap.is_dir() and all(folder.is_dir() for folder in notes)
+
+
+def test_a_new_incomplete_snapshot_outlives_renamed_ones(home):
+    _database(home / "kanban/boards/other/kanban.db")
+    _unreadable(home / BOARD)
+    for name in ("keep-1", "keep-2"):
+        snap, _ = _snapshot(home)
+        snap.rename(snap.with_name(name))
+    assert _snapshot(home)[0].is_dir()
