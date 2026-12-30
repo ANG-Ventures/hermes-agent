@@ -178,3 +178,35 @@ class TestModelSetSkewGuard:
         assert excinfo.value.status_code == 503
         assert "restart" in str(excinfo.value.detail).lower()
         assert applied == []
+
+
+class TestDashboardHonoursStaleCodeSwitchGuard:
+    """``model.stale_code_switch_guard`` governs both dashboard endpoints exactly as it governs chat ``/model``."""
+
+    @pytest.fixture
+    def endpoints(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        monkeypatch.setattr(code_skew, "detect_code_skew", lambda: ("abc1234567", "def4567890"))
+        monkeypatch.setattr("hermes_cli.inventory.load_picker_context", dict)
+        monkeypatch.setattr("hermes_cli.inventory.build_model_options_payload", lambda *a, **k: {"providers": []})
+        monkeypatch.setattr(_rt_models, "_apply_model_assignment_sync", lambda *a, **k: {"ok": True})
+        body = _rt_models.ModelAssignment(scope="auxiliary", task="vision", provider="nous", model="some-model",
+                                          confirm_expensive_model=True)
+
+        def configure(value):
+            (tmp_path / "config.yaml").write_text(f"model:\n  stale_code_switch_guard: {value}\n", encoding="utf-8")
+            return {"options": _rt_models.get_model_options, "set": lambda: _rt_models.set_model_assignment(body)}
+
+        return configure
+
+    @pytest.mark.parametrize("endpoint,expected", [("options", {"providers": []}), ("set", {"ok": True})])
+    def test_false_answers_normally_under_skew(self, endpoints, endpoint, expected):
+        assert asyncio.run(endpoints("false")[endpoint]()) == expected
+
+    @pytest.mark.parametrize("endpoint", ["options", "set"])
+    def test_true_still_refuses_under_skew(self, endpoints, endpoint):
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as excinfo:
+            asyncio.run(endpoints("true")[endpoint]())
+        assert excinfo.value.status_code == 503

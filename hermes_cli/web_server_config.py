@@ -582,14 +582,15 @@ def _dashboard_code_skew_guard() -> Optional[str]:
     at boot; after ``hermes update`` replaces the checkout, a first-time lazy import can
     resolve a fresh consumer module against a stale cached dependency -> ImportError.
     Mirrors the gateway's ``_model_switch_skew_guard``: refuse the risky call with an
-    actionable message. Never a false positive (non-git installs return None).
+    actionable message, unless ``model.stale_code_switch_guard: false`` disarms both.
+    Never a false positive (non-git installs return None).
 
     ``/api/model/options`` 500 after the update added ``agent.model_metadata.is_grok_46_family`` while the
     running process kept serving the pre-update module (#86207).
     """
-    from gateway.code_skew import detect_code_skew
+    from gateway.code_skew import refusable_code_skew
 
-    skew = detect_code_skew()
+    skew = refusable_code_skew()
     if not skew:
         return None
     boot_rev, disk_rev = skew
