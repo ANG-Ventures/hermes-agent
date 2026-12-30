@@ -163,6 +163,8 @@ def test_a_send_with_a_priority_that_is_not_confirmed_is_held_until_a_release(b,
     for _ in range(2):
         assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and b.local[:2] == b.issue[:2]
         assert (b.local[2], b.issue[2]) == (theirs if stands == "person" else (75, 2))
+    assert [c["body"].rpartition(" keeps ")[2] for c in b.fake.comments.values() if c["body"].startswith("Hold ended")] == [
+        f"{'this issue' if stands == 'person' else 'the board'}'s text{' and priority' if during else ''}."]   # dropped: Linear's never moved
     assert b.local[0] == (OLD if stands == "person" and not during else AGENT)
     assert b.local[1] == during.get("description", "alpha note")
 

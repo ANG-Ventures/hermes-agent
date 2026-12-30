@@ -11,7 +11,7 @@ import sys
 import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_person as person, kanban_parser
-from tests.hermes_cli.linear_fake import ME, PERSON
+from tests.hermes_cli.linear_fake import ME, PERSON, linear_markdown
 from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, LONG, OLD, Board, _error
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -228,6 +228,17 @@ def test_the_comment_says_that_the_boards_text_ends_the_hold_and_the_older_one_d
     _settled(b)
 
 
+def test_the_comment_says_that_linear_may_reformat_a_typed_description(tmp_path, monkeypatch, all_assignees_spawnable):
+    """Prism e1e9070fc23b: typed as it is there, it is stored with a blank line more, and only a release is left."""
+    b = Board(tmp_path, monkeypatch, real=True)                    # else no description is shown
+    b.edit("--body", "# alpha\nstep")
+    b.fake.person_edit(b.iid, description="bravo step")
+    assert b.sync()["exit"] == 3
+    assert "Linear may reformat a description as it saves it: if the hold stays, use a command above." in b.said()[0]
+    b.fake.person_edit(b.iid, description=linear_markdown("# alpha\nstep"))
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit body"]
+
+
 @STANDS
 def test_the_commands_in_the_comment_name_the_board_and_run_as_they_are(b, stands):
     _collide(b)
@@ -259,6 +270,31 @@ def test_a_person_release_names_who_wrote_the_description_or_set_the_priority(b,
     assert b.sync()["exit"] == 3
     _release(b, "person")
     assert b.events("reprioritized" if field == "priority" else "edited")[-1][1] == f"linear:{OTHER}"
+
+
+@pytest.mark.parametrize("last", ["nobody", "us", "not_in_history"])
+def test_a_person_release_names_nobody_when_the_last_change_of_the_text_has_no_person(b, last):
+    """Prism 8fa5a52cc30a: an older editor of the title, or one of another field, did not write what is taken."""
+    b.fake.person_edit(b.iid, who=OTHER, title="bravo draft")
+    _collide(b)
+    rows = b.fake.edits[b.iid]
+    if last == "not_in_history":
+        rows[:] = [row for row in rows if row["toTitle"] is None]
+        b.fake.person_edit(b.iid, who=OTHER, priority=2)
+    else:
+        rows[-1]["actor"] = {"id": ME} if last == "us" else None
+    _release(b, "person")
+    assert b.local[0] == HUMAN and b.events("edited")[-1] == ({"fields": ["title"]}, "linear:unknown")
+
+
+@pytest.mark.parametrize("who,actor", [(PERSON, PERSON), (OTHER, "unknown")])
+def test_a_person_release_of_both_texts_names_one_person_or_nobody(b, who, actor):
+    b.edit("--title", AGENT, "--body", "alpha step")
+    b.fake.person_edit(b.iid, title=HUMAN)
+    b.fake.person_edit(b.iid, who=who, description="bravo step")
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title body"]
+    _release(b, "person")
+    assert b.events("edited")[-1][1] == f"linear:{actor}"
 
 
 def test_a_person_release_goes_on_when_linear_does_not_say_who_it_was(b):

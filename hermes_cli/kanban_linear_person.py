@@ -628,7 +628,8 @@ def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, fi
         if cap.enrollment(conn) is not None:
             lo.mark_card(conn, card)   # judged by the next flush even when no local edit is pending (an inbound hold)
         whose = "the board's" if stands == "agent" else "this issue's"
-        _end_hold(conn, card, f"it was released with `--stands {stands}`, which keeps {whose} {' and '.join(_named(reason)) or 'text'}")
+        kept = " and ".join(_named(reason)) or ("text and priority" if held_priority else "text")
+        _end_hold(conn, card, f"it was released with `--stands {stands}`, which keeps {whose} {kept}")
     return found
 
 
@@ -673,6 +674,7 @@ def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, re
         text += (f"\n\nTyping the board's {' and '.join(texts)} here ends the hold too, at the board's next sync"
                  f"{'; the priority then waits for a release of its own' if named != texts else ''}. Putting back the "
                  f"{' and the '.join(texts)} from before both edits does not end it.")
+        text += " Linear may reformat a description as it saves it: if the hold stays, use a command above." if "body" in fields else ""
     shown = lo._text_values(lo._texts(transport._wired(rev).payload) or {})
     for f in fields:
         value = shown[f] or "(empty)"
@@ -924,21 +926,20 @@ class PersonEdits:
         return True   # also when it was there already: an earlier send whose reply was lost
 
     def editor(self: Any, card: str, taken: dict) -> str:
-        """Who wrote what a release takes of ``card``'s issue: the last person who changed a text of ``taken`` (a priority, if
-        there is none), else the last one who changed the issue, as for an import. 'unknown' when Linear does not say."""
+        """Who wrote what a release takes of ``card``'s issue: the person of the last change to each text of ``taken`` (to the
+        priority, if there is none). 'unknown' when Linear does not name one, when that change is ours, or for two people."""
         from hermes_cli.kanban_linear_transport import LinearError, TransportRefused
         try:
             data, err, _ = self._request("IssueEditors", _EDITORS, {"id": self._card_iid(card)})
             rows = [] if err else (self._scoped(data.get("issue") or {}).get("history") or {}).get("nodes") or []
         except (LinearError, TransportRefused, lc.TokenRefused, lc.TokenPaced, OSError):
             rows = []
-        people = sorted((h for h in rows if (h.get("actor") or {}).get("id") not in (None, self.me)),
-                        key=lambda h: h.get("createdAt") or "", reverse=True)
+        rows = sorted(rows, key=lambda h: h.get("createdAt") or "", reverse=True)
         wrote = {"title": lambda h: h.get("toTitle") is not None, "body": lambda h: h.get("updatedDescription"),
                  "priority": lambda h: h.get("toPriority") is not None}
-        fields = [f for f in lo.TEXT_FIELDS if f in taken] or list(taken)
-        last = next((h for h in people if any(wrote[f](h) for f in fields)), people[0] if people else None)
-        return last["actor"]["id"] if last else "unknown"
+        last = [next((h for h in rows if wrote[f](h)), {}) for f in [f for f in lo.TEXT_FIELDS if f in taken] or taken]
+        who = {(h.get("actor") or {}).get("id") or "unknown" for h in last}   # an older change is not what is taken
+        return who.pop() if len(who) == 1 and self.me not in who else "unknown"
 
     def _note_editor(self: Any, n: dict, rid: str) -> None:
         """``n``: the own issue of the card with the remote id ``rid``. Who changed a further part did not change the card."""
