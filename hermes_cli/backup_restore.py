@@ -507,8 +507,11 @@ def quick_snapshot_entries(state_files, home: Path, manifest, failed_dbs: list[s
     hold the only copy of its turns), another program's database. They are left out, and that is said, when
     ``state.db`` did not reach ``manifest`` (over the size cap, a failed copy, a copy that could not be made
     whole): the snapshot is then not a copy of the home's sessions at all. On a home with no ``state.db`` nothing
-    else says so, and each is named in ``failed_dbs``."""
+    else says so, and each is named in ``failed_dbs``, as is a database behind a dead link."""
     yield from state_files
+    # A link to a file that is gone: there is a store, and no copy of it. The cron pair names its own.
+    failed_dbs += [rel for rel in state_files if rel.endswith(".db") and rel not in failed_dbs
+                   and (home / rel).is_symlink() and not (home / rel).exists()]
     session_files = quick_session_files(home)
     if "state.db" in manifest:
         yield from (rel for rel in session_files if not folded_into_copy(home / rel))

@@ -2094,8 +2094,6 @@ def _create_quick_snapshot_locked(
             continue
         src = home / rel
         if not src.exists():
-            if src.suffix == ".db" and src.is_symlink():
-                failed_dbs.append(rel)  # a link to a file that is gone: there is a store, and no copy of it
             continue
         if src.is_dir():
             # Walk the directory and record each file individually in the
