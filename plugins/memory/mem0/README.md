@@ -292,7 +292,7 @@ On `backend: hindsight` (`hindsight_backend.py`):
   message ID, are refused before anything is sent. It counts as one forget. Undo: `memory_forget` with the **old** ID and `restore=true`;
   that hides the new text. Edits of edits are undone last one first. The store must have `HINDSIGHT_API_FLEET_CURATE` and
   `HINDSIGHT_API_FLEET_INSTANT_DELIBERATE` on. Both texts, and who changed them when: `HindsightClient.history(memory_id)`; no tool
-  shows it, as with mem0. Proof on Aegis: `python -m plugins.memory.mem0.aegis_probe --apply-aegis --edit`.
+  shows it, as with mem0. Proof on Aegis: `MEM0_AGENT_ID=aegis python -m plugins.memory.mem0.aegis_probe --apply-aegis --edit`.
 - **Hourly caps count attempts sent**, not successes: 50 deletes and 200 forgets (including restores) by default per
   agent. Before sending a change, the client must append and sync one `sent` row to `mem0-destructive-ledger.jsonl`.
   Failure stops the call. Only ledger locks are taken. Waits end with the call's 30 seconds or its cancellation, and
