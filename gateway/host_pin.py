@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import stat
+import threading
 import time
 import uuid
 from collections.abc import Collection, Iterator
@@ -33,6 +34,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from gateway.chat_host_pins import ChatHostPins, clean_host
+from hermes_cli.config_effective import load_user_config_effective
 from persistence import ProfileScope
 from hermes_constants import get_hermes_home
 
@@ -218,13 +220,76 @@ def home_of(persistence: Any) -> Path:
     return Path(scope.profile_dir) if isinstance(scope, ProfileScope) else get_hermes_home()
 
 
+def switched_on(home: Path) -> bool:
+    """Whether ``placement.sessions`` is ``fabric`` in the config of the profile *home* is of. A config that
+    cannot be read is off. The writers that ask (an observed message, `/merge`, a message a restart recovers,
+    `/new`) do, when it is off, exactly what they did before a chat could be placed."""
+    try:
+        return sessions_mode(load_user_config_effective(Path(home) / "config.yaml")) == FABRIC
+    except Exception:   # health: allow BLE001 -- whatever the read raised: off, and the caller writes as before
+        logger.debug("host pin: the config of %s could not be read; placement counts as off", home, exc_info=True)
+        return False
+
+
 def append_outside_a_turn(persistence: Any, session_id: str, message: Any) -> Outside:
     """Append *message*, which no turn wrote (a `/merge` fold, a message a restart recovers), to *persistence*'s
-    transcript of *session_id*, inside ``writing_outside_a_turn`` of the home that store is of: its profile's,
-    whichever profile is bound here. A handle that names no profile is of the current home. Blocking."""
-    with writing_outside_a_turn(home_of(persistence), session_id) as outside:
+    transcript of *session_id*. Off (``switched_on`` of the home that store is of): the append and nothing else.
+    On: inside ``writing_outside_a_turn`` of that home, its profile's, whichever profile is bound here (a handle
+    that names no profile is of the current home). Raises only when the message was not written: once it is, a
+    note that fails is logged, and the caller must not take the write for one that did not happen. Blocking."""
+    try:
+        home = home_of(persistence)
+        on = switched_on(home)
+    except Exception:   # health: allow BLE001 -- the home cannot be told: the write goes on as before
+        on = False
+    if not on:
         persistence.messages.append(session_id, message)
-    return outside
+        return Outside()
+    found, wrote = Outside(), False
+    try:
+        with writing_outside_a_turn(home, session_id) as found:
+            persistence.messages.append(session_id, message)
+            wrote = True
+    except OSError:
+        if not wrote:
+            raise
+        logger.exception("fabric: a message of session %s is written; what the chat is owed of it was not noted",
+                         session_id)
+    return found
+
+
+_late_notes: set = set()    # the threads of ``note_when_free``, until each is done
+
+
+def note_when_free(home: Path, session_id: str) -> None:
+    """A message that is no turn's was written into the gateway's transcript of *session_id* on a thread that may
+    not wait for ``mirror_lock`` (the event loop), and the lock was held: what the chat is owed of it is noted by
+    a thread that waits. That thread writes no message and starts no other; ``late_notes_done`` waits for it."""
+    def note() -> None:
+        try:
+            with mirror_lock(home):
+                _note_outside(home, session_id, Outside())
+        except Exception:   # health: allow BLE001 -- a thread of its own: nobody else hears of it
+            logger.exception("fabric: what session %s is owed of an observed message was not noted", session_id)
+        finally:
+            _late_notes.discard(threading.current_thread())
+    # health: allow HX012 -- the home is the caller's, resolved from the session's store, not from a bound scope
+    thread = threading.Thread(target=note, name="fabric-observed", daemon=True)
+    _late_notes.add(thread)
+    thread.start()
+
+
+async def late_notes_done(wait_s: float = 3.0) -> None:
+    """A gateway that stops waits here, at most *wait_s*, for the notes ``note_when_free`` still owes. Nothing
+    to wait for (always, while no chat can be placed) returns at once."""
+    if not _late_notes:
+        return
+
+    def join() -> None:
+        deadline = time.monotonic() + wait_s
+        for thread in list(_late_notes):
+            thread.join(max(0.0, deadline - time.monotonic()))
+    await asyncio.to_thread(join)
 
 
 def _note_outside(home: Path, session_id: str, found: Outside) -> None:

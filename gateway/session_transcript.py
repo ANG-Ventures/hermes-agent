@@ -12,7 +12,7 @@ import time
 from agent.turn_context import extract_api_content_sidecar
 from gateway import host_pin
 from gateway.session_routing_state import SessionStoreHost
-from hermes_constants import get_hermes_home
+from pathlib import Path
 from session_rules.origin import known_origin
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -176,39 +176,44 @@ class SessionTranscriptMixin(SessionStoreHost):
         (#114266)."""
         if skip_db:
             return
-        if message.get("observed"):
-            self._append_observed(session_id, message)
+        if message.get("observed") and (home := self._placing_home(session_id)) is not None:
+            self._append_observed(home, session_id, message)
             return
         with self._get_transcript_drain_lock():
             self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
 
-    def _append_observed(self, session_id: str, message: dict[str, Any]) -> None:
-        """An adapter's note of a message no turn ran for. An adapter calls this on the event loop, where
-        ``host_pin.mirror_lock`` is taken at once or not at all: when a delivery, a `/merge` or a placement holds
-        it, the note and the row are written by a thread that waits for it. The adapter has accepted the update
-        by then, and the row is not lost for a busy lock."""
+    def _placing_home(self, session_id: str) -> Optional[Path]:
+        """The home of the profile the session is of, when its chats can be placed (``placement.sessions:
+        fabric``). None when they cannot, and when that cannot be told: the row is then written as any other.
+        By the store the row goes to, not by the scope bound here: a bot of one profile observes for a session
+        of another."""
+        try:
+            home = host_pin.home_of(self._persistence_for_session_id(session_id))
+            return home if host_pin.switched_on(home) else None
+        except Exception:   # health: allow BLE001 -- whatever it raised: the row is written as before
+            logger.debug("fabric: the home of session %s could not be told", session_id, exc_info=True)
+            return None
+
+    def _append_observed(self, home: Path, session_id: str, message: dict[str, Any]) -> None:
+        """An adapter's note of a message no turn ran for, in a profile whose chats can be placed: a chat on a
+        pool computer, which never sees this row, is owed a line of it (``host_pin.writing_outside_a_turn``).
+
+        An adapter calls this on the event loop, where ``host_pin.mirror_lock`` is taken at once or not at all.
+        When a delivery, a `/merge` or a placement holds it, the row is still written here and now (after its
+        marker, which needs no lock: a placement that looks later finds it), so a gateway that stops next has
+        it. Only the look for the chat's computer waits for the lock (``host_pin.note_when_free``): a placement
+        that looked before the marker is found by it."""
         wrote = False
         try:
-            # An adapter's note of a message no turn ran for: a chat on a pool computer, which never sees this
-            # row, is owed a line of it (``host_pin.writing_outside_a_turn``).
-            # By the store the row goes to, not by the scope bound here: a bot of one profile observes for a
-            # session of another.
-            home = host_pin.home_of(self._persistence_for_session_id(session_id))
             with host_pin.writing_outside_a_turn(home, session_id), self._get_transcript_drain_lock():
                 self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
                 wrote = True
         except BlockingIOError:
-            def later() -> None:
-                try:
-                    if not wrote:
-                        self._append_observed(session_id, message)
-                    else:       # the row is written; only its note waited for the lock
-                        with host_pin.writing_outside_a_turn(home, session_id):
-                            pass
-                except Exception:   # health: allow BLE001 -- a thread of its own: nobody else hears of it
-                    logger.exception("fabric: an observed message of session %s was not noted", session_id)
-            # health: allow HX012 -- the home and the store are resolved from the session id, not from a bound scope
-            threading.Thread(target=later, name="fabric-observed", daemon=True).start()
+            if not wrote:
+                host_pin.note_mirrored(home, session_id)
+                with self._get_transcript_drain_lock():
+                    self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+            host_pin.note_when_free(home, session_id)
 
     def _follow_reroutes(self, session_id: str) -> str:
         """Follow the compression reroute chain (cycle-guarded)."""
@@ -259,6 +264,7 @@ class SessionTranscriptMixin(SessionStoreHost):
             if _spool_dropped(session_id, dropped) is None:
                 logger.warning("pending fallback failed for replaced state.db transcript on %s", session_id)
         try:
+            from hermes_constants import get_hermes_home
             from session_rescue import divert_session_transcript_jsonl
             divert_session_transcript_jsonl(session_id, remaining, sessions_dir=get_hermes_home() / "sessions")
         except Exception:

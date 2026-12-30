@@ -38,8 +38,13 @@ def _home(store) -> Path:
 
 def _on_a_pool_computer(store, session_id: str) -> Path:
     """The profile placed chats, and the placed file names host-a for the session."""
-    home = _home(store)
+    home = _switched_on(_home(store))
     (home / host_pin.PLACED_FILE).write_text(json.dumps({session_id: HOST}), encoding="utf-8")
+    return home
+
+
+def _switched_on(home: Path) -> Path:
+    (home / "config.yaml").write_text("placement:\n  sessions: fabric\n", encoding="utf-8")
     return home
 
 
@@ -110,7 +115,7 @@ def test_what_merge_folds_into_a_chat_on_a_pool_computer_is_owed_there(store):
         seed_messages(store.persistence, session_id, {"role": "user", "content": text})
         seed_messages(store.persistence, session_id, {"role": "assistant", "content": "noted"})
     store.persistence.sessions.set_title(target.session_id, "target-p")
-    home = _home(store)
+    home = _switched_on(_home(store))
     (home / host_pin.PLACED_FILE).write_text(json.dumps({target.session_id: HOST, mine.session_id: HOST}),
                                              encoding="utf-8")
     runner = object.__new__(GatewayRunner)
@@ -143,7 +148,6 @@ def test_an_observed_message_that_finds_the_lock_busy_on_the_event_loop_is_writt
     """Prism e744921b1977: an adapter observes on the event loop, where the lock is taken at once or not at all. A
     delivery held it, the append raised, and the update, which the adapter had accepted, was lost with its line."""
     import threading
-    from tests.waiting import wait_until
     session_id = store.get_or_create_session(
         SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
     home = _on_a_pool_computer(store, session_id)
@@ -160,12 +164,16 @@ def test_an_observed_message_that_finds_the_lock_busy_on_the_event_loop_is_writt
     async def observe():
         store.append_to_transcript(session_id, {"role": "user", "content": "moved to 15:00", "observed": True})
     asyncio.run(observe())
-    assert _owed(home, session_id) == []            # the lock is held: nothing yet, and nothing raised
+    # Prism 58224d1dc2bb: the row waited with its note on a thread nothing drained, and a gateway that stopped
+    # first lost it. The row is written at once, after its marker; only the look for the computer waits.
+    assert [row["content"] for row in transcript_rows(store.persistence, session_id)
+            if row.get("observed")] == ["moved to 15:00"]
+    assert host_pin.was_mirrored(home, session_id) and _owed(home, session_id) == []
     free.set()
     thread.join()
-    assert wait_until(lambda: _owed(home, session_id) == [HOST])
-    assert wait_until(lambda: [row["content"] for row in transcript_rows(store.persistence, session_id)
-                               if row.get("observed")] == ["moved to 15:00"])
+    asyncio.run(host_pin.late_notes_done())             # what a gateway that stops waits for
+    assert _owed(home, session_id) == [HOST] and not host_pin._late_notes
+    assert len([row for row in transcript_rows(store.persistence, session_id) if row.get("observed")]) == 1
 
 
 def test_new_reads_the_ledger_of_the_home_it_is_given(tmp_path):
@@ -191,3 +199,171 @@ def test_new_says_what_the_conversation_it_ends_is_still_owed(tmp_path):
     line = owed_on_leaving(tmp_path, "s1")
     assert "1 message was delivered into the conversation that just ended while it ran on host-a" in line
     assert _owed(tmp_path, "s1") == [HOST]
+
+
+# ---- Off (``placement.sessions`` is not ``fabric``): each of these writers does what it did before a chat could
+# be placed, whatever the hand-over's files say and whatever its code would raise.
+
+def _never(*_a, **_k):
+    raise AssertionError("code of the hand-over ran in a profile whose chats cannot be placed")
+
+
+@pytest.fixture()
+def off(store, monkeypatch):
+    """A profile that is off and has a placed file all the same (it was on once), every helper of the hand-over
+    raising (the thread of a late note with them)."""
+    from gateway import fabric_turn
+    home = _home(store)
+    (home / "config.yaml").write_text("placement:\n  sessions: local\n", encoding="utf-8")
+    for name in ("writing_outside_a_turn", "mirror_lock", "note_mirrored", "note_unseen", "note_when_free",
+                 "placed_once", "_note_outside"):
+        monkeypatch.setattr(host_pin, name, _never)
+    monkeypatch.setattr(fabric_turn, "with_owed_on_leaving", _never)
+    return home
+
+
+def _named_on_a_computer(home: Path, *session_ids: str) -> None:
+    (home / host_pin.PLACED_FILE).write_text(json.dumps(dict.fromkeys(session_ids, HOST)), encoding="utf-8")
+
+
+def _nothing_of_the_hand_over(home: Path) -> bool:
+    return not any((home / name).exists() for name in (host_pin.UNSEEN_DIR, host_pin.MIRRORED_DIR, host_pin.MIRROR_LOCK))
+
+
+@pytest.mark.parametrize("config", ["placement:\n  sessions: local\n", "", None, ": not yaml ["],
+                         ids=["local", "no key", "no file", "a file that cannot be read"])
+def test_off_an_observed_message_is_written_as_before(store, off, config):
+    (off / "config.yaml").unlink()
+    if config is not None:
+        (off / "config.yaml").write_text(config, encoding="utf-8")
+    session_id = store.get_or_create_session(
+        SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
+    _named_on_a_computer(off, session_id)
+    row = {"role": "user", "content": "moved to 15:00", "observed": True, "timestamp": 1700000000.0}
+
+    async def observe():        # on the event loop, as an adapter does
+        store.append_to_transcript(session_id, dict(row))
+    asyncio.run(observe())
+
+    assert [(r["content"], r.get("observed")) for r in transcript_rows(store.persistence, session_id)] == [
+        ("moved to 15:00", True)]
+    assert _nothing_of_the_hand_over(off) and not host_pin._late_notes
+
+
+def test_off_a_message_a_restart_recovers_is_written_as_before(store, off, monkeypatch):
+    from gateway.shutdown_flush import flush_pending_to_file, recover_gateway_pending
+    entry = store.get_or_create_session(SessionSource(platform=Platform.TELEGRAM, chat_id="5", chat_type="dm", user_id="5"))
+    _named_on_a_computer(off, entry.session_id)
+    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: off / "pending_messages")
+    (off / "pending_messages").mkdir(exist_ok=True)
+    assert flush_pending_to_file({entry.session_key: SimpleNamespace(text="queued when it stopped", source=None)},
+                                 reason="shutdown") == 1
+
+    assert recover_gateway_pending(SimpleNamespace(config=store.config, session_store=store)) == 1
+
+    assert [row["content"] for row in transcript_rows(store.persistence, entry.session_id)] == ["queued when it stopped"]
+    assert _nothing_of_the_hand_over(off)
+
+
+def _merge(store, home, placed: bool):
+    """`/merge target-p` typed in another conversation; (what it answered, the target's session id, the source's)."""
+    from gateway.run import GatewayRunner
+    target_source = SessionSource(platform=Platform.DISCORD, chat_id="123", chat_type="group", user_id="u1",
+                                  user_name="ann", scope_id="g9")
+    source = SessionSource(platform=Platform.DISCORD, chat_id="456", chat_type="group", user_id="u1",
+                           user_name="ann", scope_id="g9")
+    target, mine = store.get_or_create_session(target_source), store.get_or_create_session(source)
+    for session_id, text in ((target.session_id, "the target"), (mine.session_id, "the secret word is KIWI")):
+        seed_messages(store.persistence, session_id, {"role": "user", "content": text})
+        seed_messages(store.persistence, session_id, {"role": "assistant", "content": "noted"})
+    store.persistence.sessions.set_title(target.session_id, "target-p")
+    if placed:
+        _named_on_a_computer(home, target.session_id, mine.session_id)
+    runner = object.__new__(GatewayRunner)
+    runner.adapters, runner._profile_adapters, runner.config = {}, {}, {}
+    runner.session_store = store
+    summarizer = MagicMock()
+    summarizer._generate_summary = lambda history, focus=None: "KIWI SUMMARY"
+    runner._build_merge_summarizer = lambda: summarizer
+    runner._gateway_session_origin_for_id = lambda sid: None
+    runner._evict_cached_agent = MagicMock()
+    runner._resume_target_allowed = AsyncMock(return_value=True)
+    said = asyncio.run(runner._handle_merge_command(MessageEvent(text="/merge target-p", source=source)))
+    return said, target.session_id, mine.session_id
+
+
+def test_off_merge_folds_as_before(store, off):
+    said, target, mine = _merge(store, off, placed=True)
+
+    assert sum("KIWI SUMMARY" in str(row["content"]) for row in transcript_rows(store.persistence, target)) == 1
+    assert len(transcript_rows(store.persistence, mine)) == 3           # its two rows and the marker of the merge
+    assert "pool computer" not in said and HOST not in said
+    assert _nothing_of_the_hand_over(off)
+
+
+def test_off_new_answers_as_before_and_waits_for_nothing(off, monkeypatch):
+    from gateway import fabric_turn
+    monkeypatch.setattr(asyncio, "to_thread", _never)
+    assert asyncio.run(fabric_turn.reply_on_leaving("reset", "s1", lambda: off)) == "reset"
+
+    def no_home():
+        raise RuntimeError("the store cannot say whose the chat is")
+    assert asyncio.run(fabric_turn.reply_on_leaving("reset", "s1", no_home)) == "reset"
+
+
+def test_on_a_line_that_cannot_be_read_does_not_hold_the_reply_of_new(tmp_path, monkeypatch):
+    from gateway import fabric_turn
+
+    def fails(*_a):
+        raise ValueError("a ledger of another shape")
+    monkeypatch.setattr(fabric_turn, "with_owed_on_leaving", fails)
+    assert asyncio.run(fabric_turn.reply_on_leaving("reset", "s1", lambda: _switched_on(tmp_path))) == "reset"
+
+
+def test_a_fold_that_is_written_is_not_taken_for_unwritten_when_its_note_fails(store, monkeypatch):
+    """Prism 4d4e79462b0f: `/merge` rolls its ledger entry back when the fold's append raises, so that a retry
+    folds again. The note of what the chat is owed raised after the fold was committed (a first placement began
+    meanwhile), and the retry folded the same summary a second time."""
+    _switched_on(_home(store))
+    looks = iter([False, True])
+    monkeypatch.setattr(host_pin, "placed_once", lambda _home: next(looks))        # a first placement, meanwhile
+
+    def cannot_note(*_a):
+        raise OSError("the markers folder cannot be written")
+    monkeypatch.setattr(host_pin, "_note_outside", cannot_note)
+
+    said, target, _mine = _merge(store, _home(store), placed=False)
+
+    assert "Merged" in said or "merged" in said
+    assert sum("KIWI SUMMARY" in str(row["content"]) for row in transcript_rows(store.persistence, target)) == 1
+    monkeypatch.setattr(host_pin, "placed_once", lambda _home: False)
+    again = asyncio.run(_again(store))
+    assert sum("KIWI SUMMARY" in str(row["content"]) for row in transcript_rows(store.persistence, target)) == 1, again
+
+
+async def _again(store):
+    from gateway.run import GatewayRunner
+    runner = object.__new__(GatewayRunner)
+    runner.adapters, runner._profile_adapters, runner.config = {}, {}, {}
+    runner.session_store = store
+    summarizer = MagicMock()
+    summarizer._generate_summary = lambda history, focus=None: "KIWI SUMMARY"
+    runner._build_merge_summarizer = lambda: summarizer
+    runner._gateway_session_origin_for_id = lambda sid: None
+    runner._evict_cached_agent = MagicMock()
+    runner._resume_target_allowed = AsyncMock(return_value=True)
+    source = SessionSource(platform=Platform.DISCORD, chat_id="456", chat_type="group", user_id="u1",
+                           user_name="ann", scope_id="g9")
+    return await runner._handle_merge_command(MessageEvent(text="/merge target-p", source=source))
+
+
+def test_a_fold_whose_marker_cannot_be_written_is_not_written(store):
+    """The other side: the marker comes first, and a message is not written without it."""
+    home = _on_a_pool_computer(store, "s1")
+    (home / host_pin.MIRRORED_DIR).write_text("a file where the markers folder goes", encoding="utf-8")
+    wrote = []
+    persistence = SimpleNamespace(scope=store.persistence.scope,
+                                  messages=SimpleNamespace(append=lambda *_a: wrote.append(_a)))
+    with pytest.raises(OSError):
+        host_pin.append_outside_a_turn(persistence, "s1", "the fold")
+    assert wrote == []
