@@ -41,8 +41,9 @@ WORKER_ENV = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE")
 _CARD = re.compile(r"(?:^|/)(?:kb-)?(t_[0-9a-f]{8})(?=/|$|[-_.])")
 _BLOCK = re.compile(r"^=== (\S+) \((failed|ok)\) ===$")
 _SNAPSHOT = re.compile(r"\S*hermes-check-(?:tree-[^/\\\s]+[/\\]tree|slice-[^/\\\s]+)[/\\]?")
-# Any other temp path: a lint's self-test prints the random names it made, and main can be red on one.
-_TEMP = re.compile(re.escape(tempfile.gettempdir()) + r"[/\\][^\s'\":;,)]*")
+# Any other temp path: a lint's self-test prints the random names it made, and main can be red on one. Only where a path
+# starts: ``scripts/tmp/a.py`` is a file of the repository. macOS resolves its temp directory to /private/...
+_TEMP = re.compile(r"(?<![^\s'\"(\[=:,])(?:/private)?" + re.escape(tempfile.gettempdir()) + r"[/\\][^\s'\":;,)]*")
 # ``:27:5`` or ``:27,31`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits
 # inside a name, a rule id or an address (``test_case2.py``, ``E402``, ``10.0.0.5:8080``) say which finding it is and stay.
 _POSITION = re.compile(r"(?<!\d):\d+(?::\d+|(?:,\d+)+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")

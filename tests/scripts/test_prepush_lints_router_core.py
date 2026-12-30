@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 
 import pytest
 
-from tests.scripts.test_code_health_cli import REPO, _add_engine, _commit, _git, _init, _load_checker, _write
+from tests.scripts.test_code_health_cli import REPO, _add_engine, _commit, _git, _init, _load_checker, _sh, _write
 from tests.scripts.test_prepush_lints import _push
 
 _CORE = ".github/router-core"
@@ -65,6 +66,13 @@ def test_a_push_that_adds_a_router_core_finding_is_refused(repo, files, check, s
     done = _push(repo, _commit(repo, files))
     assert done.returncode == 1, done.stderr
     assert f"=== {check} ===" in done.stderr and said in done.stderr, done.stderr
+
+
+def test_the_whole_tree_run_on_a_commit_reaches_the_scan(repo):
+    """The self-test commits to a repo of its own; the snapshot's GIT_DIR must not answer for it."""
+    sha = _commit(repo, {"agent/new.py": _SPAWN.format("go")})
+    done = _sh(repo, sys.executable, "scripts/check", "--only", "spawn-site", "--commit", sha)
+    assert done.returncode == 1 and "agent/new.py:5: go: ungated ssh spawn (1x)" in done.stdout, done.stdout + done.stderr
 
 
 @pytest.mark.parametrize(("name", "said"), [("lint-registry-parity.py", "FAIL lint-registry-parity.py"), ("PIN.json", "FAIL PIN.json")])

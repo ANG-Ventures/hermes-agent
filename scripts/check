@@ -227,7 +227,9 @@ class _Job:
 
 def _run(job: _Job) -> tuple[int, str]:
     if job.first is not None:
-        code, output = _run(replace(job, argv=job.first, first=None))
+        # A self-test builds git repos of its own: the snapshot's GIT_DIR would answer for them.
+        clean = {k: v for k, v in (job.env or os.environ).items() if not k.startswith("GIT_")}
+        code, output = _run(replace(job, argv=job.first, env=clean, first=None, only=None))
         if code != 0:
             return code, output
     if job.only is not None:
