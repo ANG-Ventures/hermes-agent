@@ -9,7 +9,10 @@ import json
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tarfile
+import threading
 import time
 import zipfile
 
@@ -273,6 +276,99 @@ def test_a_dry_run_or_another_board_writes_nothing(fake, tmp_path, monkeypatch):
         assert "the board here is" in _run(*argv, "--db", str(db))["stderr"]
     assert _run("run", "--dry-run", "--closed-before", str(CUT))["exit"] == 2
     assert not list(other.rglob("*.db*"))                                    # neither created nor migrated
+
+
+# --- a board and an archive others use meanwhile (t_43dee910) ------------------------------------------------------------
+WRITER = """
+import sys, threading, time
+from hermes_cli import kanban_db as kb
+stop, worst, n, conn = threading.Event(), 0.0, 0, kb.connect()
+threading.Thread(target=lambda: (sys.stdin.read(), stop.set()), daemon=True).start()
+while not stop.wait(0.05):
+    asked = time.monotonic()
+    with kb.write_txn(conn):
+        worst = max(worst, time.monotonic() - asked)
+        conn.execute("INSERT INTO task_events (task_id, kind, created_at) VALUES ('t_00000000', 'x', 1)")
+    n += 1
+    if n == 1:
+        print("up", flush=True)
+print(n, worst)
+"""
+
+
+@contextlib.contextmanager
+def _reader(seconds=None):
+    """A job that scans the archive: one read transaction, for ``seconds`` or until the block ends."""
+    done = threading.Event()
+    with contextlib.closing(sqlite3.connect(_archive(), isolation_level=None, check_same_thread=False)) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS older (x)")
+        conn.execute("BEGIN")
+        conn.execute("SELECT * FROM older").fetchall()
+        thread = threading.Thread(target=lambda: (done.wait(seconds), conn.execute("COMMIT")))
+        thread.start()
+        try:
+            yield
+        finally:
+            done.set()
+            thread.join()
+
+
+def test_a_run_ends_while_others_write_the_board_and_read_the_archive(fake):
+    """The archive's COMMIT waits for its readers. One of 5 s failed the run, with the board's write lock held for it."""
+    with _open(write=True) as conn:
+        for card in (f"t_0001{n:04x}" for n in range(60)):
+            conn.execute("INSERT INTO tasks (id, title, status, created_at, completed_at) VALUES (?, 'x', 'done', ?, ?)",
+                         (card, AGO, AGO))
+            conn.execute("INSERT INTO kanban_linear_out_excluded (card) VALUES (?)", (card,))
+            conn.executemany("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'a', ?, 1)",
+                             [(card, f"{n} of {card}") for n in range(5)])
+    before = _comments()
+    old = sorted(before.keys() - {A, B, FRESH})
+    with _open() as conn:
+        was = {card: kar.digest(kar.exact_rows(conn, "SELECT * FROM task_comments WHERE task_id = ?", (card,))) for card in old}
+    with subprocess.Popen([sys.executable, "-c", WRITER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as writer:
+        assert writer.stdout.readline() == "up\n"
+        with _reader(ca.ARCHIVE_WAIT_S + 1.5):
+            got = _run()
+        written, longest = writer.communicate()[0].split()
+    assert (got.get("cards"), got.get("comments"), got.get("skipped")) == (63, 306, {}), got
+    assert int(written) > 20 and float(longest) < 2, (written, longest)
+    assert _comments() == {card: before[card] for card in (A, B, FRESH)}
+    with _open() as conn:
+        assert {card: mark for card, (_, mark) in ca.moved(conn).items()} == was
+    assert ca.unheld(kb.kanban_db_path(), _archive()) == []
+    assert _run("restore", "--all")["restored"] == old and _comments() == before
+
+
+def test_an_archive_that_stays_in_use_is_a_named_refusal_and_the_next_run_moves_them(fake, monkeypatch):
+    before = _comments()
+    monkeypatch.setattr(ca, "GIVE_UP_S", 0)
+    with _reader():
+        got = _run()
+        assert got["exit"] == 2 and f"{ca.BUSY}: " in got["stderr"] and "run it again" in got["stderr"], got
+        with _open(write=True) as conn:     # and nothing is locked any more
+            conn.execute("UPDATE tasks SET title = 'x' WHERE id = ?", (A,))
+    assert _comments() == before and not _moved()
+    assert _run()["cards"] == 3
+
+
+def test_what_changes_between_the_copy_and_the_delete_stays(fake, monkeypatch):
+    before, store = _comments(), ca._store
+    monkeypatch.setenv("HERMES_KANBAN_BUSY_TIMEOUT_MS", "500")   # a copy made under the board's lock would wait for itself
+
+    def then_changed(*args):
+        store(*args)
+        with _open(write=True) as conn:
+            conn.execute("INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?, 'b', 'late', 5)", (LONE,))
+            conn.execute("UPDATE tasks SET status = 'todo', completed_at = NULL WHERE id = ?", (OLD,))
+
+    with monkeypatch.context() as m:
+        m.setattr(ca, "_store", then_changed)
+        got = _run()
+    assert got["cards"] == 0 and list(got["skipped"]) == [LONE] and not _moved()
+    now = _comments()
+    assert (now[OLD], now[UP], now[LONE][:2]) == (before[OLD], before[UP], before[LONE])
+    assert _run()["cards"] == 1 and _moved() == [LONE]
 
 
 # --- readers -----------------------------------------------------------------------------------------------------------

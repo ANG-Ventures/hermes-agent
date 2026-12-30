@@ -67,6 +67,29 @@ _PRUNE_TX_BATCH = 200
 
 # A step of the index scrub that cannot have the write lock within this leaves the rest to the next call.
 _INDEX_SCRUB_PATIENCE_S = 5.0
+# Calls of ``scrub_index`` in a row without one step that log a line, once: five minutes of the gateway's ticks.
+INDEX_SCRUB_STALLED_CALLS = 5
+
+
+def _scrub_steps(holder, budget_s: float) -> tuple[int, bool]:
+    """Steps of the index scrub until it is done, the time is up or something stops it -> how many, and whether done."""
+    deadline = time.monotonic() + budget_s
+    steps = 0
+    while True:
+        if steps % CHECKPOINT_STEPS == 0 and not room_for_steps(holder):
+            return steps, False
+        began = time.monotonic()
+        try:
+            done = holder._execute_write(scrub_index_step, patience_s=_INDEX_SCRUB_PATIENCE_S)
+        except sqlite3.OperationalError as exc:
+            if is_sqlite_lock_error(exc):
+                return steps, False
+            raise
+        steps += 1
+        took = time.monotonic() - began
+        if done or time.monotonic() + took >= deadline:
+            return steps, bool(done)
+        time.sleep(took)  # off the write lock for as long as it was held
 
 
 def _group_lineage_batches(
@@ -642,24 +665,13 @@ class SQLiteSessionMaintenance(SessionPortability):
                 return True
             if holder._fts_stale:  # set aside as damaged: its rebuild drops the words, and no merge may touch it
                 return False
-            deadline = time.monotonic() + budget_s
-            step = 0
-            while True:
-                if step % CHECKPOINT_STEPS == 0 and not room_for_steps(holder):
-                    return False
-                step += 1
-                began = time.monotonic()
-                try:
-                    if holder._execute_write(scrub_index_step, patience_s=_INDEX_SCRUB_PATIENCE_S):
-                        return True
-                except sqlite3.OperationalError as exc:
-                    if is_sqlite_lock_error(exc):
-                        return False
-                    raise
-                took = time.monotonic() - began
-                if time.monotonic() + took >= deadline:
-                    return False
-                time.sleep(took)  # off the write lock for as long as it was held
+            steps, done = _scrub_steps(holder, budget_s)
+            holder._index_scrub_stalled = 0 if steps or done else holder._index_scrub_stalled + 1
+            if holder._index_scrub_stalled == INDEX_SCRUB_STALLED_CALLS:
+                logger.warning("The words of deleted sessions are still in the search index of %s: clearing them got nowhere "
+                               "in %d tries in a row, because other connections keep the store busy or the disk is short of "
+                               "room. It goes on by itself when that ends", holder.db_path, INDEX_SCRUB_STALLED_CALLS)
+            return done
 
     def compact_settled_results(self) -> int:
         with translated():

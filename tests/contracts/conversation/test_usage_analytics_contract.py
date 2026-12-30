@@ -153,7 +153,7 @@ def test_usage_ledger_lists_main_loop_and_task_rows(backend, scope_a):
         assert all(before <= usage.pop("last_seen") <= after for usage in row["usage"])
 
     def usage(model, provider, task, input_tokens, output_tokens, cache_read=0, reasoning=0, estimated=0.0):
-        return {"model": model, "billing_provider": provider, "task": task, "api_call_count": 1, "input_tokens": input_tokens,
+        return {"model": model, "billing_provider": provider, "billing_name": None, "task": task, "api_call_count": 1, "input_tokens": input_tokens,
                 "output_tokens": output_tokens, "cache_read_tokens": cache_read, "reasoning_tokens": reasoning,
                 "estimated_cost_usd": estimated, "actual_cost_usd": 0.0}
 
@@ -185,7 +185,7 @@ def test_per_call_rows_carry_actual_cost_and_cost_labels(backend, scope_a):
 
 def _usage_row(session_id: str, model: str, provider: str, input_tokens: int, output_tokens: int, *, base_url: str = "",
                cache_read: int = 0, reasoning: int = 0, estimated: float = 0.0) -> dict[str, Any]:
-    return {"session_id": session_id, "model": model, "billing_provider": provider, "billing_base_url": base_url, "billing_mode": "",
+    return {"session_id": session_id, "model": model, "billing_provider": provider, "billing_name": None, "billing_base_url": base_url, "billing_mode": "",
             "api_call_count": 1, "input_tokens": input_tokens, "output_tokens": output_tokens, "cache_read_tokens": cache_read,
             "cache_write_tokens": 0, "reasoning_tokens": reasoning, "estimated_cost_usd": estimated, "actual_cost_usd": 0.0,
             "cost_status": None, "cost_source": None}
@@ -211,6 +211,23 @@ def test_insight_model_usage_reads_every_row_at_or_after_the_bound(backend, scop
     assert _bag(model_usage(started_since=C + 10)) == _bag(later)
     # CONTRACT: an empty window reads no rows.
     assert model_usage(started_since=FAR) == []
+
+
+def test_a_billing_name_labels_the_usage_row_and_is_no_route(backend, scope_a):
+    store = backend.open(scope_a)
+    ledger, model_usage = _reads(store, "usage_ledger", "insight_model_usage")
+    _session(backend, scope_a, store, "n-1", C + 5)
+    route = BillingRoute("m-a", "custom", "http://box/v1")
+    for name in (None, "my-box", None):
+        store.usage.queue_usage(SessionId("n-1"), UsageDelta(tokens=TokenCounts(input_tokens=10), api_call_count=1, route=route, billing_name=name))
+    assert store.usage.flush_usage()
+    # CONTRACT: the name is outside the row's key (calls before and after it share the row) and a call without one keeps it.
+    (session,) = ledger(started_after=C)
+    for (row,) in (session["usage"], model_usage(started_since=C)):
+        assert (row["billing_provider"], row["billing_name"], row["api_call_count"]) == ("custom", "my-box", 3)
+    # CONTRACT: what a resume reads is the dispatch route, never the name.
+    assert store.usage.recent_route(SessionId("n-1")).route == route
+    assert store.sessions.get(SessionId("n-1")).billing_provider == "custom"
 
 
 # ── insights reads over sessions and messages ─────────────────────────────────

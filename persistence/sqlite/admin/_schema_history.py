@@ -312,6 +312,7 @@ SCHEMA_HISTORY: dict[str, _TableHistory] = {
             ('+', 'cache_write_tokens_unknown', 'cache_read_tokens_unknown'),
             ('+', 'usage_unknown', 'cache_write_tokens_unknown'),
         )),
+        ('04 2026-12-30T15:00Z t_d9bea7ff', (('+', 'billing_name', 'usage_unknown'),)),
         ),
     ),
 }

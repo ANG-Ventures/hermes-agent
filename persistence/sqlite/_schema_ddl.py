@@ -363,6 +363,9 @@ CREATE TABLE IF NOT EXISTS session_model_usage (
     cache_read_tokens_unknown INTEGER NOT NULL DEFAULT 0,
     cache_write_tokens_unknown INTEGER NOT NULL DEFAULT 0,
     usage_unknown INTEGER NOT NULL DEFAULT 0,
+    -- The name the calls are billed under when it is not billing_provider (a named custom
+    -- endpoint dispatches as 'custom'). Display and pricing only: a resume reads the route columns.
+    billing_name TEXT,
     PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
 );
 
