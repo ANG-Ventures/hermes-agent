@@ -76,7 +76,7 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
   - The daily deep check is off by default (t_d44ec599): config.py `DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS` is -1, upstream 24.
     Canary: tests/context_engine/test_lcm_index_check_interval.py.
   - `/lcm doctor deep`, `doctor repair`, `doctor repair apply` and `backup` copy the live file, so while a gateway runs they
-    say so and stop unless `--i-know` ends the command (command.py `_COPIES_THE_LIVE_FILE`, t_d44ec599).
+    say so and stop unless `--i-know` ends the command (deep_check.py `ask_before_a_copy`, t_d44ec599).
   - FTS rebuild beside the live index (t_01b29a43, 2026-12-27): fts_rebuild.py (fork-only). Upstream rebuilds in one
     statement under the write lock. db_bootstrap.py uses it for more than INLINE_STRUCTURAL_REBUILD_MAX_ROWS rows
     (`_rebuild_beside`) and finishes an interrupted one at engine start; its drop and stale-trigger helpers moved to

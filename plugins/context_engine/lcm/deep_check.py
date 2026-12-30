@@ -141,6 +141,36 @@ def live_gateway() -> int | None:
     return next((pid for home in (get_hermes_home(), get_default_hermes_root()) if (pid := live_gateway_pid_for_home(home))), None)
 
 
+_CLONES = "clones the whole live lcm.db, once per search index; the next save can wait for seconds"
+_COPIES_THE_LIVE_FILE = {
+    "doctor deep": _CLONES,
+    "doctor repair": f"{_CLONES}. Where nothing can clone, it checks the live file itself, which blocks every save meanwhile",
+    "doctor repair apply": f"writes a full copy of the live lcm.db first, as large as the file. Then it {_CLONES}",
+    "backup": "writes a full copy of the live lcm.db, as large as the file",
+}
+
+
+def ask_before_a_copy(command_line: str, engine: Any) -> tuple[list[str], str]:
+    """``(the /lcm command's words without --i-know, what to say instead of running it)``. A command that copies the live file
+    says what that costs and stops while a gateway is running, unless ``--i-know`` ends it."""
+    tokens = command_line.split()
+    asked = tokens[:-1] if tokens and tokens[-1].lower() == "--i-know" else tokens
+    command = " ".join(asked).lower()
+    if (cost := _COPIES_THE_LIVE_FILE.get(command)) is None:
+        return tokens, ""
+    pid = None if asked is not tokens else live_gateway()
+    if pid is None:
+        logger.warning("/lcm %s starts: it %s", command, cost)
+        return asked, ""
+    return asked, "\n".join([
+        f"LCM {command}",
+        "status: refused",
+        f"reason: a gateway is running (pid {pid}) and this {cost}",
+        f"database_size: {Path(engine._store.db_path).stat().st_size >> 20} MiB",
+        f"note: nothing was done; `/lcm {command} --i-know` runs it anyway",
+    ])
+
+
 def _live_databases(home: Path) -> list[Path]:
     """This profile's lcm.db first, then every other profile's, also where its ``.env`` sets LCM_DATABASE_PATH."""
     from agent.secret_scope import build_profile_secret_scope
