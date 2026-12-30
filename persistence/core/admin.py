@@ -425,7 +425,11 @@ class StoreAdmin(Protocol):
         ...
 
     def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
-        """Move the file of each of ``session_ids`` from its place beside this store into ``sessions/.trash`` as ``*.replaced``, which nothing deletes on its own: what an import, a snapshot restore and the update guard do, after they replaced this store, with the files the store they replaced had named. The caller holds the home's maintenance reservation. No row changes, a session with no file at its place is passed over, and one whose file cannot be moved (it is in use, there is no trash, its place is a link out of the home) is left where it is and named with the reason."""
+        """Move the file of each of ``session_ids`` from its place beside this store into ``sessions/.trash`` as ``*.replaced``, which nothing deletes on its own: what an import, a snapshot restore and the update guard do, after they replaced this store, with the files the store they replaced had named. The caller holds the home's maintenance reservation. No row changes, a session with no file at its place is passed over, and one whose file cannot be moved (it is in use, it cannot be written, there is no trash, its place is a link out of the home) is left where it is and named with the reason."""
+        ...
+
+    def keep_aside(self, home: Path) -> Path:
+        """Move this file, a session's own file that lies at no session's place and that no registry names (an import took it out of an archive, a restore copied it out of a snapshot), into ``sessions/.trash`` of ``home`` as ``*.replaced`` and say where it is: it may hold the only copy of its turns, so it is carried, never dropped, and never put at a session's place, where the registry of the home does not name it. ``sessions/.trash`` is made when the home has none. Nothing deletes it but ``hermes sessions purge``. ``OSError`` when it cannot be moved; the file is then as it was."""
         ...
 
     def is_session_file(self) -> bool:

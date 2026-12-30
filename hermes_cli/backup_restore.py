@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import time
 import zipfile
 from collections.abc import Iterable, Mapping
 from contextlib import ExitStack, contextmanager, suppress
@@ -538,7 +539,21 @@ def _own_word_session_file(path: Path) -> bool:
 def sessions_named_by(db_path: Path) -> list[str]:
     """The sessions a ``state.db`` says are in files of their own, in one read. ``CopyNotWhole`` when that cannot
     be told: a COPY that cannot say it is not put into a home."""
-    return _file_door(db_path).sessions_named_in_files()
+    door = _file_door(db_path)
+    if not hasattr(door, "sessions_named_in_files"):  # a chat left open over the update that brought this code
+        raise CopyNotWhole(None, "restart", "this process loaded Hermes's storage code before an update and cannot "
+                                            "say which sessions a state.db names in files: restart it and run this again")
+    return door.sessions_named_in_files()
+
+
+def not_whole_reason(what: str, exc: CopyNotWhole) -> str:
+    """Why ``what`` (the ``state.db`` of an archive or of a snapshot) is not put into a home, as what happened: only
+    one that names a session is said to name one."""
+    if exc.reason == "restart":
+        return str(exc)
+    if exc.reason == "registry":
+        return f"{what} cannot be read as a session database ({exc.__cause__ or exc})"
+    return f"{what} names a session in a file of its own and cannot be brought to hold it ({exc})"
 
 
 def replaced_registry(db_path: Path) -> list[str]:
@@ -570,8 +585,9 @@ def set_replaced_aside(db_path: Path, named: list[str]) -> list[str]:
             for session_id, why in done.left]
 
 
-_WHOLE_PREFIX = ".state-whole-"
+_WHOLE_PREFIX, _MEMBER_PREFIX = ".state-whole-", ".import-session-"
 _STAGING_MARK = ".hermes-staging"
+_STAGING_KEPT_S = 24 * 3600  # a younger folder may be a running import's: one is made before the reservation is held
 
 
 def mark_staging(folder: Path) -> None:
@@ -580,14 +596,24 @@ def mark_staging(folder: Path) -> None:
     (folder / _STAGING_MARK).write_bytes(os.fsencode(folder.name))
 
 
-def _left_by_a_killed_run(home: Path) -> list[Path]:
-    """The staging folders in ``home`` that hold the marker of the run that made them."""
-    left = []
-    for folder in home.glob(f"{_WHOLE_PREFIX}*"):
-        with suppress(OSError):
-            if not folder.is_symlink() and (folder / _STAGING_MARK).read_bytes() == os.fsencode(folder.name):
-                left.append(folder)
-    return left
+@contextmanager
+def _staging(folder: Path, prefix: str):
+    """A marked staging folder of this run's own in ``folder``, removed when the run is done with it."""
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=folder) as work:
+        mark_staging(Path(work))
+        yield Path(work)
+
+
+def sweep_staging(folder: Path) -> None:
+    """Remove from ``folder`` the staging folders a killed run left more than a day ago: those that hold the marker
+    of the run that made them. One listing of ``folder``; a killed run's folder can hold a full ``state.db``."""
+    with suppress(OSError):
+        for entry in list(os.scandir(folder)):
+            with suppress(OSError):
+                if (entry.name.startswith((_WHOLE_PREFIX, _MEMBER_PREFIX)) and not entry.is_symlink()
+                        and Path(entry.path, _STAGING_MARK).read_bytes() == os.fsencode(entry.name)
+                        and time.time() - entry.stat(follow_symlinks=False).st_mtime > _STAGING_KEPT_S):
+                    shutil.rmtree(entry.path, ignore_errors=True)
 
 
 def _copied_leaving_nothing(src: Path, dst: Path) -> bool:
@@ -625,21 +651,19 @@ def whole_state_db(source: Path, home: Path, fetch: Callable[[Path], Any], *, ta
     folder of its own under ``home`` (never beside ``source``: a snapshot is not written in), with every file it
     names folded in; ``fetch(folder)`` is what brings each named file there (``StoreAdmin.make_whole``). With
     ``take`` the caller owns ``source`` and it is moved, not copied. ``CopyNotWhole`` when it cannot be made
-    whole; nothing in ``home`` but that folder was touched, and a kill leaves the folder for the next call, which
-    knows it by the marker written into it (``mark_staging``) and removes no other folder."""
+    whole; nothing in ``home`` but that folder was touched, and a kill leaves the folder for a later call, which
+    knows it by the marker written into it (``mark_staging``) and removes no other folder (``sweep_staging``)."""
+    sweep_staging(home)
     if not sessions_named_by(source):
         yield source
         return
-    for stale in _left_by_a_killed_run(home):  # the caller holds the home's reservation: no other is in use
-        shutil.rmtree(stale, ignore_errors=True)
-    with tempfile.TemporaryDirectory(prefix=_WHOLE_PREFIX, dir=home) as work:
-        mark_staging(Path(work))
-        copy = Path(work) / "state.db"
+    with _staging(home, _WHOLE_PREFIX) as work:
+        copy = work / "state.db"
         if take:
             os.replace(source, copy)
         elif not _copied_leaving_nothing(source, copy):
             raise CopyNotWhole(None, "staging", f"{source} could not be copied to be made whole")
-        _file_door(copy, read_only=False).make_whole(fetch(Path(work)))
+        _file_door(copy, read_only=False).make_whole(fetch(work))
         yield copy
 
 
@@ -651,24 +675,26 @@ def _member_to(zf: zipfile.ZipFile, member: str, dest: Path) -> None:
 
 
 class SessionFileMembers:
-    """The session files of one archive during an import into the install at ``root``. None is ever written into
-    a home: one that the archive's ``state.db`` of the same home names is folded into that ``state.db`` before
-    it is put into the home (``fetch``); any other is left out, and that is said (``left_out``)."""
+    """The session files of one archive during an import into the install at ``root``. None is ever written to a
+    session's place in a home: one that the archive's ``state.db`` of the same home names is folded into that
+    ``state.db`` before it is put into the home (``fetch``); any other is carried into the home's ``sessions/.trash``,
+    and that is said (``left_out``)."""
 
     def __init__(self, zf: zipfile.ZipFile, root: Path) -> None:
         self.zf, self.root, self._named = zf, root, {}
+        sweep_staging(root)
 
     def _names(self, state_member: str) -> Optional[frozenset[str]]:
         """The sessions the archive's ``state_member`` says are in files; None when the archive has no such
         member. None are known when it cannot be told: that member then fails on its own."""
         if state_member not in self._named:
             self._named[state_member] = None
-            with suppress(KeyError), tempfile.TemporaryDirectory(dir=self.root, prefix=".import-session-") as work:
+            with suppress(KeyError), _staging(self.root, _MEMBER_PREFIX) as work:
                 self.zf.getinfo(state_member)
                 self._named[state_member] = frozenset()
-                _member_to(self.zf, state_member, Path(work) / "state.db")
+                _member_to(self.zf, state_member, work / "state.db")
                 with suppress(PersistenceError):
-                    self._named[state_member] = frozenset(sessions_named_by(Path(work) / "state.db"))
+                    self._named[state_member] = frozenset(sessions_named_by(work / "state.db"))
         return self._named[state_member]
 
     def left_out(self, member: str, target: Path) -> Optional[str]:
@@ -676,17 +702,20 @@ class SessionFileMembers:
         the archive's ``state.db`` of the same home does not name and that is not a session's own file by the
         file's own word (read from a copy taken out of the archive), at a place where no session's file is: none
         by the word of the file that lies there, and none the home's ``state.db`` names. Else why it is not
-        written into the home.
-        Empty for one the archive holds a ``state.db`` of the same home for: that ``state.db`` takes the file in
-        when it names it, whatever the file holds (one it cannot take in fails that ``state.db``), and holds the
-        session itself when it does not (the file is then what a fold left behind, and that is said)."""
+        written to its place in the home.
+        Empty for one the archive's ``state.db`` of the same home names: that ``state.db`` takes the file in,
+        whatever the file holds (one it cannot take in fails that ``state.db``). A session's own file that
+        ``state.db`` does not name may hold the only copy of its turns (a restore or a kill left it in its shard,
+        and a backup carries it on purpose): it is carried into the home's ``sessions/.trash``, where
+        ``hermes sessions purge`` removes it once ``state.db`` holds its every message. That is said, and is empty
+        too; with no ``state.db`` of its home in the archive it is the reason the import is not complete."""
         if not session_file_place(target.relative_to(self.root).parts):
             return None
         named = self._names(member[:-len("/".join(target.parts[-3:]))] + "state.db")
         if named and target.stem in named:
             return ""
-        with tempfile.TemporaryDirectory(dir=self.root, prefix=".import-session-") as work:
-            taken = Path(work) / target.name
+        with _staging(self.root, _MEMBER_PREFIX) as work:
+            taken = work / target.name
             _member_to(self.zf, member, taken)
             if not _own_word_session_file(taken):
                 # A file that could not be set aside is named by no registry and is still a session's file.
@@ -695,12 +724,13 @@ class SessionFileMembers:
                     return ("a session's file is at this place (by the file's own word, or the home's state.db "
                             "names it); it was not written over, and the file is as it was")
                 return None
+            kept = _file_door(taken, read_only=False).keep_aside(target.parents[2])
+        where = (f"its turns are not in the home's state.db unless that held them already. It is kept as {kept}, "
+                 "which only `hermes sessions purge` removes; whatever is at its place in the home is as it was")
         if named is None:
-            return ("a session's own file, and the archive holds no state.db of its home; it was not imported, and "
-                    "whatever is at its place in the home is as it was")
-        if target.stem not in named:
-            print(f"  ⚠ {target.relative_to(self.root)}: a session's own file that the archive's state.db does not name "
-                  "(a fold left it behind); left out")
+            return f"a session's own file, and the archive holds no state.db of its home: {where}"
+        print(f"  ⚠ {target.relative_to(self.root)}: a session's own file that the archive's state.db does not name: "
+              f"{where}")
         return ""
 
     def fetch(self, state_member: str) -> Callable[[Path], Callable[[str, Path], bool]]:
@@ -724,16 +754,28 @@ class SessionFileMembers:
 class _RestoredSnapshotState:
     """The ``state.db`` of a quick snapshot on its way into a home; see ``restored_snapshot_state``."""
 
-    def __init__(self, whole: bool, copy: Optional[Path], live: Optional[Path], replaced: list[str]) -> None:
-        self.whole, self._copy, self._live, self._replaced = whole, copy, live, replaced
+    def __init__(self, whole: bool, copy: Optional[Path], live: Optional[Path], replaced: list[str],
+                 unnamed: Iterable[Path] = ()) -> None:
+        self.whole, self._copy, self._live, self._replaced, self._unnamed = whole, copy, live, replaced, unnamed
 
     def source(self, rel: str, src: Path) -> Path:
         return self._copy if rel == "state.db" and self._copy is not None else src
 
     def set_aside(self) -> bool:
-        """After ``state.db`` was restored: set aside the files the replaced one had named. Whether one is
-        still at its place (logged)."""
-        left = set_replaced_aside(self._live, self._replaced) if self._live is not None else []
+        """After ``state.db`` was restored: set aside the files the replaced one had named, and carry the
+        session files the snapshot holds that its ``state.db`` does not name (``_carried``). Whether one is still
+        at its place or was not carried (logged)."""
+        if self._live is None:
+            return False
+        left = set_replaced_aside(self._live, self._replaced)
+        for src in self._unnamed:
+            try:
+                if kept := _carried(self._live.parent, src):
+                    logger.warning("Restore: the snapshot's %s is a session's own file that its state.db does not "
+                                   "name; its turns are not in state.db unless that held them already. It is kept "
+                                   "as %s, which only `hermes sessions purge` removes", src.name, kept)
+            except (PersistenceError, OSError) as exc:
+                left.append(f"the snapshot's {src.name}, a file its state.db does not name, was not carried ({exc})")
         for line in left:
             logger.error("Restore: %s", line)
         return bool(left)
@@ -746,6 +788,26 @@ class _RestoredSnapshotState:
             logger.error("The snapshot's session file(s) were not restored: its state.db was not, and they belong "
                          "together. The live session files are as they were")
         return listed
+
+
+def _carried(home: Path, src: Path) -> Optional[Path]:
+    """Carry ``src``, a session file of a snapshot that the snapshot's ``state.db`` does not name, into ``home``'s
+    ``sessions/.trash`` by a copy (a snapshot is not written in), and say where it is. None for another program's
+    database: only a session's own file, by its own word, can hold turns."""
+    with _staging(home, _MEMBER_PREFIX) as work:
+        taken = work / src.name
+        if not _copied_leaving_nothing(src, taken):
+            raise OSError(f"{src} could not be copied")
+        return _file_door(taken, read_only=False).keep_aside(home) if _own_word_session_file(taken) else None
+
+
+def _unnamed_in_snapshot(files, root: Path, state: Path) -> list[Path]:
+    """The session files the snapshot in ``root`` lists and holds that its ``state.db`` does not name; a file a
+    link leads to is not held. A snapshot that lists none (every default home's) costs no read."""
+    listed = [rel for rel in files if is_session_file(rel)]
+    named = set(sessions_named_by(state)) if listed else set()
+    return [root / rel for rel in listed if Path(rel).stem not in named
+            and (root / rel).is_file() and (root / rel).resolve() == root.resolve() / rel]
 
 
 @contextmanager
@@ -769,12 +831,12 @@ def restored_snapshot_state(files, entry_paths):
                 # Not a file SQLite reads at all: the restore refuses it below in its own words, as before.
                 yield _RestoredSnapshotState(True, None, None, [])
                 return
-            print(f"  ✗ Restore: the snapshot's state.db names a session in a file of its own and cannot be "
-                  f"brought to hold it ({exc}); nothing was restored")
+            print(f"  ✗ Restore: {not_whole_reason('the snapshot\'s state.db', exc)}; nothing was restored")
             logger.error("The snapshot's state.db cannot be made whole; nothing was restored: %s", exc)
             yield _RestoredSnapshotState(False, None, None, [])
             return
-        yield _RestoredSnapshotState(True, copy, dst, replaced_registry(dst))
+        yield _RestoredSnapshotState(True, copy, dst, replaced_registry(dst),
+                                     _unnamed_in_snapshot(files, src.parent, src))
 
 
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
@@ -1314,8 +1376,8 @@ def _print_replaced_data_warnings(
         print(f"    Anything recorded after the backup was taken is not in it. {recovery_hint()}")
 
 
-_NOT_WHOLE = ("the archived state.db names a session in a file of its own and cannot be brought to hold it ({}); "
-              "the existing database was left untouched.")
+def _not_whole(exc: CopyNotWhole) -> str:
+    return f"{not_whole_reason('the archived state.db', exc)}; it was not imported, and the home's state.db is as it was."
 
 
 def _archived_state_made_whole(staged: Path, fetch: Callable[[str, Path], bool]) -> None:
@@ -1324,7 +1386,7 @@ def _archived_state_made_whole(staged: Path, fetch: Callable[[str, Path], bool])
         if sessions_named_by(staged):
             _file_door(staged, read_only=False).make_whole(fetch)
     except CopyNotWhole as exc:
-        raise OSError(_NOT_WHOLE.format(exc)) from exc
+        raise OSError(_not_whole(exc)) from exc
 
 
 class _NamesSessions(Exception):
@@ -1349,7 +1411,7 @@ def _extracted_naming_none(zf: zipfile.ZipFile, member: str, target: Path, new_f
     except _NamesSessions:
         return False
     except CopyNotWhole as exc:
-        raise OSError(_NOT_WHOLE.format(exc)) from exc
+        raise OSError(_not_whole(exc)) from exc
     finally:
         _before_member_publish.reset(token)
     return True
@@ -1462,7 +1524,7 @@ def _import_db_member_exclusive(
             try:
                 staged = held.enter_context(whole_state_db(staged, target.parent, whole.fetch(member), take=True))
             except CopyNotWhole as exc:
-                raise OSError(_NOT_WHOLE.format(exc)) from exc
+                raise OSError(_not_whole(exc)) from exc
             replaced = replaced_registry(target)
         if not _safe_restore_db(staged, target):
             from hermes_cli.backup import verify_sqlite_integrity

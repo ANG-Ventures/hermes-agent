@@ -3,6 +3,7 @@ restore, and the path-targeted verify, recovery and ledger probes."""
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -39,11 +40,14 @@ class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
                 if place.resolve() != home.resolve() / place.relative_to(home):
                     raise SessionFileRefused("unknown", f"{place} leads out of the home (a link)")
                 kept = session_move.set_aside(home, session_id)
-            except (SessionFileRefused, OSError) as exc:
+            except (SessionFileRefused, OSError, sqlite3.Error) as exc:  # the store is replaced by now: go on
                 left.append((session_id, str(exc)))
             else:
                 moved.extend(() if kept is None else (kept,))
         return SessionFilesAside(tuple(moved), tuple(left))
+
+    def keep_aside(self, home: Path) -> Path:
+        return session_move.keep_aside(self.db_path, home)
 
     def is_session_file(self) -> bool:
         return session_move.record_of(self.db_path) is not None

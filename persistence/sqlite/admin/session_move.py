@@ -164,6 +164,17 @@ def set_aside(home: Path, session_id: str) -> Optional[Path]:
     return session_file.to_trash(path, suffix=REPLACED)
 
 
+def keep_aside(path: Path, home: Path) -> Path:
+    """Move ``path``, a session's own file that lies at no session's place and that no registry names (taken out
+    of an archive or copied out of a snapshot), into ``home``'s ``.trash/`` as ``REPLACED`` and say where it is. It
+    may hold the only copy of its turns, so ``.trash/`` is made when the home has none."""
+    trash = home / "sessions" / ".trash"
+    os.makedirs(trash, mode=0o700, exist_ok=True)
+    kept = trash / f"{path.name}.{time.time_ns()}{REPLACED}"
+    os.replace(path, kept)
+    return kept
+
+
 def _prompt_hashes(session: sqlite3.Row) -> list[str]:
     return [value for value in (session["system_prompt_hash"], session["tool_names"]) if value and len(value) == 64]
 

@@ -539,8 +539,8 @@ def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
     is replaced, so that no session is split between the restored ``state.db`` and a file it does not name."""
     from hermes_cli.backup import verify_sqlite_integrity
     from hermes_cli.backup_restore import (
-        _safe_restore_db, before_store_publish, fetch_from_snapshot, replaced_registry, set_replaced_aside,
-        whole_state_db)
+        _safe_restore_db, before_store_publish, fetch_from_snapshot, not_whole_reason, replaced_registry,
+        set_replaced_aside, whole_state_db)
     from hermes_cli.sqlite_safe_read import has_live_connection
     from persistence.core.errors import CopyNotWhole
 
@@ -567,8 +567,8 @@ def _keep_and_restore_state_db(state_path: Path, snap_state: Path) -> bool:
             with before_store_publish(keep_aside):
                 published = _safe_restore_db(whole, state_path)
     except CopyNotWhole as exc:
-        print(f"  ✗ Snapshot {snap_state.parent.name} names a session in a file of its own and cannot be brought"
-              f" to hold it ({exc}); state.db was not restored.")
+        print(f"  ✗ {not_whole_reason(f'The state.db of snapshot {snap_state.parent.name}', exc)};"
+              " state.db was not restored.")
         return False
     if copy_failures:
         print(f"  ✗ Auto-restore file copy failed: {copy_failures[-1]}")
