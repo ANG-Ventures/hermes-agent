@@ -819,34 +819,42 @@ def pending_gens(conn: sqlite3.Connection) -> List[str]:
     return [r[0] for r in conn.execute("SELECT DISTINCT gen FROM pending_runtime").fetchall()]
 
 
+class _NotUtf8(bytes):
+    """A TEXT value SQLite cannot return as ``str``."""
+
+
+def _text_or_bytes(raw: bytes) -> Any:
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return _NotUtf8(raw)
+
+
 def _unreadable_pending(conn: sqlite3.Connection) -> List[tuple]:
-    """``(rowid, gen, job_id)`` of every staged entry that ``apply_pending`` cannot apply, found by applying each one
-    alone to an empty in-memory store. The key can be the unreadable part: act on the rowid, the names are for the
-    log. A database without the table has none to name."""
+    """``(rowid, entry)`` of every staged entry a load cannot apply, found by recovering each one alone in an empty
+    in-memory store; *entry* is whole, for ``put_unreadable_entries``. The key can be the unreadable part: act on the
+    rowid. A database without the table has none to name."""
     cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
     if not cols:
         return []
-    staged_at, base = (c if c in cols else "NULL" for c in ("staged_at", "base"))
-    conn.text_factory = bytes  # one text that is not UTF-8 would otherwise fail the whole read
+    wanted = ", ".join(c if c in cols else "NULL"
+                       for c in ("gen", "job_id", "fields", "staged_at", "base", "published_at"))
+    conn.text_factory = _text_or_bytes  # one text that is not UTF-8 would otherwise fail the whole read
     try:
-        entries = conn.execute(f"SELECT rowid, typeof(gen)='text' AND typeof(job_id)='text', gen, job_id, fields,"
-                               f" {staged_at}, {base} FROM pending_runtime").fetchall()
+        entries = conn.execute(f"SELECT rowid, {wanted} FROM pending_runtime").fetchall()
     finally:
         conn.text_factory = str
     bad = []
     with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as scratch:
         _bring_up_schema(scratch)
-        for rowid, text_key, *entry in entries:
-            gen, job_id = (key.decode(errors="replace") for key in entry[:2])
+        for rowid, *entry in entries:
             scratch.execute("BEGIN")
             try:
-                if not text_key:
-                    raise ValueError("a key that is not text")
-                scratch.execute("INSERT INTO pending_runtime(gen, job_id, fields, staged_at, base) VALUES (?,?,?,?,?)",
-                                [v.decode() if isinstance(v, bytes) else v for v in entry])
-                apply_pending(scratch, gen)
+                put_unreadable_entries(scratch, [entry])
+                for gen in pending_gen_ages(scratch):
+                    apply_pending(scratch, gen)
             except (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
-                bad.append((rowid, gen, job_id))
+                bad.append((rowid, entry))
             scratch.execute("ROLLBACK")
     return bad
 
@@ -861,19 +869,21 @@ def has_unreadable_pending(db_file: Path) -> bool:
 
 
 def warn_unreadable_pending(conn: sqlite3.Connection, where: Path) -> None:
-    for _, gen, job_id in _unreadable_pending(conn):
+    for _, (gen, job_id, *_rest) in _unreadable_pending(conn):
+        records = job_id == _RECORDS_ENTRY
+        gen, job_id = (v.decode(errors="replace") if isinstance(v, bytes) else v for v in (gen, job_id))
         logging.getLogger(__name__).warning(
             "%s: left out the unreadable staged %s (save %s)%s", where,
-            f"row of cron job {job_id}" if job_id != _RECORDS_ENTRY else "record changes", gen,
-            "" if job_id != _RECORDS_ENTRY else ": removed jobs may come back")
+            "record changes" if records else f"row of cron job {job_id}", gen,
+            ": removed jobs may come back" if records else "")
 
 
 def drop_unreadable_pending(conn: sqlite3.Connection) -> None:
     """Delete the staged entries nobody can read, so the rest of their generation still applies (caller owns the
     transaction). For a restore or removal only: a load refuses such a store, because record changes (a pause, a
     removal) can be behind the text."""
-    for rowid, _, job_id in _unreadable_pending(conn):
-        if job_id == _RECORDS_ENTRY:
+    for rowid, entry in _unreadable_pending(conn):
+        if entry[1] == _RECORDS_ENTRY:
             # Without this entry the commit marker would count again (``published_gens``); only jobs.json commits it.
             conn.execute("UPDATE pending_runtime SET published_at=NULL"
                          " WHERE gen=(SELECT gen FROM pending_runtime WHERE rowid=?)", (rowid,))
@@ -892,32 +902,21 @@ def settle_around_unreadable(conn: sqlite3.Connection, file_gen: Optional[str]) 
     conn.execute("UPDATE pending_runtime SET published_at=NULL WHERE gen=?", (file_gen,))
 
 
-class _NotUtf8(bytes):
-    """A TEXT value SQLite cannot return as ``str``."""
-
-
-def _text_or_bytes(raw: bytes) -> Any:
-    try:
-        return raw.decode()
-    except UnicodeDecodeError:
-        return _NotUtf8(raw)
-
-
-def unreadable_entries(conn: sqlite3.Connection) -> List[tuple]:
+def unreadable_entries(conn: sqlite3.Connection) -> List[Any]:
     """Every staged entry nobody can read, whole, for ``put_unreadable_entries``."""
-    bad = _unreadable_pending(conn)
-    conn.text_factory = _text_or_bytes
-    try:
-        return [conn.execute("SELECT gen, job_id, fields, staged_at, base, published_at FROM pending_runtime"
-                             " WHERE rowid=?", (rowid,)).fetchone() for rowid, _, _ in bad]
-    finally:
-        conn.text_factory = str
+    return [entry for _, entry in _unreadable_pending(conn)]
 
 
-def put_unreadable_entries(conn: sqlite3.Connection, entries: List[tuple]) -> None:
-    """Put them back as they were. A text stays a TEXT: as a BLOB a load could take it, ``json.loads`` guesses the
-    encoding of bytes."""
+def put_unreadable_entries(conn: sqlite3.Connection, entries: List[Any]) -> None:
+    """Put them back so that a load still refuses them. A text stays a TEXT: as a BLOB a load could take it,
+    ``json.loads`` guesses the encoding of bytes. In a UTF-16 database (a restore takes the backup's encoding)
+    SQLite replaces the bytes that are not UTF-8, which can make the text readable: there the entry gets ``fields``
+    that are not JSON."""
+    utf8 = conn.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
     for entry in entries:
+        if not utf8 and any(isinstance(v, _NotUtf8) for v in entry):
+            entry = [v.decode(errors="backslashreplace") if isinstance(v, _NotUtf8) else v for v in entry]
+            entry[2] = f"unreadable: {entry[2]}"
         values = ",".join("CAST(? AS TEXT)" if isinstance(v, _NotUtf8) else "?" for v in entry)
         conn.execute("INSERT OR REPLACE INTO pending_runtime(gen, job_id, fields, staged_at, base, published_at)"
                      f" VALUES ({values})", entry)

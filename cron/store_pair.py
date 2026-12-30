@@ -462,8 +462,9 @@ def _stage_restore(cj, live: Path, db_src: Path, rollback: Path, data):
             _rs.drop_unreadable_pending(conn)
             # A pending replacement in the backup must not clear a newer retirement.
             named = data.get("runtime_gen") if isinstance(data, dict) else None
-            for pending in dict.fromkeys([*_rs.published_gens(conn), named if isinstance(named, str) else None]):
-                if pending and pending in _rs.pending_gens(conn):
+            named = [named] if named and isinstance(named, str) else []
+            for pending in dict.fromkeys([*_rs.published_gens(conn), *named]):
+                if pending in _rs.pending_gens(conn):
                     _rs.apply_pending(conn, pending)
             if cj._destructive_ok():
                 if any(kept.values()):
