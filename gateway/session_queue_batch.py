@@ -239,7 +239,7 @@ async def claim_ready(authority, store, ref, live, prepared, batch):
                 return 'held'
         row = admission_row(claimed) if claimed else claimed
         if row:
-            authority.claimed[row['admission_id']] = claimed
+            authority.claimed[claimed.admission_id] = claimed
         if row and resumes and not batch:
             row['payload'] = prepared['payload']
         if row and batch:
