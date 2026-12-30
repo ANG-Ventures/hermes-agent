@@ -49,7 +49,7 @@ def _pin(file: Any) -> dict:
 
 
 def _pin_of_sent(path: str) -> Optional[dict]:
-    """The pin of the file being sent; None (it cannot be read here) never matches at a resend."""
+    """The pin of the file being sent; None (it cannot be read here, or was not yet) never matches at a resend."""
     try:
         with open(path, "rb") as file:
             return _pin(file)
@@ -105,15 +105,23 @@ class _OwedAttachments:
         source = self._event.source
         live = self._adapter._final_delivery_adapter(source)
         routing = live._final_delivery_metadata(source, self._metadata or {})
-        for key, item in self.items.items():
-            if (path := self._local.get(key)) is not None:
-                item["pin"] = await asyncio.to_thread(_pin_of_sent, path)
+
+        async def record(item: dict) -> Optional[str]:
             # The content is what a build that does not know attachment rows posts: never the path.
-            oid = await self._adapter._record_delivery_obligation(
+            return await self._adapter._record_delivery_obligation(
                 self._event, self._session_key, _media_failure_text("file", attachment_name(item)), live,
                 self._ephemeral, routing_metadata={**routing, "attachment": item})
-            if oid is not None:
+        for key, item in self.items.items():
+            if key in self._local:
+                item["pin"] = None
+            if (oid := await record(item)) is not None:
                 self._ids[key] = oid
+        # Reading a large file takes seconds, so every row is saved before the first read: a cut in between leaves
+        # rows without a pin, and the next boot names those files instead of losing them. No row, no read.
+        for key in self._ids:
+            if (path := self._local.get(key)) is not None:
+                self.items[key]["pin"] = await asyncio.to_thread(_pin_of_sent, path)
+                await record(self.items[key])
 
     async def begin(self, keys: Iterable[str]) -> None:
         from gateway.delivery_ledger import mark_attempting
@@ -254,10 +262,11 @@ async def attachment_resend(runner: Any, adapter: Any, row: dict, item: dict, ma
     with adapter._media_delivery_scope(origin):
         safe = await asyncio.to_thread(
             adapter.filter_media_delivery_paths, [(path, bool(item.get("voice")))], session_key=session_key)
+        # A row of a build before the pin has no key: sent as that build sent it.
+        same = bool(safe) and ("pin" not in item or await asyncio.to_thread(_still_pinned, safe[0][0], item["pin"]))
     if not safe:
         return None
-    # A row of a build before the pin has no key: sent as that build sent it.
-    if "pin" in item and not await asyncio.to_thread(_still_pinned, safe[0][0], item["pin"]):
+    if not same:
         logger.warning("obligation %s: its file changed since the reply; not sent", row["obligation_id"])
         return None
     method, path_kw, extra = ((adapter.send_image_file, "image_path", {}) if item.get("image") else

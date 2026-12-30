@@ -5,6 +5,7 @@ platform are stand-ins, and an upload is held by an event. The relay side is ``r
 """
 import asyncio
 import os
+import threading
 from pathlib import Path
 
 import pytest
@@ -156,3 +157,73 @@ async def test_stop_after_the_reply_is_out_has_nothing_to_stop(monkeypatch, queu
     await chat.say('/stop')
     await async_wait_until(lambda: len(chat.adapter.sent) > 1, what='the answer to /stop')
     assert 'No active task' in chat.adapter.sent[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cut_by', ['a teardown', 'the user'])
+async def test_a_cut_while_a_file_is_read_for_its_row_still_names_every_file(monkeypatch, tmp_path, queue, cut_by):
+    """Reading a large file takes seconds, and the text's own row is already saved by then."""
+    from gateway.platforms import base_attachment_ledger
+    monkeypatch.setenv('HERMES_MEDIA_ALLOW_DIRS', str(tmp_path))
+    files = [tmp_path / 'one.pdf', tmp_path / 'two.pdf']
+    for file in files:
+        file.write_bytes(b'content')
+    loop, reading, read_on = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+
+    def held(_path):
+        loop.call_soon_threadsafe(reading.set)
+        read_on.wait(30)
+    monkeypatch.setattr(base_attachment_ledger, '_pin_of_sent', held)
+    chat = await _chat(monkeypatch, adapter=Files())
+    try:
+        await chat.say(' '.join(['here', *(f'MEDIA:{file}' for file in files)]))
+        await asyncio.wait_for(reading.wait(), 15)
+        if cut_by == 'the user':
+            await chat.say('/stop')
+        await chat.adapter.cancel_background_tasks()
+    finally:
+        read_on.set()
+    posts = [post for (post,) in await _boot(chat, monkeypatch)]
+    if cut_by == 'the user':
+        assert posts == []
+        return
+    text, *notices = posts
+    assert 'here' in text
+    assert [file.name in notice for file, notice in zip(files, notices, strict=True)] == [True, True]
+    assert await _boot(chat, monkeypatch) == []
+
+
+@pytest.mark.asyncio
+async def test_no_file_is_read_for_a_reply_without_rows(monkeypatch, tmp_path, queue):
+    from gateway import delivery_ledger
+    from gateway.platforms import base_attachment_ledger
+    monkeypatch.setattr(delivery_ledger, 'ledger_enabled', lambda: False)
+    read = []
+    monkeypatch.setattr(base_attachment_ledger, '_pin_of_sent', read.append)
+    await _uploading(monkeypatch, tmp_path, [tmp_path / 'report.pdf'], 'report.pdf')
+    assert read == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.platforms('linux')
+async def test_a_sandbox_file_is_checked_as_the_profile_of_its_chat_opens_it(monkeypatch, tmp_path, queue):
+    """The launch profile is local, the chat's profile uses Docker, and the container took the file's ownership
+    back: only Docker's hand-back can open it."""
+    from terminal_backends import docker, docker_ownership
+    file = tmp_path / 'report.pdf'
+    chat = await _uploading(monkeypatch, tmp_path, [file], file.name)
+    await chat.adapter.cancel_background_tasks()
+    content, home = file.read_bytes(), tmp_path / 'profiles' / 'coder'
+    home.mkdir(parents=True)
+    (home / 'config.yaml').write_text('terminal:\n  backend: docker\n', encoding='utf-8')
+    monkeypatch.setattr(chat.runner.config, 'multiplex_profiles', True)
+    monkeypatch.setattr(chat.runner, '_resolve_profile_home_for_source', lambda _source: home)
+    handed_back = tmp_path / 'handed-back'
+    handed_back.write_bytes(content)
+    access = os.access
+    monkeypatch.setattr(os, 'access', lambda path, *a, **k: str(path) != str(file) and access(path, *a, **k))
+    file.chmod(0)
+    monkeypatch.setattr(docker, 'find_docker', lambda: 'docker')
+    monkeypatch.setattr(docker_ownership, '_hand_back_media_file', lambda _docker, _path: handed_back.open('rb'))
+    [(kind, name, caption, sent)] = await _boot(chat, monkeypatch)
+    assert (kind, name, sent) == ('document', file.name, content) and DUPLICATE in caption
