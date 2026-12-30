@@ -518,10 +518,10 @@ registry.register(
     name="browser_cdp",
     toolset="browser-cdp",
     schema=BROWSER_CDP_SCHEMA,
-    handler=lambda args, **kw: browser_cdp(
+    handler=lambda args, **kw: named.note_ended_pick(browser_cdp(
         method=args.get("method", ""), params=args.get("params"), target_id=args.get("target_id"),
         frame_id=args.get("frame_id"), timeout=args.get("timeout", 30.0), task_id=kw.get("task_id"),
-    ),
+    )),
     check_fn=_browser_cdp_check,
     emoji="🧪",
 )

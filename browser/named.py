@@ -13,8 +13,9 @@ turn only, in memory, until the chat's next ``browser_navigate``.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from agent.aux_accounting import get_blackbox_turn
@@ -110,6 +111,30 @@ def end_pick() -> None:
     """The chat navigates without naming a browser: its turn's explicit-only pick is over."""
     if chats := _chats():
         _turn_picks.pop(_choice_file(chats[0]), None)
+
+
+def note_ended_pick(out: Any) -> Any:
+    """``out``, a tool's answer, saying once that the chat's explicit-only pick was another turn's: the call ran in
+    the browser ``chosen`` gives without it."""
+    chats = _chats()
+    if not chats:
+        return out
+    path = _choice_file(chats[0])
+    pick = _turn_picks.get(path)
+    if pick is None or pick[0] == _turn():
+        return out
+    try:
+        res = json.loads(out)
+    except (TypeError, ValueError):
+        return out  # a native screenshot: the next text answer says it
+    if not isinstance(res, dict):
+        return out
+    if _turn_picks.get(path) is pick:  # a parallel navigate may have picked anew
+        _turn_picks.pop(path, None)
+    used = f"browser {now!r}" if (now := chosen()) else "the ordinary browser"
+    note = (f"The pick of browser {pick[1]!r} ended with the last turn; this ran in {used}; "
+            "name it again with browser_navigate to go back.")
+    return json.dumps({**res, "browser_note": " ".join(filter(None, (res.get("browser_note"), note)))}, ensure_ascii=False)
 
 
 def end_call() -> None:
@@ -223,14 +248,14 @@ def is_left_behind(cdp_url: str, ordinary: str) -> bool:
     return address in named_addresses and address != urlsplit(ordinary).netloc
 
 
-def is_barred(cdp_url: str, opened_as: str, ordinary: str) -> bool:
-    """The same for an explicit-only browser. ``opened_as`` is the name the chat was on when it reached ``cdp_url``:
-    a browser may advertise another loopback address than its configured one, so the URL alone does not tell."""
+def is_barred(cdp_url: str, opened_as: str) -> bool:
+    """``cdp_url`` is on an explicit-only browser, so only a chat that is on that very browser now may act there.
+    ``opened_as`` is the name the chat was on when it reached ``cdp_url``: a browser may advertise another loopback
+    address than its configured one, so the URL alone does not tell."""
     addresses = {name: urlsplit(_loopback_url(a)).netloc for name, a in named_browsers().items()}
     barred = explicit_only()
     here = {urlsplit(cdp_url).netloc, addresses.get(opened_as, "")} - {""}
-    return urlsplit(ordinary).netloc not in here and (
-        opened_as in barred or any(address in here for name, address in addresses.items() if name in barred))
+    return opened_as in barred or any(address in here for name, address in addresses.items() if name in barred)
 
 
 def unavailable_error() -> Optional[str]:

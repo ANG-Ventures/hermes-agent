@@ -584,3 +584,71 @@ def test_vault_leaves_the_explicit_page_browser_exec_opened(rig, monkeypatch, ad
     out = _call("A", tool, turn="t1" if case in ("same turn", "empty list") else "t2", **args)
     assert asked == ([rig.shop.ws] if reaches else [])
     assert out["error_type"] == "selected_target_unavailable"  # the fake daemon grants no lease either way
+
+
+def _vault_after_exec_on_shop(rig, monkeypatch, *, before_fill) -> tuple[list, dict]:
+    """browser_exec opens a page in ``shop`` in turn t1, ``before_fill()``, then a vault fill in t2: the pages the vault
+    asked its daemon for, and the routes left."""
+    asked: list = []
+    monkeypatch.setattr(browser_use_cli, "is_browser_use_cli_mode", lambda: True)
+    monkeypatch.setattr(browser_use_target, "_routes", {})
+    monkeypatch.setattr(browser_use_target, "_daemon_request", lambda route, _request: asked.append(route.cdp_url) or (1, {}))
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    _browser_exec_opens("A", rig.shop.ws, turn="t1")
+    before_fill()
+    assert not _call("A", "browser_vault_fill", turn="t2", handle="h").get("success")
+    return asked, browser_use_target._routes
+
+
+@pytest.mark.parametrize("names,kept", [(["shop"], False), ([], True)])
+def test_the_explicit_page_is_no_vault_target_once_the_remembered_browser_is_back(rig, monkeypatch, names, kept):
+    """``kept``: with an empty list the route stays, as before, and the vault refuses it by address."""
+    _explicit_only(rig, names)
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+
+    def back_on_work():
+        if kept:  # nothing is explicit-only: ``shop`` was remembered, so the chat has to name ``work``
+            contextvars.Context().run(lambda: (set_session_vars(session_key="A"), named.choose("work")))
+    asked, routes = _vault_after_exec_on_shop(rig, monkeypatch, before_fill=back_on_work)
+    assert asked == [] and bool(routes) is kept
+
+
+def test_a_name_repointed_to_the_ordinary_browser_does_not_keep_its_old_page(rig, monkeypatch):
+    """The page is still in the old window; only the name's address moved to ``browser.cdp_url``."""
+    def repoint():
+        _configure({"named_browsers": {"shop": rig.work.url}, "named_browsers_explicit_only": ["shop"], "cdp_url": rig.work.url})
+    asked, routes = _vault_after_exec_on_shop(rig, monkeypatch, before_fill=repoint)
+    assert asked == [] and not routes
+
+
+@pytest.mark.parametrize("before,used", [("", "the ordinary browser"), ("work", "browser 'work'")])
+@pytest.mark.parametrize("tool,args", [
+    ("browser_snapshot", {}), ("browser_click", {"ref": "@e1"}), ("browser_press", {"key": "Enter"}),
+    ("browser_cdp", {"method": "Browser.getVersion"}),
+])
+def test_the_first_call_after_the_turn_says_once_that_the_pick_ended(explicit, monkeypatch, tool, args, before, used):
+    endpoints: list = []
+
+    async def cdp_call(endpoint, *_a):
+        endpoints.append(endpoint)
+        return {}
+    monkeypatch.setattr(browser_cdp_tool, "_cdp_call", cdp_call)
+    monkeypatch.setattr(browser_cdp_tool, "_browser_cdp_private_guard", lambda **_k: None)
+    if before:
+        _call("A", "browser_navigate", url=PAGE, browser=before)
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    assert "browser_note" not in _call("A", tool, turn="t1", **args)
+    explicit.reached(), endpoints.clear()
+    assert _call("A", tool, turn="t2", **args)["browser_note"] == (
+        f"The pick of browser 'shop' ended with the last turn; this ran in {used}; "
+        "name it again with browser_navigate to go back.")
+    assert explicit.shop.ws not in {*explicit.reached(), *endpoints}
+    assert "browser_note" not in _call("A", tool, turn="t2", **args)
+
+
+def test_an_ended_pick_and_a_dropped_choice_are_both_said(rig):
+    _call("A", "browser_navigate", url=PAGE, browser="shop")
+    _explicit_only(rig, ["shop"])
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    note = _call("A", "browser_snapshot", turn="t2")["browser_note"]
+    assert "no longer stays on browser 'shop'" in note and "The pick of browser 'shop' ended" in note

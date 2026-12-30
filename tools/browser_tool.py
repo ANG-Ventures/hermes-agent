@@ -1424,7 +1424,7 @@ def _fallback_call(fn_name: str, arg_defaults: Dict[str, Any], extra_kw: tuple =
             return _with_dropped_choice(call(args, kw))
         finally:
             named.end_call()
-    return navigate if fn_name == "browser_navigate" else lambda args, kw: _with_dropped_choice(call(args, kw))
+    return navigate if fn_name == "browser_navigate" else lambda args, kw: named.note_ended_pick(_with_dropped_choice(call(args, kw)))
 
 
 def _choose_named_browser(name: str, args: dict[str, Any]) -> Optional[str]:

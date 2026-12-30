@@ -338,7 +338,9 @@ def sync_named_browser(task_id: Optional[str]) -> None:
         _lifecycle.cleanup_browser(task_id)
     route = browser_use_target.route_for_task(task_id)  # the page browser_exec left open, which the vault acts on
     barred_url = ""
-    if route and not now.name and named.is_barred(route.cdp_url, route.named_browser, _cdp._get_cdp_override_raw()):
+    # Compared by the endpoint the route recorded: a configured address may have moved to another browser since.
+    if (route and named.is_barred(route.cdp_url, route.named_browser)
+            and route.cdp_url != (now.ws_url if now.name else _cdp._get_cdp_override())):
         browser_use_target.retire_route(task_id)
         barred_url = route.cdp_url
     supervisor = SUPERVISOR_REGISTRY.get(task_id)  # browser_exec's has no session here
