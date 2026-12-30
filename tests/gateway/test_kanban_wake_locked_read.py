@@ -203,13 +203,13 @@ def test_an_obligation_wake(store, decisions, monkeypatch):
     assert _released([event, event]) == [event, event] and lock.raised
 
 
-def _deadman_child_answers(env):
+def _deadman_child_answers(env, action="surface", **verdict):
     """A review_deadman claim whose child comes back with its finding: the real run_entry from there on."""
     tid = boom._card(env)
     boom._human_handback(tid, 3520)
     boom._raw_event(tid, "review_deadman", {})
     entry = boom._claimed_entry(env, tid, row="review_deadman", kind="review_deadman")
-    boom._run(env, entry, "completed", boom._verdict(entry, "surface", summary="the finding"))
+    boom._run(env, entry, "completed", boom._verdict(entry, action, summary="the finding", **verdict))
 
 
 @pytest.mark.parametrize("fault,reads", [
@@ -224,6 +224,28 @@ def test_a_deadman_finding_survives_a_failed_owner_read(env, monkeypatch, fault,
     assert lock.seen.count("deadman_owner_acted") == reads
     assert ["the finding" in t.text for t in env["adapter"].handled] == [True]
     assert not [line for line in env["adapter"].sent if "failed" in line]
+
+
+@pytest.mark.parametrize("broken", ["open", "write"])
+def test_a_why_waits_finding_reaches_the_owner_when_the_board_cannot_take_it(env, monkeypatch, broken):
+    monkeypatch.setattr(ah.wake_queue, "_CHECK_RETRY_S", 0)
+    LockedOnce(monkeypatch, "deadman_owner_acted", always=True)
+    connect, write = kb.connect, ah._write_action
+
+    def no_open(*args, **kwargs):
+        if sys._getframe(1).f_code.co_name == "_execute_verdict":
+            raise sqlite3.OperationalError("unable to open database file")
+        return connect(*args, **kwargs)
+
+    def no_write(*_args):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(kb, "connect", no_open if broken == "open" else connect)
+    monkeypatch.setattr(ah, "_write_action", no_write if broken == "write" else write)
+    _deadman_child_answers(env, "comment_why_waits", why_waits={
+        "pr_state": "open, red on lint", "last_operator_action": "none", "flips_when": "lint is green"})
+    (turn,) = [t.text for t in env["adapter"].handled]
+    assert "the finding" in turn and "PR: open, red on lint" in turn and "flips when: lint is green" in turn
 
 
 def test_a_deadman_finding_is_still_dropped_when_the_retried_read_says_the_owner_acted(env, monkeypatch):
