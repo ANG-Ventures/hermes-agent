@@ -10440,12 +10440,12 @@ def _default_spawn(
     log_dir = _kb.worker_logs_dir(board=board)
     log_dir.mkdir(parents=True, exist_ok=True)
     if placement is not None:
-        _kb._kwh.prepare_remote_workspace(placement, workspace, board=pool_board)
+        _timed("spawn/remote_workspace", _kb._kwh.prepare_remote_workspace, placement, workspace, board=pool_board)
         _kb._kwh.apply_placement(
             env, placement, workspace, run_id=task.current_run_id, task_id=task.id,
             log_file=str(_kb.worker_log_path(task.id, board=board)))
         # t_db46f06b: the worker's own terminal, from this exact env, prints the identity it will commit with.
-        _kb._kwh.check_worker_identity(placement, workspace, env, profile_arg, board=pool_board)
+        _timed("spawn/identity_probe", _kb._kwh.check_worker_identity, placement, workspace, env, profile_arg, board=pool_board)
         # Layer 0 inputs (t_ecfd5591, F1): the card's hard requirements and the
         # route hash, so the worker can tell a stale route at boot.
         try:
@@ -10766,7 +10766,7 @@ from hermes_cli import kanban_db_default_assignee as _kbda
 from hermes_cli import kanban_db_workspace as _kbw
 from hermes_cli import kanban_delegations_board as _kdb
 from hermes_cli.kanban_dispatch_turn import TICK_LOCK_WAIT_S, skipped_tick, tick_is_waiting, tick_lock
-from hermes_cli.kanban_tick_steps import scope as _tick_scope
+from hermes_cli.kanban_tick_steps import scope as _tick_scope, timed as _timed
 from hermes_cli.kanban_ready_turns import ReadyTurns, claim_refusal, fallback_route_source, note_lane_route
 # Sibling import is last too: ``kanban_db_respawn_guard`` defers its own
 # ``_kb`` import, so this binds even while ``kanban_db`` is mid-import, and it
