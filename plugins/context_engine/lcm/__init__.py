@@ -356,13 +356,19 @@ def _forget_in_store(store_path: Path, config, hermes_home: str, moved, session_
     with naming(store_path.name):
         wait_for_the_store(store_path)
         moved.note(session_ids)
-        engine = LCMEngine(config=config, hermes_home=hermes_home)
+        engine = LCMEngine(config=config, hermes_home=hermes_home, stores_messages=False)
     try:
         conn = engine._store.connection
 
         def deleted_here(asked):
             """Asked under the write lock, which another home's first engine needs before it can store a message."""
-            if others := engine._dag.other_homes(conn, store_path, hermes_home):
+            others = engine._dag.other_homes(conn, store_path, hermes_home)
+            if others == [""]:
+                if store_path.resolve() != (Path(hermes_home) / "lcm.db").resolve() or (Path(hermes_home) / "lcm.db").is_symlink():
+                    raise RuntimeError(f"another home may have used {store_path} before Hermes noted who does, and its chats can "
+                                       "have the same ids, so nothing is removed from it. If no other home did, delete the "
+                                       "row with the empty home from its table lcm_homes")
+            elif others := [home for home in others if home]:
                 raise RuntimeError(f"{store_path} is also used by {', '.join(others)}, whose chats can have the same ids, "
                                    "so nothing is removed from it")
             return still_deleted(asked)

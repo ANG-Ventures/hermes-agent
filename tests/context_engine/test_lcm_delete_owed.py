@@ -290,8 +290,7 @@ def test_the_archive_of_another_store_in_the_folder_is_not_touched(chats, monkey
     assert chats.moved() == {"same-id": ["the heron"]}
 
 
-@pytest.mark.parametrize("typed", ["20261230_gone", "20261230_g"])
-def test_the_same_delete_command_again_goes_on_with_a_busy_store(chats, capsys, typed):
+def test_the_same_delete_command_again_goes_on_with_a_busy_store(chats, capsys):
     chats.say("20261230_gone", "the walrus")
     chats.move("20261230_gone")
     with closing(sqlite3.connect(chats.home / "lcm-archive.db", isolation_level=None)) as other:
@@ -299,7 +298,7 @@ def test_the_same_delete_command_again_goes_on_with_a_busy_store(chats, capsys, 
         assert not _type_delete(chats, "20261230_gone")
         assert "still in the context engine's store: lcm-archive.db is busy" in capsys.readouterr().out and chats.moved()
         other.execute("ROLLBACK")
-    assert not _type_delete(chats, typed)
+    assert not _type_delete(chats, "20261230_gone")
     assert capsys.readouterr().out == "Session '20261230_gone' is already deleted.\n" and chats.moved() == {}
 
 
@@ -374,8 +373,17 @@ def test_a_prefix_of_a_living_and_a_just_deleted_chat_deletes_neither(chats, cap
     chats.store.sessions.delete("20261230_a", media_root=str(chats.home / "media"))
     assert _type_delete(chats, "20261230") == 1
     said = capsys.readouterr().out
-    assert "not the full id" in said and "'20261230_a' (deleted)" in said and "'20261230_b'" in said
+    assert "not the full id" in said and "was deleted: '20261230_a'." in said and "It fits: '20261230_b'." in said
     assert chats.store.sessions.get("20261230_b") is not None and chats.rows("20261230_b") == 1
+
+
+def test_a_prefix_of_nothing_but_a_deleted_chat_is_refused_too(chats, capsys):
+    chats.say("20261230_a", "the walrus")
+    chats.store.sessions.delete("20261230_a", media_root=str(chats.home / "media"))
+    assert _type_delete(chats, "20261230") == 1
+    said = capsys.readouterr().out
+    assert "It fits a session that was deleted: '20261230_a'." in said and "type the full id" in said
+    assert not _type_delete(chats, "20261230_a") and "already deleted" in capsys.readouterr().out
 
 
 def test_rows_the_weekly_job_commits_after_the_delete_go_on_a_later_tick(chats, monkeypatch):
@@ -788,5 +796,66 @@ def test_an_engine_of_a_script_that_names_no_home_does_not_stop_deletes(chats):
 def test_an_engine_handed_to_another_home_names_that_home_too(chats, tmp_path):
     engine = LCMEngine(config=LCMConfig(database_path=str(chats.home / "lcm.db")), hermes_home=str(chats.home))
     engine.on_session_start("a", platform="cli", context_length=200_000, hermes_home=str(tmp_path))
+    engine.shutdown()
+    assert SummaryDAG.other_homes(chats.engine._dag.connection, chats.home / "lcm.db", str(chats.home)) == [str(tmp_path)]
+
+
+def _as_before_homes_were_noted(home):
+    """The file as an older release left it."""
+    with closing(sqlite3.connect(home)) as conn:
+        conn.execute("DROP TABLE lcm_homes")
+        conn.commit()
+
+
+def test_a_file_an_older_release_may_have_shared_is_left_alone(chats, tmp_path, monkeypatch):
+    shared = tmp_path / "shared.db"
+    monkeypatch.setenv("LCM_DATABASE_PATH", str(shared))
+    other = LCMEngine(config=LCMConfig(database_path=str(shared)), hermes_home=str(tmp_path / "other"))
+    other._store.append("a", {"role": "user", "content": "of the other home"}, source="cli")
+    other.shutdown()
+    _as_before_homes_were_noted(shared)
+    forget = lambda: lcm.forget_sessions(["a"], str(chats.home), 2.0, set)
+    for _again in range(2):
+        with pytest.raises(RuntimeError, match="another home may have used"):
+            forget()
+    with closing(sqlite3.connect(shared)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM messages").fetchone() == (1,)
+        conn.execute("DELETE FROM lcm_homes WHERE home = ''")
+        conn.commit()
+    assert forget()
+
+
+def test_a_homes_own_file_of_an_older_release_is_cleared_as_before(chats):
+    chats.say("a", "the walrus")
+    _as_before_homes_were_noted(chats.home / "lcm.db")
+    assert lcm.forget_sessions(["a"], str(chats.home), 2.0, set) and chats.rows("a") == 0
+
+
+def test_a_link_to_a_file_of_an_older_release_is_left_alone(chats, tmp_path):
+    chats.say("a", "the walrus")
+    _as_before_homes_were_noted(chats.home / "lcm.db")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/lcm.db").symlink_to(chats.home / "lcm.db")
+    with pytest.raises(RuntimeError, match="another home may have used"):
+        lcm.forget_sessions(["a"], str(tmp_path / "other"), 2.0, set)
+    assert chats.rows("a") == 1
+
+
+def test_a_home_that_only_deletes_does_not_count_as_a_user_of_the_file(chats, tmp_path):
+    chats.say("a", "the walrus")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other/lcm.db").symlink_to(chats.home / "lcm.db")
+    with pytest.raises(RuntimeError, match="is also used by"):
+        lcm.forget_sessions(["a"], str(tmp_path / "other"), 2.0, set)
+    assert lcm.forget_sessions(["a"], str(chats.home), 2.0, set) and chats.rows("a") == 0
+
+
+def test_a_home_whose_note_failed_is_noted_at_the_next_start(chats, tmp_path, monkeypatch):
+    engine = LCMEngine(config=LCMConfig(database_path=str(chats.home / "lcm.db")), hermes_home=str(chats.home))
+    with monkeypatch.context() as patched:
+        patched.setattr(SummaryDAG, "note_home", lambda *_a: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+        with pytest.raises(sqlite3.OperationalError):
+            engine._rebind_storage_for_home(str(tmp_path))
+    assert engine._rebind_storage_for_home(str(tmp_path))
     engine.shutdown()
     assert SummaryDAG.other_homes(chats.engine._dag.connection, chats.home / "lcm.db", str(chats.home)) == [str(tmp_path)]

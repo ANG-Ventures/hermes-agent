@@ -207,6 +207,9 @@ class SummaryDAG:
         configure_connection(conn)
         if opening.known and not index_wants_a_look(conn, index):
             return
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        homes_unknown = ("lcm_homes" not in tables and "messages" in tables
+                         and conn.execute("SELECT 1 FROM messages LIMIT 1").fetchone() is not None)
         self._conn.executescript("""
             CREATE TABLE IF NOT EXISTS summary_nodes (
                 node_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -238,6 +241,7 @@ class SummaryDAG:
             -- The deleted chats that still have a node here, because it also covers a living chat.
             CREATE TABLE IF NOT EXISTS lcm_deleted_chats (session_id TEXT PRIMARY KEY) WITHOUT ROWID;
             -- The homes whose engines opened this file, and under which path: a row of a copied file names another path.
+            -- An empty home: the file held messages before homes were noted, so whose they are is not known.
             CREATE TABLE IF NOT EXISTS lcm_homes (
                 home TEXT NOT NULL, store_path TEXT NOT NULL, PRIMARY KEY (home, store_path)) WITHOUT ROWID;
 
@@ -246,6 +250,8 @@ class SummaryDAG:
                 value TEXT
             );
         """)
+        if homes_unknown:
+            conn.execute("INSERT OR IGNORE INTO lcm_homes(home, store_path) VALUES('', ?)", (os.path.realpath(self.db_path),))
         repair = ensure_external_content_fts(conn, index)
         migrate_once(conn)
         self._ensure_source_window_columns()
@@ -291,6 +297,7 @@ class SummaryDAG:
 
     @staticmethod
     def other_homes(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> list[str]:
+        """The other homes that use the file, "" for one that may have before homes were noted."""
         return [row[0] for row in conn.execute(
             "SELECT home FROM lcm_homes WHERE store_path = ? AND home <> ? ORDER BY home",
             (os.path.realpath(db_path), os.path.realpath(hermes_home)))]

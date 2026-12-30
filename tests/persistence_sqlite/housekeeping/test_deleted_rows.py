@@ -645,7 +645,7 @@ def test_optimize_does_not_run_on_a_busy_store(store, tmp_path, monkeypatch, cap
         other.execute("BEGIN IMMEDIATE")
         assert _optimize(store) == 1
         other.execute("ROLLBACK")
-    assert "Nothing was optimized" in (out := capsys.readouterr().out) and "Optimized" not in out
+    assert "Nothing was optimized" in (out := capsys.readouterr().out) and "failed" not in out  # VACUUM was not tried
 
 
 def test_optimize_goes_on_past_a_chat_whose_rows_are_stuck(store, tmp_path, capsys):

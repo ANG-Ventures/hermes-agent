@@ -783,12 +783,18 @@ def _refused_as_prefix(store, typed) -> bool:
     fits = {row.session.session_id for row in rows if row.session.session_id.lower().startswith(typed.lower())}
     if (only := store.sessions.resolve_id(typed)) is not None:
         fits.add(only)
-    if not fits:
+    deleted = _owed_ids(store, typed)
+    if not fits and not deleted:
         return False
-    names = [repr(sid) for sid in sorted(fits)] + [f"{sid!r} (deleted)" for sid in _owed_ids(store, typed)]
-    more = f" and {len(names) - _NAMED_MATCHES} more" if len(names) > _NAMED_MATCHES else ""
-    print(f"'{typed}' is not the full id of a session. It fits: {', '.join(names[:_NAMED_MATCHES])}{more}. "
-          "Nothing was deleted; with --yes, type the full id.")
+
+    def named(ids) -> str:
+        more = f" and {len(ids) - _NAMED_MATCHES} more" if len(ids) > _NAMED_MATCHES else ""
+        return ", ".join(repr(sid) for sid in ids[:_NAMED_MATCHES]) + more
+    print(f"'{typed}' is not the full id of a session."
+          + (f" It fits: {named(sorted(fits))}." if fits else "")
+          + (f" It also fits a session that was deleted: {named(deleted)}." if fits and deleted else
+             f" It fits a session that was deleted: {named(deleted)}." if deleted else "")
+          + " Nothing was deleted now; with --yes, type the full id of the one you mean.")
     return True
 
 

@@ -146,6 +146,11 @@ def _prestamped(messages: Sequence[NewMessage]) -> list[NewMessage]:
     return [_stamp_tool_call_uids(message, index) for message in messages]
 
 
+#: What a replacement that preserves the archive may change in a row beside its identity, which then is written anew.
+_REPLAYED = ("api_content", "reasoning", "reasoning_content", "reasoning_details", "codex_reasoning_items", "codex_message_items",
+             "display_kind", "display_metadata", "effect_disposition", "tool_name", "compressed_summary")
+
+
 class MessageWritesMixin(MessageBase):
     """Appends, detached results, replace, row edits, reactions and the cooldown."""
 
@@ -316,6 +321,10 @@ class MessageWritesMixin(MessageBase):
                 for row, message in zip(live, messages):
                     m = row.message
                     if row_identity(m.role, m.content, m.tool_call_id, m.tool_calls) != row_identity(message.role, message.content, message.tool_call_id, message.tool_calls):
+                        break
+                    if mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE and any(
+                            getattr(message, name) != getattr(m, name)
+                            for name in (*_REPLAYED, *(("timestamp",) if message.timestamp is not None else ()))):
                         break
                     kept.append(row)
                 if mode is ReplaceMode.PRESERVE_EXISTING_ARCHIVE:

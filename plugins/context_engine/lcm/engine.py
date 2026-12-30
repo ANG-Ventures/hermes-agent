@@ -684,9 +684,10 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
     """
 
     def __init__(self, config: LCMConfig | None = None,
-                 hermes_home: str = ""):
+                 hermes_home: str = "", stores_messages: bool = True):
         self._config = config or LCMConfig.from_env()
         self._hermes_home = hermes_home
+        self._stores_messages = stores_messages  # False: it only deletes, which makes its home no user of the file
         self._assertion_extraction_metrics_lock = threading.RLock()
         self._assertion_extraction_idle = threading.Event()
         self._assertion_extraction_idle.set()
@@ -1072,7 +1073,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             )
             # Fork: SummaryDAG needs ingest_protection_config for summary-node redaction.
             self._dag = SummaryDAG(db_path, ingest_protection_config=self._config)
-            if hermes_home:  # a script's engine has none; an agent's gets one here or at its session's start
+            if hermes_home and self._stores_messages:  # a script's engine names no home; an agent's here or at its session's start
                 self._dag.note_home(hermes_home)
             if self._config.temporal_rollups_enabled:
                 # Install the transaction-coupled summary mutation triggers before
@@ -1208,11 +1209,11 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             current_store_home = str(getattr(getattr(self, "_store", None), "_hermes_home", "") or "")
             if current_home == str(hermes_home) and current_store_home == str(hermes_home):
                 return False
+            self._dag.note_home(hermes_home)  # first: when the file is busy this raises, and the next start does it again
             self._hermes_home = hermes_home
             store = getattr(self, "_store", None)
             if store is not None:
                 store._hermes_home = hermes_home
-            self._dag.note_home(hermes_home)
             self._reset_profile_runtime_state()
             logger.info("LCM rebound Hermes home for configured database path %s", hermes_home)
             return True
