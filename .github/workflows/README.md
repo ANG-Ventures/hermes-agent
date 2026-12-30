@@ -312,30 +312,18 @@ ones. OSV runs on a weekly schedule.
 
 ### The gate: `all-checks-pass`
 
-`scripts/ci/required_results.py` reads `toJSON(needs)`:
+The gate writes `toJSON(needs)` to a file. `ci.yaml` and its fallback copy `ci-local.yaml` judge it the same way:
 
-- **Regular mode (PR / push / dispatch without `release`):** any non-success
-  that is not an allowed skip fails the gate. Skips are allowed, except for
-  the lane-bound consumers `tests`, `tests-os`, `e2e-desktop-core`,
-  `e2e-desktop-update`, `remote-backends` and `catalog-tests`: when `detect`
-  selected their lane, they must succeed.
-- **Cancelled duplicate (PR runs, `--allow-superseded`):** GitHub can deliver
-  one push as two `pull_request` runs (seen when the push also dismisses a
-  stale review). The per-PR concurrency group cancels the older copy, and
-  branch protection requires the gate of every check suite on the SHA. A gate
-  whose only non-successes are `cancelled` jobs passes when the Actions API
-  shows a later-started (`run_started_at`, then higher run id) live or
-  successful run of the same workflow, event, head SHA, head branch and head
-  repository; that run's gate is the real verdict. (Fork runs carry no
-  `pull_requests`, so the PR itself can't be matched; the same branch opened
-  against two bases is not told apart.) Delegation only points forward, so the
-  last run to start never passes by delegation, and a rerun never delegates
-  (attempt 2 of a fork run approved after `action_required` counts as its
-  first). A run cancelled while still waiting in the concurrency group never
-  runs its gate at all, so it leaves no gate behind. Otherwise it fails as
-  before.
-- **Release mode:** every required job must be `success`. The PR-only checks are steps of `repo-guards`, which
-  runs on every event, so they never reach the gate as a skip.
+- **Every run, PRs included:** `scripts/ci/evaluate_needs.py`. Any result other than `success` or `skipped`
+  fails the gate. A skip also fails when `detect` selected the job's lane, for the jobs listed in its
+  `_expected_jobs`: `tests`, `tests-os`, `lint`, `js-tests`, `bootstrap-installer`, `docs-site`,
+  `repo-guards` (runs on every event) and `review-labels`. Any other job may skip. A job left out of the
+  gate's `needs` is not seen at all; `tests/ci/test_stable_release_graph.py` checks that list.
+- **Release mode (`inputs.release`), in addition:** `scripts/ci/required_results.py --release`. Every job must
+  be `success`; only the PR-only `review-labels` may skip. The other PR-only checks are steps of
+  `repo-guards`, so they never reach the gate as a skip.
+- **Cancelled PR runs:** the gate job does not start and ends `cancelled`, never green. Upstream's
+  `--allow-superseded`, which lets a cancelled duplicate run pass, is not used here.
 
 Branch protection requires only this check. The `(v2)` suffix is deliberate.
 When a new job joins the required set, bump the version here and in the

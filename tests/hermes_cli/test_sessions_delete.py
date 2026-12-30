@@ -54,7 +54,8 @@ def test_sessions_delete_accepts_unique_id_prefix(monkeypatch, capsys):
             captured["deleted"] = session_id
             return (session_id,)
 
-    store = _FakeStore(sessions=FakeSessions())
+    store = _FakeStore(sessions=FakeSessions(), maintenance=SimpleNamespace(context_forget_due=dict),
+                       runtime=SimpleNamespace(retired_session=lambda session_id: False))
     store.close = lambda: captured.__setitem__("closed", True)
     _use_store(monkeypatch, store)
     monkeypatch.setattr(

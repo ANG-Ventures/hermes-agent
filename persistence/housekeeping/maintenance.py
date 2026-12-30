@@ -449,6 +449,14 @@ class SessionMaintenance(Protocol):
         """Take the words of chats a user deleted or cleared, in any process, out of the store's search index -> whether none is left there. It works in short writes, off the write lock for as long as it was on it, and stops after about ``budget_s`` seconds; the next call, of any process, carries on. It does nothing while the disk is short of room. One that finishes makes ``scrub_due`` true again: the index's old pages are still in the write-ahead log. True at once when no delete is waiting, and on a store whose index keeps nothing of a deleted row."""
         ...
 
+    def context_forget_due(self) -> Mapping[SessionId, str]:
+        """The chats a user deleted, in any process, that the context engine's own store may still hold, each with the token of its delete. Each delete names its chats in its own transaction. A chat whose session exists again is not deleted any more, and leaves the list."""
+        ...
+
+    def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:
+        """Take the chats of an earlier ``context_forget_due`` off that list: the context engine's store has dropped them. One deleted again since then stays on it."""
+        ...
+
     def compact_settled_results(self) -> int:
         """Compact one bounded batch of the stored results of live sessions' admissions settled more than ``RETRY_HORIZON_S`` ago, in one write: the final response, outcome flags and usage stay, the turn's transcript copies go. A result ages from the first call after its settlement and an admission that is not settled is never touched. Returns the number compacted; 0 without a write when nothing is due."""
         ...

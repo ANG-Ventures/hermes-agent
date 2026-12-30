@@ -3472,6 +3472,8 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     from tools.delegate_tool_fork import _parent_history, cut_is_cached, fork_cut, fork_seat_unrecorded
 
     try:
+        # Before the rows: read after them, it could be the prompt of a later request (Prism 9795864dcbac).
+        prompt = getattr(live_parent, "_fork_turn_prompt", None)
         turns = getattr(live_parent, "_fork_turn_prefix", None)   # t_e2e44436: read once (finalizer clears it)
         captured = list(turns if isinstance(turns, list) else (_parent_history(live_parent) or []))
         prefix, compacted = fork_cut(live_parent, captured)
@@ -3488,7 +3490,7 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     view._fork_compacted_prefix = frozen if compacted else None   # t_cba09fbc
     # t_b32a173f: the frame says a turn is hidden only when rows were cut (in the turn tail none are).
     view._fork_turn_in_flight = isinstance(turns, list) or len(prefix) < len(captured)
-    return view if cut_is_cached(view, turns) and not fork_seat_unrecorded(view) else None
+    return view if cut_is_cached(view, prompt) and not fork_seat_unrecorded(view) else None
 
 
 class ParentWaitStopped(RuntimeError):

@@ -10,6 +10,7 @@ Frozen API for capability repositories: ``authority_state``, ``AuthorityState`` 
 from __future__ import annotations
 
 import copy
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
@@ -257,6 +258,7 @@ def record_retirement(state: dict[str, Any], session_id: SessionId, *, expires: 
         marker["expires"] = True
     if deleted:
         marker["deleted"] = True
+        marker["context_forget"] = uuid.uuid4().hex
 
 
 def require_not_retired(state: dict[str, Any], session_id: SessionId) -> None:

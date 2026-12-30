@@ -37,7 +37,8 @@ from pathlib import Path
 from agent.deadline import poll_until
 from agent.lane_facts import lane_of
 from hermes_constants import get_hermes_home
-from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
+from cron.constants import (
+    CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS, is_recurring)
 from agent.secret_scope import override_scope_read
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
@@ -486,7 +487,7 @@ def _jobs_lock():
             try:
                 # Fresh, and only now that both locks are held: a setting read before the wait
                 # (the flush's due check) may be one a sibling has changed since.
-                with override_scope_read(fresh=True):
+                with override_scope_read(fresh=True), _rs.one_connection():
                     yield
             finally:
                 if lock_fd is not None:
@@ -3441,6 +3442,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
                     logger.warning("cron runtime-state: %s", msg)
                     return applied
                 raise RuntimeRetireRefused(msg)
+            _rs.release_anchor(cron_dir)  # and this section's kept connection
             _rs.drop_database(cron_dir)
         logger.warning("cron runtime-state: exported runtime fields of %d job(s) back into "
                        "jobs.json%s", applied, f" and removed {_rs.DB_NAME}" if retire else "")
@@ -6170,8 +6172,8 @@ RESTART_REQUEUE_MAX_AGE_SECONDS = DEFAULT_ONESHOT_CATCHUP_SECONDS
 # re-fire in one scan is deferred n * this many seconds; the first fires now.
 RESTART_REQUEUE_STAGGER_S = 300
 # t_fa0b5cff: a row may ask the script runner's code-skew drain to let its in-flight run finish
-# instead of terminating it at ``RUNNER_SKEW_DRAIN_MAX_S``, for at most this many seconds of run
-# time (measured from the run's start). Past it the run is cut like any other (one re-fire).
+# instead of terminating it at the drain's bound (``lanes.skew_drain_max_s``), for at most this many
+# seconds of run time (from the run's start). Past it the run is cut like any other (one re-fire).
 DRAIN_FINISH_KEY = "drain_finish_s"
 
 
@@ -6811,6 +6813,13 @@ def claim_dispatch(job_id: str) -> bool:
         save_jobs(jobs)
         logger.debug("Job '%s': claimed dispatch %d/%d", label, repeat["completed"], times)
         return True
+
+    # Every script run comes through here and only a one-shot has anything to claim: read the kind
+    # without the global lock (``_cached_definition`` needs none, as in ``_refresh_claim_unlocked``).
+    if _rs.enabled():
+        usable, definition, _ = _cached_definition(job_id)
+        if usable and definition is not None and is_recurring(definition):
+            return True
 
     claimed = _with_job(job_id, apply, missing=_MISSING)
     if claimed is _MISSING:

@@ -873,7 +873,7 @@ Multi-agent, multi-project collaboration board. Each install can host many board
 | `linear-status` | Per board: on or off, cards pending and held, the last confirmed checkpoint, and whether the kill file is there. Read-only, `--json`. |
 | `create "<title>"` | Create a new task on the `--board` board (or the `--parent` card's board). Flags: `--body` or `--body-file <path>` (read the opening post from a file, `-` for stdin; mutually exclusive with `--body`), `--assignee`, `--parent` (repeatable), `--workspace scratch\|worktree\|dir:<path>`, `--project <id-or-slug>` (link to a project; defaults to a worktree + branch under its primary folder, when it has one), `--tenant`, `--priority`, `--triage`, `--idempotency-key`, `--max-runtime`, `--max-retries`, `--skill` (repeatable). |
 | `list` / `ls` | List tasks on the `--board` board. Filter with `--mine`, `--assignee`, `--status`, `--tenant`, `--archived`, `--json`. On a board enrolled in Linear a held card ends with `[HELD <code>: <why>]` (`linear_hold` in the JSON). |
-| `show <id>` | Show a task with comments and events. `--json` for machine output. On a board enrolled in Linear, `held:` (`linear_hold` in the JSON) says why the card cannot be claimed or sent. `linear_comment_over_cap` stops neither: it names a comment too long for Linear, which stays on the board only. |
+| `show <id>` | Show a task with comments and events. `--json` for machine output. On a board enrolled in Linear, `held:` (`linear_hold` in the JSON) says why the card cannot be claimed or sent. `linear_comment_over_cap` stops neither: it names a comment too long for Linear, which stays on the board only. `linear_body_over_cap` gives the length of a card's text that is too long for Linear and the limit: the card is not sent and cannot be claimed until the text is shorter. |
 | `locate <id>` | Print `<slug><TAB><db path>` for the board that holds the card. Exit 2 when the card is on no board, on several, or a board is unreadable. |
 | `assign <id> <profile>` | Assign or reassign. Use `none` to unassign. Refused while task is running. |
 | `link <parent> <child>` | Add a dependency. Cycle-detected. Both tasks must be on the same board. |
@@ -1221,6 +1221,8 @@ Create a zip archive of your Hermes configuration, skills, sessions, and data. T
 The backup uses SQLite's `backup()` API for safe copying, so it works correctly even when Hermes is running (WAL-mode safe).
 
 **Exit status:** `0` only when every selected file landed in the archive. If some files could not be added, or a database in the archive fails SQLite's integrity check (`Backup incomplete: …`, each one named), the zip is kept so the rest can still be restored, but the command exits `1` — a cron or systemd timer will not report a partial archive as success, and `--keep` pruning is skipped so older complete archives survive. `2` means another backup was already running.
+
+**An archive already at the output path** (`-o latest.zip`) is replaced only by a new one that is complete and reads back whole. Otherwise it stays as it was and the new one is kept beside it under a new name with the UTC time and the process number, such as `latest.incomplete-20261230T201500Z-4711.zip`. An incomplete archive never replaces a file. Hermes does not remove these archives; when more than three are there, `hermes backup` lists them with their total size.
 
 **What's excluded from the zip:**
 

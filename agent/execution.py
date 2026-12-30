@@ -40,7 +40,6 @@ class Execution:
 
 _UNKNOWN = Execution(execution_id="unknown", kind="unknown", parent_id=None, session_id="", root_session_id="",
                      task_id=None, run_id=None, board_id=None, owns_card=False)
-_UNKNOWN_TURN = replace(_UNKNOWN)  # a gateway turn that could not be described; leave_turn() knows it by identity
 _PROCESS = _UNKNOWN
 _BOOT_FAULT_LOGGED = False
 _ENTERED: ContextVar[tuple[Execution, ...]] = ContextVar("hermes_execution", default=())  # outermost first
@@ -116,17 +115,20 @@ def started_here(kind: str, *, session_id: str = "", root_session_id: str = "") 
     """A new execution of *kind* started by the current one. It runs under the same card and never owns it."""
     parent = current()
     return replace(parent, execution_id=f"exe_{uuid.uuid4().hex}", kind=kind, session_id=session_id,
-                   parent_id=None if parent.kind == "unknown" else parent.execution_id,
+                   parent_id=None if parent.execution_id == _UNKNOWN.execution_id else parent.execution_id,
                    root_session_id=root_session_id or session_id, owns_card=False)
 
 
 def started_or_unknown(kind: str, *, session_id: str = "", root_session_id: str = "") -> Execution:
-    """:func:`started_here` for a child and a cron job: they start whatever this module does."""
+    """:func:`started_here` for a child and a cron job: they start whatever this module does. One that got no id is
+    still of its *kind* and under the same card, because the fences ask for those; it owns nothing either."""
     try:
         return started_here(kind, session_id=session_id, root_session_id=root_session_id)
     except FAULTS as exc:
         warn(_log, "execution unknown: a %s could not be described: %r", kind, exc)
-        return _UNKNOWN
+    parent = (_PROCESS, *_ENTERED.get())[-1]  # current(), which may be what failed, without its fork check
+    return replace(parent, execution_id=_UNKNOWN.execution_id, kind=kind, session_id=session_id, parent_id=None,
+                   root_session_id=root_session_id or session_id, owns_card=False)
 
 
 def push_turn(session_id: str) -> Token[tuple[Execution, ...]]:
@@ -134,19 +136,18 @@ def push_turn(session_id: str) -> Token[tuple[Execution, ...]]:
     A card's worker that binds the chat it reports to (a delegation unit) enters none: it stays that worker. Like
     :func:`started_or_unknown`, it never fails."""
     token = leave_turn()
-    try:
-        if not current().owns_card:
-            push(started_here("gateway_turn", session_id=session_id))
-    except FAULTS as exc:
-        warn(_log, "execution unknown: a gateway_turn could not be described: %r", exc)
-        push(_UNKNOWN_TURN)
+    owns_card = False
+    with suppress(*FAULTS):  # the start below meets the same fault, and logs it
+        owns_card = current().owns_card
+    if not owns_card:
+        push(started_or_unknown("gateway_turn", session_id=session_id))
     return token
 
 
 def leave_turn() -> Token[tuple[Execution, ...]]:
     """Drop the gateway turn this context is directly in, if any."""
     entered = _ENTERED.get()
-    in_turn = entered and (entered[-1].kind == "gateway_turn" or entered[-1] is _UNKNOWN_TURN)
+    in_turn = entered and entered[-1].kind == "gateway_turn"
     return _ENTERED.set(entered[:-1] if in_turn else entered)
 
 

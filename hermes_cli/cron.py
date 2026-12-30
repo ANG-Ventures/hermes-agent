@@ -916,6 +916,9 @@ def script_lane_owner_line(home=None, *, now=None) -> str:
         return "script lane: gateway (no runner heartbeat)"
     if lanes.runner_progressing(home):
         return f"script lane: runner pid {hb.get('pid')} (active, ok {age(hb.get('last_ok_at'))} s ago)"
+    if lanes.runner_handing_over(home):
+        return (f"script lane: waiting for the next runner (pid {hb.get('pid')} draining "
+                f"{age(hb.get('draining_since'))} s; gateway takes it at {lanes.RUNNER_HANDOVER_MAX_S} s)")
     reason = hb.get("standby_reason") if hb.get("state") == "standby" else None
     if reason == "host_precondition":
         failing = []

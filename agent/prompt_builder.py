@@ -662,15 +662,9 @@ def steer_user_row(steer_text: str, *, agent: Any) -> dict[str, Any]:
     # E11: the steer is received text; relabel before the genuine steering wrapper is added.
     row = {"role": "user", "content": format_steer_marker(relabel_route_note_text(steer_text)).lstrip(),
            "origin": "steer", "display_kind": STEER_DISPLAY_KIND}
-    hook = getattr(agent, "__dict__", {}).get(STEER_ROW_DISPLAY_METADATA_ATTR) if agent is not None else None
-    if callable(hook):
-        try:
-            meta = hook(steer_text)
-        except Exception:
-            logger.debug("steer row display_metadata lookup failed", exc_info=True)
-            meta = None
-        if isinstance(meta, dict) and meta:
-            row["display_metadata"] = dict(meta)
+    from agent.interrupt_control import steer_row_display_metadata
+    if meta := steer_row_display_metadata(agent, steer_text):
+        row["display_metadata"] = meta
     return row
 
 
