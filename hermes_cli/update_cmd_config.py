@@ -81,13 +81,20 @@ def _migrate_sibling_profile_configs(notes: dict[str, list[str]] | None = None,
     return migrated
 
 
+def hermes_for_home(home: Path, profile: str | None = None) -> str:
+    """The command that opens *home* (*profile*: its name, when the caller knows it). Always ``-p``: bare ``hermes``
+    follows the sticky profile. Add ``--cli`` for a snapshot restore, which the TUI refuses."""
+    from hermes_constants import profile_name_for_home
+
+    profile = profile or profile_name_for_home(home)
+    return f"hermes -p {profile}" if profile else f"HERMES_HOME={shlex.quote(str(home))} hermes"
+
+
 def _not_put_back(what: str, result: dict) -> str:
     """The lines for a cron loss that a safety net found and could not repair (``profile``: set for a sibling)."""
-    from hermes_constants import get_hermes_home, profile_name_for_home
+    from hermes_constants import get_hermes_home
 
-    # Always -p: bare `hermes` follows the sticky profile. --cli: the TUI refuses a snapshot restore.
-    profile = result.get("profile") or profile_name_for_home(get_hermes_home())
-    hermes = f"hermes -p {profile} --cli" if profile else f"HERMES_HOME={shlex.quote(str(get_hermes_home()))} hermes --cli"
+    hermes = f"{hermes_for_home(get_hermes_home(), result.get('profile'))} --cli"
     return (
         f"{result['lost']} {what} during this update and could NOT be put back: {result['reason']}\n"
         f"     Once that is resolved, run `{hermes}` and enter `/backup snapshot restore {result['snapshot_id']}`.\n"
@@ -109,9 +116,9 @@ def _restore_snapshot_safety_nets(pre_update_snapshot_id) -> None:
 
     def _prompt_line(r):
         if not r["restored"]:
-            return _not_put_back("cron job prompt(s) were replaced by the job name", r)
+            return _not_put_back("cron job prompt(s) were lost (blank, missing or replaced by the job name)", r)
         return (
-            f"cron/jobs.json had agent-job prompt(s) replaced by the job name during this "
+            f"cron/jobs.json lost agent-job prompt(s) (blank, missing or replaced by the job name) during this "
             f"update — restored {r['prompts']} prompt(s) from pre-update snapshot "
             f"{r['snapshot_id']}.")
 

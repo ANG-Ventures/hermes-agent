@@ -129,23 +129,13 @@ def _pre_runtime_snapshot(home: Path) -> str | None:
     return None
 
 
-def _named_profile(home: Path) -> str:
-    """The ``-p`` name that opens ``home`` (``hermes -p acme update`` passes ``profiles/acme``);
-    ``""`` for the default root or a custom HERMES_HOME, which bare ``hermes`` opens."""
-    from hermes_cli.profiles import _PROFILE_ID_RE, _get_profiles_root
-    parent = _get_profiles_root().resolve()
-    resolved = home.resolve()
-    named = resolved.parent == parent and _PROFILE_ID_RE.match(resolved.name) and resolved.name != "default"
-    return resolved.name if named else ""
-
-
-def _ledgered_profiles(home: Path | None) -> list[tuple[str, Path]]:
+def _ledgered_profiles(home: Path | None) -> list[tuple[str | None, Path]]:
     from hermes_cli.backup import _sibling_profile_homes
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home, profile_name_for_home
     from persistence_assembly import profile_scope, store_location
 
     home = Path(home or get_hermes_home())
-    profiles = [(_named_profile(home), home), *_sibling_profile_homes(home)]
+    profiles = [(profile_name_for_home(home), home), *_sibling_profile_homes(home)]
     stores = [(name, h, store_location(profile_scope(home=h))) for name, h in profiles]
     return [(name, h) for name, h, db in stores if db is not None and _has_ledger_rows(db)]
 
@@ -166,6 +156,8 @@ def downgrade_refusal(git_cmd, root: Path, target_ref: str, home: Path | None = 
     ledgered = _ledgered_profiles(home)
     if not ledgered or not target_predates_runtime(git_cmd, root, target_ref):
         return None
+    from hermes_cli.update_cmd_config import hermes_for_home
+
     lines = [f"✗ Refusing to move this install to {target_ref[:12]}: that release predates the gateway runtime "
              "these session stores now use. Downgrading is unsupported.",
              *(f"  {h / 'state.db'} has gateway runtime history." for _name, h in ledgered),
@@ -174,8 +166,8 @@ def downgrade_refusal(git_cmd, root: Path, target_ref: str, home: Path | None = 
              "each store's copy from before the upgrade:"]
     for name, h in ledgered:
         snapshot = _pre_runtime_snapshot(h)
-        hermes = f"hermes -p {name}" if name else "hermes"
-        lines.append(f"    {h}: run `{hermes}` and enter `/backup snapshot restore {snapshot}`." if snapshot else
+        hermes = hermes_for_home(h, name)
+        lines.append(f"    {h}: run `{hermes} --cli` and enter `/backup snapshot restore {snapshot}`." if snapshot else
                      f"    {h}: no pre-update snapshot predates the upgrade; restore a full backup taken before "
                      f"it with `{hermes} import <backup.zip>`.")
     lines += ["  Sessions created since the upgrade are not in that copy.", f"  Guide: {ROLLBACK_DOCS_URL}"]

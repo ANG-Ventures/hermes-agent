@@ -19,11 +19,24 @@ def test_named_profile_refusal_names_its_own_profile(repo, tmp_path, monkeypatch
     base._ledgered_store(acme)
     base._pre_cutover_snapshot(acme, "20261001-000000-pre-update")
     out = guard.downgrade_refusal(["git"], repo, _rev(repo, "old-release"), home=acme)
-    assert f"{acme}: run `hermes -p acme` and enter `/backup snapshot restore 20261001-000000-pre-update`" in out
-    assert "run `hermes` and" not in out
-    # The default root's own update still points at bare `hermes`.
+    assert f"{acme}: run `hermes -p acme --cli` and enter `/backup snapshot restore 20261001-000000-pre-update`" in out
+    assert "-p default" not in out
+    # -p for the default root too: bare `hermes` opens the sticky profile.
     base._ledgered_store(root)
     base._pre_cutover_snapshot(root, "20261002-000000-pre-update")
     monkeypatch.setenv("HERMES_HOME", str(root))
     out = guard.downgrade_refusal(["git"], repo, _rev(repo, "old-release"), home=root)
-    assert f"{root}: run `hermes` and enter `/backup snapshot restore 20261002-000000-pre-update`" in out
+    assert f"{root}: run `hermes -p default --cli` and enter `/backup snapshot restore 20261002-000000-pre-update`" in out
+
+
+def test_a_linked_profile_folder_keeps_its_profile_name(repo, tmp_path, monkeypatch):
+    """The folder's target is no profile, so the refusal named bare `hermes`: another profile's store."""
+    root, target = tmp_path / "root", tmp_path / "elsewhere"
+    acme = root / "profiles" / "acme"
+    acme.parent.mkdir(parents=True)
+    (root / "config.yaml").write_text("{}\n", encoding="utf-8")
+    base._ledgered_store(target)
+    acme.symlink_to(target, target_is_directory=True)
+    monkeypatch.setenv("HERMES_HOME", str(acme))
+    out = guard.downgrade_refusal(["git"], repo, _rev(repo, "old-release"), home=acme)
+    assert "with `hermes -p acme import <backup.zip>`" in out

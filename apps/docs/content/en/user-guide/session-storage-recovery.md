@@ -68,8 +68,8 @@ and refuse while another process holds the database:
 
 ```text
 Refusing `hermes sessions optimize-storage`: another process is using ~/.hermes/state.db.
-  PID 41230 (hermes gateway run): state.db, state.db-shm, state.db-wal
-  PID 41355 (hermes serve --profile work): state.db-wal
+  PID 41230 (hermes): state.db, state.db-shm, state.db-wal
+  PID 41355 (hermes): state.db-wal
 Rewriting the database under a live writer is how every agent ends up refusing turns with the
 retired state.db-wal error. Nothing is lost.
 Stop them first (`hermes gateway stop`, quit the Desktop app, pause cron), then re-run.

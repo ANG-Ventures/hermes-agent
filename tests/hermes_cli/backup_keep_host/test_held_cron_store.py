@@ -1,0 +1,28 @@
+"""``hermes import --keep-host`` of a backup without a cron store, while another process holds this agent's."""
+
+import contextlib
+import sqlite3
+
+from cron import jobs as cj
+from cron import runtime_state as rs
+
+from .helpers import _backup, _run
+
+
+def test_a_held_cron_store_ends_in_the_refusal_not_a_traceback(homes, monkeypatch, capsys):
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    with cj.use_cron_store(dst):
+        cj.create_job(prompt="p", schedule="every 5m", name="mine")
+    rs.release_anchor(dst / "cron")
+
+    with contextlib.closing(sqlite3.connect(dst / "cron/runtime_state.db", isolation_level=None)) as holder:
+        holder.execute("BEGIN IMMEDIATE")
+        assert _run(monkeypatch, dst, archive, keep_host=True) == 1
+
+    out = capsys.readouterr().out
+    assert "removing files the backup does not have: cannot check cron retirements: database is locked" in out
+    assert "The restore did not finish. To put this agent back: hermes import " in out
+    assert (dst / "cron/jobs.json").exists()

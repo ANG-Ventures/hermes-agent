@@ -65,7 +65,7 @@ def homes(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("loss,said", [("jobs", "2 scheduled cron job(s) were lost"),
-                                       ("prompts", "3 cron job prompt(s) were replaced by the job name")])
+                                       ("prompts", "3 cron job prompt(s) were lost (blank, missing or replaced by the job name)")])
 @pytest.mark.parametrize("active,hit", [("default", "default"), ("work", "work"), ("default", "work")])
 def test_a_refused_put_back_is_in_the_update_output(homes, monkeypatch, capsys, active, hit, loss, said):
     monkeypatch.setenv("HERMES_HOME", str(homes[active]))

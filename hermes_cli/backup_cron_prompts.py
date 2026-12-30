@@ -199,7 +199,7 @@ def restore_cron_prompt_fields_if_degraded(
 
     logger.warning(
         "Restored %d cron job prompt(s) from pre-update snapshot %s — job(s) "
-        "%s had their prompt replaced by the job name (#82990)",
+        "%s had a prompt that was blank, missing or replaced by the job name (#82990)",
         len(restored_ids),
         snapshot_id,
         ", ".join(restored_ids),
