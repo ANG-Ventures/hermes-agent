@@ -10,9 +10,11 @@ the findings an independent reader reproduced on hermes-agent#2277 and at its me
 
 The same four by other doors (Prism on hermes-agent#2402): the cron store's database copy, a live ``state.db``
 behind a link at restore, a home that holds nothing but a linked store, the automatic backup's salvage archive.
+Second round: a listed file that is a link out of the snapshot or a folder, a damaged database not named ``*.db``.
 """
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 import zipfile
@@ -194,3 +196,151 @@ def test_an_automatic_backup_keeps_what_it_could_read_of_a_home_with_a_linked_st
     assert _write_full_zip_backup(tmp_path / "auto.zip", root) is None  # incomplete: not a backup of the conversations
     with zipfile.ZipFile(tmp_path / "auto.incomplete.zip") as archive:
         assert archive.namelist() == ["config.yaml"]
+
+
+HISTORY = "kanban/boards/work/history.sqlite"  # a database of the home that is not named ``*.db``
+
+
+def _moves(db) -> list[str]:
+    with closing(sqlite3.connect(db)) as conn:
+        return [row[0] for row in conn.execute("SELECT what FROM moves ORDER BY id")]
+
+
+@pytest.fixture
+def full(root):
+    """``root`` with one file of every kind a snapshot lists: the store, a database under another name, the auth
+    store, plain files."""
+    (root / HISTORY).parent.mkdir(parents=True)
+    with closing(sqlite3.connect(root / HISTORY)) as conn, conn:
+        conn.execute("CREATE TABLE moves (id INTEGER PRIMARY KEY, what TEXT)")
+        conn.executemany("INSERT INTO moves (what) VALUES (?)", [(f"move {i}",) for i in range(40)])
+    (root / "auth.json").write_text('{"providers": {}, "at": "snapshot"}', encoding="utf-8")
+    (root / ".env").write_text("AT=snapshot\n", encoding="utf-8")
+    return root
+
+
+def _live_state(home) -> dict:
+    """What every listed file of the home holds now."""
+    plain = {rel: (home / rel).read_text(encoding="utf-8") for rel in ("config.yaml", ".env") if (home / rel).is_file()}
+    auth = home / "auth.json"  # a restore merges it and adds its own fields: what was put in it is the mark
+    return {**plain, "auth.json": json.loads(auth.read_text(encoding="utf-8"))["at"] if auth.is_file() else None,
+            "state.db": _texts(home / "state.db"),
+            HISTORY: _moves(home / HISTORY) if (home / HISTORY).is_file() else None}
+
+
+def _move_on(home) -> None:
+    """Every listed file of the home is changed after the snapshot, so a restore of any of them shows."""
+    _live_edit(home)
+    for rel, text in (("auth.json", '{"providers": {}, "at": "live"}'), (".env", "AT=live\n")):
+        if (home / rel).is_file():
+            (home / rel).write_text(text, encoding="utf-8")
+    with closing(sqlite3.connect(home / "state.db")) as conn, conn:
+        conn.execute("DELETE FROM messages WHERE content = ?", (TURNS[-1],))
+    if (home / HISTORY).is_file():
+        with closing(sqlite3.connect(home / HISTORY)) as conn, conn:
+            conn.execute("INSERT INTO moves (what) VALUES ('live')")
+
+
+def _refused_whole(home, snapshot, capsys) -> str:
+    """The restore of ``snapshot`` fails and no listed file of the home changed; what it printed."""
+    _move_on(home)
+    before = _live_state(home)
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    assert _live_state(home) == before
+    said = capsys.readouterr().out
+    assert "nothing was restored" in said
+    return said
+
+
+def _absent(copy, tmp_path):
+    copy.unlink()
+
+
+def _a_folder(copy, tmp_path):
+    copy.unlink()
+    copy.mkdir()
+
+
+def _a_link_to_nothing(copy, tmp_path):
+    copy.unlink()
+    copy.symlink_to(tmp_path / "gone")
+
+
+def _a_link_out_of_the_snapshot(copy, tmp_path):
+    copy.rename(tmp_path / "moved")
+    copy.symlink_to(tmp_path / "moved")
+
+
+def _damaged(copy, tmp_path):
+    """The content a restore of that kind refuses: a table's root page, an auth store that is not JSON."""
+    if copy.name == "auth.json":
+        copy.write_text("{invalid-json", encoding="utf-8")
+    else:
+        _zero_root_page(copy, "moves" if copy.name == "history.sqlite" else "messages")
+
+
+LISTED = ["state.db", HISTORY, "auth.json", "config.yaml", ".env"]
+DAMAGE = [_absent, _a_folder, _a_link_to_nothing, _a_link_out_of_the_snapshot, _damaged]
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("damage", DAMAGE, ids=lambda fn: fn.__name__.strip("_"))
+@pytest.mark.parametrize("rel", LISTED)
+def test_a_restore_of_a_snapshot_with_one_listed_file_it_cannot_restore_changes_no_file(
+        full, tmp_path, capsys, rel, damage):
+    if damage is _damaged and rel in ("config.yaml", ".env"):
+        pytest.skip("a plain file has no content a restore refuses")
+    snapshot = create_quick_snapshot(hermes_home=full)
+    damage(full / "state-snapshots" / snapshot / rel, tmp_path)
+    assert rel in _refused_whole(full, snapshot, capsys)
+
+
+def test_a_whole_snapshot_of_every_kind_of_file_is_restored(full):
+    snapshot = create_quick_snapshot(hermes_home=full)
+    before = _live_state(full)
+    _move_on(full)
+    assert restore_quick_snapshot(snapshot, hermes_home=full) is True
+    assert _live_state(full) == before
+
+
+@pytest.mark.platforms("posix")
+def test_a_snapshot_auth_json_that_is_a_link_to_nothing_does_not_roll_config_back(root, tmp_path, capsys):
+    (root / "auth.json").write_text('{"providers": {}}', encoding="utf-8")
+    snapshot = create_quick_snapshot(hermes_home=root)
+    copy = root / "state-snapshots" / snapshot / "auth.json"
+    copy.unlink()
+    copy.symlink_to(tmp_path / "gone")
+    _live_edit(root)
+    assert restore_quick_snapshot(snapshot, hermes_home=root) is False
+    assert (root / "config.yaml").read_text(encoding="utf-8") == "model: live\n"
+    assert "auth.json is listed in the snapshot's manifest and is a link out of the snapshot" in capsys.readouterr().out
+
+
+def test_a_damaged_database_not_named_db_is_not_a_restore_that_says_done(full, capsys):
+    snapshot = create_quick_snapshot(hermes_home=full)
+    _zero_root_page(full / "state-snapshots" / snapshot / HISTORY, "moves")
+    _live_edit(full)
+    assert restore_quick_snapshot(snapshot, hermes_home=full) is False
+    assert (full / "config.yaml").read_text(encoding="utf-8") == "model: live\n"
+    assert f"the snapshot's {HISTORY} cannot be restored" in capsys.readouterr().out
+
+
+def test_a_folder_where_the_snapshot_listed_config_does_not_restore_state_db_and_say_done(root, capsys):
+    snapshot = create_quick_snapshot(hermes_home=root)
+    copy = root / "state-snapshots" / snapshot / "config.yaml"
+    copy.unlink()
+    copy.mkdir()
+    with closing(sqlite3.connect(root / "state.db")) as conn, conn:
+        conn.execute("DELETE FROM messages WHERE content = ?", (TURNS[-1],))
+    assert restore_quick_snapshot(snapshot, hermes_home=root) is False
+    assert _texts(root / "state.db") == TURNS[:-1]
+    assert "config.yaml is listed in the snapshot's manifest and is not in the snapshot" in capsys.readouterr().out
+
+
+@pytest.mark.platforms("posix")
+def test_a_restore_onto_a_config_that_is_a_link_out_of_the_home_fails_and_changes_nothing(full, tmp_path, capsys):
+    snapshot = create_quick_snapshot(hermes_home=full)
+    (full / "config.yaml").rename(tmp_path / "dotfiles-config.yaml")
+    (full / "config.yaml").symlink_to(tmp_path / "dotfiles-config.yaml")
+    said = _refused_whole(full, snapshot, capsys)
+    assert "config.yaml is a symbolic link to" in said

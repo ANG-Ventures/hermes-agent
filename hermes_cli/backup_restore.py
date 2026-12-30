@@ -23,7 +23,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Tuple, cast
+from typing import Any, Callable, Iterator, List, Literal, Optional, Tuple, cast
 
 # Stale-module bridge: this module binds ``utils.mkstemp_beside`` at import time, so a fresh
 # import in a post-pull updater process (pre-handoff purge keeps root modules cached) dies
@@ -131,6 +131,19 @@ def _auth_restore_target(dst: Path) -> Optional[Path]:
         return None
 
 
+def _snapshot_auth_store(src: Path) -> dict:
+    """The auth store in the snapshot's ``auth.json``; ``ValueError``, with the reason, for one a restore refuses."""
+    try:
+        store = json.loads(src.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ValueError(str(exc)) from exc
+    if not isinstance(store, dict):
+        raise ValueError("top level is not an object")
+    if not any(isinstance(store.get(key), dict) for key in ("providers", "credential_pool", "systems")):
+        raise ValueError("unrecognized auth-store shape")
+    return store
+
+
 def _restore_auth_json(src: Path, dst: Path) -> bool:
     """Restore auth.json without rolling back a live single-use OAuth generation.
 
@@ -138,19 +151,9 @@ def _restore_auth_json(src: Path, dst: Path) -> bool:
     cannot land between preservation and publish.
     """
     try:
-        snapshot_store = json.loads(src.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, UnicodeError) as exc:
+        snapshot_store = _snapshot_auth_store(src)
+    except ValueError as exc:
         logger.error("Refusing auth.json restore from %s: %s", src, exc)
-        return False
-    if not isinstance(snapshot_store, dict):
-        logger.error("Refusing auth.json restore from %s: top level is not an object", src)
-        return False
-    if not (
-        isinstance(snapshot_store.get("providers"), dict)
-        or isinstance(snapshot_store.get("credential_pool"), dict)
-        or isinstance(snapshot_store.get("systems"), dict)
-    ):
-        logger.error("Refusing auth.json restore from %s: unrecognized auth-store shape", src)
         return False
     # Legacy "systems" stores are still valid snapshot input. Mirror auth._load_auth_store's
     # migration without asking that loader to create a .corrupt sidecar inside the snapshot.
@@ -613,32 +616,62 @@ def _snapshot_epochs_restorable(files, entry_paths) -> bool:
     return True
 
 
-def snapshot_restorable(files, entry_paths, source, home: Path) -> bool:
-    """The preflight of a snapshot restore, before it writes anything: False, each reason printed, when a file the
-    manifest lists is not in the snapshot, when a listed database fails the integrity check its restore makes
-    (``source(rel, src)`` is the file that restore reads) or lies behind a link out of ``home`` (the restore would
-    skip it and put the rest back), or when a ``state.db`` destination cannot prove its
-    runtime epoch. Found only while writing, any of them leaves a home with its config rolled back and its
-    database not. A session's own file is not judged here: ``restored_snapshot_state`` folds those."""
-    from hermes_cli.backup import verify_sqlite_integrity
+@dataclass(frozen=True)
+class SnapshotEntry:
+    """What a file listed in a snapshot's manifest is, and what keeps it from being restored (None: nothing)."""
+    kind: Literal["database", "auth", "file"]
+    fault: Optional[str] = None
 
+
+def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True) -> SnapshotEntry:
+    """The one judge of a listed file: the preflight, the writer and the count of what was not restored all ask it,
+    so none of them lets through what another refuses. ``src`` is the file a restore of ``rel`` reads. Restorable
+    is a regular file inside ``snap_dir`` (no folder, no link that leaves it or leads nowhere) that can be read; a
+    database, by ``is_database_file`` and not by its name, that passes the integrity check its restore makes
+    (``pages=False`` for the writer: ``_safe_restore_db`` makes that check on the pages it is about to copy); an
+    ``auth.json`` that holds an auth store."""
+    kind: Literal["database", "auth", "file"] = "file"
+    fault = None
+    if not (snap_dir / rel).resolve().is_relative_to(snap_dir.resolve()):
+        fault = f"{rel} is listed in the snapshot's manifest and is a link out of the snapshot"
+    elif not src.is_file():
+        fault = f"{rel} is listed in the snapshot's manifest and is not in the snapshot"
+    elif not os.access(src, os.R_OK):
+        fault = f"the snapshot's {rel} cannot be read"
+    elif is_database_file(src):
+        from hermes_cli.backup import verify_sqlite_integrity
+
+        kind = "database"
+        if pages and not (check := verify_sqlite_integrity(src))["valid"]:
+            fault = f"the snapshot's {rel} cannot be restored ({check['message']})"
+    elif rel == "auth.json":
+        kind = "auth"
+        try:
+            _snapshot_auth_store(src)
+        except ValueError as exc:
+            fault = f"the snapshot's {rel} cannot be restored ({exc})"
+    return SnapshotEntry(kind, fault)
+
+
+def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path) -> bool:
+    """The preflight of a snapshot restore, before it writes anything: False, each reason printed, when a listed
+    file cannot be restored (:func:`snapshot_entry`; ``source(rel, src)`` is the file that restore reads), when
+    the place it goes to lies behind a link out of ``home`` (a restore does not write through one), or when a
+    ``state.db`` destination cannot prove its runtime epoch. Found only while writing, any of them leaves a home
+    with some files rolled back and others not. A session's own file is not judged here:
+    ``restored_snapshot_state`` folds those."""
     refused = []
     for rel in files:
         entry = entry_paths(rel)
         if is_session_file(rel):
             continue
-        if entry is None:  # the restore writes nothing through a path that leaves the home or the snapshot
-            if rel.endswith(".db"):
-                dst = home / rel
-                link = f"is a symbolic link to {os.readlink(dst)}" if dst.is_symlink() else "is reached through a link"
-                refused.append(f"{rel} {link}, out of the home or of the snapshot, and a restore does not write "
-                               "through it (put the database itself at that place)")
-            continue
-        src = source(rel, entry[0])
-        if not src.exists():
-            refused.append(f"{rel} is listed in the snapshot's manifest and is not in the snapshot")
-        elif entry[1].suffix == ".db" and not (check := verify_sqlite_integrity(src))["valid"]:
-            refused.append(f"the snapshot's {rel} cannot be restored ({check['message']})")
+        why = snapshot_entry(rel, source(rel, snap_dir / rel), snap_dir).fault
+        if why is None and entry is None:
+            dst = home / rel
+            link = f"is a symbolic link to {os.readlink(dst)}" if dst.is_symlink() else "is reached through a link"
+            why = f"{rel} {link}, out of the home, and a restore does not write through it (put the file itself there)"
+        if why:
+            refused.append(why)
     for why in refused:
         print(f"  ✗ Restore: {why}; nothing was restored")
         logger.error("Snapshot restore refused before any file was changed: %s", why)
@@ -1006,10 +1039,15 @@ def restored_snapshot_state(files, entry_paths, records_session_files: bool = Tr
                                      _unnamed_in_snapshot(files, src.parent, src))
 
 
-def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
-    """Publish one quick-snapshot file over ``dst``; False (logged, a database also printed) when refused or failed."""
+def _restore_snapshot_entry(rel: str, src: Path, dst: Path, snap_dir: Path) -> bool:
+    """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed, whatever its kind."""
     try:
-        if is_database_file(src):
+        entry = snapshot_entry(rel, src, snap_dir, pages=False)
+        if entry.fault:
+            logger.error("Failed to restore %s: %s", rel, entry.fault)
+            return False
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if entry.kind == "database":
             # Restore through SQLite backup API so live connections
             # (gateway, dashboard, another CLI session) see the
             # restored data instead of continuing to serve stale
@@ -1018,9 +1056,8 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
                 # Refused, failed, or source failed its integrity check:
                 # dst left as it was. Count as a failure, not a restore.
                 logger.error("Failed to restore %s: refused or source integrity check failed (see previous log)", rel)
-                print(f"  ⚠ Snapshot restore: {rel} was NOT restored (see logs)")
                 return False
-        elif rel == "auth.json":
+        elif entry.kind == "auth":
             # Refresh tokens for these OAuth providers rotate on use. A historical
             # snapshot can therefore contain a spent pair even though the current
             # auth.json has the live successor. Restore the historical auth state

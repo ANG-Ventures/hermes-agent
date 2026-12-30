@@ -2261,8 +2261,8 @@ def restore_quick_snapshot(
     """Restore the whole snapshot offline, or refuse before changing any file.
 
     Overwrites current state files with the snapshot's copies.
-    Returns True if at least one file was restored and neither the listed auth.json
-    nor a database (the cron store included) was refused; a refused database is printed by name.
+    Returns True if at least one file was restored and none the manifest lists was left out
+    (the cron store included); a file that was not restored is printed by name.
     """
     from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
     require_file_tooling("Snapshot restore")
@@ -2330,7 +2330,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
     with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source, home)):
+        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source, home, snap_dir)):
             return False
 
         restored, incomplete, state_restored = 0, False, False
@@ -2357,19 +2357,13 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         for rel in files:
             if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
                 continue  # a session file is never written into a home: restored_snapshot_state folded it into state.db
-            entry = _entry_paths(rel)
-            if entry is None:
-                logger.error("Manifest path traversal blocked: %s", rel)
-                if rel == "auth.json":
-                    incomplete = True
-                continue
-            src, dst = entry  # in the snapshot: snapshot_restorable refused a listed file it lacks
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if _restore_snapshot_entry(rel, state.source(rel, src), dst):
+            entry = _entry_paths(rel)  # None, or a failure below, only for what changed after snapshot_restorable passed it
+            if entry and _restore_snapshot_entry(rel, state.source(rel, entry[0]), entry[1], snap_dir):
                 restored += 1
                 state_restored = state_restored or rel == "state.db"
-            elif rel == "auth.json" or dst.suffix == ".db":
-                incomplete = True   # a database that was not put back (another process holds it) is an incomplete restore
+            else:
+                incomplete = True  # whatever the file is: a restore that left one out is not a restore of the snapshot
+                print(f"  ⚠ Snapshot restore: {rel} was NOT restored (see logs)")
         sessions_failed = state.set_aside() if state_restored else state.files_without_state(files)
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
