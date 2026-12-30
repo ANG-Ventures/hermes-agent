@@ -1404,6 +1404,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         both were last settled: a kept one says that Linear's may stay. One the person moved is imported by the next poll;
         one the board moved is not written over Linear's, and the read-back holds the card."""
         base, last = (lo.confirmed_guard(self.conn, rev.key, f) for f in ("priority", lo.LINEARS_PRIORITY))
+        last = base if last is None else last   # settled before the field existed
         same = base in (None, lo._guard("priority", rev.payload["state"]["priority"])) and last in (None, str(priority))
         return {"status": status, "priority": priority} if same else {"status": status}
 

@@ -326,3 +326,39 @@ def test_a_first_priority_put_back_after_an_unrecorded_import_of_the_boards_own_
     steps = _settle()
     assert _state(card) == (70, lo.CONFIRMED, None), steps
     assert fake.issues[NATIVE]["priority"] == 2 and "IssueUpdate" not in fake.ops()
+
+
+# --- 10. Prism on hermes-agent#2379: a card settled before the field ``linears_priority`` existed, then its record is lost -
+
+def _settled_before_the_field(card):
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("DELETE FROM kanban_linear_out_text WHERE card = ? AND field = ?", (card, lo.LINEARS_PRIORITY))
+
+
+@pytest.mark.parametrize("agreed,theirs,local", [(3, 1, 90), (3, 3, 40), (None, 2, 70)], ids=["changed", "same", "untouched"])
+def test_a_card_settled_before_the_field_existed_is_judged_by_its_confirmed_priority(bound, agreed, theirs, local):
+    """52d4bdc555de. Of an untouched card nothing says any more that Linear's is its first one: it is imported too."""
+    fake, card = bound
+    if agreed is not None:
+        fake.person_edit(NATIVE, priority=agreed)
+        assert cli("linear-sync")["exit"] == 0
+        assert _state(card) == (40, lo.CONFIRMED, None)
+    _settled_before_the_field(card)
+    _lose_the_record(fake)
+    fake.person_edit(NATIVE, priority=theirs)
+    steps = _settle()
+    assert _state(card) == (local, lo.CONFIRMED, None), steps
+    assert fake.issues[NATIVE]["priority"] == theirs and "IssueUpdate" not in fake.ops()
+
+
+# --- 11. the record is lost, then the board changes the title and the person the priority -----------------------------
+
+def test_a_title_sent_after_the_record_was_lost_leaves_the_persons_priority(bound):
+    """c380244199a2"""
+    fake, card = bound
+    _lose_the_record(fake)
+    _edit(card, title="bravo charlie card")
+    fake.person_edit(NATIVE, priority=1)
+    steps = _settle()
+    assert (fake.issues[NATIVE]["title"], fake.issues[NATIVE]["priority"]) == ("bravo charlie card", 1), steps
+    assert _state(card) == (90, lo.CONFIRMED, None), steps
