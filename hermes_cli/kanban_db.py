@@ -50,6 +50,7 @@ from hermes_cli.kanban_constants import (  # names the CLI parser needs live the
     CREATE_ORIGIN_WORKER,
     DEFAULT_CLAIM_TTL_SECONDS,
     DEFAULT_LINK_KIND,
+    FROM_FIRST_CREATED_EVENT,
     LINK_KIND_AFTER_MERGE,
     LINK_KIND_BLOCKS,
     LINK_KIND_DERIVED_FROM,
@@ -7635,8 +7636,7 @@ def card_home_fields(conn: sqlite3.Connection, tasks: list[Task]) -> dict[str, d
     fields = ("home_kind", "home_conversation_id", "creator_session_id", "creator_class")
     projection = [name if name in columns else "NULL" for name in fields]
     if any(row[1] == "actor_session_id" for row in conn.execute("PRAGMA table_info(task_events)")):
-        projection[2] = (f"COALESCE({projection[2]}, (SELECT actor_session_id FROM task_events "
-                         "WHERE task_id = tasks.id AND kind = 'created' ORDER BY id LIMIT 1))")
+        projection[2] = f"COALESCE({projection[2]}, (SELECT actor_session_id {FROM_FIRST_CREATED_EVENT.format('tasks.id')}))"
     # Keep a null entry if a task was purged after the initial read.
     homes = {t.id: dict.fromkeys(fields) for t in tasks}
     ids = list(homes)
@@ -9916,7 +9916,7 @@ def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> in
     with write_txn(conn) if apply else contextlib.nullcontext():
         rows = conn.execute(
             "SELECT id, assignee, assignee_actor, creator_actor, "
-            "(SELECT actor_profile FROM task_events WHERE task_id=t.id AND kind='created' ORDER BY id LIMIT 1) "
+            f"(SELECT actor_profile {FROM_FIRST_CREATED_EVENT.format('t.id')}) "
             "FROM tasks t WHERE status NOT IN ('done','archived')"
         ).fetchall()
         updates = []
