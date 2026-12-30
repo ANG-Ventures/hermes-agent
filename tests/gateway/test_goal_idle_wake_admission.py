@@ -204,8 +204,8 @@ def test_goal_checkins_are_recognised_as_goal_synthetic_events():
     checkin = goals.GOAL_CHECKIN_PROMPT_TEMPLATE.format(n=1, max=3, idle_min=31, goal="g")
     stuck = goals.GOAL_STUCK_CHECKIN_PROMPT_TEMPLATE.format(
         n=1, max=3, age_min=31, target="pid 1", reason="r", goal="g")
-    assert is_goal(SimpleNamespace(text=checkin)) and is_goal(stuck)
-    assert is_goal(goals.CONTINUATION_PROMPT_TEMPLATE.format(goal="g"))
+    assert is_goal(SimpleNamespace(text=checkin, wake_kind="goal")) and is_goal(SimpleNamespace(text=stuck, wake_kind="goal"))
+    assert is_goal(SimpleNamespace(text=goals.CONTINUATION_PROMPT_TEMPLATE.format(goal="g"), wake_kind="goal"))
     assert not is_goal(SimpleNamespace(text="please check the PR")) and not is_goal(None)
 
 
