@@ -2,7 +2,8 @@
 """Run every blocking lint check CI runs, locally, with the same pinned tools: the lint
 the workflow's guards, ruff and the code-health ratchet, plus the case-collision, lazy-deps,
 profile-archive and blob-size guards that CI runs in workflows of their own, every guard with
-its own lint.yml step (``_CI_ELSEWHERE``) and the core/plugin boundary lint (a test). The
+its own lint.yml step (``_CI_ELSEWHERE``), the core/plugin boundary lint (a test) and the census
+tests that fail on unregistered code (scripts/check_census_tests.py). The
 ``lint-parity`` check fails when lint.yml's blocking steps and this list differ.
 
     python scripts/check                # what the diff vs the merge-base with origin/main can affect
