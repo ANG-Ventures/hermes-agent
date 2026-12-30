@@ -21,6 +21,7 @@ from terminal_backends.local_env_policy import (
     _bootstrap_token_env_now, _is_always_strip, _plugin_terminal_env_strip_folded)
 from terminal_backends.workspace_paths import _TERMINAL_CWD_SENTINELS, _registered_task_cwd_override
 from tools.terminal_tool import tool_session_cwd
+from utils.env import is_truthy_value
 
 # Logger name kept as the origin module's so existing log expectations hold.
 logger = logging.getLogger("tools.code_execution_tool")
@@ -58,7 +59,7 @@ _HERMES_CHILD_ALLOWED = frozenset({
 # AUTH secret substrings), which sent sandbox git back to the global
 # ``gh auth git-credential`` helper and the operator's identity. Identity names
 # are not secrets; the GIT_CONFIG_* group passes only when EVERY key is a
-# credential helper (a command, never a secret value) -- anything else (e.g. an
+# credential helper (a command, never a secret value) or a _GIT_LANE_SETTINGS entry -- anything else (e.g. an
 # http.extraheader carrying a token) drops the whole group.
 _GIT_IDENTITY_VARS = ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
                       "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")
@@ -67,6 +68,20 @@ _GIT_HELPER_KEY_RE = re.compile(r"^credential\.(?:\S+\.)?helper$")
 # with plain word arguments (``!/path/gh auth git-credential``). Anything else
 # (shell snippets, ``password=...``, inline tokens) drops the group (C3 #1254).
 _GIT_HELPER_VALUE_RE = re.compile(r"^(?:!?/[\w./+-]+(?: [A-Za-z][A-Za-z-]*)*)?$")
+# The settings a pool host's worker shell exports beside its helper (key, value). None can hold a
+# secret: the url rewrite admits no userinfo. One unlisted setting drops the group, helper included,
+# and every push from a script then fails with "could not read Username" (t_8731edb8).
+_GIT_LANE_SETTINGS = (
+    (re.compile(r"credential\.(?:https://[\w.-]+\.)?useHttpPath"), re.compile(r"true|false")),
+    (re.compile(r"url\.https://[\w.-]+/\.insteadOf"), re.compile(r"(?:ssh://)?git@[\w.-]+[:/]")),
+    (re.compile(r"core\.hooksPath"), re.compile(r"/[\w./+-]+")),
+)
+
+
+def _git_config_entry_passes(key: str, value: str, lane_settings: bool) -> bool:
+    if _GIT_HELPER_KEY_RE.match(key):
+        return bool(_GIT_HELPER_VALUE_RE.match(value))
+    return lane_settings and any(k.fullmatch(key) and v.fullmatch(value) for k, v in _GIT_LANE_SETTINGS)
 
 
 def _carry_git_lane_env(source_env, scrubbed):
@@ -79,11 +94,13 @@ def _carry_git_lane_env(source_env, scrubbed):
         return scrubbed
     if count <= 0 or count > 32:
         return scrubbed
+    from tools.code_execution_tool import _load_config  # health: allow PLC0415 -- the facade imports this module at its top
+    lane_settings = is_truthy_value(_load_config().get("git_lane_settings"), default=True)
     group = {"GIT_CONFIG_COUNT": str(count)}
     for i in range(count):
         key = source_env.get(f"GIT_CONFIG_KEY_{i}")
         value = source_env.get(f"GIT_CONFIG_VALUE_{i}", "")
-        if key is None or not _GIT_HELPER_KEY_RE.match(key) or not _GIT_HELPER_VALUE_RE.match(value):
+        if key is None or not _git_config_entry_passes(key, value, lane_settings):
             return scrubbed
         group[f"GIT_CONFIG_KEY_{i}"] = key
         group[f"GIT_CONFIG_VALUE_{i}"] = value
