@@ -56,8 +56,7 @@ from hermes_cli.backup_restore import (
     _is_store_file, _snapshot_epochs_restorable, copy_out_run, folded_into_copy, is_session_file, quick_snapshot_entries, restorable_store_copy, whole_store_copy,
     restore_session_files, session_files_restorable, snapshot_failure_level,
     _print_replaced_data_warnings,
-    _restore_auth_json,
-    _restore_snapshot_entry,
+    _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
     _validate_backup_zip,
@@ -2247,8 +2246,8 @@ def restore_quick_snapshot(
     """Restore the whole snapshot offline, or refuse before changing any file.
 
     Overwrites current state files with the snapshot's copies.
-    Returns True if at least one file was restored and the listed auth.json
-    was not refused or skipped.
+    Returns True if at least one file was restored and neither the listed auth.json
+    nor a database (the cron store included) was refused; a refused database is printed by name.
     """
     from gateway.runtime_ownership import OwnershipConflict, exclusive_maintenance
     require_file_tooling("Snapshot restore")
@@ -2319,8 +2318,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         if not (_snapshot_epochs_restorable(files, _entry_paths) and session_files_restorable(meta, _entry_paths, home)):
             return False
 
-        restored = 0
-        auth_restore_failed = state_restored = False
+        restored, incomplete, state_restored = 0, False, False
         if _CRON_JOBS_REL in files or _CRON_RUNTIME_REL in files:
             # I4 (t_82c613d9): the pair is restored as ONE unit under the cron store lock. A snapshot
             # without runtime_state.db (taken before #2287) clears the live rows: its jobs.json
@@ -2339,6 +2337,8 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                                                    root=snap_dir))
             except (store_pair.PairRefused, OSError, RuntimeError) as exc:
                 logger.error("Failed to restore the cron store pair from %s: %s", snapshot_id, exc)
+                print(f"  ⚠ Snapshot restore: the cron store (cron/) was NOT restored: {exc}")
+                incomplete = True
         for rel in files:
             if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
                 continue  # session files: after state.db, below
@@ -2346,13 +2346,13 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             if entry is None:
                 logger.error("Manifest path traversal blocked: %s", rel)
                 if rel == "auth.json":
-                    auth_restore_failed = True
+                    incomplete = True
                 continue
             src, dst = entry
             if not src.exists():
                 if rel == "auth.json":
                     logger.error("Snapshot auth.json listed in manifest is missing: %s", src)
-                    auth_restore_failed = True
+                    incomplete = True
                 continue
 
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -2360,12 +2360,12 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 restored += 1
                 state_restored = state_restored or rel == "state.db"
             elif rel == "auth.json" or dst.suffix == ".db":
-                auth_restore_failed = True   # a database that was not put back (another process holds it) is an incomplete restore
+                incomplete = True   # a database that was not put back (another process holds it) is an incomplete restore
         session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
         restored += session_files
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
-    return restored > 0 and not auth_restore_failed and not sessions_failed
+    return restored > 0 and not incomplete and not sessions_failed
 
 
 def restore_cron_jobs_if_emptied(

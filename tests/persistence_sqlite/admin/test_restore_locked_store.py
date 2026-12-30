@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,7 +31,7 @@ def _held_by_another_process(db, begin):
     code = ("import sqlite3, sys\n"
             "con = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
             "con.execute(sys.argv[2])\n"
-            "con.execute('SELECT * FROM t').fetchall()\n"
+            "con.execute('SELECT * FROM sqlite_master').fetchall()\n"
             "print('held', flush=True)\n"
             "sys.stdin.read()\n")
     proc = subprocess.Popen([sys.executable, "-c", code, str(db), begin],
@@ -83,7 +84,7 @@ def test_only_a_lock_ends_a_restore(tmp_path, monkeypatch):
     assert _marker(state) == [("snapshot",)]
 
 
-def test_a_snapshot_restore_that_left_a_held_store_as_it_was_is_not_a_success(tmp_path):
+def test_a_snapshot_restore_that_left_a_held_store_as_it_was_is_not_a_success(tmp_path, capsys):
     state, config = tmp_path / "state.db", tmp_path / "config.yaml"
     _make_db(state, "snapshot", "wal")
     config.write_text("a: 1\n")
@@ -93,6 +94,32 @@ def test_a_snapshot_restore_that_left_a_held_store_as_it_was_is_not_a_success(tm
     config.write_text("a: 2\n")
     with _held_by_another_process(state, "BEGIN IMMEDIATE"):
         assert backup.restore_quick_snapshot(snapshot, hermes_home=tmp_path) is False
+    assert "state.db was NOT restored" in capsys.readouterr().out
     assert (_marker(state), config.read_text()) == ([("live",)], "a: 1\n")
     assert backup.restore_quick_snapshot(snapshot, hermes_home=tmp_path) is True
     assert _marker(state) == [("snapshot",)]
+
+
+def test_a_snapshot_restore_that_left_a_held_cron_store_as_it_was_says_so(tmp_path, monkeypatch, capsys):
+    """The other files went back, so the restore answered that all of it had."""
+    from cron import jobs, runtime_state
+    from hermes_cli.cli_commands_mixin import CLICommandsMixin
+    from hermes_cli.cli_commands_session_tools import _t
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    (tmp_path / "cron").mkdir()
+    config = tmp_path / "config.yaml"
+    job = jobs.create_job(prompt="p", schedule="every 5m", name="snapshot")["id"]
+    config.write_text("a: 1\n")
+    snapshot = backup.create_quick_snapshot(hermes_home=tmp_path)
+    jobs.update_job(job, {"name": "live"})
+    config.write_text("a: 2\n")
+    monkeypatch.setattr(runtime_state, "BUSY_TIMEOUT_S", 0.5)
+    with _held_by_another_process(tmp_path / "cron" / "runtime_state.db", "BEGIN IMMEDIATE") as pid:
+        CLICommandsMixin._snapshot_restore(SimpleNamespace(), ["/snapshot", "restore", snapshot])
+    out = capsys.readouterr().out
+    assert _t("snapshot.restore_incomplete", snapshot_id=snapshot) in out
+    assert "the cron store (cron/) was NOT restored" in out and f"PID {pid} " in out
+    assert (jobs.get_job(job)["name"], config.read_text()) == ("live", "a: 1\n")
+    assert backup.restore_quick_snapshot(snapshot, hermes_home=tmp_path) is True
+    assert jobs.get_job(job)["name"] == "snapshot"

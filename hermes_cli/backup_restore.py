@@ -716,7 +716,7 @@ def restore_session_files(meta: dict, entry_paths, home: Path, *, state_restored
 
 
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
-    """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed."""
+    """Publish one quick-snapshot file over ``dst``; False (logged, a database also printed) when refused or failed."""
     try:
         if dst.suffix == ".db":
             # Restore through SQLite backup API so live connections
@@ -727,6 +727,7 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
                 # Refused, failed, or source failed its integrity check:
                 # dst left as it was. Count as a failure, not a restore.
                 logger.error("Failed to restore %s: refused or source integrity check failed (see previous log)", rel)
+                print(f"  ⚠ Snapshot restore: {rel} was NOT restored (see logs)")
                 return False
         elif rel == "auth.json":
             # Refresh tokens for these OAuth providers rotate on use. A historical
