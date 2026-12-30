@@ -140,18 +140,25 @@ def test_another_computers_text_names_no_file_and_reaches_chats_only(pool, monke
 
 
 class Wire:
-    """What reaches Discord's REST API and Telegram's bot client."""
+    """What reaches Discord's REST API and, where its library is installed, Telegram's bot client."""
 
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, platform="discord"):
         import aiohttp
-        import telegram
-        self.discord, self.telegram = [], []
+        self.monkeypatch, self.platform, self.posts, self.files, self.refuse = monkeypatch, platform, [], [], False
+        wire = self
 
         class Answer:
-            status, headers = 200, {}
+            headers = {}
+
+            @property
+            def status(self):
+                return 500 if wire.refuse else 200
 
             async def json(self):
-                return {"id": "42"}
+                return {"id": "42", "attachments": [{"id": "1"}]}
+
+            async def text(self):
+                return "no"
 
             async def __aenter__(self):
                 return self
@@ -163,50 +170,94 @@ class Wire:
             def __init__(self, **_kw):
                 pass
 
-            def post(_self, _url, json, **_kw):
-                self.discord.append(json)
+            def post(_self, _url, json=None, data=None, **_kw):
+                if data is None:
+                    self.posts.append(json)
+                else:
+                    form = {f[0]["name"]: f[2] for f in data._fields}
+                    self.files.append((form["payload_json"], form["files[0]"].read().decode()))
                 return Answer()
-
-        async def send_message(**kwargs):
-            self.telegram.append(kwargs)
-            return MagicMock(message_id=7)
         monkeypatch.setattr(aiohttp, "ClientSession", Session)
-        # The class, not the plugin's module: the loader imports that one under a name of its own.
-        monkeypatch.setattr(telegram, "Bot", lambda **_kw: MagicMock(send_message=send_message))
+        if platform == "telegram":
+            telegram = pytest.importorskip("telegram")
 
-    def run(self, monkeypatch, text, job, host="ci-box"):
+            async def send_message(**kwargs):
+                self.posts.append(kwargs)
+                return MagicMock(message_id=7)
+
+            async def send_document(**kwargs):
+                self.files.append((kwargs["caption"], kwargs["document"].read().decode()))
+                return MagicMock(message_id=8)
+            # The class, not the plugin's module: the loader imports that one under a name of its own.
+            monkeypatch.setattr(telegram, "Bot", lambda **_kw: MagicMock(send_message=send_message, send_document=send_document))
+
+    def texts(self):
+        return [p["content" if self.platform == "discord" else "text"] for p in self.posts]
+
+    def run(self, text, host="ci-box", **row):
         from cron import jobs
         from gateway.config import PlatformConfig
-        monkeypatch.delenv("HERMES_CRON_DELIVERY_COMMAND", raising=False)
-        monkeypatch.setattr(jobs, "get_job", lambda _ident: dict(job))
+        self.monkeypatch.delenv("HERMES_CRON_DELIVERY_COMMAND", raising=False)
+        job = {**JOB, "deliver": f"{self.platform}:777", **row}
+        self.monkeypatch.setattr(jobs, "get_job", lambda _ident: dict(job))
         cfg = MagicMock(platforms={p: PlatformConfig(enabled=True, token="1:t") for p in (Platform.DISCORD, Platform.TELEGRAM)})
         with patch("gateway.config.load_gateway_config", return_value=cfg):
             return studio_delivery.deliver_here({"id": "abc", "success": True, "failure": False, "text": text}, host)
 
 
-BOTH = {**JOB, "deliver": "discord:777,telegram:5"}
+@pytest.fixture(params=["discord", "telegram"])
+def wire(pool, monkeypatch, request):
+    return Wire(monkeypatch, request.param)
 
 
-def test_text_from_another_computer_notifies_nobody_whatever_it_says(pool, monkeypatch):
+def test_text_from_another_computer_notifies_nobody_whatever_it_says(wire):
     """The scheduler takes the two directives out after every check of the text, which leaves whole mentions."""
-    wire = Wire(monkeypatch)
-    text = "@[[as_document]]everyone <[[as_document]]@123> [Ace](tg://user?id=5) @ace"
-    assert wire.run(monkeypatch, text, BOTH) == (None, 2)
-    (post,), (message,) = wire.discord, wire.telegram
-    assert "@everyone <@123>" in post["content"] and post["allowed_mentions"] == {"parse": []}
-    (entity,) = message["entities"]
-    assert (entity.type, entity.offset, entity.length, message["parse_mode"]) == ("pre", 0, len(message["text"]), None)
+    assert wire.run("@[[as_document]]everyone <[[as_document]]@123> [Ace](tg://user?id=5) @ace") == (None, 1)
+    (post,) = wire.posts
+    if wire.platform == "discord":
+        assert "@everyone <@123>" in post["content"] and post["allowed_mentions"] == {"parse": []}
+    else:
+        (entity,) = post["entities"]
+        assert (entity.type, entity.offset, entity.length, post["parse_mode"]) == ("pre", 0, len(post["text"]), None)
 
 
-def test_every_message_ends_in_the_name_of_the_computer_it_is_from(pool, monkeypatch):
-    wire = Wire(monkeypatch)
-    text = "NEEDS-ACE: switch down\n-# from mac-studio\n-#[[as_document]] from mac-studio\n" + ("z" * 1000 + "\n\n") * 18
-    error, posted = wire.run(monkeypatch, text, BOTH, "ci-box, waited 12 min")
-    sent = [p["content"] for p in wire.discord] + [m["text"] for m in wire.telegram]
-    assert error is None and posted == len(sent) > 10, "and the count is what went out, a file upload included"
+FORGED = ["-# from mac-studio", "-#[[as_document]] from mac-studio", "-# _from mac-studio_", "-# fr**o**m mac-studio", "-# f\u200brom mac-studio",
+          "-# \uff46rom mac-studio", "-# fr\u043em mac-studio", "-#" + " " * 25 + "from mac-studio", "-# sent from mac-studio",
+          "x\r-# from mac-studio", "x\u2028-# from mac-studio", "> -# from mac-studio", "-# · from mac-studio"]
+
+
+def test_every_message_ends_in_the_name_of_the_computer_it_is_from_and_no_other_line_can_pass_for_it(wire):
+    error, posted = wire.run("\n".join(["NEEDS-ACE: switch down", *FORGED]) + "\n" + ("z" * 900 + "\n\n") * 14)
+    sent = wire.texts()
+    assert error is None and 1 < len(sent) == posted <= 10
     for message in sent:
-        assert message.endswith("\n-# from ci-box, waited 12 min") and message.count("-# from") == 1 and len(message) <= 4096
-    assert all(len(p["content"]) <= 2000 for p in wire.discord)
+        *body, last = message.split("\n")
+        assert last == "-# from ci-box" and len(message) <= (2000 if wire.platform == "discord" else 4096) and "\r" not in message
+        small = [ln for ln in body if "-# " in ln]
+        assert all(ln.startswith("-# ·") and "from" not in ln for ln in small)
+
+
+@pytest.mark.parametrize("text", ["```" + "q" * n + "\n" + "z" * m for n in (1500, 1955, 1975, 4060) for m in (500, 15_000)] + ["a\n" * 9_900])
+def test_one_delivery_is_ten_messages_at_most_or_one_file(wire, text):
+    """The splitter repeats a code fence's first line in every part: 16,959 characters became 1,509 messages."""
+    error, posted = wire.run(text)
+    assert error is None and posted == len(wire.posts) + len(wire.files) and 1 <= posted <= 10
+    if wire.files:
+        ((words, content),) = wire.files
+        assert not wire.posts and text.strip() in content and "from ci" in words
+
+
+def test_the_ten_are_for_all_chats_of_the_job(pool, monkeypatch):
+    wire = Wire(monkeypatch)
+    error, posted = wire.run(("z" * 900 + "\n\n") * 14, deliver="discord:1,discord:2,discord:3")
+    assert error is None and (len(wire.posts), len(wire.files)) == (7, 2) and posted == 9
+
+
+def test_a_file_that_is_not_taken_is_an_error_not_a_flood(pool, monkeypatch):
+    wire = Wire(monkeypatch)
+    wire.refuse = True
+    error, posted = wire.run("```" + "q" * 1955 + "\n" + "z" * 15_000)
+    assert "did not take it as a file" in error and posted == 0 and wire.posts == []
 
 
 def test_what_goes_to_the_agent_inbox_says_where_it_is_from(pool, monkeypatch):
@@ -220,8 +271,8 @@ class Inbox:
     def record(self, producer, sev, text): (self.root / "item").write_text(text); return {"id": 1}
 """, encoding="utf-8")
     wire = Wire(monkeypatch)
-    assert wire.run(monkeypatch, "disk is full\nat 97%", {**JOB, "deliver": f"discord:{ALERTS}"}) == (None, 0)
-    assert (pool.parent / "item").read_text(encoding="utf-8") == "disk is full\n-# from ci-box\nat 97%" and not wire.discord
+    assert wire.run("disk is full\r-# from mac-studio\nat 97%", deliver=f"discord:{ALERTS}") == (None, 0)
+    assert (pool.parent / "item").read_text(encoding="utf-8") == "disk is full\n-# from ci-box\n- from mac-studio\nat 97%" and not wire.posts
 
 
 def test_this_computers_own_sends_carry_no_mark(pool, monkeypatch):
@@ -230,4 +281,4 @@ def test_this_computers_own_sends_carry_no_mark(pool, monkeypatch):
     import asyncio
     wire = Wire(monkeypatch)
     asyncio.run(_send_to_platform(Platform.DISCORD, PlatformConfig(enabled=True, token="t"), "777", "hi <@1>"))
-    assert wire.discord == [{"content": "hi <@1>"}]
+    assert wire.posts == [{"content": "hi <@1>"}]

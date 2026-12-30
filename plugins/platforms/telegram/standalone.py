@@ -366,19 +366,15 @@ def _rich_send_result(rich, chat_id, outcome) -> dict:
     return outcome.failure(_error(f"Telegram send failed: {rich.error}"), never_sent=never_sent)
 
 
-async def _send_literal(bot, chat_id, message, behalf, text_kwargs, outcome) -> dict:
-    """``message`` as preformatted text: Telegram makes no mention and no link inside a ``pre`` entity."""
+async def _send_literal(bot, chat_id, message, text_kwargs, outcome) -> dict:
+    """``message``, which fits, as preformatted text: Telegram makes no mention and no link inside a ``pre`` entity."""
     from telegram import MessageEntity  # ty: ignore[missing-module-member]
-    from gateway.platforms.base import BasePlatformAdapter, utf16_len
-    last_id = None
-    for chunk in BasePlatformAdapter.truncate_message(message, 4096 - utf16_len(behalf.mark) - 1, len_fn=utf16_len):
-        text = behalf.signed(chunk)
-        whole = [MessageEntity(MessageEntity.PRE, 0, utf16_len(text))]
-        sent = await _telegram_send_text_chunk(
-            bot, chat_id, text, None, True, {**text_kwargs, "entities": whole}, outcome=outcome)
-        last_id = getattr(sent, "message_id", None)
-        outcome.landed(last_id)
-        behalf.posted += 1
+    from gateway.platforms.base import utf16_len
+    whole = [MessageEntity(MessageEntity.PRE, 0, utf16_len(message))]
+    sent = await _telegram_send_text_chunk(
+        bot, chat_id, message, None, True, {**text_kwargs, "entities": whole}, outcome=outcome)
+    last_id = getattr(sent, "message_id", None)
+    outcome.landed(last_id)
     return _success(chat_id, message_id=str(last_id), **outcome.split_fields())
 
 
@@ -387,8 +383,8 @@ async def _send_text_whole(bot, extra, chat_id, message, text_kwargs, outcome, *
     computer, or a rich message. None: send it the usual way."""
     from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
     from plugins.platforms.telegram.telegram_outbound import send_rich_standalone
-    if behalf := on_behalf.current():
-        return await _send_literal(bot, normalize_telegram_chat_id(chat_id), message, behalf, text_kwargs, outcome)
+    if on_behalf.current():
+        return await _send_literal(bot, normalize_telegram_chat_id(chat_id), message, text_kwargs, outcome)
     rich = await send_rich_standalone(bot, extra, chat_id, message, **rich_kwargs)
     return None if rich is None else _rich_send_result(rich, chat_id, outcome)
 

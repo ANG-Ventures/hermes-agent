@@ -370,7 +370,8 @@ What they do:
   `HERMES_CRON_DELIVERY_COMMAND` to the absolute path of a Python program that makes its Discord and
   Telegram deliveries (one JSON request on stdin: the job's id, how the run ended and its text, never a
   chat; exit 0 = delivered). The main computer answers it with `hermes cron deliver-run --from HOST`, which delivers
-  to the chats of its own copy of the job; every message ends in `-# from HOST`, and no mention in it notifies anyone. It covers the script jobs
+  to the chats of its own copy of the job; every message ends in `-# from HOST`, and no mention in it notifies anyone.
+  One delivery posts at most 10 messages; a longer output goes out as one file. It covers the script jobs
   (`--lane script`) of a tick started with it: an agent job's result is queued for the gateway, which
   does not hand it over. The main computer's `suppress_warning_notifications` applies to those
   deliveries, this computer's does not. A `--named-rows-only` tick lets the next one start while its jobs

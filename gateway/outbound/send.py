@@ -868,7 +868,7 @@ async def _send_plugin_standalone(platform_name, pconfig, chat_id, message, chun
             return await sender(pconfig, chat_id, "", thread_id=thread_id, media_files=media_files,
                                 caption=caption, **extra, **first_only)
 
-    if policy.reply_file_over and not on_behalf.current() and not media_files and len(chunks) > policy.reply_file_over:
+    if policy.reply_file_over and not media_files and len(chunks) > policy.reply_file_over:
         as_file, thread_id = await _send_reply_file_standalone(sender, pconfig, chat_id, message, thread_id, extra)
         if as_file is not None:
             return as_file
@@ -881,9 +881,29 @@ async def _send_plugin_standalone(platform_name, pconfig, chat_id, message, chun
     return await _send_chunks(chunks, send_one)
 
 
-async def _send_reply_file_standalone(sender, pconfig, chat_id, message, thread_id, extra):
+async def _send_on_behalf(behalf, platform_name, max_len, pconfig, chat_id, message, thread_id, notify):
+    """Another computer's text (``gateway/platforms/on_behalf.py``): a bounded number of signed messages, or one file.
+    A file that fails is an error: as messages it would be the flood the bound is there for."""
+    sender, err = _plugin_standalone_sender(platform_name)
+    if err:
+        return err
+    extra, telegram = _optional_sender_kwargs(sender, notify=notify), platform_name == "telegram"
+    chunks = behalf.messages(message, max_len or 2000, utf16=telegram)
+    if chunks is not None:
+        return await _send_chunks(
+            chunks, lambda chunk, _is_last: sender(pconfig, chat_id, chunk, thread_id=thread_id, **extra))
+    result, _ = await _send_reply_file_standalone(
+        sender, pconfig, chat_id, message, thread_id, extra, mark=behalf.mark, captions=not telegram)
+    if result is None:
+        return _error("too long for messages, and Discord or Telegram did not take it as a file")
+    behalf.posted += 1
+    return {k: v for k, v in result.items() if k != "warnings"}  # nothing is missing: the file has it all
+
+
+async def _send_reply_file_standalone(sender, pconfig, chat_id, message, thread_id, extra, *, mark="", captions=True):
     """The whole ``message`` as one ``reply-<id>.md`` upload with the localized caption, before any
-    split (#152012). Return the result (None on failure) and the thread for any text fallback."""
+    split (#152012). Return the result (None on failure) and the thread for any text fallback.
+    ``mark`` ends the caption; a sender that takes no ``caption`` gets it as its text."""
     import secrets
     import shutil
     import tempfile
@@ -895,8 +915,9 @@ async def _send_reply_file_standalone(sender, pconfig, chat_id, message, thread_
             with open(path, "w", encoding="utf-8") as f:
                 f.write(message)
         await asyncio.to_thread(write)
-        result = await sender(pconfig, chat_id, "", thread_id=thread_id, media_files=[(path, False)],
-                              caption=t("platform.shared.response_as_file"), **extra)
+        caption = "\n".join(filter(None, (t("platform.shared.response_as_file"), mark)))
+        result = await sender(pconfig, chat_id, "" if captions else caption, thread_id=thread_id,
+                              media_files=[(path, False)], **({"caption": caption} if captions else {}), **extra)
     finally:
         await asyncio.to_thread(shutil.rmtree, folder, True)
     if not isinstance(result, dict) or result.get("error") or result.get("warnings"):
@@ -958,17 +979,17 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     from gateway.config import Platform
     platform_name = platform.value if hasattr(platform, "value") else str(platform)
     media_files = media_files or []
+    if behalf := on_behalf.current():
+        return await _send_on_behalf(behalf, platform_name, _platform_max_length(platform), pconfig, chat_id, message,
+                                     thread_id, notify)
     # Telegram's plugin sender chunks internally on the *formatted* text (escaping inflates length).
     if platform == Platform.TELEGRAM:
         sender, err = _plugin_standalone_sender(platform_name)
         return err or await sender(pconfig, chat_id, message, thread_id=thread_id, media_files=media_files,
                                    force_document=force_document, **_optional_sender_kwargs(sender, notify=notify))
     from gateway.platforms.base import BasePlatformAdapter
-    max_len, behalf = _platform_max_length(platform), on_behalf.current()
-    room = max_len and max_len - (len(behalf.mark) + 1 if behalf else 0)
-    chunks = BasePlatformAdapter.truncate_message(message, room) if room else [message]
-    if behalf:
-        chunks = [behalf.signed(chunk) for chunk in chunks]
+    max_len = _platform_max_length(platform)
+    chunks = BasePlatformAdapter.truncate_message(message, max_len) if max_len else [message]
     policy = _standalone_send_policy(platform_name)
     if policy is not None and (policy.all_sends or (policy.mentions and mentions) or (media_files and policy.media)):
         return await _send_plugin_standalone(platform_name, pconfig, chat_id, message, chunks, media_files,
