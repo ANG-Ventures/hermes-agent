@@ -154,7 +154,9 @@ def _share_merged(target: Any, others: tuple) -> None:
     said = [(e.source.shared_session, e.source.shared_unproven) for e in (target, *others)]
     flags = (True, (True, False) not in said) if any(shared for shared, _unproven in said) else said[0]
     if flags != said[0]:
-        target.source = replace_source(target.source, shared_session=flags[0], shared_unproven=flags[1])
+        counts = [at for e in (target, *others) if (at := e.source.members_counted_at) is not None]
+        target.source = replace_source(target.source, shared_session=flags[0], shared_unproven=flags[1],
+                                       members_counted_at=max(counts, default=None))
 
 
 def recounted(live: Any, source: Any) -> None:

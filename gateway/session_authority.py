@@ -879,6 +879,7 @@ class SessionAuthority:
         stamp_moa_turn(event, payload['native_text_v1'])
         self._require_admission_open()
         source = restore_native_source(payload)  # no re-hash of the just-captured media on the loop
+        source.members_counted_at = event.source.members_counted_at
         ref = self._publish_route(source, *await tracked_write(self, partial(self._reserve_route, source)))
         inbound_record.recounted(self.sessions.get(ref.session_id), source)
         identity = json.dumps([source.profile, source.platform.value, source.chat_id,

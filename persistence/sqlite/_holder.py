@@ -1882,7 +1882,7 @@ class StoreHolder:
     # apply in order (the last write wins in the column) rather than merging.
     _TOKEN_DELTA_ROUTE_FIELDS = (
         "model", "cost_status", "cost_source", "pricing_version", "billing_provider", "billing_base_url",
-        "billing_mode", "source", "task", "prompt_cache_clock",
+        "billing_mode", "source", "task", "prompt_cache_clock", "billing_name",
     ) + _TOKEN_DELTA_FLAG_FIELDS
 
     # ── Meta key/value (scheduler bookkeeping) ──

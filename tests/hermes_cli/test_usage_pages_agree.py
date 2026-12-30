@@ -18,10 +18,10 @@ from hermes_cli.web_routers import analytics
 DAY = 86400
 
 
-def _call(store, session_id, model, tokens, *, task="", provider="p"):
+def _call(store, session_id, model, tokens, *, task="", provider="p", name=None):
     store.usage.queue_usage(session_id, UsageDelta(
         tokens=TokenCounts(input_tokens=tokens, output_tokens=tokens // 10), api_call_count=1,
-        route=BillingRoute(model=model, billing_provider=provider), task=task))
+        route=BillingRoute(model=model, billing_provider=provider), task=task, billing_name=name))
     assert store.usage.flush_usage()
 
 
@@ -145,3 +145,22 @@ def test_a_session_on_two_providers_of_a_model_is_one_session_of_the_model(pages
     assert (cards["big", "p"], cards["big", "q"]) == ((3, 3), (1, 3))
     assert (cards["lone", "p"], cards["lone", "q"]) == ((1, 1), (1, 1))
     assert cards["small", "p"][1] is None          # its cards count nobody twice
+
+
+def test_a_named_endpoint_has_its_own_card_with_the_sessions_tool_calls(pages, store):
+    """It dispatches as ``custom``, which is all the session row says; a bigger card of the same model must not take its tools."""
+    for session_id, provider, name in (("named", "custom", "my-box"), ("other", "p", None), ("bare", "custom", None)):
+        seed_session(store, session_id, "cli", model="m")
+        _call(store, session_id, "m", 9000 if name is None else 10, provider=provider, name=name)
+    _sql(store, "UPDATE sessions SET tool_call_count = 4 WHERE id = 'named'")
+    _, models = pages()
+    cards = {row["provider"]: (row["input_tokens"], row["tool_calls"]) for row in models["models"] if row["model"] == "m"}
+    assert cards == {"my-box": (10, 4), "p": (9000, 0), "custom": (9000, 0)}
+
+
+def test_a_store_from_before_billing_names_keeps_its_per_call_rows(pages, store):
+    """A read-only open adds no column, and losing the rows would file ``switch`` under one model."""
+    before = pages()
+    _sql(store, "ALTER TABLE session_model_usage DROP COLUMN billing_name")
+    assert pages() == before
+    assert len(store.usage_analytics.insight_model_usage(started_since=0)) == 6

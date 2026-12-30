@@ -333,9 +333,9 @@ async def test_a_counted_message_that_opens_no_turn_is_the_last_count(tmp_path, 
     runner = GatewayRunner(GatewayConfig(sessions_dir=tmp_path / "sessions"))
     try:
         three = SessionSource(platform=Platform.MATRIX, chat_id="!r:example.org", chat_type="dm", user_id="@dana:example.org",
-                              user_name="Dana", message_id="$1", shared_session=True)
-        two = dataclasses.replace(three, message_id="$2", shared_session=False)
-        failed = dataclasses.replace(three, message_id="$3", shared_unproven=True)
+                              user_name="Dana", message_id="$1", shared_session=True, members_counted_at=1.0)
+        two = dataclasses.replace(three, message_id="$2", shared_session=False, members_counted_at=2.0)
+        failed = dataclasses.replace(three, message_id="$3", shared_unproven=True, members_counted_at=None)
         runner.session_store.get_or_create_session(three)
 
         async def authorized(*_a, **_k):

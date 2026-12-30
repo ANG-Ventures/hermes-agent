@@ -485,7 +485,7 @@ async def _matrix_dm(tmp_path, monkeypatch, *counts, flagged=False):
                 ROOM, "@dana:example.org", f"$e{number}", "hi", {"msgtype": "m.text", "body": "hi"}, {}))[5]
             if flagged and not number:
                 runner.session_store.get_or_create_session(
-                    dataclasses.replace(source, shared_session=True, shared_unproven=False))
+                    dataclasses.replace(source, shared_session=True, shared_unproven=False, members_counted_at=None))
             human = MessageEvent(text="hi", source=source, message_id=f"$e{number}")
             with native_callback(runner, human, tmp_path):
                 await authority.admit_native(human)
@@ -515,6 +515,62 @@ async def test_a_shared_matrix_dm_not_counted_at_two_stays_shared(tmp_path, monk
     assert stored is True and event._senders == UNKNOWN and "Multi-user" in clients[1]
     if counts[-1]:
         assert hers == ("[Admin] hi", clients[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hers", ["ends", "is admitted late", "is still looked up live"])
+async def test_an_older_count_of_two_does_not_unshare_a_matrix_dm(tmp_path, monkeypatch, hers):
+    """Dana's message was counted before Lee joined and sent a command. Whatever resolves her session for that message
+    afterwards (the hooks after her turn, a slow admission) brings no news about the room; her next message does."""
+    from gateway.session_ingress_context import native_callback, register_transport_home
+    runner, authority = await _authority(tmp_path, monkeypatch)
+    adapter = _matrix_adapter(None)
+    runner.adapters = {Platform.MATRIX: adapter}
+    runner._wire_adapter_handlers(adapter)
+    register_transport_home(runner, None, tmp_path)
+    monkeypatch.setenv("MATRIX_ALLOWED_USERS", "@dana:example.org")
+    store = runner.session_store
+
+    async def arrives(who, members, number):
+        async def count(_room):
+            return members
+        monkeypatch.setattr(adapter, "_get_room_member_count", count)
+        adapter._invalidate_room_identities()
+        source = (await adapter._resolve_message_context(
+            ROOM, who, number, "hi", {"msgtype": "m.text", "body": "hi"}, {}))[5]
+        return MessageEvent(text="hi", source=source, message_id=number)
+
+    async def admit(event):
+        with native_callback(runner, event, tmp_path):
+            await authority.admit_native(event)
+
+    def shared():
+        return store.lookup_by_session_key(key).origin.shared_session
+    try:
+        await admit(first := await arrives("@dana:example.org", 2, "$1"))
+        key = store._generate_session_key(first.source)
+        dana = await arrives("@dana:example.org", 2, "$2") if hers == "is admitted late" else first
+        await runner._handle_status_command(await arrives("@lee:example.org", 3, "$3"))
+        assert shared() is True
+        if hers == "ends":
+            source = SessionSource.from_dict(dana.source.to_dict())   # a turn runs on the source its queue row restored
+            await runner._run_post_turn_hooks(
+                agent_result={"final_response": "done", "completed": True}, source=source, is_internal=False, event=dana)
+        elif hers == "is admitted late":
+            await admit(dana)
+        else:
+            store.get_or_create_session(dana.source)
+        assert shared() is True
+        wake = runner._build_process_event_source(
+            {"session_key": key, "platform": "matrix", "chat_id": ROOM, "chat_type": "dm"})
+        assert inbound_record.turn_writers(wake)[1]   # memory_capture: false keeps this turn out
+        ref = SessionRef("default", authority.logical_owner(store.lookup_by_session_key(key).session_id))
+        event = await _viewer_writes(authority, monkeypatch, ref)
+        assert event._senders == UNKNOWN and "Multi-user" in _shown(event.source)[1]
+        await admit(await arrives("@dana:example.org", 2, "$4"))   # Lee left
+        assert shared() is False
+    finally:
+        store.close_all_db_handles()
 
 
 @pytest.mark.parametrize("uncounted", [
@@ -648,6 +704,12 @@ def test_a_merged_turn_is_shared_when_one_of_its_messages_is(sources, flags):
     merged = merge_user_events(events)
     assert (merged.source.shared_session, merged.source.shared_unproven) == flags
     assert [e.source for e in events] == list(sources) and (COUNTED.shared_session, UNCOUNTED.shared_unproven) == (False, True)
+
+
+def test_a_merged_turn_is_as_new_as_its_newest_count():
+    """Else a count between the two could take the flag back that the batch raised."""
+    dana, lee = (dataclasses.replace(source, members_counted_at=at) for source, at in ((COUNTED, 1.0), (PROVEN, 3.0)))
+    assert merge_user_events([_message(dana), _message(lee)]).source.members_counted_at == 3.0
 
 
 # ---- the bot flag is each sender's own

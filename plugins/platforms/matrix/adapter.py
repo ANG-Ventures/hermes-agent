@@ -256,6 +256,7 @@ class MatrixRoomIdentity:
     has_explicit_name: bool
     chat_type: str
     conflict: bool = False
+    counted_at: float | None = None  # time.monotonic() when the members were counted
 
 
 @dataclass
@@ -2337,6 +2338,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             (self._group_dm_rooms.add if members > 2 else self._group_dm_rooms.discard)(room_id)
         # A failed count proves nothing about a room not known as a group DM; a known one is taken as last counted.
         source.shared_unproven = bool(is_dm and members is None and room_id not in self._group_dm_rooms)
+        source.members_counted_at = None if members is None else getattr(identity, "counted_at", None)
         if thread_id:
             await self._threads.mark_async(thread_id)  # covers real roots and synthetic ones alike
         self._background_read_receipt(room_id, event_id)
@@ -3070,7 +3072,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         room_name = await self._get_room_state_value(room_id, "m.room.name", "name")
         room_topic = await self._get_room_state_value(room_id, "m.room.topic", "topic")
         canonical_alias = await self._get_room_state_value(room_id, "m.room.canonical_alias", "alias")
-        member_count = await self._get_room_member_count(room_id)
+        counted_at, member_count = time.monotonic(), await self._get_room_member_count(room_id)
         has_explicit_name = bool(room_name)
         is_direct = bool(self._dm_rooms.get(room_id, False))
         # <=2 members is necessarily a DM regardless of m.direct/name (clients auto-name DMs
@@ -3082,7 +3084,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             joined_member_count=member_count,
             is_direct_account_data=is_direct, display_name=room_name or canonical_alias or room_id,
             has_explicit_name=has_explicit_name, chat_type="dm" if is_likely_dm else "room",
-            conflict=bool(is_direct and has_explicit_name and (member_count is None or member_count > 2)))
+            conflict=bool(is_direct and has_explicit_name and (member_count is None or member_count > 2)), counted_at=counted_at)
         if len(self._room_identities) >= self._room_identity_cache_max:
             oldest = min(self._room_identity_cached_at, key=self._room_identity_cached_at.get, default=None)
             if oldest:

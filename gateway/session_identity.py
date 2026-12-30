@@ -178,13 +178,16 @@ def counted_alone(source: SessionSource) -> bool:
 def refresh_shared(entry: SessionEntry, source: Optional[SessionSource], alone: bool) -> bool:
     """Turns the gateway or a client opens in a DM read from the stored origin whether several people write there.
     Set when the DM became a group DM, or a wake opened its session; cleared only by a message that proves one person
-    is left (*alone*, ``counted_alone``): other sources that say "not shared" did not look."""
+    is left (*alone*, ``counted_alone``): other sources that say "not shared" did not look. That count must be newer
+    than the last one applied: a message is resolved again after its turn, when somebody may have joined."""
     if source is None or source.chat_type != "dm" or entry.origin is None:
         return False
-    if not (alone if entry.origin.shared_session else source.shared_session):
-        return False
-    entry.origin = dataclasses.replace(entry.origin, shared_session=not entry.origin.shared_session)
-    return True
+    was, counted, last = entry.origin.shared_session, source.members_counted_at, entry.origin.members_counted_at
+    newer = counted is not None and (last is None or counted > last)
+    flips = (alone and newer) if was else source.shared_session
+    if flips or newer:
+        entry.origin = replace_source(entry.origin, shared_session=was != flips, members_counted_at=counted if newer else last)
+    return flips
 
 
 def warn_missing_scope(source: SessionSource, seen: Optional[set] = None) -> None:
