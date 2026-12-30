@@ -3,7 +3,7 @@ a "gateway" with many claim threads, and ``linear-sync`` beside it. Synthetic an
 and its checkpoint are the real ones.
 
 Not a test file: CI's test selection (scripts/ci/test_impact.py) follows imports of a helper, not of a test file. Run as
-``python -m tests.hermes_cli.linear_lock_load gateway|sync URL ...`` it is one of the child processes.
+``python -m tests.hermes_cli.linear_lock_load gateway|sync|workers URL ...`` it is one of the child processes.
 """
 from __future__ import annotations
 
@@ -29,11 +29,14 @@ class Provider(contextlib.AbstractContextManager):
 
     def __init__(self, fake, latency: float) -> None:
         one = threading.Lock()
+        self.arrived: list = []   # when each request came in, by the wall clock all processes share
+        arrived = self.arrived
 
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
             def do_POST(self) -> None:
+                arrived.append(time.time())
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 time.sleep(latency)   # health: allow HX013 -- the provider's reply time is what holds the board lock
                 with one:
@@ -163,6 +166,50 @@ def sync(every: float) -> dict:
     return {"syncs": runs}
 
 
+def workers(lanes: float, pause: float) -> dict:
+    """``lanes`` threads that never stop until stdin closes: each makes a card, comments on it and on one that was there,
+    retitles that one and claims it, all through the store verbs and the claim door a gateway uses. What was written, and
+    when each claim began, ended and how it went."""
+    with contextlib.closing(kb.connect()) as conn:
+        cards = [i for i, in conn.execute("SELECT id FROM tasks WHERE status = 'ready' ORDER BY id")]
+        kb.gated_claim(conn, cards.pop(), kb.claim_task)   # a gateway has long imported what a claim needs
+    stop, lanes = threading.Event(), int(lanes)
+    wrote: dict = {"cards": [], "comments": [], "titles": {}}
+    claims: list = []
+    broken: list = []
+
+    def lane(n: int) -> None:
+        mine = cards[n::lanes]
+        with contextlib.closing(kb.connect()) as conn:
+            while not stop.is_set() and mine:
+                old = mine.pop()
+                try:
+                    new = kb.create_task(conn, title=f"made by lane {n}", assignee="lane")
+                    wrote["cards"].append(new)
+                    wrote["comments"] += [kb.add_comment(conn, card, f"lane-{n}", "written under load") for card in (new, old)]
+                    kb.edit_task(conn, old, title=f"retitled by lane {n}")
+                    wrote["titles"][old] = f"retitled by lane {n}"
+                    start, how = time.time(), "claimed"
+                    try:
+                        how = how if kb.gated_claim(conn, old, kb.claim_task) else "none"
+                    except lo.LinearOutRefused as exc:
+                        how = exc.code
+                    claims.append((start, time.time(), how))
+                except Exception as exc:   # whatever a verb raised, a worker would have lost that write
+                    broken.append(f"{type(exc).__name__}: {exc}")
+                stop.wait(pause)
+
+    threads = [threading.Thread(target=lane, args=(n,)) for n in range(lanes)]
+    for t in threads:
+        t.start()
+    print("ready", flush=True)
+    sys.stdin.read()
+    stop.set()
+    for t in threads:
+        t.join()
+    return {**wrote, "claims": claims, "broken": broken}
+
+
 if __name__ == "__main__":
     _use(sys.argv[2])
-    print(json.dumps({"gateway": gateway, "sync": sync}[sys.argv[1]](*map(float, sys.argv[3:]))))
+    print(json.dumps({"gateway": gateway, "sync": sync, "workers": workers}[sys.argv[1]](*map(float, sys.argv[3:]))))

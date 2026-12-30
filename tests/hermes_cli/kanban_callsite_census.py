@@ -196,6 +196,8 @@ _cls("admin", _KB, "write_txn")
 _cls("admin", "hermes_cli.kanban_linear_relations.", "settle", "remove")
 # linear-sync --dry-run: read the source into a disposable board, then detach checkpoint wiring only on the copy.
 _cls("admin", "hermes_cli.kanban_db_connect.", "linear_dry_run_copy")
+# linear-sync (t_b4a40ad9): the whole run, on the verb's own handle, under the lock ``linear-off`` waits for
+_cls("admin", "hermes_cli.kanban_linear_switch.", "sync_run")
 # The scratch copy's own capture enrollment (the live file passed linear_settings first).
 _cls("admin", "hermes_cli.kanban_db_capture.", "enrollment")
 # Board-wide checkpoint administration: prepare installs writer guards and marks the witness pending;

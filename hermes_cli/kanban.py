@@ -582,7 +582,11 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
     """THE one place a ``_HANDLERS`` verb runs: all but those with nothing for Linear through :func:`_run_linear_verb`."""
     plain = action in ("linear-watch", "comment-archive", *_LINEAR_SWITCH)
-    return _HANDLERS[action](args) if plain else _run_linear_verb(action, args, _HANDLERS[action])
+    rc = _HANDLERS[action](args) if plain else _run_linear_verb(action, args, _HANDLERS[action])
+    if action != "linear-sync":
+        return rc
+    from hermes_cli.kanban_linear_switch import sync_ended
+    return sync_ended(args, rc)
 
 
 def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:

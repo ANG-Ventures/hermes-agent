@@ -162,15 +162,18 @@ def sync_refused(board: str, args: Any) -> Optional[int]:
 
 
 def sync_run(conn: sqlite3.Connection, board: str, args: Any, run: Callable[[], int]) -> int:
-    """``run``, one ``linear-sync`` of ``board``, under the lock ``linear-off`` waits for. One that was cut off by the switch
-    failed at nothing."""
+    """``run``, one ``linear-sync`` of ``board``, under the lock ``linear-off`` waits for."""
     from hermes_cli import kanban_linear_rebuild as klr
     with klr.run_lock(conn, shared=True):
-        if (rc := sync_refused(board, args)) is None:
-            rc = run()
-            if (late := sync_refused(board, args)) is not None:
-                rc = late
-    return rc
+        return run() if (rc := sync_refused(board, args)) is None else rc
+
+
+def sync_ended(args: Any, rc: int) -> int:
+    """The exit code of a ``linear-sync`` that ended with ``rc``: one that the switch cut off, wherever it was, failed at
+    nothing."""
+    from hermes_cli.kanban_db import get_current_board
+    late = sync_refused(get_current_board(), args) if rc else None
+    return rc if late is None else late
 
 
 def confirmed(board: str, witness: dict) -> dict:
