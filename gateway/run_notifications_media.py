@@ -2,7 +2,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from contextlib import AsyncExitStack, ExitStack, nullcontext
+from contextlib import ExitStack, nullcontext
 from functools import wraps
 from typing import Any, Optional
 
@@ -13,7 +13,7 @@ from gateway.run_shutdown import _log_suppressed
 from gateway.session_ingress import stoppable_reply
 
 
-async def explicit_media(response: str, adapter: Any, cleanup: ExitStack | AsyncExitStack) -> _ExtractedResponse:
+async def explicit_media(response: str, adapter: Any, cleanup: ExitStack) -> _ExtractedResponse:
     """What *response* attaches on purpose: its ``MEDIA:`` directives and markdown/HTML image tags. *cleanup* ends
     the private copies of Docker files."""
     # Do NOT deduplicate explicit MEDIA tags against prior turns here (#73771): a MEDIA: directive in the final
@@ -57,5 +57,5 @@ def owing_its_media(deliver: Callable[..., Awaitable[bool]]) -> Callable[..., Aw
                     return await deliver(
                         self, response, source, adapter, metadata, deliver_media=deliver_media,
                         session_key=session_key, inbound_message_id=inbound_message_id, extracted=extracted, **rest)
-        return await stoppable_reply(self, session_key, source, send())
+        return await stoppable_reply(self, session_key, source, adapter, send())
     return owing

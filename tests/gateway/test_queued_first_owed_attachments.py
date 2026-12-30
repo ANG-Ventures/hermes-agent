@@ -29,16 +29,34 @@ def _files(monkeypatch, tmp_path, *names):
     return files
 
 
+class Closing(Files):
+    """Once its transport has *closed*, a send in flight and every later one return a failure, as Relay's do."""
+
+    def __init__(self, held=None):
+        super().__init__(held)
+        self.closed = asyncio.Event()
+
+    async def _upload(self, kind, path, caption):
+        if path.endswith(self.held or '\0'):
+            self.uploading.set()
+            await self.closed.wait()
+        if self.closed.is_set():
+            return SendResult(success=False, error='the transport is closed')
+        return await super()._upload(kind, path, caption)
+
+
 async def _queued_first(monkeypatch, adapter, reply, **lane):
     """A chat whose turn sends *reply* on the queued-first lane, then answers its follow-up."""
     chat = await _chat(monkeypatch, adapter=adapter)
-    chat.returned = []
+    chat.returned, chat.follow_up = [], asyncio.Event()
+    chat.follow_up.set()
 
     async def turn(event, source, quick_key, run_generation):
         await chat.runner._mark_durable_active_turn(event, quick_key)
         chat.returned.append(await chat.runner._deliver_queued_first_response(
             reply, source=source, adapter=adapter, metadata=None, event_message_id=event.message_id,
             session_key=quick_key, inbound_message_id=event.message_id, **lane))
+        await chat.follow_up.wait()
         return 'the follow-up'
     monkeypatch.setattr(chat.runner, '_handle_message_with_agent', turn)
     await chat.say('one')
@@ -46,19 +64,24 @@ async def _queued_first(monkeypatch, adapter, reply, **lane):
 
 
 async def _cut(chat, queue):
-    """The gateway goes down. Its adapters cancel their own tasks; a durable turn is none of them."""
+    """The gateway goes down: the adapter ends its own tasks, then its transport closes. A durable turn is none of
+    those tasks. It goes on, here into its follow-up, until the process exits."""
+    chat.follow_up.clear()
     await chat.adapter.cancel_background_tasks()
+    chat.adapter.closed.set()
     if queue == 'durable':
+        await async_wait_until(lambda: chat.returned == [True], what='the turn to go on')
         for live in chat.authority.sessions.values():
             live.task.cancel()
             await asyncio.wait({live.task})
+    chat.adapter.closed.clear()  # the next boot has a new transport
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind, suffix', [('document', 'pdf'), ('image', 'png')])
 async def test_the_next_boot_sends_each_missing_file_once(monkeypatch, tmp_path, queue, kind, suffix):
     files = _files(monkeypatch, tmp_path, *(f'{name}.{suffix}' for name in ('one', 'two', 'three')))
-    adapter = Files(files[1].name)
+    adapter = Closing(files[1].name)
     chat = await _queued_first(monkeypatch, adapter, ' '.join(['here', *(f'MEDIA:{file}' for file in files)]))
     await asyncio.wait_for(adapter.uploading.wait(), 15)
     await _cut(chat, queue)
@@ -74,7 +97,7 @@ async def test_the_next_boot_sends_each_missing_file_once(monkeypatch, tmp_path,
 @pytest.mark.parametrize('sending', ['the text', 'a file'])
 async def test_a_stop_leaves_nothing_owed(monkeypatch, tmp_path, queue, sending):
     files = _files(monkeypatch, tmp_path, 'one.pdf', 'two.pdf', 'three.pdf')
-    adapter = Files('two.pdf')
+    adapter = Closing('two.pdf')
     if sending == 'the text':
         adapter.hold('here')
     chat = await _queued_first(monkeypatch, adapter, ' '.join(['here', *(f'MEDIA:{file}' for file in files)]))
@@ -96,10 +119,11 @@ async def test_a_cut_batch_is_owed_whole(monkeypatch, tmp_path, queue):
     files = _files(monkeypatch, tmp_path, 'one.png', 'two.png')
     batch = asyncio.Event()
 
-    class Batching(Files):
+    class Batching(Closing):
         async def send_multiple_images(self, chat_id, images, metadata=None, human_delay=0.0):
             batch.set()
-            await asyncio.Event().wait()
+            await self.closed.wait()
+            return SendResult(success=False, error='the transport is closed')
     chat = await _queued_first(monkeypatch, Batching(), ' '.join(['here', *(f'MEDIA:{file}' for file in files)]))
     await asyncio.wait_for(batch.wait(), 15)
     await _cut(chat, queue)

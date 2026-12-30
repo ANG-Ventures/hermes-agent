@@ -227,15 +227,24 @@ def cancel_owed_reply(authority, route):
     return stopped
 
 
-async def stoppable_reply(runner, route, source, send):
-    """Await *send*, a reply that goes out inside its own turn (a follow-up is chained to it). A claimed turn is not
-    cancelled by /stop or /new, so there *send* is a task of its own, which they cut as any other reply's sender.
-    True, as for a delivered reply, when they did: nothing is owed."""
+def _end_with_adapter(adapter, send):
+    """The teardown of *adapter* cancels the task *send*, as it does an adapter task's own send."""
+    if (sends := getattr(adapter, '_background_tasks', None)) is not None:
+        sends.add(send)
+        send.add_done_callback(sends.discard)
+
+
+async def stoppable_reply(runner, route, source, adapter, send):
+    """Await *send*, a reply that goes out inside its own turn (a follow-up is chained to it). Neither /stop, /new nor
+    the teardown of *adapter* cancels a claimed turn, so there *send* is a task of its own, which they cut as any other
+    reply's sender. True, as for a delivered reply, when one did, and the turn goes on: after /stop or /new nothing is
+    owed, after a teardown the next boot sends what the ledger still owes."""
     if not (route and executing_admission.get()):
         return await send
     from gateway.session_authorities import active_authority
     sender = asyncio.create_task(send)
     _owe(active_authority(runner), route, sender, source, asyncio.Event())
+    _end_with_adapter(adapter, sender)
     try:
         return await sender
     except asyncio.CancelledError:
@@ -780,9 +789,7 @@ async def _send_settled(authority, admission_id, delivery):
     assert send is not None  # deliver_settled runs this as a task
     _owe(authority, getattr(event, '_reply_route', None) or session_key, send,
          getattr(event, 'source', None), asyncio.Event())
-    if (sends := getattr(adapter, '_background_tasks', None)) is not None:
-        sends.add(send)  # ended with the adapter, as an adapter task's own send is
-        send.add_done_callback(sends.discard)
+    _end_with_adapter(adapter, send)
     outcome, owed = ProcessingOutcome.FAILURE, False
     try:
         with await _execution_scope(authority, home), _adapter_turn(adapter, event):
