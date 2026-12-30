@@ -805,6 +805,13 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
             if n.lower() in names and how[0] in host.profiles and host_loop(row, host, *how)] or only
 
 
+def asked_first(first: list, prefer: Any, any_host: bool) -> dict:
+    """``take()``'s words for the hosts asked before the rest: ``first`` of :func:`candidate_hosts`, then the card's
+    prose preference ``prefer`` and its wider sets (an emptied one keeps its place). None for ``kanban admit --host any``."""
+    tiers = [tuple(first)] * bool(first) + ([] if prefer is None else [tuple(prefer), *prefer.wider])
+    return {"prefer": tiers[0], "prefer_wider": tuple(tiers[1:])} if tiers and not any_host else {}
+
+
 def held_reason(held: str, host_loop: Callable[..., bool], plan: Any, row: Any, *how: Any,
                 force_host: Optional[str], cache: dict, pool: tuple = ("local", None, None)) -> str:
     """Why this card did not start: this host holds (``held``) and its loop would run on this host. ``kanban admit``

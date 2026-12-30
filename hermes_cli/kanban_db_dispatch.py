@@ -8503,7 +8503,7 @@ def _dispatch_once_locked(
             # A host-bound portable card only lands on a host the reach matrix proves (t_1e9ea7e9); None = any.
             _only = None
             _job = None
-            _excluded = None
+            _excluded, _first = None, []
             if route == "portable":
                 _only, _job = _portable_only(conn, _input, row_assignee, spillover, _caps, _cap_only,
                                              _worktree_ports.get(row["id"]))
@@ -8514,13 +8514,11 @@ def _dispatch_once_locked(
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
             # A prose preference is soft (Prism 77c519869eff): ``_prefer`` first, ``_only`` the hard set (all admit any asks).
             _only, _prefer = (_only.fallback, _only) if isinstance(_only, _ProsePreferred) else (_only, None)
-            _tiers, _first = [] if _prefer is None else [tuple(_prefer), *_prefer.wider], []
             _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection, conn=conn,
                                          route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board, first=_first,
                                          left_out=lambda n: _khl.left_out(_host_limits(
                                              _input, row_assignee, spillover, _caps, _cap_only, _worktree_ports.get(row["id"]))[0], _excluded, n))
-            _tiers = [tuple(_first)] * bool(_first) + _tiers
-            _pref_kw = {"prefer": _tiers[0], "prefer_wider": tuple(_tiers[1:])} if _tiers and not _any_host else {}
+            _pref_kw = _klh.asked_first(_first, _prefer, _any_host)
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
