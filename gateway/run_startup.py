@@ -230,7 +230,8 @@ class GatewayStartupMixin:
                 source.platform.value if source and source.platform else "unknown",
                 source.chat_id if source else "unknown",
             )
-        # Acknowledge ONCE per chat so a queued message does not look dead; feedback must never break queuing.
+        # Acknowledge ONCE per chat so a queued message (esp. a slash command) does not look dead until
+        # the gate releases; fire-and-forget, and a feedback nicety must never break queuing.
         try:
             if not restart_notices_off(self, source):  # else ``park_during_start`` tells what it cannot store
                 self._maybe_ack_startup_restore_queue(source)
@@ -264,13 +265,19 @@ class GatewayStartupMixin:
 
         def _promote_other_session(blocked_event: MessageEvent) -> bool:
             blocked_key = _session_key(blocked_event)
-            others = [i for i in range(1, len(queue)) if _session_key(queue[i]) not in (None, blocked_key)]  # ty: ignore[not-subscriptable]  # None returned above
-            if blocked_key is None or not others:
+            if blocked_key is None:
                 return False
-            # One whose platform is up first, else two chats of a platform that is down take turns at the head.
-            up = (i for i in others if self._adapter_for_source(queue[i].source) is not None)  # ty: ignore[missing-attribute, not-subscriptable]  # GatewayRunner mixin
-            queue.insert(0, queue.pop(next(up, others[0])))
-            return True
+            # With restart notices off for any of them, one whose platform is up goes first: nobody was told to
+            # wait, and two chats of a platform that is down would take turns at the head.
+            quiet = any(restart_notices_off(self, e.source) for e in queue)
+            for only_up in ((True, False) if quiet else (False,)):
+                for index in range(1, len(queue)):
+                    candidate_key = _session_key(queue[index])
+                    if candidate_key is not None and candidate_key != blocked_key and not (
+                            only_up and self._adapter_for_source(queue[index].source) is None):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                        queue.insert(0, queue.pop(index))
+                        return True
+            return False
 
         def _rate_limited_log(table: dict[int, float], ev, now: float):
             last = table.get(id(ev))
@@ -325,6 +332,10 @@ class GatewayStartupMixin:
                 retry_delay = min(retry_delay * 2, 5.0)
                 continue
             queue.pop(0)
+            spool_path = getattr(event, "_hermes_restart_followup_path", None)
+            if spool_path and not restart_notices_off(self, source):  # else it stays until it is answered
+                from gateway.fork_ext.restart_followups import acknowledge_followup
+                await asyncio.to_thread(acknowledge_followup, spool_path)
             last_warning_at.pop(id(event), None)
             last_phase_warning_at.pop(id(event), None)
             logger.warning(

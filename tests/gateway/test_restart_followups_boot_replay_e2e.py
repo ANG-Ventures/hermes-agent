@@ -14,12 +14,10 @@ import asyncio
 import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.drain_notice import SETTLE_POLL_S
 from gateway.fork_ext import restart_followups as rf
 from gateway.platforms.base import BasePlatformAdapter, SendResult
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
-from tests.waiting import async_wait_until
 
 
 class _RecordingAdapter(BasePlatformAdapter):
@@ -136,7 +134,7 @@ async def test_failed_start_keeps_followups_for_next_boot(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_interrupted_replay_only_retries_unanswered_followup(tmp_path, monkeypatch):
+async def test_interrupted_replay_only_retries_unaccepted_followup(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     (tmp_path / "logs").mkdir()
     for i in (1, 2):
@@ -157,9 +155,6 @@ async def test_interrupted_replay_only_retries_unanswered_followup(tmp_path, mon
     runner._adapter_for_source = lambda source: PartialAdapter()
     task = asyncio.create_task(runner._drain_startup_restore_queue())
     await asyncio.wait_for(entered.wait(), timeout=5)
-    # Accepted is not answered: "item 1" stays on disk until its chat is idle again.
-    await async_wait_until(lambda: len(list(rf.spool_dir().glob("*.json"))) == 1, what="the end of item 1")
-    await asyncio.sleep(4 * SETTLE_POLL_S)  # health: allow HX013 -- the hand-over of "item 2" outlasts several looks at its idle chat
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task

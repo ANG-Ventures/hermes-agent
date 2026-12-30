@@ -1,5 +1,7 @@
 """What a draining gateway answers to a message it does not run, and the care of what it stores instead
-(``gateway.fork_ext.restart_followups``): a stored message's file is deleted when the message is answered."""
+(``gateway.fork_ext.restart_followups``): a stored message's file is deleted when the message is answered.
+
+All of it applies only where ``gateway_restart_notification`` is false (``restart_notices_off``)."""
 
 from __future__ import annotations
 
@@ -8,6 +10,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional
 
 from agent.i18n import t
@@ -27,6 +30,9 @@ def drain_notice(runner: Any, event: Any, key: str) -> Optional[EphemeralReply]:
 
 
 SETTLE_POLL_S = 0.25
+# A message whose turn ended before the model saw it is handed over again this often by one process.
+MAX_AGAIN = 2
+FOLLOWUPS_KEY = "restart_followups"  # display metadata of a user row: ids of the stored messages in it
 
 
 @dataclass
@@ -38,6 +44,7 @@ class _InWork:
     routes: set[str]
     taken: bool = False  # the adapter's intake has returned: until then an idle chat says nothing
     idle: bool = False  # its chat was idle at the last look
+    replied: bool = False  # its sender got a reply that is no turn's answer, or the gateway refused it
 
 
 @dataclass
@@ -222,7 +229,8 @@ def spool_time(runner: Any, route: Optional[str], event: Any, keep: bool) -> flo
     now, state = time.time(), kept(runner)
     if keep:
         event._hermes_sent_in_drain = True
-        return getattr(event, "_hermes_kept_ts", None) or now  # a replay the next drain caught keeps its place
+    if keep or getattr(event, "_followup_files", ()):  # a replay the next drain caught keeps its place
+        return getattr(event, "_hermes_kept_ts", None) or now
     since = state.since.get(route or "")
     if since is None or getattr(event, "_hermes_sent_in_drain", False):
         return now
@@ -230,10 +238,23 @@ def spool_time(runner: Any, route: Optional[str], event: Any, keep: bool) -> flo
     return since - 0.002 + min(older, 900) * 2e-6
 
 
-async def load_kept(runner: Any) -> tuple[list[dict], int]:
+def followup_id(path: Any) -> str:
+    """The id of a stored message: the part of its file name that no rename changes."""
+    return Path(path).name.split(".")[0]
+
+
+def followup_metadata(event: Any) -> dict[str, list[str]]:
+    """For the transcript row of the turn *event* opens: which stored messages it holds. A wake has no platform
+    id and a joined message only its head's, so the row says it itself (``_own_rows``)."""
+    files = getattr(event, "_followup_files", ())
+    return {FOLLOWUPS_KEY: [followup_id(p) for p in files]} if files else {}
+
+
+async def load_kept(runner: Any, *, called_off: bool = False) -> tuple[list[dict], int]:
     """``take_followups`` without the files this process has already queued, nor those a dead process had in
     work and did answer. A person's stale message on a platform with restart notices off comes back too, marked
-    ``_missed``; so does one of a profile whose own setting is not loaded yet (``drop_unwanted_notices``)."""
+    ``_missed``; so does one of a profile whose own setting is not loaded yet (``drop_unwanted_notices``).
+    ``called_off``: no new process, so where notices are on a file waits for the next boot, untouched."""
     from gateway.fork_ext.restart_followups import acknowledge_followup, restored_admission, take_followups
     from gateway.session import SessionSource
 
@@ -246,9 +267,11 @@ async def load_kept(runner: Any) -> tuple[list[dict], int]:
         return bool(served_later) or restart_notices_off(runner, source)
 
     def _load() -> tuple[list[dict], int]:
-        records, stale = take_followups(missed=missed, skip=frozenset(state.queued))
+        records, stale = take_followups(missed=missed, skip=frozenset(state.queued), only=(
+            lambda r: restart_notices_off(runner, SessionSource.from_dict(r["source"]))) if called_off else None)
         again = [r for r in records if r.get("_offered")]
-        done = [r for r in again if _taken_up(runner, r["session_key"], (r.get("event") or {}).get("message_id"))]
+        done = [r for r in again if _taken_up(runner, r["session_key"], followup_id(r["_spool_path"]),
+                                               (r.get("event") or {}).get("message_id"))]
         for record in done:
             acknowledge_followup(record["_spool_path"])
         if again:
@@ -288,20 +311,39 @@ async def drop_unwanted_notices(runner: Any, queue: list) -> None:
 
 async def hand_over(runner: Any, adapter: Any, event: Any) -> None:
     """The startup queue's next event: a message becomes a turn, a missed one its notice. A stored message's
-    file stays, marked as in work, until the message is answered (``_settle``)."""
+    file stays, marked as in work, until the message is answered (``_settle``). A command's file goes before it
+    runs: a second /undo or /yolo does harm, so a command is run at most once."""
     if (storing := getattr(event, "_hermes_storing", None)) is not None:
         await asyncio.wait({storing})  # its file must be known, or it would be left behind and answered again
+    if not restart_notices_off(runner, event.source):
+        event._followup_files = ()  # the caller deletes the file once the adapter has the message
+        return await adapter.handle_message(event)
     if getattr(event, "_hermes_missed", False):
         return await tell_missed(runner, adapter, event)
+    state = kept(runner)
+    if event.get_command():
+        from gateway.fork_ext.restart_followups import acknowledge_followup
+        files, event._followup_files = event._followup_files, ()
+        for path in files:
+            await asyncio.to_thread(acknowledge_followup, path)
+            state.queued.discard(path)
+    elif event._followup_files and runner._external_drain_active and not event.internal:
+        # An operator's drain refuses new turns: the message waits on disk until it lifts (``replay_carried``).
+        state.queued.difference_update(event._followup_files)
+        state.owed = True
+        return replay_carried(runner)
     await _put_in_work(runner, adapter, event)
     await adapter.handle_message(event)
-    state = kept(runner)
-    for path in [p for p, work in state.in_work.items() if work.event is event]:
+    for work in [w for w in state.in_work.values() if w.event is event]:
         # The intake can move an event to another topic of its chat.
-        state.in_work[path].routes.add(runner._session_key_for_source(event.source))
-        state.in_work[path].taken = True
-        if event.get_command() in ("restart", "update"):
-            await _forget(state, path)  # it ends this process: offered again, it would end the next one too
+        work.routes.add(runner._session_key_for_source(event.source))
+        work.taken = True
+
+
+def replay_busy_mode(event: Any, mode: str) -> str:
+    """A replayed message queues behind the one before it, in every busy mode: nobody means it to interrupt or
+    steer that one now, and in a turn of its own the transcript shows that the model got it."""
+    return "queue" if getattr(event, "_followup_files", ()) else mode
 
 
 async def _put_in_work(runner: Any, adapter: Any, event: Any) -> None:
@@ -339,9 +381,23 @@ def nobody_was_told(runner: Any, event: Any) -> None:
                            "the message is offered again after the next start")
 
 
+def replied(runner: Any, event: Any) -> None:
+    """The sender of *event* got a reply, or the gateway refused the message: no transcript row is owed."""
+    for path in getattr(event, "_followup_files", ()) if runner is not None else ():
+        if (work := kept(runner).in_work.get(path)) is not None:
+            work.replied = True
+
+
+def chat_cleared(runner: Any, route: str) -> None:
+    """A /stop or /new in the chat: what it was working on or had waiting must not start by itself again."""
+    for work in kept(runner).in_work.values():
+        work.replied = work.replied or route in work.routes
+
+
 async def _settle(runner: Any) -> None:
-    """Delete the file of each message in work once its chat is idle: it was answered, joined to a turn that was,
-    or refused with a reply, whichever way the busy mode took it. Until then a killed process leaves the file."""
+    """Once its chat is idle, delete the file of each message in work that is in the transcript or whose sender got
+    a reply. One of which neither is true was cut before the model saw it: it is handed over again. Until then a
+    killed process leaves the file, and the next one asks the transcript (``load_kept``)."""
     state = kept(runner)
     while state.in_work:
         await asyncio.sleep(SETTLE_POLL_S)
@@ -349,9 +405,25 @@ async def _settle(runner: Any) -> None:
             was_idle, work.idle = work.idle, work.taken and not _chat_busy(runner, work)
             if not (was_idle and work.idle):  # twice: a turn may be between two of its owners
                 continue
-            if runner._draining and await asyncio.to_thread(_cut_before_an_answer, runner, work):
+            if runner._draining and await asyncio.to_thread(_cut_before_an_answer, runner, path, work):
                 continue  # the next process offers it again
-            await _forget(state, path)
+            if work.replied or runner._mute_drops(work.event) or await asyncio.to_thread(_in_transcript, runner, path, work):
+                await _forget(state, path)
+            elif not runner._draining and state.in_work.pop(path, None) is not None:
+                _again(runner, path, work.event)
+
+
+def _again(runner: Any, path: str, event: Any) -> None:
+    """Its turn ended, or its place in the queue went, before the model saw the message."""
+    if any(path in getattr(e, "_followup_files", ()) for e in runner._startup_restore_queue):
+        return  # joined into one that is handed over again already
+    times = event._cut_times = getattr(event, "_cut_times", 0) + 1
+    again = times <= MAX_AGAIN
+    logger.warning("PHASE=restart_followup_cut times=%d: the model never saw the message; it is handed over again %s",
+                   times, "now" if again else "after the next start")
+    if again:
+        runner._queue_startup_restore_event(event)
+        runner._schedule_startup_restore_queue_drain()
 
 
 def _chat_busy(runner: Any, work: _InWork) -> bool:
@@ -371,30 +443,46 @@ def _chat_busy(runner: Any, work: _InWork) -> bool:
     return False
 
 
-def _taken_up(runner: Any, route: str, message_id: Any) -> bool:
-    """The message is in its chat's transcript and the model began to answer it: it was answered, or a restart
-    resumes the turn. A turn cut before that is not resumed when anything else waits in the chat."""
-    from agent.turn_failure_copy import FAILED_TURN_WIRE_MARKER
-    entry = runner.session_store.lookup_by_session_key(route) if message_id else None
-    if entry is None or runner.session_store.has_platform_message_id_answerable(
-            entry.session_id, str(message_id)) != (True, True):
-        return False
+def _own_rows(runner: Any, route: str, own_id: str, message_id: Any) -> tuple[Optional[list], int]:
+    """``(rows, index of the row that holds the stored message)``. -1: it is in the transcript without a row of
+    its own (steered into a turn, or compacted since). ``(None, 0)``: it is not there, or nobody can tell."""
+    entry = runner.session_store.lookup_by_session_key(route)
+    if entry is None:
+        return None, 0
     try:
         rows = runner.session_store.load_transcript_rows(entry.session_id)
     except Exception:  # health: allow BLE001 -- unreadable: offered again, marked as maybe answered
         logger.warning("transcript of %s not readable for a restart follow-up", route, exc_info=True)
-        return False
-    own = [i for i, row in enumerate(rows) if str(row.get("message_id")) == str(message_id)]
-    # No row of its own: steered into a turn, or compacted since.
-    return not own or any(row.get("role") == "assistant" and row.get("content") != FAILED_TURN_WIRE_MARKER
-                          for row in rows[own[-1]:])
+        return None, 0
+    own = [i for i, row in enumerate(rows) if own_id in ((row.get("display_metadata") or {}).get(FOLLOWUPS_KEY) or ())
+           or (message_id and str(row.get("message_id")) == str(message_id))]
+    if own:
+        return rows, own[-1]
+    present = bool(message_id) and runner.session_store.has_platform_message_id_answerable(
+        entry.session_id, str(message_id)) == (True, True)
+    return (rows, -1) if present else (None, 0)
 
 
-def _cut_before_an_answer(runner: Any, work: _InWork) -> bool:
+def _taken_up(runner: Any, route: str, own_id: str, message_id: Any) -> bool:
+    """The message is in its chat's transcript and the model began to answer it: it was answered, or a restart
+    resumes the turn. A turn cut before that is not resumed when anything else waits in the chat."""
+    from agent.turn_failure_copy import FAILED_TURN_WIRE_MARKER
+    rows, own = _own_rows(runner, route, own_id, message_id)
+    return rows is not None and (own < 0 or any(
+        row.get("role") == "assistant" and row.get("content") != FAILED_TURN_WIRE_MARKER for row in rows[own:]))
+
+
+def _in_transcript(runner: Any, path: str, work: _InWork) -> bool:
+    message_id = getattr(work.event, "message_id", None)
+    return any(_own_rows(runner, r, followup_id(path), message_id)[0] is not None for r in work.routes)
+
+
+def _cut_before_an_answer(runner: Any, path: str, work: _InWork) -> bool:
     """The restart cut the chat's turn before the model began to answer this message."""
-    marked = [r for r in work.routes
-              if getattr(runner.session_store.lookup_by_session_key(r), "resume_pending", False) is True]
-    return bool(marked) and not any(_taken_up(runner, r, getattr(work.event, "message_id", None)) for r in marked)
+    marked = any(getattr(runner.session_store.lookup_by_session_key(r), "resume_pending", False) is True
+                 for r in work.routes)
+    message_id = getattr(work.event, "message_id", None)
+    return marked and not any(_taken_up(runner, r, followup_id(path), message_id) for r in work.routes)
 
 
 def stored_again(runner: Any, event: Any, path: Any) -> None:
@@ -433,21 +521,6 @@ async def tell_missed(runner: Any, adapter: Any, event: Any) -> None:
     await asyncio.to_thread(set_aside, path, ".stale")
 
 
-def planned_notice_muted(runner: Any, source: Any, session_key: str, verdict: Any) -> bool:
-    """A restart we requested is not a page: no "Restarted at" line in an act-now channel (t_75a91ccc), nor on
-    a platform with restart notices off. An UNPLANNED one still posts."""
-    if not verdict.planned or source is None:
-        return False
-    from gateway.response_filters import lifecycle_notice_muted
-    from gateway.warning_notifications import effective_user_config
-    if not (restart_notices_off(runner, source)
-            or lifecycle_notice_muted(source.platform, source.chat_id, effective_user_config())):
-        return False
-    logger.info("PHASE=restart_notice_muted key=%s by=%s page_channel=%s",
-                session_key, verdict.planned_by or "-", source.chat_id)
-    return True
-
-
 def replay_carried(runner: Any) -> None:
     """Answer what ``carry_silently`` kept, as soon as this process accepts work again: nobody was told to
     wait, and the next boot may be days away. Called wherever a block ends; a no-op while another one holds."""
@@ -457,7 +530,7 @@ def replay_carried(runner: Any) -> None:
     state.owed = False
 
     async def _replay() -> None:
-        await runner._load_restart_followups()
+        await runner._load_restart_followups(called_off=True)
         if not runner._startup_restore_in_progress:  # else the start's own release of the queue answers it
             runner._schedule_startup_restore_queue_drain()
 

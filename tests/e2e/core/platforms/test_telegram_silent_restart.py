@@ -14,6 +14,7 @@ import time
 
 import pytest
 
+from gateway.fork_ext import restart_followups as rf
 from gateway.inbound_reply_context import MAYBE_ANSWERED
 from tests.e2e.core.platforms._contract import merge
 from tests.e2e.core.platforms._drv_telegram import TelegramDriver
@@ -166,6 +167,60 @@ def test_a_kill_after_the_hand_over_loses_nothing(tmp_path, delay, mode):
         asked = " ".join(str(body["messages"]) for bodies in director.requests.values() for body in bodies)
         assert "[in:b2]" in asked and MAYBE_ANSWERED[:40] in asked
         assert seen("PHASE=restart_followups_offered_again") == 1
+    finally:
+        director.finish.set()
+        gw.stop()
+        llm.stop()
+        drv.stop()
+
+
+@pytest.mark.parametrize("notices", [True, False], ids=["default", "notices-off"])
+def test_a_kill_after_the_answers_repeats_none(tmp_path, notices):
+    """A wake and two messages of one chat were replayed and answered, and the chat is at work on a new job when the
+    process is killed. The next one resumes the job and answers nothing again. With notices on this is what a
+    gateway without the silent restart does: there a stored message's file goes as soon as the adapter has it."""
+    drv, director = TelegramDriver(), _HeldDirector()
+    drv.start()
+    llm = FakeLLMServer(director)
+    llm.start()
+    gw = GatewayUnderTest(
+        tmp_path / "rig", llm_base_url=llm.base_url, ready=drv.connected,
+        config=merge(drv.gateway_config(), {
+            "platforms": {"telegram": {"gateway_restart_notification": notices}}, "display": {"busy_input_mode": "queue"},
+            "agent": {"restart_drain_timeout": 5, "restart_after_turn_timeout": 5, "resume_interrupted_turns": "always"}}),
+        env={"HERMES_ALLOW_SHADOW_CWD": "1", **drv.gateway_env()})
+    chat, spool = drv.user_id, rf.spool_dir(gw.hermes_home)
+    source = {"platform": "telegram", "chat_id": chat, "chat_type": "dm", "user_id": chat}
+
+    def replies(token: str) -> int:
+        return sum(f"reply to {token}" in v.text for v in drv.visible(chat))
+
+    def asked() -> int:
+        return sum(len(bodies) for bodies in director.requests.values())
+
+    try:
+        for n, token in enumerate(("wake", "p1", "p2")):
+            wake = token == "wake"
+            assert rf.spool_followup(
+                f"agent:main:telegram:dm:{chat}", f"stored [in:{token}]", source, home=gw.hermes_home,
+                **({} if notices else {"kept": True}), now=time.time() - 60 + n, event={"internal": wake, "message_id": None if wake else str(900 + n)})
+        gw.start(timeout=120)
+        wait_until(lambda: replies("p2"), "the answers", timeout=90, on_timeout=gw.tail)
+        director.held = ["[in:job]"]
+        drv.dm("think hard [in:job]")
+        wait_until(lambda: director.turns.get("job"), "the job reached the model", timeout=60, on_timeout=gw.tail)
+        assert not notices or not list(spool.glob("*.json"))
+        gw.proc.kill()
+        gw.proc.wait(timeout=30)
+
+        turns, said, before = dict(director.turns), [replies(t) for t in ("wake", "p1", "p2")], asked()
+        director.held = []
+        director.finish.set()
+        gw.start(timeout=120)
+        wait_until(lambda: asked() > before and not list(spool.glob("*.json")), "the job goes on", timeout=90, on_timeout=gw.tail)
+        time.sleep(5)  # health: allow HX013 -- a second answer would come right after the start
+        assert [replies(t) for t in ("wake", "p1", "p2")] == said
+        assert {t: director.turns.get(t) for t in ("wake", "p1", "p2")} == {t: turns.get(t) for t in ("wake", "p1", "p2")}
     finally:
         director.finish.set()
         gw.stop()

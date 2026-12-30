@@ -12,14 +12,12 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.config import Platform
-from gateway.drain_notice import kept
 from gateway.fork_ext import restart_followups as rf
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.run import GatewayRunner
 from gateway.run_runtime import drain_gateway_runtime
 from gateway.session import build_session_key
 from tests.gateway.restart_test_helpers import RestartTestAdapter, make_restart_runner, make_restart_source
-from tests.waiting import async_wait_until
 
 
 @pytest.fixture
@@ -113,7 +111,6 @@ async def test_a_message_after_shutdown_began_is_spooled_once_for_the_next_boot(
         await asyncio.wait_for(booted._drain_startup_restore_queue(), timeout=5)
         while pending := [t for t in new_adapter._background_tasks if not t.done()]:
             await asyncio.gather(*pending, return_exceptions=True)
-    await async_wait_until(lambda: not kept(booted).in_work, what="the end of the answered message")
     assert answered == ["sent during the restart"]
     assert rf.take_followups()[0] == []
 

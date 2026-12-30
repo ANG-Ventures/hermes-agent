@@ -5945,8 +5945,12 @@ class GatewayRunner(
             fields, bad_field = event_fields(pending_event)
             if fields is None:
                 logger.error(
-                    "PHASE=restart_followup_lost session=%s action=%s field=%s: the pending event cannot be "
-                    "stored durably; it is DROPPED", session_key or "?", self._status_action_label(), bad_field)
+                    "PHASE=restart_followup_lost session=%s action=%s field=%s: "
+                    "the pending event cannot be stored durably; it is DROPPED",
+                    session_key or "?",
+                    self._status_action_label(),
+                    bad_field,
+                )
                 return None
             text = str(getattr(pending_event, "text", "") or "")
             # The post-turn drain may already have transcribed the voice
@@ -5954,46 +5958,55 @@ class GatewayRunner(
             # the transcribed audio from the carried media so the replay does
             # not transcribe it a second time. A media placeholder is NOT an
             # override: the carried media rebuilds it on replay.
-            if (isinstance(pending, str) and pending.strip() and pending != text
-                    and pending != _build_media_placeholder(pending_event)):
+            if (
+                isinstance(pending, str)
+                and pending.strip()
+                and pending != text
+                and pending != _build_media_placeholder(pending_event)
+            ):
                 urls = list(fields.get("media_urls") or [])
                 types = list(fields.get("media_types") or [])
-                keep = [i for i in range(len(urls)) if not _event_media_is_stt_input(pending_event, i)]
+                keep = [
+                    i for i in range(len(urls))
+                    if not _event_media_is_stt_input(pending_event, i)
+                ]
                 fields["media_urls"] = [urls[i] for i in keep]
                 fields["media_types"] = [types[i] for i in keep if i < len(types)]
                 if not fields["media_urls"] and fields.get("message_type") in (
-                        MessageType.VOICE.value, MessageType.AUDIO.value):
+                    MessageType.VOICE.value,
+                    MessageType.AUDIO.value,
+                ):
                     fields["message_type"] = MessageType.TEXT.value
                 text = pending
         else:
             text = pending if isinstance(pending, str) else ""
             fields = writers or None
         src = getattr(pending_event, "source", None) or source
+        src_dict = None
         try:
             src_dict = src.to_dict() if src is not None else None
-            if not src_dict:
-                return None
-            return {
-                "session_key": session_key or "",
-                "text": text,
-                "source": src_dict,
-                "reason": reason or self._status_action_label(),
-                "event": fields,
-                # Adapter-granted admission (is_bot / role_authorized /
-                # relay) that SessionSource.to_dict never serialises;
-                # MAC-bound so a forged record cannot assert it (t_43e058b7).
-                "admission": admission_fields(src),
-                # The bot that RECEIVED it: under multiplexing the source's
-                # runtime profile does not name it, so a bot_profile route's
-                # replay would look for the runtime profile's bot (Prism efa8beb427b3).
-                "transport_profile": transport_profile_of(src),
-                "now": spool_time(self, session_key, pending_event, kept),
-                "kept": kept,
-                "replaces": getattr(pending_event, "_followup_files", ()),
-            }
         except Exception:
-            logger.debug("restart follow-up record failed", exc_info=True)
+            src_dict = None
+        if not src_dict:
             return None
+        return {
+            "session_key": session_key or "",
+            "text": text,
+            "source": src_dict,
+            "reason": reason or self._status_action_label(),
+            "event": fields,
+            # Adapter-granted admission (is_bot / role_authorized /
+            # relay) that SessionSource.to_dict never serialises;
+            # MAC-bound so a forged record cannot assert it (t_43e058b7).
+            "admission": admission_fields(src),
+            # The bot that RECEIVED it: under multiplexing the source's
+            # runtime profile does not name it, so a bot_profile route's
+            # replay would look for the runtime profile's bot (Prism efa8beb427b3).
+            "transport_profile": transport_profile_of(src),
+            "now": spool_time(self, session_key, pending_event, kept),
+            "kept": kept,
+            "replaces": getattr(pending_event, "_followup_files", ()),
+        }
 
     def _followup_spooled(self, session_key: Optional[str], pending_event: Any, call: Optional[dict[str, Any]], path: Any) -> bool:
         """Log what became of one follow-up; True when it is stored at ``path``."""
@@ -6262,7 +6275,9 @@ class GatewayRunner(
 
         seconds_since_boot = time.time() - getattr(self, "_startup_time", 0.0)
         # One ``drain_notice.load_kept`` offers again is no re-delivery: it found no answer to it.
-        in_scope = not getattr(event, "_maybe_answered", False) and _tgr.in_redelivery_scope(
+        from gateway.drain_notice import restart_notices_off
+        offered_again = getattr(event, "_maybe_answered", False) and restart_notices_off(self, event.source)
+        in_scope = not offered_again and _tgr.in_redelivery_scope(
             update_id, self._tg_redelivery_boot_hwm,
             seconds_since_boot=seconds_since_boot,
         )
@@ -6317,9 +6332,18 @@ class GatewayRunner(
             message = format_restart_notice(verdict)
             if not message:
                 return
-            from gateway.drain_notice import planned_notice_muted
-            if planned_notice_muted(self, getattr(event, "source", None), session_key, verdict):
-                return
+            if verdict.planned:
+                # A restart we requested is not a page: keep it out of an act-now channel
+                # (t_75a91ccc). An UNPLANNED one still posts.
+                from gateway.drain_notice import restart_notices_off
+                from gateway.response_filters import lifecycle_notice_muted
+                from gateway.warning_notifications import effective_user_config
+                _src = getattr(event, "source", None)
+                if _src is not None and (restart_notices_off(self, _src) or lifecycle_notice_muted(
+                        _src.platform, _src.chat_id, effective_user_config())):
+                    logger.info("PHASE=restart_notice_muted key=%s by=%s page_channel=%s",
+                                session_key, verdict.planned_by or "-", _src.chat_id)
+                    return
             # Idempotent per (boot, session): a re-scheduled resume or a crash
             # loop must not spam the channel. The claim does an atomic rename,
             # so it goes OFF-LOOP — a blocking os.replace on the loop thread is
@@ -7518,8 +7542,9 @@ class GatewayRunner(
             with suppress(Exception):
                 adapter.release_platform_message_hold(mid)
 
-    async def _load_restart_followups(self) -> int:
-        """Queue follow-ups spooled by the previous life into startup restore."""
+    async def _load_restart_followups(self, *, called_off: bool = False) -> int:
+        """Queue follow-ups spooled by the previous life into startup restore. ``called_off``: those this
+        process kept itself before its restart was called off (``gateway.drain_notice``)."""
         try:
             from gateway.fork_ext.restart_followups import (
                 event_kwargs,
@@ -7529,7 +7554,7 @@ class GatewayRunner(
             from gateway.drain_notice import load_kept, mark_loaded
             from gateway.session_identity import restore_identity
 
-            records, stale = await load_kept(self)
+            records, stale = await load_kept(self, called_off=called_off)
         except Exception:
             logger.debug("restart follow-up spool load failed", exc_info=True)
             return 0

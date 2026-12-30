@@ -12,6 +12,7 @@ import pytest
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.fork_ext import restart_followups as rf
+from gateway.inbound_record import display_metadata
 from gateway.platforms.base import MessageEvent
 from gateway.run import GatewayRunner
 from gateway.session import SessionSource
@@ -50,11 +51,15 @@ class _Life:
         self.adapter.handle_message = _take
         self.hold = asyncio.Event()  # a turn on one of ``held`` runs until it is set
         self.held = {"long"}
+        self.cut = set()  # a turn on one of these ends before its message is in the transcript, without a reply
         self.turns = []  # the messages a turn was started for
 
         async def _turn(event, source, quick_key, run_generation):
             self.turns.append(event)
+            if event.text in self.cut:
+                return None
             if event.text in self.held:
+                self.record(event)
                 await self.hold.wait()
                 return None
             return f"answer to {event.text}"
@@ -64,6 +69,15 @@ class _Life:
     @property
     def sent(self):
         return self.adapter.sent
+
+    def record(self, event, *answer):
+        """What a real turn writes before its first model call, and with *answer* after it."""
+        store = self.runner.session_store
+        session = store.get_or_create_session(event.source).session_id
+        store.append_to_transcript(session, {"role": "user", "content": event.text, "message_id": event.message_id,
+                                             "display_metadata": display_metadata(event)})
+        for text in answer:
+            store.append_to_transcript(session, {"role": "assistant", "content": text})
 
     async def start(self):
         await asyncio.wait_for(self.runner.start(), 60)

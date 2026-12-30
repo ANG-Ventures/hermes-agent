@@ -380,7 +380,13 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None) -
 
 def display_metadata(event: Any) -> dict:
     """``{"inbound_record": {...}}`` for a human turn whose adapter recorded one, else ``{}``. A record
-    whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged."""
+    whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged.
+    Any turn on a stored restart follow-up names it too (``drain_notice.followup_metadata``)."""
+    from gateway.drain_notice import followup_metadata
+    return {**followup_metadata(event), **_record_metadata(event)}
+
+
+def _record_metadata(event: Any) -> dict:
     if getattr(event, "internal", False):
         return {}
     meta = getattr(event, "metadata", None)

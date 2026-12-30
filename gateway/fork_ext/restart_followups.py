@@ -463,7 +463,7 @@ def _finish_batches(directory: Path) -> None:
             logger.warning("PHASE=restart_followup_batch_finished count=%d of=%d", len(missing), len(records))
         except (OSError, ValueError, AttributeError, TypeError):
             logger.warning("restart follow-up batch %s not readable", ahead.name, exc_info=True)
-            set_aside(ahead, ".bad")
+            set_aside(ahead, ".batch.bad")
 
 
 def mark_in_work(path: str, boot: str) -> str:
@@ -487,10 +487,11 @@ def set_aside(path: Any, suffix: str) -> None:
 
 
 def delete_old_set_aside(home: Optional[Path] = None, *, now: Optional[float] = None) -> int:
-    """Delete the files past ``SET_ASIDE_KEEP_S`` that no replay will read. Returns how many."""
+    """Delete the files past ``SET_ASIDE_KEEP_S`` that no replay will read, of messages stored without a word
+    (``kept``): every other one stays for an operator, as before. Returns how many."""
     limit = (time.time() if now is None else float(now)) - SET_ASIDE_KEEP_S
     deleted = 0
-    for pattern in ("*.stale", "*.bad", "*.tmp"):
+    for pattern in ("*.kept-*.stale", "*.kept-*.bad", "*.kept-*.tmp", "*.batch.bad", "*.batch.tmp"):
         for path in spool_dir(home).glob(pattern):
             with contextlib.suppress(OSError):
                 if path.stat().st_mtime < limit:
@@ -502,6 +503,7 @@ def delete_old_set_aside(home: Optional[Path] = None, *, now: Optional[float] = 
 def take_followups(
     home: Optional[Path] = None, *, now: Optional[float] = None,
     missed: Optional[Callable[[Dict[str, Any]], bool]] = None, skip: Collection[str] = (),
+    only: Optional[Callable[[Dict[str, Any]], bool]] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Load follow-ups (oldest first) without deleting unaccepted messages.
 
@@ -509,6 +511,7 @@ def take_followups(
     ``_spool_path`` for its later deletion, and ``_offered``: how often a process
     that died took it. Stale / malformed files are left on disk (renamed ``*.stale`` /
     ``*.bad``) for a week. ``skip``: files the caller already holds.
+    ``only(record)`` False leaves that file as it is.
 
     ``missed(record)`` True returns a stale record (or one over ``MAX_OFFERS``) as well, marked ``_missed``: the
     caller tells its sender, then sets it aside.
@@ -529,6 +532,8 @@ def take_followups(
             try:
                 record = json.loads(path.read_text(encoding="utf-8-sig"))
             except ValueError:
+                if ".kept-" not in path.name:
+                    raise
                 record = None
             if (
                 not isinstance(record, dict)
@@ -537,6 +542,8 @@ def take_followups(
                 or not isinstance(record.get("source"), dict)
             ):
                 set_aside(path, ".bad")
+                continue
+            if only is not None and not only(record):
                 continue
             age = current - float(record.get("ts", 0.0))
             # A /queue item held by /stop never auto-runs (it is restored to the held store), so
