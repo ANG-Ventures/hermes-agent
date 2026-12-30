@@ -28,9 +28,9 @@ def _deployed(monkeypatch, now=NOW, before=BEFORE):
     monkeypatch.setattr(stub_mod, "previous_commit", lambda: before, raising=False)     # so the base fails on behaviour
 
 
-def _behind(root, *behind, green=(), at=BEFORE):
-    """The table saved after the deploy of NOW: ``behind`` hosts still have only ``at``, the one deployed before it."""
-    _table(root, *green, commit=NOW)
+def _behind(root, *behind, green=(), at=BEFORE, now=NOW):
+    """The table saved after the deploy of ``now``: ``behind`` hosts still have only ``at``, the one deployed before it."""
+    _table(root, *green, commit=now)
     path = root / "state" / loop_host.READINESS_FILE
     path.write_text(path.read_text(encoding="utf-8").replace(
         "\nGreen in every", f"\nGreen one deploy behind, at {at}: {', '.join(behind)}\n\nGreen in every"), encoding="utf-8")
@@ -135,3 +135,61 @@ def test_the_stub_for_a_host_one_behind_is_that_commits_own(tmp_path):
     got = subprocess.run([*stub_mod.stub_argv(["-p", "alpha"])], capture_output=True, text=True, timeout=120,
                          env={**os.environ, "PYTHONPATH": str(tmp_path), stub_mod.COMMIT_ENV: old})
     assert (got.returncode, got.stdout) == (7, f"old {old} ['-p', 'alpha'] None\n"), got.stderr
+
+
+def test_a_commit_floor_leaves_out_the_hosts_whose_commit_lacks_it(root, monkeypatch, tmp_path):
+    """Prism c545afb759f4: a host one deploy behind ran loops without the security fix of the new commit for up to half
+    an hour. ``state/loop-host-commit-floor`` names the commit every loop must have."""
+    def deploy(name):
+        _git(tmp_path, "commit", "-q", "--allow-empty", "-m", name)
+        return subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True, timeout=60).stdout.strip()
+
+    _git(tmp_path, "init", "-q")
+    before, fix = deploy("before"), deploy("the fix")
+    _git(tmp_path, "checkout", "-q", "--detach", before)
+    aside = deploy("on no deployed line")
+    _git(tmp_path, "checkout", "-q", "--detach", fix)
+    _switch(root, monkeypatch)
+    monkeypatch.setattr(stub_mod, "ROOT", tmp_path)
+    _deployed(monkeypatch, now=fix, before=before)
+    _behind(root, "pool-1", green=["ace-ai"], at=before, now=fix)
+    floor = root / "state" / loop_host.FLOOR_FILE
+
+    def fit(text=None):
+        loop_host._has_commit.cache_clear()
+        floor.unlink(missing_ok=True)
+        if text is not None:
+            floor.write_text(text, encoding="utf-8")
+        return loop_host.fit_hosts("do it")
+
+    assert fit() == {"ace-ai", "pool-1"}                    # no file: a host one deploy behind still counts
+    assert fit(fix + "\n") == {"ace-ai"}                    # the floor is the new commit: the behind host is not offered
+    assert fit(before) == {"ace-ai", "pool-1"}
+    assert fit("not a sha") == {"ace-ai"}                   # unreadable, or a commit this tree does not know:
+    assert fit("c" * 40) == {"ace-ai"}                      # only the hosts that are behind go
+    assert fit(aside) == frozenset()                        # the deployed commit itself is proven not to have it
+    floor.unlink()
+    floor.mkdir()
+    loop_host._has_commit.cache_clear()
+    assert loop_host.fit_hosts("do it") == {"ace-ai"}       # it cannot be read
+    floor.rmdir()
+    assert fit() == {"ace-ai", "pool-1"}
+
+
+def test_a_table_for_the_commit_before_counts_only_while_that_commit_has_the_floor(root, monkeypatch, tmp_path):
+    """Right after the deploy of the fix the saved table is still about the commit before it."""
+    def deploy(name):
+        _git(tmp_path, "commit", "-q", "--allow-empty", "-m", name)
+        return subprocess.run(["git", "-C", str(tmp_path), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True, timeout=60).stdout.strip()
+
+    _git(tmp_path, "init", "-q")
+    before, fix = deploy("before"), deploy("the fix")
+    _switch(root, monkeypatch, "ace-ai", commit=before)
+    monkeypatch.setattr(stub_mod, "ROOT", tmp_path)
+    _deployed(monkeypatch, now=fix, before=before)
+    loop_host._has_commit.cache_clear()
+    assert loop_host.fit_hosts("do it") == {"ace-ai"}
+    (root / "state" / loop_host.FLOOR_FILE).write_text(fix, encoding="utf-8")
+    assert loop_host.fit_hosts("do it") == frozenset()
