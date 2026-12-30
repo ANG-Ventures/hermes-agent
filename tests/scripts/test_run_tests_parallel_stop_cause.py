@@ -41,14 +41,6 @@ _STREAMS = "[(print('line', flush=True), time.sleep(0.2)) for _ in range(600)]"
 _FAILS = "assert False"
 
 
-def record_counts(args: list[str], summary: dict) -> None:
-    """What pytest does in a retry (run_tests_launch._CountsRecorder), for a fake of _run_one_file_once."""
-    for arg in args:
-        if arg.startswith("--record-counts="):
-            counts = {k: n for k, n in summary.items() if k in ("passed", "skipped", "xfailed", "xpassed")}
-            Path(arg.partition("=")[2]).write_text(json.dumps(counts), encoding="utf-8")
-
-
 def _run(tmp_path: Path, first_run: str, *limits: str, retries: str = "1", rc: int = 0) -> str:
     probe = tmp_path / "test_probe.py"
     probe.write_text(_PROBE.format(ran=str(tmp_path / "ran"), first_run=first_run), encoding="utf-8")
@@ -114,6 +106,8 @@ _QUICK = "def test_quick(): time.sleep(0.1)\n"
     pytest.param(_SKIPS + _AT_EXIT.format("1 passed"), "local", (), True, id="the-same-without-junit"),
     pytest.param(_SLOW_ONCE + _AT_EXIT.format("1 skipped"), "junit", (), False, id="retry-passes-then-logs-a-skip"),
     pytest.param(_SLOW_ONCE + _AT_EXIT.format("1 skipped"), "local", (), False, id="that-without-junit"),
+    pytest.param(_SLOW_ONCE + _AT_EXIT.format("1 failed"), "junit", (), False, id="retry-passes-then-logs-a-failure"),
+    pytest.param(_SLOW_ONCE + _AT_EXIT.format("1 error"), "local", (), False, id="retry-passes-then-logs-an-error"),
     pytest.param(_SLOW_ONCE, "junit", (), False, id="retry-passes"),
     pytest.param(_SLOW_ONCE + _QUICK, "split", (), False, id="chunk-retry-passes"),
     pytest.param("@pytest.mark.integration\n" + _SLOW_ONCE, "junit", ("-m", "not integration"), False,
@@ -141,6 +135,7 @@ def test_only_a_retry_that_ran_the_stopped_unit_clears_its_stop(tmp_path, body, 
     out = proc.stdout
     assert proc.returncode == (1 if stopped else 0), out
     assert ("runs as 2 parallel chunks" in out) == (mode == "split"), out
+    assert re.search(r"=== Summary: 2 files, \d tests passed, 0 failed[,; ]", out) and ", 1 error" not in out, out
     assert ("1 timed-out file" in out and "TIMED OUT after 6" in out) == stopped, out
     result = json.loads((junit / "result.json").read_text(encoding="utf-8"))
     files = {f["path"]: (f["rc"], f["timed_out"]) for f in result["files"]}
@@ -157,7 +152,7 @@ def test_only_a_retry_that_ran_the_stopped_unit_clears_its_stop(tmp_path, body, 
     assert extra or float(re.search(r"Max: ([\d.]+)s", out)[1]) >= 6, out
 
 
-_STOP, _FAIL, _PASS = (124, {"timed_out": 1, "pytest_args": []}), (1, {"failed": 1}), (0, {"passed": 1})
+_STOP, _FAIL, _PASS = (124, {"timed_out": 1, "pytest_args": []}), (1, {"failed": 1}), (0, {"passed": 1, "passed_ids": ["t"]})
 _EMPTY, _SKIPPED, _XFAILED = (0, {"noop_exit5": 1}), (0, {"skipped": 1}), (0, {"xfailed": 1})
 
 
@@ -181,7 +176,10 @@ _EMPTY, _SKIPPED, _XFAILED = (0, {"noop_exit5": 1}), (0, {"skipped": 1}), (0, {"
     ([_STOP, _PASS], [_SKIPPED], 124, True),
     ([_STOP, _STOP], [_PASS, _EMPTY], 124, True),
     ([_STOP], [_XFAILED], 124, True),
-    ([_STOP, _PASS], [(0, {"xpassed": 1})], 0, False),
+    ([_STOP, _PASS], [(0, {"xpassed": 1, "passed_ids": ["t"]})], 0, False),
+    # pytest had recorded a failure before the stop, and that test did not pass alone
+    ([(124, {**_STOP[1], "failed_ids": ["t"]})], [_PASS], 0, False),
+    ([(124, {**_STOP[1], "failed_ids": ["other"]})], [_PASS], 124, True),
     ([_EMPTY, _STOP], [_PASS], 0, False),  # a chunk filtered to nothing from the start is no failure
 ])
 def test_only_a_passed_retry_clears_its_own_stop(tmp_path, monkeypatch, pool, alone, rc, timed_out):
@@ -199,9 +197,8 @@ def test_only_a_passed_retry_clears_its_own_stop(tmp_path, monkeypatch, pool, al
 
     retries = iter(alone or [])
 
-    def run_alone(file, args, *_a):
+    def run_alone(file, _args, *_a):
         code, summary = next(retries)
-        record_counts(args, summary)
         return file, code, "", dict(summary), 1.0
 
     monkeypatch.setattr(runner, "_dispatch_suite_work", dispatch)

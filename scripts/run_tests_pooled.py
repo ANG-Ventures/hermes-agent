@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from scripts.run_tests import slots
+from scripts.run_tests_launch import why_unproven
 
 # Strictly ratcheted quarantine: tests that send process-group signals, spawn
 # interactive TTY loops, or intentionally wedge the interpreter in a pooled run.
@@ -267,7 +268,9 @@ def _run_one_batch(
         env.pop("HERMES_TEST_SHUFFLE_SEED", None)
 
     rel_args = [_rel_posix(p, repo_root) for p in batch]
-    cmd = [sys.executable, "-m", "pytest", *pytest_args, *rel_args]
+    record = Path(temproot) / "outcomes.json"
+    cmd = [sys.executable, "-m", "pytest", "-pscripts.run_tests_launch", f"--record-outcomes={record}",
+           *pytest_args, *rel_args]
     proc: subprocess.Popen[str] | None = None
     pgid: int | None = None
     # One pool slot per pooled pytest process, as the per-file path takes (run_tests_parallel).
@@ -293,10 +296,15 @@ def _run_one_batch(
                 runner_mod._kill_tree(proc, pgid=pgid)
         finally:
             report = _load_batch_report(report_file)
+            recorded = record.is_file()
             runner_mod._kill_detached_leftovers(temproot)
             runner_mod._rmtree_force(temproot)
 
     wall = time.monotonic() - t0
+    if rc in (0, 5) and not recorded:
+        # a test ended the process: which files ran is unknown, so every one is checked alone
+        rc = 1
+        output = f"(exited as passed, but pytest died before it recorded any outcome: this is no pass)\n{output}"
     if rc == 5:
         rc = 0
     return batch, rc, output, report, wall
@@ -388,44 +396,58 @@ def _handle_failed_batch_files(
 ) -> list[FileOutcome]:
     """Fail immediately on kills/timeouts/strict/zero-retries, else retry solo."""
     killed = _is_killed_or_timed_out(batch_rc)
+
+    def entry(fpath: Path) -> dict[str, Any]:
+        return batch_report.get(_rel_posix(fpath, repo_root), {})
+
+    def failure(fpath: Path, note: str = "") -> FileOutcome:
+        ent = entry(fpath)
+        summary = _entry_to_summary(ent) if ent else runner_mod._parse_pytest_summary(batch_output)
+        if killed:
+            summary["crashed"] = 1
+        elif not summary.get("failed") and not summary.get("errors"):
+            summary["failed"] = 1
+        return FileOutcome(
+            fpath, batch_rc if batch_rc != 0 else 1, batch_output + note, summary,
+            float(ent.get("duration_s", batch_wall)),
+        )
+
     if killed or args.file_retries <= 0 or strict_pooled:
-        results: list[FileOutcome] = []
-        for fpath in failed_files:
-            rel = _rel_posix(fpath, repo_root)
-            ent = batch_report.get(rel, {})
-            summary = _entry_to_summary(ent) if ent else runner_mod._parse_pytest_summary(batch_output)
-            if killed:
-                summary["crashed"] = 1
-            elif not summary.get("failed") and not summary.get("errors"):
-                summary["failed"] = 1
-            results.append(
-                FileOutcome(
-                    fpath,
-                    batch_rc if batch_rc != 0 else 1,
-                    batch_output,
-                    summary,
-                    float(ent.get("duration_s", batch_wall)),
-                )
-            )
-        return results
+        return [failure(fpath) for fpath in failed_files]
 
     # Consume 1 retry on the failed pooled attempt; pass remaining budget solo.
     remaining_retries = max(0, int(args.file_retries) - 1)
-    results = []
+    results: list[FileOutcome] = []
+    unproven: dict[Path, str] = {}
     for fpath in failed_files:
         ft = runner_mod._effective_file_timeout(fpath, repo_root, args.file_timeout, timeout_durations)
-        _, solo_rc, solo_out, solo_summary, solo_wall = runner_mod._run_one_file(
-            fpath, pytest_passthrough, repo_root, ft, remaining_retries,
-        )
-        if solo_rc == 0:
-            with runner_mod._flaky_lock:
-                runner_mod._FLAKY_RESULTS.append((
-                    fpath,
-                    f"--- Pooled batch failed (rc={batch_rc}); isolated solo retry PASSED ---\n{batch_output[-2500:]}\n",
-                ))
-            results.append(FileOutcome(fpath, 0, solo_out, solo_summary, solo_wall))
-        else:
-            results.append(FileOutcome(fpath, solo_rc, solo_out, solo_summary, solo_wall))
+        solo = FileOutcome(*runner_mod._run_one_file(
+            fpath, pytest_passthrough, repo_root, ft, remaining_retries, report_flaky=False))
+        results.append(solo)
+        if solo.rc == 0:
+            ent = entry(fpath)
+            failed_ids = ent.get("failed_nodeids", ())
+            if ent.get("collect_error"):
+                # a collection error is no test: its id, the file's, never comes back as a passed one
+                failed_ids = [i for i in failed_ids if "::" in i] if ent.get("failed") or ent.get("errors") else []
+            why = why_unproven({"failed_ids": failed_ids}, solo.summary)
+            if why:
+                unproven[fpath] = why
+
+    # A file the report does not blame may be here for another file's failure, and may rightly have
+    # no test to pass. When the report blames none, one of them broke the batch: some file must pass.
+    blamed = {f for f in failed_files if _entry_failed(entry(f))} or (
+        set(failed_files) if len(unproven) == len(failed_files) else set())
+    for i, solo in enumerate(results):
+        if solo.file in unproven and solo.file in blamed:
+            results[i] = failure(
+                solo.file, f"\n(solo retry: exit 0 but {unproven[solo.file]}, so this failure stands)\n")
+        elif solo.rc == 0:
+            # only now: a pass inside the solo run is no recovery while the batch's failure stands
+            runner_mod._record_flaky(
+                solo.file,
+                f"--- Pooled batch failed (rc={batch_rc}); isolated solo retry PASSED ---\n{batch_output[-2500:]}\n",
+                repo_root)
     return results
 
 
