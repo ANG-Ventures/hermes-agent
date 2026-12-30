@@ -183,3 +183,15 @@ def test_a_deleted_chats_delegation_snapshots_go_too(store, tmp_path, monkeypatc
     else:
         session_gone(store, SessionGone(removed, "delete"))
     assert [path.name for path in (tmp_path / "spawn-trees").iterdir()] == ["other"]
+
+
+def test_a_chat_that_shares_the_folder_of_a_deleted_one_keeps_its_snapshots(store, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for finished_at, (session_id, goal) in enumerate((("chat.one", KEPT), ("chat_one", SAID)), start=1):
+        store.sessions.create(NewSession(session_id=session_id, source="tui"))
+        server._methods["spawn_tree.save"](1, {"session_id": session_id, "label": goal, "finished_at": finished_at,
+                                               "subagents": [{"goal": goal}]})
+    after_sessions_removed(store, tmp_path, store.sessions.delete("chat_one", media_root=str(tmp_path / "media")), reason="delete")
+    listed = server._methods["spawn_tree.list"](1, {"session_id": "chat.one"})["result"]["entries"]
+    assert [entry["session_id"] for entry in listed] == ["chat.one"]
+    assert not any(SAID in path.read_text() for path in (tmp_path / "spawn-trees" / "chat_one").iterdir())

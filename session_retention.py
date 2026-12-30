@@ -5,6 +5,7 @@ A delete or prune verb returns the ids it removed; its caller runs ``after_sessi
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -125,10 +126,23 @@ def spawn_tree_folder(session_id: str) -> str:
 
 
 def _remove_spawn_trees(store_home: str | Path, session_ids: Sequence[str]) -> None:
-    """The snapshots hold what the chat's subagents were asked and answered."""
+    """The snapshots hold what the chat's subagents were asked and answered. Two ids can share a folder (``a.b`` and
+    ``a_b``), so each snapshot says itself whose it is; an unreadable one goes with the chat."""
     for session_id in session_ids:
-        if (name := spawn_tree_folder(session_id)) == session_id:  # else another chat's id may share the folder
-            shutil.rmtree(Path(store_home) / "spawn-trees" / name, ignore_errors=True)
+        folder, others = Path(store_home) / "spawn-trees" / spawn_tree_folder(session_id), False
+        for snapshot in folder.glob("*.json"):
+            try:
+                owner = json.loads(snapshot.read_text(encoding="utf-8"))["session_id"]
+            except (OSError, ValueError, KeyError, TypeError):
+                owner = session_id
+            if owner == session_id:
+                snapshot.unlink(missing_ok=True)
+            else:
+                others = True
+        if others:
+            (folder / "_index.jsonl").unlink(missing_ok=True)  # it quotes the goals; the list then reads the snapshots
+        else:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:
