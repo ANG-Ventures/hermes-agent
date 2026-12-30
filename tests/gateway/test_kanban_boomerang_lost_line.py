@@ -5,6 +5,8 @@ import asyncio
 import pytest
 
 from gateway import kanban_boomerang_wake as ah
+from gateway.config import Platform
+from gateway.session import SessionSource
 from tests.gateway import test_kanban_boomerang_wake_dispatch as boom
 
 env = boom.env   # the fixture
@@ -60,3 +62,38 @@ def test_lost_line_says_whether_the_wake_was_delivered(env, caplog, reason, deli
     assert [t.text for t in env["adapter"].handled] == ([f"Task {tid} wake"] if delivered else [])
     assert (f"kanban boomerang-wake: {tid} lost reason={reason} resurfaced delivered={delivered} "
             f"delegation={entry['delegation_id']}") in caplog.messages
+
+
+@pytest.mark.parametrize("home_gone", [False, True])
+@pytest.mark.parametrize("line_retried", [False, True])
+def test_a_subscribed_chat_that_is_not_the_owners_is_not_told_it_has_the_wake(env, monkeypatch, line_retried, home_gone):
+    """Prism d7b5cdb7cf11: the line goes to the claim's route, the wake to the card's home. Neither route changes."""
+    owner = env["runner"].session_store.get_or_create_session(
+        SessionSource(platform=Platform.DISCORD, chat_id="1553876718639390763", chat_type="group", user_id=boom.HUMAN))
+    tid = boom._card(env)
+    boom._worker_close(tid)
+    entry = boom._claimed_entry(env, tid, state=ah.STATE_RUNNING, home_sid=owner.session_key)
+    ah.BoomerangWakeState().bump_restart_retry(tid)
+    boom._kill(env, entry)
+    env["adapter"].fail_sends = int(line_retried)
+    chats, send, admit = [], env["adapter"].send, ah.resurface
+
+    async def spy(chat_id, *args, **kw):
+        chats.append(chat_id)
+        return await send(chat_id, *args, **kw)
+
+    async def turn_then_home_gone(*args, **kw):
+        ok = await admit(*args, **kw)
+        if home_gone:   # after the turn's receipt
+            monkeypatch.setattr(ah, "_entry_home", lambda *_a: None)
+        return ok
+
+    monkeypatch.setattr(env["adapter"], "send", spy)
+    monkeypatch.setattr(ah, "resurface", turn_then_home_gone)
+    assert asyncio.run(ah.reconcile(env["runner"])) == 1
+    asyncio.run(ah.reconcile(env["runner"]))
+    assert [(t.text, t.source.chat_id) for t in env["adapter"].handled] == [(f"Task {tid} wake", owner.origin.chat_id)]
+    assert env["adapter"].sent == [f"boomerang-wake {tid}: helper cut by a gateway restart (retry spent); the wake was "
+                                   "delivered to the card's owner session, not to this chat"]
+    assert set(chats) == {boom.CHAT}
+    assert ah.BoomerangWakeState().handbacks() == {}

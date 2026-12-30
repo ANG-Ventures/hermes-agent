@@ -536,13 +536,36 @@ def done_parts(row: dict, delegation_id: str) -> Optional[set]:
 
 def lost_lines(task_id: str, reason: str) -> dict:
     """The chat line of a wake whose helper gave no result, for each end of its re-surface: ``send_part`` posts
-    ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``."""
+    ``delivered_line`` once the owner session has the wake (nothing is lost then), else ``line``. The line goes to the
+    claim's ``route``; ``delivered_away_line`` is for a route that is not the owner session's chat."""
     why = reason.removeprefix("gateway restart, ")
     cut = why != reason
+    delivered = (f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
+                 f"({why}); the wake was delivered to ")
     return {
         "line": f"⚠️ boomerang-wake lost {task_id} (reason: {reason})" + ("; the wake was NOT delivered" if cut else ""),
-        "delivered_line": f"boomerang-wake {task_id}: {'helper cut by a gateway restart' if cut else 'no helper result'} "
-                          f"({why}); the wake was delivered to this session"}
+        "delivered_line": delivered + "this session",
+        "delivered_away_line": delivered + "the card's owner session, not to this chat"}
+
+
+def _route_is_home(runner: Any, handback: dict) -> bool:
+    """The chat of ``handback``'s line is the chat of the session that got its turn (blocking). False when the home
+    cannot be read: a line must not claim this chat then."""
+    from gateway import kanban_boomerang_wake as ah
+    from gateway import kanban_home_route as hr
+
+    route = handback.get("route") or {}
+    try:
+        home = ah._entry_home(getattr(runner, "session_store", None), handback, handback.get("home_sid") or "")
+    except Exception as exc:  # health: allow BLE001 -- the line is still owed; only its wording depends on this
+        logger.warning("kanban boomerang-wake: home of %s not read for its line: %s", handback.get("task_id"), exc)
+        return False
+    origin = getattr(home, "origin", None)
+    if origin is None:
+        return False
+    target = hr.HomeTarget(str(route.get("platform") or "").lower(), str(route.get("chat_id") or ""),
+                           str(route.get("thread_id") or ""))
+    return hr.same_chat(target, getattr(origin.platform, "value", origin.platform), origin.chat_id, origin.thread_id)
 
 
 async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, handled: bool, arrived: bool,
@@ -559,6 +582,9 @@ async def send_part(runner: Any, handback: dict, part: str, failure: dict, *, ha
         # ``delivered_line`` says the wake arrived: only on the turn part's receipt (``arrived``), never for a turn
         # that is still owed or was dead-lettered.
         line = (handback.get("delivered_line") if arrived else None) or handback.get("line")
+        away = handback.get("delivered_away_line") if arrived else None
+        if away and not await asyncio.to_thread(_route_is_home, runner, handback):
+            line = away
         return await ah.post_line(runner, handback, str(line or ""))
     finally:
         ah._SEND_FAILURE.reset(token)

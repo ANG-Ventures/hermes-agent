@@ -175,8 +175,9 @@ unless the wake needs human judgment.
 - **Chat lines:** `[boomerang-wake] <card> — <Outcome>` (one per handled wake; read it, act only if
   wrong); `⚠️ boomerang-wake failed <card>: <reason>` or `⚠️ boomerang-wake lost <card> (reason:
   …)` → the original wake was re-surfaced; handle it like any wake. `…; the wake was NOT delivered` at its end: not
-  yet, the gateway retries it. `boomerang-wake <card>: helper cut by a gateway restart (<why>); the wake was
-  delivered to this session` → nothing was lost; the wake is here. `boomerang-wake <card>: no helper
+  yet; the gateway retries it until it is delivered or dead-lettered (`boomerang-wake dead-letter <card>` in its log). `boomerang-wake <card>: helper cut by a gateway restart (<why>); the wake was
+  delivered to this session` → nothing was lost; the wake is here (`…delivered to the card's owner session, not to
+  this chat`: the wake is in the owner's chat, this one is only subscribed). `boomerang-wake <card>: no helper
   ran (this session was busy for 300 s); the wake was delivered here instead` → nothing failed.
 - **Gateway restart:** a child killed by a restart is re-run once on the new boot, silently (one
   INFO line `redispatched after gateway restart` in the gateway log), when the card has not moved,
