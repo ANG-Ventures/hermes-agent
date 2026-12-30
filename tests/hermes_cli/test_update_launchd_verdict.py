@@ -1,0 +1,142 @@
+"""``hermes update`` on a launchd host: exit 0 only with every gateway on the new code (contract C3's exception)."""
+import json
+
+import pytest
+
+from hermes_cli import gateway as gw
+from hermes_cli import update_cmd_fleet, update_cmd_fleet_verify, update_completion, update_launchd_verdict, update_receipt
+from hermes_cli.update_inventory import RuntimeRecord, UpdatePlan
+
+LABEL = "ai.hermes.gateway"
+NEW_PID, OLD_PID = 900, 7
+
+
+@pytest.fixture(autouse=True)
+def one_default_profile(monkeypatch, tmp_path):
+    monkeypatch.setattr(update_launchd_verdict, "_lines", [])
+    monkeypatch.setattr(update_receipt, "_profile_homes", lambda: [("default", tmp_path)])
+
+
+@pytest.fixture
+def run(monkeypatch, tmp_path):
+    """``run(...)``: the restart phase's result, judged by the real verification and completion exit."""
+    from hermes_cli import update_backend_notice, update_cmd, update_cmd_maint, update_launch_files
+    monkeypatch.setattr(update_launch_files, "_outcome", {})
+    monkeypatch.setattr(update_cmd_maint, "_refresh_dashboard_after_update", lambda **k: set())
+    monkeypatch.setattr(update_cmd, "_surviving_pre_update_serve_runtimes", lambda plan: [])
+    monkeypatch.setattr(update_cmd, "_resume_windows_gateways_after_update", lambda token: None)
+    monkeypatch.setattr(update_backend_notice, "print_old_backend_notice", lambda *a: None)
+    monkeypatch.setattr(update_cmd_fleet_verify, "_migrate_gateways_after_update", lambda *a: None)
+    monkeypatch.setattr(update_cmd_fleet_verify, "_print_legacy_units_warning", lambda: None)
+
+    def go(*, pid, restarted=(), failed=(), state="current", pending=(), in_tree=False, supervisor="launchd"):
+        monkeypatch.setattr(gw, "_launchctl_supervised_pid", lambda label: pid if label == LABEL else None)
+        monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda home: None)
+        monkeypatch.setattr(gw, "_is_pid_ancestor_of_current_process", lambda p: in_tree)
+        rows = [{"profile": "default", "pid": pid, "state": state, "code_sha": "a" * 40}] if state else []
+        monkeypatch.setattr(update_cmd_fleet_verify, "_collect_fleet_snapshot", lambda *a: rows)
+        plan = UpdatePlan(runtimes=[RuntimeRecord(kind="gateway", profile="default", pid=OLD_PID, supervisor=supervisor)])
+        update_receipt.begin_update_receipt()
+        opened = update_receipt._current.get()
+        update_receipt._current.reset(opened.current_token)
+
+        def selected(_request):
+            out = update_cmd_fleet._GatewayRestartOutcome(
+                incomplete=bool(failed), phase_errors=[], pre_restart_gateway_pids=[OLD_PID],
+                restarted_services=list(restarted), failed_or_stale_units=list(failed), relaunched_profiles=[],
+                externally_supervised_profiles=[], killed_pids=set())
+            out.unrestarted_units = list(failed)
+            out.self_restart_pending_pids = set(pending)
+            update_cmd_fleet_verify._verify_fleet_after_update(
+                out, _pre_update_plan=plan, _windows_gateway_resume=None, update_complete=True)
+            return True
+        monkeypatch.setattr(update_completion, "_complete_selected", selected)
+        request = {"receipt": opened.data, "windows_resume": None, "gateway_mode": False, "desktop": False}
+        code = update_completion._finish(request, tmp_path / "result.json")
+        return code, json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["receipt"]
+    return go
+
+
+def _verdict(capsys):
+    return [line for line in capsys.readouterr().out.splitlines() if line.startswith("✗ Update not finished: ")]
+
+
+@pytest.mark.parametrize("case, says", [
+    (dict(pid=None, failed=[LABEL], state=None), f"the gateway {LABEL} is down. Start it with `hermes gateway start`."),
+    (dict(pid=None, restarted=[LABEL], state=None), f"the gateway {LABEL} is down. Start it with `hermes gateway start`."),
+    (dict(pid=OLD_PID, restarted=[LABEL], state="stale"), "Restart it with `hermes gateway restart`."),
+    (dict(pid=OLD_PID, pending=[OLD_PID], state="restart_pending"), "is busy and still runs the old code"),
+], ids=["did not come back", "started, then died", "still on the old code", "busy"])
+def test_a_launchd_gateway_that_is_not_on_the_new_code_fails_the_update(run, capsys, case, says):
+    code, receipt = run(**case)
+    lines = _verdict(capsys)
+    assert code == 1 and receipt["outcome"] == "partial"
+    assert len(lines) == 1 and says in lines[0]
+    assert receipt["user_action"]["reason"] in lines[0]
+
+
+@pytest.mark.parametrize("case", [
+    dict(pid=NEW_PID, restarted=[LABEL]),
+    dict(pid=NEW_PID, failed=[LABEL]),  # it came up after the restart phase stopped waiting
+    dict(pid=OLD_PID, pending=[OLD_PID], restarted=[LABEL], state="restart_pending", in_tree=True),
+    dict(pid=None, failed=["hermes-gateway"], state=None, supervisor="systemd"),  # contract C3 stands there
+], ids=["healthy", "came up late", "the update runs inside it", "systemd"])
+def test_every_other_update_still_exits_0(run, capsys, case):
+    code, receipt = run(**case)
+    assert (code, receipt["outcome"], _verdict(capsys)) == (0, "success", [])
+
+
+@pytest.mark.parametrize("supervisor, code", [("launchd", 1), ("systemd", 0)])
+@pytest.mark.parametrize("raised", [RuntimeError("launchctl hung"), SystemExit(3)], ids=["error", "exit"])
+def test_a_completion_that_raised_proves_no_launchd_gateway(run, tmp_path, monkeypatch, capsys, supervisor, code, raised):
+    def broken(_request):
+        raise raised
+    run(pid=NEW_PID, restarted=[LABEL])
+    capsys.readouterr()
+    monkeypatch.setattr(update_completion, "_complete_selected", broken)
+    update_receipt.begin_update_receipt()
+    opened = update_receipt._current.get()
+    update_receipt._current.reset(opened.current_token)
+    request = {"receipt": opened.data, "windows_resume": None, "gateway_mode": False, "desktop": False,
+               "plan": {"runtimes": [{"kind": "gateway", "profile": "default", "supervisor": supervisor}]}}
+    assert update_completion._finish(request, tmp_path / "result.json") == code
+    receipt = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["receipt"]
+    assert receipt["outcome"] == ("partial" if code else "success") and len(_verdict(capsys)) == code
+
+
+@pytest.mark.parametrize("supervisor, unfinished", [("launchd", True), ("systemd", False)])
+def test_a_restart_that_raised_in_the_historical_completion_is_reported(capsys, supervisor, unfinished):
+    plan = UpdatePlan(runtimes=[RuntimeRecord(kind="gateway", profile="default", supervisor=supervisor)])
+    update_launchd_verdict.settle_raised(plan, "launchctl hung")
+    assert update_launchd_verdict.report() is unfinished
+    assert len(_verdict(capsys)) == int(unfinished)
+
+
+@pytest.mark.parametrize("supervisor, code", [("launchd", 1), ("systemd", 0)])
+@pytest.mark.parametrize("lost", ["dependencies", "completion"])
+def test_new_code_without_its_dependencies_is_not_an_update_on_a_launchd_host(tmp_path, monkeypatch, capsys, supervisor, code, lost):
+    monkeypatch.setattr("hermes_cli.venv_sync.arm_completion", lambda root: None)
+    update_receipt.begin_update_receipt()
+    opened = update_receipt._current.get()
+    request = {"source": str(tmp_path), "home": str(tmp_path), "receipt": opened.data, "windows_resume": None,
+               "gateway_mode": False, "desktop": False,
+               "plan": {"runtimes": [{"kind": "gateway", "profile": "default", "supervisor": supervisor}]}}
+    if lost == "dependencies":
+        update_receipt._current.reset(opened.current_token)
+        got = update_completion._settle_after_commit(request, tmp_path / "result.json", lost, "uv sync failed")
+        receipt = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["receipt"]
+    else:
+        result = update_completion.settle_lost_completion(request, "killed")
+        got, receipt = result["exit_code"], result["receipt"]
+    assert got == code and receipt["outcome"] == ("partial" if code else "success")
+    assert [f["step"] for f in receipt["followups"]] == [lost]
+    lines = _verdict(capsys)
+    assert len(lines) == code and all("Run `hermes update` again." in line for line in lines)
+
+
+def test_a_paused_job_that_no_resume_started_is_down(monkeypatch, capsys):
+    monkeypatch.setattr(gw, "_launchctl_supervised_pid", lambda label: None)
+    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda home: None)
+    update_launchd_verdict.settle_paused({"posix_units": [{"kind": "launchd", "label": LABEL}, {"kind": "systemd", "unit": "x"}]})
+    assert update_launchd_verdict.report() is True
+    assert "hermes gateway start" in _verdict(capsys)[0]

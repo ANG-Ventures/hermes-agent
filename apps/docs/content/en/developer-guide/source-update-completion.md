@@ -108,6 +108,19 @@ store that refuses the terminal write prints `⚠ Update receipt not written` an
 child answers its parent with the correlated terminal record it finalized in memory, so the exit
 status stays 0; only a user action (local changes left in the stash) still exits 1.
 
+### launchd hosts: exit 0 means the gateways run on the new code
+
+When a launchd gateway ran before the update, the run exits 0 only if the code and its dependencies are in
+place and every gateway that ran before runs on them (`update_launchd_verdict`). Otherwise the receipt is
+`partial` with a `user_action`, the exit is 1, and a line `✗ Update not finished: ...` names the gateway and
+the one command that repairs it. The follow-ups and obligations above stay armed as well. A gateway that is
+still busy counts as not updated. A gateway the update itself runs inside restarts after the update exits,
+so its pending restart does not fail the run.
+
+Before the update boots a gateway job out it loads a guard job (`update_launchd_guard`) that launchd runs:
+when the updater is gone and the gateway job is not loaded, the guard bootstraps it, within 2 minutes, and
+removes itself. If launchd does not take the guard, the job is not booted out and the update runs unpaused.
+
 ## Parent lifecycle and failures
 
 The parent waits and propagates the child's exact nonzero result (a signal is

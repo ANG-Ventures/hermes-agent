@@ -61,10 +61,11 @@ it guards. `plan → snapshot → apply → restart-per-kind → verify → repo
   ever looking healthy. A completion process that could not be started (temporary directory,
   request file, spawn) or died without a correlated result (OOM, SIGKILL) is the same kind of
   debt: an owed `completion` follow-up with the source-update tail re-armed, exit 0. Exit 2
-  (refused/concurrent) and exit 1 (nothing committed / rolled back) keep their meaning; the one
-  committed run that exits 1 is an autostash whose restore conflicted and stays parked: the
-  receipt is `partial` with a `user_action`, since nothing retries what only the user can re-apply
-  (#122557).
+  (refused/concurrent) and exit 1 (nothing committed / rolled back) keep their meaning; two
+  committed runs exit 1 with a `partial` receipt and a `user_action`: an autostash whose restore
+  conflicted and stays parked, since nothing retries what only the user can re-apply (#122557), and
+  a launchd host where a gateway that ran before is not confirmed on the new code
+  (`source-update-completion.md` § launchd hosts).
 - **Report**: every run writes a machine-readable receipt to the ROOT home's
   `logs/update_receipts/` (never a sticky agent's; `update.log` likewise) — `latest-update.json` pointer (`latest.json` also names PM syncs);
   steps, skips WITH reasons, restart outcome, plan, fleet snapshot, `followups`. The receipt is on

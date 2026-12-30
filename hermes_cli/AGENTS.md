@@ -142,7 +142,7 @@ The stage-by-stage contract: `apps/docs/content/en/developer-guide/cli-internals
   `_ZIP_PRESERVED_NESTED` build outputs into the swap.
 - Restarts are fleet-wide and drain-first, bounded by the home each unit runs on
   (`update_fleet_scope.py`); another install's runtime is never restarted.
-- Post-commit failures are owed follow-ups, exit 0 (stash left 1, Ctrl-C 130);
+- Post-commit failures are owed follow-ups, exit 0 (stash left 1, launchd gateway not on the new code 1, Ctrl-C 130);
   receipts in ROOT `logs/update_receipts/`.
 - Nothing runs pulled code in the pre-pull interpreter. `update_handoff.py` and
   `update_serve_obligations.py` are a FROZEN compat surface (`tests/compat/old_updater_surface.json`):

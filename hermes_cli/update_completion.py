@@ -107,6 +107,8 @@ def run_completion(request: dict) -> dict:
                {"creationflags": subprocess.CREATE_NO_WINDOW | CREATE_SUSPENDED}))
         if os.name == "nt":
             proc.stdin.close()  # immediate EOF, never a wait no writer can end
+        if (guard := sys.modules.get("hermes_cli.update_launchd_guard")) is not None:  # never import from the moved tree
+            guard.add_owner(proc.pid)
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
             # A failure here unwinds through the cleanup below, never orphans the child.
@@ -212,6 +214,36 @@ def _owed_user_action(request: dict) -> str | None:
     return message if message and not message.startswith("✓") else None
 
 
+def _launchd_gateway_ran(request: dict) -> bool:
+    """A launchd gateway ran before this update, so the run may exit 0 only once that gateway runs on the
+    new code with its dependencies (``update_launchd_verdict``). Read from the request: stdlib only."""
+    rows = (request.get("plan") or {}).get("runtimes") or []
+    jobs = (request.get("windows_resume") or {}).get("posix_units") or []
+    return (any(row.get("kind") == "gateway" and row.get("supervisor") == "launchd" for row in rows)
+            or any(job.get("kind") == "launchd" for job in jobs))
+
+
+def _unfinished_under_launchd(request: dict, step: str, line: str) -> bool:
+    """True, with *line* printed and recorded, when what is owed must not end as exit 0."""
+    if not _launchd_gateway_ran(request):
+        return False
+    from hermes_cli.update_receipt import record_user_action
+
+    print(f"✗ Update not finished: {line}", flush=True)
+    if not _owed_user_action(request):  # one slot: parked local changes keep it
+        record_user_action(step, line)
+    return True
+
+
+def _raised_under_launchd(request: dict, reason: str) -> bool:
+    """The completion raised. A receipt that verification already closed has judged the gateways."""
+    from hermes_cli import update_receipt
+
+    return update_receipt._current.get() is not None and _unfinished_under_launchd(
+        request, "completion", f"the new code is in place, but its last steps failed ({reason}), so no gateway is "
+        "confirmed on it. Run `hermes update` again.")
+
+
 def _record_owed_user_action(request: dict) -> bool:
     """Land the parked local changes on the receipt; True when nothing is owed to the user."""
     from hermes_cli.update_receipt import record_user_action
@@ -269,7 +301,8 @@ def settle_lost_completion(request: dict, reason: str) -> dict:
     directory, the request file or Popen) or the child died without a correlated terminal result
     (OOM, SIGKILL). The tail is owed, never a failed update: it is armed for the next launch, the
     run's receipt is a success that names the ``completion`` follow-up, and the exit is 0 -- unless
-    the user's local changes are still parked (#122557: ``partial``, exit 1). Runs in the parent
+    the user's local changes are still parked (#122557) or a launchd gateway ran before: ``partial``,
+    exit 1. Runs in the parent
     (pre-swap) interpreter: everything it uses is already imported there.
     """
     from hermes_cli import update_receipt
@@ -289,7 +322,11 @@ def settle_lost_completion(request: dict, reason: str) -> dict:
         parked = not _record_owed_user_action(request)
         if parked:
             print(_owed_user_action(request))  # the completion child that prints it may never have run
-        update_receipt.finalize_pending_update_receipt(1 if parked else 0, "completion owed after the code was updated")
+        unfinished = _unfinished_under_launchd(
+            request, "completion", "the new code is in place, but its last steps did not finish, so no gateway is "
+            "confirmed on it. Run `hermes update` again.")
+        update_receipt.finalize_pending_update_receipt(
+            1 if parked or unfinished else 0, "completion owed after the code was updated")
         receipt = _read_terminal_receipt(request)
     outcome = (receipt or {}).get("outcome")
     code = 130 if outcome == "interrupted" else 1 if outcome == "partial" else 0
@@ -304,7 +341,8 @@ def _settle_after_commit(request: dict, result_path: Path, step: str, reason: st
     Runs in the bootstrap interpreter (stdlib + the new tree) when dependency preparation failed or
     the prepared child died without a result. The tail obligation stays armed, so the next launch
     syncs the dependencies and finishes the tail; the run's receipt is a success that names the
-    follow-up, so nothing reports "still on the previous version" while the tree is new.
+    follow-up, so nothing reports "still on the previous version" while the tree is new. Where a
+    launchd gateway ran before, the receipt is ``partial`` and the exit 1.
     """
     from hermes_cli import update_receipt
     from hermes_cli.venv_sync import arm_completion
@@ -324,7 +362,9 @@ def _settle_after_commit(request: dict, result_path: Path, step: str, reason: st
                                        if step == "dependencies" else "the next launch or `hermes update` retries it")
         if not _record_owed_user_action(request):
             print(_owed_user_action(request))  # the completion child that would print it never ran
-        update_receipt.finalize_pending_update_receipt(0, f"{step} owed after the code was updated")
+        unfinished = _unfinished_under_launchd(
+            request, step, f"the new code is in place, but its {step} step failed. Run `hermes update` again.")
+        update_receipt.finalize_pending_update_receipt(int(unfinished), f"{step} owed after the code was updated")
         receipt = _read_terminal_receipt(request)
     code = 0 if receipt is not None and receipt.get("outcome") == "success" else 1
     if code == 0:
@@ -552,6 +592,9 @@ def _finish(request: dict, result_path: Path) -> int:
         if not _complete_selected(request):
             code, reason = 1, "local changes left in the stash; re-apply them by hand"
         from hermes_cli.update_launch_files import report_not_updated
+        from hermes_cli.update_launchd_verdict import report
+        if report():
+            code, reason = 1, "a launchd gateway is not confirmed on the new code"
         if report_not_updated():
             code, reason = 1, "a gateway whose service definition could not be written is not confirmed running"
     except KeyboardInterrupt:
@@ -563,9 +606,11 @@ def _finish(request: dict, result_path: Path) -> int:
         if exc.code not in (0, None):
             _report_unbuilt_desktop(request)
             update_receipt.record_followup("completion", f"completion exited {exc.code}")
+            code = int(_raised_under_launchd(request, f"exited {exc.code}"))
     except BaseException as exc:
         _report_unbuilt_desktop(request)
         update_receipt.record_followup("completion", f"{type(exc).__name__}: {exc}")
+        code = int(_raised_under_launchd(request, f"{type(exc).__name__}: {exc}"))
     finally:
         custody = sys.modules.get("hermes_cli.update_custody")
         refusal = custody.refusal_notice() if code and custody is not None else None
@@ -579,6 +624,11 @@ def _finish(request: dict, result_path: Path) -> int:
         except Exception as exc:
             update_receipt.owe_followup(request["receipt"]["update_id"], "windows_resume",
                                         f"Windows gateway recovery failed: {exc}")
+        if not code and update_receipt._current.get() is not None:  # verification did not judge this run
+            from hermes_cli.update_launchd_verdict import report, settle_paused
+            settle_paused(request["windows_resume"])
+            if report():
+                code, reason = 1, "a launchd gateway is down"
         update_receipt.finalize_pending_update_receipt(code, reason)
         terminal_receipt = _read_terminal_receipt(request)
         if terminal_receipt and terminal_receipt.get("outcome") == "success":
