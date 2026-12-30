@@ -14,6 +14,11 @@ _WRITTEN_BY_A_PERSON = (0, 19)  # message types DEFAULT and REPLY; the rest are 
 _FORWARD = 1  # message_reference.type
 
 
+def _is_edit(data: dict) -> bool:
+    """Of a MESSAGE_UPDATE. Discord sends the same event when it unfurls a link or somebody pins: no edit time then."""
+    return bool(data.get("edited_timestamp") or ("content" in data and "edited_timestamp" not in data))
+
+
 def _actor(event: str, data: dict) -> Any:
     for user in (data.get("author"), data.get("user"), (data.get("member") or {}).get("user")):
         if user:
@@ -38,13 +43,13 @@ def discord_receipts(raw: Any, desk: Any) -> Iterable[dict]:
     author = data.get("author") or {}
     his = author.get("id") in desk.ids and not author.get("bot")
     if event == "MESSAGE_UPDATE":
-        # Discord sends the same event when it unfurls a link: the edit time is then null.
-        if data.get("edited_timestamp") and (his or not author and desk.knows(data["channel_id"], data["id"])):
+        if _is_edit(data) and (his or not author and desk.knows(data["channel_id"], data["id"])):
             yield desk.receipt(data["channel_id"], data["id"], event="edited", sender_id=author.get("id"))
     elif his and data.get("type", 0) in _WRITTEN_BY_A_PERSON:
         forwarded = (data.get("message_reference") or {}).get("type") == _FORWARD or bool(data.get("message_snapshots"))
         yield desk.receipt(data["channel_id"], data["id"], sender_id=author["id"],
                            sent_at=((int(data["id"]) >> 22) + _EPOCH_MS) / 1000.0, forwarded=forwarded,
+                           dm="guild_id" not in data,
                            kind="voice" if int(data.get("flags") or 0) & _VOICE_NOTE else "text", text=data.get("content") or "")
 
 
@@ -99,8 +104,7 @@ class DiscordOwnerIntakeMixin:
             return
         actor = _actor(event, data)
         if event == "MESSAGE_UPDATE":
-            # Discord sends the same event when it unfurls a link or somebody pins: no edit time then.
-            if not (data.get("edited_timestamp") or ("content" in data and "edited_timestamp" not in data)):
+            if not _is_edit(data):
                 return
             if actor is None:
                 actor = next((m.author.id for m in self._client.cached_messages if str(m.id) == data.get("id")), None)

@@ -451,8 +451,8 @@ gateway:
 A script that waits for the owner's word (a restart gate, a purchase) needs proof that he wrote a message and that he did
 not take it back. On a host with a signing key, the Discord, Telegram and Matrix adapters append one signed line per message
 of his to `~/.local/state/hermes-owner-receipts/ledger.jsonl`, read from the platform's own event before anything else handles
-it: platform, chat, message and sender id, the time he sent it, text or voice, forwarded, edited, and the SHA-256 of the
-words (not the words). An edit adds a line, and so does a deletion on Discord or Matrix; Telegram tells a bot of none.
+it: platform, chat, message and sender id, the time he sent it, text or voice, forwarded, edited, on Discord
+whether it was a direct message, and the SHA-256 of the words (not the words). An edit adds a line, and so does a deletion on Discord or Matrix; Telegram tells a bot of none.
 
 ```yaml
 gateway:

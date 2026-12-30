@@ -52,11 +52,13 @@ def ledger_path() -> Path:
 
 
 def receipt(chat_id: Any, message_id: Any, *, event: str = "message", sender_id: Any = None, sent_at: Any = None,
-            kind: str = "text", forwarded: bool = False, edited: bool = False, text: Optional[str] = None) -> dict:
-    """What an adapter read from one raw event. ``retracted`` needs no more than the two ids."""
+            kind: str = "text", forwarded: bool = False, edited: bool = False, text: Optional[str] = None,
+            dm: Optional[bool] = None) -> dict:
+    """What an adapter read from one raw event. ``retracted`` needs no more than the two ids. ``dm``: the platform's
+    event says that the chat is (or is not) a direct message; None when the adapter does not know."""
     return {"event": event, "chat_id": str(chat_id), "message_id": str(message_id),
             "sender_id": None if sender_id is None else str(sender_id), "sent_at": sent_at, "kind": kind,
-            "forwarded": bool(forwarded), "edited": bool(edited or event == "edited"),
+            "forwarded": bool(forwarded), "edited": bool(edited or event == "edited"), "dm": dm,
             "text_sha256": None if text is None else hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()}
 
 
@@ -94,16 +96,17 @@ class Signer:
 
 
 class OwnerReceipts:
-    def __init__(self, signer: Signer, ledger: Path, profile: str, owner_ids: dict[str, frozenset[str]], *,
-                 clock: Callable[[], float] = time.time) -> None:
-        self.signer, self.ledger, self.profile, self.owner_ids, self.clock = signer, ledger, profile, owner_ids, clock
+    def __init__(self, signer: Signer, ledger: Path, profile: str, owner_ids: dict[str, frozenset[str]]) -> None:
+        self.signer, self.ledger, self.profile, self.owner_ids = signer, ledger, profile, owner_ids
         self._seen: dict[tuple[str, str, str, str, str], float] = {}  # what was signed, so a repeated sync signs nothing twice
+        self._unwritten: list[bytes] = []  # lines the disk refused so far; only the disk thread touches it
         self._disk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="owner-receipts")  # in order, off the loop
         ledger.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for row in self._tail():
-            self._remember(row, float(row["at"]))
+        self._recall()
 
-    def _tail(self) -> Iterable[dict]:
+    def _recall(self) -> None:
+        """Remember what this host signed before the restart. Only a line with this key's own signature counts: any other
+        could pass for a deletion that is still to come, and that one would then not be signed."""
         try:
             with self.ledger.open("rb") as fh:
                 fh.seek(max(0, fh.seek(0, os.SEEK_END) - TAIL_BYTES))
@@ -112,13 +115,16 @@ class OwnerReceipts:
             return
         for line in lines:
             with contextlib.suppress(ValueError, KeyError, TypeError):  # the first line can be cut, the last one torn
-                row = json.loads(json.loads(line)["body"])
+                outer = json.loads(line)
+                row = json.loads(outer["body"])
                 # a gate appends the lines it fetched from other hosts to the same file
-                if row["host"] == self.signer.host and self.clock() - float(row["at"]) < REMEMBER_S:
-                    yield row
+                if (row["host"] == self.signer.host and time.time() - float(row["at"]) < REMEMBER_S
+                        and self.signer.sign(outer["body"].encode()) == outer["sig"]):  # ed25519: one text, one signature
+                    self._remember(row, float(row["at"]))
 
     def _remember(self, row: dict, at: float) -> bool:
-        """False: this exact event was signed before."""
+        """False: this exact event was signed before. So is a second edit back to the same words: one edit is enough, as it
+        voids the message for every gate."""
         key = (row["platform"], row["profile"], row["chat_id"], row["message_id"], f"{row['event']}:{row['text_sha256']}")
         if key in self._seen:
             return False
@@ -134,23 +140,37 @@ class OwnerReceipts:
         return any(k[:4] == want for k in self._seen)
 
     def add(self, platform: str, profile: str, row: dict) -> None:
-        now = self.clock()
+        now = time.time()
         row = {"v": 1, "host": self.signer.host, "profile": profile, "platform": platform, **row, "at": now}
         if self._remember(row, now):
             body = json.dumps(row, sort_keys=True)
             line = json.dumps({"body": body, "sig": self.signer.sign(body.encode())}) + "\n"
             self._disk.submit(self._append, line.encode())
+        else:
+            self._disk.submit(self._append)
 
-    def _append(self, line: bytes) -> None:
-        """One write per line on an append-only descriptor: the gateways of this host share the file."""
+    def _append(self, *lines: bytes) -> None:
+        """Write *lines* and all that failed before. The gateways of this host and its gate share the file: each holds the
+        lock while it writes, and first ends a line that a failed write left torn. A line written twice does no harm."""
+        self._unwritten += lines
+        if not self._unwritten:
+            return
+        import fcntl  # health: allow PLC0415 -- not on Windows, where no key and so no ledger exists
         try:
-            fd = os.open(self.ledger, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            fd = os.open(self.ledger, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
             try:
-                os.write(fd, line)
+                fcntl.flock(fd, fcntl.LOCK_EX)  # windows-footgun: ok -- see the import
+                size = os.fstat(fd).st_size
+                torn = size > 0 and os.pread(fd, 1, size - 1) != b"\n"  # windows-footgun: ok -- see the import
+                data = b"\n" * torn + b"".join(self._unwritten)
+                if (written := os.write(fd, data)) != len(data):
+                    raise OSError(f"{written} of {len(data)} bytes written")
             finally:
                 os.close(fd)
+            self._unwritten.clear()
         except OSError:
-            logger.exception("owner receipts: a receipt was not written; a gate will not find that message")
+            logger.exception("owner receipts: %d not written, tried again with the next; until then a gate does not find them",
+                             len(self._unwritten))
 
     def flush(self) -> None:
         """Wait until every receipt so far is on disk."""
@@ -186,19 +206,19 @@ def configured_owner_ids() -> dict[str, frozenset[str]]:
     return owner_reach.ids_by_platform(section.get("owner_ids")) or owner_reach.configured_owner_ids()
 
 
-def _create() -> Optional[OwnerReceipts]:
-    from hermes_constants import get_default_hermes_root, get_process_hermes_home
+def _create(profile: str) -> Optional[OwnerReceipts]:
     if not KEY.exists() or not (ids := configured_owner_ids()):
         return None
-    root, home = get_default_hermes_root(), get_process_hermes_home()
-    return OwnerReceipts(Signer(KEY), ledger_path(), "default" if home == root else home.name, ids)
+    return OwnerReceipts(Signer(KEY), ledger_path(), profile, ids)
 
 
-async def listen() -> None:
-    """Before the first adapter connects. A host without a key signs nothing; one whose key is unusable says so."""
+async def listen(profile: str) -> None:
+    """Before the first adapter connects. ``profile`` owns the adapters that name none of their own: with several profiles
+    in one gateway that is ``default``, whichever of them launched it. A host without a key signs nothing; one whose key is
+    unusable says so."""
     global _active
     try:
-        _active = await asyncio.to_thread(_create)
+        _active = await asyncio.to_thread(_create, profile)
     except Exception:  # health: allow BLE001 -- a bad key or config must not stop the gateway; the traceback is logged
         _active = None
         logger.exception("owner receipts: off, the key or its settings could not be read; gates will not find his messages")

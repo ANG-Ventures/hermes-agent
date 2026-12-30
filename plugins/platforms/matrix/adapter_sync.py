@@ -1,5 +1,6 @@
 """Matrix sync-loop helpers split out of adapter.py: which sync errors are permanent, is it still syncing."""
 
+import contextlib
 import time
 from collections.abc import Iterable
 from typing import Any, Optional
@@ -21,17 +22,26 @@ def _message_receipt(desk: Any, room: str, event: dict[str, Any]) -> Optional[di
                         forwarded=is_forwarded(content), text=body)
 
 
+def _event_receipt(desk: Any, room: str, event: dict[str, Any]) -> Optional[dict]:
+    if event.get("type") == "m.room.redaction":
+        gone = event.get("redacts") or (event.get("content") or {}).get("redacts")
+        return desk.receipt(room, gone, event="retracted") if desk.knows(room, gone) else None  # whoever removed it
+    if event.get("type") == "m.room.message" and event.get("sender") in desk.ids:
+        return _message_receipt(desk, room, event)
+    return None
+
+
 def matrix_receipts(sync_data: dict[str, Any], desk: Any) -> Iterable[dict]:
     """The owner's messages in one /sync answer, as our homeserver names their sender, and what was changed or removed.
     An encrypted event shows no words here, so it gets no receipt."""
-    for room, data in ((sync_data.get("rooms") or {}).get("join") or {}).items():
-        for event in (data.get("timeline") or {}).get("events") or []:
-            if event.get("type") == "m.room.redaction":
-                gone = event.get("redacts") or (event.get("content") or {}).get("redacts")
-                if desk.knows(room, gone):  # whoever removed it
-                    yield desk.receipt(room, gone, event="retracted")
-            elif event.get("type") == "m.room.message" and event.get("sender") in desk.ids:
-                if (row := _message_receipt(desk, room, event)) is not None:
+    rooms = sync_data.get("rooms") or {}
+    for part in ("join", "leave"):  # leave: what happened up to the moment we left
+        for room, data in (rooms.get(part) or {}).items():
+            for event in (data.get("timeline") or {}).get("events") or []:
+                row = None
+                with contextlib.suppress(KeyError, TypeError, AttributeError):  # malformed: costs its own receipt only
+                    row = _event_receipt(desk, room, event)
+                if row is not None:
                     yield row
 
 

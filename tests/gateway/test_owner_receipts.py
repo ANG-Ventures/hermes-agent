@@ -31,7 +31,7 @@ def _key(folder, host="host-a"):
     key = folder / "signing.key"
     key.write_bytes(private.private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()))
     public = private.public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
-    (folder / "signing.key.pub").write_text(f"{public} {host}\n")
+    (folder / "signing.key.pub").write_text(f"{public} {host}\n", encoding="utf-8")
     return key
 
 
@@ -56,7 +56,7 @@ def _rows(book):
     book.flush()
     if not book.ledger.exists():
         return []
-    return [json.loads(json.loads(line)["body"]) for line in book.ledger.read_text().splitlines()]
+    return [json.loads(json.loads(line)["body"]) for line in book.ledger.read_text(encoding="utf-8-sig").splitlines()]
 
 
 def _events(book):
@@ -91,9 +91,9 @@ def test_a_receipt_says_who_where_when_and_only_a_hash_of_the_words(book):
     assert row == {
         "v": 1, "host": "host-a", "profile": "chiron", "platform": "telegram", "event": "message",
         "chat_id": HIM["telegram"], "message_id": "4649", "sender_id": HIM["telegram"], "sent_at": SENT.timestamp(),
-        "kind": "text", "forwarded": False, "edited": False,
+        "kind": "text", "forwarded": False, "edited": False, "dm": None,
         "text_sha256": hashlib.sha256(b"yes rewrite it").hexdigest()}
-    assert "rewrite" not in book.ledger.read_text()
+    assert "rewrite" not in book.ledger.read_text(encoding="utf-8-sig")
     assert book.ledger.stat().st_mode & 0o077 == 0
 
 
@@ -101,9 +101,9 @@ def test_a_receipt_says_who_where_when_and_only_a_hash_of_the_words(book):
 def test_openssh_accepts_the_signature_and_refuses_a_changed_body(book, tmp_path):
     _adapter("discord").read_receipts(discord_receipts, _discord())
     book.flush()
-    line = json.loads(book.ledger.read_text())
-    kind, blob, host = (tmp_path / "etc/signing.key.pub").read_text().split()
-    (tmp_path / "allowed").write_text(f"{host} {kind} {blob}\n")
+    line = json.loads(book.ledger.read_text(encoding="utf-8-sig"))
+    kind, blob, host = (tmp_path / "etc/signing.key.pub").read_text(encoding="utf-8-sig").split()
+    (tmp_path / "allowed").write_text(f"{host} {kind} {blob}\n", encoding="utf-8")
     (tmp_path / "sig").write_text("-----BEGIN SSH SIGNATURE-----\n" + "\n".join(
         line["sig"][i:i + 70] for i in range(0, len(line["sig"]), 70)) + "\n-----END SSH SIGNATURE-----\n")
 
@@ -197,12 +197,109 @@ def test_a_restarted_gateway_still_knows_what_it_signed(book, tmp_path, monkeypa
     book.flush()
     with book.ledger.open("a") as fh:
         fh.write('{"body": "torn')
-    again = OwnerReceipts(book.signer, book.ledger, "default", book.owner_ids)
-    monkeypatch.setattr(owner_receipts, "_active", again)
+    again = _again(book, monkeypatch)
     _adapter("discord").read_receipts(discord_receipts, _discord())
     assert again.knows("discord", "default", "1480524732964270000", "1587494507790729327")
     again.flush()
-    assert book.ledger.read_text().count("\n") == 1
+    assert book.ledger.read_text(encoding="utf-8-sig").count("\n") == 1
+
+
+def _again(book, monkeypatch):
+    """The gateway restarted: what it knows now comes from the ledger."""
+    book.flush()
+    again = OwnerReceipts(book.signer, book.ledger, "default", book.owner_ids)
+    monkeypatch.setattr(owner_receipts, "_active", again)
+    return again
+
+
+def test_a_line_it_did_not_sign_hides_no_deletion_after_a_restart(book, monkeypatch):
+    _adapter("discord").read_receipts(discord_receipts, _discord())
+    body = json.dumps({**_rows(book)[0], "event": "retracted", "text_sha256": None})
+    with book.ledger.open("a") as fh:
+        fh.write(json.dumps({"body": body, "sig": "AAAA"}) + "\n")
+        fh.write(json.dumps({"body": json.dumps({"host": "host-a", "at": time.time()}), "sig": "AAAA"}) + "\n")
+    again = _again(book, monkeypatch)
+    _adapter("discord").read_receipts(discord_receipts, _discord("MESSAGE_DELETE"))
+    again.flush()
+    last = json.loads(book.ledger.read_text(encoding="utf-8-sig").splitlines()[-1])
+    assert json.loads(last["body"])["event"] == "retracted"
+    assert last["sig"] == book.signer.sign(last["body"].encode())
+
+
+@pytest.mark.parametrize("fault", ["full disk", "half a line"])
+def test_a_receipt_the_disk_refused_is_written_later(book, monkeypatch, fault):
+    adapter, real = _adapter("discord"), owner_receipts.os.write
+    adapter.read_receipts(discord_receipts, _discord())
+    book.flush()
+
+    def broken(fd, data):
+        if fault == "full disk":
+            raise OSError(28, "No space left on device")
+        return real(fd, data[:len(data) // 2])
+
+    with monkeypatch.context() as m:
+        m.setattr(owner_receipts.os, "write", broken)
+        adapter.read_receipts(discord_receipts, _discord("MESSAGE_DELETE"))
+        book.flush()
+    adapter.read_receipts(discord_receipts, _discord("MESSAGE_DELETE"))  # the same event once more
+    book.flush()
+    rows = []
+    for line in book.ledger.read_text(encoding="utf-8-sig").splitlines():
+        try:
+            rows.append(json.loads(json.loads(line)["body"])["event"])
+        except ValueError:
+            assert fault == "half a line"
+    assert rows == ["message", "retracted"]
+
+
+def test_a_discord_receipt_says_whether_it_was_a_direct_message(book):
+    adapter = _adapter("discord")
+    adapter.read_receipts(discord_receipts, _discord(id="1587494507790729001"))
+    adapter.read_receipts(discord_receipts, _discord(id="1587494507790729002", guild_id="1480524732964278294"))
+    assert [r["dm"] for r in _rows(book)] == [True, False]
+
+
+def test_a_discord_edit_that_names_no_time_counts(book):
+    adapter = _adapter("discord")
+    adapter.read_receipts(discord_receipts, _discord())
+    adapter.read_receipts(discord_receipts, _discord("MESSAGE_UPDATE", content="cancel"))
+    assert [e for e, _ in _events(book)] == ["message", "edited"]
+
+
+def test_a_malformed_matrix_event_costs_only_its_own_receipt(book):
+    _adapter("matrix").read_receipts(matrix_receipts, _matrix(
+        {"content": {"msgtype": "m.text", "body": "x", "m.relates_to": {"rel_type": "m.replace"}}},
+        {"content": "no object"}, {"event_id": "$2"}))
+    assert _events(book) == [("message", "$2")]
+
+
+def test_a_redaction_in_a_room_the_bot_left_counts(book):
+    adapter = _adapter("matrix")
+    adapter.read_receipts(matrix_receipts, _matrix({}))
+    last = _matrix({"event_id": "$6", "type": "m.room.redaction", "redacts": "$1", "content": {}})
+    adapter.read_receipts(matrix_receipts, {"rooms": {"leave": last["rooms"]["join"]}})
+    assert _events(book) == [("message", "$1"), ("retracted", "$1")]
+
+
+@pytest.mark.asyncio
+async def test_a_redaction_that_only_the_backfill_finds_counts(book, monkeypatch):
+    from tests.gateway.test_matrix import _make_adapter
+    adapter = _make_adapter()
+    adapter.read_receipts(matrix_receipts, _matrix({}))
+    adapter._joined_rooms.add("!r:x")
+    gone = {"event_id": "$6", "type": "m.room.redaction", "sender": HIM["matrix"], "redacts": "$1", "content": {}}
+
+    async def gap(client, room, prev, since):
+        return [gone], True
+
+    async def cursor(*args):
+        return "s"
+    monkeypatch.setattr(adapter, "_fetch_room_gap", gap)
+    sync = _matrix({"event_id": "$9"})
+    sync["rooms"]["join"]["!r:x"]["timeline"].update(limited=True, prev_batch="p")
+    client = SimpleNamespace(crypto=object(), sync_store=SimpleNamespace(put_next_batch=cursor))
+    await adapter._absorb_sync(client, {**sync, "next_batch": "t"}, since="s")
+    assert _events(book) == [("message", "$1"), ("retracted", "$1"), ("message", "$9")]
 
 
 def test_a_reader_that_fails_costs_only_the_receipt(book, caplog):
@@ -220,18 +317,19 @@ async def test_listen_is_off_without_a_key_and_on_with_one(tmp_path, monkeypatch
     config = {"gateway": {"owner_reach": {"owner_ids": {"telegram": 571820863}}}}
     monkeypatch.setattr("hermes_cli.config.read_host_root_config", lambda: config)
     monkeypatch.setattr(owner_receipts, "KEY", tmp_path / "etc/signing.key")
-    await owner_receipts.listen()
+    await owner_receipts.listen("default")
     assert owner_receipts._active is None
     _key(tmp_path / "etc", "ace-ai")
-    await owner_receipts.listen()
+    await owner_receipts.listen("default")
     assert owner_receipts._active.owner_ids == {"telegram": frozenset({"571820863"})}
     assert owner_receipts._active.signer.host == "ace-ai"
+    assert owner_receipts._active.profile == "default"
     config["gateway"]["owner_receipts"] = {"owner_ids": {"discord": "1"}}
-    await owner_receipts.listen()
+    await owner_receipts.listen("default")
     assert owner_receipts._active.owner_ids == {"discord": frozenset({"1"})}
     _key(tmp_path / "other")
     shutil.copy(tmp_path / "other/signing.key.pub", tmp_path / "etc/signing.key.pub")  # another key's name
-    await owner_receipts.listen()
+    await owner_receipts.listen("default")
     assert owner_receipts._active is None
 
 

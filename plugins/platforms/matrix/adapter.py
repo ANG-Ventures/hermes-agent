@@ -1996,7 +1996,6 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         batches whose events were all handed off."""
         # Without ``since`` the answer is a snapshot too: the loop's first one after a failed initial sync.
         self.read_intake(self.note_sync, sync_data, initial or self._needs_initial_sync or since is None)
-        self.read_receipts(matrix_receipts, sync_data)
         initial, self._needs_initial_sync = initial or self._needs_initial_sync, False
         self._last_sync_ts = time.time()
         rooms_join = sync_data.get("rooms", {}).get("join", {})
@@ -2011,6 +2010,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         self._warn_encrypted_drops(rooms_join, client)
         nb = sync_data.get("next_batch")  # incremental syncs resume from here
         await self._backfill_limited_timelines(client, rooms_join, known, since)
+        self.read_receipts(matrix_receipts, sync_data)  # after the backfill: a deletion can lie in the part cut off
         if self._catchup_rooms is not None and since:
             # The first batch after a resumed cursor: its events in rooms we were already in, and
             # those after our own join in a room joined meanwhile, are new to us by stream

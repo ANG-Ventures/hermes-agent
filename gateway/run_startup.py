@@ -2079,7 +2079,7 @@ class GatewayStartupMixin:
         startup_retryable_errors: list[str] = []
         self._startup_parked_platforms = False  # fresh boot: no platform has failed yet
         self._startup_ownership_conflict = self._startup_secondary_retry_queued = False
-        await asyncio.gather(owner_reach.listen(), owner_receipts.listen())
+        await asyncio.gather(owner_reach.listen(), owner_receipts.listen(getattr(self, "_primary_profile_name", "default")))
         (
             _aborted, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
         ) = await self._start_prefilter_platforms()
