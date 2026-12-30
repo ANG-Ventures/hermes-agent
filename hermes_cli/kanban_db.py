@@ -12584,7 +12584,8 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str):
     was OUT of review -- an operator's explicit choice (4509b37e638c); True otherwise (none, or made in review).
     ``(None, True)`` when the card was never reviewed."""
     rr = conn.execute(
-        "SELECT max(id) FROM task_events WHERE task_id = ? AND kind = 'review_requested'", (task_id,),
+        # ``+kind``: by the index on kind SQLite reads every event of the board of that kind (41 ms a card).
+        "SELECT max(id) FROM task_events WHERE task_id = ? AND +kind = 'review_requested'", (task_id,),
     ).fetchone()[0]
     if rr is None:
         return None, True
