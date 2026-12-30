@@ -302,7 +302,8 @@ def pytest_sessionfinish(session: Any) -> None:
     failed = ids("failed", "error")
     passed = ids("passed", "xpassed") - failed - ids("skipped", "xfailed")
     record = {**{k: n for k, n in counts.items() if n}, "passed_ids": sorted(passed),
-              "failed_ids": sorted(failed)}
+              "failed_ids": sorted(failed),
+              "uncollected_ids": sorted(r.nodeid for r in reporter.stats.get("error", ()) if r.when == "collect")}
     path = Path(session.config.getoption("--record-outcomes"))
     part = path.with_suffix(".part")  # the runner may kill this process at any point
     part.write_text(json.dumps(record), encoding="utf-8")

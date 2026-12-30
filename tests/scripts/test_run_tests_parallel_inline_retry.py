@@ -364,6 +364,52 @@ def test_a_batch_that_hides_its_failure_behind_exit_0_is_a_failed_batch(tmp_path
     assert (rc, report) == (1, {}) and "pytest recorded failures" in output, output
 
 
+# reports only what passed, so test_probe.py's entry names no failure
+_CONFTEST_LOSES_FAILURES = """
+from tests._fixtures import pooled_hooks as h
+def pytest_runtest_logreport(report): report.passed and h.record_logreport(report)
+def pytest_sessionfinish(): h.flush_pooled_report()
+"""
+_BAD_IN_BATCH = "if not n:\n" + textwrap.indent(_BAD_CLASS, "    ")
+
+
+@pytest.mark.parametrize("conftest", ["", _CONFTEST_LOSES_FAILURES, _POOLED_CONFTEST],
+                         ids=["no-report", "incomplete-report", "full-report"])
+@pytest.mark.parametrize("body, extra, rc", [
+    pytest.param("def test_a():\n    if n: pytest.skip('no')\n    assert 0\ndef test_b(): pass\n", (), 1, id="skipped"),
+    pytest.param("def test_a(): assert n\ndef test_b(): pass\n", (), 0, id="passes"),
+    # a collection error has no test id: some test of that file has to pass
+    pytest.param(_BAD_IN_BATCH + "def test_a(): pytest.skip('no')\n", (), 1, id="collection-error-then-skips"),
+    pytest.param(_BAD_IN_BATCH + "def test_a(): pass\n", (), 0, id="collection-error-then-passes"),
+    pytest.param(_BAD_IN_BATCH + "def test_a():\n    if n: pytest.skip('no')\n    assert 0\ndef test_b(): pass\n",
+                 ("--", "--continue-on-collection-errors"), 1, id="collection-error-and-failure-then-skipped"),
+    pytest.param(_BAD_IN_BATCH + "def test_a(): assert n\n",
+                 ("--", "--continue-on-collection-errors"), 0, id="collection-error-and-failure-then-passes"),
+])
+def test_the_solo_run_owes_what_pytest_recorded_when_the_batch_report_lacks_it(tmp_path, conftest, body, extra, rc):
+    """The batch fails in test_probe.py and exits 0; another test or file passes when each runs alone."""
+    root = _probe_root(tmp_path)
+    tests = root / "tests"
+    (tests / "_fixtures").mkdir(parents=True)
+    shutil.copy2(Path(__file__).parents[1] / "_fixtures" / "pooled_hooks.py", tests / "_fixtures")
+    (tests / "conftest.py").write_text(conftest, encoding="utf-8")
+    (tests / "test_probe.py").write_text(_RUNS + "n or atexit.register(os._exit, 0)\n" + body, encoding="utf-8")
+    (tests / "test_other.py").write_text(_OTHER, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts" / "run_tests_parallel.py"), "--pooled", "--file-retries", "1",
+         "--result-file", "out/result.json", "tests/test_probe.py", "tests/test_other.py", *extra],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=120, check=False)
+    out = proc.stdout
+    assert "Pooled mode: 1 batches (2 files" in out and proc.returncode == rc, out
+    assert ("so this failure stands" in out and "FAILED: 1 of 2 files" in out) == bool(rc), out
+    result = json.loads((root / "out" / "result.json").read_text(encoding="utf-8"))
+    assert {f["path"]: f["rc"] for f in result["files"]} == {"tests/test_probe.py": rc, "tests/test_other.py": 0}, out
+    # there is no junit to show that the quarantined test is the one that failed
+    entry = {"node_id": "tests/test_probe.py::test_a", "owner": "o", "card": "t_00000000", "until": "2026-12-30"}
+    for entries in ([], [entry]):
+        assert slice_verdict(result, root / "out", {"entries": entries}, dt.date(2026, 12, 30))[0] is not bool(rc), out
+
+
 _FAIL, _EMPTY = (1, {"failed": 1}), (0, {"noop_exit5": 1})
 _PASS = (0, {"passed": 1, "passed_ids": ["a"]})
 

@@ -242,6 +242,26 @@ def _load_batch_report(report_file: Path) -> dict[str, dict[str, Any]]:
         return {}
 
 
+def _name_failures(report: dict[str, dict[str, Any]], recorded: dict[str, Any]) -> None:
+    """Make *report* name every test pytest *recorded* as failed, and only tests, in ``failed_nodeids``.
+
+    ``tests/conftest.py`` writes the report, so a file's entry can be missing or lack a failure.
+    """
+    uncollected = recorded.get("uncollected_ids", ())
+    for ent in report.values():
+        if ent.get("collect_error"):
+            # a collection error is no test: its id never comes back as a passed one
+            ent["failed_nodeids"] = [
+                i for i in ent.get("failed_nodeids", ()) if "::" in i and i not in uncollected
+            ] if ent.get("failed") or ent.get("errors") else []
+    for nodeid in uncollected:
+        report.setdefault(nodeid.split("::", 1)[0], {})["collect_error"] = 1
+    for nodeid in recorded.get("failed_ids", ()):
+        ids = report.setdefault(nodeid.split("::", 1)[0], {}).setdefault("failed_nodeids", [])
+        if nodeid not in ids:
+            ids.append(nodeid)
+
+
 def _run_one_batch(
     runner_mod: Any,
     batch: list[Path],
@@ -297,6 +317,7 @@ def _run_one_batch(
         finally:
             report = _load_batch_report(report_file)
             recorded = read_outcomes(record)
+            _name_failures(report, recorded)
             runner_mod._kill_detached_leftovers(temproot)
             runner_mod._rmtree_force(temproot)
 
@@ -407,7 +428,7 @@ def _handle_failed_batch_files(
         if killed:
             summary["crashed"] = 1
         elif not summary.get("failed") and not summary.get("errors"):
-            summary["failed"] = 1
+            summary["failed"] = len(ent.get("failed_nodeids", ())) or 1
         return FileOutcome(
             fpath, batch_rc if batch_rc != 0 else 1, batch_output + note, summary,
             float(ent.get("duration_s", batch_wall)),
@@ -424,12 +445,7 @@ def _handle_failed_batch_files(
         ft = runner_mod._effective_file_timeout(fpath, repo_root, args.file_timeout, timeout_durations)
         solo = FileOutcome(*runner_mod._run_one_file(
             fpath, pytest_passthrough, repo_root, ft, remaining_retries, report_flaky=False))
-        ent = entry(fpath)
-        failed_ids = ent.get("failed_nodeids", ())
-        if ent.get("collect_error"):
-            # a collection error is no test: its id, the file's, never comes back as a passed one
-            failed_ids = [i for i in failed_ids if "::" in i] if ent.get("failed") or ent.get("errors") else []
-        earlier = {"failed_ids": failed_ids}
+        earlier = {"failed_ids": entry(fpath).get("failed_nodeids", ())}
         if solo.rc != 0:
             # a stopped solo run is run once more, alone: that run still owes the batch's failures
             output, summary = keep_owed(earlier, solo.output, solo.summary, None)
