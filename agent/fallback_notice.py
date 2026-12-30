@@ -152,10 +152,8 @@ def name_context_refusal(agent, result) -> None:
     """End the reply of a turn that left a route refusing it as too large (``turn_overflow``) with one
     line naming both routes. Delivery text only: the stored transcript keeps the model's own words. A
     reply meant to stay silent is left alone, or the marker would no longer silence it."""
-    if result.get("completed") is not True:  # also every exit before the per-turn reset
-        return
     refused = agent._context_refusal_route
-    if refused is None or agent.platform in _MACHINE_READ_PLATFORMS:
+    if refused is None or agent.platform in _MACHINE_READ_PLATFORMS or result.get("completed") is not True:
         return
     from gateway.response_filters import is_autonomous_silence_response
     text = result.get("final_response")

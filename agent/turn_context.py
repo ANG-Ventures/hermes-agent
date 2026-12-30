@@ -864,7 +864,7 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
     # Models the relay pool said it cannot serve this turn (t_5188f4ed).
     ("_pool_exhausted_models", None),
     # Largest request a fallback lane rejected as too long this turn (t_5188f4ed).
-    ("_context_rejected_tokens", 0), ("_context_refusal_route", None),
+    ("_context_rejected_tokens", 0),
     ("_finite_completion_rounds", 0), ("_finite_completion_timed_out", False), ("_finite_completion_deadline", None),
 )
 

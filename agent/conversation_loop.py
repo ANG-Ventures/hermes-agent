@@ -2674,7 +2674,7 @@ def run_conversation(
     from tools.vision_tools_history_budget import native_turn_images
 
     preload_turn_completion_modules()
-    agent._hold_silence_reply = hold_silence_reply is True
+    agent._hold_silence_reply, agent._context_refusal_route = hold_silence_reply is True, None
     _open_steer = getattr(agent, "_open_steer", None)   # a new turn accepts steers (t_2b16f0e6)
     if callable(_open_steer):
         _open_steer()
