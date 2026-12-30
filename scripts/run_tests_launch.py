@@ -9,8 +9,8 @@ on a timeout. The process has the subprocess.Popen surface the runner uses:
   fork server, which imports pytest and the common third-party modules once
   for the whole run (see run_tests_fork_child for what each child resets).
 
+Every per-file run loads this module as a pytest plugin that records the session's outcomes.
 ``retry_alone`` runs a unit the runner stopped once more, and ``retry_failed`` one that failed.
-Those runs load this module as a pytest plugin that records the outcome counts.
 
 ``runner_scratch_root`` is the directory every such process's temp root is made in.
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -273,76 +274,171 @@ def start_pytest(
         return proc, None
 
 
-# the outcomes an exit 0 can have, as both pytest and the runner name them
-_COUNTS = ("passed", "skipped", "xfailed", "xpassed")
-
-
-class _CountsRecorder:
-    """The plugin side of ``_retry``: at session end, write pytest's own outcome counts to *path*."""
-
-    def __init__(self, path: str, config: Any) -> None:
-        self.path, self.config = Path(path), config
-
-    def pytest_sessionfinish(self) -> None:
-        reporter = self.config.pluginmanager.get_plugin("terminalreporter")
-        if reporter is not None:
-            counts = {k: len(reporter.stats.get(k, ())) for k in _COUNTS}
-            self.path.write_text(json.dumps({k: n for k, n in counts.items() if n}), encoding="utf-8")
+# the runner's name for each outcome, and pytest's
+_OUTCOMES = {"passed": "passed", "failed": "failed", "skipped": "skipped", "errors": "error",
+             "xfailed": "xfailed", "xpassed": "xpassed"}
 
 
 def pytest_addoption(parser: Any) -> None:
-    parser.addoption("--record-counts", help="write the outcome counts here (run_tests_launch._retry)")
+    parser.addoption("--record-outcomes", help="write this session's outcomes here (scripts/run_tests_parallel.py)")
 
 
-def pytest_configure(config: Any) -> None:
-    if config.getoption("--record-counts"):
-        config.pluginmanager.register(_CountsRecorder(config.getoption("--record-counts"), config))
+def pytest_sessionfinish(session: Any) -> None:
+    """Write pytest's own outcome counts, and the ids of the tests behind them.
 
-
-def _retry(
-    run: Callable[[list[str]], tuple[Path, int, str, dict, float]], pytest_args: list[str],
-) -> tuple[int, str, dict, float, bool]:
-    """(rc, output, summary, wall, hollow) of *run* with *pytest_args*.
-
-    *hollow*: it exited 0 but no test passed, which does not show that the unit can pass. In an
-    exit 0 the counts in *summary* are the ones pytest recorded (``_CountsRecorder``). The runner
-    reads its own from the last output line that has any, and a test can print one at exit
-    ("cleanup: 1 skipped").
+    The runner used to read the counts from the last output line that has any, and a test can
+    print one at exit ("cleanup: 1 failed").
     """
-    with tempfile.TemporaryDirectory(prefix="retry-", dir=runner_scratch_root()) as scratch:
-        record = Path(scratch, "counts.json")
-        cut = pytest_args.index("--") if "--" in pytest_args else len(pytest_args)
-        _file, rc, output, summary, wall = run(
-            [*pytest_args[:cut], "-p", __name__, f"--record-counts={record}", *pytest_args[cut:]])
-        if rc == 0:
-            counts = json.loads(record.read_bytes()) if record.exists() else {}
-            summary = {**{k: v for k, v in summary.items() if k not in _COUNTS}, **counts}
-    if "pytest_args" in summary:  # a stopped retry is run again, with a file of its own
-        summary["pytest_args"] = pytest_args
-    return rc, output, summary, wall, rc == 0 and not (summary.get("passed") or summary.get("xpassed"))
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is None:
+        return
+
+    def ids(*outcomes: str) -> set[str]:
+        # a collection error is no test: its id never comes back as a passed one
+        return {r.nodeid for o in outcomes for r in reporter.stats.get(o, ()) if r.when != "collect"}
+
+    counts = {ours: len(reporter.stats.get(theirs, ())) for ours, theirs in _OUTCOMES.items()}
+    # a call can pass and its teardown fail or skip: only a test with no other outcome has passed
+    failed = ids("failed", "error")
+    passed = ids("passed", "xpassed") - failed - ids("skipped", "xfailed")
+    record = {**{k: n for k, n in counts.items() if n}, "passed_ids": sorted(passed),
+              "failed_ids": sorted(failed),
+              "uncollected_ids": sorted(r.nodeid for r in reporter.stats.get("error", ()) if r.when == "collect")}
+    path = Path(session.config.getoption("--record-outcomes"))
+    part = path.with_suffix(".part")  # the runner may kill this process at any point
+    part.write_text(json.dumps(record), encoding="utf-8")
+    os.replace(part, path)
+
+
+def read_outcomes(path: Path) -> dict:
+    """What ``pytest_sessionfinish`` wrote to *path*; empty when the session never got there."""
+    return json.loads(path.read_bytes()) if path.is_file() else {}
+
+
+def parse_pytest_summary(output: str) -> dict[str, int]:
+    """Extract per-file test pass/fail/skip counts from pytest output.
+
+    pytest prints a summary line like ``12 passed, 3 skipped, 1 failed in 2.1s``
+    as the last non-empty line before the short test summary.  We scrape that
+    line for the individual counts so the progress display can show test-level
+    granularity instead of just file-level pass/fail.
+
+    Returns a dict with keys ``passed``, ``failed``, ``skipped``, ``errors``,
+    ``xfailed``, ``xpassed`` (only keys found in the output are present).
+    """
+    result: dict[str, int] = {}
+    # Walk backwards from the end — the summary line is always near the tail.
+    for line in reversed(output.splitlines()):
+        line = line.strip()
+        if not line:
+            continue
+        # Match "N passed", "N failed", "N skipped", "N errors", "N xfailed", "N xpassed"
+        for m in re.finditer(r"(\d+)\s+(passed|failed|skipped|errors|xfailed|xpassed)", line):
+            result[m.group(2)] = int(m.group(1))
+        # Also match "N error" (singular — pytest uses this sometimes).
+        for m in re.finditer(r"(\d+)\s+error\b", line):
+            result.setdefault("errors", result.get("errors", 0) + int(m.group(1)))
+        if result:
+            # Found the counts line — done.
+            break
+        # Stop at the short test summary header (if any) — everything above
+        # that is individual failure details, not the counts line.
+        if line.startswith("FAILED") or line.startswith("SHORT TEST SUMMARY"):
+            break
+    return result
+
+
+def outcomes_of(rc: int, recorded: dict, output: str) -> dict:
+    """The summary of a run: what pytest *recorded*, or what *output* shows of a run that died before it could.
+
+    ``unrecorded`` marks one that claims to have ended well: its output is no proof (``refuse_unproven_exit_0``).
+    """
+    return recorded or {**parse_pytest_summary(output), **({"unrecorded": 1} if rc in (0, 5) else {})}
+
+
+def _owed(earlier: dict, retry: dict) -> list[str]:
+    """The tests that failed in *earlier* or in *retry* and have not passed since, by exact id.
+
+    A case whose id holds a pid or a time gets another id in the retry, so it stays owed: nothing
+    tells it from a case that is gone.
+    """
+    return sorted({*earlier.get("failed_ids", ())} - {*retry.get("passed_ids", ())} | {*retry.get("failed_ids", ())})
+
+
+def refuse_recorded_failure(rc: int, output: str, summary: dict) -> tuple[int, str, dict]:
+    """*rc*, *output* and *summary* of any run, turned into a failure when a hook hid one behind an exit 0."""
+    if rc == 0 and not summary.get("unrecorded") and (summary.get("failed") or summary.get("errors")):
+        return 1, f"(exit 0, but pytest recorded failures: this is no pass)\n{output}", summary
+    return rc, output, summary
+
+
+def refuse_unproven_exit_0(rc: int, output: str, summary: dict) -> tuple[int, str, dict]:
+    """*rc*, *output* and *summary* of a first run, turned into a failure when its exit 0 is no pass.
+
+    A test or hook can end the process itself: os._exit(0) before pytest recorded anything, whatever
+    counts it printed, or after pytest recorded a failure.
+    """
+    if rc == 0 and summary.get("unrecorded"):
+        return 1, f"(exited as passed, but pytest died before it recorded any outcome: this is no pass)\n{output}", {"crashed": 1}
+    return refuse_recorded_failure(rc, output, summary)
+
+
+def why_unproven(earlier: dict, retry: dict) -> str:
+    """Why an exit 0 with the summary *retry* does not clear the run that ended in *earlier*; "" when it does.
+
+    Some test must have passed, and every test known to have failed must be among those. A run that
+    was killed or died has no record of its tests, so after one the first half is all there is: any
+    passing test clears it, also when the test that hung or died is skipped or gone.
+    """
+    if not retry.get("passed_ids"):
+        return "no test passed"
+    owed = _owed(earlier, retry)
+    return f"{owed[0]}{f' and {len(owed) - 1} more' if owed[1:] else ''} did not pass" if owed else ""
+
+
+def keep_owed(earlier: dict, output: str, summary: dict, junit: Path | None) -> tuple[str, dict]:
+    """*output* and *summary* of a retry that failed too, with the tests of *earlier* it did not pass.
+
+    Its junit does not name them as failed. Without a junit, no quarantine entry for the tests it
+    does name can excuse the file.
+    """
+    owed = _owed(earlier, summary)
+    if unnamed := sorted({*owed} - {*summary.get("failed_ids", ())}):
+        output = f"{output.rstrip()}\n(failed before this retry and did not pass in it: {', '.join(unnamed)})\n"
+        if junit is not None:
+            junit.unlink(missing_ok=True)
+    return output, {**summary, "failed_ids": owed} if owed else summary
 
 
 def retry_failed(
-    run: Callable[[list[str]], tuple[Path, int, str, dict, float]],
-    pytest_args: list[str],
+    run: Callable[[], tuple[Path, int, str, dict, float]],
     failed: tuple[int, str, dict],
     junit: Path | None,
 ) -> tuple[int, str, dict, float]:
     """(rc, output, summary, wall) of a second run of the unit whose first run ended in *failed*.
 
-    When no test passed in an exit 0, *failed* stands, and *junit* (which the second run
-    overwrites) is put back as the first run left it: the slice verdict reads the failure there.
+    When an exit 0 does not clear it (``why_unproven``), *failed* stands, and *junit* (which the
+    second run overwrites) is put back as the first run left it: the slice verdict reads the
+    failure there. The summary's ``failed_ids`` are the tests a later retry must still pass.
     """
     evidence = junit.read_bytes() if junit is not None and junit.is_file() else None
-    rc, output, summary, wall, hollow = _retry(run, pytest_args)
-    if not hollow:
+    _file, exit_code, output, summary, wall = run()
+    rc, output, summary = refuse_recorded_failure(exit_code, output, summary)
+    if rc != exit_code:
+        output = f"{failed[1].rstrip()}\n--- retry output ---\n{output}"
+    if rc != 0:
+        return rc, *keep_owed(failed[2], output, summary, junit), wall
+    why = why_unproven(failed[2], summary)
+    if not why:
         return rc, output, summary, wall
     if junit is not None:
         junit.unlink(missing_ok=True)
         if evidence is not None:
             junit.write_bytes(evidence)
+    owed = _owed(failed[2], summary)
     rc, output, summary = failed
-    return rc, f"{output.rstrip()}\n(retried: exit 0 but no test passed, so this failure stands)\n", summary, wall
+    output = f"{output.rstrip()}\n(retried: exit 0 but {why}, so this failure stands)\n"
+    return rc, output, {**summary, "failed_ids": owed} if owed else summary, wall
 
 
 def retry_alone(
@@ -352,14 +448,18 @@ def retry_alone(
     repo_root: Path,
     file_timeout: float,
     idle_timeout: float | None,
+    junit: Path | None,
 ) -> tuple[int, str, dict, float]:
     """(rc, output, summary, wall) of a second run of the unit whose first run ended in the summary *stop*.
 
-    An exit 0 in which no test passed does not show that the unit can pass, so it comes back as
-    the stop it was: rc 124 and *stop* itself.
+    An exit 0 that does not clear the stop (``why_unproven``) comes back as the stop it was: rc 124
+    and *stop* itself.
     """
-    rc, output, summary, wall, hollow = _retry(
-        lambda args: run_once(file, args, repo_root, file_timeout, idle_timeout), stop["pytest_args"])
-    if hollow:
-        return 124, f"(no test passed, so the stop stands)\n{output}", stop, wall
+    _file, rc, output, summary, wall = run_once(file, stop["pytest_args"], repo_root, file_timeout, idle_timeout)
+    rc, output, summary = refuse_recorded_failure(rc, output, summary)
+    if rc != 0:
+        return rc, *keep_owed(stop, output, summary, junit), wall
+    why = why_unproven(stop, summary)
+    if why:
+        return 124, f"({why}, so the stop stands)\n{output}", stop, wall
     return rc, output, summary, wall
