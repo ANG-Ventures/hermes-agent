@@ -103,6 +103,19 @@ def test_a_red_or_running_check_beside_the_review_still_counts(gh):
     assert needs() == "UNSTABLE"
 
 
+def test_a_red_prism_of_someone_else_under_the_review_still_counts(gh, monkeypatch):
+    rows = [{"context": "prism", "state": "failure", "creator": {"id": i}} for i in (APP, OTHER)]
+    view = kb.subprocess.run
+    monkeypatch.setattr(kb.subprocess, "run", lambda cmd, *a, **k: view(cmd, *a, **k) if cmd[1] != "api"
+                        else types.SimpleNamespace(returncode=0, stdout=json.dumps(rows)))
+    gh.merge = "BLOCKED"
+    assert needs() == "CI red"
+    rows[1]["state"] = "success"
+    monkeypatch.setattr(kinds, "_SEEN", {})
+    monkeypatch.setattr(kb, "_PR_MERGE_HEALTH_CACHE", {})
+    assert needs() is None
+
+
 def test_a_green_review_costs_no_read(gh):
     gh.merge, gh.state = "CLEAN", "SUCCESS"
     assert needs() is None
@@ -130,15 +143,19 @@ def test_ci_report_waits_for_prism_not_for_the_fast_tier(creator, state, other, 
 @pytest.mark.parametrize(("current", "history", "want"), [
     # a red lint older than the one page of history still counts
     ([("prism", "failure"), ("lint", "failure")], [("prism", "failure", APP)], "commit status failure"),
-    # another creator's older `prism` is not the current one
-    ([("prism", "failure")], [("prism", "failure", APP), ("prism", "failure", OTHER)], ""),
+    # another creator's `prism` is CI, also when the App's newer row hides it in the combined answer
+    ([("prism", "failure")], [("prism", "failure", APP), ("prism", "failure", OTHER)], "commit status failure"),
+    ([("prism", "success")], [("prism", "success", APP), ("prism", "failure", OTHER)], "commit status failure"),
+    ([("prism", "failure")], [("prism", "failure", APP), ("prism", "success", OTHER), ("prism", "failure", OTHER)], ""),
+    # a clean review over a list that was not read, or does not hold it: nothing says what is under it
+    ([("prism", "success")], [], "commit status list unreadable"),
     # the page does not hold the current `prism` row: who set it is unknown
     ([("prism", "failure")], [("lint", "success", OTHER)], "commit status failure")])
 def test_ci_report_grades_the_current_statuses_and_asks_the_history_only_who(current, history, want):
     def gh(path, *flags):
         if "/statuses?" in path:
             return {"statuses": [{"context": c, "state": s, "creator": {"id": i}} for c, s, i in history]}
-        return {"state": "failure", "total_count": len(current),
+        return {"state": current[0][1], "total_count": len(current),
                 "statuses": [{"context": c, "state": s} for c, s in current]}
 
     assert fr._ci_report(gh, "o/r", HEAD, [{"name": "ci", "status": "completed", "conclusion": "success"}]) == want

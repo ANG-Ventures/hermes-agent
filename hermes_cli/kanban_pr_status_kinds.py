@@ -36,24 +36,35 @@ def is_review_run(run) -> bool:
     return run.get("name") == REVIEW_CONTEXT and (run.get("app") or {}).get("id") == REVIEW_APP
 
 
+def _prism_rows(rows) -> list:
+    return [s for s in rows if isinstance(s, dict) and s.get("context") == REVIEW_CONTEXT] if isinstance(rows, list) else []
+
+
 def newest_is_review(rows) -> Optional[bool]:
     """Who set the newest ``prism`` row of a status list (newest first): True, the review App. None: unknown, the list was
     not read or its one page no longer holds the row."""
-    newest = next((s for s in rows if isinstance(s, dict) and s.get("context") == REVIEW_CONTEXT), None) if isinstance(
-        rows, list) else None
-    return None if newest is None else is_review(newest)
+    mine = _prism_rows(rows)
+    return is_review(mine[0]) if mine else None
 
 
-def ci_state(current) -> str:
-    """The combined state of a head's CURRENT statuses (``commits/<sha>/status``, one row for each context) when its
-    ``prism`` row is the review App's: failure, pending or success."""
-    states = {s.get("state") for s in current if isinstance(s, dict) and s.get("context") != REVIEW_CONTEXT}
+def ci_statuses(current, rows) -> list:
+    """The CI rows of a head's CURRENT statuses (``commits/<sha>/status``, one row for each context) when `rows`, its
+    status list, says the ``prism`` one is the review App's. GitHub shows only the newest row of a context, so a
+    ``prism`` that someone else set earlier is hidden under the review: it is CI and takes the review's place."""
+    other = next((s for s in _prism_rows(rows) if not is_review(s)), None)
+    return [s for s in current if s.get("context") != REVIEW_CONTEXT] + ([other] if other else [])
+
+
+def ci_state(statuses) -> str:
+    """The combined state of ``ci_statuses``: failure, pending or success."""
+    states = {s.get("state") for s in statuses}
     return "failure" if states & {"failure", "error"} else "pending" if "pending" in states else "success"
 
 
 def _set_by_review_app(repo: str, head: str, kind: str, timeout: float) -> Optional[bool]:
     """Who made the head's ``prism`` row of `kind` (StatusContext or CheckRun) that is not green, read from the list that
-    says so: True, the review App. None: unknown."""
+    says so: True, the review App. False too when a status that is not green and not the App's is hidden under it. None:
+    unknown."""
     path = ("check-runs?check_name=" + REVIEW_CONTEXT + "&per_page=100") if kind == "CheckRun" else "statuses?per_page=100"
     try:
         proc = subprocess.run(
@@ -64,7 +75,8 @@ def _set_by_review_app(repo: str, head: str, kind: str, timeout: float) -> Optio
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     if kind != "CheckRun":
-        return newest_is_review(rows)
+        mine = newest_is_review(rows)
+        return mine and ci_state(ci_statuses([], rows)) == "success"
     runs = rows.get("check_runs") if isinstance(rows, dict) else None
     if not isinstance(runs, list) or not all(isinstance(r, dict) for r in runs):
         return None

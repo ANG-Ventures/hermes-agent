@@ -1,8 +1,6 @@
 """Identity invariants for the JS autofix producer workflow."""
 
-import json
-import re
-import shutil
+import shlex
 import subprocess
 from pathlib import Path
 
@@ -68,17 +66,18 @@ def test_auto_merge_is_rearmed_for_the_current_bot_head():
     ]
 
 
-@pytest.mark.skipif(not shutil.which("jq"), reason="needs jq")
-def test_an_open_review_finding_does_not_close_the_bot_pr():
-    """The step deletes the branch on red CI. The review App's ``prism`` row is a review (t_ba39110a)."""
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize(("rows", "rc"), [
+    ([("prism", "fail"), ("test", "pass")], 1), ([], 1), ([("prism", "pass")], 0), ([("test", "pending")], 8),
+    ([("test", "fail"), ("prism", "pass")], 1)])
+def test_the_close_on_red_step_closes_nothing(tmp_path, rows, rc):
+    """An open review finding and a head without checks must not close the bot PR and delete its branch (t_ba39110a).
+    Real red CI does not either: `gh pr checks` exits 1 and the step has pipefail. t_350d09fe decides if it should."""
     run = _named_step(_apply_steps(), "Wait for merge, auto-close on failure or stale")["run"]
-    count = re.search(r"gh pr checks .*?--jq '([^']+)'", run, re.S).group(1)
-
-    def red(*rows):
-        checks = json.dumps([{"name": r[0], "bucket": r[1], "workflow": (*r, "")[2]} for r in rows])
-        return int(subprocess.run(["jq", count], input=checks, capture_output=True, text=True, check=True).stdout)
-
-    assert red(("prism", "fail"), ("fail-fast tests", "pass"), ("e2e", "pending")) == 0
-    assert red(("prism", "fail"), ("lint", "fail")) == 1
-    assert red(("prism", "fail", "CI")) == 1  # a workflow job of that name is CI
-    assert "--json name,bucket,workflow" in run
+    assert "set -euo pipefail" in run
+    block = run[run.index("  # If CI checks failed, close"):run.index("  # If PR is conflicted")]
+    text = "".join(f"{name}\t{said}\t1m\thttps://x\n" for name, said in rows)
+    gh = f"gh() {{ [ \"$2\" = checks ] || {{ echo CLOSED; return 0; }}; printf %s {shlex.quote(text)}; return {rc}; }}"
+    got = subprocess.run(["bash", "-c", f"set -euo pipefail\nPR_NUM=5\n{gh}\n{block}\necho waits"],
+                         capture_output=True, text=True, check=True)
+    assert got.stdout == "waits\n"

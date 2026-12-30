@@ -63,7 +63,7 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from hermes_cli.kanban_pr_status_kinds import REVIEW_CONTEXT, ci_state, is_review_run, newest_is_review
+from hermes_cli.kanban_pr_status_kinds import REVIEW_CONTEXT, ci_state, ci_statuses, is_review_run, newest_is_review
 
 _log = logging.getLogger(__name__)
 
@@ -215,11 +215,16 @@ def _ci_report(gh: GhFn, repo: str, sha: str, items=_UNREAD) -> str:
     status = gh(f"repos/{repo}/commits/{sha}/status?per_page=100")
     state, current = str((status or {}).get("state") or ""), (status or {}).get("statuses") or []
     unjudged = all(r.get("conclusion") == "skipped" for r in items)
-    if (state != "success" or unjudged) and len(current) < 100 and any(s.get("context") == REVIEW_CONTEXT for s in current):
-        # An open Prism finding is a review, not red CI (t_ba39110a). Only the list names who set a status.
+    if len(current) < 100 and any(s.get("context") == REVIEW_CONTEXT for s in current):
+        # An open Prism finding is a review, not red CI (t_ba39110a). Only the list names who set a status, and only it
+        # holds a red `prism` of someone else under a newer one of the App.
         rows = (gh(f"repos/{repo}/commits/{sha}/statuses?per_page=100", "--jq", "{statuses: .}") or {}).get("statuses")
-        if newest_is_review(rows):
-            state, current = ci_state(current), [s for s in current if s.get("context") != REVIEW_CONTEXT]
+        mine = newest_is_review(rows)
+        if mine:
+            current = ci_statuses(current, rows)
+            state = ci_state(current)
+        elif mine is None and state == "success":
+            parts.append("commit status list unreadable")
     if unjudged and all(str(s.get("context")).startswith("fleet/") for s in current):  # the landing lane's own posts
         return "no CI result: every check run was skipped" if items else "no check runs"
     # "pending" with zero statuses is GitHub's shape for "no legacy statuses".
