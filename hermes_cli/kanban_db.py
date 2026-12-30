@@ -12671,7 +12671,7 @@ def _routed_own_prs(conn: sqlite3.Connection, task_id: str, *, routed_only: bool
     from hermes_cli import kanban_open_pr as op
 
     def rows():
-        refs = op.implementing_refs(task_id)
+        refs = op.implementing_refs(task_id, conn=conn)
         if routed_only:
             # Ownership alone does not prove a route. Keep the contract bound
             # to PRs which actually triggered review, not a merged sibling.
@@ -18256,7 +18256,7 @@ def _card_recorded_pr_refs(conn: sqlite3.Connection, task_id: str, runs=None) ->
     from hermes_cli import kanban_superseded_open as _sopen
     # honour_successors owns the switch. Do not collect legacy inputs in on.
     if _open_pr.record_switch.mode("prs") == "on":
-        return [str(ref) for ref in _open_pr.implementing_refs(task_id)]
+        return _sopen.honour_successors(conn, task_id, [])
     out: list = []
     for run in (list_runs(conn, task_id) if runs is None else runs):
         out.extend(_open_pr.recorded_pr_refs(run.metadata))

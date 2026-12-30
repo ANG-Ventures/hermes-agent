@@ -373,7 +373,7 @@ def check_respawn_guard(
     owned = {}
     last_link = 0
     if mode != "off":
-        for link in prs.prs_for_card(task_id):
+        for link in prs.prs_for_card(task_id, conn=conn):
             if link.role == prs.IMPLEMENTS:
                 last_link = max(last_link, link.created_at)
                 owned[(link.repo, link.number)] = f"https://github.com/{link.repo}/pull/{link.number}"
@@ -392,7 +392,7 @@ def check_respawn_guard(
             # Comments still date handoffs, but an unrelated mention cannot
             # supersede a send-back or nominate work for automatic landing.
             found = [url for url in found if (key := _kb._parse_github_pr_url(url))
-                     and (key[0].lower(), key[1]) in owned]
+                     and prs._key(*key) in owned]
         if found:
             owned_comment_id = max(owned_comment_id, c["id"])
             pr_urls.extend(found)
@@ -443,7 +443,7 @@ def check_respawn_guard(
             if state in {"MERGED", "CLOSED"}:
                 continue
             # Another card's PR mentioned here is not this card's work.
-            row_owned = (repo.lower(), number) in owned
+            row_owned = prs._key(repo, number) in owned
             other = mode != "on" and _kb._pr_belongs_to_other_card(repo, number, task_id)
             if mode == "shadow":
                 op.compare_prs(task_id, "respawn_other", other, not row_owned)

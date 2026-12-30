@@ -1622,11 +1622,17 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
         return None
 
     def rows():
-        links = prs.prs_for_card(task_id, open_only=False)
+        links = prs.prs_for_card(task_id, open_only=False, conn=conn)
+        known, active = set(), set()
         for link in links:
+            same_repo = repo and prs._key(repo, link.number) == (link.repo, link.number)
+            if same_repo:
+                known.add(link.number)
             if link.role != prs.IMPLEMENTS or link.ended_at is not None:
                 continue
-            base = repo if repo and repo.lower() == link.repo else link.repo
+            if same_repo:
+                active.add(link.number)
+            base = repo if same_repo else link.repo
             try:
                 pr = _gh_json(f"repos/{base}/pulls/{link.number}")
                 if pr["state"] == "open" and (answer := proven(base, pr)):
@@ -1634,9 +1640,6 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
             except Exception as exc:
                 _kb._log.warning("handback probe for %s %s#%s failed: %s", task_id, base, link.number, exc)
         # Discover missing links, never reverse a correction via the branch name.
-        known = {link.number for link in links if repo and link.repo == repo.lower()}
-        active = {link.number for link in links if repo and link.repo == repo.lower()
-                  and link.role == prs.IMPLEMENTS and link.ended_at is None}
         excluded = frozenset(known - active)
         return walk(excluded) if excluded else walk()
 
