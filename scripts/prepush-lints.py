@@ -41,18 +41,23 @@ WORKER_ENV = ("HERMES_KANBAN_TASK", "HERMES_KANBAN_WORKSPACE")
 _CARD = re.compile(r"(?:^|/)(?:kb-)?(t_[0-9a-f]{8})(?=/|$|[-_.])")
 _BLOCK = re.compile(r"^=== (\S+) \((failed|ok)\) ===$")
 _SNAPSHOT = re.compile(r"\S*hermes-check-tree-[^/\\\s]+[/\\]tree[/\\]?")
-# ``:27:5`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits inside a name, a
+# ``:27:5`` or ``:27,31`` after a path, and a number that stands alone (a count, "line 27", a source gutter). Digits inside a name, a
 # rule id or an address (``test_case2.py``, ``E402``, ``10.0.0.5:8080``) say which finding it is and stay.
-_POSITION = re.compile(r"(?<!\d):\d+(?::\d+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")
+_POSITION = re.compile(r"(?<!\d):\d+(?::\d+|(?:,\d+)+)?(?!\w|\.\w)|(?<![\w.:/-])\d+(?![\w/-]|\.\w)")
 # Closing lines whose words change with the findings: "1 error" against "2 errors", "docs stale" against "docs current".
 _SUMMARY = re.compile(r"Found \d+ errors?\b|\[\*\] \d+ fixable\b|No fixes available \(|desktop design tokens: \d+ findings\b")
 # A guard that prints one line per file however many findings it has: "a.py: 11 slots token(s), baseline 9",
 # "a.py (3, baseline 1)", "site: write x5 > allowed 3", "a.py: 4 hit(s), baseline allows 2", "a.py: 5 > base 3",
 # "a.yml: listens to 5 upstream workflows (max 3)".
-_OVER_CAP = re.compile(r"(?<!\d)(\d+)\b\D{0,40}?(?:baseline(?: allows)?|> allowed|> base|\(max) (\d+)\b")
+_OVER_CAP = re.compile(r"(?<!\d)(\d+)\b\D{0,40}?(?:baseline(?: allows)?|> allowed|> allowlisted|> base|\(max) (\d+)\b")
+# The same for a file with no allowance: "a.py:3,9: f: ungated ssh spawn (2x) not via", "a.py: 2 new host-load comparison(s)".
+_UNLISTED = re.compile(r"\((\d+)x\) not via|(?<!\d)(\d+) new host-load")
 # What a guard prints beside its findings: an allowance that can be lowered. "advisory \u2014" heads an indented list.
 _ADVICE = ("note: ", "advisory: ", "INFO ")
 _ADVICE_LIST = "advisory \u2014 "
+# The checks scripts/check --changed judges on a copy of the changed files (its _CiStep.sliced_unless): 100 to 190 s each
+# on the whole tree. The merge-base is judged on the same files.
+_SLICED = ("spawn-site", "admission-decider")
 _CRASH = "Traceback (most recent call last):"
 _NEW_ENOUGH = "import sys; raise SystemExit(sys.version_info < (3, 11))"
 
@@ -154,8 +159,11 @@ def _comparable(lines):
         if in_advice or not line.strip() or line.startswith(_ADVICE) or _SUMMARY.match(line):
             continue
         over = _OVER_CAP.search(line)
-        weight = max(1, int(over.group(1)) - int(over.group(2))) if over else 1
-        out[_POSITION.sub("N", _OVER_CAP.sub("over", _SNAPSHOT.sub("", line))).strip()] += weight
+        unlisted = _UNLISTED.search(line)
+        weight = max(1, int(over.group(1)) - int(over.group(2))) if over else \
+            int(unlisted.group(1) or unlisted.group(2)) if unlisted else 1
+        line = _UNLISTED.sub("unlisted", _OVER_CAP.sub("over", _SNAPSHOT.sub("", line)))
+        out[_POSITION.sub("N", line).strip()] += weight
     return out
 
 
@@ -225,11 +233,17 @@ def _judge(py, top, remote, ref, tmp):
         return False
     mine = []
     if head:
-        code, report = check(py, where, deadline, "--full", "--only", ",".join(head), "--commit", base, "--base", base)
-        at_base = failures(report)
-        if code != 0 and not at_base:
-            say("%s not judged: scripts/check exited %d at the merge-base; CI judges it" % (local, code))
-            return False
+        at_base = {}
+        for names, args in (([name for name in head if name not in _SLICED], ("--full", "--base", base)),
+                            ([name for name in head if name in _SLICED], ("--changed", "--base", sha))):
+            if not names:
+                continue
+            code, report = check(py, where, deadline, "--only", ",".join(names), "--commit", base, *args)
+            found = failures(report)
+            if code != 0 and not found:
+                say("%s not judged: scripts/check exited %d at the merge-base; CI judges it" % (local, code))
+                return False
+            at_base.update(found)
         crashed = [name for name in head if _CRASH in head[name] + at_base.get(name, [])]
         if crashed:
             say("not judged, the guard itself crashed: %s; CI judges it" % ", ".join(crashed))
@@ -246,9 +260,9 @@ def _judge(py, top, remote, ref, tmp):
         return False
     for name in mine:
         print("\n=== %s ===\n%s" % (name, "\n".join(head[name]).strip()), file=sys.stderr)
-    say("REFUSED %s (%s): %s failed (%.0f s). CI's Python lints job blocks on the same." % (
+    say("REFUSED %s (%s): %s failed (%.0f s). CI blocks on the same." % (
         local, sha[:12], ", ".join(mine), took))
-    say("  fix, commit, then: python3 scripts/check --only %s   and push again" % ",".join(mine))
+    say("  fix, commit, then: python3 scripts/check --changed --only %s   and push again" % ",".join(mine))
     say('  off for one push: PREPUSH_LINTS=0 PREPUSH_LINTS_WHY="<why, at least %d characters>"' % WHY_MIN)
     return True
 
