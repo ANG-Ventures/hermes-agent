@@ -97,6 +97,7 @@ class _Question:
     busy: bool = False
     ask_id: str = ""  # an ask filed in the approvals ledger, not a ``clarify`` question
     called: bool = False  # a call that read out the open asks was placed before this one's text
+    unread_lines: list[str] = field(default_factory=list)  # text lines that were not read at the last survey
     heard_from: float = 0.0  # every gateway must have listened from here on: ``since``, or later after a restart
     hold_until: float = field(init=False)
 
@@ -307,8 +308,9 @@ class OwnerReach:
             beats = [self._gateway_beat(home, q) for home in (self.root, *sorted((self.root / "profiles").glob("*")))]
             if all(b is None for b in beats):  # the text store alone does not speak for the gateways
                 why = why or "unknown: no gateway reports"
-            beats.append(owner_reach_texts.survey(
-                self.root, self.owner_ids.get(owner_reach_texts.PLATFORM, frozenset()), q.since, self.clock()))
+            texts, q.unread_lines = owner_reach_texts.survey(
+                self.root, self.owner_ids.get(owner_reach_texts.PLATFORM, frozenset()), q.since, self.clock())
+            beats.append(texts)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             logger.warning("owner reach: state not readable, question dropped", exc_info=True)
             return f"unknown: {type(exc).__name__}", 0.0
@@ -380,8 +382,9 @@ class OwnerReach:
             events = [r["event"] for r in _rows(self.ledger) if r["local"].startswith(today)]
             if kind == "text" and events.count("would_text") - events.count("text_refused") >= TEXTS_A_DAY:
                 return f"cap of {TEXTS_A_DAY} texts a day"
+            unread = {"unread_lines": q.unread_lines} if kind == "text" and q.unread_lines else {}
             self._append(f"would_{kind}", q.key, question=text, where=q.where, send=send,
-                         asks=[ask.key for ask in asks])
+                         asks=[ask.key for ask in asks], **unread)
             return ""
         finally:
             os.close(fd)

@@ -2306,6 +2306,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "delegation_units": "off",
         "executions": "off",
         "holds": "off",
+        "landing": "off",
         "links": "off",
         "owed_wakes": "off",
         "placement": "off",

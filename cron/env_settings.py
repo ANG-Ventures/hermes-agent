@@ -15,10 +15,10 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 from agent.secret_scope import (
-    build_profile_secret_scope,
     current_secret_scope,
     current_secret_scope_home,
     is_multiplex_active,
+    unbound_home_scope,
 )
 from hermes_constants import get_hermes_home
 
@@ -28,7 +28,7 @@ def cron_env_setting(name: str, default: str = "") -> str:
         return os.getenv(name) or default
     scope = current_secret_scope()
     if scope is None:
-        scope = build_profile_secret_scope(get_hermes_home())
+        scope = unbound_home_scope(get_hermes_home())
     value = scope.get(name)
     return default if value is None else str(value)
 
