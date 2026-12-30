@@ -21,8 +21,8 @@ from agent import execution
 from agent.build_stage_clock import substage
 from tools import context as tool_context, schema_sanitizer
 from tools.registry import (
-    CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_verdict_window, discover_builtin_tools,
-    registry)
+    CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_secrets_stamp, check_fn_verdict_window,
+    discover_builtin_tools, registry)
 from tools.toolsets import _is_delegated_child_context, _is_dispatcher_owned_worker, _select_tool_names
 
 logger = logging.getLogger(__name__)
@@ -161,7 +161,7 @@ def _tool_defs_cache_key(
 
     Covers every argument plus everything that changes the result without one:
     registry generation, check_fn cache epoch, config.yaml stat signature (dynamic
-    schemas), kanban context, profile scope. check_fn verdicts expire the entry
+    schemas), kanban context, profile scope, the ``.env`` the secrets came from. check_fn verdicts expire the entry
     itself (see get_tool_definitions).
     """
     profile_scope = check_fn_cache_scope()
@@ -181,6 +181,7 @@ def _tool_defs_cache_key(
         _timeout_param_description(),  # the terminal cap text: its limits also come from env
         bool(execution.current().task_id), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
+        check_fn_secrets_stamp(),
         hosted_scope() is not None,
     )
 

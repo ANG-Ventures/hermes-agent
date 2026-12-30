@@ -360,4 +360,6 @@ def refresh_installed_secret_scope(hermes_home: Path) -> bool:
     scope.update(rebuilt)
     for name in [n for n in scope if n not in rebuilt]:
         scope.pop(name, None)
+    if hasattr(scope, "loaded_from"):  # ``hermes_cli.secret_snapshot.LoadedSecrets``: which .env it holds now
+        scope.loaded_from = getattr(rebuilt, "loaded_from", None)
     return True

@@ -108,7 +108,6 @@ def two_turns(tmp_path, monkeypatch):
     monkeypatch.delenv("REFRESH_PROBE_KEY", raising=False)
 
     class Turns:
-        probes = []
         start = staticmethod(lambda: build_profile_secret_scope(tmp_path))
         edit = staticmethod((tmp_path / ".env").write_text)
 
@@ -138,16 +137,18 @@ def test_a_turn_from_before_an_edit_does_not_answer_for_a_new_session(two_turns)
     new = two_turns.start()
     assert two_turns.read(new) is True
 
-    # Read by the old turn again: the verdict and the secrets the refresher asks with stay the new session's.
-    two_turns.read(old)
-    (entry,) = registry_module._check_fn_cache.values()
-    entry.due = 0.0
+    # Prism ad147f92a9b0: read by the old turn again, it still gets the answer for the key it does not have.
+    assert two_turns.read(old) is False
+    assert two_turns.probes == [False, True]
+    # The refresher asks for the new session only; nobody starts a turn with the old secrets any more.
+    for entry in registry_module._check_fn_cache.values():
+        entry.due = 0.0
     registry_module._refresh_check_fns()
     assert two_turns.probes == [False, True, True]
     assert two_turns.read(new) is True
 
 
-def test_an_old_turns_slow_probe_neither_serves_nor_replaces_a_new_sessions(two_turns, monkeypatch):
+def test_an_old_turns_slow_probe_neither_serves_nor_replaces_a_new_sessions(two_turns):
     entered, release, keyed = threading.Event(), threading.Event(), two_turns.keyed
 
     def slow_with_the_old_secrets():
@@ -168,7 +169,7 @@ def test_an_old_turns_slow_probe_neither_serves_nor_replaces_a_new_sessions(two_
     finally:
         release.set()
     turn.join(10)
-    assert answers and two_turns.read(two_turns.start()) is True
+    assert answers == [False] and two_turns.read(two_turns.start()) is True
     assert two_turns.probes == [False, True], "the late old answer left the new session's verdict in place"
 
 
@@ -179,6 +180,76 @@ def test_a_removed_key_gets_no_grace_from_an_old_turn(two_turns, monkeypatch):
     monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
     assert two_turns.read(old) is True
     assert two_turns.read(two_turns.start()) is False
+
+
+def test_a_removed_key_gets_no_grace_from_a_success_before_the_edit(two_turns, monkeypatch):
+    """Prism 3134e6ccb079: the success was recorded per check and profile, whatever secrets it had."""
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert two_turns.read(two_turns.start()) is True
+    two_turns.edit("")
+    assert two_turns.read(two_turns.start()) is False
+
+
+def test_a_new_session_does_not_reuse_the_tool_list_built_before_an_edit(two_turns):
+    """Prism 3982923c8e6c: the list has a cache of its own, which did not look at the secrets."""
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    from tools.schemas import get_tool_definitions
+
+    def names(secrets):
+        token = set_secret_scope(secrets)
+        try:
+            return [d["function"]["name"] for d in get_tool_definitions(
+                enabled_toolsets=["mcp-refresh-probe"], quiet_mode=True, skip_tool_search_assembly=True)]
+        finally:
+            reset_secret_scope(token)
+
+    schema = {"name": "refresh_probe_tool", "description": "x", "parameters": {"type": "object", "properties": {}}}
+    registry_module.registry.register(name="refresh_probe_tool", toolset="mcp-refresh-probe", schema=schema,
+                                      handler=lambda args, **kw: "ok", check_fn=two_turns.check)
+    try:
+        old = two_turns.start()
+        assert names(old) == []
+        two_turns.edit("REFRESH_PROBE_KEY=k\n")
+        assert names(two_turns.start()) == ["refresh_probe_tool"]
+        assert names(old) == []
+    finally:
+        registry_module.registry.deregister("refresh_probe_tool")
+
+
+def test_a_scope_refreshed_in_place_is_asked_with_its_new_secrets(two_turns):
+    """Prism 0f83fe5a74b3: the refresh replaced the values and kept the stamp of the old file."""
+    from agent.secret_scope import refresh_installed_secret_scope, reset_secret_scope, set_secret_scope
+    from hermes_constants import get_hermes_home
+
+    token = set_secret_scope(two_turns.start())
+    try:
+        assert _check_fn_cached(two_turns.check) is False
+        two_turns.edit("REFRESH_PROBE_KEY=k\n")
+        assert refresh_installed_secret_scope(get_hermes_home())
+        assert _check_fn_cached(two_turns.check) is True
+    finally:
+        reset_secret_scope(token)
+
+
+def test_an_edit_starts_no_second_worker_for_a_hanging_uncached_check(two_turns, monkeypatch):
+    """Prism 644193953df6: each version of the file would add a stuck thread and a full wait."""
+    monkeypatch.setattr(registry_module, "_CHECK_FN_PROBE_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(registry_module, "_NO_CACHE_CHECK_FNS", set())
+    release, calls = threading.Event(), []
+
+    def hangs():
+        calls.append(1)
+        return release.wait(30)
+
+    two_turns.check = registry_module.no_cache_check_fn(hangs)
+    try:
+        assert two_turns.read(two_turns.start()) is False
+        two_turns.edit("EDITED=1\n")
+        assert two_turns.read(two_turns.start()) is False
+        assert len(calls) == 1
+    finally:
+        release.set()
 
 
 def test_a_failing_check_after_an_edit_is_asked_once_not_by_every_reader(tmp_path, monkeypatch):
@@ -200,8 +271,8 @@ def test_a_failing_check_after_an_edit_is_asked_once_not_by_every_reader(tmp_pat
 
     # Where no refresher can start, the reader after the retry time asks.
     monkeypatch.setattr(registry_module, "_ensure_check_fn_refresher", lambda: False)
-    (entry,) = registry_module._check_fn_cache.values()
-    entry.at -= 3600.0
+    for entry in registry_module._check_fn_cache.values():
+        entry.at -= 3600.0
     assert _check_fn_cached(check) is True
     assert len(probes) == 3
 

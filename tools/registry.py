@@ -236,8 +236,9 @@ _OVERRIDE_DENIED_MSG = (
 # most visibly a subagent reporting "Tool read_file does not exist" — so a failure within a
 # short grace window of the last success serves the last-good True and asks again within
 # seconds; a failure persisting past the window is honored so a dead backend stops advertising tools.
-# A verdict belongs to the ``.env`` its reader's secrets were loaded from: a turn that began before an
-# edit still holds the old ones, and its answer never stands for a session that loaded the new.
+# A verdict belongs to the ``.env`` its reader's secrets were loaded from (``_secrets_stamp``, part of the
+# key): a turn that began before an edit still holds the old ones, and neither its answer nor the grace after
+# its success stands for a session that loaded the new, or the other way round.
 
 _CHECK_FN_TTL_SECONDS = 30.0
 # Grace window after a success in which a failure counts as a flake; kept short
@@ -262,12 +263,11 @@ class _Verdict:
     due: float  # when the refresher asks again
     read_at: float
     ctx: Context  # the last reader's: profile home and secrets
-    env_stamp: Optional[tuple]  # the ``.env`` those secrets came from (``_secrets_stamp``)
 
 
-_check_fn_cache: dict[tuple[Callable, Optional[str]], _Verdict] = {}
+_check_fn_cache: dict[tuple[Callable, Optional[str], Optional[tuple]], _Verdict] = {}
 _check_fn_refresher: Optional[threading.Thread] = None
-_check_fn_last_good: dict[tuple[Callable, Optional[str]], float] = {}
+_check_fn_last_good: dict[tuple[Callable, Optional[str], Optional[tuple]], float] = {}
 _check_fn_ever_good: set[tuple[Callable, Optional[str]]] = set()  # probes that admitted tools this process
 _check_fn_core_drop_warned: set[tuple[Callable, Optional[str]]] = set()  # once-per-process WARNING gate
 _check_fn_cache_lock = threading.Lock()
@@ -366,7 +366,7 @@ class _Probe:
         self.before = dict(self.ctx.items())
 
 
-_check_fn_inflight: dict[tuple[Callable, str, Optional[tuple]], _Probe] = {}
+_check_fn_inflight: dict[tuple, _Probe] = {}
 _check_fn_inflight_lock = threading.Lock()
 _UNSET = object()
 
@@ -382,7 +382,7 @@ def _call_check_fn(fn: Callable, *, shared: bool = True) -> bool:
     contract) join a single worker, reserved under the lock before it starts; an unshared probe
     (``no_cache_check_fn`` or an unresolved cache scope) answers for its own caller's context only,
     and is recorded only once it times out. Raises what the probe raised, or ``CheckFnTimeout``."""
-    key = (fn, hermes_home_key(), _secrets_stamp())
+    key = (fn, hermes_home_key(), _secrets_stamp()) if shared else (fn, hermes_home_key())
     with _check_fn_inflight_lock:
         current = _check_fn_inflight.get(key)
         if current is not None and current.timed_out:
@@ -472,20 +472,30 @@ def _dotenv_stamp() -> Optional[tuple]:
     return dotenv_stamp(Path(hermes_home_key()))
 
 
-def _secrets_stamp() -> Optional[tuple]:
-    """The ``.env`` this context's secrets were loaded from. Without a secret scope, or with one that does not say
-    (``hermes_cli.secret_snapshot.LoadedSecrets``), the file as it is now."""
+def _loaded_from() -> Optional[tuple]:
+    """What this context's secrets say they were loaded from (``hermes_cli.secret_snapshot.LoadedSecrets``). None
+    without a secret scope, or with one that does not say."""
     bound = current_state().secrets
     loaded = getattr(bound.mapping, "loaded_from", None) if bound is not None else None
-    return loaded[1] if loaded is not None and loaded[0] == hermes_home_key() else _dotenv_stamp()
+    return loaded if loaded is not None and loaded[0] == hermes_home_key() else None
+
+
+def _secrets_stamp() -> Optional[tuple]:
+    """The ``.env`` this context's secrets were loaded from; where they do not say, the file as it is now."""
+    loaded = _loaded_from()
+    return loaded[1] if loaded is not None else _dotenv_stamp()
+
+
+def check_fn_secrets_stamp() -> Optional[tuple]:
+    """Changes with the secrets a verdict is given for: part of the key of anything derived from verdicts."""
+    return _secrets_stamp()
 
 
 def _live_verdict(cache_key: tuple, now: float) -> Optional[_Verdict]:
     """The last verdict, however old while the refresher keeps it current; without a refresher (no
-    thread could start) only within its TTL. None when it came from other secrets than the reader's
-    and the profile's ``.env`` has changed since. Caller holds the lock."""
+    thread could start) only within its TTL. Caller holds the lock."""
     entry = _check_fn_cache.get(cache_key)
-    if entry is None or entry.env_stamp not in (_dotenv_stamp(), _secrets_stamp()):
+    if entry is None:
         return None
     if now - entry.at >= _CHECK_FN_TTL_SECONDS and not _ensure_check_fn_refresher():
         return None
@@ -522,13 +532,13 @@ def _check_fn_refresh_loop() -> None:
 def _refresh_check_fns() -> None:
     """Ask every due check again, each under its last reader's context. A verdict is dropped, so the
     next reader asks inline, once nobody reads it or its profile's ``.env`` changed: the secrets in
-    the reader's context are then out of date."""
+    the reader's context are then out of date, and only turns from before the edit still ask."""
     with _check_fn_cache_lock:
         now = time.monotonic()
         due = [(key, entry) for key, entry in _check_fn_cache.items() if now >= entry.due]
     for key, entry in due:
         ctx = entry.ctx.copy()
-        if now - entry.read_at < _CHECK_FN_IDLE_SECONDS and ctx.run(_dotenv_stamp) == entry.env_stamp:
+        if now - entry.read_at < _CHECK_FN_IDLE_SECONDS and ctx.run(_dotenv_stamp) == key[2]:
             ctx.run(_probe_and_record, key[0], key, entry)
             continue
         with _check_fn_cache_lock:
@@ -543,14 +553,12 @@ def _check_fn_cached(fn: Callable) -> bool:
     scope = check_fn_cache_scope()
     if scope == CHECK_FN_CACHE_BYPASS:
         return _run_check_fn_uncached(fn)
-    cache_key = (fn, scope)
+    cache_key = (fn, scope, _secrets_stamp())
     with _check_fn_cache_lock:
         now = time.monotonic()
         entry = _live_verdict(cache_key, now)
         if entry is not None:
-            entry.read_at = now
-            if entry.env_stamp == _secrets_stamp():  # the refresher never asks with older secrets than the verdict's
-                entry.ctx = copy_context()
+            entry.read_at, entry.ctx = now, copy_context()
             _note_verdict_expiry(entry.due if entry.due > now else now + _CHECK_FN_GRACE_REUSE_SECONDS)
             return entry.value
     return _probe_and_record(fn, cache_key)
@@ -558,7 +566,8 @@ def _check_fn_cached(fn: Callable) -> bool:
 
 def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verdict] = None) -> bool:
     """Run the probe and store its verdict: a new entry, or *refreshing* updated in place."""
-    env_stamp = _secrets_stamp()
+    check_key = cache_key[:2]
+    grace_key = (*check_key, _loaded_from())  # secrets that do not say where they are from keep their grace over an edit
     exc_info = None
     timed_out = False
     try:
@@ -581,26 +590,21 @@ def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verd
         if refreshing is not None:
             refreshing.value, refreshing.at, refreshing.due = verdict, at, due
         else:
-            _check_fn_cache[cache_key] = _Verdict(verdict, at, due, now, copy_context(), env_stamp)
+            _check_fn_cache[cache_key] = _Verdict(verdict, at, due, now, copy_context())
             _ensure_check_fn_refresher()
         _note_verdict_expiry(due)
 
     with _check_fn_cache_lock:
         if refreshing is not None and _check_fn_cache.get(cache_key) is not refreshing:
             return value  # invalidated while the probe ran: its answer is void
-        on_disk = _dotenv_stamp()
         if refreshing is None:
-            newer = _check_fn_cache.get(cache_key)
-            if newer is not None and env_stamp != newer.env_stamp == on_disk:
-                return newer.value  # a session with the edited .env's secrets answered while this older turn asked
             _prune_check_fn_caches(now)
         if value:
-            if env_stamp == on_disk:  # a success with replaced secrets is no grace for the new ones
-                _check_fn_last_good[cache_key] = now
-            _check_fn_ever_good.add(cache_key)
+            _check_fn_last_good[grace_key] = now
+            _check_fn_ever_good.add(check_key)
             store(True, now + _CHECK_FN_TTL_SECONDS)
             return True
-        last_good = _check_fn_last_good.get(cache_key)
+        last_good = _check_fn_last_good.get(grace_key)
         if last_good is not None and now - last_good < _CHECK_FN_FAILURE_GRACE_SECONDS:
             # Recent success → flake: serve last-good True and ask again in a few seconds, once for all readers.
             store(True, min(now + _CHECK_FN_GRACE_REUSE_SECONDS, last_good + _CHECK_FN_FAILURE_GRACE_SECONDS))
@@ -618,8 +622,8 @@ def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verd
         # the probe. That regression is a WARNING once per probe per process (#112649). A core
         # tool whose probe never succeeded (browser, image_gen, HA unconfigured on a stock home)
         # is the expected state and keeps the INFO verdict.
-        if core_dropped and cache_key in _check_fn_ever_good and cache_key not in _check_fn_core_drop_warned:
-            _check_fn_core_drop_warned.add(cache_key)
+        if core_dropped and check_key in _check_fn_ever_good and check_key not in _check_fn_core_drop_warned:
+            _check_fn_core_drop_warned.add(check_key)
             logger.warning(
                 "check_fn %s %s; previously available core tool(s) %s dropped (non-deferrable, "
                 "so not searchable either); dependent tools will be unavailable this turn",
@@ -668,7 +672,7 @@ def get_cached_check_fn_result(fn: Callable) -> Optional[bool]:
         # Unresolved profile identity bypasses the cache; nothing trustworthy to report.
         return None
     with _check_fn_cache_lock:
-        entry = _live_verdict((fn, scope), time.monotonic())
+        entry = _live_verdict((fn, scope, _secrets_stamp()), time.monotonic())
     return entry.value if entry is not None else None
 
 
