@@ -1,4 +1,4 @@
-"""Inspect or repair park waits on the selected board: python -m hermes_cli.kanban_wait_backfill."""
+"""Inspect or repair park and review waits on the selected board: python -m hermes_cli.kanban_wait_backfill."""
 import argparse
 from contextlib import nullcontext
 

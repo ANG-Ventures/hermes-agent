@@ -16,12 +16,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import time
 
 import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_dispatch as kbd
+
+from tests.hermes_cli import test_kanban_loop_reattach as reattach
+from tests.hermes_cli.test_kanban_loop_host import card  # noqa: F401  (fixture)
+from tests.hermes_cli.test_kanban_pause_hold import GONE_PID, home  # noqa: F401  (fixture)
 
 
 @pytest.fixture
@@ -174,6 +179,66 @@ def test_status_fallback_classifies_infra_without_a_receipt(board, monkeypatch):
     kbd.detect_crashed_workers(board)
     assert kb.get_task(board, task.id).consecutive_failures == 0
     assert task.id in kbd.detect_crashed_workers._last_infra_unavailable
+
+
+# --------------------------------------------------------------- a stub's own 126
+@pytest.mark.parametrize("ended, lost, reason", [
+    ({"how": "unreachable", "seconds": 1044}, {"rc": 255}, "no connection to it for 1044 s"),
+    (None, {"rc": 255, "why": "its stub proved nothing for 15 minutes, so it ended itself"},
+     "its stub proved nothing for 15 minutes, so it ended itself"),
+    (None, {"rc": 93, "why": "x", "fault": "its disk is full"}, "its disk is full"),
+    (None, {"rc": 1}, "its connection ended with rc 1"),
+])
+def test_a_lost_pool_host_loop_is_named_with_its_host_and_reason(board, monkeypatch, ended, lost, reason):
+    """2026-12-29 10:25: ci-box was off the network for 17 minutes. Its runs were booked as a worker CLI that could
+    not be executed, and nothing the board showed named the host or the reason (t_9b53ab91)."""
+    from hermes_cli import kanban_loop_stub as stub
+    task = claim(board)
+    with kb.write_txn(board):
+        for kind, said in ((stub.ENDED, ended), (stub.LOST, lost)):
+            if said:
+                kb._append_event(board, task.id, kind, {"host": "ci-box", **said}, run_id=task.current_run_id)
+    receipt(task, stub.INFRA_EXIT)
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+    kbd.detect_crashed_workers(board)
+
+    run = board.execute("SELECT * FROM task_runs WHERE id=?", (task.current_run_id,)).fetchone()
+    assert f"its worker loop on ci-box was lost: {reason} (infrastructure" in run["error"]
+    assert "could not be executed" not in run["error"]
+    said = json.loads(run["metadata"])["loop_host_lost"]
+    assert (said["host"], said["rc"], said["reason"]) == ("ci-box", lost["rc"], reason)
+    current = kb.get_task(board, task.id)
+    assert (run["outcome"], current.status, current.consecutive_failures) == ("infra_unavailable", "ready", 0)
+    assert kbd.check_respawn_guard(board, task.id) == "rate_limit_cooldown"
+
+
+@pytest.mark.platforms("linux")      # as the scenario it runs
+def test_a_host_that_goes_away_under_a_real_loop_is_what_the_board_names(card, tmp_path, monkeypatch, capfd):  # health: allow F811 -- pytest fixtures
+    """The outage itself: a real stub and loop, a host that stops answering, and what the sweep books of the exit."""
+    reattach.test_a_run_whose_host_stays_away_is_given_up_with_the_place_of_its_unread_output(
+        card, tmp_path, monkeypatch, capfd)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(kb, "_recorded_worker_alive", lambda *a, **k: False)
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+    monkeypatch.setitem(kb._recent_worker_exits, GONE_PID, (126, time.time()))
+    with kb.connect_closing() as conn:
+        kbd._set_worker_pid(conn, card, GONE_PID)
+        kbd.detect_crashed_workers(conn)
+        error = kb.get_task(conn, card).last_failure_error
+    assert re.search(r"exited 126 — its worker loop on pool-1 was lost: no connection to it for \d+ s ", error), error
+
+
+def test_the_loss_of_an_earlier_run_is_not_the_reason_of_this_one(board, monkeypatch):
+    from hermes_cli import kanban_loop_stub as stub
+    task = claim(board)
+    with kb.write_txn(board):
+        kb._append_event(board, task.id, stub.LOST, {"host": "ci-box", "rc": 255}, run_id=task.current_run_id + 1000)
+    receipt(task, 127)
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+    kbd.detect_crashed_workers(board)
+    run = board.execute("SELECT * FROM task_runs WHERE id=?", (task.current_run_id,)).fetchone()
+    assert "the worker CLI could not be executed" in run["error"]
+    assert "loop_host_lost" not in json.loads(run["metadata"])
 
 
 # --------------------------------------------------------------- mutation guard
