@@ -42,7 +42,7 @@ def _named(conn: sqlite3.Connection, sql: str) -> str:
     """*sql* with a NULL ``u.billing_name`` on a store from before the column: a read-only open adds none, and the
     missing-column fallback below would drop every per-call row."""
     columns = [row[1] for row in conn.execute("PRAGMA table_info(session_model_usage)")]
-    return sql if not columns or "billing_name" in columns else sql.replace("u.billing_name", "NULL AS billing_name")
+    return sql if "billing_name" in columns else sql.replace("u.billing_name", "NULL AS billing_name")
 
 
 class _InsightQueries:
