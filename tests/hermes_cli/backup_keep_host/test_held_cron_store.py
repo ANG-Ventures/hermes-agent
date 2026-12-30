@@ -17,6 +17,8 @@ def test_a_held_cron_store_ends_in_the_refusal_not_a_traceback(homes, monkeypatc
     with cj.use_cron_store(dst):
         cj.create_job(prompt="p", schedule="every 5m", name="mine")
     rs.release_anchor(dst / "cron")
+    revived = []
+    monkeypatch.setattr("hermes_cli.backup._revive_gateway_after_import", revived.append)
 
     with contextlib.closing(sqlite3.connect(dst / "cron/runtime_state.db", isolation_level=None)) as holder:
         holder.execute("BEGIN IMMEDIATE")
@@ -26,3 +28,7 @@ def test_a_held_cron_store_ends_in_the_refusal_not_a_traceback(homes, monkeypatc
     assert "removing files the backup does not have: cannot check cron retirements: database is locked" in out
     assert "The restore did not finish. To put this agent back: hermes import " in out
     assert (dst / "cron/jobs.json").exists()
+    assert not revived  # a stopped gateway would run the jobs this restore was to remove
+
+    assert _run(monkeypatch, dst, archive, keep_host=True) is None  # the holder is gone
+    assert revived == [dst]

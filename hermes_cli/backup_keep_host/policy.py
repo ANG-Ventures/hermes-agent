@@ -311,6 +311,7 @@ class KeepHostImport:
         # The restore's error list (shared with ``run_import``) and the profiles to remove after it.
         self.errors: list[str] = []
         self.tombstoned: list[str] = []
+        self.prune_refused = False  # this agent's old cron jobs are still there: no gateway may start on them
         for member in members:
             if member.startswith(_EXTERNAL):
                 continue
@@ -598,6 +599,7 @@ class KeepHostImport:
                 removed = self._prune()
             # RuntimeError: the cron store's lock is degraded. PairRefused: another process holds its database.
             except (OSError, RuntimeError, store_pair.PairRefused) as exc:
+                self.prune_refused = True
                 problems.append(f"  removing files the backup does not have: {exc}")
             else:
                 if removed:
