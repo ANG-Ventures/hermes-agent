@@ -81,22 +81,24 @@ def _service_outcome(path: Path, restart, down_profiles) -> str | None:
 
     The user and the system manager can each have a unit of one name, so a unit is judged by what the restart phase
     did in its own scope, then by what systemd says of it now: it can start and then exit, and a gateway that died
-    at startup has no row in the fleet check. A ``down`` row names only the profile, so it decides when systemd
-    does not say."""
+    at startup has no row in the fleet check. A ``down`` row names only the profile: it decides, except when the
+    restart phase handled a unit of this name in both scopes and systemd says how this one is."""
     restarted = {name.removesuffix(".service") for name in restart.restarted_services}
     failed = {name.removesuffix(".service") for name in restart.failed_or_stale_units}
-    down = _profiles.get(path) in down_profiles
+    down, twins = _profiles.get(path) in down_profiles, False
     ran, broke, state = path.stem in restarted, path.stem in failed, ""
     if path.suffix == ".service":
         key = f"{_scope(path)}/{path.stem}"
         ran_in = {unit.removesuffix(".service") for unit in restart.restarted_scoped_units}
         broke_in = {unit.removesuffix(".service") for unit in restart.failed_scoped_units}
-        if any(unit.partition("/")[2] == path.stem for unit in ran_in | broke_in):
+        if handled := {unit for unit in ran_in | broke_in if unit.partition("/")[2] == path.stem}:
+            twins = len(handled) > 1
             broke = broke and key in broke_in  # the fleet check takes a unit it proves current off ``failed``
             ran = key in ran_in or (key in broke_in and not broke)
             down = down and ran
         state = _unit_state(path) if ran else ""
-    if ran and not broke and (state in ("active", "reloading") or not (state or down)):
+        down = down and not (twins and state)
+    if ran and not broke and not down and state in ("", "active", "reloading"):
         return _RUNS
     return _DOWN if ran or broke or down or restart.phase_errors else None
 
