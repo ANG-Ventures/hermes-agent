@@ -290,6 +290,7 @@ def import_pending(row, profile):
     chat = conversations.get(cid)
     if chat and chat.state == "live":
         cid = chat.conversation_id
+        row.setdefault("legacy_session_key", row.get("session_key") or "")
         row["session_key"] = sub["_wake_key"] = chat.session_key
     sub["conversation_id"] = cid
     return gateway_op("import", row["board"], row=row, profile=profile)
