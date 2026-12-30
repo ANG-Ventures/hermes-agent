@@ -19,9 +19,54 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
+
+from hermes_cli.gateway_service_file import not_updated
 
 FOLLOWUP_STEP = "launch_files"
 _RETRY = "the next `hermes update` or `hermes gateway restart` rewrites it"
+
+
+# What became of the service of each definition in ``not_updated``, once the restart phase is over.
+_RUNS = "its gateway runs on the old definition, so this does not fail the update"
+_DOWN = "its gateway is not confirmed running on the old definition, so this update exits 1"
+_outcome: dict[Path, str] = {}
+_recorded: set[Path] = set()
+
+
+def settle_not_updated(restart) -> None:
+    """Before the receipt closes: record a definition whose write failed in the restart phase (a loaded launchd job's
+    plist is rewritten there) as owed, and one whose gateway did not come back as the user's to repair (exit 1)."""
+    from hermes_cli.update_receipt import _current, record_followup, record_user_action
+
+    if not not_updated:
+        return
+    restarted = {name.removesuffix(".service") for name in restart.restarted_services}
+    failed = {name.removesuffix(".service") for name in restart.failed_or_stale_units}
+    for path, exc in not_updated.items():
+        if path not in _recorded:
+            record_followup(FOLLOWUP_STEP, f"{path.name}: {exc}", retry=_RETRY)
+        if path.stem in restarted:
+            _outcome[path] = _RUNS
+        elif path.stem in failed or restart.phase_errors:
+            _outcome[path] = _DOWN
+            run = _current.get()
+            if run is None or not run.data.get("user_action"):  # one slot: parked local changes keep it
+                record_user_action(FOLLOWUP_STEP, _not_updated_line(path))
+
+
+def _not_updated_line(path: Path) -> str:
+    exc, outcome = not_updated[path], _outcome.get(path)
+    return (f"The service definition {path} was NOT updated ({exc.reason}); "
+            f"{outcome or 'its service keeps the old definition, which does not fail the update'}. "
+            f"{exc.advice}, then run `hermes gateway restart`.")
+
+
+def report_not_updated() -> bool:
+    """The update's last lines, one per definition it could not write. True: such a gateway may be down."""
+    for path in not_updated:
+        print(f"⚠ {_not_updated_line(path)}", flush=True)
+    return any(_outcome.get(path) == _DOWN for path in not_updated)
 
 
 def refresh_launch_files() -> None:
@@ -53,6 +98,7 @@ def refresh_launch_files() -> None:
             _refresh_systemd_system_unit()
         except (Exception, ConfigBackendUnavailable) as exc:  # health: allow BLE001 -- reported as a follow-up, never fails the update
             record_followup(FOLLOWUP_STEP, f"systemd system unit: {exc}", retry=_RETRY)
+    _recorded.update(not_updated)
 
 
 def _owned_by_this_checkout(kind: str) -> bool:

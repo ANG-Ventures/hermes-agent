@@ -63,6 +63,17 @@ def test_settled_unit_keeps_the_receipt_incomplete_while_a_dashboard_is_down(mon
     assert cleared == []
 
 
+def test_a_failed_unit_whose_definition_could_not_be_written_makes_the_run_partial(monkeypatch, capsys):
+    """The gateway may be down and only the user can unlock the file: ``partial``, so the update exits 1."""
+    from pathlib import Path
+    from hermes_cli.gateway_service_file import ServiceFileWriteError, not_updated
+    unit = Path("/etc/systemd/user/hermes-gateway.service")
+    monkeypatch.setitem(not_updated, unit, ServiceFileWriteError(unit, OSError(28, "No space left on device")))
+    out, receipt, _cleared = _update_with_failed_unit(monkeypatch, capsys, 0, [{"profile": "coder", "pid": OTHER_PID}])
+    assert [f["step"] for f in receipt["followups"]] == ["gateway_restart", "launch_files"]
+    assert receipt["outcome"] == "partial" and "Free disk space" in receipt["user_action"]["reason"]
+
+
 def _update_with_failed_unit(monkeypatch, capsys, main_pid, fleet_rows, dashboards_down=None):
     from hermes_cli import gateway, update_cmd, update_cmd_fleet as fleet, update_cmd_fleet_verify as verify
     from hermes_cli import update_receipt

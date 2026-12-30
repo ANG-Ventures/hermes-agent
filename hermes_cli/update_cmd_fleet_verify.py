@@ -516,6 +516,8 @@ def _verify_fleet_after_update(restart, *, _pre_update_plan, _windows_gateway_re
         # Credited units changed the restart result; save it with the final verdict so it agrees with
         # the follow-up above.
         restart.record_receipt()
+    from hermes_cli.update_launch_files import settle_not_updated
+    settle_not_updated(restart)
     update_id = None
     with _best_effort('Update receipt finalize failed: %s'):
         from hermes_cli import update_receipt

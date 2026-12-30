@@ -159,7 +159,8 @@ def main(context: Path, result: Path) -> int:
                     pre_update_version=request.get("pre_update_version"),
                     plan=plan, windows_resume=token, followups=owed,
                 )
-        code = 0
+        from hermes_cli.update_launch_files import report_not_updated
+        code = int(report_not_updated())
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
     except Exception as exc:

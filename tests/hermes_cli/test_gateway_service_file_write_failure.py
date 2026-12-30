@@ -5,6 +5,7 @@ rewrites a stale plist. With the plist locked (``chflags uchg``) the write raise
 gateway stayed down. A full disk was worse: the file was truncated in place, so the old definition was gone too.
 """
 import errno
+import json
 import os
 import stat
 import subprocess
@@ -24,10 +25,21 @@ LABEL = "ai.hermes.gateway"
 OLD, NEW = "<old/>", "<new/>"
 OLD_UNIT = "[Service]\nExecStart=/home/u/.hermes/bin/hermes gateway run\nRestartSec=30\n"
 NEW_UNIT = OLD_UNIT.replace("RestartSec=30", "RestartSec=5")
+ADVICE_FOLDER = "Unlock its folder (`"
 ADVICE = {"locked": "Unlock it (`", "read-only": "writable", "read-only-mount": "writable", "disk-full": "Free disk space",
           "launcher-disk-full": "disk is not full"}
 UNIT_REASONS = [pytest.param(reason, marks=posix) for reason in ADVICE]
 REASONS = [*UNIT_REASONS, pytest.param("uchg", marks=pytest.mark.platforms("macos"))]
+
+
+@pytest.fixture(autouse=True)
+def fresh_process(monkeypatch):
+    """What one ``hermes`` process remembers about failed writes."""
+    monkeypatch.setattr(update_launch_files, "_outcome", {})
+    monkeypatch.setattr(update_launch_files, "_recorded", set())
+    gateway_service_file.not_updated.clear()
+    yield
+    gateway_service_file.not_updated.clear()
 
 
 @pytest.fixture
@@ -68,7 +80,7 @@ def break_writes(monkeypatch):
 
 def _assert_reported(out, path, reason):
     lines = [line for line in out.splitlines() if "Could not write" in line]
-    assert len(lines) == 1 and str(path) in lines[0], out
+    assert len(lines) == 1 and str(path) in lines[0] and "NOT updated and still names the old" in lines[0], out
     assert ADVICE.get(reason, "chflags nouchg") in lines[0]
 
 
@@ -166,6 +178,126 @@ def test_the_temp_file_is_never_wider_than_the_file_it_replaces(tmp_path, monkey
     assert stat.S_IMODE(path.stat().st_mode) == final and path.read_text(encoding="utf-8") == NEW_UNIT
 
 
+@posix
+@pytest.mark.parametrize("chown_fails", [False, True])
+def test_the_new_file_keeps_the_owner_of_the_old_one(tmp_path, monkeypatch, chown_fails):
+    """root rewrites a user's file (``sudo hermes``): the user must still own it."""
+    path = tmp_path / "hermes-gateway.service"
+    path.write_text(OLD_UNIT, encoding="utf-8")
+    owner, given = path.stat(), []
+
+    def chown(target, uid, gid):
+        given.append((Path(target).parent, uid, gid))
+        if chown_fails:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+    real_fstat = os.fstat
+
+    def fstat(fd):  # a new file belongs to root
+        info = list(real_fstat(fd))
+        info[stat.ST_UID] += 1
+        return os.stat_result(info)
+    monkeypatch.setattr(os, "fstat", fstat)
+    monkeypatch.setattr(os, "chown", chown)
+    gateway_service_file.write_service_file(path, NEW_UNIT.encode())
+    assert given == [(tmp_path, owner.st_uid, owner.st_gid)]
+    assert path.read_text(encoding="utf-8") == NEW_UNIT
+
+
+@posix
+def test_the_folder_is_synced_after_the_rename(tmp_path, monkeypatch):
+    path, steps = tmp_path / "hermes-gateway.service", []
+    real_fsync, real_replace = os.fsync, os.replace
+
+    def fsync(fd):
+        steps.append("sync folder" if stat.S_ISDIR(os.fstat(fd).st_mode) else "sync file")
+        real_fsync(fd)
+
+    def replace(*args):
+        steps.append("rename")
+        real_replace(*args)
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace)
+    gateway_service_file.write_service_file(path, NEW_UNIT.encode())
+    assert steps == ["sync file", "rename", "sync folder"]
+
+
+@posix
+@pytest.mark.parametrize("name", [f"{LABEL}.plist", "hermes-gateway.service"])
+def test_no_two_writes_share_a_temp_name_and_no_service_manager_loads_one(tmp_path, monkeypatch, name):
+    """A name left by a killed writer, or in use by another one, must not stop this write."""
+    path, temps = tmp_path / name, []
+    real_replace = os.replace
+
+    def replace(source, target):
+        temps.append(Path(source))
+        real_replace(source, target)
+        Path(source).write_text("left over", encoding="utf-8")
+    monkeypatch.setattr(os, "replace", replace)
+    for _ in range(2):
+        gateway_service_file.write_service_file(path, NEW_UNIT.encode())
+    assert len(set(temps)) == 2 and all(temp.parent == tmp_path for temp in temps)
+    assert all(temp.suffix not in (".plist", ".service", ".conf") for temp in temps)
+
+
+@posix
+def test_a_launcher_that_cannot_be_written_names_the_launcher_and_keeps_the_definition(tmp_path):
+    path, launcher = tmp_path / "hermes-gateway.service", tmp_path / "bin" / "hermes"
+    path.write_text(OLD_UNIT, encoding="utf-8")
+
+    def prepare():
+        raise OSError(errno.EROFS, "Read-only file system", str(launcher))
+    with pytest.raises(gateway_service_file.ServiceFileWriteError) as failed:
+        gateway_service_file.publish_service_definition(path, NEW_UNIT, prepare)
+    assert str(launcher) in str(failed.value) and "hermes-gateway.service was NOT updated" in str(failed.value)
+    assert path.read_text(encoding="utf-8") == OLD_UNIT
+
+
+def _lock_folder(monkeypatch, folder, code=errno.EPERM):
+    """An immutable folder (or a full disk): its files open for writing, but none can be created."""
+    real_open = os.open
+
+    def refuse(target, flags, *args, **kw):
+        if flags & os.O_CREAT and Path(target).parent == folder:
+            raise OSError(code, os.strerror(code), str(target))
+        return real_open(target, flags, *args, **kw)
+    monkeypatch.setattr(os, "open", refuse)
+
+
+@posix
+@pytest.mark.parametrize("installed", [True, False])
+def test_a_locked_folder_is_named_as_the_thing_to_unlock(tmp_path, monkeypatch, installed):
+    path = tmp_path / "hermes-gateway.service"
+    if installed:
+        path.write_text(OLD_UNIT, encoding="utf-8")
+    _lock_folder(monkeypatch, tmp_path)
+    with pytest.raises(gateway_service_file.ServiceFileWriteError) as failed:
+        gateway_service_file.publish_service_definition(path, NEW_UNIT, lambda: None)
+    assert ADVICE_FOLDER in str(failed.value) and f" {tmp_path}`)" in str(failed.value)
+
+
+@posix
+def test_migrates_restore_of_a_legacy_unit_never_leaves_a_half_file(tmp_path, monkeypatch, break_writes):
+    from hermes_cli import gateway_migrate_backends_host as host
+    monkeypatch.setattr(host, "_systemctl", lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""))
+    backup, unit = tmp_path / "backup", tmp_path / "units" / "hermes.service"
+    backup.write_text(OLD_UNIT, encoding="utf-8")
+    unit.parent.mkdir()
+    rec = {"unit": unit.name, "path": str(unit), "backup": str(backup)}
+    with monkeypatch.context() as full:
+        def fsync(fd):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        full.setattr(os, "fsync", fsync)
+        with pytest.raises(OSError, match="No space left"):
+            host.SystemHost(tmp_path).restore_legacy_unit(rec)
+    assert list(unit.parent.iterdir()) == []
+
+    host.SystemHost(tmp_path).restore_legacy_unit(rec)
+    assert unit.read_text(encoding="utf-8") == OLD_UNIT
+    backup.write_text(NEW_UNIT, encoding="utf-8")
+    host.SystemHost(tmp_path).restore_legacy_unit(rec)
+    assert unit.read_text(encoding="utf-8") == OLD_UNIT, "a unit that is there is the user's: never replaced"
+
+
 # ---------------------------------------------------------------- launchd
 @pytest.fixture
 def launchd(tmp_path, monkeypatch):
@@ -250,7 +382,9 @@ def test_restart_and_start_go_on_with_the_old_plist(launchd, break_writes, capsy
     assert "kickstart" in launchd.calls
     if loaded:  # a bootstrap of a loaded job fails EIO, which used to read as "launchd is unsupported here"
         assert "bootstrap" not in launchd.calls and "bootout" not in launchd.calls
-    _assert_reported(capsys.readouterr().out, launchd.plist, reason)
+    out = capsys.readouterr().out
+    _assert_reported(out, launchd.plist, reason)
+    assert out.splitlines()[-1].startswith("✓ ") and "on the old service definition" in out.splitlines()[-1]
 
 
 @pytest.mark.parametrize("reason", REASONS)
@@ -276,6 +410,53 @@ def test_start_with_a_missing_plist_leaves_no_half_file(launchd, break_writes, c
     assert exc.value.code == 1 and list(launchd.plist.parent.iterdir()) == [] and launchd.calls == []
     out = capsys.readouterr().out
     assert "no service definition was written" in out and "Free disk space" in out
+
+
+def _refused_uninstall(uninstall, path, capsys):
+    before = path.read_bytes()
+    with pytest.raises(SystemExit) as exc:
+        uninstall()
+    assert exc.value.code == 1 and path.read_bytes() == before and _no_leftovers(path)
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1 and f"Could not remove {path} (" in lines[0] and "nothing was stopped" in lines[0]
+    return lines[0]
+
+
+@pytest.mark.parametrize("reason", [pytest.param("locked", marks=posix), pytest.param("read-only-mount", marks=posix),
+                                    pytest.param("folder", marks=posix),
+                                    pytest.param("uchg", marks=pytest.mark.platforms("macos"))])
+def test_a_launchd_uninstall_that_cannot_delete_the_plist_stops_nothing(launchd, break_writes, monkeypatch, capsys, reason):
+    if reason == "folder":
+        _lock_folder(monkeypatch, launchd.plist.parent)
+    else:
+        break_writes(launchd.plist, reason)
+    line = _refused_uninstall(gw.launchd_uninstall, launchd.plist, capsys)
+    assert launchd.calls == [] and launchd.loaded == OLD
+    assert (ADVICE_FOLDER if reason == "folder" else ADVICE.get(reason, "Unlock it (`")) in line
+
+
+@posix
+@pytest.mark.parametrize("reason", ["disk-full", "read-only", "link", None])
+def test_a_launchd_uninstall_still_removes_what_can_be_deleted(launchd, break_writes, monkeypatch, tmp_path, reason):
+    """A full disk and the file's own read-only bit do not stop a delete, nor does a link's target."""
+    target = tmp_path / "real.plist"
+    if reason == "link":
+        launchd.plist.rename(target)
+        launchd.plist.symlink_to(target)
+        real_open = os.open
+
+        def through_the_link(path, flags, *args, **kw):
+            if Path(path) == launchd.plist and flags & os.O_WRONLY and not flags & os.O_NOFOLLOW:
+                raise OSError(errno.EPERM, "Operation not permitted", str(path))
+            return real_open(path, flags, *args, **kw)
+        monkeypatch.setattr(os, "open", through_the_link)
+    elif reason == "disk-full":
+        _lock_folder(monkeypatch, launchd.plist.parent, errno.ENOSPC)
+    elif reason:
+        break_writes(launchd.plist, reason)
+    gw.launchd_uninstall()
+    assert launchd.loaded is None and list(launchd.plist.parent.iterdir()) == []
+    assert reason != "link" or target.exists()
 
 
 # ---------------------------------------------------------------- systemd
@@ -354,6 +535,17 @@ def test_a_systemd_install_that_cannot_write_exits_1(systemd, break_writes, caps
     assert "✓" not in out
 
 
+@pytest.mark.parametrize("reason", [pytest.param("locked", marks=posix), pytest.param("folder", marks=posix)])
+def test_a_systemd_uninstall_that_cannot_delete_the_unit_stops_nothing(systemd, break_writes, monkeypatch, capsys, reason):
+    monkeypatch.setattr(gw, "_assert_may_remove_systemd_unit", lambda system: None)
+    if reason == "folder":
+        _lock_folder(monkeypatch, systemd.unit.parent)
+    else:
+        break_writes(systemd.unit, reason)
+    _refused_uninstall(gw.systemd_uninstall, systemd.unit, capsys)
+    assert systemd.calls == []
+
+
 @pytest.fixture
 def dropin(systemd):
     """The ``--replace`` drop-in an older Hermes wrote beside the stale unit."""
@@ -409,9 +601,10 @@ def test_the_updates_launch_file_step_records_the_failure_as_owed(systemd, break
     monkeypatch.setattr(update_launch_files.os, "geteuid", lambda: 1000)
     break_writes(systemd.unit, "disk-full")
     update_launch_files.refresh_launch_files()
+    update_launch_files.settle_not_updated(_restart_phase(restarted=["hermes-gateway"]))
     _unit_untouched(systemd)
     out = capsys.readouterr().out
-    assert "Free disk space" in out and "follow-up 'launch_files' did not finish" in out
+    assert "Free disk space" in out and out.count("follow-up 'launch_files' did not finish") == 1
 
 
 @posix
@@ -436,3 +629,83 @@ def test_the_updates_unit_repair_does_not_stop_the_start_that_follows_it(systemd
     break_writes(systemd.unit, "disk-full")
     update_cmd_fleet._repair_unit_without_fatal_exit_park("hermes-gateway", "system")
     _unit_untouched(systemd)
+
+
+def _restart_phase(restarted=(), failed=(), errors=()):
+    return SimpleNamespace(restarted_services=list(restarted), failed_or_stale_units=list(failed), phase_errors=list(errors))
+
+
+@posix
+def test_an_update_over_a_loaded_job_ends_with_the_definition_it_did_not_update(launchd, break_writes, monkeypatch, capsys):
+    """The job is loaded, so the launch-file step leaves its plist to the restart; that write failed, the update printed
+    one warning, then "Service restarted", and nothing was recorded (seen on macOS 26.6 with a locked plist)."""
+    from hermes_cli import update_receipt
+    monkeypatch.setattr(gw, "_locate_launchd_gateway_service", lambda label: ("gui/501", None))
+    monkeypatch.setattr(gw, "wait_for_launchd_gateway_supervision", lambda **k: True)
+    monkeypatch.setattr("hermes_cli.update_fleet_scope.launchd_label_skip_notice", lambda label: None)
+    break_writes(launchd.plist, "locked")
+    update_receipt.begin_update_receipt()
+    assert gateway_launchd.refresh_unloaded_launchd_plist() is False, "premise: this step skips a loaded job"
+    restarted, failed = update_cmd_fleet._restart_launchd_gateway_after_update()
+
+    update_launch_files.settle_not_updated(_restart_phase(restarted, failed))
+    receipt = json.loads(update_receipt.finalize_update_receipt("success", fleet=[]).read_text(encoding="utf-8"))
+    assert update_launch_files.report_not_updated() is False
+
+    _launchd_untouched(launchd)
+    assert [f["step"] for f in receipt["followups"]] == ["launch_files"] and receipt["outcome"] == "success"
+    out = capsys.readouterr().out
+    assert "✓ Service restarted on the old service definition" in out
+    last = out.splitlines()[-1]
+    assert f"{launchd.plist} was NOT updated (Operation not permitted)" in last and "Unlock it (`" in last
+    assert "runs on the old definition, so this does not fail the update" in last
+
+
+@posix
+@pytest.mark.parametrize("phase, down", [
+    (_restart_phase(restarted=["hermes-gateway"]), False),
+    (_restart_phase(restarted=["hermes-gateway.service"], errors=["another gateway"]), False),
+    (_restart_phase(), False),  # it was not running, or its restart is pending: nothing went down
+    (_restart_phase(failed=["hermes-gateway"]), True),
+    (_restart_phase(errors=["hermes-gateway did not start"]), True),
+], ids=["restarted", "restarted-other-failed", "left-alone", "failed", "phase-error"])
+def test_the_update_exits_1_only_when_the_old_definition_may_be_down(systemd, break_writes, capsys, phase, down):
+    from hermes_cli import update_completion, update_receipt
+    break_writes(systemd.unit, "locked")
+    update_receipt.begin_update_receipt()
+    run = update_receipt._current.get()
+    update_receipt._current.reset(run.current_token)  # the parent's receipt; the completion process resumes its data
+    request = {"receipt": run.data, "windows_resume": None, "gateway_mode": False, "desktop": False}
+
+    def selected(_request):
+        gw.refresh_systemd_unit_if_needed()
+        update_launch_files.settle_not_updated(phase)
+        update_receipt.finalize_update_receipt("success", fleet=[])
+        return True
+    result = systemd.unit.parent.parent / "result.json"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(update_completion, "_complete_selected", selected)
+        assert update_completion._finish(request, result) == int(down)
+    response = json.loads(result.read_text(encoding="utf-8"))
+    assert response["exit_code"] == int(down)
+    assert response["receipt"]["outcome"] == ("partial" if down else "success")
+    assert bool(response["receipt"].get("user_action")) is down
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert "was NOT updated" in last and ("exits 1" if down else "does not fail the update") in last
+
+
+def test_an_update_that_wrote_every_definition_adds_no_line(capsys):
+    update_launch_files.settle_not_updated(_restart_phase(failed=["hermes-gateway"]))
+    assert update_launch_files.report_not_updated() is False and capsys.readouterr().out == ""
+
+
+@posix
+def test_a_definition_written_after_all_is_no_longer_reported(systemd, monkeypatch, break_writes, capsys):
+    with monkeypatch.context() as full:
+        def fsync(fd):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        full.setattr(os, "fsync", fsync)
+        assert gw.refresh_systemd_unit_if_needed() is None
+    assert gw.refresh_systemd_unit_if_needed() is True
+    capsys.readouterr()
+    assert update_launch_files.report_not_updated() is False and capsys.readouterr().out == ""
