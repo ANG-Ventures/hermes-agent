@@ -23,6 +23,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.fork_ext.relay_headers import fork_seat_lane, takes_fork_pin
+from agent.fork_ext.seat_hint import inherit_seat_binding
 from agent.lane_facts import pool_capabilities
 
 logger = logging.getLogger("tools.delegate_tool")
@@ -711,6 +712,7 @@ def install_fork(child: Any, parent: Any) -> None:
     """:func:`apply_fork_overlay`, then the caller's allow-list: every other name is denied like a leaf-denied one.
     The request bytes do not change (t_ca2719f5)."""
     apply_fork_overlay(child, parent)
+    inherit_seat_binding(child, parent)
     allowed = FORK_TOOL_ALLOWLIST.get()
     if allowed is None:
         return

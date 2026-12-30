@@ -67,6 +67,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
+
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows: the in-process cache is the only pending marker
@@ -1688,7 +1691,7 @@ def _newest_event(conn, task_id: str, kind: str):
     return row[0], doc if isinstance(doc, dict) else {}
 
 
-def hard_missing(row, caps, host: str) -> List[str]:
+def hard_missing(row, caps, host: str, *, conn=None) -> List[str]:
     """The card's HARD capability requirements that ``host`` cannot serve AND no pool host serves, i.e. only the
     Studio can ([] with no capability map: the bind stands). Operator ruling 11-12 13:36 (Prism d6cfdbb53981): the
     hand-over goes to the Studio only; a requirement some other pool host serves keeps the bind (no pool-to-pool
@@ -1698,7 +1701,11 @@ def hard_missing(row, caps, host: str) -> List[str]:
     from hermes_cli import kanban_db as _kb
     from hermes_cli import kanban_host_capabilities as _khc
     skills = [s for s in (_kb._json_or(row["skills"]) or []) if isinstance(s, str)]
-    reqs, _none = _khc.derive(row["body"], skills, caps.cmap)
+    try:
+        req = placement_requirements(conn, row=row)
+    except RecordsUnreadable:
+        return []  # keep the bind; never hand over on an unknown requirement
+    reqs, _none = _khc.derive(row["body"], skills, caps.cmap, requirements=req)
     pool = tuple(getattr(caps, "pool_hosts", ()) or ()) + (host,)
     return sorted({r.cap for r in reqs if r.strength == "hard" and not _khc._satisfied(r.cap, caps, host)
                    and not any(r.cap in _khc._host_caps(caps, h.lower()) for h in pool)})

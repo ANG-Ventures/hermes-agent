@@ -1228,8 +1228,6 @@ platform:
       resolved_cancel: "أُلغي"
     prompt:
       truncated_marker: "... [مقتطع]"
-      clarify_title: "Hermes يحتاج إلى ردّك"
-      clarify_hint_buttons: "اختر أحد الخيارات أدناه، أو اضغط ✏️ أخرى لكتابة إجابة مخصصة."
       clarify_hint_text: "أجب في هذه القناة بردّك."
       default_hint: " (افتراضي: {default})"
       update_title: "التحديث يحتاج إلى ردّك"
@@ -1238,6 +1236,8 @@ platform:
       affirm: "نعم"
       negate: "لا"
       other: "✏️ أخرى (اكتب الإجابة)"
+      clarify_skip: "تخطٍّ"
+      clarify_skipped: "تخطّى {user} السؤال"
       clarify_already_answered: "تمت الإجابة على هذه المطالبة مسبقًا~"
       clarify_not_delivered: "لم يتم تسليم إجابتك. اضغط مرة أخرى بعد لحظات."
       answered_by: "أجاب {user}: {choice}"

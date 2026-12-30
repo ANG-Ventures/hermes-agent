@@ -123,7 +123,9 @@ def test_failfast(board, monkeypatch):
     monkeypatch.setattr(hosts, "is_pool_host", lambda host: True)
     assert ff.reroute_or_park(conn, tid, kb.latest_run(conn, tid).id,
                               "BROWSER_RAIL_ABSENT cap=browser-session host=ace-ai", placed_host="ace-ai") == "rerouted"
-    assert pairs(conn, tid) == [("requires", "browser-session")]
+    assert [(r.value, r.source) for r in attrs.read_attrs(conn, tid, "requires")] == [
+        ("browser-session", "reroute")]
+    assert any(line.startswith("requires: browser-session ") for line in kb.get_task(conn, tid).body.splitlines())
 
 
 def test_failure_modes(board, monkeypatch, caplog):

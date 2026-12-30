@@ -148,6 +148,7 @@ class SessionDeleteMixin:
         # The chat's provider-outage records (one per route) leave with it, as SQLite's ``retire_routes`` drops them.
         state_meta = staged_scope.get("state_meta", {})
         for sid in doomed:
+            staged_scope.get("after_turn_rows", {}).pop(sid, None)
             for text_prefix in SESSION_TEXT_PREFIXES:
                 state_meta.pop(text_prefix + sid, None)
             prefix = f"{PROVIDER_OUTAGE_PREFIX}{sid}:"

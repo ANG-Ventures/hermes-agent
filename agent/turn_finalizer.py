@@ -79,7 +79,7 @@ def turn_reasoning_effort(agent, turn_calls=None, route=None) -> str | None:
     (a turn that failed before its first request must not show ``xhigh``).
 
     Otherwise the effort in ``route``, the dispatch snapshot the turn is
-    recorded under (``turn_route``); the live one when no call was accepted.
+    recorded under (``turn_route``); the live one when that names none.
     """
     if not turn_calls:
         return None
