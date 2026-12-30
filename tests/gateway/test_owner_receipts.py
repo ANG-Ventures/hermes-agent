@@ -1,6 +1,8 @@
 """Signed receipts of the owner's messages: written only from a platform's own raw event, checkable with ssh-keygen."""
 
+import asyncio
 import base64
+import gc
 import hashlib
 import json
 import shutil
@@ -17,7 +19,7 @@ from gateway import owner_receipts
 from gateway.config import Platform
 from gateway.owner_receipts import OwnerReceipts, Signer
 from gateway.platforms.base_owner_intake import OwnerIntakeMixin
-from plugins.platforms.discord.adapter_owner_intake import discord_receipts
+from plugins.platforms.discord.adapter_owner_intake import DiscordOwnerIntakeMixin, discord_receipts
 from plugins.platforms.matrix.adapter_sync import matrix_receipts
 from plugins.platforms.telegram.telegram_intake import telegram_receipts
 
@@ -361,16 +363,10 @@ async def test_listen_is_off_without_a_key_and_on_with_one(tmp_path, monkeypatch
 
 @pytest.mark.asyncio
 async def test_the_discord_socket_and_the_matrix_sync_hand_their_raw_events_over(book, monkeypatch):
-    from plugins.platforms.discord.adapter_owner_intake import DiscordOwnerIntakeMixin
     from tests.gateway.test_owner_reach import Clock
     from tests.gateway.test_owner_reach_faults import MatrixWire
 
-    class Discord(DiscordOwnerIntakeMixin, OwnerIntakeMixin):
-        platform = Platform.DISCORD
-
-    handlers = {}
-    Discord()._register_owner_intake(SimpleNamespace(event=lambda fn: handlers.setdefault(fn.__name__, fn)))
-    await handlers["on_socket_raw_receive"](_discord())
+    await _discord_socket(book, _live())(_discord())
     clock = Clock()
     wire = MatrixWire(monkeypatch, clock, "")
     try:
@@ -383,3 +379,149 @@ async def test_the_discord_socket_and_the_matrix_sync_hand_their_raw_events_over
 
 def test_the_signature_blob_names_the_key_it_was_made_with(book):
     assert book.signer._public in base64.b64decode(book.signer.sign(b"x"))
+
+
+def _live(**over):
+    """The message as Discord's API answers for it."""
+    return {k: v for k, v in {**json.loads(_discord())["d"], **over}.items() if v is not None}
+
+
+class _Refused(Exception):
+    status = 503
+
+
+def _discord_socket(book, *answers):
+    """The adapter's own socket handler, with an API that gives *answers* in turn: a message, an error, or a function."""
+    class Discord(DiscordOwnerIntakeMixin, OwnerIntakeMixin):
+        platform = Platform.DISCORD
+
+    handlers, asked, left = {}, [], list(answers)
+
+    async def get_message(channel_id, message_id):
+        asked.append((str(channel_id), str(message_id)))
+        answer = left.pop(0)
+        if callable(answer):
+            answer = await answer()
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    adapter = Discord()
+    adapter._client = SimpleNamespace(event=lambda fn: handlers.setdefault(fn.__name__, fn),
+                                      http=SimpleNamespace(get_message=get_message))
+    adapter._register_owner_intake(adapter._client)
+
+    async def receive(*frames):
+        for frame in frames:
+            await handlers["on_socket_raw_receive"](frame)
+        await asyncio.gather(*book._reading)
+
+    receive.asked = asked
+    return receive
+
+
+@pytest.mark.asyncio
+async def test_a_discord_receipt_holds_what_the_api_showed(book):
+    receive = _discord_socket(book, _live())
+    await receive(_discord(), _discord())  # the same frame twice: one question, one receipt
+    await receive(_discord())
+    row, = _rows(book)
+    back = row["read_back"]
+    assert abs(back.pop("at") - time.time()) < 60
+    assert back == {"author_id": HIM["discord"], "automated": False, "text_sha256": row["text_sha256"]}
+    assert row["text_sha256"] == hashlib.sha256(b"restart it").hexdigest()
+    assert receive.asked == [("1480524732964270000", "1587494507790729327")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("answer", "why"), [
+    (_live(author={"id": "999999999999999999", "username": "ace"}), "another author"),
+    (_live(webhook_id="1", author={"id": HIM["discord"], "username": "ace"}), "bot or a webhook"),
+    (_live(author={"id": HIM["discord"], "bot": True}), "bot or a webhook"),
+    (_live(content="do not restart it"), "other words"),
+    (_Refused("restart it"), "_Refused 503"),
+    (TimeoutError(), "TimeoutError"),
+    ({}, "KeyError"),
+])
+async def test_an_event_the_api_does_not_confirm_gets_no_receipt(book, caplog, answer, why):
+    receive = _discord_socket(book, answer, _live())
+    await receive(_discord())
+    assert _rows(book) == []
+    assert why in caplog.text and "1587494507790729327" in caplog.text
+    assert "restart it" not in caplog.text
+    await receive(_discord())  # Discord repeats the event and its API answers now
+    assert _events(book) == [("message", "1587494507790729327")]
+
+
+@pytest.mark.asyncio
+async def test_a_confirmed_receipt_the_disk_refused_is_written_when_the_event_comes_again(book, monkeypatch):
+    receive = _discord_socket(book, _live())
+
+    def full(fd, data):
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as m:
+        m.setattr(owner_receipts.os, "write", full)
+        await receive(_discord())
+        assert _rows(book) == []
+    await receive(_discord())
+    assert _events(book) == [("message", "1587494507790729327")]
+    assert len(receive.asked) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_api_that_never_answers_gives_no_receipt(book, caplog, monkeypatch):
+    monkeypatch.setattr(owner_receipts, "READ_BACK_S", 0.01)
+    await _discord_socket(book, asyncio.Event().wait)(_discord())
+    assert _rows(book) == []
+    assert "TimeoutError" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [_live(), _Refused("restart it")])
+async def test_a_read_back_that_is_given_up_on_is_never_cancelled(book, caplog, monkeypatch, late):
+    """discord.py blocks every later request of the client when a request that waits out a global rate limit is cancelled."""
+    monkeypatch.setattr(owner_receipts, "READ_BACK_S", 0.01)
+    api, ended = asyncio.Event(), []
+
+    async def slow():
+        try:
+            await api.wait()
+        except asyncio.CancelledError:
+            ended.append("cancelled")
+            raise
+        ended.append("answered")
+        return late
+
+    await _discord_socket(book, slow)(_discord())
+    assert ended == [] and len(book._reading) == 1  # given up on, still running, and held so that it is not collected
+    api.set()
+    await asyncio.wait(book._reading)
+    await asyncio.sleep(0)
+    gc.collect()  # an error nobody took would be logged here
+    assert ended == ["answered"] and not book._reading
+    assert _rows(book) == []
+    assert ["TimeoutError" in r.getMessage() for r in caplog.records] == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("frame", "event"), [
+    (_discord("MESSAGE_UPDATE", author=None, content="no", edited_timestamp="2026-12-29T00:00:00"), "edited"),
+    (_discord("MESSAGE_DELETE", author=None, content=None, type=None), "retracted"),
+])
+async def test_a_message_changed_during_the_read_back_gets_no_receipt(book, frame, event):
+    asked, answer = asyncio.Event(), asyncio.Event()
+
+    async def slow():
+        asked.set()
+        await answer.wait()
+        return _live()  # read just before the change
+
+    receive = _discord_socket(book, slow)
+    first = asyncio.create_task(receive(_discord()))
+    await asked.wait()
+    second = asyncio.create_task(receive(frame))
+    answer.set()
+    await asyncio.gather(first, second)
+    assert "message" not in [e for e, _ in _events(book)]
+    assert [e for e, _ in _events(book)] == [event]
