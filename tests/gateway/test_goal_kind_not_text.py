@@ -176,12 +176,18 @@ async def test_local_resume_is_the_goal_loops_turn(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('how', ['edited', 'file reference', 'pasted', 'batched with a message'])
+@pytest.mark.parametrize('how', ['edited', 'file reference', 'image', 'pasted', 'batched with a message'])
 async def test_local_resume_a_person_changed_is_theirs(tmp_path, monkeypatch, how):
     async with _local_goal(tmp_path, monkeypatch) as rig:
         text, token = rig.resume['message'], {'goal_resume': rig.resume['goal_resume']}
         text = {'edited': text + ' and be brief', 'file reference': '@file:notes\n\n' + text}.get(how, text)
-        await rig.call('prompt.submit', submission_id='resume', text=text, **({} if how == 'pasted' else token))
+        extra = {} if how == 'pasted' else token
+        if how == 'image':
+            from gateway.platforms.base import get_image_cache_dir
+            image = get_image_cache_dir().resolve() / 'shot.png'
+            image.write_bytes(b'\x89PNG\r\n\x1a\nadded')
+            extra = {**token, 'attachments': [{'path': str(image), 'mime': 'image/png'}]}
+        await rig.call('prompt.submit', submission_id='resume', text=text, **extra)
         if how == 'batched with a message':
             await rig.call('prompt.submit', submission_id='person', text='what is left?')
         event = await _claimed_event(rig, monkeypatch)

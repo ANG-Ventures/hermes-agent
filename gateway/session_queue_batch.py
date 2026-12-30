@@ -204,8 +204,8 @@ def _refresh_resumes(authority, store, ref, rows):
             resolved, writer = refresh_resume(mgr, original, token, media=bool(payload.get('attachments_v1')))
             if resolved is None:
                 return row['admission_id']
-            # The prompt exactly as handed out: an edit or a file reference the person added is their message.
-            generated = (generated and resolved == mgr.next_continuation_prompt()
+            # The prompt exactly as handed out: an edit, file or image the person added makes it their message.
+            generated = (generated and not payload.get('attachments_v1') and resolved == mgr.next_continuation_prompt()
                          and resume_token(mgr.state, original) == token)
             payload['text'] = resolved
             if writer:
