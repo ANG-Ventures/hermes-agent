@@ -24,7 +24,7 @@ def board(tmp_path, monkeypatch):
     boards.switch(home, prs="on")
     kb.init_db()
     monkeypatch.setattr(hh, "_default_reader", lambda: lambda repo, n: {"head": str(n)})
-    op._UNREAD.clear()
+    monkeypatch.setattr(op, "_UNREAD", set(), raising=False)
     with kb.connect_closing() as c:
         yield c, home
 
@@ -172,7 +172,7 @@ def test_the_closeout_lists_a_board_whose_rows_cannot_be_read(board, mode):
 # --- the respawn guard, the survivor gate, the timeout walk ---------------------------------------------
 
 def _sent_back(c, tid, now):
-    kb.add_comment(c, tid, "worker", f"https://github.com/ANG-Ventures/hermes-agent/pull/22")
+    kb.add_comment(c, tid, "worker", "https://github.com/ANG-Ventures/hermes-agent/pull/22")
     c.execute("UPDATE task_comments SET created_at=? WHERE task_id=?", (now - 300, tid))
     c.execute("UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, current_run_id=NULL WHERE id=?", (tid,))
 

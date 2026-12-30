@@ -613,10 +613,10 @@ def test_other_writers_get_the_lock_between_batches_and_a_cut_run_goes_on(board,
         assert 'part of the records written' in capsys.readouterr().err
         assert 0 < len(recorded(c)) < 10
         assert rebuild('--apply', '--rate', '1e9') == 0
-    assert recorded(c) == list(range(20, 30)) and len(got) > 20
-    assert c.execute('SELECT count(*) FROM pr_verdicts').fetchone()[0] == 3
-    capsys.readouterr()
-    assert rebuild('--apply') == 0
+        assert recorded(c) == list(range(20, 30)) and len(got) > 20
+        assert c.execute('SELECT count(*) FROM pr_verdicts').fetchone()[0] == 3
+        capsys.readouterr()
+        assert rebuild('--apply') == 0
     assert capsys.readouterr().out.count('(+0)') == 7
 
 
