@@ -918,18 +918,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # (auto = 1h for human-paced sessions — cli/tui/desktop/messaging — and 5m for subagent, cron,
     # oneshot, webhook, kanban, api_server, tool, batch, curator); falsy ("off", null, ...) disables caching.
     # route_ttl_ceilings {<provider>: "5m"|"1h"} overrides a profile's prompt_cache_max_ttl.
-    # preserve_thinking_window: the thinking replay window
-    # of every preserve_thinking lane (a-family Claude): "contiguous" sends every turn's thinking back
-    # until compaction (each request reads the last one from cache); "latest" is the kill switch back
-    # to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
+    # preserve_thinking_window: the thinking replay window of every preserve_thinking lane (a-family Claude):
+    # "contiguous" sends every turn's thinking back until compaction (each request reads the last one from cache);
+    # "latest" is the kill switch back to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
     # keep_tool_arg_order: Claude relay lanes replay tool-call arguments in the generated key order;
     # false (or "false"/"no"/"off"/"0") sorts them on every lane again (read at agent init).
     # session_tail_split: OpenAI-wire routes send the API-time tail (personality, task brief) as its own
     # system part; false sends two parts everywhere (read per send). Anthropic-wire routes and Claude
     # relay lanes always send two (agent.prompt_caching.session_tail_split_prompt).
+    # relay_seat_hint: name the conversation's last seat to our pool relay, so another relay host keeps it (per send).
     "prompt_caching": {"cache_ttl": "auto", "route_ttl_ceilings": {},
                        "preserve_thinking_window": "contiguous", "keep_tool_arg_order": True,
-                       "session_tail_split": True},
+                       "session_tail_split": True, "relay_seat_hint": True},
     # OpenRouter settings. response_cache: X-OpenRouter-Cache header — identical requests return
     # cached responses at zero billing; independent of Anthropic prompt caching. response_cache_ttl:
     # seconds (1-86400), only used when response_cache is on. min_coding_score (0.0-1.0):

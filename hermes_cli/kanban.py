@@ -4106,7 +4106,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
     if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as on create
         return _err("kanban edit: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
-    studio_pin = _ksbp.refusal(body) if body is not None else None
+    from hermes_cli.kanban_records import placement_attrs_for_edit
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
     if retired_ok and (kb.asked_from_gateway() or WEB_CHAT_SURFACE.get()
@@ -4123,13 +4123,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
     rc = 0
     with kbc.connect_closing() as conn:
-        if studio_pin:
-            # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).
-            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
-            if old is None or _ksbp.verdict(old.body) is not None:
-                studio_pin = None
-            elif not studio_pin_ok:
-                return _err(f"kanban edit: {studio_pin}", 2)
+        refusal, studio_pin = _ksbp.edit_preflight(
+            body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
+            lambda: placement_attrs_for_edit(conn, args.task_id),
+        )
+        if refusal:
+            return _err(f"kanban edit: {refusal}", 2)
         if retired:
             # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
             old = kb.SqliteRecordStore(conn).get_task(args.task_id)
