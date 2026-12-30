@@ -15,6 +15,7 @@ from hermes_cli import kanban_carry_background as kcb
 from hermes_cli import kanban_continuation as kcont
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_capture as cap
+from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_linear_in as lin
 from hermes_cli import kanban_linear_intake as intake
@@ -510,9 +511,103 @@ def test_a_reader_of_a_dropped_card_stays_where_the_files_are(home, conn, tmp_pa
     for mode in ("off", "shadow", "on"):
         rec.switch(home, workspaces=mode)
         assert kbw.resolve_bind(conn, reader) == (tid, POOL), mode
+    _run(conn, tid, OTHER)   # in its fresh directory
+    fresh = kb.get_task(conn, tid).workspace_path
+    ready = [r for r in conn.execute("SELECT * FROM tasks") if r["id"] == reader]
+    for mode in ("off", "shadow", "on"):
+        rec.switch(home, workspaces=mode)
+        assert kbw.resolve_bind(conn, reader) == (tid, POOL), mode
+        assert kbd._workspace_binds(conn, ready)[reader][2] == POOL, mode
+        assert kbw.resolve_bind(conn, tid) == (tid, OTHER), mode
     assert not _mismatches(caplog)
-    _run(conn, tid, OTHER)
+    with kb.write_txn(conn):   # the reader's own path changed: it follows its owner again
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (fresh, reader))
     assert kbw.resolve_bind(conn, reader) == (tid, OTHER)
+
+
+@pytest.mark.parametrize("child_runs", [False, True])
+def test_a_reader_of_a_directory_given_away_stays_with_it(home, conn, tmp_path, caplog, child_runs):
+    rec.switch(home, workspaces="shadow")
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, POOL)
+    reader = kb.create_task(conn, title="reader", assignee="worker", workspace_of=tid)
+    child = kb.create_task(conn, title="child", assignee="worker", continues=tid)
+    if child_runs:
+        _run(conn, child, POOL)
+    _run(conn, tid, OTHER)
+    for mode in ("off", "shadow", "on"):
+        rec.switch(home, workspaces=mode)
+        assert kbw.resolve_bind(conn, reader) == (tid, POOL), mode
+        assert kws.differences(conn, reader) == []
+    assert not _mismatches(caplog)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_a_reader_made_after_the_drop_is_bound_to_the_fresh_directory(home, conn, tmp_path, caplog, mode):
+    rec.switch(home, workspaces=mode)
+    tid, _ = _card(conn, tmp_path)
+    _run(conn, tid, POOL)
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    reader = kb.create_task(conn, title="reader", assignee="worker", workspace_of=tid)
+    assert kbw.resolve_bind(conn, reader) == (tid, None)   # the dropped host never had this path
+    _run(conn, reader, None)   # a reader's run there says nothing about the owner's
+    assert kbw.resolve_bind(conn, reader) == (tid, None)
+    assert not _mismatches(caplog)
+
+
+@pytest.mark.parametrize("recorded", [True, False])
+@pytest.mark.parametrize("last_run_in", ["shadow", "off"])
+def test_backfill_replays_a_drop_that_was_made_in_off(home, conn, tmp_path, recorded, last_run_in):
+    rec.switch(home, workspaces="shadow" if recorded else "off")
+    tid, path = _card(conn, tmp_path)
+    run_id = _run(conn, tid, POOL)
+    if last_run_in == "off":
+        rec.switch(home, workspaces="off")
+        run_id = _run(conn, tid, POOL)
+    rec.switch(home, workspaces="off")
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    fresh = kb.get_task(conn, tid).workspace_path
+    rec.switch(home, workspaces="shadow")
+    dry = kws.backfill(conn, apply=False)
+    assert kws.backfill(conn, apply=True) == dry and len(dry["repaired" if recorded else "written"]) == 1
+    assert _rows(conn, tid) == [(POOL, path, "held"), ("studio", fresh, "placeholder")]
+    assert kws._own(conn, tid)[0].holder_run_id == run_id
+    assert kws.backfill(conn, apply=True)["kept"] == [tid] and kws.differences(conn, tid) == []
+    rec.switch(home, workspaces="on")
+    _forget(conn, "origin_dropped", "worker_allocated")
+    assert kbw.bind_host(conn, tid) is None and kws.current(conn, tid).path == fresh
+    assert kbw.bind_host(conn, tid, path) == POOL
+    _run(conn, tid, OTHER)
+    assert kbw.bind_host(conn, tid) == OTHER
+
+
+def test_backfill_leaves_a_dropped_directory_live_that_a_reader_works_in(home, conn, tmp_path):
+    rec.switch(home, workspaces="shadow")
+    tid, path = _card(conn, tmp_path)
+    _run(conn, tid, POOL)
+    reader = kb.create_task(conn, title="reader", assignee="worker", workspace_of=tid)
+    rec.switch(home, workspaces="off")
+    assert kcont.drop_origin(conn, tid, actor="op", files=[])
+    rec.switch(home, workspaces="on")
+    kws.backfill(conn, apply=True)
+    _run(conn, reader, POOL)
+    before = _rows(conn, tid)
+    assert (POOL, path, "live") in before
+    assert not kws.backfill(conn, apply=True)["repaired"] and _rows(conn, tid) == before
+
+
+def test_a_card_whose_path_changed_after_a_studio_run_logs_no_mismatch(home, conn, tmp_path, caplog):
+    """A worktree card ported to a pool host."""
+    rec.switch(home, workspaces="shadow")
+    tid, _ = _card(conn, tmp_path)
+    _run(conn, tid, None)
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(tmp_path / "ported"), tid))
+    _run(conn, tid, POOL)
+    for mode in ("off", "shadow", "on"):
+        rec.switch(home, workspaces=mode)
+        assert kcont._ran_on_studio_at_current_path(conn, tid), mode
+    assert not _mismatches(caplog)
 
 
 def test_the_command_refuses_to_backfill_in_off(home, conn, capsys):

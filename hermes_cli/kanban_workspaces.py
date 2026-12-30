@@ -22,6 +22,7 @@ import argparse
 import contextlib
 import json
 import logging
+import os
 import secrets
 import sqlite3
 import sys
@@ -171,6 +172,59 @@ def _own(conn: sqlite3.Connection, task_id: str) -> list[Workspace]:
 # --- what the events say --------------------------------------------------------------------------
 
 @dataclass(frozen=True)
+class Leave:
+    """The moment a card gave up ``path`` and started again in a fresh one."""
+    event_id: int
+    path: str
+    host: str                    # a drop: the host the files stay on; "" for a transfer
+    taker: Optional[str]         # a transfer: the card that has the directory now
+
+
+def _leaves(conn: sqlite3.Connection, task_id: str) -> Iterator[Leave]:
+    """Newest first, for as long as they explain the card's path: ``_fresh_path`` names the new directory after the
+    old one. A card that an operator re-pointed since has none."""
+    path = _where(conn, task_id)[0]
+    for event_id, kind, payload in conn.execute(
+            "SELECT id, kind, payload FROM task_events WHERE task_id = ? AND kind IN "
+            "('origin_dropped','workspace_transferred') ORDER BY id DESC", (task_id,)).fetchall():
+        try:
+            doc = json.loads(payload or "{}")
+            taker = str(doc["to"]) if kind == "workspace_transferred" else None
+            host = "" if taker else str(doc["host"]).lower()
+        except (TypeError, ValueError, KeyError):
+            return
+        old, mark, tag = (path or "").rpartition(f".after-{taker}" if taker else ".fresh-")
+        if not mark or not (tag == "" if taker else tag.isdigit()):
+            return
+        yield Leave(event_id, old, host, taker)
+        path = old
+
+
+def same_path(a: Optional[str], b: Optional[str]) -> bool:
+    return bool(a and b) and os.path.normpath(_key(a or "")) == os.path.normpath(_key(b or ""))
+
+
+def last_run_at(conn: sqlite3.Connection, task_id: str, path: str) -> tuple[bool, Optional[int]]:
+    """``(known, run)``: the last run of the card while it held ``path``, or of the card it gave ``path`` to. Not
+    known: the events do not say that it ever held it. A run is placed by its first event."""
+    until, taker, held = 2**62, None, _where(conn, task_id)[0]
+    leaves = list(_leaves(conn, task_id))
+    if not leaves and same_path(held, path):
+        return True, conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ?", (task_id,)).fetchone()[0]
+    for leave in (*leaves, None):
+        if same_path(held, path):
+            later = last_run_at(conn, taker, path)[1] if taker else None
+            row = conn.execute(
+                "SELECT run_id FROM task_events WHERE task_id = ? AND run_id IS NOT NULL GROUP BY run_id "
+                "HAVING MIN(id) > ? AND MIN(id) < ? ORDER BY run_id DESC LIMIT 1",
+                (task_id, leave.event_id if leave else 0, until)).fetchone()
+            return True, later or (row[0] if row else None)
+        if leave:
+            until, taker, held = leave.event_id, leave.taker, leave.path
+    return False, None
+
+
+@dataclass(frozen=True)
 class Replay:
     """Where a card's files are, from the board as it is without this table."""
     task_id: str
@@ -181,6 +235,8 @@ class Replay:
     pool_run: Optional[int]
     carried: Optional[str]
     unplaced: str                # why no row can be written; "" = one can
+    left: Optional[Leave] = None      # the drop or transfer that ``path`` began with
+    left_run: Optional[int] = None    # a drop: the last run on the host the files stay on
 
 
 def carried_host_by_event(conn: sqlite3.Connection, task_id: str, workspace_path: Optional[str]) -> Optional[str]:
@@ -283,14 +339,19 @@ def replay(conn: sqlite3.Connection, task_id: str) -> Replay:
     carried = carried_host_by_event(conn, task_id, path)
     pool_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND host = ?",   # one spelling: a run
                             (task_id, row[2])).fetchone()[0] if pool else None                # sets both columns
+    left = next(_leaves(conn, task_id), None)
+    left_run = None
+    if left and left.host:
+        left_run = conn.execute("SELECT MAX(id) FROM task_runs WHERE task_id = ? AND LOWER(host) = ? AND id <= ?",
+                                (task_id, left.host, last_run_at(conn, task_id, left.path)[1] or 0)).fetchone()[0]
     why = ""
     if not path:
         why = "no workspace path"
     elif studio_run == UNPLACED_CHAIN:
         why = _BROKEN_CHAIN
-    elif not (studio_run or pool or carried):
+    elif not (studio_run or pool or carried or left):
         why = "no run and no origin host at this path"
-    return Replay(task_id, path, kind, studio_run or None, pool, pool_run, carried, why)
+    return Replay(task_id, path, kind, studio_run or None, pool, pool_run, carried, why, left, left_run)
 
 
 def _givers(conn: sqlite3.Connection, task_id: str, path: str) -> list[str]:
@@ -316,6 +377,21 @@ def _left_behind(conn: sqlite3.Connection, task_id: str, path: str) -> list[Work
             for w in _own(conn, giver) if w.path == _key(path) and w.state not in ("moved", "gone")]
 
 
+def _not_held(conn: sqlite3.Connection, seen: Replay) -> list[Workspace]:
+    """The card's rows of the directory it dropped that do not say so. A later run there is another card's."""
+    if not (seen.left and seen.left.host):
+        return []
+    return [w for w in _own(conn, seen.task_id) if w.path == _key(seen.left.path)
+            and w.state not in ("held", "moved", "gone") and (w.holder_run_id or 0) <= (seen.left_run or 0)]
+
+
+def _drop_unknown(conn: sqlite3.Connection, seen: Replay) -> bool:
+    """No row says that the files of a dropped directory are on the host they stayed on."""
+    return bool(seen.left and seen.left.host) and not any(
+        (w.holder_run_id or 0) >= (seen.left_run or 0)
+        for w in _select(conn, "WHERE host = ? AND path = ?", (seen.left.host, _key(seen.left.path))))
+
+
 def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
     """What the events say about the card's directory and the rows do not. Rows that say more are right: an event can
     be gone. A run counts as known when its host has a row there with that holder or a later one."""
@@ -329,7 +405,9 @@ def _lacks(conn: sqlite3.Connection, seen: Replay) -> list[str]:
         ("owner", bool(_left_behind(conn, seen.task_id, seen.path))),
         ("studio", bool(seen.studio_run) and not known(STUDIO, seen.studio_run)),
         ("carried", bool(seen.carried) and _carried_to(conn, seen.task_id, seen.path) != seen.carried),
-        ("pool", bool(seen.pool) and not known(seen.pool or "", seen.pool_run))) if lacking]
+        ("pool", bool(seen.pool) and not known(seen.pool or "", seen.pool_run)),
+        ("dropped", _drop_unknown(conn, seen) or bool(_not_held(conn, seen))),
+        ("fresh", bool(seen.left) and not (rows or seen.studio_run or seen.carried or seen.pool))) if lacking]
 
 
 def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
@@ -347,6 +425,14 @@ def _seed(conn: sqlite3.Connection, seen: Replay) -> bool:
         _carry(conn, seen.task_id, seen.carried, seen.path, seen.kind, None)
     if seen.pool and "pool" in lacks:
         place(conn, host=seen.pool, run_id=seen.pool_run, **at)
+    if seen.left and "dropped" in lacks:
+        if _drop_unknown(conn, seen):
+            place(conn, task_id=seen.task_id, host=seen.left.host, path=seen.left.path, kind=seen.kind,
+                  run_id=seen.left_run)
+        for w in _not_held(conn, seen):
+            set_state(conn, w.id, "held")
+    if "fresh" in lacks:
+        place(conn, host=STUDIO, **at)
     return True
 
 
@@ -491,9 +577,38 @@ def ran_on_studio(conn: sqlite3.Connection, task_id: str) -> Any:
                      "JOIN line ON w.id = line.id WHERE w.source_id IS NOT NULL) SELECT id FROM line) LIMIT 1",
                (STUDIO, path, task_id, path)):
         return True
-    if not _own(conn, task_id) or _select(conn, f"WHERE {there} LIMIT 1", (STUDIO, path)):
+    own = _own(conn, task_id)
+    if not own or _select(conn, f"WHERE {there} LIMIT 1", (STUDIO, path)):
+        return NOT_RECORDED
+    # A path that changed without a drop or a transfer (a worktree card ported to a pool host): the Studio's row is
+    # neither held nor moved, and the card's work there still counts.
+    if any(w.host == STUDIO and w.holder_run_id and w.path != path and w.state in ("live", "carrying") for w in own):
         return NOT_RECORDED
     return False
+
+
+def bound_to(conn: sqlite3.Connection, task_id: str, path: str) -> Any:
+    """The host of the directory at ``path`` that the card held before and has left: of its own row there, or of the
+    card it gave the directory to."""
+    found = _select(conn, "WHERE path = ? AND " + _HERE + " AND owner_task_id IN (WITH RECURSIVE who(t) AS ("
+                    "SELECT ? UNION SELECT n.owner_task_id FROM who JOIN workspaces o ON o.owner_task_id = who.t "
+                    "AND o.path = ? JOIN workspaces n ON n.source_id = o.id AND n.path = o.path) SELECT t FROM who) "
+                    "ORDER BY COALESCE(holder_run_id, 0) DESC, rowid DESC LIMIT 1", (_key(path), task_id, _key(path)))
+    return found[0].host if found else NOT_RECORDED
+
+
+def worked_here(conn: sqlite3.Connection, task_id: str, path: str, host: str, run_id: int) -> Any:
+    """Whether the card's last run, on ``host``, worked in its current directory at ``path``. False: that was in a
+    directory the card has dropped or given away."""
+    ran = "host = ? AND holder_run_id >= ?"
+    if _select(conn, f"WHERE path = ? AND {ran} LIMIT 1", (_key(path), host, run_id)):
+        return True
+    own = _own(conn, task_id)
+    if any(w.path == _key(path) for w in own) and any(
+            w.path != _key(path) and w.host == host and (w.holder_run_id or 0) >= run_id
+            and w.state in ("held", "moved") for w in own):
+        return False
+    return NOT_RECORDED if next(_leaves(conn, task_id), None) else True
 
 
 def _say(conn: sqlite3.Connection, key: str, field: str, text: str) -> None:
@@ -543,8 +658,9 @@ def differences(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, Any, 
     from hermes_cli import kanban_db_workspace as kbw
 
     path = _where(conn, task_id)[0]
-    pairs: list[tuple[str, Any, Any]] = [
-        ("bind_host", kbw.bind_host_by_event(conn, task_id), kbw.bind_host_by_run(conn, task_id))]
+    pairs: list[tuple[str, Any, Any]] = [   # of the card, and of the cards whose directory it reads
+        ("bind_host" if t == task_id else f"bind_host:{t}", kbw.bind_host_by_event(conn, t, path),
+         kbw.bind_host_by_run(conn, t, path)) for t, _ in _chain(conn, task_id)]
     if path:
         pairs += [("carried_host", carried_host_by_event(conn, task_id, path), carried_to(conn, task_id, path)),
                   ("carry_path_shared", carried_by_another_event(conn, task_id, path),
