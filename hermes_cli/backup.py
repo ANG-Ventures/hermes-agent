@@ -55,8 +55,7 @@ from hermes_cli.backup_restore import (
     _get_config_path_value,
     _import_db_member,
     _is_store_file, _snapshot_epochs_restorable, copy_out_run, folded_into_copy, is_session_file, quick_snapshot_entries, restorable_store_copy, whole_store_copy,
-    restore_session_files, session_files_restorable, snapshot_failure_level,
-    _print_replaced_data_warnings,
+    SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
@@ -423,6 +422,7 @@ _EXCLUDED_DIR_PREFIXES = (
     "chrome_",          #   (chrome-debug-*, chrome-amazon-*, browser-access personas…)
     "chrome-profile",
     "playwright-",      # playwright browser user-data dirs
+    ".state-whole-", ".import-session-",  # where an import or a restore stages a state.db that is not whole yet
 )
 
 # File-name suffixes to skip
@@ -1525,8 +1525,8 @@ def _import_members(
         if pair_home(parts) is not None:
             continue  # restored as a pair under the cron store's own lock
         target = hermes_root / rel
-        if target.suffix == ".db" and target.resolve().is_relative_to(root_res):
-            homes.update([target.absolute().parent, target.resolve().parent])
+        if target.suffix == ".db" and target.resolve().is_relative_to(root_res) and not session_file_place(parts):
+            homes.update([target.absolute().parent, target.resolve().parent])  # a session file's folder is no home
     homes.update(keep_host.homes() if keep_host else ())
     with exclusive_maintenance(homes):
         if not keep_host:
@@ -1584,6 +1584,7 @@ def _import_members_exclusive(
     # would otherwise create newly restored files as 0600.
     new_file_mode = _default_new_file_mode()
     live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
+    session_files = SessionFileMembers(zf, hermes_root)  # folded into their state.db, never written into a home
 
     for member in members:
         # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
@@ -1641,7 +1642,7 @@ def _import_members_exclusive(
                 kanban_before = None if before else _count_kanban_rows(target)
                 # Count the staged bytes, not the live file a writer may refill after the restore.
                 count = _count_session_rows if before else _count_kanban_rows if kanban_before else None
-                after = _import_db_member(zf, member, target, new_file_mode, count_staged=count)
+                after = _import_db_member(zf, member, target, new_file_mode, count_staged=count, session_files=session_files)
                 if before and after and after[1] < before[1]:
                     db_shrunk.append((rel, before, after))
                 if kanban_before and after and (after[0] < kanban_before[0] or after[1] < kanban_before[1]):
@@ -2321,10 +2322,10 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         entry = _entry_paths(rel)
         if entry and entry[1].suffix == ".db" and not is_session_file(rel):  # a session file's home is ``home``
             homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
-    with exclusive_maintenance(homes):
+    with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not (_snapshot_epochs_restorable(files, _entry_paths) and session_files_restorable(meta, _entry_paths, home)):
+        if not (_snapshot_epochs_restorable(files, _entry_paths) and state.whole):
             return False
 
         restored, incomplete, state_restored = 0, False, False
@@ -2350,7 +2351,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 incomplete = True
         for rel in files:
             if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
-                continue  # session files: after state.db, below
+                continue  # a session file is never written into a home: restored_snapshot_state folded it into state.db
             entry = _entry_paths(rel)
             if entry is None:
                 logger.error("Manifest path traversal blocked: %s", rel)
@@ -2365,13 +2366,12 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 continue
 
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if _restore_snapshot_entry(rel, src, dst):
+            if _restore_snapshot_entry(rel, state.source(rel, src), dst):
                 restored += 1
                 state_restored = state_restored or rel == "state.db"
             elif rel == "auth.json" or dst.suffix == ".db":
                 incomplete = True   # a database that was not put back (another process holds it) is an incomplete restore
-        session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
-        restored += session_files
+        sessions_failed = state.set_aside() if state_restored else state.files_without_state(files)
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
     return restored > 0 and not incomplete and not sessions_failed

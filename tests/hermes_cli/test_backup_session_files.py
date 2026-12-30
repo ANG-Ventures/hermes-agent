@@ -303,11 +303,15 @@ def test_a_transfer_pack_holds_every_message_and_no_session_file(home, tmp_path)
 
 
 def _left_unnamed(home) -> str:
-    """A restore of a snapshot from before a heat leaves the file in its shard, named by no registry, with the only
-    copy of the turns since. Where it lies, relative to the home."""
+    """A restore of a snapshot from before a heat that could not set the file aside (as one killed before it did)
+    leaves the file in its shard, named by no registry, with the only copy of the turns since. Where it lies,
+    relative to the home."""
     snapshot = create_quick_snapshot(hermes_home=home)
     _heated(home, "only in the file")
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is True
+    trash = home / "sessions" / ".trash"
+    trash.rename(trash.with_name(".trash-gone"))
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    trash.with_name(".trash-gone").rename(trash)
     persistence_assembly.close_all_stores()
     assert _opened(home)[1].sessions_in_files() == [] and _texts(home) == ["before the heat"]
     persistence_assembly.close_all_stores()
@@ -392,9 +396,13 @@ def test_a_full_backup_with_a_restore_between_its_scan_and_its_copy_of_state_db_
 
     monkeypatch.setattr(backup, "_iter_backup_files", scan_then_restore)
     complete, archive = _backup(root, tmp_path)
-    assert complete and _member_texts(archive, tmp_path) == (["before the heat"], [])
-    archive.extract(_rel(root), tmp_path / "carried")
-    assert _file_texts(tmp_path / "carried") == ["before the heat", "acknowledged after the snapshot"]
+    # The restore set the file aside (design step 3): it is no longer where the scan listed it, so the archive is
+    # said to be incomplete, and the turns are in the home's ``sessions/.trash``.
+    assert not complete and _member_texts(archive, tmp_path) == (["before the heat"], [])
+    (kept,) = (root / "sessions" / ".trash").glob("*.replaced")
+    with closing(sqlite3.connect(kept)) as conn:
+        assert [row[0] for row in conn.execute("SELECT content FROM messages ORDER BY id")] == [
+            "before the heat", "acknowledged after the snapshot"]
 
 
 def test_an_export_with_a_restore_between_its_copy_of_the_tree_and_its_copy_of_state_db_holds_the_turns(home, tmp_path, monkeypatch):
@@ -546,23 +554,6 @@ def test_a_snapshot_whose_copy_of_state_db_no_restore_could_read_is_not_a_captur
         assert conn.execute("SELECT content FROM messages").fetchall() == [("before the damage",)]
 
 
-def test_a_restore_of_a_snapshot_from_before_a_heat_does_not_cost_the_turns_since(home):
-    """Reader F1, with the product's own snapshot and restore: the restored ``state.db`` no longer named the file,
-    and the next two maintenance passes trashed and deleted it."""
-    snapshot = create_quick_snapshot(hermes_home=home)
-    _heated(home, "since the heat 0", "since the heat 1")
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is True
-    _store, door = _opened(home)
-    assert door.sessions_in_files() == [] and _texts(home) == ["before the heat"]
-    path = session_file.path_for(home, "one")
-    old = time.time() - 2 * session_file.TRASH_KEEP_S
-    os.utime(path, (old, old))
-    for days in (2, 4):
-        assert door.sweep_session_files(now=time.time() + days * session_file.TRASH_KEEP_S) == {"trashed": 0, "deleted": 0, "kept": 1}
-    assert path.exists() and door.heat_session("one").status == "adopted" and door.fold_session("one").status == "folded"
-    assert _texts(home) == ["before the heat", "since the heat 0", "since the heat 1"]
-
-
 def _file_texts(home) -> list[str]:
     with closing(sqlite3.connect(session_file.path_for(home, "one"))) as conn:
         return [row[0] for row in conn.execute("SELECT content FROM messages WHERE session_id = 'one' ORDER BY id")]
@@ -572,18 +563,3 @@ def _rel(home) -> str:
     return session_file.path_for(home, "one").relative_to(home).as_posix()
 
 
-def test_a_restore_does_not_put_the_file_a_fold_left_over_the_file_of_a_later_heat(home):
-    """Prism 759a722f1945, f1991f975e36: a snapshot taken after a fold carries the file the fold left, which its
-    ``state.db`` does not name. Restored by path, it took the place of the file a later heat made, and the turns
-    only that file held were gone."""
-    _heated(home, "first heat")
-    _opened(home)[1].fold_session("one")
-    persistence_assembly.close_all_stores()
-    snapshot = create_quick_snapshot(hermes_home=home)
-    _heated(home, "only in the file of the second heat")
-    assert restore_quick_snapshot(snapshot, hermes_home=home) is True
-    assert _texts(home) == ["before the heat", "first heat"]
-    assert _file_texts(home) == ["before the heat", "first heat", "only in the file of the second heat"]
-    _store, door = _opened(home)
-    assert door.heat_session("one").status == "adopted" and door.fold_session("one").status == "folded"
-    assert _texts(home) == ["before the heat", "first heat", "only in the file of the second heat"]
