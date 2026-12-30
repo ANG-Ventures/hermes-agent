@@ -446,6 +446,7 @@ def _jobs_lock():
         _jobs_lock_state.load_baseline = None
         _jobs_lock_state.occ_notes = {}
         _jobs_lock_state.occ_unavailable = False
+        _jobs_lock_state.occ_rows = {}
         lock_fd = None
         acquired = False
         try:
@@ -496,6 +497,8 @@ def _jobs_lock():
             _jobs_lock_state.load_stamp = None
             _jobs_lock_state.load_baseline = None
             _jobs_lock_state.occ_notes = None
+            _jobs_lock_state.occ_unavailable = False
+            _jobs_lock_state.occ_rows = {}
             _jobs_lock_state.degraded = False
             _jobs_lock_state.no_backend = False
     # Outside the lock: the coalesced jobs.json mirror (t_94e91559) takes its own section.
@@ -1861,7 +1864,9 @@ def load_jobs() -> list[dict[str, Any]]:
             try:
                 export_runtime_to_json(keep_orphans=True)
             except OpenOccurrencesRefused as exc:
-                logger.warning("cron runtime-state: staying on sqlite: %s", exc)
+                if (said := (str(_runtime_db_path()), "kill switch refused")) not in _occ_said:  # every load gets here
+                    _occ_said.add(said)
+                    logger.warning("cron runtime-state: staying on sqlite: %s", exc)
             except RuntimeRecordsUnshown:
                 pass  # show records below before folding
             else:
@@ -2813,7 +2818,7 @@ def _unwritable_store_error(exc: Optional[BaseException]) -> Optional[OSError]:
 
 
 @contextlib.contextmanager
-def _runtime_txn(*, lands: bool = True):
+def _runtime_txn(*, lands: bool = True, busy_timeout_s: Optional[float] = None):
     """Guarded runtime-db write transaction (the same test-context live-store guard every
     jobs.json write takes), then the permission/ownership pass when the db or a sidecar is new
     or we are root.
@@ -2827,7 +2832,7 @@ def _runtime_txn(*, lands: bool = True):
     fresh = not all(Path(str(base) + s).exists() for s in ("", "-wal", "-shm"))
     cron_dir = _current_cron_store().cron_dir
     try:
-        with _rs.transaction(cron_dir) as conn:
+        with _rs.transaction(cron_dir, busy_timeout_s=busy_timeout_s) as conn:
             yield conn
     except sqlite3.Error as exc:
         unwritable = _unwritable_store_error(exc)
@@ -3661,6 +3666,7 @@ _MISSING_FAST = object()
 _OCC_WAITING = ("due", "held")
 _OCC_IN_FLIGHT = ("claimed", "running")
 _OCC_BUSY_TIMEOUT_MS = 250  # a shadow row never waits longer than this for the database
+_OCC_SCAN_BUSY_S = 2.0  # in on, how long a due scan waits for it before it goes by the job fields
 _OCC_PRUNE_INTERVAL_S = 3600.0
 _OCC_KEEP_CLOSED = 10  # per job. The store's 50 makes one prune hold the database for 1.2 s with 900 jobs.
 _occ_said: set[tuple[str, ...]] = set()  # mismatches (store, job, field) and failures (store, text) already logged
@@ -3789,19 +3795,25 @@ def _write_occurrences(records: dict[str, Optional[dict[str, Any]]], *, named_ro
                 if job is None or jid in here:
                     slots = _slots_of(job)
                     _follow_slots(conn, jid, slots, said[jid], job or {})
-                    differ += [(jid, *found) for found in _occurrence_mismatches(conn, jid, slots)]
+                    differ += [(jid, *found) for found in _occurrence_mismatches(conn, jid, slots, job or {})]
             occurrence_store.record_comparison(conn, len(differ))
-        for jid, what, old, new in differ:
-            if (seen := (str(_runtime_db_path()), jid, what)) not in _occ_said:
-                _occ_said.add(seen)
-                logger.warning("record_mismatch name=cron_occurrences key=%s field=%s old=%r new=%r", jid, what, old, new)
+        _log_mismatches(differ)
     except Exception as exc:  # health: allow BLE001 -- whatever fails here, the fields are committed and decide; it is logged
         _occ_failed(exc)
+
+
+def _log_mismatches(differ: list[tuple]) -> None:
+    for jid, what, old, new in differ:
+        if (seen := (str(_runtime_db_path()), jid, what)) not in _occ_said:
+            _occ_said.add(seen)
+            logger.warning("record_mismatch name=cron_occurrences key=%s field=%s old=%r new=%r", jid, what, old, new)
 
 
 def _commit_occurrences(conn, records):
     """In on mode a lost row claim must roll back the fire_claim too."""
     from cron.runs_on import rows_for_this_host
+    for jid in records:
+        _jobs_lock_state.occ_rows.pop(jid, None)  # read before this write
     if _occurrence_mode() != "on":
         # A legacy writer can run before the first off/shadow scan. Its committed
         # fields now decide for this id, even if the shadow mirror later fails.
@@ -3859,7 +3871,8 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
     if not quota and not finished and slots.next_at and (job.get("schedule") or {}).get("kind") == "cron":
         # An edit releases the legacy marker in shadow. Keep the provider deadline
         # on the replacement row, even across the next process's bring-up.
-        quota = next((r.not_before for r in rows if r.hold_reason == "quota" and r.not_before
+        ran = _occ_instant(job.get("last_run_at")) or ""  # a run since the row was written ended the hold
+        quota = next((r.not_before for r in rows if r.hold_reason == "quota" and r.not_before and r.updated_at >= ran
                       and r.not_before > now.isoformat() and (r.schedule_key != slots.key or r.due_at == slots.next_at)), None)
     if slots.owner and not any(r.owner == slots.owner for r in in_flight):
         slot, cause = said.get("claimed") or _occ_running_slot(job)
@@ -3901,6 +3914,8 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
                 occurrence_store.set_hold(conn, taken, "quota", max(quota, at))
             elif cause == "retry":
                 occurrence_store.set_hold(conn, taken, "unreachable", at)
+            else:
+                occurrence_store.end_quota_hold(conn, taken)
         if taken and at == slots.next_at and cause != "schedule":
             conn.execute("UPDATE occurrences SET prompt=? WHERE id=? AND prompt IS NOT ?",
                          (slots.prompt, taken, slots.prompt))
@@ -3979,8 +3994,11 @@ def _occ_slot_row(conn, jid: str, at: str) -> tuple[Optional[str], Optional[str]
                         (jid, at)).fetchone() or (None, None)
 
 
-def _occurrence_mismatches(conn, jid: str, slots: _Slots) -> list[tuple[str, Any, Any]]:
-    """``(field, by the fields, by the rows)`` where the two disagree; read back, not taken from the write."""
+def _occurrence_mismatches(conn, jid: str, slots: _Slots, job: dict[str, Any]) -> list[tuple[str, Any, Any]]:
+    """``(field, by the fields, by the rows)`` where the two disagree; read back, not taken from the write.
+
+    Not a disagreement: an expression edit drops the fields' quota hold and the row keeps the provider's deadline
+    (``_follow_slots``). Such a row is ``held`` for ``quota`` with ``not_before`` past ``due_at``."""
     rows = occurrence_store.open_for(conn, jid)
     waiting = [r for r in rows if r.state in _OCC_WAITING]
     others = [r for r in rows if r.state not in _OCC_WAITING]
@@ -3988,10 +4006,13 @@ def _occurrence_mismatches(conn, jid: str, slots: _Slots) -> list[tuple[str, Any
     # executions ledger to drop: the slot's own row says so already.
     old = [at for at in slots.waiting(rows) if any(r.due_at == at for r in waiting)
            or not (any(r.due_at == at for r in others) or _occ_slot_row(conn, jid, at)[1] == "done")]
+    ran = _occ_instant(job.get("last_run_at")) or ""
+    kept = {r.id for r in waiting if r.hold_reason == "quota" and r.due_at == slots.next_at and r.updated_at >= ran
+            and not job.get("quota_hold_until")}
     pairs = [
         ("open", old, sorted(r.due_at for r in waiting)),
         ("next_run_at", min([*old, *(r.due_at for r in others)], default=None),
-         occurrence_store.next_run_at(conn, jid)),
+         min((r.due_at if r.id in kept else r.not_before or r.due_at for r in rows), default=None)),
         ("fire_claim", [slots.owner] if slots.owner else [], [r.owner for r in others if r.state in _OCC_IN_FLIGHT]),
     ]
     if not slots.refire_owed:  # the other way round is a run killed before the rows were kept
@@ -4004,7 +4025,27 @@ def _occurrence_mismatches(conn, jid: str, slots: _Slots) -> list[tuple[str, Any
     return [pair for pair in pairs if pair[1] != pair[2]]
 
 
-def _read_slots(local, enabled, *, named=None):
+def deciding_rows(jid: str) -> list[occurrence_store.Occurrence]:
+    """The open rows of a job in ``on``; ``[]`` when the fields decide. Never raises. Inside a jobs-lock section, what
+    its ``_read_slots`` read; else one short look at the database."""
+    if (rows := (getattr(_jobs_lock_state, "occ_rows", None) or {}).get(jid)) is not None:
+        return rows
+    if getattr(_jobs_lock_state, "occ_unavailable", False) or _occurrence_mode() != "on":
+        return []
+    try:
+        with _rs.connect(_current_cron_store().cron_dir, create=False, busy_timeout_s=_OCC_SCAN_BUSY_S) as conn:
+            if conn is None or not conn.execute("SELECT 1 FROM mirror_state WHERE k=?", (f"occ:{jid}",)).fetchone():
+                return []
+            return occurrence_store.open_for(conn, jid)
+    except Exception as exc:  # health: allow BLE001 -- as in _write_occurrences
+        _occ_failed(exc)
+        return []
+
+
+def _read_slots(local, enabled, *, named=None, scan=False):
+    """Bring *local* in step with the rows that decide (``occurrence_store.reconcile``). A *scan* waits
+    ``_OCC_SCAN_BUSY_S`` for a locked database and then goes on by the fields; an edit or a claim waits as long as
+    its own write would, and raises as that write does."""
     if not local or not _split_store() or (not enabled and not _runtime_db_path().exists()):
         return {}
     try:
@@ -4012,17 +4053,24 @@ def _read_slots(local, enabled, *, named=None):
             with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
                 if not conn or not conn.execute("SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone():
                     return {}
-        with _runtime_txn() as conn:
-            changed, done = occurrence_store.reconcile(conn, local, enabled=enabled, named=named)
+        with _runtime_txn(busy_timeout_s=_OCC_SCAN_BUSY_S if enabled and scan else None) as conn:
+            found = occurrence_store.reconcile(conn, local, enabled=enabled, named=named)
         for job in local:
-            if str(job['id']) in changed:
-                merged = _rs.overlay_row(job, changed[str(job['id'])])
+            if str(job['id']) in found.changed:
+                merged = _rs.overlay_row(job, found.changed[str(job['id'])])
                 job.clear()
                 job.update(merged)
-        return done
+        _jobs_lock_state.occ_rows.update(found.rows)
+        _log_mismatches(found.behind)
+        if found.lost:
+            logger.warning("cron_occurrences: %d job(s) had no row for the slot they wait for; made again from the job"
+                           " fields: %s%s", len(found.lost), ", ".join(found.lost[:10]), ", ..." * (len(found.lost) > 10))
+        return found.decisions
     except (sqlite3.Error, occurrence_store.LedgerUnavailable) as exc:
         if not enabled:
             raise occurrence_store.LedgerUnavailable(str(exc)) from exc
+        if not scan and (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise  # the write this read belongs to needs the same lock: do not wait for it twice
         _jobs_lock_state.occ_unavailable = True
         _occ_failed(exc)
         return {}
@@ -6926,14 +6974,18 @@ def advance_next_runs(job_ids) -> int:
         jobs = load_jobs()
         now_dt = _hermes_now()
         now = now_dt.isoformat()
-        advanced = 0
+        advanced, stamped = 0, False
         for job in jobs:
             if (
                 job["id"] not in ids
                 or (is_terminal_job(job) and not _is_recoverable_error_job(job))
                 or job.get("schedule", {}).get("kind") not in {"cron", "interval"}
-                or extra_fire.queued(job)  # the claim restores its slot; advancing erases the intent
             ):
+                continue
+            if extra_fire.queued(job):  # the claim restores its slot; advancing erases the intent
+                if extra_fire.refire(job) and job["schedule"]["kind"] == "interval":
+                    _record_interval_fire(job, now_dt, tick=True)  # it re-arms like any fire of a tick
+                    stamped = True
                 continue
             new_next = compute_next_run(
                 job["schedule"], now, timezone=job.get("timezone"))
@@ -6943,7 +6995,7 @@ def advance_next_runs(job_ids) -> int:
                 job["next_run_at"] = new_next
                 _stamp_next_run_expr(job)
                 advanced += 1
-        if advanced:
+        if advanced or stamped:
             save_jobs(jobs)
         return advanced
 
@@ -7902,7 +7954,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
     enabled = _occurrence_mode() == "on"
     local = rows_for_this_host(raw_jobs, named_rows_only=named_rows_only)
     normalized = _normalize_due_scan_records(local) if enabled else False
-    done = _read_slots([j for j in local if j.get("id")], enabled)
+    done = _read_slots([j for j in local if j.get("id")], enabled, scan=True)
     if not enabled:
         _bring_up_occurrences(raw_jobs, named_rows_only)
     scan = _DueScan(raw_jobs, _hermes_now(), skip_slots=skip_slots)

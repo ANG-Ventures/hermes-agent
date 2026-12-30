@@ -22,6 +22,12 @@ def queued(job: dict[str, Any]) -> bool:
     return marker is not None and marker == job.get("next_run_at") and RESTORE_KEY in job
 
 
+def refire(job: dict[str, Any]) -> bool:
+    """A restart re-fire the due scan queued with ``records.cron_occurrences`` on: a run-now with no slot under it
+    (``cron.jobs._apply_restart_requeue``)."""
+    return queued(job) and job[RESTORE_KEY] is None and bool(job.get("restart_requeue_count"))
+
+
 def restore_target(job: dict[str, Any]) -> Optional[str]:
     """The slot a new ``trigger_job`` must save: a repeated trigger before the claim keeps the
     first trigger's saved slot, never that trigger's own "now"."""
@@ -92,7 +98,8 @@ def claim_slot(job: dict[str, Any], now: datetime, manual_fire: bool, *, save_ma
     elif job.get("schedule", {}).get("kind") in {"cron", "interval"}:
         nxt = compute_next_run(job["schedule"], now.isoformat(), timezone=job.get("timezone"))
         if nxt:
-            _record_interval_fire(job, now)
+            if not (refire(job) and job.get("interval_fire_tick")):  # the tick that dispatched it left its stamp
+                _record_interval_fire(job, now)
             job["next_run_at"] = nxt
             _stamp_next_run_expr(job)
     return undo

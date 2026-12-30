@@ -187,7 +187,13 @@ CREATE TABLE IF NOT EXISTS occurrences (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_occ_slot ON occurrences(job_id, due_at) WHERE cause = 'schedule';
 CREATE INDEX IF NOT EXISTS idx_occ_open ON occurrences(job_id, due_at)
-    WHERE state IN ('due','claimed','running','held','interrupted')
+    WHERE state IN ('due','claimed','running','held','interrupted');
+CREATE TABLE IF NOT EXISTS occurrence_stats (
+    id INTEGER PRIMARY KEY,
+    writes INTEGER NOT NULL,
+    mismatches INTEGER NOT NULL,
+    last_write TEXT NOT NULL
+)
 """
 
 # Top-level jobs.json keys a mirror write embeds (first, so a 256-byte peek reads them): the seq
@@ -467,9 +473,11 @@ def _ensure_anchor_locked(path: Path) -> None:
 
 
 @contextlib.contextmanager
-def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3.Connection]]:
+def connect(cron_dir: Path, *, create: bool = True,
+            busy_timeout_s: Optional[float] = None) -> Iterator[Optional[sqlite3.Connection]]:
     """Short-lived connection (open per operation: no per-thread fd caches in a long-lived
     gateway). Yields ``None`` when ``create`` is False and the database does not exist.
+    *busy_timeout_s* (default ``BUSY_TIMEOUT_S``): how long each statement waits for another one's lock.
 
     The database file is pre-created 0600 with O_EXCL before SQLite opens it, on EVERY path: SQLite
     would otherwise create it with the process umask (0644 under umask 022), and it holds the same
@@ -491,7 +499,8 @@ def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3
         Path(cron_dir).mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(FileExistsError):
             os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=int(BUSY_TIMEOUT_S * 1000),
+    conn = open_db(path, db_label=f"cron/{DB_NAME}",
+                   busy_timeout_ms=int((BUSY_TIMEOUT_S if busy_timeout_s is None else busy_timeout_s) * 1000),
                    synchronous_full=True, row_factory=None)
     _ensure_anchor(path)
     try:
@@ -565,12 +574,12 @@ def reading(cron_dir: Path, *, settle: bool = False, file_gen: Optional[str] = N
 
 
 @contextlib.contextmanager
-def transaction(cron_dir: Path) -> Iterator[sqlite3.Connection]:
+def transaction(cron_dir: Path, *, busy_timeout_s: Optional[float] = None) -> Iterator[sqlite3.Connection]:
     """``BEGIN IMMEDIATE`` .. ``COMMIT`` (``ROLLBACK`` on any exception). A caller that must publish
     a second artifact atomically with the rows (the definitions file) does it INSIDE this block,
     so a failed SQLite write never leaves new definitions behind and a crash leaves at most the
     microseconds between the file rename and the COMMIT."""
-    with connect(cron_dir) as conn:
+    with connect(cron_dir, busy_timeout_s=busy_timeout_s) as conn:
         conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
