@@ -67,6 +67,16 @@ def test_live_queries(board):
     assert not fresh._owns_draft(OWN, {}, tid)
 
 
+@pytest.mark.parametrize("mode", ["off", "shadow", "on"])
+def test_landing_endings_still_suppress_done_lint(board, mode):
+    c, tid, _, home = board
+    boards.switch(home, prs=mode, landing="on")
+    c.execute("UPDATE card_prs SET ended_at=1,end_reason='merged'")
+    c.commit()
+    hits = op.find_done_with_open_pr(c, query_fn=lambda *_: {"state": "OPEN"})
+    assert [hit["open_prs"] for hit in hits] == ([] if mode == "on" else [[str(OTHER)]])
+
+
 def test_shadow_never_cuts_over(board, caplog):
     c, tid, card, home = board
     boards.switch(home, prs="shadow")

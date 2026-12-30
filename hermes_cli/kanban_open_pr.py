@@ -79,10 +79,10 @@ def compare_prs(key, field, old, answer):
     return old
 
 
-def implementing_refs(task_id: str) -> list:
+def implementing_refs(task_id: str, *, open_only: bool = False) -> list:
     """A merge ends work, not attribution. Corrections and supersessions remove attribution."""
     return list(dict.fromkeys(_prg.PrRef(r.repo, r.number)
-                              for r in _prs.prs_for_card(task_id, open_only=False)
+                              for r in _prs.prs_for_card(task_id, open_only=open_only)
                               if r.role == _prs.IMPLEMENTS and (r.ended_at is None or r.end_reason == "merged")))
 
 
@@ -1134,6 +1134,8 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     the completion gate."""
     if query_fn is None:
         query_fn = _prg.query_pr
+    from hermes_cli import kanban_card_state as landing, kanban_records as records
+    use_rows = record_switch.mode("landing") == "on"
     cutoff = int((now if now is not None else time.time()) - days * 86400)
     rows = conn.execute(
         "SELECT id, title, result, completed_at FROM tasks "
@@ -1146,7 +1148,7 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     mode = record_switch.mode("prs")
     for row in rows:
         if mode != "off":
-            typed = split_fleet(implementing_refs(row["id"]))[0]
+            typed = split_fleet(implementing_refs(row["id"], open_only=use_rows))[0]
         if mode == "on":
             refs = typed
         else:
@@ -1162,6 +1164,16 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
                 meta = None
             refs = split_fleet(extract_pr_refs(row["result"], summary,
                                                metadata=meta if isinstance(meta, dict) else None))[0]
+            if use_rows:
+                try:
+                    implemented = landing.implementing(conn, row["id"])
+                except records.RecordsUnreadable:
+                    implemented = []  # keep the legacy lint rather than hide a possible open PR
+                if implemented:
+                    # Typed endings supersede only the matching legacy reference.
+                    known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}
+                    refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]
+                    refs.extend(split_fleet([ref for ref, reason in implemented if not reason])[0])
             if mode == "shadow":
                 compare_prs(row["id"], "done", refs, typed)
         opened = []
