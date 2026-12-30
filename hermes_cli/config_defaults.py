@@ -1724,6 +1724,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
         "index_desc_limit": 60,  # skill-index description chars (60..1024); wider routes better, costs tokens
+        "prompt_wording": "default",  # when to load a skill: "default" = any partial match, "calm" = a real match
         # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills land here
         # AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to HERMES_HOME.
         "create_dir": "",
@@ -1736,8 +1737,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Resolved once when the agent's prompt is first built; missing/disabled names warn and
         # skip; HERMES_IGNORE_RULES suppresses the list like the other auto-injected context.
         "auto_load": [],
-        # Leave folded stubs (frontmatter metadata.hermes.redirect_to) out of the prompt's skills index; they
-        # still load by name and skill_search still finds them. false = list them.
+        # Leave folded stubs (metadata.hermes.redirect_to) out of the index; they still load by name. false = list.
         "index_hide_redirects": True,
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
@@ -2306,6 +2306,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "delegation_units": "off",
         "executions": "off",
         "holds": "off",
+        "landing": "off",
         "links": "off",
         "owed_wakes": "off",
         "placement": "off",

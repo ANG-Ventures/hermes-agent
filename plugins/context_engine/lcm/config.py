@@ -1,4 +1,6 @@
 """LCM configuration with defaults and env var overrides."""
+import contextlib
+import contextvars
 import copy
 import logging
 import math
@@ -187,7 +189,38 @@ def _reset_config_yaml_cache() -> None:
         _config_yaml_cache = None
 
 
+# While one engine is built: config path -> what it held at the first look. Emptied and marked done at the end,
+# because a thread started meanwhile keeps a copy of the context.
+_BUILD_CONFIGS: contextvars.ContextVar[dict[str, dict[str, Any]] | None] = contextvars.ContextVar(
+    "lcm_build_configs", default=None)
+_BUILD_DONE = "done"
+
+
+@contextlib.contextmanager
+def one_config_read():
+    """Every setting of one engine build comes from one look at config.yaml: ~20 reads and copies of it before."""
+    held: dict[str, dict[str, Any]] = {}
+    token = _BUILD_CONFIGS.set(held)
+    try:
+        yield
+    finally:
+        _BUILD_CONFIGS.reset(token)
+        held.clear()
+        held[_BUILD_DONE] = {}
+
+
 def _hermes_config_yaml() -> dict[str, Any]:
+    """Return the parsed config.yaml; callers only read it."""
+    held = _BUILD_CONFIGS.get()
+    if held is None or _BUILD_DONE in held:
+        return _read_config_yaml()
+    path = str(_hermes_config_path())
+    if path not in held:
+        held[path] = _read_config_yaml()
+    return held[path]
+
+
+def _read_config_yaml() -> dict[str, Any]:
     """Return the parsed config.yaml (a private copy); parse only on change."""
     global _config_yaml_cache
     cfg_path = _hermes_config_path()
