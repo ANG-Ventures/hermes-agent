@@ -151,10 +151,16 @@ def _parent_args() -> str:
                           text=True, encoding="utf-8", errors="replace", timeout=5).stdout
 
 
+# On the board's home, for a forwarded call: what the caller's side saw. This process's own parent is the ssh server's.
+caller_typed: Optional[bool] = None
+
+
 def _typed_in_agent_shell() -> bool:
     """True when this process is a command an agent typed into its terminal tool (the parent is the tool's
     wrapper shell). Any error answers False: this is a nudge toward --body-file, never a security boundary
     (the hooks are)."""
+    if caller_typed is not None:
+        return caller_typed
     if str(os.environ.get("HERMES_AGENT", "")).strip().lower() not in ("1", "true", "yes"):
         return False
     try:
