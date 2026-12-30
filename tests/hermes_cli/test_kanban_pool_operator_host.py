@@ -11,6 +11,8 @@ from hermes_cli import kanban_admit, kanban_coordinator, kanban_pause_hold
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_worker_pool as kwp
 
+from tests.hermes_cli.test_kanban_worker_pool import _write_pool
+
 ALIASES = {
     "mac-studio": ["studio", "mac-studio-m3u", "local"],
     "ops-9": ["ops", "ops-9.lan"],
@@ -109,9 +111,8 @@ def test_a_pause_hold_on_a_pool_host_that_dispatches_still_holds_its_aliases(hom
 
 
 def test_a_pool_host_that_dispatches_is_still_a_named_and_reachable_machine(home):
+    _write_pool(home / "fleet")
     _table(home, "ace-media")
-    fleet = home / "fleet"
-    pool = kwp.PoolConfig(hosts=("ace-ai", "ace-media"), pin_aliases=kwp.pin_aliases(fleet),
-                          machine_aliases=kwp.pin_aliases(fleet, role=False))
-    assert pool.pin_aliases["ace-media-ubuntu"] == kwp.PIN_STUDIO
+    pool = kwp.read_pool(home / "fleet")
+    assert "ace-media" in pool.hosts and pool.pin_aliases["ace-media-ubuntu"] == kwp.PIN_STUDIO
     assert kwp.body_host_targets("work on ace-media-ubuntu now", pool) == ("ace-media",)
