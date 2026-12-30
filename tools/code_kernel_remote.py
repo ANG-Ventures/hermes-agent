@@ -74,7 +74,7 @@ def main():
         for name in pending:
             req_path = os.path.join(CELLS, name)
             try:
-                with open(req_path, "r", encoding="utf-8") as f:
+                with open(req_path, "r", encoding="utf-8-sig") as f:
                     request = json.load(f)
             except Exception:
                 # Partially-written request (ship in progress): retry next tick.

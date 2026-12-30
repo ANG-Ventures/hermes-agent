@@ -518,11 +518,10 @@ def enroll(conn: sqlite3.Connection, namespace: str, *, board: Optional[str] = N
             raise LinearOutRefused(REFUSE_TOO_LARGE, too_large)
         if current is None and continues and kept and (gone := ca.enrol_refusal(conn, board)):
             raise LinearOutRefused(ca.ENROL_MISSING, gone)
-        with _txn(conn):
+        with _txn(conn):   # one commit: linear_gate refuses a board whose tables are there without their owner row
             for sql in _SCHEMA:
                 conn.execute(sql)
-        enr = cap.enroll(conn, namespace)
-        with _txn(conn):   # a fresh enrollment's tables only; left from another one, linear_gate refuses the board
+            enr = cap.enroll_in_txn(conn, namespace)
             conn.execute("INSERT OR IGNORE INTO kanban_linear_out_meta (singleton, enrollment_id, board) "
                          "VALUES (1, ?, ?)", (enr.enrollment_id, board))
             if owner is None:  # A new owner needs its own format row even when reusing retained IDs.

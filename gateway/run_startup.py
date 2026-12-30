@@ -31,6 +31,7 @@ from gateway.restart import (
     is_foreign_startup_conflict, is_global_startup_conflict,
 )
 from gateway.run_shutdown import _log_suppressed, _send_error
+from hermes_cli.conversations import ConversationStoreUnavailable
 from hermes_cli.observability.shared_metrics_busy import note_running_chat_owner
 from gateway.shutdown_watchdog import (
     DEFAULT_HEARTBEAT_INTERVAL_S, loop_heartbeat_forever,
@@ -257,6 +258,8 @@ class GatewayStartupMixin:
                 return None
             try:
                 return self._session_key_for_source(src)
+            except ConversationStoreUnavailable:  # its chat all the same: the others go past it
+                return repr((src.platform, src.chat_id, src.thread_id))
             except Exception:
                 return None
 

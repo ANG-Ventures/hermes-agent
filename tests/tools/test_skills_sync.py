@@ -193,6 +193,23 @@ class TestRmtreeWritableScopeGuard:
         assert skills.exists()
         assert not sub.exists()
 
+    @pytest.mark.platforms("linux", "macos")
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads 0000")
+    def test_removes_an_unreadable_directory(self, tmp_path):
+        from tools.skills_sync import _rmtree_writable
+
+        skills = tmp_path / "skills"
+        locked = skills / "old-skill" / "locked"
+        locked.mkdir(parents=True)
+        (locked / "file").write_text("x", encoding="utf-8")
+        locked.chmod(0)
+
+        with patch("tools.skills_sync.SKILLS_DIR", skills):
+            _rmtree_writable(skills / "old-skill")
+
+        assert skills.exists()
+        assert not (skills / "old-skill").exists()
+
 
 class TestExternalDirsIndexing:
     """Tests for external_dirs awareness in sync_skills (#28126)."""

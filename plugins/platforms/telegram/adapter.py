@@ -6224,7 +6224,9 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         if self._should_drop_delayed_delivery():
             self._hold_inbound_event(event, where="text-enqueue")
             return
-        existing = self._pending_text_batches.get(self._text_batch_key(event))
+        if (key := self._ingress_key(event, self._text_batch_key)) is None:
+            return
+        existing = self._pending_text_batches.get(key)
         before, merged = getattr(existing, "text", None), merged_typed_text(existing, event)
         super()._enqueue_text_event(event)
         if merged is not None and existing.text != before:  # merged (not dropped)
@@ -6334,8 +6336,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
 
     async def _route_photo_event(self, msg, event: MessageEvent) -> None:
         """Album items debounce on media_group_id; singles go through the photo burst batcher."""
-        if self._drop_unresolved(event):  # identity FIRST: the batch lane is derived from it
-            return
+        if self._drop_unresolved(event) or self._ingress_key(event, self._event_session_key) is None:
+            return  # identity FIRST: the batch lane is derived from it
         media_group_id = getattr(msg, "media_group_id", None)
         burst_key = "" if media_group_id else self._photo_batch_key(event, msg)  # pre-absorb: one lane per burst
         absorb_claimed_text(self, msg, event)  # the question typed just before this image joins its turn (and topic)

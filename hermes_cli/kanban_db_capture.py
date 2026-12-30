@@ -699,39 +699,44 @@ def enroll(conn: sqlite3.Connection, namespace: str) -> Enrollment:
     Re-enrolling under the same namespace preserves the existing enrollment and upgrades intact
     legacy link capture in place. A different namespace is refused: one board, one stable namespace.
     """
-    if not isinstance(namespace, str) or not _NAMESPACE_RE.match(namespace):
-        raise CaptureError(f"capture namespace must match {_NAMESPACE_RE.pattern}: {namespace!r}")
     if conn.in_transaction:
         raise CaptureError("enroll needs a connection with no open transaction")
     conn.execute("BEGIN IMMEDIATE")
     try:
-        existing = _meta(conn)
-        if existing is not None:
-            if existing.namespace != namespace:
-                raise CaptureError(
-                    f"board already enrolled under namespace {existing.namespace!r}, not {namespace!r}"
-                )
-            _verify(conn, namespace, existing.enrollment_id)
-            _upgrade_link_capture_in_txn(conn)
-            conn.execute("COMMIT")
-            return existing
-        for sql in _SCHEMA:
-            conn.execute(sql)
-        for sql in CAPTURE_TRIGGERS.values():
-            conn.execute(sql)
-        enrollment_id = uuid.uuid4().hex
-        conn.execute(
-            "INSERT INTO kanban_capture_meta (singleton, namespace, enrollment_id, revision, paused, enrolled_at) "
-            "VALUES (1, ?, ?, 1, 0, ?)",
-            (namespace, enrollment_id, int(time.time())),
-        )
-        for sql in _SNAPSHOT:
-            conn.execute(sql)
+        enr = enroll_in_txn(conn, namespace)
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+    return enr
+
+
+def enroll_in_txn(conn: sqlite3.Connection, namespace: str) -> Enrollment:
+    """:func:`enroll` inside the caller's write transaction."""
+    if not isinstance(namespace, str) or not _NAMESPACE_RE.match(namespace):
+        raise CaptureError(f"capture namespace must match {_NAMESPACE_RE.pattern}: {namespace!r}")
+    existing = _meta(conn)
+    if existing is not None:
+        if existing.namespace != namespace:
+            raise CaptureError(
+                f"board already enrolled under namespace {existing.namespace!r}, not {namespace!r}"
+            )
+        _verify(conn, namespace, existing.enrollment_id)
+        _upgrade_link_capture_in_txn(conn)
+        return existing
+    for sql in _SCHEMA:
+        conn.execute(sql)
+    for sql in CAPTURE_TRIGGERS.values():
+        conn.execute(sql)
+    enrollment_id = uuid.uuid4().hex
+    conn.execute(
+        "INSERT INTO kanban_capture_meta (singleton, namespace, enrollment_id, revision, paused, enrolled_at) "
+        "VALUES (1, ?, ?, 1, 0, ?)",
+        (namespace, enrollment_id, int(time.time())),
+    )
+    for sql in _SNAPSHOT:
+        conn.execute(sql)
     return Enrollment(namespace, enrollment_id, 1, False)
 
 

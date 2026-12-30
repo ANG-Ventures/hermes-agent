@@ -60,7 +60,7 @@ def seed_app_user_data(user_data: Path, machines: list[dict], size: tuple[int, i
     user_data.mkdir(parents=True, exist_ok=True)
     width, height = size
     (user_data / "window-state.json").write_text(json.dumps(
-        {"x": 0, "y": 0, "width": width, "height": height, "isMaximized": False, "boundsCapturedFullScreen": False}))
+        {"x": 0, "y": 0, "width": width, "height": height, "isMaximized": False, "boundsCapturedFullScreen": False}), encoding="utf-8")
     connections = [{"id": m["id"], "kind": "remote", "label": m["label"], "url": f"http://127.0.0.1:{m['port']}",
                     "authMode": "token", "token": {"encoding": "plain", "value": m["token"]}} for m in machines]
     registry = {"version": 2, "primary": "local", "launchMode": "primary", "lastUsed": "local",
