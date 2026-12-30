@@ -1,4 +1,5 @@
 """Occurrence cutover and portability contracts (A1:C4)."""
+import json
 from datetime import datetime, timedelta
 
 import pytest
@@ -139,7 +140,6 @@ def test_foreign_slot_untouched(store, monkeypatch):
     from cron import runs_on
     directory, jid, now = store
     path = directory / "jobs.json"
-    import json
     data = json.loads(path.read_text())
     data["jobs"][0]["runs_on"] = "remote"
     path.write_text(json.dumps(data))
@@ -153,3 +153,44 @@ def test_foreign_slot_untouched(store, monkeypatch):
     assert not jobs.claim_job_for_fire(jid)
     with runtime_state.transaction(directory) as conn:
         assert occurrence_store.open_for(conn, jid) == before
+
+
+def test_pending_gap_after_advance_is_claimed_once(store, monkeypatch):
+    directory, jid, now = store
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: now + timedelta(hours=1))
+    assert jobs.get_due_jobs()
+    jobs.advance_next_runs([jid])
+    with runtime_state.transaction(directory) as conn:
+        conn.execute("DELETE FROM occurrences WHERE job_id=?", (jid,))
+    switch(directory, "on")
+    assert [j["id"] for j in jobs.get_due_jobs()] == [jid]
+    jobs.advance_next_runs([jid])
+    claim = jobs.claim_job_for_fire(jid, return_job=True)
+    with runtime_state.transaction(directory) as conn:
+        claimed, future = occurrence_store.open_for(conn, jid)
+        assert claimed.owner == claim["fire_claim"]["by"]
+        assert claimed.due_at == (now + timedelta(hours=1)).isoformat()
+        assert future.due_at == (now + timedelta(hours=2)).isoformat()
+    assert jobs.mark_job_run(jid, True, expected_fire_owner=claimed.owner)
+    assert not jobs.get_due_jobs()
+
+
+def test_cutover_rolls_back_every_job_on_error(store, monkeypatch):
+    directory, jid, _ = store
+    other = jobs.create_job("x", "every 2h", name="sibling")["id"]
+    with runtime_state.transaction(directory) as conn:
+        conn.execute("DELETE FROM occurrences")
+    switch(directory, "on")
+    plan = occurrence_store.plan
+    def fail_second(conn, job_id, *args, **kwargs):
+        if job_id == other:
+            raise occurrence_store.LedgerUnavailable("injected cutover failure")
+        return plan(conn, job_id, *args, **kwargs)
+    with monkeypatch.context() as gap:
+        gap.setattr(occurrence_store, "plan", fail_second)
+        assert not jobs.get_due_jobs()
+    with runtime_state.transaction(directory) as conn:
+        assert not occurrence_store.open_for(conn, jid)
+    assert not jobs.get_due_jobs()
+    with runtime_state.transaction(directory) as conn:
+        assert all(occurrence_store.open_for(conn, k) for k in (jid, other))
