@@ -233,7 +233,9 @@ def previous_host(conn, task_id: str) -> Optional[str]:
         host = json.loads(row[0] or "{}").get("host") if row else None
     except Exception:
         return None
-    return host if isinstance(host, str) and host else None
+    host = host if isinstance(host, str) and host else None
+    _krw.compare_pool_host(conn, task_id, host)
+    return host
 
 
 def job_for_row(conn, row, *, affinity_targets: Optional[Mapping[str, str]] = None) -> placement.Job:
