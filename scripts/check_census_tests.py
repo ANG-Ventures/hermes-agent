@@ -31,6 +31,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import xml.etree.ElementTree as ET
 from collections import Counter
@@ -98,6 +99,12 @@ def test_python() -> str | None:
     return None
 
 
+def _message(bad: ET.Element) -> str:
+    """A failure's whole message, from the ``E`` lines of its report: pytest 9.2 cuts the ``message`` attribute short."""
+    said = [line[1:] for line in (bad.text or "").splitlines() if re.match(r"E\s", line)]
+    return textwrap.dedent("\n".join(said)) or bad.get("message") or bad.text or ""
+
+
 def _notes(text: str) -> list[str]:
     lines = [line for line in text.splitlines() if line.strip()]
     more = [f"note:   ... {len(lines) - _NOTE_LINES} more lines"] if len(lines) > _NOTE_LINES else []
@@ -111,7 +118,7 @@ def _names(text: str) -> list[str]:
     """
     lines = [line.strip() for line in text.splitlines()]
     start = next((i for i, line in enumerate(lines) if line.removeprefix("AssertionError: ").startswith("assert ")), len(lines))
-    diff = lines[lines.index("Full diff:"):] if "Full diff:" in lines else []
+    diff = lines[next((i for i, line in enumerate(lines) if line.startswith("Full diff:")), len(lines)):]
     said, more, less = (Counter(name.strip("'") for line in part for name in _NAME.findall(line)) for part in (
         lines[:start], [line[1:] for line in diff if line.startswith("+")], [line[1:] for line in diff if line.startswith("-")]))
     # The diff of a nested value prints a moved line on both sides: only what one side has more often is a finding.
@@ -138,7 +145,7 @@ def run_group(python: str, tests: tuple[str, ...], root: Path = ROOT) -> list[st
             for bad in (*case.findall("failure"), *case.findall("error")):
                 where = case.get("classname", "").replace(".", "/")
                 name = f"{where}::{case.get('name')}" if where else case.get("name")
-                message = bad.get("message") or bad.text or ""
+                message = _message(bad)
                 out += [f"{name}: red", *_notes(message), *(f"{case.get('name')}: {found}" for found in _names(message))]
         # A test that was renamed, or a pytest that never got to run one, leaves no failed case.
         return out or [f"{tests[0]} and {len(tests) - 1} more: pytest exited {done.returncode} with no failed test",
