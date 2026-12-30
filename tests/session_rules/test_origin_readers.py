@@ -51,10 +51,13 @@ def test_author_not_words(human):
         [cp, item] if human else [cp])
 
 
-@pytest.mark.parametrize("layout", [None, [], [["summary", None, 999]]])
+@pytest.mark.parametrize("layout", [None, [], [["summary", None, 999]], "absent"])
 def test_broken_carrier_keeps_request(layout):
     head = turns.LEGACY_SUMMARY_PREFIX + " work\n" + turns._SUMMARY_END_MARKER
     m = row(head + "\n\nship it", "summary", display_metadata={"origin_spans": layout})
+    if layout == "absent":
+        m.pop("display_metadata")
+        m.pop("origin")
     handoff, live = turns.split_user_originated_turn(m)
     assert live["content"] == "ship it" and handoff["content"] == head
     assert hermes_undo.plan_undo([m], 1) == (91, m, True)
@@ -71,6 +74,45 @@ def test_parts_beat_stale_column():
     assert "machine" not in cc._build_verbatim_user_section([m])
     assert "ask" in cc._build_verbatim_user_section([m])
     assert _project_for_display([m])[0]["display_content"] == "ask"
+
+
+def test_compact_and_rewind_broken_layout(tmp_path, monkeypatch):
+    from persistence_assembly import open_persistence, profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    from tests.agent.test_in_place_preflight_rewind import _aux_llm
+    from tests.agent.test_split_turn_compaction import _make_compressor, _oversized_active_turn
+
+    monkeypatch.setattr(cc, "call_llm", _aux_llm)
+    head = turns.LEGACY_SUMMARY_PREFIX + " old work\n" + turns._SUMMARY_END_MARKER
+    request = head + "\n\nplease ship it"
+    history = _oversized_active_turn(request)
+    history[3].update(origin="summary", display_metadata={"origin_spans": [["summary", None, 1]]})
+    result = _make_compressor().compress(history, current_tokens=90_000, force=True)
+    assert any("please ship it" in str(m.get("content")).rsplit(turns._SUMMARY_END_MARKER, 1)[-1]
+               for m in result if m.get("role") == "user")
+    store = open_persistence(profile_scope(home=tmp_path))
+    db = hermes_undo.PersistenceUndoStore(store)
+    try:
+        seed_session(store, "broken", "cli")
+        seed_messages(store, "broken", history[3])
+        assert hermes_undo.undo("broken", 1, db=db)["prefill_text"] == "please ship it"
+        assert [m["content"] for m in db.get_messages("broken")] == [head]
+    finally:
+        store.close()
+        hermes_undo.clear_state("broken")
+
+
+def test_persisted_title_and_literal_marker(monkeypatch):
+    from unittest.mock import Mock
+
+    db = Mock()
+    monkeypatch.setattr(title_generator, "_kanban_task_title", lambda: None)
+    monkeypatch.setattr(title_generator, "_auto_title_enabled", lambda: True)
+    for m in [row("new prompt", "wake"), row(turns.LEGACY_SUMMARY_PREFIX + " literal", "human")]:
+        title_generator.maybe_auto_title(db, "title", m["content"], [m], model_upgrade=False)
+    db.set_auto_title.assert_called_once_with("title", m["content"], source="derived")
+    pasted = row(turns.COMPRESSION_CONTINUATION_USER_CONTENT, "human")
+    assert _project_for_display([pasted])[0].get("display_kind") != "hidden"
 
 
 def test_old_reviews_keep_the_word_check():

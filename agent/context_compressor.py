@@ -1015,6 +1015,8 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
         keep = not is_compression_continuation_marker(msg) and not _synthetic_user_row(content)
         if facts := reader(msg):
             typed = _typed_user_text(_content_text_for_contains(facts.content))
+            if facts.kinds == {"steer"}:
+                typed = _turns.steer_display_text(msg) or typed
             keep = facts.choose(msg, "verbatim", keep, facts.human and bool(typed.strip()))
             if facts.mode == "on":
                 content = typed

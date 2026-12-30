@@ -24,7 +24,10 @@ def compaction_summary(message: Any) -> Optional[dict[str, Any]]:
     footer names (``None`` when it has none)."""
     if not is_compaction_summary_message(message):
         return None
-    text = ContextCompressor._strip_summary_prefix(flatten_message_text(message.get("content")))
+    from session_rules.origin import reader
+    facts = reader(message)
+    content = facts.summary if facts and facts.mode == "on" else message.get("content")
+    text = ContextCompressor._strip_summary_prefix(flatten_message_text(content))
     sections = {}
     for heading in _MODEL_ONLY_SECTIONS:
         start = text.find(heading)

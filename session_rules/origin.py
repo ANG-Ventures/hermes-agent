@@ -110,7 +110,7 @@ def legacy_origin(msg: Any) -> Optional[str]:
     if not isinstance(msg, Mapping) or msg.get("role") != "user":
         return None
     if turns._legacy_summary(msg):
-        return None if turns._legacy_split(msg)[1] is not None else "summary"
+        return None if turns._split_turn(msg)[1] is not None else "summary"
     if turns.uid_list(msg.get(turns.ABSORBED_MESSAGE_UIDS)) or turns.MERGED_TURN_PREFIX in msg:
         return None
     text = turns._content_text_for_contains(msg.get("content")).strip()
@@ -169,7 +169,7 @@ class Authorship:
     mode: str
     human: bool
     content: Any
-    summary: str | None
+    summary: Any
     kinds: frozenset
 
     def choose(self, msg, reader, old, new):
@@ -193,12 +193,17 @@ def reader(msg: Any) -> Authorship | None:
         return None
     metadata = msg.get("display_metadata")
     layout = isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata
-    if not layout and known_origin(msg.get(ORIGIN)) is None:
+    stored = known_origin(msg.get(ORIGIN))
+    content = msg.get("content")
+    joined = (layout or turns.MERGED_TURN_PREFIX in msg or turns.uid_list(msg.get(turns.ABSORBED_MESSAGE_UIDS))
+              or (stored in (None, "summary") and isinstance(content, str)
+                  and (turns._SUMMARY_END_MARKER in content or turns._MERGED_SUMMARY_DELIMITER in content)
+                  and turns._legacy_summary(msg)))
+    if not joined and stored is None:
         return None
     mode = _mode("message_origin")
     if mode not in ("on", "shadow"):
         return None
-    content = msg.get("content")
     if spans := spans_of(msg):
         live, summary, start = [], [], 0
         for kind, _, length in spans:
@@ -210,11 +215,18 @@ def reader(msg: Any) -> Authorship | None:
             start += length + 2
         return Authorship(mode, is_human(msg), "\n\n".join(live), "\n\n".join(summary) if summary else None,
                           frozenset(kind for kind, _, _ in spans))
-    if layout or turns.MERGED_TURN_PREFIX in msg or turns.uid_list(msg.get(turns.ABSORBED_MESSAGE_UIDS)):
+    if joined:
         # A stale stamp can describe only the first part. Recover a framed request by wording.
-        handoff, live = turns._legacy_split(msg)
-        if handoff is None or live is None:
+        handoff, live = turns._split_turn(msg)
+        if live is None:
+            if stored == "summary" and not layout and handoff is not None:
+                return Authorship(mode, False, content, content, frozenset({"summary"}))
             return None
+        if handoff is None:
+            rest = turns._without_merged_continuation_marker(content)
+            if rest == content:
+                return None
+            return Authorship(mode, True, rest, None, frozenset({None}))
         return Authorship(mode, True, live["content"], handoff["content"], frozenset({"summary", None}))
     kind = origin_of(msg)
     return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))

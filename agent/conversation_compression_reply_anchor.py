@@ -71,7 +71,9 @@ def _latest_reply_region(
             region_end -= 1
         elif region_end - 2 >= summary_floor:
             prev, closer = compressed[region_end - 2], original_messages[span_end]
-            prompts = [o for o in original_messages[:span_start] if isinstance(o, dict) and o.get("role") == "user"]
+            from session_rules.origin import human_answer
+            prompts = [o for o in original_messages[:span_start]
+                       if isinstance(o, dict) and human_answer(o, "anchor", o.get("role") == "user")]
             is_prompt = any(_same_visible_content(compressed[region_end - 1], o, _message_text(o).strip()) for o in prompts)
             closer_rid, closer_text = _durable_row_id(closer), _message_text(closer).strip()
             unique_closer = not any(

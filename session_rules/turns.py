@@ -768,7 +768,7 @@ def _handoff_only_content(content: Any) -> Any:
     return projected
 
 
-def _legacy_split(message: Any, facts=None) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+def _split_turn(message: Any, facts=None) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """Split a user row into ``(handoff_only, live_view)``; either may be None; fresh dicts."""
     if not isinstance(message, dict) or message.get("role") != "user":
         return None, None
@@ -790,7 +790,9 @@ def _legacy_split(message: Any, facts=None) -> tuple[Optional[dict[str, Any]], O
         # Hidden is the legacy compaction wrapper and doesn't hide an unwrapped human payload; other
         # kinds are synthetic.
         display_kind = message.get("display_kind")
-        candidate = None if display_kind and display_kind != "hidden" else _strip_context_summary_handoff_message(message) if facts else _legacy_strip(message)
+        if display_kind and display_kind != "hidden":
+            return handoff, None
+        candidate = message.copy() if facts else _legacy_strip(message)
         if candidate is None:
             return handoff, None
     elif message.get("display_kind") and message.get("display_kind") != STEER_DISPLAY_KIND:
@@ -868,12 +870,16 @@ def split_user_originated_turn(message):
     from session_rules import origin
     facts = origin.reader(message)
     if not facts:
-        return _legacy_split(message)
-    new = _legacy_split(message, facts)
+        return _split_turn(message)
+    new = _split_turn(message, facts)
     if facts.mode == "on":
         return new
-    old = _legacy_split(message)
-    facts.choose(message, "split", tuple(x is not None for x in old), tuple(x is not None for x in new))
+    old = _split_turn(message)
+
+    def shape(pair):
+        return tuple(None if x is None else len(flatten_message_text(x.get("content"))) for x in pair)
+
+    facts.choose(message, "split", shape(old), shape(new))
     return old
 
 
@@ -1038,11 +1044,14 @@ def shown_without_replay_frame(message: Any, shown: dict[str, Any]) -> dict[str,
 def is_compression_continuation_marker(message: Any) -> bool:
     """A user row that is only the compactor's continuation marker, in either wording: written for the
     model and typed by nobody, so no transcript shows it."""
-    return (
+    from session_rules import origin
+    old = (
         isinstance(message, Mapping) and message.get("role") == "user"
         and _content_text_for_contains(message.get("content")).strip()
         in (COMPRESSION_CONTINUATION_USER_CONTENT, _LEGACY_COMPRESSION_CONTINUATION_USER_CONTENT)
     )
+    facts = origin.reader(message) if old else None
+    return facts.choose(message, "marker", old, not facts.human) if facts else old
 
 
 def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[dict[str, Any]]:
@@ -1056,10 +1065,13 @@ def project_compaction_message_for_display(message: dict[str, Any]) -> Optional[
     """
     from session_rules import origin
     facts = origin.reader(message)
-    if facts and facts.mode == "on":
-        if not facts.human:
+    if facts:
+        if facts.mode == "shadow":
+            old = _legacy_strip(message) if not is_compression_continuation_marker(message) else None
+            facts.choose(message, "display", old is not None, facts.human)
+        elif not facts.human:
             return None
-        if facts.summary is None:
+        elif facts.summary is None:
             return shown_without_replay_frame(message, {**message, "content": facts.content})
     if not isinstance(message, dict) or is_compression_continuation_marker(message):
         return None

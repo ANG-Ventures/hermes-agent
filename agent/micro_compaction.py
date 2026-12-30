@@ -36,7 +36,10 @@ def _cc():
 
 
 def _is_summary_marker(entry: Any) -> bool:
-    return isinstance(entry, dict) and bool(entry.get(COMPRESSED_SUMMARY_METADATA_KEY))
+    from session_rules.origin import reader
+    old = isinstance(entry, dict) and bool(entry.get(COMPRESSED_SUMMARY_METADATA_KEY))
+    facts = reader(entry)
+    return facts.choose(entry, "micro", old, facts.summary is not None) if facts else old
 
 
 def _is_micro_marker(entry: Any) -> bool:

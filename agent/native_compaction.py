@@ -382,13 +382,15 @@ def prune_pre_checkpoint_items(
         if facts:
             keep = facts.choose(author, "native", item.get("role") == "user", facts.human)
             if facts.mode == "on" and item is not brief:
-                if enable_summary_retention and isinstance(facts.summary, str):
-                    _retain_summary(facts.summary, {"type": "message", "role": "user", "content": facts.summary})
+                if enable_summary_retention and facts.summary is not None:
+                    summary = flatten_message_text(facts.summary)
+                    _retain_summary(summary, {"type": "message", "role": "user", "content": summary})
                 if not keep:
                     continue
                 if facts.content != author.get("content"):
                     item = {**item, "content": facts.content}  # sidecar-exempt: native Responses item
-        if not (facts and facts.mode == "on") and enable_summary_retention and isinstance(source, dict) and _is_summary_item(source):
+        by_words = not facts or facts.mode != "on"
+        if by_words and enable_summary_retention and isinstance(source, dict) and _is_summary_item(source):
             text = flatten_message_text(source.get("content"))
             _src_role = source.get("role")
             _retain_summary(text if text.strip() else None,
@@ -398,7 +400,7 @@ def prune_pre_checkpoint_items(
         # Typed non-message items never carry role=user or a summary flag.
         if "type" in item and item.get("type") != "message":
             continue
-        is_summary = enable_summary_retention and not (facts and facts.mode == "on") and _is_summary_item(item)
+        is_summary = enable_summary_retention and by_words and _is_summary_item(item)
         is_user = item.get("role") == "user"
         if not is_user and not is_summary:
             continue
