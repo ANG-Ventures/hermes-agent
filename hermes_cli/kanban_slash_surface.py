@@ -8,7 +8,9 @@ narrow what the call may do: a terminal claims nothing.
 """
 from __future__ import annotations
 
+import argparse
 import contextvars
+import os
 from typing import Optional
 
 # Set by ``kanban.run_slash`` for a ``/kanban`` typed in the CLI or TUI (never
@@ -30,6 +32,19 @@ def slash_surface() -> Optional[str]:
     if kb._process_is_gateway():
         return GATEWAY
     return WEB_CHAT if kanban.WEB_CHAT_SURFACE.get() else None
+
+
+def operator_flag_refusal(verb: str, args: argparse.Namespace) -> Optional[str]:
+    """Why ``create``/``edit`` refuses an override of one of its body checks: those are for a terminal, never for a
+    gateway chat, a browser ``/kanban`` or a CLI child run for a browser request. None: no such flag, or a terminal."""
+    from hermes_cli import kanban, kanban_db as kb
+    if not (kb.asked_from_gateway() or kanban.WEB_CHAT_SURFACE.get()
+            or (os.environ.get(kanban.WEB_CHAT_ENV) or "").strip() not in ("", "0")):
+        return None
+    for dest in ("requires_unknown_ok", "studio_pin_ok", "retired_repo_ok"):
+        if (getattr(args, dest, None) or "").strip():
+            return f"kanban {verb}: --{dest.replace('_', '-')} is an operator CLI flag; run it from a terminal"
+    return None
 
 
 def forwarded_slash(rest: str, *, surface: Optional[str], session_id: Optional[str] = None,

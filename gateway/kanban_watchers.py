@@ -2296,8 +2296,8 @@ class GatewayKanbanWatchersMixin:
                 from gateway import kanban_lifecycle_inbox as _li
 
                 lane_dedupe.solo = _li.foreign_card
-                lane_dedupe.plan(deliveries)
-                for d in _settle.each_delivery(deliveries):
+                _settle.with_memory(self, lane_dedupe).plan(deliveries)
+                async for d in _settle.each_delivery(self, deliveries):
                     sub = d["sub"]
                     task = d["task"]
                     board_slug = d.get("board")

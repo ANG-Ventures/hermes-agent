@@ -476,6 +476,19 @@ def sub_op(board: Optional[str], op: str, sub: dict, **extra: Any) -> Any:
                 conn.close()
 
 
+def rewind_together(board: Optional[str], rows: list[tuple[dict, int, int]]) -> bool:
+    """Undo the claims ``(sub, claimed cursor, old cursor)`` of one board in one transaction: all of them or, when it
+    raises, none. False: the board is on another computer, whose code may know only the call for one claim."""
+    from hermes_cli import kanban_coordinator as kco
+    if kco.away() is not None:
+        return False
+    with _pin_first(), contextlib.closing(_kbc().connect(board=board)) as conn:
+        _kbn().rewind_notify_cursors(conn, [
+            {**_sub_key(sub), "claimed_cursor": cursor, "old_cursor": old, "claim": sub.get("open_claim") or None}
+            for sub, cursor, old in rows])
+    return True
+
+
 def _wake_mode(sub):
     from hermes_cli import record_switch
 
@@ -1302,8 +1315,11 @@ class _Collector:
             tries = claim.tries
         elif _claimant_lives(claim):
             # On another computer it may be dead all the same, and here it may hang: news on the card do not wait for it.
+            # On the batch's last try they do: the count stays at the cap, so a takeover would be one more last try. That
+            # is until FOREIGN_CLAIM_S (an hour) after the claim when the claimant is on another computer, and until its
+            # process ends when it is here; then the batch is given up with a page and a comment, and the news go out.
             elsewhere = not claim.claimant.startswith(f"{_claim_host()}|") or time.time() - claim.at > FOREIGN_CLAIM_S
-            if not elsewhere or not news():
+            if claim.tries >= MAX_CLAIMS or not elsewhere or not news():
                 return None
         elif claim.tries >= MAX_CLAIMS:
             try:
