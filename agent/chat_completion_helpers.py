@@ -618,8 +618,7 @@ def _emit_aux_api_call_record(
     api_mode: str,
     route_id: Optional[str] = None,
     pool_headers: Optional[dict[str, str]] = None,
-    base_url: Optional[str] = None,
-    wire_sub_key: Optional[str] = None,
+    base_url: Optional[str] = None, wire_sub_key: Optional[str] = None,
 ) -> None:
     """Ledger one auxiliary-model call under the turn that made it.
 
