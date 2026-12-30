@@ -27,9 +27,17 @@ def _healthy(request):
                           content=(body + "data: [DONE]\n\n").encode())
 
 
+class _Cut(httpx.SyncByteStream):
+    """A relay that dies after it accepted the request, before the first token."""
+
+    def __iter__(self):
+        raise httpx.ReadError("connection reset")
+        yield
+
+
 @pytest.fixture
 def run(tmp_path, monkeypatch):
-    """``run(chain, elr=..., elr_replies=[...])`` plays one turn (``elr_replies``: DEAD_2's statuses, then it refuses); returns (result, relay waits, ports asked, other waits)."""
+    """``run(chain, elr=..., elr_replies=[...])`` plays one turn (``elr_replies``: DEAD_2's statuses or "cut", then it refuses); returns (result, relay waits, ports asked, other waits)."""
     def _run(chain, *, elr=DEAD_2, elr_replies=(), listening=()):
         home = tmp_path / "home"
         home.mkdir()
@@ -50,6 +58,9 @@ def run(tmp_path, monkeypatch):
             if request.url.port == 13:
                 return _healthy(request)
             if request.url.port == 11 and replies:
+                if replies[0] == "cut":
+                    replies.clear()
+                    return httpx.Response(200, request=request, headers={"content-type": "text/event-stream"}, stream=_Cut())
                 return httpx.Response(replies.pop(0), request=request, json={"error": {"message": "down"}})
             raise httpx.ConnectError("refused", request=request) from ConnectionRefusedError(111, "refused")
 
@@ -94,9 +105,11 @@ def test_a_rung_on_the_refused_address_is_skipped_for_the_healthy_one(run):
     assert ports[-1] == 13
 
 
-def test_a_last_rung_that_answers_with_an_outage_keeps_the_recovery_ladder(run):
-    """The 503 counts even when the same rung refuses its next connection."""
-    result, _waits, _ports, ladder = run(OPUS, elr_replies=[503])
+@pytest.mark.parametrize("reply", [503, "cut"])
+def test_a_last_rung_that_fails_another_way_keeps_the_recovery_ladder(run, reply):
+    """It counts even when the same rung refuses its next connection, also when a stream was cut
+    and its retry inside the same API call is refused (the turn then only sees the refusal)."""
+    result, _waits, _ports, ladder = run(OPUS, elr_replies=[reply])
 
     assert "ladder" in ladder
     assert "No model provider accepted" not in result["final_response"]
