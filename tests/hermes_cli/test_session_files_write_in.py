@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
+import time
 import zipfile
 from argparse import Namespace
 from contextlib import closing
@@ -166,7 +168,9 @@ def test_an_import_of_session_files_without_a_state_db_writes_none_and_says_inco
 
     assert _import(archive) == 1
     assert _place(home).read_bytes() == before and _named(home) == ["one"]
-    assert "the archive holds no state.db of its home; it was not imported" in capsys.readouterr().out
+    assert "the archive holds no state.db of its home" in capsys.readouterr().out
+    (kept,) = _replaced(home)  # carried, never dropped: no registry names it
+    assert _texts(kept) == ["before the heat", "in the archive's file"]
 
 
 def test_an_import_leaves_out_the_file_a_fold_left_behind_and_says_so(home, tmp_path, capsys):
@@ -180,8 +184,8 @@ def test_an_import_leaves_out_the_file_a_fold_left_behind_and_says_so(home, tmp_
     assert _import(archive) is None
     assert "a session's own file that the archive's state.db does not name" in capsys.readouterr().out
     assert _texts(home / "state.db") == ["before the heat", "first heat"] and not _place(home).exists()
-    (kept,) = _replaced(home)
-    assert _texts(kept) == ["before the heat", "first heat", "only in the file of the second heat"]
+    assert sorted(map(_texts, _replaced(home))) == [  # the archive's file, carried, and the live one, set aside
+        ["before the heat", "first heat"], ["before the heat", "first heat", "only in the file of the second heat"]]
 
 
 def test_a_keep_host_import_keeps_the_files_it_set_aside(home, tmp_path):
@@ -284,10 +288,88 @@ def test_a_fold_removes_no_folder_it_did_not_make(home, tmp_path):
     killed.mkdir()
     backup_restore.mark_staging(killed)
     (killed / "state.db").write_bytes(b"a copy")
+    _aged(killed, home / ".state-whole-notes")
 
     assert _import(archive) is None
     assert (home / ".state-whole-notes" / "notes.txt").read_text(encoding="utf-8") == "the only copy"
     assert sorted(path.name for path in home.glob(".state-whole-*")) == [".state-whole-notes"]
+
+
+def _aged(*folders: Path) -> None:
+    two_days_ago = time.time() - 2 * 24 * 3600
+    for folder in folders:
+        os.utime(folder, (two_days_ago, two_days_ago))
+
+
+def _plain_archive(home, tmp_path) -> Path:
+    """An archive whose ``state.db`` names no session in a file: what every default home's backup holds."""
+    staged, archive = tmp_path / "plain-staged.db", tmp_path / "plain.zip"
+    _copy(home / "state.db", staged)
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.write(staged, "state.db")
+    return archive
+
+
+def test_the_next_run_removes_the_marked_staging_folders_a_killed_run_left_a_day_ago(home, tmp_path):
+    """Reader of #2277, leftovers: a killed run's folder holds a full ``state.db`` and stayed for good, because it
+    was only looked for when the incoming ``state.db`` names a file. A marked folder younger than a day may be a
+    running import's; one with no marker is not this code's."""
+    archive = _plain_archive(home, tmp_path)
+    for name in (".state-whole-old", ".import-session-old", ".state-whole-young", ".import-session-young",
+                 ".import-session-theirs"):
+        (home / name).mkdir()
+        (home / name / "state.db").write_bytes(b"a copy")
+        if not name.endswith("theirs"):
+            backup_restore.mark_staging(home / name)
+    _aged(home / ".state-whole-old", home / ".import-session-old", home / ".import-session-theirs")
+
+    assert _import(archive) is None
+    assert sorted(path.name for path in home.glob(".*-*") if path.name.startswith((".state-whole-", ".import-"))) == [
+        ".import-session-theirs", ".import-session-young", ".state-whole-young"]
+
+
+def _before_any_heat(home, tmp_path) -> bytes:
+    staged = tmp_path / "before-any-heat.db"
+    _copy(home / "state.db", staged)
+    return staged.read_bytes()
+
+
+def test_an_import_carries_a_session_file_its_state_db_does_not_name_into_a_new_home(home, tmp_path, capsys):
+    """Reader of #2277, B1: the update guard restored ``state.db`` and left the session's file at its place, a
+    backup carried that file, and the archive is imported on a new machine. The file holds the only copy of the
+    turns since; it is kept in ``sessions/.trash`` and the reason given is what happened."""
+    state = _before_any_heat(home, tmp_path)
+    _heated(home, "only in the file")
+    archive = _archive(home, tmp_path, state=False, extra={"state.db": state})
+    shutil.rmtree(home / "sessions")
+    for side in ("", "-wal", "-shm"):
+        (home / f"state.db{side}").unlink(missing_ok=True)
+
+    assert _import(archive) is None
+    out = capsys.readouterr().out
+    assert _texts(home / "state.db") == ["before the heat"] and _named(home) == [] and not _place(home).exists()
+    (kept,) = _replaced(home)
+    assert _texts(kept) == ["before the heat", "only in the file"]
+    assert "a fold left it behind" not in out and str(kept) in out
+    assert not list(home.glob(".import-session-*"))
+
+
+def test_an_import_of_a_state_db_no_release_reads_says_that_and_not_session_file(home, tmp_path, capsys):
+    """Reader of #2277, A2: an unknown schema format in the header. No session is in a file there."""
+    staged = tmp_path / "format.db"
+    _copy(home / "state.db", staged)
+    with staged.open("r+b") as stream:
+        stream.seek(44)
+        stream.write((9).to_bytes(4, "big"))
+    archive = tmp_path / "format.zip"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.write(staged, "state.db")
+    before = _texts(home / "state.db")
+
+    assert _import(archive) == 1
+    out = capsys.readouterr().out
+    assert "cannot be read as a session database" in out and "names a session in a file of its own" not in out
+    assert _texts(home / "state.db") == before
 
 
 def test_an_import_into_a_home_with_no_state_db_publishes_a_whole_one(home, tmp_path):
@@ -587,6 +669,48 @@ def test_a_snapshot_state_db_that_cannot_be_opened_is_judged_as_before(tmp_path,
     assert "Failed to restore state.db" in caplog.text and "cannot be made whole" not in caplog.text
 
 
+def test_a_restore_carries_a_session_file_the_snapshots_state_db_does_not_name(home, caplog):
+    """Reader of #2277, B1: a snapshot of an earlier release lists a session's file that its ``state.db`` does
+    not name. It is kept in ``sessions/.trash`` with its turns, and that is logged; the snapshot is not written in."""
+    snapshot = create_quick_snapshot(hermes_home=home)
+    _heated(home, "turn only in the file")
+    folder, rel = home / "state-snapshots" / snapshot, _place(home).relative_to(home).as_posix()
+    _copy(_place(home), folder / rel)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["files"][rel] = (folder / rel).stat().st_size
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    held = _tree(folder)
+    _written(home, "after the snapshot")
+
+    with caplog.at_level("WARNING"):
+        assert restore_quick_snapshot(snapshot, hermes_home=home) is True
+    persistence_assembly.close_all_stores()
+    assert _texts(home / "state.db") == ["before the heat"] and _named(home) == [] and not _place(home).exists()
+    assert sorted(map(_texts, _replaced(home))) == [  # the snapshot's file, carried, and the live one, set aside
+        ["before the heat", "turn only in the file"], ["before the heat", "turn only in the file", "after the snapshot"]]
+    assert "does not name" in caplog.text and _tree(folder) == held and not list(home.glob(".import-session-*"))
+
+
+def test_a_restore_in_a_process_that_loaded_the_storage_code_before_the_update_is_refused_in_words(
+        tmp_path, monkeypatch, capsys):
+    """Reader of #2277, mixed code: a chat left open over an update holds the storage code of the release before,
+    which cannot say which sessions a ``state.db`` names. The restore refuses and says to restart."""
+    from persistence.sqlite.admin.store import SQLiteStoreAdmin
+
+    home = tmp_path / "plain"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    store = persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home))
+    seed_session(store, "one", "telegram")
+    persistence_assembly.close_all_stores()
+    snapshot = create_quick_snapshot(hermes_home=home)
+    before = (home / "state.db").read_bytes()
+    monkeypatch.delattr(SQLiteStoreAdmin, "sessions_named_in_files")
+
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    assert "restart" in capsys.readouterr().out and (home / "state.db").read_bytes() == before
+
+
 # update guard
 
 
@@ -640,3 +764,22 @@ def test_the_guard_leaves_the_files_at_their_places_when_the_damaged_registry_ca
     assert "Auto-restored from snapshot" in capsys.readouterr().out
     assert _named(home) == [] and _replaced(home) == []
     assert _texts(_place(home)) == ["before the heat", "since the snapshot"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read-only file")
+@pytest.mark.platforms("posix")
+def test_the_guard_says_its_result_when_a_file_the_damaged_state_db_named_cannot_be_written(home, capsys):
+    """Reader of #2277, B2: the file cannot be brought up to date, so it is not moved. That is said, and the
+    guard goes on to its own result."""
+    snapshot = create_quick_snapshot(hermes_home=home)
+    _heated(home, "since the snapshot")
+    _damage(home / "state.db", "gateway_routing")
+    _place(home).chmod(0o444)
+    _place(home).parent.chmod(0o555)
+    try:
+        _guard(home, snapshot)
+    finally:
+        _place(home).parent.chmod(0o700)
+    out = capsys.readouterr().out
+    assert "Auto-restored from snapshot" in out and "its file was not set aside and is still at its place" in out
+    assert _named(home) == [] and _texts(_place(home)) == ["before the heat", "since the snapshot"]

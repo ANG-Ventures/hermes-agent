@@ -4,6 +4,7 @@ registry aside, and whether a file is a session's own by its own word."""
 
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import closing
 
@@ -125,3 +126,43 @@ def test_a_file_is_a_sessions_own_by_its_own_word_not_by_its_place(lab):
     assert _file_admin(session_file.path_for(home, "one")).is_session_file() is True
     assert _file_admin(theirs).is_session_file() is False
     assert _file_admin(home / "state.db").is_session_file() is False
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a read-only file")
+def test_a_file_that_cannot_be_written_is_named_and_the_rest_are_still_set_aside(lab):
+    """Reader of #2277, B2: SQLite's own error for a read-only file is a reason to leave that file, not the end
+    of the call: the caller has replaced ``state.db`` by then."""
+    home, door = lab
+    for session_id in ("one", "two"):
+        door.heat_session(session_id)
+        with closing(sqlite3.connect(session_file.path_for(home, session_id))) as conn:
+            conn.execute("INSERT INTO messages (session_id, role, content, timestamp, message_uid) "
+                         "VALUES (?, 'user', 'only in the file', 9.0, ?)", (session_id, f"u-{session_id}"))
+            conn.commit()
+    persistence_assembly.close_all_stores()
+    stuck = session_file.path_for(home, "one")
+    stuck.chmod(0o444)
+    stuck.parent.chmod(0o555)
+    try:
+        done = _file_admin(home / "state.db").set_session_files_aside(["one", "two"])
+    finally:
+        stuck.parent.chmod(0o700)
+    assert [session_id for session_id, _why in done.left] == ["one"] and stuck.exists()
+    assert [kept.name.split(".")[0] for kept in done.moved] == ["two"]
+
+
+def test_a_session_file_no_registry_names_is_kept_in_the_trash_of_a_home_that_has_none(lab, tmp_path):
+    """Reader of #2277, B1: what an import or a restore does with a session's file that came with no registry
+    naming it. The home may never have had a session file."""
+    home, door = lab
+    door.heat_session("one")
+    persistence_assembly.close_all_stores()
+    taken, fresh = tmp_path / "one.db", tmp_path / "fresh"
+    with closing(sqlite3.connect(session_file.path_for(home, "one"))) as source, closing(sqlite3.connect(taken)) as target:
+        source.backup(target)
+
+    kept = _file_admin(taken, read_only=False).keep_aside(fresh)
+    assert kept.parent == fresh / "sessions" / ".trash" and kept.name.startswith("one.db.") and kept.name.endswith(".replaced")
+    assert not taken.exists()
+    with closing(sqlite3.connect(kept)) as conn:
+        assert [row[0] for row in conn.execute("SELECT content FROM messages")] == ["one before the heat"]
