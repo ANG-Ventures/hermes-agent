@@ -809,3 +809,15 @@ def test_a_transcript_of_a_chat_that_is_not_there_is_refused(store, mode):
     with pytest.raises(SessionRowMissing):
         store.messages.replace_transcript("never", [NewMessage(role="user", content="x")], mode)
     assert _rows(store) == {"kept": 12}
+
+
+def test_a_copy_that_stays_takes_the_display_order_it_had_after_a_plain_delete(store):
+    """A compaction keeps an archived copy of a live row, in the display slot of the first of the two."""
+    _chat(store, "gone", "heron", messages=3)
+    holder = raw_holder(store)
+    first, second, third = store.messages.active_message_ids("gone")
+    holder._execute_write(lambda conn: conn.execute(
+        "UPDATE messages SET display_identity=(SELECT display_identity FROM messages WHERE id=?1), display_order=?1, active=0, "
+        "compacted=1 WHERE id=?2", (first, third)))
+    _retry(store, [])
+    assert [tuple(row) for row in holder._read_all("SELECT id, display_order FROM messages WHERE session_id='gone'")] == [(third, third)]
