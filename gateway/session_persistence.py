@@ -417,13 +417,10 @@ class ConversationWriter:
             self._renames_read = None
             conversations.ensure()
         self._follow_recorded_renames()
+        skip = self._backfill_skips(routes, waiting, saved)
+        self._write_list(waiting, routes, skip)
         due = [(key, route) for key, route in routes.items()
-               if key in saved and route is not None and self._written.get(key) != route.row()]
-        candidates = due + [(item.key, item.route) for item in waiting if isinstance(item, _Installed)]
-        skip = conversations.backfill_skips(getattr(store, "_routing_home", None),
-                                            ((self._profile_of(k), k, r) for k, r in candidates))
-        self._write_list([item for item in waiting if not isinstance(item, _Installed) or item.key not in skip], routes)
-        due = [(k, r) for k, r in due if k not in skip and self._written.get(k) != r.row()]
+               if key in saved and key not in skip and route is not None and self._written.get(key) != route.row()]
         for key, route in sorted(due, key=lambda item: item[1].used_at, reverse=True):  # as in _list_sessions
             self._attempt(self._record, key, route, routes)
         for key in self._written.keys() - routes.keys():
@@ -436,16 +433,28 @@ class ConversationWriter:
             logger.warning("gateway.session: %d changes that were waiting for the conversation store were lost: their "
                            "sessions lead to no conversation, or a chat got a second id", lost)
 
-    def _write_list(self, waiting: list[_Transition], routes: dict[str, Optional[_Route]]) -> None:
+    def _backfill_skips(self, routes, waiting, saved) -> set[str]:
+        home = getattr(self._store, "_routing_home", None)
+        if not home or record_switch.mode("conversation_address") == "off":
+            return set()
+        candidates = [(k, r) for k, r in routes.items() if k in saved and r and self._written.get(k) != r.row()]
+        for item in waiting:
+            if isinstance(item, _Installed):
+                candidates.append((item.key, item.route))
+            elif isinstance(item, _Moved):
+                candidates.extend((item.new_key, r) for _, r in item.old)
+        return conversations.backfill_skips(home, ((self._profile_of(k), k, r) for k, r in candidates))
+
+    def _write_list(self, waiting: list[_Transition], routes: dict[str, Optional[_Route]], skip: set[str]) -> None:
         for item in waiting:
             with self._cv:
                 if item not in self._waiting:
                     continue  # dropped from a full list, or told anew under a new name: the next pass has that one
-            if isinstance(item, _Moved):
+            if isinstance(item, _Moved) and item.new_key not in skip:
                 self._attempt(self._fold, item, routes)
             elif isinstance(item, _Renamed):
                 self._attempt(self._rename, item.rename, True)
-            elif self._written.get(item.key) != item.route.row():
+            elif isinstance(item, _Installed) and item.key not in skip and self._written.get(item.key) != item.route.row():
                 self._attempt(self._record, item.key, item.route, routes)
             with self._cv, contextlib.suppress(ValueError):  # gone meanwhile, as above
                 self._waiting.remove(item)

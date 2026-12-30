@@ -321,17 +321,20 @@ def _serves(home: Path, profile: str) -> bool:
     status = read_runtime_status(home / "gateway_state.json") or {}
     if not pid or status.get("pid") != pid:
         return False
-    return profile in (status.get("served_profiles") or [profile_name_for_home(home) or "default"])
+    roster = status.get("served_profiles")
+    if roster == [] and status.get("multiplex_standalone_reason"):
+        return profile == profile_name_for_home(home)
+    return isinstance(roster, list) and profile in roster
 
 
 def _peer_claims(home: Path, profiles: set[str]):
     from gateway.session import SessionSource
-    from persistence_assembly import open_persistence_reader
+    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
     from session_keys import profile_from_session_key
 
     root = fleet_home_for(home)
     for peer in (root, *(root / "profiles").glob("*")):
-        if peer.resolve() == home.resolve() or not (peer / "state.db").is_file():
+        if not peer.is_dir() or peer.resolve() == home.resolve() or not store_exists(profile_scope(home=peer)):
             continue
         with open_persistence_reader(peer) as reader:
             rows = reader.routing.load_routing_entries(routing_scope=str((peer / "sessions").resolve()))
@@ -354,8 +357,6 @@ def _claim(profile, key, origin):
 
 def backfill_skips(home: Path, candidates) -> set[str]:
     """Preflight both writers before the first upsert; a missing holder in this process proves nothing."""
-    if not home or record_switch.mode("conversation_address") == "off":
-        return set()
     local = {}
     for profile, key, route in candidates:
         if route and route.origin.chat_id and route.origin.platform.value != "local":
