@@ -1439,13 +1439,16 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never an empty one over it
         return self._native_values(issue)[0] != str(rev.payload["state"]["status"]).capitalize()
 
-    def _unrecorded(self: Any, issue: dict, previous: Optional[dict]) -> Optional[dict]:
-        """``issue`` as Linear has it, if it has no record of ours there. An attachment that only a link queued earlier in
-        this batch would make is none: it names no card, and the pre-read had nothing to judge a person's move by."""
-        if previous is None:
-            return issue
-        read = None if previous.get("card") or self._pre is None else self._pre["issue"].get(issue["id"])
-        return read if read is not None and self._meta(read) is None else None
+    def _recorded(self: Any, issue: Optional[dict]) -> tuple:
+        """``(issue, record, rest)``: our record on ``issue``, None if it has none there. An attachment that names no card is
+        none, of an earlier sync or queued in this batch: only a link made it, and it says nothing of whose move anything is.
+        ``issue`` is then the one without it, and ``rest`` what the new record keeps of it."""
+        meta, rest = self._writable_meta(issue), {"comments": {}, "links": {}}
+        if meta is None or meta.get("card"):
+            return issue, meta, rest
+        own, listed = self._url(str(meta.get("task_id"))), issue["attachments"]
+        return ({**issue, "attachments": {**listed, "nodes": [n for n in listed["nodes"] if n.get("url") != own]}}, None,
+                {k: meta.get(k) or {} for k in rest})
 
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
@@ -1461,7 +1464,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if self.large and issue is not None:
             self._before_update[iid] = self._issue_tuple(issue)
         native = self._native_issue(rev.key) == iid
-        previous = self._writable_meta(issue)
+        issue, previous, rest = self._recorded(issue)
         if self.large and previous is not None and self._card_record(issue, rev.key, bare=True) is None:
             raise TransportRefused("card_record_unverified")
         ack = self._issue_ack(iid)
@@ -1485,7 +1488,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             live_status, live_priority = self._native_values(issue)
             if not isinstance(live_status, str) or type(live_priority) is not int or live_priority not in _PRIORITY_IN:
                 raise TransportRefused("native_workflow_unreadable")
-            self._put_meta(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {},
+            self._put_meta(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, **rest,
                                          "native": iid, "native_kept": self._first_kept(rev, live_status, live_priority),
                                          "card": {"id": st["id"], "title": title, "body": body,
                                                   "status": st["status"], "priority": st["priority"]}})
@@ -1502,7 +1505,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 issue = self._read_retry(lambda: self._issue(iid))
                 if issue is None:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
-                previous = self._writable_meta(issue)
+                issue, previous, rest = self._recorded(issue)
                 if previous is None:
                     unsent_status = self._lost_record(rev, issue, fields)
                 elif not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
@@ -1522,8 +1525,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                     update.pop(field)
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
-        elif (bare := self._unrecorded(issue, previous)) is not None:
-            unsent_status = self._lost_record(rev, bare, fields)
+        elif previous is None:
+            unsent_status = self._lost_record(rev, issue, fields)
         else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
             unsent = lo.unsent_fields(self.conn, rev.key, st) | (
                 {"priority"} if issue.get("priority") == fields["priority"] else set())
@@ -1577,7 +1580,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
         self.owned.add(iid)
-        meta = previous or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
+        meta = previous or {"schema": SCHEMA, "task_id": rev.key, **rest}
         if "native_kept" in meta:
             meta["native_kept"] = kept
         meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],

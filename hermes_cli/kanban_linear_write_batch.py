@@ -15,7 +15,7 @@ from collections import deque
 from datetime import datetime
 from typing import Any, Optional
 
-from hermes_cli import kanban_linear_in as li, kanban_linear_out as lo, kanban_linear_quota as lq
+from hermes_cli import kanban_linear_in as li, kanban_linear_intake as intake, kanban_linear_out as lo, kanban_linear_quota as lq
 
 _FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"rate ?limit")   # Linear's own words
 
@@ -84,6 +84,8 @@ class WriteBatch:
         # Native intake retains the person's workflow: the state it was taken in with is no request, a later one is.
         # The claim door still requires the actual state to match local execution.
         kept = meta.get("native_kept") if meta.get("native") == issue.get("id") else None
+        if not meta.get("card") and local in ("triage", intake.STAGED_STATUS) and self._native_issue(self._sent("card", rid=issue["id"]) or ""):
+            kept = {"status": live}   # our record was lost: the new one keeps it so (``_first_kept``)
         baseline = (kept or {}).get("status", str(prior).capitalize())
         if not isinstance(live, str) or not live.strip():
             return "unknown"

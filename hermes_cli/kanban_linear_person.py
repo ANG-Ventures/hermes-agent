@@ -625,6 +625,20 @@ def _judge_again(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, rem
                                   remote.get("record_lost"))
 
 
+def release_reads(transport: Any, card: str, rid: Optional[str]) -> tuple:
+    """``(first, second, undecided)``: the two reads of ``card``'s issue a release goes by. Where they show no record of ours it
+    is written first, for no flush does that for a held card (``undecided``: what :meth:`PersonEdits.put_record_back` says)."""
+    def reads() -> list:
+        return [transport.read("card", rid) if rid else None for _ in range(2)]
+    first, second = reads()
+    put_back = getattr(transport, "put_record_back", None)
+    recorded = first is not None and first["state"].get("id") is not None   # a receipt or a link alone reads without one too
+    if put_back is None or not rid or recorded and lo.confirmed_guard(transport.conn, card, "priority") is not None:
+        return first, second, False
+    undecided = put_back(card, rid)
+    return (first, second, False) if undecided is None else (*reads(), undecided)
+
+
 def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, first: dict, stands: str) -> dict:
     """``linear-release`` on a ``person_edits`` board: it settles the fields its hold names and nothing else; the next flush
     judges the rest, and a poll imports a priority that only the person changed. ``person``: Linear's go into the card,
@@ -674,7 +688,15 @@ def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, fi
         whose = "the board's" if stands == "agent" else "this issue's"
         kept = " and ".join(_named(reason)) or ("text and priority" if held_priority else "text")
         _end_hold(conn, card, f"it was released with `--stands {stands}`, which keeps {whose} {kept}")
-    return found
+    return {**found, "over": " and ".join(_NAMES[f] for f in take)}
+
+
+def going_over(conn: sqlite3.Connection, card: str) -> str:
+    """What the flush after an agent release of ``card`` sends over Linear's, for the release to say. Not on a ``person_edits``
+    board, where :func:`release` says what it decided."""
+    mine = _guards(conn, card, lo._text_values(lo._guarded(lo._payload("card", card, cap._state(conn, "card", card))) or {}))
+    conf = _stored(conn, card)[0]
+    return " and ".join(_NAMES[f] for f in lo.GUARDED if mine[f] != conf[f])
 
 
 # --- a hold is said in Linear -----------------------------------------------------------------------------------------
@@ -1054,6 +1076,45 @@ class PersonEdits:
         """Linear's description under the card's own ``header``. One with no line end (a card created without a body) gets a
         blank line, or the first words of ``text`` would be part of it; ``lo._linear_text`` takes that off again."""
         return header + (lo.HEADER_GAP if header and text and not header.endswith("\n") else "") + text
+
+    def put_record_back(self: Any, card: str, rid: str) -> Optional[bool]:
+        """Write our record, and nothing else, on the issue of a held ``card`` that lost it; None: it is there whole, or there is
+        no issue. Its texts are Linear's: what the release and the flush after it go by is on the board. A status that differs is
+        not in it (``_lost_record``), and is asked about first. ``LinearOutRefused``: not written. True: nothing says any more
+        whose Linear's priority is, so it is the release's to decide, named in the hold or not."""
+        from hermes_cli.kanban_linear_moves import bare
+        from hermes_cli.kanban_linear_transport import SCHEMA, LinearError, TransportRefused, _project, linear_id
+        rev = _revision(self.conn, card, rid)
+        try:
+            issue, record, rest = self._recorded(self._issue(linear_id(rid)))
+        except TransportRefused:   # in another team, or its links cannot be read
+            return None
+        if rev is None or issue is None or record is not None and not bare(record["card"]):
+            return None
+        iid, st, native = issue["id"], rev.payload["state"], self._native_issue(card) == issue["id"]
+        kept = self._first_kept(rev, *self._native_values(issue)) if native else {}
+        undecided = "priority" not in kept if native else lo.confirmed_guard(self.conn, card, "priority") is None
+        if record is not None:
+            return undecided
+
+        def text(field: str, value: Any) -> str:
+            try:
+                return _project(field, value, self.real_text, large=self.large, released=self._released("card", card))
+            except TransportRefused:
+                return ""   # it may not go into a record: there it is one that a person changed since, which it is
+        entry = {"id": card, "title": text("title", issue.get("title")), "body": text("body", issue.get("description") or "")}
+        if native or not self._status_request(issue, {}, st["status"]):
+            entry.update(status=st["status"], priority=st["priority"])
+        own = {"native": iid, "native_kept": kept} if native else {}
+        try:
+            if not lo.included(self.conn, card) or not self._complete_attachments(issue) or self._foreign_record(issue):
+                raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never a new one over it
+            self._put_meta(iid, card, {"schema": SCHEMA, "task_id": card, **rest, **own, "card": entry})
+            self._read_retry(lambda: self._issue(iid), lambda now: self._recorded(now)[1] is not None)
+        except (TransportRefused, LinearError) as exc:
+            raise lo.LinearOutRefused("linear_conflict_unstable", f"refused: {card} is still held. Our record on its Linear issue "
+                                      f"was lost and could not be written again ({exc}); release again later") from None
+        return undecided
 
     def recorded_body(self: Any, rev: lo.Revision) -> Optional[str]:
         """The description our record on the issue of card ``rev`` says we sent."""

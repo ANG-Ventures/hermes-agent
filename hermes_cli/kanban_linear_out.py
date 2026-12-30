@@ -1558,7 +1558,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused("linear_no_conflict", f"refused: {card} has no recorded conflict; nothing changed")
         row = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
                            (card,)).fetchone()
-        first, second = (transport.read("card", str(row[0])) if row else None for _ in range(2))
+        from hermes_cli import kanban_linear_person as person
+        first, second, undecided = person.release_reads(transport, card, row and str(row[0]))
         found = _texts(first)
         if first is None or found is None or first != second:
             raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
@@ -1573,8 +1574,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         # equals), ``agent`` sends the local one over it. Otherwise the local priority stands either way.
         prior = _rows(conn, card).get("priority", (None,))[0]
         prior = first.get("initial_priority", prior)
-        held_priority = " priority " in f"{reason} " or (
-            prior is not None and prior != _guard("priority", live["priority"]))
+        held_priority = undecided or " priority " in f"{reason} " or prior not in (None, _guard("priority", live["priority"]))
         if getattr(transport, "person_edits", False):
             return person.release(conn, transport, card, reason, first, stands)
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
@@ -1612,7 +1612,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                              (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
                 kb.sync_body(conn, card, found["body"], local or "")
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
-    return found
+    return {**found, "over": person.going_over(conn, card)}
 
 
 def _gating_parents(conn: sqlite3.Connection, task_id: str) -> list[str]:
