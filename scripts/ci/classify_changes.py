@@ -238,6 +238,9 @@ _PY_RELEVANT_CONTRACT_FILES = {
     "apps/desktop/src/lib/desktop-slash-registry.json",
     # tests/tui_gateway/test_show_reasoning_display_gate.py (card-tool names vs the gateway lifecycle set)
     "apps/desktop/src/lib/tool-render-class.ts",
+    # tests/hermes_cli/test_remote_marker_programs.py (the Python an SSH remote runs, and its constants)
+    "apps/desktop/electron/remote-update-marker-programs.ts",
+    "apps/desktop/electron/update-marker-judge.ts",
     # tests/docs_site/test_catalog_rules_mirror.py (docs page mirrors the canonical rules)
     "plugin-catalog/README.md",
     # tests/hermes_cli/test_plugin_docs_public_imports.py (its examples import only the plugin API)

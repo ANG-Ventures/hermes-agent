@@ -210,6 +210,14 @@ CASES = {
         ["apps/desktop/src/lib/tool-render-class.ts"],
         _lanes(python=True, frontend=True, desktop=True),
     ),
+    "desktop SSH marker programs → python + frontend": (
+        ["apps/desktop/electron/remote-update-marker-programs.ts"],
+        _lanes(python=True, frontend=True, desktop_updater=True, desktop=True),
+    ),
+    "desktop marker constants → python + frontend": (
+        ["apps/desktop/electron/update-marker-judge.ts"],
+        _lanes(python=True, frontend=True, e2e_desktop_update=True, desktop=True),
+    ),
     # The published CIMD document is asserted about by the Python suite, so a
     # lone edit there must not skip the lane that would catch a bad edit.
     "cimd document → python + site": (

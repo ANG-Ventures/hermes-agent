@@ -12,6 +12,9 @@
  *
  * The Python stays free of double quotes: managed-ssh-update ships it to Windows
  * as a PowerShell native argument, and PowerShell 5.1 does not escape them.
+ *
+ * Hermes ships the same Python in `hermes_cli/gateway_connections_ssh_programs.py`:
+ * change both (`tests/hermes_cli/test_remote_marker_programs.py` compares them).
  */
 
 import { CREATE_TIME_TOLERANCE_S, OWN_CT_EPSILON_S, V1_MAX_AGE_S } from './update-marker-judge'
@@ -56,7 +59,7 @@ def marker_judge(text,env):
     return ('ours' if 'ours' in states else 'live' if live else 'dead'),(live[0] if live else None)
 
 def marker_stat(pid):
-    raw=open('/proc/%d/stat'%pid).read()
+    raw=open('/proc/%d/stat'%pid,encoding='utf-8',errors='surrogateescape').read()
     return raw[raw.rfind(')')+2:].split()
 
 def marker_win(pid):
@@ -90,7 +93,7 @@ def marker_ct(pid):
     try:
         if os.name=='nt':return marker_win(pid)[1]
         if sys.platform.startswith('linux'):
-            with open('/proc/stat') as stat:btime=next(int(line.split()[1]) for line in stat if line.startswith('btime '))
+            with open('/proc/stat',encoding='utf-8') as stat:btime=next(int(line.split()[1]) for line in stat if line.startswith('btime '))
             return btime+int(marker_stat(pid)[19])/os.sysconf('SC_CLK_TCK')
         # UTC like update_lock._stdlib_create_time: a local-time lstart is ambiguous in the repeated DST hour.
         import calendar,subprocess
