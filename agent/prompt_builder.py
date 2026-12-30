@@ -1331,6 +1331,9 @@ def _index_row_unchanged(folder: Path) -> bool:
     texts: set[str] = set()
     if known is None:
         return False
+    inside = os.path.join(os.path.realpath(folder), "")
+    if any(target.startswith(inside) for found in walked.values() for _link, target in found.places):
+        return False  # a file or folder in this skill is linked as a skill elsewhere: that row may have changed
     for root in (root for root in folder.parents if str(root) in walked):
         before, rel = walked[str(root)], str(skill_md.relative_to(root))
         after = _manifest_after_write(before, root, folder)

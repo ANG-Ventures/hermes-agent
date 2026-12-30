@@ -35,7 +35,8 @@ def shared(tmp_path, monkeypatch):
     _index(), _index("subagent")
     skills_refresh.refresh()
     skills_refresh.refresh()  # answered from the render cache: it must leave the next session as much as the first
-    return one
+    yield one
+    skills_refresh.clear()
 
 
 def _index(platform="discord", *promoted) -> str:
@@ -175,6 +176,22 @@ def test_an_edit_behind_a_link_shows_in_every_profile_that_links_the_skill(share
         _as(writer, _manage, "edit", "linked", content=_content("linked", f"Description {n}."))
         for home in homes:
             assert f"linked: Description {n}." in _as(home, _index)
+
+
+def test_an_edit_of_a_file_another_profile_links_as_its_skill_shows_there(shared, tmp_path):
+    """The file is no skill where it is written, so nothing about the writer's own index changes."""
+    other = tmp_path / "other"
+    _manage("write_file", "ops-1", file_path="references/variant.md", file_content=_content("variant", "Old words."))
+    (other / "skills" / "variant").mkdir(parents=True)
+    (other / "skills" / "variant" / "SKILL.md").symlink_to(shared / "ops" / "ops-1" / "references" / "variant.md")
+    _index(), _as(other, _index)
+    skills_refresh.refresh()
+    assert "variant: Old words." in _as(other, _index)
+    _manage("write_file", "ops-1", file_path="references/variant.md", file_content=_content("variant", "New words."))
+    kept = _as(other, _index)
+    skills_refresh.refresh()
+    assert "variant: New words." in _as(other, _index)  # by the next pass at the latest
+    assert "variant: New words." in kept
 
 
 def test_deleting_a_library_skill_removes_it_where_it_was_linked(shared, tmp_path):
