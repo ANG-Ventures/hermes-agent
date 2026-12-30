@@ -395,8 +395,8 @@ def chat_cleared(runner: Any, route: str) -> None:
 
 
 async def _settle(runner: Any) -> None:
-    """Once its chat is idle, delete the file of each message in work that is in the transcript or whose sender got
-    a reply. One of which neither is true was cut before the model saw it: it is handed over again. Until then a
+    """Once its chat is idle, delete the file of each message in work that the model began to answer (its row alone is
+    written before the first model call) or whose sender got a reply. Any other was cut: it is handed over again. Until then a
     killed process leaves the file, and the next one asks the transcript (``load_kept``)."""
     state = kept(runner)
     while state.in_work:
@@ -407,7 +407,7 @@ async def _settle(runner: Any) -> None:
                 continue
             if runner._draining and await asyncio.to_thread(_cut_before_an_answer, runner, path, work):
                 continue  # the next process offers it again
-            if work.replied or runner._mute_drops(work.event) or await asyncio.to_thread(_in_transcript, runner, path, work):
+            if work.replied or runner._mute_drops(work.event) or await asyncio.to_thread(_model_got, runner, path, work):
                 await _forget(state, path)
             elif not runner._draining and state.in_work.pop(path, None) is not None:
                 _again(runner, path, work.event)
@@ -472,17 +472,16 @@ def _taken_up(runner: Any, route: str, own_id: str, message_id: Any) -> bool:
         row.get("role") == "assistant" and row.get("content") != FAILED_TURN_WIRE_MARKER for row in rows[own:]))
 
 
-def _in_transcript(runner: Any, path: str, work: _InWork) -> bool:
+def _model_got(runner: Any, path: str, work: _InWork) -> bool:
     message_id = getattr(work.event, "message_id", None)
-    return any(_own_rows(runner, r, followup_id(path), message_id)[0] is not None for r in work.routes)
+    return any(_taken_up(runner, r, followup_id(path), message_id) for r in work.routes)
 
 
 def _cut_before_an_answer(runner: Any, path: str, work: _InWork) -> bool:
     """The restart cut the chat's turn before the model began to answer this message."""
     marked = any(getattr(runner.session_store.lookup_by_session_key(r), "resume_pending", False) is True
                  for r in work.routes)
-    message_id = getattr(work.event, "message_id", None)
-    return marked and not any(_taken_up(runner, r, followup_id(path), message_id) for r in work.routes)
+    return marked and not _model_got(runner, path, work)
 
 
 def stored_again(runner: Any, event: Any, path: Any) -> None:

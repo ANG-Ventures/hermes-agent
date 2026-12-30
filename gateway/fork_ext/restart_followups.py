@@ -455,10 +455,11 @@ def _finish_batches(directory: Path) -> None:
     for ahead in directory.glob("*.batch"):
         try:
             records = json.loads(ahead.read_text(encoding="utf-8-sig"))
+            records = {Path(name).name: record for name, record in records.items()}
             missing = [name for name in records if not (directory / name).exists()]
             for name in missing:  # the one it was killed at
                 (directory / f"{name}.tmp").unlink(missing_ok=True)
-            if None not in [_write(directory / Path(name).name, records[name]) for name in missing]:
+            if None not in [_write(directory / name, records[name]) for name in missing]:
                 acknowledge_followup(str(ahead))
             logger.warning("PHASE=restart_followup_batch_finished count=%d of=%d", len(missing), len(records))
         except (OSError, ValueError, AttributeError, TypeError):

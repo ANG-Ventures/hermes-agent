@@ -298,6 +298,7 @@ def test_a_joined_message_answers_for_every_file_it_holds():
 async def test_a_turn_the_next_drain_cuts_before_an_answer_keeps_its_file(home, resumed):
     """``resumed``: the model had begun, so the next process goes on with the turn itself."""
     life = await _handed_over(home, "queue", "one")
+    life.unanswered = {"one"}
     store, route = life.runner.session_store, life.runner._session_key_for_source(_source())
     session = store.get_or_create_session(_source()).session_id
     store.append_to_transcript(session, {"role": "user", "content": "one", "message_id": "one"})
@@ -380,6 +381,18 @@ async def test_a_message_whose_turn_was_cut_early_is_handed_over_again(home):
     assert len(_spooled()) == 1 and life.sent == []
     life.cut = set()
     await life.answered("one")
+    await _emptied()
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_row_without_a_model_call_is_no_answer(home):
+    life = await _handed_over(home, "queue", "one")
+    life.unanswered = {"one"}
+    life.held = {"one"}
+    life.hold.set()
+    await async_wait_until(lambda: len(life.turns) == 2, what="the second turn")
+    life.unanswered = set()
     await _emptied()
     await life.stop()
 

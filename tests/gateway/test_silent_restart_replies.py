@@ -51,6 +51,7 @@ class _Life:
         self.adapter.handle_message = _take
         self.hold = asyncio.Event()  # a turn on one of ``held`` runs until it is set
         self.held = {"long"}
+        self.unanswered = set()  # a held turn on one of these ends with its row written, before a model call
         self.cut = set()  # a turn on one of these ends before its message is in the transcript, without a reply
         self.turns = []  # the messages a turn was started for
 
@@ -61,6 +62,8 @@ class _Life:
             if event.text in self.held:
                 self.record(event)
                 await self.hold.wait()
+                if event.text not in self.unanswered:
+                    self.record(event, "done", row=False)
                 return None
             return f"answer to {event.text}"
 
@@ -70,12 +73,13 @@ class _Life:
     def sent(self):
         return self.adapter.sent
 
-    def record(self, event, *answer):
+    def record(self, event, *answer, row=True):
         """What a real turn writes before its first model call, and with *answer* after it."""
         store = self.runner.session_store
         session = store.get_or_create_session(event.source).session_id
-        store.append_to_transcript(session, {"role": "user", "content": event.text, "message_id": event.message_id,
-                                             "display_metadata": display_metadata(event)})
+        if row:
+            store.append_to_transcript(session, {"role": "user", "content": event.text, "message_id": event.message_id,
+                                                 "display_metadata": display_metadata(event)})
         for text in answer:
             store.append_to_transcript(session, {"role": "assistant", "content": text})
 
