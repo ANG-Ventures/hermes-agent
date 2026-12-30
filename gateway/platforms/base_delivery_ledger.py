@@ -33,6 +33,12 @@ async def run_to_end(update: Awaitable[None]) -> None:
             await asyncio.wait({task})
 
 
+def sent_thread(source: Any, metadata: Optional[dict[str, Any]]) -> Optional[str]:
+    """The thread a reply to *source* goes to. The queued-first lane may put the reply to a top-level message into a
+    thread under it (Slack, Mattermost, Buzz): that one is in the send's *metadata* only."""
+    return getattr(source, "thread_id", None) or (metadata or {}).get("thread_id")
+
+
 async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_content: str,
                          send: Callable[[Any, Optional[str], dict[str, Any]], Awaitable[Any]], *,
                          metadata: Optional[dict[str, Any]] = None,
@@ -92,7 +98,7 @@ async def send_ledgered_final(adapter: Any, event: Any, session_key: str, text_c
             await clear_turn_marker(adapter, event)  # the ledger now owns the crash recovery
             turn = older_replies_first(adapter.gateway_runner, chat_key(
                 source.platform, getattr(delivery_adapter, "_owner_profile", None), source.chat_id,
-                getattr(source, "thread_id", None)), obligation_id)
+                sent_thread(source, send_metadata)), obligation_id)
         async with turn:
             result = await delivery_adapter._send_with_retry(
                 chat_id=source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata)
@@ -170,7 +176,7 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
         await asyncio.to_thread(
             record_obligation, obligation_id=obligation_id, session_key=session_key,
             platform=str(getattr(source.platform, "value", source.platform)),
-            chat_id=source.chat_id, thread_id=getattr(source, "thread_id", None),
+            chat_id=source.chat_id, thread_id=sent_thread(source, routing_metadata),
             content=text_content,
             adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
             routing_metadata=routing_metadata)
