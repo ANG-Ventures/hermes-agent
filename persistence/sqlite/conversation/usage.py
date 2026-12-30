@@ -54,6 +54,7 @@ def _delta_kwargs(delta: UsageDelta) -> dict[str, Any]:
         "api_call_count": delta.api_call_count,
         "task": delta.task,
         "prompt_cache_clock": delta.prompt_cache_clock,
+        "billing_name": delta.billing_name,
         # Fork: the UNKNOWN != 0 flags and the last-turn split keep their column names on the delta.
         **{name: getattr(delta, name) for name in (*_USAGE_UNKNOWN_FLAGS, *_LAST_TURN_COUNTERS, *_LAST_TURN_FLAGS)},
     }

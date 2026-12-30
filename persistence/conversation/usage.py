@@ -63,7 +63,7 @@ class TokenCounts:
 
 @dataclass(frozen=True, slots=True)
 class UsageDelta:
-    """One API call's accounting: counters and costs to add, the route that served the call, the session's real ``source`` for the row guard, the per-turn route ``task`` (empty for the main loop), and ``prompt_cache_clock``, the JSON text of the call's prompt-cache event that replaces the session's stored clock (``None`` keeps it). The ``*_unknown`` flags mark a counter the provider did not report (unknown is not zero); they latch on the session and attribution rows. ``last_turn_*`` is the newest turn's split with its own flags: a snapshot, never summed, where ``None`` keeps the stored value."""
+    """One API call's accounting: counters and costs to add, the route that served the call, the session's real ``source`` for the row guard, the per-turn route ``task`` (empty for the main loop), and ``prompt_cache_clock``, the JSON text of the call's prompt-cache event that replaces the session's stored clock (``None`` keeps it). The ``*_unknown`` flags mark a counter the provider did not report (unknown is not zero); they latch on the session and attribution rows. ``last_turn_*`` is the newest turn's split with its own flags: a snapshot, never summed, where ``None`` keeps the stored value. ``billing_name`` is the name the call is billed and shown under when that is not the route's provider (a named custom endpoint dispatches as ``custom``): a label on the attribution row, outside its key; ``None`` keeps the stored one, and no route read returns it."""
 
     tokens: TokenCounts = field(default_factory=TokenCounts)
     api_call_count: int = 0
@@ -91,6 +91,7 @@ class UsageDelta:
     last_turn_cache_read_tokens_unknown: Optional[bool] = None
     last_turn_cache_write_tokens_unknown: Optional[bool] = None
     last_turn_usage_unknown: Optional[bool] = None
+    billing_name: Optional[str] = None
 
     def __post_init__(self) -> None:
         if self.api_call_count < 0:
@@ -228,7 +229,7 @@ class UsageAnalytics(Protocol):
     # ── dashboard read: sessions started after ``started_after`` ──────────────
 
     def usage_ledger(self, *, started_after: float) -> list[dict[str, JsonValue]]:
-        """Every session of the window with its per-call usage rows, unordered, as one snapshot: ``session_id``, ``day`` (the local calendar day of ``started_at`` in the process timezone, ``YYYY-MM-DD``), ``started_at``, ``model``, ``billing_provider``, ``tool_call_count`` and the session counters ``api_call_count``, ``input_tokens``, ``output_tokens``, ``cache_read_tokens``, ``reasoning_tokens``, ``estimated_cost_usd`` and ``actual_cost_usd``, as stored; ``usage`` lists its per-call usage rows (any task, main loop ``''``), unordered: ``model``, ``billing_provider``, ``task``, the same counters and ``last_seen``. Every ``usage`` is ``[]`` on a store that predates the per-call rows or their task dimension. The verb does not aggregate: ``agent/usage_ledger.py`` is the one fold every dashboard figure comes from."""
+        """Every session of the window with its per-call usage rows, unordered, as one snapshot: ``session_id``, ``day`` (the local calendar day of ``started_at`` in the process timezone, ``YYYY-MM-DD``), ``started_at``, ``model``, ``billing_provider``, ``tool_call_count`` and the session counters ``api_call_count``, ``input_tokens``, ``output_tokens``, ``cache_read_tokens``, ``reasoning_tokens``, ``estimated_cost_usd`` and ``actual_cost_usd``, as stored; ``usage`` lists its per-call usage rows (any task, main loop ``''``), unordered: ``model``, ``billing_provider``, ``billing_name`` (``None`` when unset, or on a store that predates it), ``task``, the same counters and ``last_seen``. Every ``usage`` is ``[]`` on a store that predates the per-call rows or their task dimension. The verb does not aggregate: ``agent/usage_ledger.py`` is the one fold every dashboard figure comes from."""
         ...
 
     # ── insights reads: sessions started at or after ``started_since`` ────────
@@ -254,5 +255,5 @@ class UsageAnalytics(Protocol):
         ...
 
     def insight_model_usage(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, JsonValue]]:
-        """Every per-call usage row (any task) of the window's sessions, unordered: ``session_id``, ``model``, ``billing_provider``, ``billing_base_url``, ``billing_mode``, ``api_call_count``, the five token counters, ``estimated_cost_usd``, ``actual_cost_usd``, ``cost_status`` and ``cost_source``. ``[]`` on a store that predates per-call usage rows."""
+        """Every per-call usage row (any task) of the window's sessions, unordered: ``session_id``, ``model``, ``billing_provider``, ``billing_name`` (as in ``usage_ledger``), ``billing_base_url``, ``billing_mode``, ``api_call_count``, the five token counters, ``estimated_cost_usd``, ``actual_cost_usd``, ``cost_status`` and ``cost_source``. ``[]`` on a store that predates per-call usage rows."""
         ...

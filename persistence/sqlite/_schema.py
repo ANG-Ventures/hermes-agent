@@ -157,6 +157,7 @@ _SESSION_MODEL_USAGE_HEAL_DDL = """CREATE TABLE session_model_usage (
     cache_read_tokens_unknown INTEGER NOT NULL DEFAULT 0,
     cache_write_tokens_unknown INTEGER NOT NULL DEFAULT 0,
     usage_unknown INTEGER NOT NULL DEFAULT 0,
+    billing_name TEXT,
     PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
 )"""
 _USAGE_UNKNOWN_FLAG_COLUMNS = (
