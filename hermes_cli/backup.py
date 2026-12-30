@@ -1493,11 +1493,16 @@ def run_import(args) -> Optional[int]:
             for pname in gw_profiles:
                 print(f"  hermes -p {pname} gateway install")
 
-        if not (keep_host and keep_host.prune_refused):
-            external.unless_rerun(_revive_gateway_after_import, hermes_root)  # a running gateway refuses that run
+        # One rule: an import that did not finish starts nothing. A gateway would run on what it left behind (this
+        # agent's old cron jobs, half a restore) and refuse the next run. Resuming the s6 gateway that
+        # ``gateway_paused`` stopped is separate: it was running before.
         if errors:
+            if not external.rerun:  # else the same import comes first
+                print("This import did not finish, so it did not start a stopped gateway. To start one on what is "
+                      "here now: hermes gateway start")
             print(external.incomplete(len(errors), args, zip_path))
             return 1
+        _revive_gateway_after_import(hermes_root)
         print("Done. Your Hermes configuration has been restored.")
 
 
