@@ -358,11 +358,10 @@ def _advance_closed(conn, job, jid, latest, enabled):
     from cron.jobs import _stamp_next_run_expr, _hermes_now, compute_next_run, _follow_slots, _slots_of
 
     slots = _slots_of(job)
-    now = _hermes_now()
     at = slots.next_at
     if not at or slots.cause != 'schedule' or slots.owner:
         return
-    schedule = job.get('schedule') or {}
+    schedule, state = job.get('schedule') or {}, None
     if not enabled and latest and latest >= at:
         if schedule.get('kind') == 'once':
             # enabled/state are definitions, not SQLite runtime fields. Persist
@@ -379,7 +378,7 @@ def _advance_closed(conn, job, jid, latest, enabled):
     else:
         return
     if nxt := compute_next_run(schedule, after, timezone=job.get('timezone')):
-        if enabled and state == ('cancelled',) and datetime.fromisoformat(nxt) > now:
+        if enabled and state == ('cancelled',) and datetime.fromisoformat(nxt) > _hermes_now():
             return  # nothing runs in place of a cancelled slot; the job goes on with the slot after it
         job['next_run_at'] = nxt
         _stamp_next_run_expr(job)
@@ -416,11 +415,8 @@ def reconcile(conn, local, *, enabled, named=None):
         if marker not in markers:
             if not enabled:
                 continue
-            if rows:
-                adopted += 1
-                out.behind.extend((jid, *found) for found in _adopt(conn, job, jid))
-            else:
-                _adopt(conn, job, jid)
+            adopted += bool(rows)
+            out.behind.extend((jid, *found) for found in _adopt(conn, job, jid))
             conn.execute('INSERT INTO mirror_state(k,v) VALUES (?,1)', (marker,))
             markers.add(marker)
             rows = waiting[jid] = open_for(conn, jid)

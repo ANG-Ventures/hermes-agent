@@ -4044,8 +4044,8 @@ def deciding_rows(jid: str) -> list[occurrence_store.Occurrence]:
 
 def _read_slots(local, enabled, *, named=None, scan=False):
     """Bring *local* in step with the rows that decide (``occurrence_store.reconcile``). A *scan* waits
-    ``_OCC_SCAN_BUSY_S`` for a locked database and then goes on by the fields; an edit or a claim waits as long as
-    its own write would, and raises as that write does."""
+    ``_OCC_SCAN_BUSY_S`` for a locked database and goes on by the fields when it cannot write (locked, full, R4); an
+    edit or a claim waits as long as its own write would, and raises as that write does."""
     if not local or not _split_store() or (not enabled and not _runtime_db_path().exists()):
         return {}
     try:
@@ -4066,11 +4066,12 @@ def _read_slots(local, enabled, *, named=None, scan=False):
             logger.warning("cron_occurrences: %d job(s) had no row for the slot they wait for; made again from the job"
                            " fields: %s%s", len(found.lost), ", ".join(found.lost[:10]), ", ..." * (len(found.lost) > 10))
         return found.decisions
-    except (sqlite3.Error, occurrence_store.LedgerUnavailable) as exc:
-        if not enabled:
+    except (sqlite3.Error, occurrence_store.LedgerUnavailable, OSError, CronLockDegraded) as exc:
+        if not enabled and isinstance(exc, (sqlite3.Error, occurrence_store.LedgerUnavailable)):
             raise occurrence_store.LedgerUnavailable(str(exc)) from exc
-        if not scan and (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            raise  # the write this read belongs to needs the same lock: do not wait for it twice
+        busy = (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        if not enabled or not scan and (busy or isinstance(exc, (OSError, CronLockDegraded))):
+            raise  # the write this read belongs to meets the same: do not wait for a lock twice
         _jobs_lock_state.occ_unavailable = True
         _occ_failed(exc)
         return {}

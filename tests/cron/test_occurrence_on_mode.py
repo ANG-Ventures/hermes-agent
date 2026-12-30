@@ -1,12 +1,13 @@
 """What ``records.cron_occurrences: on`` owes before a profile may use it (t_48a95c4a)."""
 import contextlib
+import errno
 import sqlite3
 import time
 from datetime import datetime, timedelta
 
 import pytest
 
-from cron import executions, jobs, occurrence_store, quota_hold, shutdown_replay, unreachable_retry
+from cron import executions, jobs, occurrence_store, quota_hold, shutdown_replay, store_pair, unreachable_retry
 from cron import runtime_state as rs
 from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql, _switch
 from tests.cron.test_occurrence_shadow import clock, fresh_process, home  # noqa: F401 -- pytest fixtures
@@ -114,7 +115,9 @@ def test_a_scan_opens_the_database_as_often_for_eight_jobs_as_for_one(home, cloc
     assert scan() == one
 
 
-@pytest.mark.parametrize("damage", ["locked", "not a database"])
+@pytest.mark.parametrize("damage", ["locked", sqlite3.DatabaseError("file is not a database"),
+                                    OSError(errno.ENOSPC, "disk is full"), jobs.CronLockDegraded("degraded")],
+                         ids=lambda d: d if isinstance(d, str) else type(d).__name__)
 def test_a_store_that_refuses_the_row_read_does_not_stop_the_due_scan(home, clock, caplog, monkeypatch, damage):
     _switch(home, "on")
     jid = _hold(clock)
@@ -125,7 +128,7 @@ def test_a_store_that_refuses_the_row_read_does_not_stop_the_due_scan(home, cloc
     with monkeypatch.context() as gap, _locked(home):
         if damage != "locked":  # after the job fields were read: they are in the same file
             def refuse(*a, **kw):
-                raise sqlite3.DatabaseError("file is not a database")
+                raise damage
             gap.setattr(rs, "transaction", refuse)
         assert jobs.get_due_jobs() == []
         assert jobs.get_due_jobs() == []
@@ -213,7 +216,8 @@ def test_a_dispatched_slot_survives_the_loss_of_its_row(home, clock):
     assert _dispatch() == []
 
 
-def test_a_cancelled_slot_does_not_silence_the_job(home, clock):
+@pytest.mark.parametrize("mode", ["on", "off"])
+def test_a_cancelled_slot_does_not_run_and_does_not_silence_the_job(home, clock, mode):
     _switch(home, "on")
     jid = _job(schedule="every 1h")
     assert jobs.get_due_jobs() == []
@@ -221,6 +225,7 @@ def test_a_cancelled_slot_does_not_silence_the_job(home, clock):
         row, = occurrence_store.open_for(conn, jid)
         assert occurrence_store.move(conn, row.id, expect="due", to="cancelled")
     clock["now"] += timedelta(hours=1)
+    _switch(home, mode)
     assert _dispatch() == []
     clock["now"] += timedelta(hours=1)
     assert _dispatch() == [jid]
@@ -363,3 +368,8 @@ def test_the_count_table_is_part_of_the_schema(home, clock):
     with rs.connect(directory):
         pass
     assert _sql(home, COUNTS) == [(1, 3)]
+    store_pair.capture(home, home.parent / "backup")
+    with rs.transaction(directory) as conn:
+        occurrence_store.record_comparison(conn, 2)
+    store_pair.restore(home.parent / "backup", home)
+    assert _sql(home, COUNTS) == [(1, 3)]  # a restore brings the count of the backup back with its rows
