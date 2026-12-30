@@ -441,7 +441,7 @@ class MemoryManager:
     # ``[<sender>]`` prefix in group chats. Judging recall gates or embedding capture on the
     # decorated text instead of the user's words breaks both (observed live 2026-08-08, fork #518).
     @staticmethod
-    def _strip_skill_scaffolding(text: str, *, labelled: bool = True):
+    def _strip_skill_scaffolding(text: str, *, labelled: Optional[bool] = None):
         return extract_user_instruction_from_skill_message(MemoryManager._strip_harness_metadata(text, labelled=labelled))
 
     _HARNESS_LEADING_PATTERNS = (
@@ -452,11 +452,12 @@ class MemoryManager:
     )
     # "[IMPORTANT: ...]" opens skill scaffolding or a typed look-alike, never a sender name.
     _HARNESS_SENDER_PREFIX = re.compile(r"^\[(?!IMPORTANT: )[^\]\n]{1,80}\] ")
+    _HARNESS_SENDER_LABEL = re.compile(r"^\[(?!IMPORTANT: )[^\]\n]+\] ")   # known to be one: a batch's names have no limit
 
     @staticmethod
-    def _strip_harness_metadata(text: str, *, labelled: bool = True) -> str:
-        """Remove gateway per-turn decoration, returning the user's own text. *labelled* False: the gateway put no
-        ``[Name]`` in front of it, so a leading bracket is the user's.
+    def _strip_harness_metadata(text: str, *, labelled: Optional[bool] = None) -> str:
+        """Remove gateway per-turn decoration, returning the user's own text. *labelled*: whether the gateway put a
+        ``[Name]`` in front of it. False: a leading bracket is the user's. None (not said): only a short one goes.
 
         Fail-safe: any error — or a strip that would leave nothing — returns
         the input unchanged (better to gate on decorated text than to lose the
@@ -480,7 +481,8 @@ class MemoryManager:
                         cleaned = cleaned[m.end():]
                         stripped_something = True
             cleaned = cleaned.lstrip()
-            m = MemoryManager._HARNESS_SENDER_PREFIX.match(cleaned) if labelled else None
+            label = MemoryManager._HARNESS_SENDER_LABEL if labelled else MemoryManager._HARNESS_SENDER_PREFIX
+            m = label.match(cleaned) if labelled is not False else None
             if m:
                 cleaned = cleaned[m.end():]
             cleaned = cleaned.strip()
@@ -626,8 +628,8 @@ class MemoryManager:
         ``turn_author``, ``turn_user_at`` (when this turn's user message arrived), ``turn_is_machinery`` (the
         runtime wrote the user side, not ``turn_author``), ``turn_speakers`` (``agent.turn_author.turn_speakers``:
         each message of a user side that several people of a shared chat wrote) and ``turn_shared`` (several people
-        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them. ``turn_labelled``
-        False: the gateway put no ``[Name]`` in front of the user side (``_strip_harness_metadata``).
+        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them. ``turn_labelled``:
+        whether the gateway put a ``[Name]`` in front of the user side (``_strip_harness_metadata``).
 
         Everything forwarded is provider egress: turn strings, the author's name and id AND the ``messages`` transcript slice
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
@@ -637,14 +639,13 @@ class MemoryManager:
         if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
         providers = list(self._providers)
-        labelled = turn_labelled is not False
-        clean_user_content = self._strip_skill_scaffolding(user_content, labelled=labelled) if providers else None
+        clean_user_content = self._strip_skill_scaffolding(user_content, labelled=turn_labelled) if providers else None
         if not clean_user_content or not self._owner_allows("sync_turn") or self._group_chat_kept_out():
             return
         redacted_messages = None  # never the raw transcript
         if turn_speakers:
             turn_speakers = [{**{k: v for k, v in s.items() if k != "labelled"}, "text": self._strip_skill_scaffolding(
-                s["text"], labelled=labelled and bool(s.get("labelled"))) or ""} for s in turn_speakers]
+                s["text"], labelled=turn_labelled if s.get("labelled") else False) or ""} for s in turn_speakers]
         labels = (turn_author, turn_speakers)
         if messages is not None and any(self._may_take_messages(p) for p in providers):
             clean_user_content, assistant_content, redacted_messages, turn_author, turn_speakers = _redact_for_provider(

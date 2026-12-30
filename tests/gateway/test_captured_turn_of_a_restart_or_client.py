@@ -278,6 +278,18 @@ async def test_a_bracket_stays_in_a_turn_of_several(documents):
     assert user.endswith(f"an unknown sender, during the turn: > {MILK}")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("attribute", [True, False])
+async def test_a_long_label_of_a_merged_turn_is_not_stored(documents, attribute):
+    """The names of a batch's senders have no length limit; a bracket one of them typed stays."""
+    people = [_event(f"U{n}", f"{name} of the northern warehouse team", MILK, f"m{n}", *GROUP_DM)
+              for n, name in enumerate(("Dana", "Lee", "Kim"), 1)]
+    [document] = await documents("steer", opener=merge_user_events(people), attribute=attribute, arrives=True)
+    user = _parts(document)[1] if attribute else document.partition("\n\nassistant: ")[0]
+    assert user.count(MILK) == 3 and "warehouse team and" not in user
+    assert attribute or ORIGIN.sub("", user).startswith(f"user: {MILK}")
+
+
 # ---- a notice at the correction limit
 
 @pytest.mark.asyncio
