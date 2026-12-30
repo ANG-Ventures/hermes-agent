@@ -956,6 +956,15 @@ def describe_holder_pid(pid: int) -> str:
     return f"PID {pid} ({who})"
 
 
+def name_holder_pid(pid: int) -> str:
+    """``PID 123 (python3)``: like :func:`describe_holder_pid` without the arguments, which can hold a password no
+    redaction pattern knows; for text that leaves this host (a chat's ``/update`` output)."""
+    try:
+        return f"PID {pid} ({psutil.Process(pid).name()})"
+    except Exception:  # health: allow BLE001 -- no psutil, or a process that vanished: the PID alone still names it
+        return f"PID {pid}"
+
+
 def secure_db_files(
     db_path: Path, *, create_main: bool = False, best_effort_log: logging.Logger | None = None,
 ) -> None:
