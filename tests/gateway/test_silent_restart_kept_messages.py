@@ -931,10 +931,12 @@ def test_a_finished_batch_goes_and_an_unreadable_one_is_set_aside(home):
     path = rf.spool_followup("k", "x", _source().to_dict(), kept=True)
     record = json.loads(path.read_text(encoding="utf-8"))
     path.unlink()
-    (path.parent / "1.batch").write_text(json.dumps({path.name: record}), encoding="utf-8")
+    (path.parent / "1.batch").write_text(json.dumps({f"../{path.name}": record}), encoding="utf-8")
+    outside = path.parent.parent / f"{path.name}.tmp"
+    outside.write_text("not ours", encoding="utf-8")
     (path.parent / "2.batch").write_text("{half", encoding="utf-8")
     assert [r["text"] for r in rf.take_followups()[0]] == ["x"]
-    assert {p.name for p in path.parent.iterdir()} == {path.name, "2.batch.bad"}
+    assert {p.name for p in path.parent.iterdir()} == {path.name, "2.batch.bad"} and outside.exists()
 
 
 @pytest.mark.asyncio
