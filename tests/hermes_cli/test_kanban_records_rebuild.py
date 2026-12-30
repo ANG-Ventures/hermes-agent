@@ -151,6 +151,55 @@ def test_sendback_journals_operator_proof(board, tmp_path, monkeypatch):
     assert entries[-1]['payload']['actor_proof'] == 'token'
 
 
+def test_restore_partial_snapshot(board, tmp_path, monkeypatch):
+    from hermes_cli import kanban_records_rebuild as records
+
+    c, tid = board
+    snapshot, target = tmp_path / 'snapshot', tmp_path / 'target'
+    with closing(sqlite3.connect(snapshot)) as dest:
+        c.backup(dest)
+        dest.execute('DROP TABLE close_conditions')
+    entry = dict(ts=42, task_id=tid, kind='comment_body',
+                 payload=dict(author='apollo', actor_proof='gateway', body='close-on: merged'))
+    monkeypatch.setattr(kanban_journal, 'read_entries', lambda board: [entry])
+    result = kanban_journal_replay.replay_into(None, snapshot, target, since=0)
+    assert result.comments_restored == 1
+    assert result.comment_record_failures == 0
+    with closing(sqlite3.connect(target)) as db:
+        assert db.execute('SELECT body FROM task_comments').fetchall() == [('close-on: merged',)]
+        for table in records._TABLES:
+            if table != 'close_conditions':
+                assert not db.execute(f'SELECT 1 FROM {table}').fetchall()
+
+
+def test_restore_parser_failure(board, tmp_path, monkeypatch, caplog):
+    from hermes_cli import kanban_records_decisions as decisions
+
+    c, tid = board
+    snapshot, target = tmp_path / 'snapshot', tmp_path / 'target'
+    with closing(sqlite3.connect(snapshot)) as dest:
+        c.backup(dest)
+    entries = [dict(ts=i, task_id=tid, kind='comment_body', payload=dict(
+        author='apollo', actor_proof='gateway', body=f'OPERATOR OVERRIDE: round cap {i}')) for i in (1, 2, 3)]
+    monkeypatch.setattr(kanban_journal, 'read_entries', lambda board: entries)
+    write = decisions.record_comment
+
+    def fail_second(conn, task, decision, cid, at):
+        write(conn, task, decision, cid, at)
+        if at == 2:
+            raise ValueError('second parser failed')
+
+    monkeypatch.setattr(decisions, 'record_comment', fail_second)
+    result = kanban_journal_replay.replay_into(None, snapshot, target, since=0)
+    assert result.comments_restored == 3
+    assert result.as_dict()['comment_record_failures'] == 1
+    assert sum(tid in msg and 'second parser failed' in msg for msg in caplog.messages) == 1
+    with closing(sqlite3.connect(target)) as db:
+        assert db.execute('SELECT count(*) FROM task_comments').fetchone()[0] == 3
+        assert db.execute('SELECT created_at FROM task_comments WHERE id IN '
+                          '(SELECT comment_id FROM decisions) ORDER BY id').fetchall() == [(1,), (3,)]
+
+
 def test_restore(board, tmp_path, monkeypatch):
     c, tid = board
     snapshot = tmp_path / 'snapshot'

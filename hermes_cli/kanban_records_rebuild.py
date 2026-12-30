@@ -147,29 +147,32 @@ def _verdicts(c, row, said, copy, opened):
                   'WHERE id>?', (last,))
 
 
-def _comment(c, row, *, copy, opened, local, journal=False):
+def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
     with rec.replay_as(proof, copy=copy):
-        if 'review_coverage:' in body:
+        if 'card_prs' in tables and 'review_coverage:' in body:
             last = _last(c, 'card_prs')
             prs.record_comment(c, tid, body, run_id=run)
             c.execute('UPDATE card_prs SET source=?,created_at=? WHERE id>?', ('stamp' if copy else 'rebuilt', at, last))
-        said = reviews.read_comment(by, body, run_id=run, grant_id=grant)
-        _verdicts(c, row, said, copy, opened)
-        decision = decisions.read_comment(by, body, run_id=run, grant_id=grant)
+        if 'pr_verdicts' in tables and 'review_cycles' in tables:
+            said = reviews.read_comment(by, body, run_id=run, grant_id=grant)
+            _verdicts(c, row, said, copy, opened)
+        decision = decisions.read_comment(by, body, run_id=run, grant_id=grant) if 'decisions' in tables else None
         if decision and not c.execute('SELECT 1 FROM decisions WHERE task_id=? AND comment_id=?', (tid, cid)).fetchone():
             decisions.record_comment(c, tid, decision if copy else replace(decision, proof='rebuilt'), cid, at)
-        gate = close.for_comment(c, tid, by, body, None, grant)
+        gate = close.for_comment(c, tid, by, body, None, grant) if 'close_conditions' in tables else None
         if gate and not journal and not copy and c.execute("SELECT 1 FROM close_conditions WHERE task_id=? AND proof!='rebuilt'",
                                                                (tid,)).fetchone():
             gate = None
         if gate:
             close.commented(c, tid, gate if copy else replace(gate, proof='rebuilt'), cid, at)
-        if journal and ('review_coverage:' in body or 'merge-hold:' in body.lower()):
+        if (journal and 'pr_holds' in tables and 'card_prs' in tables
+                and ('review_coverage:' in body or 'merge-hold:' in body.lower())):
             _hold(c, row, by, proof, grant, copy)
-        if proof in ('operator','worker_run') and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower()):
+        if ('pr_links' in tables and 'card_prs' in tables and proof in ('operator','worker_run')
+                and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())):
             state._comment_links(c, tid, body, by, proof, local=local)
 
 
@@ -213,13 +216,14 @@ def _project_holds(c, tid, comments, copy):
 
 
 def restored(c, cid, *, actor_proof=None):
-    if not c.execute("SELECT 1 FROM sqlite_master WHERE name='pr_holds'").fetchone():
+    tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if tables.isdisjoint(_TABLES):
         return  # pre-D1 snapshot
     row = dict(c.execute('SELECT * FROM task_comments WHERE id=?', (cid,)).fetchone())
     if actor_proof in ('token', 'gateway'):
         row['actor_proof'] = actor_proof
     status = c.execute('SELECT status FROM tasks WHERE id=?', (row['task_id'],)).fetchone()[0]
-    _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True)
+    _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True, tables=tables)
 
 
 def _fill(c, only_open, states, copy, local):
