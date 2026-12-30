@@ -4650,7 +4650,7 @@ async def _lost(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     # reconcile drain instead of being dropped (t_525de3f0).
     # action "resurface" keeps the stale guard off this row, as before the queue (Prism f0e927560d38).
     did, row = handback_row(entry, {"action": "resurface"}, turn_text=str(entry.get("wake_text") or ""))
-    row["line"] = f"⚠️ boomerang-wake lost {entry['task_id']} (reason: {reason})"
+    row.update(wake_queue.lost_lines(entry["task_id"], reason))
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="lost",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=(did, row))
     await deliver_handbacks(runner, state, delegation_id=did)
