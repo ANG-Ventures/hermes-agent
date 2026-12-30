@@ -140,6 +140,26 @@ class TestUninspectableHolderInstanceScope:
             assert [pid for pid, _ in holders] == [222], argv
             assert holders[0][1].startswith("uninspectable holder:"), argv
 
+    @pytest.mark.parametrize("attempt", ["deleg_1_g1_0a1b2c3d", "deleg_1_g1_0a1b2c3d.closing", "deleg_1_g1_0a1b2c3d.17.done"])
+    def test_a_background_units_store_is_judged_by_the_home_it_is_in(self, tmp_path, monkeypatch, attempt):
+        """``<home>/delegation-units/<attempt>/state.db``: who is dismissed for ``<home>/state.db`` is for it too,
+        and who may hold that one may hold this one."""
+        root = tmp_path / ".hermes"
+        unit_db = root / "delegation-units" / attempt / "state.db"
+        for argv, expected in (
+            (DEMO_HOME_ARGV, []),
+            (DEMO_VENV_ARGV, []),
+            (["hermes", "-p", "other", "chat"], []),
+            (AMBIGUOUS_ARGV, [222]),
+            ([str(root / "venv" / "bin" / "hermes"), "gateway", "run"], [222]),
+            (["hermes", "--hermes-home", str(root), "gateway", "run"], [222]),
+        ):
+            for db_path in (root / "state.db", unit_db):
+                _install_fake_proc(monkeypatch, tmp_path, unreadable_pids=(222,))
+                _install_fake_argv(monkeypatch, {222: argv})
+                holders = state_holders.foreign_state_db_holders(db_path)
+                assert [pid for pid, _ in holders] == expected, (argv, db_path)
+
     def test_install_root_argv_still_holds_a_profile_store_under_it(self, tmp_path, monkeypatch):
         """One process per host serves EVERY profile, so argv naming only the install root does
         not prove the process is another instance: it holds ``<root>/profiles/<name>/state.db``

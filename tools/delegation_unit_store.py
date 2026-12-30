@@ -12,11 +12,16 @@ file that is read, a later one is refused. So the source stands still, and what 
 remembered between passes (``_importing``); after a restart it is found again by content. The directory goes only after
 ``moved_sessions_missing`` finds nothing: an ordered comparison of every field of everything the unit's store holds with
 the home store, after the last write, in one read snapshot of each. It is then renamed once more
-(``<attempt>.<n>.done``); that name means "delete, unread". That rename is made under the home store's write lock,
+(``<attempt>.<n>.done``); that name means "delete". That rename is made under the home store's write lock,
 after a check there that no compared session changed since the snapshot: a home writer that deletes a landed session
 during the last look gets it imported again instead of leaving no copy. Every rename of an attempt's directory is made
 under one lock and only of the directory the importer began with (``_Rename``): a store opened later for the same
 attempt, which another importer moved to the same name meanwhile, is not the one that was compared and stays.
+
+A process can have the file open through all of this and write it with SQLite alone, where no check refuses the write.
+So who has it open is asked at the start of every step of an import and before every delete, and what is to be deleted
+is compared once more when its file is not as it was before the last look (``_still_needed``). What is held, or has a
+row the home store lacks, stays; one line in the log says so and the gateway asks again later.
 
 All of this only while the profile says ``own``. With ``home`` the gateway neither imports, marks nor pages a store that
 is still there, and holds no result back; it says once per start how many there are, and an operator imports them.
@@ -185,7 +190,7 @@ def store_holders(directory: Path) -> list[str]:
 
 def leftover_holders(directory: Path) -> list[str]:
     """``store_holders`` of what a finished import of the attempt left behind."""
-    return [line for done in sorted(directory.parent.glob(f"{directory.name}.*.done")) for line in _holders_of(done)]
+    return [line for done in _leftovers(directory) for line in _holders_of(done)]
 
 
 def _holders_of(path: Path) -> list[str]:
@@ -195,11 +200,18 @@ def _holders_of(path: Path) -> list[str]:
     admin = open_store_admin(file)
     if isinstance(admin, AdminUnsupported):
         return ["this storage backend cannot tell who has a store open"]
-    files: dict[int, list[str]] = {}
+    files: dict[int, set[str]] = {}
+    hidden: set[int] = set()  # only suspected: a Hermes process whose open files cannot be listed
     for pid, held in admin.foreign_holders():
-        files.setdefault(pid, []).append(held if pid <= 0 else Path(held).name)
-    out = [f"process {pid} ({_command_of(pid)}) has {', '.join(sorted(set(held)))} open" if pid > 0 else "; ".join(held)
+        if pid > 0 and held.startswith("uninspectable") and os.path.realpath(path) not in held:
+            if not (proves_owner(path) and _of_another_user(pid)):
+                hidden.add(pid)
+        else:
+            files.setdefault(pid, set()).add(held if pid <= 0 else Path(held).name)
+    out = [f"process {pid} ({_command_of(pid)}) has {', '.join(sorted(held))} open" if pid > 0 else "; ".join(sorted(held))
            for pid, held in sorted(files.items())]
+    out += [f"process {pid} ({_command_of(pid)}) may have it open: its open files cannot be listed"
+            for pid in sorted(hidden - set(files))]
     if not out and _no_free_handles(""):  # the scan passes over a process whose files it could not list
         out.append("this process has no free file handle, so who has the store open is not known")
     if not out:  # a process this one cannot see (another user's, another container's) shows only by its lock
@@ -212,6 +224,20 @@ def _holders_of(path: Path) -> list[str]:
         except Exception as exc:  # health: allow BLE001 -- a damaged file answers nothing about a lock
             logger.debug("delegation unit store %s: its write lock was not tried: %s", path, exc)
     return out
+
+
+def _of_another_user(pid: int) -> bool:
+    """Such a process is no holder of a store that this user's unit made, as it is not the unit's runner
+    (``async_delegation_kanban._may_be_runner``): a host's CI runners and containers would otherwise hold every store
+    for as long as they run. One that writes still shows by its lock."""
+    import psutil  # health: allow PLC0415 -- only for a process whose files are hidden
+
+    try:
+        return hasattr(os, "getuid") and os.getuid() not in psutil.Process(pid).uids()
+    except psutil.NoSuchProcess:
+        return True  # gone
+    except psutil.Error:
+        return False
 
 
 def _command_of(pid: int) -> str:
@@ -358,7 +384,9 @@ def unit_stores(home: Path) -> dict[str, str]:
             out[path.name] = "set aside"
         elif left_note(root / name).exists():
             out[name] = f"left: {why_left(root / name)}"
-        elif path.suffix != ".done":
+        elif path.suffix == ".done":
+            out.setdefault(name, "imported, but its files are not deleted yet")
+        else:
             out[name] = "being imported" if path.suffix == ".closing" else "its unit runs, or its import has not begun"
     return out
 
@@ -503,7 +531,16 @@ def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] 
     The work is done in a thread of its own, for which this waits until *deadline* and ``OVERRUN_SECONDS`` more: a
     reading of a large store that is not done by then goes on there until it can stop, and a later call takes its
     answer."""
-    key = str(directory)
+    return _in_step(str(directory), deadline, lambda: _import_now(home, directory, deadline, even_if_held))
+
+
+def delete_leftovers(home: Path, directory: Path, *, deadline: Optional[float]) -> bool:
+    """``delete_imported`` with the wait of ``import_unit_store``: it may have to read a large store. False: some stays."""
+    return _in_step(f"{directory}.done", deadline, lambda: not delete_imported(home, directory))
+
+
+def _in_step(key: str, deadline: Optional[float], work: Callable[[], bool]) -> bool:
+    name = Path(key).name
     until = None if deadline is None else max(deadline, time.monotonic()) + OVERRUN_SECONDS
     while True:
         with _steps_lock:
@@ -514,16 +551,14 @@ def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] 
                     del _steps[key]
                     return True
                 if step is not None and step.exception() is not None:  # nobody waited for it any more
-                    logger.warning("async_delegation_unit_import_waiting unit=%s: %s", directory.name, step.exception())
+                    logger.warning("async_delegation_unit_import_waiting unit=%s: %s", name, step.exception())
                 # None, or one that stopped at the deadline it was given, or met a busy home store: go on from there
                 step = _steps[key] = Future()
-                spawn_context_thread(_step, name=f"unit-import-{directory.name}",
-                                     args=(step, home, directory, deadline, even_if_held)).start()
+                spawn_context_thread(_step, name=f"unit-import-{name}", args=(step, work)).start()
         try:
             done = step.result(None if until is None else max(until - time.monotonic(), 0.0))
         except StepRuns:
-            logger.info("async_delegation_unit_import_goes_on unit=%s: a reading of its store takes longer than this pass",
-                        directory.name)
+            logger.info("async_delegation_unit_import_goes_on unit=%s: a reading of its store takes longer than this pass", name)
             return False
         finally:
             with _steps_lock:
@@ -533,9 +568,9 @@ def import_unit_store(home: Path, directory: Path, *, deadline: Optional[float] 
             return done  # else it was an earlier call's step, which ended at that call's deadline: this one has time
 
 
-def _step(step: Future, home: Path, directory: Path, deadline: Optional[float], even_if_held: bool) -> None:
+def _step(step: Future, work: Callable[[], bool]) -> None:
     try:
-        step.set_result(_import_now(home, directory, deadline, even_if_held))
+        step.set_result(work())
     except BaseException as exc:  # health: allow BLE001 -- the caller that waits for the step raises it
         step.set_exception(exc)
 
@@ -545,14 +580,15 @@ def _import_now(home: Path, directory: Path, deadline: Optional[float] = None, e
     scope, renames = profile_scope(home=home), f"{directory}.renames"
     if renames in _locked_since and _renames_free(directory):
         del _locked_since[renames]  # a later hold is another one, also when no rename was tried in between
-    if not even_if_held and not import_begun(directory) and (held := _held_too_long(directory)) is not None:
+    if not even_if_held and (held := _held_too_long(directory)) is not None:  # also of an import that has begun
         if held:
+            _importing.pop(f"{directory}.closing", None)
             leave_unit_store(directory, held)
         return bool(held)
     while (path := _present(directory)) is not None:
-        landed, moved = path != directory, _Rename(path)
+        landed, moved, done = path != directory, _Rename(path), f"{directory}.{time.time_ns()}.done"
         try:
-            if landed and not _land(scope, path, deadline, lambda: moved.to(f"{directory}.{time.time_ns()}.done", deadline)):
+            if landed and not _land(scope, path, deadline, lambda: moved.to(done, deadline)):
                 return False
             why = ""
         except _CannotLand as exc:
@@ -574,14 +610,16 @@ def _import_now(home: Path, directory: Path, deadline: Optional[float] = None, e
             if moved.failed is not None:
                 why = f"it could not be moved aside: {moved.failed}"
         if landed or why:
-            _importing.pop(str(path), None)
+            unit = _importing.pop(str(path), None)
+            if unit is not None and not why:
+                _compared[done] = unit.identity
         if why and _no_free_handles(why) and _may_pass(path, "this process has no free file handle"):
             return False
         if why and path.is_dir():
             leave_unit_store(directory, why)
             return True
     _importing.pop(f"{directory}.closing", None)
-    delete_imported(directory)
+    delete_imported(home, directory, even_if_held=even_if_held)
     _resolve_left(directory, f"The transcripts of background unit {directory.name} are imported.")
     return True
 
@@ -590,7 +628,7 @@ def _held_too_long(directory: Path) -> Optional[str]:
     """None: nobody has the store open. Else why it is left now, "" while that may still pass by itself."""
     path, clock = _present(directory), f"{directory}.holders"
     holders = _holders_of(path) if path is not None else []
-    if not holders:
+    if path is None or not holders:
         _locked_since.pop(clock, None)
         return None
     if _may_pass(path, "; ".join(holders), clock):
@@ -599,14 +637,93 @@ def _held_too_long(directory: Path) -> Optional[str]:
             f"file, and what that writes after an import is lost: {'; '.join(holders)}")
 
 
-def delete_imported(directory: Path) -> bool:
-    """Delete what an import of the attempt has finished with, also when an earlier delete was cut short."""
-    for done in directory.parent.glob(f"{directory.name}.*.done"):
-        shutil.rmtree(done, ignore_errors=True)  # another importer may be deleting it too
-        if done.exists():
-            logger.warning("delegation unit %s is imported, but %s could not be deleted", directory.name, done)
-            return False
-    return True
+#: By directory (``.done``): its file as it was before a comparison found all of it in the home store.
+_compared: dict[str, Any] = {}
+#: By directory (``.done``): why it was not deleted, as the log says.
+_kept: dict[str, str] = {}
+
+
+def _leftovers(directory: Path) -> list[Path]:
+    return sorted(directory.parent.glob(f"{directory.name}.*.done"))
+
+
+def only_leftovers(directory: Path) -> bool:
+    """Nothing of the attempt is there but what finished imports have not deleted."""
+    return _present(directory) is None and bool(_leftovers(directory))
+
+
+def why_kept(directory: Path) -> str:
+    """Why this process did not delete what is left of the attempt's finished imports; "" when it did."""
+    return "; ".join(_kept[str(done)] for done in _leftovers(directory) if str(done) in _kept)
+
+
+def delete_imported(home: Path, directory: Path, *, even_if_held: bool = False) -> str:
+    """Delete what imports of the attempt have finished with, also when an earlier delete was cut short. Why some of
+    it stays, "" when none does."""
+    for done in _leftovers(directory):
+        why = _still_needed(home, done, even_if_held)
+        if not why:
+            with contextlib.suppress(OSError):  # first: a delete that is cut short leaves nothing to compare
+                (done / "state.db").unlink()
+            shutil.rmtree(done, ignore_errors=True)
+            why = "it could not be deleted"
+        if not done.exists():  # or another importer has deleted it
+            _compared.pop(str(done), None)
+            _kept.pop(str(done), None)
+        elif _kept.get(str(done)) != why:
+            _kept[str(done)] = why
+            logger.warning("async_delegation_unit_leftover_kept unit=%s: the import is finished, but %s stays: %s",
+                           directory.name, done, why)
+    if _present(directory) is None and not _leftovers(directory):
+        _resolve_left(directory, f"The transcripts of background unit {directory.name} are imported.")
+    return why_kept(directory)
+
+
+def _still_needed(home: Path, done: Path, even_if_held: bool) -> str:
+    """Why the store of a finished import must not go yet: a process has it open, or it holds what the home store does
+    not. The last look has seen it as it is now, unless its file changed since."""
+    file = done / "state.db"
+    for _ in range(3):
+        if not file.is_file():
+            return ""  # the unit never had one, or a delete was cut short
+        try:
+            if not even_if_held and (holders := _holders_of(done)):
+                return "; ".join(holders)
+            if _compared.get(str(done)) == (seen := _identity(file)):
+                return ""
+            if why := _not_at_home(home, done):
+                return why
+        except (*HOME_STORE_FAILURES, OSError) as exc:  # OSError: another importer deletes it now, for one
+            return f"it cannot be compared with the session store now: {exc}"
+        _compared[str(done)] = seen  # and who opened it during the comparison is asked once more
+    return "its file keeps changing"
+
+
+def _not_at_home(home: Path, done: Path) -> str:
+    """What the store at *done* holds and the home store does not. Raises one of ``HOME_STORE_FAILURES``."""
+    target = open_profile_repair(profile_scope(home=home), read_only=True)
+    if isinstance(target, AdminUnsupported):
+        return "the configured storage backend compares no sessions"
+    try:
+        gaps = _against_home(target, done)[2]
+    except HOME_STORE_FAILURES:
+        raise
+    except Exception as exc:  # health: allow BLE001 -- a damaged file is not a compared one
+        return f"it cannot be compared with the session store ({type(exc).__name__}: {exc})"
+    return f"the session store does not have all of it ({_reasons(gaps)})" if gaps else ""
+
+
+def reopen_leftover(home: Path, directory: Path) -> str:
+    """Make a leftover that holds what the home store does not a store to be imported again, for the operator's verb.
+    What it holds more, "" when there is none. Raises one of ``HOME_STORE_FAILURES``, or ``OSError``."""
+    for done in _leftovers(directory):
+        if (done / "state.db").is_file() and (why := _not_at_home(home, done)):
+            with _renaming(directory, _rename_until()):
+                if _present(directory) is not None:
+                    raise FileExistsError(f"{directory} was opened again meanwhile")
+                done.rename(f"{directory}.closing")
+            return why
+    return ""
 
 
 class _CannotLand(Exception):

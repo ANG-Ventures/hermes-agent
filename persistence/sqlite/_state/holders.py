@@ -177,6 +177,15 @@ def _argv_env_home(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _home_of_store(db_path: str) -> str:
+    """The Hermes home a store belongs to: its directory, or for a background unit's own store
+    (``<home>/delegation-units/<attempt>/state.db``) the home the units are in. Read as a home of its own, a
+    unit's directory is no install layout, and then no other instance's process was ever dismissed for it."""
+    directory = os.path.dirname(db_path)
+    units = os.path.dirname(directory)
+    return os.path.dirname(units) if os.path.basename(units) == "delegation-units" else directory
+
+
 def _store_install_layout(this_home: str) -> tuple[Optional[str], Optional[str]]:
     """``(<install root>, <our profile name>)`` for the home holding the store, else ``(None, None)``.
 
@@ -279,7 +288,7 @@ def _argv_scoped_to_other_home(argv: Sequence[str], db_path: Path) -> bool:
        under ``~/.hermes`` — dismissing on it admits maintenance under a live writer).
     """
     db_path_str = os.path.abspath(os.fspath(db_path))
-    this_home = os.path.dirname(db_path_str)
+    this_home = _home_of_store(db_path_str)
     install_root, our_profile = _store_install_layout(this_home)
     sidecars = {os.path.normcase(candidate) for candidate in _sqlite_family(db_path_str)}
     this_home_norm = os.path.normcase(this_home)

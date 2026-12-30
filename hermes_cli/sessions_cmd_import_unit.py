@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from typing import Optional
 
 
 def cmd_import_unit(args) -> int:
     from persistence_assembly import profile_scope
     from tools.delegation_unit_store import (
-        delete_imported, import_pending, left_note, unit_store_dir, waits_for_import)
+        import_pending, left_note, only_leftovers, unit_store_dir, waits_for_import)
 
     home = profile_scope().profile_dir
     if args.list or not args.attempt:
@@ -17,21 +18,12 @@ def cmd_import_unit(args) -> int:
     if import_pending(home, {"attempt_id": args.attempt}) and not args.set_aside:
         print(f"✗ {directory.name} was not left: the gateway imports it when the unit has ended. To give up on it: --set-aside.")
         return 1
-    if not waits_for_import(directory) and not left_note(directory).exists():
-        if not list(directory.parent.glob(f"{directory.name}.*.done")):
-            print(f"✗ No background unit's store at {directory}.")
-            return 1
-        if args.set_aside:
-            print(f"✗ Nothing to set aside: the sessions of {directory.name} are in the session store. Its leftover files "
-                  "were not touched; without --set-aside this deletes them.")
-            return 1
-        if _is_held(directory, args):
-            return 1
-        if not delete_imported(directory):
-            print(f"✗ The sessions of {directory.name} are in the session store, but what is left of it cannot be deleted.")
-            return 1
-        print(f"✓ The sessions of {directory.name} were in the session store; its leftover files are deleted.")
-        return 0
+    if only_leftovers(directory):
+        if (code := _leftovers(home, directory, args)) is not None:
+            return code
+    elif not waits_for_import(directory) and not left_note(directory).exists():
+        print(f"✗ No background unit's store at {directory}.")
+        return 1
     if (why := _may_be_written(home, directory)) and not args.force:
         print(f"✗ {directory} was not touched: {why}. Stop the unit first, then run this again. --force goes "
               "on anyway, unless a process has the store open.")
@@ -44,6 +36,32 @@ def cmd_import_unit(args) -> int:
     if args.set_aside:
         return _set_aside(home, directory, args.yes)
     return _import(home, directory, args.even_if_held)
+
+
+def _leftovers(home: Path, directory: Path, args) -> Optional[int]:
+    """Delete what a finished import left. None: it holds what the session store does not, so it is a store to import
+    (or to set aside) again."""
+    from tools.delegation_unit_store import HOME_STORE_FAILURES, delete_imported, reopen_leftover
+
+    if _is_held(directory, args):
+        return 1
+    try:
+        more = reopen_leftover(home, directory)
+    except (*HOME_STORE_FAILURES, OSError) as exc:
+        print(f"✗ What is left of {directory.name} was not touched; run this again: {exc}")
+        return 1
+    if more:
+        print(f"! {directory.name} was imported, but its files were written afterwards: {more}.")
+        return None
+    if args.set_aside:
+        print(f"✗ Nothing to set aside: the sessions of {directory.name} are in the session store. Its leftover files "
+              "were not touched; without --set-aside this deletes them.")
+        return 1
+    if why := delete_imported(home, directory, even_if_held=args.even_if_held):
+        print(f"✗ The sessions of {directory.name} are in the session store, but what is left of it stays: {why}")
+        return 1
+    print(f"✓ The sessions of {directory.name} were in the session store; its leftover files are deleted.")
+    return 0
 
 
 def _is_held(directory: Path, args) -> bool:
@@ -105,7 +123,7 @@ def _may_be_written(home: Path, directory: Path) -> str:
 
 def _import(home: Path, directory: Path, even_if_held: bool) -> int:
     from tools.delegation_unit_store import (
-        HOME_STORE_FAILURES, RENAMES_HELD, import_unit_store, left_note, why_left, why_waiting)
+        HOME_STORE_FAILURES, RENAMES_HELD, import_unit_store, left_note, why_kept, why_left, why_waiting)
 
     try:
         done = import_unit_store(home, directory, even_if_held=even_if_held)
@@ -119,6 +137,9 @@ def _import(home: Path, directory: Path, even_if_held: bool) -> int:
         return 1
     if left_note(directory).exists():
         print(f"✗ Not imported, still in {directory.parent}: {why_left(directory)}")
+        return 1
+    if kept := why_kept(directory):  # written during the import, or held since
+        print(f"✗ {directory.name} was imported, but its files stay: {kept}. Run this again.")
         return 1
     print(f"✓ The sessions of {directory.name} are in the session store.")
     return 0
