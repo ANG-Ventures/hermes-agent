@@ -11500,7 +11500,7 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Callable[..., Opt
 @_home_session_guarded("claim")
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, expect_assignee: Optional[str] = None, linear_out=None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None, linear_out=None, event_extra=None,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
 
@@ -11542,7 +11542,7 @@ def claim_task(
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
-        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
+        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee, event_extra=event_extra)
         if run_id is None:
             return None
         claimed = _snapshot_claimed_card_pin(get_task(conn, task_id))

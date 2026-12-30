@@ -816,7 +816,7 @@ NOT_A_CARD_REFUSAL = {
     "rows: _capabilities_unplanned": "dry-run preview only",
     "rows: studio_affinity_unplanned": "dry-run preview only",
     "fail: except (TypeError, ValueError) (try: inspect.signature)": "spawn_fn signature back-compat",
-    "continue: _starts.defers(_row)": "not a refusal: the start runs on its host's thread; where it can end without "
+    "continue: _hs.defers(_row)": "not a refusal: the start runs on its host's thread; where it can end without "
                                       "a worker is launch()'s own sites (the `start:` and `fail:` keys)",
     "start: joined is None": "the join's two refusals are _join_browser's own returns, each a site",
     "fail: except Exception (try: _kb._load_dispatch_collision_scopes)": "collision check fails OPEN by design",

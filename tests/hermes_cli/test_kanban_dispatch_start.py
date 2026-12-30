@@ -50,7 +50,8 @@ def _make(conn, n):
 
 
 def _tick(conn, plan, **kw):
-    return kbd.dispatch_once(conn, max_spawn=64, spawn_paused="test", spawn_limit=0, spillover=plan,
+    kw.setdefault("max_spawn", 64)
+    return kbd.dispatch_once(conn, spawn_paused="test", spawn_limit=0, spillover=plan,
                              reconcile_orphans=False, **kw)
 
 
@@ -62,10 +63,12 @@ def _status(conn, ids):
 class Starts:
     """The fake spawn: records each start, and can hold every start until ``together`` of them are in flight."""
 
-    def __init__(self, monkeypatch, *, together=0, fail=()):
+    def __init__(self, monkeypatch, *, together=0, fail=(), before=None):
         self.calls: list = []
+        self.live: list = []        # starts that returned a worker
         self.threads: set = set()
         self.fail = set(fail)
+        self.before = before        # an Event each start waits for (20 s at most) before it ends
         self._gate = threading.Barrier(together, timeout=20) if together else None
         monkeypatch.setattr(kbd, "_default_spawn", self)
 
@@ -76,8 +79,13 @@ class Starts:
             pass
         if self._gate is not None:
             self._gate.wait()
+        if self.before is not None:
+            self.before.wait(20)
+        if placement.name in self.fail:
+            raise kbd._kb._kwh.RemoteHostUnreachable(placement.name, f"ssh to {placement.name}: rc 255")
         if task.id in self.fail:
             raise RuntimeError(f"worker host {placement.name}: mkdir failed")
+        self.live.append(task.id)
         return 4242
 
 
@@ -215,3 +223,138 @@ def test_a_start_is_in_flight_while_the_tick_decides_its_next_row(kanban_home, m
         ids = _make(conn, 2)
         res = _tick(conn, _plan(_host("a-box"), _host("b-box", priority=1)))
     assert sorted(s[0] for s in res.spawned) == sorted(ids) and len(seen) == 2
+
+
+def _failures(conn, ids):
+    marks = ",".join("?" * len(ids))
+    got = dict(conn.execute(f"SELECT id, consecutive_failures FROM tasks WHERE id IN ({marks})", ids).fetchall())
+    return [got[i] for i in ids]
+
+
+def test_a_host_whose_start_fails_starts_no_more_and_its_other_cards_start_elsewhere_in_the_tick(
+        kanban_home, monkeypatch):
+    """Three cards are handed to the first host before its first start has failed. One start is made there;
+    the two behind it go back uncharged and start on the other host in the same tick."""
+    monkeypatch.setattr(kwp, "_host_faults", {}, raising=False)
+    all_claimed, real_claim, seen = threading.Event(), kb.claim_task, []
+
+    def claim(conn, task_id, *a, **kw):
+        seen.append(task_id)
+        if len(seen) == 3:
+            all_claimed.set()
+        return real_claim(conn, task_id, *a, **kw)
+
+    monkeypatch.setattr(kb, "claim_task", claim)
+    starts = Starts(monkeypatch, fail={"a-box"}, before=all_claimed)
+    plan = _plan(_host("a-box", slots=3), _host("b-box", slots=3, priority=1))
+    with kb.connect_closing() as conn:
+        ids = _make(conn, 3)
+        res = _tick(conn, plan)
+        assert [h for _tid, h in starts.calls].count("a-box") == 1
+        assert len(res.spawn_failed) == 1 and sorted(h for _tid, h in res.placed) == ["b-box", "b-box"]
+        assert sorted(_status(conn, ids).values()) == ["ready", "running", "running"]
+        assert _failures(conn, ids) == [0, 0, 0]
+        assert plan.slots == {"a-box": 3, "b-box": 1}
+
+
+def test_a_start_that_fails_on_its_card_does_not_stop_its_host(kanban_home, monkeypatch):
+    """All three are handed to the one host before the first has failed on its own card: the two behind it
+    start there, and none of them is handed back."""
+    all_claimed, real_claim, seen = threading.Event(), kb.claim_task, []
+
+    def claim(conn, task_id, *a, **kw):
+        seen.append(task_id)
+        if len(seen) == 3:
+            all_claimed.set()
+        return real_claim(conn, task_id, *a, **kw)
+
+    monkeypatch.setattr(kb, "claim_task", claim)
+    with kb.connect_closing() as conn:
+        ids = _make(conn, 3)
+        starts = Starts(monkeypatch, fail={ids[0]}, before=all_claimed)
+        res = _tick(conn, _plan(_host("a-box", slots=3)))
+        assert res.spawn_failed == [ids[0]] and sorted(s[0] for s in res.spawned) == sorted(ids[1:])
+        assert len(starts.calls) == 3 and len(seen) == 3
+        assert _failures(conn, ids) == [1, 0, 0]
+
+
+def test_a_start_that_fails_gives_its_budget_back_to_the_row_behind_it(kanban_home, monkeypatch):
+    """One start allowed in the tick. The first card's start fails, so the second card starts in this tick."""
+    plan = _plan(_host("a-box"), _host("b-box", priority=1))
+    with kb.connect_closing() as conn:
+        bad, good = _make(conn, 2)
+        Starts(monkeypatch, fail={bad})
+        res = _tick(conn, plan, max_spawn=1)
+        assert res.spawn_failed == [bad] and [s[0] for s in res.spawned] == [good]
+        assert _status(conn, [bad, good]) == {bad: "ready", good: "running"}
+
+
+def test_a_start_whose_failure_cannot_be_written_still_gives_its_slot_back(kanban_home, monkeypatch):
+    plan = _plan(_host("a-box"), _host("b-box", priority=1))
+    real = kbd._record_task_failure
+
+    def record(conn, task_id, *a, **kw):
+        if kw.get("outcome") == "spawn_failed":
+            raise RuntimeError("the board refused the write")
+        return real(conn, task_id, *a, **kw)
+
+    with kb.connect_closing() as conn:
+        bad, good = _make(conn, 2)
+        Starts(monkeypatch, together=2, fail={bad})
+        monkeypatch.setattr(kbd, "_record_task_failure", record)
+        with pytest.raises(RuntimeError, match="refused the write"):
+            _tick(conn, plan)
+        assert _status(conn, [good]) == {good: "running"}
+        assert sorted(plan.slots.values()) == [0, 1]
+
+
+def test_where_the_memory_guard_is_in_force_a_start_is_made_before_the_next_row_is_decided(
+        kanban_home, monkeypatch):
+    """The guard reads this host's memory: it turns critical once one worker lives, and stops the tick there.
+    So the start is made by the tick itself, before it decides its next row."""
+    starts = Starts(monkeypatch)
+    monkeypatch.setattr(kbd, "fleet_admission_active", lambda: False)
+    monkeypatch.setattr(kbd, "_system_memory_sample", lambda: {
+        "mem_total_kib": 64 << 20, "mem_available_kib": (1 << 20) if starts.live else (30 << 20)})
+    plan = _plan(_host("a-box"), _host("b-box", priority=1), _host("c-box", priority=2))
+    with kb.connect_closing() as conn:
+        _make(conn, 3)
+        res = _tick(conn, plan)
+    assert starts.threads == {threading.get_ident()}
+    assert len(starts.calls) == 1 and len(res.spawned) == 1 and res.memory_pressure == "critical"
+
+
+def test_starts_on_several_threads_each_leave_their_unit_in_the_doors_owner_record(kanban_home, monkeypatch):
+    """Every thread has read the record before any of them writes it back: no unit may be lost."""
+    from hermes_cli import kanban_priority_door as door
+    read = threading.Barrier(4, timeout=20)
+
+    class Client:
+        class AuthorizeRefused(Exception):
+            pass
+
+        class Refused(Exception):
+            pass
+
+        def enqueue(self, *a):
+            read.wait()
+            return {}
+
+    monkeypatch.setattr(door, "need", lambda: (1, 1))
+    errors = []
+
+    def one(host, unit):
+        try:
+            with kb.connect_closing() as conn:
+                door.enqueue_here(Client(), conn, host, unit)
+        except Exception as exc:  # noqa: BLE001 -- shown by the assert below
+            errors.append(exc)
+
+    units = {(f"h{i}", f"unit-{i}") for i in range(4)}
+    threads = [threading.Thread(target=one, args=u) for u in sorted(units)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    with kb.connect_closing() as conn:
+        assert not errors and door.load_published(conn) == units

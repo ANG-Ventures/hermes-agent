@@ -37,10 +37,11 @@ class ReadyTurns:
     what is left to this tick, now. Built when routing is done, with the lock held."""
 
     def __init__(self, conn: sqlite3.Connection, rows: list, *, active: bool, release: Callable[[], None],
-                 hold: Callable[[], None], budget: Callable[[], Any]) -> None:
+                 hold: Callable[[], None], budget: Callable[[], Any],
+                 more: Callable[[], list] = lambda: []) -> None:
         self.routed = rows
         self._conn, self._turns, self._active = conn, list(rows), active
-        self._release, self._hold, self._budget = release, hold, budget
+        self._release, self._hold, self._budget, self._more = release, hold, budget, more
         self._index = 0
         self._read: Any = None                          # (facts, budget) of a turn decided without the lock
         self._again: Optional[dict[str, Any]] = None    # the row as it is now, for the same card's second turn
@@ -49,13 +50,21 @@ class ReadyTurns:
                          if active and r["origin_host"] and (task := _kb.get_task(conn, r["id"])) is not None}
 
     def __iter__(self) -> Iterator[Any]:
-        for self._index, row in enumerate(self._turns):     # settle() inserts a second turn behind the running one
+        for self._index, row in enumerate(self._rows()):
             if row is self._again:
                 self._again = self._read = None
             elif self._active:
                 self._release()
                 self._read = card_facts(self._conn, row["id"]), self._budget()
             yield row
+
+    def _rows(self) -> Iterator[Any]:
+        """Every turn in order: settle() inserts a second turn behind the running one, and when the last is
+        done ``more`` is asked for the cards that are ready again (a host stopped before it started them)."""
+        at = 0
+        while at < len(self._turns) or self._turns.extend(self._more()) or at < len(self._turns):
+            yield self._turns[at]
+            at += 1
 
     def __getitem__(self, where: slice) -> list:
         return self._turns[where]

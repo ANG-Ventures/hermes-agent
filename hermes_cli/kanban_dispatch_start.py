@@ -14,6 +14,12 @@ goes on to decide its next row. The tick waits for them once, after its last row
 its reservation before it runs, as before; one that fails releases both through the same code; the tick thread
 alone changes the plan and the result. A caller's own ``spawn_fn`` is never handed to a thread: nothing says it
 may be called from one.
+
+A start that fails on its host (unreachable, no board root, a refused host identity: ``_host_fault``) stops that
+host for the tick: the rows queued behind it are not started there. Their claims go back uncharged, their
+bookings are refunded, and the tick decides each of them once more, now against the host's back-off and the slot
+and budget the failure gave back (:meth:`HostStarts.run`). A start that fails on its card stops nothing: the
+next card starts on that host, as it did when starts ran one after the other.
 """
 
 from __future__ import annotations
@@ -105,6 +111,7 @@ class Done:
     auto_blocked: bool = False
     wait: Optional[str] = None
     refund: bool = False
+    host_fault: bool = False        # the start failed on the host, not on the card (``_host_fault``)
     worker_route: Any = None
     steps: dict = field(default_factory=dict)
 
@@ -207,7 +214,7 @@ def _failed(conn, tick: Tick, row: Row, exc: Exception, state, joined, done: Don
     # the card's failure: the run is closed with ``infrastructure:
     # true`` and the breaker is never charged.
     host_fault = _kbd._host_fault(exc)
-    infrastructure = host_fault is not None
+    infrastructure = done.host_fault = host_fault is not None
     if infrastructure:
         _kbd._kb._log.warning(
             "kanban dispatcher: spawn of %s deferred, host cannot place the worker: %s",
@@ -230,12 +237,13 @@ def _failed(conn, tick: Tick, row: Row, exc: Exception, state, joined, done: Don
         done.failed, done.auto_blocked = True, bool(auto)
 
 
-def launch(conn, tick: Tick, row: Row, read: Optional[PlanRead] = None) -> Done:
+def launch(conn, tick: Tick, row: Row, read: Optional[PlanRead] = None, done: Optional[Done] = None) -> Done:
     """Start one claimed card's worker on ``conn``. Every write is fenced to the claimed run. ``read``: the plan
-    as read when the row was set to wait; None reads it now."""
+    as read when the row was set to wait; None reads it now. ``done``: the caller's own record, so that a start
+    which raises (its failure could not be written) still says whether its booking goes back."""
     from hermes_cli.kanban_priority_door import DoorHeld, defer
     claimed, host = row.claimed, row.placed_host
-    done = Done()
+    done = done if done is not None else Done()
     state = _kbd._LaunchState()  # .launched: a worker process exists (refund guard)
     joined = None  # (join, lease env) once the s7 join took a lease for this claim
     try:
@@ -297,12 +305,17 @@ def _board_file(conn) -> Optional[str]:
 
 
 class _Lane:
-    """One host's starts, in claim order, on one thread with its own board connection."""
+    """One host's starts, in claim order, on one thread with its own board connection. The first start that
+    fails on the host (not on its card) stops the host: the rows behind it are not started here and go back to
+    the tick (``back``), which decides them again. A row that came back once (``again``) is started whatever
+    happened before it."""
 
-    def __init__(self, tick: Tick, host: str, board_file: Path) -> None:
+    def __init__(self, tick: Tick, host: str, board_file: Path, again: frozenset) -> None:
         self.rows: queue.SimpleQueue = queue.SimpleQueue()
         self.done: dict[int, Done] = {}
         self.errors: dict[int, BaseException] = {}
+        self.back: list[Row] = []
+        self._again = again
         self.thread = threading.Thread(target=contextvars.copy_context().run, args=(self._work, tick, board_file),
                                        name=f"kanban-start-{host}", daemon=True)
         self.thread.start()
@@ -314,16 +327,21 @@ class _Lane:
             _kbd._kb._log.warning("kanban start: a start thread could not open the board; the tick starts its "
                                   "cards itself", exc_info=True)
             return
+        stopped = False
         try:
             while (item := self.rows.get()) is not None:
                 row, read = item
+                if stopped and row.claimed.id not in self._again:
+                    self.back.append(row)
+                    continue
+                got = self.done[id(row)] = Done()
                 try:
                     with _kts.scope() as steps:
-                        got = launch(conn, tick, row, read)
+                        launch(conn, tick, row, read, got)
                     got.steps = dict(steps)
-                    self.done[id(row)] = got
                 except BaseException as exc:  # health: allow BLE001 -- carried to the tick thread, raised by run()
-                    self.errors[id(row)] = exc      # this host's other cards still start
+                    self.errors[id(row)] = exc      # the other hosts' cards still start
+                stopped = stopped or got.host_fault or id(row) in self.errors
         finally:
             conn.close()
 
@@ -339,6 +357,7 @@ class HostStarts:
         self._reads: dict[int, PlanRead] = {}
         self._lanes: dict[str, _Lane] = {}
         self._board_file: Optional[Path] = None
+        self._again: set[str] = set()       # cards a stopped host gave back in this tick: never given back twice
 
     @contextlib.contextmanager
     def kept(self, conn) -> Iterator["HostStarts"]:
@@ -351,7 +370,16 @@ class HostStarts:
         finally:
             self._board_file = None
             if self.waiting:
-                self.run(conn, self.refund)
+                self.run(conn, self.refund)     # what a stopped host gives back is ready for the next tick
+
+    def now(self, conn, row: Row) -> Done:
+        """Start ``row`` on this thread. A start that raises still gives back what it booked."""
+        done = Done()
+        try:
+            return launch(conn, self.tick, row, done=done)
+        except BaseException:
+            self.refund(row, done)
+            raise
 
     def open(self, tick: Tick, *, enabled: bool) -> None:
         self.tick, self.enabled = tick, enabled and self._board_file is not None
@@ -372,38 +400,56 @@ class HostStarts:
             return False
         host = row.placed_host.name
         if host not in self._lanes:
-            self._lanes[host] = _Lane(self.tick, host, cast(Path, self._board_file))
+            self._lanes[host] = _Lane(self.tick, host, cast(Path, self._board_file), frozenset(self._again))
         self._reads[id(row)] = read
         self.waiting.append(row)
         self._lanes[host].rows.put((row, read))
         return True
 
-    def run(self, conn, settle: Callable[[Row, Done], None]) -> None:
+    def run(self, conn, settle: Callable[[Row, Done], None]) -> list[Row]:
         """Wait for every start handed out, then ``settle(row, done)`` each on this thread in claim order. A
         start whose failure could not be written is raised after the others are settled, so their refunds are
-        not lost with it."""
+        not lost with it; its own booking goes back too. Returns the rows a stopped host did not start: their
+        claims are handed back uncharged and their bookings refunded, so the caller may decide them again."""
         rows, self.waiting = self.waiting, []
         reads, self._reads = self._reads, {}
         lanes, self._lanes = self._lanes, {}
         done: dict[int, Done] = {}
         errors: dict[int, BaseException] = {}
+        back: dict[int, Row] = {}
         for lane in lanes.values():
             lane.rows.put(None)
         for lane in lanes.values():
             lane.thread.join()
             done.update(lane.done)
             errors.update(lane.errors)
+            back.update((id(row), row) for row in lane.back)
         for d in done.values():
             for name, ms in d.steps.items():
                 _kts.add(name, ms)
         for row in rows:    # its thread could not open the board
-            if id(row) not in done and id(row) not in errors:
+            if id(row) not in done and id(row) not in back:
+                done[id(row)] = Done()
                 try:
-                    done[id(row)] = launch(conn, self.tick, row, reads[id(row)])
+                    launch(conn, self.tick, row, reads[id(row)], done[id(row)])
                 except BaseException as exc:  # health: allow BLE001 -- raised below, after the others are settled
                     errors[id(row)] = exc
         for row in rows:
-            if id(row) in done:
+            if id(row) in errors:
+                self.refund(row, done[id(row)])
+            elif id(row) in done:
                 settle(row, done[id(row)])
+            else:
+                self._give_back(conn, row)
         if errors:
             raise next(iter(errors.values()))
+        return list(back.values())
+
+    def _give_back(self, conn, row: Row) -> None:
+        """A row its host's thread did not start: the claim returns as a held start does (no failure, the run
+        closed ``door_held``), and the slot and reservation it booked go back."""
+        from hermes_cli.kanban_priority_door import DoorHeld, defer
+        self._again.add(row.claimed.id)
+        defer(conn, row.claimed, DoorHeld(
+            f"not started on {row.placed_host.name}: an earlier start of this tick failed there"))
+        self.tick.spillover.release(row.placed_host, row.rid)
