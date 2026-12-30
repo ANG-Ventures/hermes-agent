@@ -9,7 +9,7 @@ on a timeout. The process has the subprocess.Popen surface the runner uses:
   fork server, which imports pytest and the common third-party modules once
   for the whole run (see run_tests_fork_child for what each child resets).
 
-``retry_alone`` runs a unit the runner stopped once more.
+``retry_alone`` runs a unit the runner stopped once more, and ``retry_failed`` one that failed.
 
 ``runner_scratch_root`` is the directory every such process's temp root is made in.
 
@@ -271,6 +271,37 @@ def start_pytest(
         return proc, None
 
 
+def _green_without_a_pass(rc: int, summary: dict) -> bool:
+    """Whether a retry exited 0 though no test passed, which does not show that the unit can pass.
+
+    xfailed does not count as a pass: xfail(run=False) reports it without running the test.
+    """
+    return rc == 0 and not (summary.get("passed") or summary.get("xpassed"))
+
+
+def retry_failed(
+    run_again: Callable[[], tuple[Path, int, str, dict, float]],
+    failed: tuple[int, str, dict],
+    junit: Path | None,
+) -> tuple[int, str, dict, float]:
+    """(rc, output, summary, wall) of a second run of the unit whose first run ended in *failed*.
+
+    When no test passed in an exit 0, *failed* stands, and *junit* (which the second run
+    overwrites) is put back as the first run left it: the slice verdict reads the failure there.
+    """
+    evidence = junit.read_bytes() if junit is not None and junit.is_file() else None
+    _file, rc, output, summary, wall = run_again()
+    if not _green_without_a_pass(rc, summary):
+        return rc, output, summary, wall
+    if junit is not None:
+        junit.unlink(missing_ok=True)
+        if evidence is not None:
+            junit.write_bytes(evidence)
+    rc, output, first_summary = failed
+    ran = f"{summary.get('skipped', 0)} skipped, {summary.get('xfailed', 0)} xfailed"
+    return rc, f"{output.rstrip()}\n(retried: exit 0 but no test passed ({ran}), so this failure stands)\n", first_summary, wall
+
+
 def retry_alone(
     run_once: Callable[..., tuple[Path, int, str, dict, float]],
     file: Path,
@@ -282,10 +313,9 @@ def retry_alone(
     """(rc, output, summary, wall) of a second run of the unit whose first run ended in the summary *stop*.
 
     An exit 0 in which no test passed does not show that the unit can pass, so it comes back as
-    the stop it was: rc 124 and *stop* itself. xfailed does not count: xfail(run=False) reports it
-    without running the test.
+    the stop it was: rc 124 and *stop* itself.
     """
     _file, rc, output, summary, wall = run_once(file, stop["pytest_args"], repo_root, file_timeout, idle_timeout)
-    if rc == 0 and not (summary.get("passed") or summary.get("xpassed")):
+    if _green_without_a_pass(rc, summary):
         return 124, f"(no test passed, so the stop stands)\n{output}", stop, wall
     return rc, output, summary, wall
