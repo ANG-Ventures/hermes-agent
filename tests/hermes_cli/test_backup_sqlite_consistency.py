@@ -215,3 +215,11 @@ def test_a_store_behind_a_dead_link_is_named_too(home, capsys):
     with pytest.raises(SystemExit):
         backup.cmd_backup(Namespace(quick=True, label=None))
     assert "database(s): state.db" in capsys.readouterr().err
+
+
+def test_session_files_without_a_state_db_are_named_too(home, capsys):
+    """They are restored only with a ``state.db``, so the snapshot leaves them out."""
+    _live(home / "sessions/ab/ab123.db").close()
+    with pytest.raises(SystemExit) as exc:
+        backup.cmd_backup(Namespace(quick=True, label=None))
+    assert exc.value.code == 1 and "database(s): sessions/ab/ab123.db" in capsys.readouterr().err

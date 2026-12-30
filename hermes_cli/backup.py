@@ -2067,7 +2067,7 @@ def _create_quick_snapshot_locked(
     # recoverable database.
     oversized_skipped: list[str] = []
 
-    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest):  # then what sessions/ holds beside it
+    for rel in quick_snapshot_entries(_QUICK_STATE_FILES, home, manifest, failed_dbs):  # then what sessions/ holds
         if rel == _CRON_RUNTIME_REL:
             continue  # captured with jobs.json, below
         if rel == _CRON_JOBS_REL:
