@@ -2326,10 +2326,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         # Undated Apollo todos: remind the oldest quiet cards first.
         "apollo_idle_wake": True,
-        "apollo_idle_wake_per_tick": 3,
-        "apollo_idle_wake_per_day": 12,
+        "apollo_idle_wake_per_tick": 3, "apollo_idle_wake_per_day": 12,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
+        "clone_skills_shared": True,  # `kanban clone` of hermes-home also clones hermes-skills at skills-shared/
         "studio_pin_requires_reason": "notice",
         # Let the dispatcher itself clear a scratch card stranded by mount
         # loss (persisted path gone, root mounted + writable again) when the
