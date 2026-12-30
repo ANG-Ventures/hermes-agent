@@ -355,13 +355,14 @@ def test_a_stopped_solo_run_still_owes_the_batchs_failure(tmp_path, last_run, rc
 
 
 def test_a_batch_that_hides_its_failure_behind_exit_0_is_a_failed_batch(tmp_path):
-    """No tests/conftest.py, so no per-file report says which file failed either."""
+    """No tests/conftest.py, so the only account of which test failed is what pytest recorded."""
     root = _probe_root(tmp_path)
     (root / "tests").mkdir()
     probe = root / "tests" / "test_probe.py"
     probe.write_text("import atexit, os\natexit.register(os._exit, 0)\ndef test_a(): assert 0\n", encoding="utf-8")
     _batch, rc, output, report, _wall = run_tests_pooled._run_one_batch(runner, [probe], [], root, 60.0, None)
-    assert (rc, report) == (1, {}) and "pytest recorded failures" in output, output
+    assert (rc, report) == (1, {"tests/test_probe.py": {"failed_nodeids": ["tests/test_probe.py::test_a"]}})
+    assert "pytest recorded failures" in output, output
 
 
 # reports only what passed, so test_probe.py's entry names no failure
