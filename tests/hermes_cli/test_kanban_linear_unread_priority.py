@@ -10,8 +10,8 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 from tests.hermes_cli.linear_fake import PERSON
-from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board, _candidate, _native
-from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS, Linear
+from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board, _candidate, _native, _record
+from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS, Linear, _edit, _state, bound  # noqa: F401
 from tests.hermes_cli import test_kanban_linear_person_edits as cards
 from tests.hermes_cli.test_kanban_linear_person_edits import Board
 from tests.hermes_cli.test_kanban_linear_person_edits_one_rule import _deaf
@@ -192,6 +192,23 @@ def test_a_title_sent_beside_a_persons_priority_leaves_it_out(b, read):
         assert b.held == ["person_edit priority local=10 linear=1"] and (b.issue[2], sent) == (1, []), steps
     else:
         assert (b.local[2], b.issue[2], b.state, b.held, sent) == (90, 1, lo.CONFIRMED, [], [["title"]]), steps
+
+
+@pytest.fixture
+def stores(monkeypatch):
+    monkeypatch.setattr("agent.redact.known_secret_classes", lambda text: ())
+
+
+def test_a_title_sent_beside_a_persons_priority_on_their_own_issue(stores, bound):   # noqa: F811
+    """The same where the record still keeps Linear's first priority (``native_kept``): the board never sent one."""
+    fake, card = bound
+    fake.person_edit(NATIVE, priority=1)
+    start = len(fake.requests)
+    _edit(card, title="bravo charlie card")
+    steps = [cli("linear-sync") for _ in range(3)]
+    assert [sorted(v["input"]) for op, v in fake.requests[start:] if op == "IssueUpdate"] == [["title"]], steps
+    assert (fake.issues[NATIVE]["title"], fake.issues[NATIVE]["priority"]) == ("bravo charlie card", 1), steps
+    assert _state(card) == (90, lo.CONFIRMED, None) and _record(fake)["native_kept"] == {"status": "Todo"}, steps
 
 
 def test_a_first_record_whose_read_back_is_lost_sent_no_priority(tmp_path, monkeypatch, all_assignees_spawnable):
