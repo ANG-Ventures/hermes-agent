@@ -531,6 +531,30 @@ def test_the_argument_says_which_names_are_not_remembered(rig):
     assert description() == plain
 
 
+def _browser_exec_opens(chat: str, ws: str, *, turn: str) -> None:
+    def run():
+        set_session_vars(session_key=chat, session_id=f"sid-{chat}")
+        set_blackbox_turn(object(), turn)
+        with browser_use_target.selection_execution(f"sid-{chat}", {"BU_CDP_WS": ws}) as complete:
+            complete(True)
+    contextvars.Context().run(run)
+
+
+@pytest.mark.parametrize("advertised", ["127.0.0.1", "localhost"])
+def test_a_dialog_is_not_answered_in_the_explicit_browser_after_its_turn(explicit, monkeypatch, advertised):
+    explicit.shop.ws = explicit.shop.ws.replace("127.0.0.1", advertised)
+    contextvars.Context().run(lambda: (set_session_vars(session_key="A"), set_blackbox_turn(object(), "t1"),
+                                       named.choose("shop")))  # browser_exec's page has no built-in session
+    monkeypatch.setattr(browser_use_target, "_routes", {})
+    _browser_exec_opens("A", explicit.shop.ws, turn="t1")
+    used: list = []
+    monkeypatch.setitem(SUPERVISOR_REGISTRY._by_task, "sid-A", SimpleNamespace(
+        cdp_url=explicit.shop.ws, stop=lambda: None, respond_to_dialog=lambda **_k: used.append("dialog") or {"ok": True}))
+    assert _call("A", "browser_dialog", turn="t1", action="accept")["success"]
+    assert not _call("A", "browser_dialog", turn="t2", action="accept")["success"]
+    assert used == ["dialog"]
+
+
 @pytest.mark.parametrize("tool,args", [
     ("browser_vault_fill", {"handle": "h"}), ("browser_vault_save_login", {"label": "l"}), ("browser_vault_enter_code", {}),
 ])
@@ -538,14 +562,17 @@ def test_the_argument_says_which_names_are_not_remembered(rig):
     ("same turn", True), ("next turn", False), ("stored before the list", False), ("ordinary is that browser", True),
     ("empty list", True),
 ])
-def test_vault_leaves_the_explicit_page_browser_exec_opened(rig, monkeypatch, case, reaches, tool, args):
-    """browser_exec leaves its page as the vault's target; that must not outlive the right to be in that browser."""
+@pytest.mark.parametrize("advertised", ["127.0.0.1", "localhost"])
+def test_vault_leaves_the_explicit_page_browser_exec_opened(rig, monkeypatch, advertised, case, reaches, tool, args):
+    """browser_exec leaves its page as the vault's target; that must not outlive the right to be in that browser,
+    also when the browser advertises another loopback address than the configured one."""
+    rig.shop.ws = rig.shop.ws.replace("127.0.0.1", advertised)
     if case != "stored before the list":
         _explicit_only(rig, [] if case == "empty list" else ["shop"])
     _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
     monkeypatch.setattr(browser_use_cli, "is_browser_use_cli_mode", lambda: True)
     monkeypatch.setattr(browser_use_target, "_routes", {})
-    browser_use_target.record_route("sid-A", {"BU_CDP_WS": rig.shop.ws})
+    _browser_exec_opens("A", rig.shop.ws, turn="t1")
     if case == "stored before the list":
         _explicit_only(rig, ["shop"])
     elif case == "ordinary is that browser":

@@ -215,15 +215,22 @@ def current() -> Current:
     return Current(name, ws_url)
 
 
-def is_left_behind(cdp_url: str, ordinary: str, *, barred_only: bool = False) -> bool:
-    """``cdp_url`` is on a configured named browser (``barred_only``: an explicit-only one) while the chat has none
-    chosen (it went back to the ordinary browser, or asked for an identity lease) and ``ordinary``, the override in
-    force, is not that browser."""
+def is_left_behind(cdp_url: str, ordinary: str) -> bool:
+    """``cdp_url`` is on a configured named browser while the chat has none chosen (it went back to the ordinary
+    browser, or asked for an identity lease) and ``ordinary``, the override in force, is not that browser."""
     address = urlsplit(cdp_url).netloc
-    barred = explicit_only()
-    named_addresses = {urlsplit(_loopback_url(a)).netloc for name, a in named_browsers().items()
-                       if not barred_only or name in barred}
+    named_addresses = {urlsplit(_loopback_url(a)).netloc for a in named_browsers().values()}
     return address in named_addresses and address != urlsplit(ordinary).netloc
+
+
+def is_barred(cdp_url: str, opened_as: str, ordinary: str) -> bool:
+    """The same for an explicit-only browser. ``opened_as`` is the name the chat was on when it reached ``cdp_url``:
+    a browser may advertise another loopback address than its configured one, so the URL alone does not tell."""
+    addresses = {name: urlsplit(_loopback_url(a)).netloc for name, a in named_browsers().items()}
+    barred = explicit_only()
+    here = {urlsplit(cdp_url).netloc, addresses.get(opened_as, "")} - {""}
+    return urlsplit(ordinary).netloc not in here and (
+        opened_as in barred or any(address in here for name, address in addresses.items() if name in barred))
 
 
 def unavailable_error() -> Optional[str]:
