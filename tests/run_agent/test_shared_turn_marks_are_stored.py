@@ -147,6 +147,51 @@ def test_a_correction_after_a_restated_opener_marks_the_summary_before_it_too(ch
     assert [word in text for word in ("found DELTA", "SUMMARY", "BRAVO", "CHARLIE")] == [True, not restated, False, False]
 
 
+@pytest.mark.parametrize("opener_is", ["summarized", "restated", "rewritten"])
+@pytest.mark.parametrize("corrected, first_write_fails", [(True, False), (True, True), (False, False)])
+def test_a_correction_reaches_the_tool_round_a_compaction_kept(chat, monkeypatch, opener_is, corrected, first_write_fails):
+    """Behind an earlier shared turn the compaction says "private" on the first row it kept as it was. When that row is of
+    the running turn, a mark on the summary or the opener before it ends there."""
+    seen = []
+
+    def compacted(agent):
+        messages = agent._session_messages
+        opener = next(row for row in messages if row["content"] == "BRAVO")
+        engine = agent.context_compressor = MagicMock(
+            compression_count=1, last_prompt_tokens=0, last_completion_tokens=0, _last_summary_error=None,
+            _last_compress_aborted=False, _last_aux_model_failure_model=None, _last_aux_model_failure_error=None)
+
+        def compress(rows, *_a, **_k):
+            tail = rows[rows.index(opener) + 1:]
+            if opener_is == "rewritten":
+                return [{**opener, "content": "SUMMARY, then BRAVO"}, *tail]
+            kept = [{"role": "user", "content": "ZERO"},
+                    {"role": "assistant", "content": f"SUMMARY of BRAVO\n\n{_SUMMARY_END_MARKER}", "_compressed_summary": True}, *tail]
+            return kept if opener_is == "summarized" else _compressor("")._reappend_inflight_user_task(kept, opener)
+        engine.compress.side_effect = compress
+        agent._compression_feasibility_checked, agent.compression_in_place = True, True
+        messages[:] = agent._compress_context(messages, "", approx_tokens=100, force=True)[0]
+        seen.extend(shared_mark(row) for row in messages if row.get("tool_calls"))
+        if first_write_fails:
+            from agent import session_persistence
+            merge, tried = session_persistence._merge_row_metadata, set()
+
+            def fails_once(agent_, row_id, patch):
+                if "shared_turn" in patch and row_id not in tried:
+                    tried.add(row_id)
+                    return False
+                return merge(agent_, row_id, patch)
+            monkeypatch.setattr(session_persistence, "_merge_row_metadata", fails_once)
+    chat("ALPHA", correction="CHARLIE")
+    chat("BRAVO", correction="ECHO" if corrected else None, before_correction=compacted)
+    chat("DELTA")
+    text = chat.provider.transcripts[-1]
+    if corrected:
+        assert seen == [False]   # the layout this is about
+    assert [word in text for word in ("found DELTA", "found BRAVO", "c-BRAVO", "ECHO", "SUMMARY", "ALPHA")] == [
+        True, not corrected, not corrected, False, False, False]
+
+
 def test_a_turn_nobody_corrects_stores_no_mark(chat):
     chat("ALPHA")
     chat("DELTA")

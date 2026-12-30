@@ -361,13 +361,19 @@ def _store_opener_mark(agent, messages: list[dict]) -> None:
 
 def _opener_rows(messages: list[dict], turn_uid: Any, mark: bool) -> list[dict]:
     """The rows that hold the words the running turn opened with. A compaction inside the turn puts them in its summary;
-    it may also restate the request in a row behind that summary, and a mark there does not reach back."""
+    it may also restate the request in a row behind that summary, and a mark there does not reach back. It may have
+    written "private" on a row it kept behind them (``mark_rewritten``), where a mark before it ends: the rows with a mark
+    are among them, whatever it says now, so that a write that failed is made again."""
     index = turn_row_index(messages, turn_uid)
-    opener = messages[index:index + 1] if index >= 0 else []
-    if not mark or (opener and not (opener[0].get("display_metadata") or {}).get(INFLIGHT_TASK_RESTATEMENT)):
-        return opener
-    before = messages[:index] if opener else messages
-    return opener + [m for m in before if isinstance(m, dict) and m.get(COMPRESSED_SUMMARY_METADATA_KEY)][-1:]
+    if not mark:
+        return messages[index:index + 1] if index >= 0 else []
+    start = index
+    if index < 0 or (messages[index].get("display_metadata") or {}).get(INFLIGHT_TASK_RESTATEMENT):
+        start = next((at for at in reversed(range(index if index >= 0 else len(messages)))
+                      if isinstance(messages[at], dict) and messages[at].get(COMPRESSED_SUMMARY_METADATA_KEY)), index)
+    if start < 0:
+        return []
+    return [row for at, row in enumerate(messages[start:], start) if at in (start, index) or shared_mark(row) is not None]
 
 
 def _stored_row_id(agent, row: dict) -> Optional[int]:
