@@ -606,11 +606,11 @@ def _finish(request: dict, result_path: Path) -> int:
         if exc.code not in (0, None):
             _report_unbuilt_desktop(request)
             update_receipt.record_followup("completion", f"completion exited {exc.code}")
-            code = int(_raised_under_launchd(request, f"exited {exc.code}"))
+            code = code or int(_raised_under_launchd(request, f"exited {exc.code}"))
     except BaseException as exc:
         _report_unbuilt_desktop(request)
         update_receipt.record_followup("completion", f"{type(exc).__name__}: {exc}")
-        code = int(_raised_under_launchd(request, f"{type(exc).__name__}: {exc}"))
+        code = code or int(_raised_under_launchd(request, f"{type(exc).__name__}: {exc}"))
     finally:
         custody = sys.modules.get("hermes_cli.update_custody")
         refusal = custody.refusal_notice() if code and custody is not None else None

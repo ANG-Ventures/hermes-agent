@@ -64,7 +64,7 @@ it guards. `plan → snapshot → apply → restart-per-kind → verify → repo
   (refused/concurrent) and exit 1 (nothing committed / rolled back) keep their meaning; two
   committed runs exit 1 with a `partial` receipt and a `user_action`: an autostash whose restore
   conflicted and stays parked, since nothing retries what only the user can re-apply (#122557), and
-  a launchd host where a gateway that ran before is not confirmed on the new code
+  a launchd host where a gateway that ran before is down, or on the old code with no restart pending
   (`source-update-completion.md` § launchd hosts).
 - **Report**: every run writes a machine-readable receipt to the ROOT home's
   `logs/update_receipts/` (never a sticky agent's; `update.log` likewise) — `latest-update.json` pointer (`latest.json` also names PM syncs);

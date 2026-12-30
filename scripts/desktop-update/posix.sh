@@ -279,7 +279,7 @@ on_signal() {
 
 # ── the commit point (contract C3) ──────────────────────────────────────────
 # `hermes update` exits 0 once committed, except an interrupt (130), a parked
-# autostash (1) or a launchd gateway not on the new code (1) after the commit
+# autostash (1) or a launchd gateway that is down (1) after the commit
 # point, and a crash of a committed run. Its
 # receipt says which: the run's own receipt -- matched by the correlation id we
 # hand it, finalized (finished_at set) -- with outcome success | partial (the

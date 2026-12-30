@@ -14,6 +14,7 @@ NEW_PID, OLD_PID = 900, 7
 @pytest.fixture(autouse=True)
 def one_default_profile(monkeypatch, tmp_path):
     monkeypatch.setattr(update_launchd_verdict, "_lines", [])
+    monkeypatch.setattr(update_launchd_verdict, "_RESPAWN_S", 0.0)
     monkeypatch.setattr(update_receipt, "_profile_homes", lambda: [("default", tmp_path)])
 
 
@@ -65,8 +66,8 @@ def _verdict(capsys):
     (dict(pid=None, failed=[LABEL], state=None), f"the gateway {LABEL} is down. Start it with `hermes gateway start`."),
     (dict(pid=None, restarted=[LABEL], state=None), f"the gateway {LABEL} is down. Start it with `hermes gateway start`."),
     (dict(pid=OLD_PID, restarted=[LABEL], state="stale"), "Restart it with `hermes gateway restart`."),
-    (dict(pid=OLD_PID, pending=[OLD_PID], state="restart_pending"), "is busy and still runs the old code"),
-], ids=["did not come back", "started, then died", "still on the old code", "busy"])
+    (dict(pid=None, pending=[OLD_PID], state=None), " is down. Start it with `hermes gateway start`."),
+], ids=["did not come back", "started, then died", "still on the old code", "busy, then died"])
 def test_a_launchd_gateway_that_is_not_on_the_new_code_fails_the_update(run, capsys, case, says):
     code, receipt = run(**case)
     lines = _verdict(capsys)
@@ -79,11 +80,58 @@ def test_a_launchd_gateway_that_is_not_on_the_new_code_fails_the_update(run, cap
     dict(pid=NEW_PID, restarted=[LABEL]),
     dict(pid=NEW_PID, failed=[LABEL]),  # it came up after the restart phase stopped waiting
     dict(pid=OLD_PID, pending=[OLD_PID], restarted=[LABEL], state="restart_pending", in_tree=True),
+    dict(pid=NEW_PID, pending=[OLD_PID], restarted=[LABEL]),  # the updater was orphaned: no longer in its tree
     dict(pid=None, failed=["hermes-gateway"], state=None, supervisor="systemd"),  # contract C3 stands there
-], ids=["healthy", "came up late", "the update runs inside it", "systemd"])
+], ids=["healthy", "came up late", "the update runs inside it", "it has restarted since", "systemd"])
 def test_every_other_update_still_exits_0(run, capsys, case):
     code, receipt = run(**case)
     assert (code, receipt["outcome"], _verdict(capsys)) == (0, "success", [])
+
+
+@pytest.mark.parametrize("owed_before", [False, True], ids=["first update", "owed since an earlier update"])
+def test_a_busy_gateway_that_restarts_itself_later_is_a_success(run, monkeypatch, capsys, owed_before):
+    monkeypatch.setattr(update_cmd_fleet_verify, "_named_gateways_still_owed", lambda: owed_before)
+    code, receipt = run(pid=OLD_PID, pending=[OLD_PID], state="restart_pending")
+    out = capsys.readouterr().out
+    assert (code, receipt["outcome"], receipt.get("user_action")) == (0, "success", None)
+    busy = [line for line in out.splitlines() if f"the gateway {LABEL} is busy and still runs the old code" in line]
+    assert len(busy) == 1 and "restarts itself once idle" in busy[0] and "hermes update --force" in busy[0]
+    assert "✗" not in out and "Update not finished" not in out
+    assert any("is busy" in owed["reason"] for owed in receipt["followups"] if owed["step"] == "gateway_restart")
+
+
+def test_a_busy_gateway_does_not_hide_another_one_that_is_not_on_the_new_code(capsys, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(gw, "_launchctl_supervised_pid", lambda label: OLD_PID if label == LABEL else None)
+    monkeypatch.setattr(gw, "_is_pid_ancestor_of_current_process", lambda p: False)
+    plan = UpdatePlan(runtimes=[RuntimeRecord(kind="gateway", profile=name, pid=pid, supervisor="launchd")
+                                for name, pid in (("default", OLD_PID), ("work", 8))])
+    restart = SimpleNamespace(failed_or_stale_units=[], restarted_services=[], self_restart_pending_pids={OLD_PID})
+    update_launchd_verdict.settle_restart(restart, [], plan, gateway_owed=True)
+    assert update_launchd_verdict.report() is True
+    assert "a gateway that ran before the update is not confirmed" in _verdict(capsys)[0]
+
+
+@pytest.mark.parametrize("raised", [RuntimeError("disk full"), SystemExit(3)], ids=["error", "exit"])
+def test_parked_local_changes_stay_exit_1_when_a_later_step_raises(run, tmp_path, monkeypatch, raised):
+    """On every host: here one without a launchd gateway."""
+    from hermes_cli import update_launch_files
+
+    def broken():
+        raise raised
+
+    def parked(_request):
+        update_receipt.record_user_action("stash", "local changes left in the stash")
+        return False
+    run(pid=NEW_PID, restarted=[LABEL])
+    monkeypatch.setattr(update_completion, "_complete_selected", parked)
+    monkeypatch.setattr(update_launch_files, "report_not_updated", broken)
+    update_receipt.begin_update_receipt()
+    opened = update_receipt._current.get()
+    update_receipt._current.reset(opened.current_token)
+    request = {"receipt": opened.data, "windows_resume": None, "gateway_mode": False, "desktop": False, "plan": {"runtimes": []}}
+    assert update_completion._finish(request, tmp_path / "result.json") == 1
+    assert json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["receipt"]["outcome"] == "partial"
 
 
 @pytest.mark.parametrize("supervisor, code", [("launchd", 1), ("systemd", 0)])

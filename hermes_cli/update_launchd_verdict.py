@@ -1,10 +1,12 @@
-"""``hermes update`` exits 0 on a launchd host only when every gateway that ran before runs on the new code.
+"""``hermes update`` exits 1 on a launchd host when a gateway that ran before is down, or is on the old code for good.
 
 Elsewhere an owed restart is a follow-up of a successful update (contract C3) and the next launch retries it. Under
 launchd nothing retries a job that is not loaded, so a gateway that did not come back stayed down behind exit 0.
 Lines recorded here end the run as ``partial``, exit 1; each names the gateway and the one command that repairs it.
 
-A gateway that this update runs inside restarts only after the update exits: its pending restart is not a failure.
+A gateway that is still busy keeps its restart pending and takes it once idle, so it leaves nothing for anybody to
+do: it gets one line and a follow-up in the receipt, and the update exits 0. One that this update runs inside
+restarts only after the update exits.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 from pathlib import Path
 
 _LABEL = "ai.hermes.gateway"
+_RESPAWN_S = 15.0
 _lines: list[str] = []
 
 
@@ -80,14 +83,38 @@ def settle_raised(plan, reason: str) -> None:
              "Restart it with `hermes gateway restart`.")
 
 
-def _judge_restart(restart, fleet_rows: list, plan, *, gateway_owed: bool) -> None:
+def _settle_pending(pids: set[int], planned: dict[int, str], profiles: dict[str, tuple[str, Path]]) -> None:
+    """Gateways left running with their restart pending: success while they live, a failure when one died instead."""
+    from agent.deadline import poll_until
     from hermes_cli import gateway
+    from hermes_cli.update_receipt import _record
+    for pid in sorted(pids):
+        if gateway._is_pid_ancestor_of_current_process(pid):
+            continue
+        running = [name for name in profiles if gateway._launchctl_supervised_pid(name) == pid]
+        # It can have exited by now: KeepAlive starts the next one, on the new code.
+        labels = running or [name for name, (profile, _home) in profiles.items() if profile == planned.get(pid)]
+        label = labels[0] if labels else None
+        now = poll_until(lambda: next(filter(None, (_live_pid(name, profiles) for name in labels)), None),
+                         _RESPAWN_S, 0.5) if labels else pid
+        if label and not now:
+            _down(label, profiles)
+        elif now == pid:
+            line = (f"the gateway {label or f'PID {pid}'} is busy and still runs the old code; it restarts itself once "
+                    "idle. To stop its work and restart it now: `hermes update --force`.")
+            print(f"  ℹ {line}", flush=True)
+            # Not record_followup: the Desktop hand-off reads its printed line as a step the user must finish.
+            _record("followup", "pending gateway restart", "gateway_restart", line)
+
+
+def _judge_restart(restart, fleet_rows: list, plan, *, gateway_owed: bool) -> None:
     from hermes_cli.update_cmd_posix_pause import already_restarted
     failed = [str(unit) for unit in restart.failed_or_stale_units]
     labels = [label for label in dict.fromkeys([*failed, *restart.restarted_services, *already_restarted()["labels"]])
               if str(label).startswith(_LABEL)]
-    if not labels and not any(getattr(runtime, "kind", None) == "gateway" and getattr(runtime, "supervisor", None) == "launchd"
-                              for runtime in getattr(plan, "runtimes", None) or ()):
+    planned = {runtime.pid: runtime.profile for runtime in getattr(plan, "runtimes", None) or ()
+               if runtime.kind == "gateway" and runtime.supervisor == "launchd"}
+    if not labels and not planned:
         return
     profiles = _profile_homes_by_label()
     old = {row.get("pid") for row in fleet_rows if row.get("state") == "stale"}
@@ -98,12 +125,12 @@ def _judge_restart(restart, fleet_rows: list, plan, *, gateway_owed: bool) -> No
         elif label in failed or pid in old:
             _add("gateway_restart", f"the gateway {label} (PID {pid}) is not confirmed on the new code. "
                  f"Restart it with `{_command(label, 'restart', profiles)}`.")
-    for pid in sorted(getattr(restart, "self_restart_pending_pids", None) or ()):
-        if not gateway._is_pid_ancestor_of_current_process(pid):
-            label = next((name for name in profiles if gateway._launchctl_supervised_pid(name) == pid), None)
-            _add("gateway_restart", f"the gateway {label or f'PID {pid}'} is busy and still runs the old code; it restarts "
-                 f"itself once idle. To stop its work and restart it now: `hermes update --force`.")
-    if gateway_owed and not _lines:
+    pending = set(getattr(restart, "self_restart_pending_pids", None) or ())
+    _settle_pending(pending, planned, profiles)
+    # What is owed can be the pending restart alone. Any other gateway must then be on the new code.
+    proven = {row.get("profile") for row in fleet_rows if row.get("state") == "current"}
+    others = any(pid not in pending and profile not in proven for pid, profile in planned.items())
+    if gateway_owed and not _lines and (others or not pending):
         _add("gateway_restart", "a gateway that ran before the update is not confirmed on the new code. "
              "Restart it with `hermes gateway restart`.")
 
