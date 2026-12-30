@@ -292,6 +292,34 @@ def test_a_respelled_row_keeps_the_ban_until_it_says_another_tier(home, old, new
     assert mp.flagship_model_match("claude-nova-9-1", {}) is None
 
 
+@pytest.mark.parametrize("old, new, lifted", [
+    ("anthropic/claude-nova-9-1", "other/claude-nova-9-1", False), ("claude-nova-9-1", "other/claude-nova-9-1", False),
+    ("anthropic/claude-nova-9-1", "claude-nova-9.1", True), ("claude-nova-9-1", "anthropic/claude-nova-9.1", True),
+])
+def test_only_a_row_of_the_same_vendor_lifts_a_kept_ban(home, old, new, lifted):
+    for left in ({}, {old: {"context": 1000}}):  # the old row is gone, or there with no tier
+        _rows(home, {old: {"tier": "flagship"}})
+        assert mp.flagship_model_match(old, {})
+        _rows(home, {new: {"tier": "standard"}, **left})
+        assert (mp.flagship_model_match(old, {}) is None) is lifted, left
+
+
+def test_a_typo_beside_a_standing_standard_row_lifts_no_ban(home):
+    other = {"anthropic/claude-nova-9.1": {"tier": "standard"}}
+    for word in ("flagship", "flaghsip", None):
+        _rows(home, {"claude-nova-9-1": {"tier": word}, **other})
+        assert mp.flagship_model_match("claude-nova-9-1", {}) == "tier: flagship", word
+
+
+@pytest.mark.parametrize("key", [f"custom:box:{NEW}", f"custom:box:{NEW}:free", f"custom:box:openai/{NEW}"])
+def test_a_named_custom_endpoint_in_a_row_key_is_not_the_model(home, key):
+    _rows(home, {key: {"tier": "flagship"}})
+    mp.flagship_model_match(NEW, {})  # remembered before the endpoint exists
+    (home / "config.yaml").write_text("providers:\n  box:\n    base_url: http://box.test/v1\n", encoding="utf-8")
+    assert [mp.flagship_model_match(m, {}) for m in (NEW, f"custom:box:{NEW}")] == ["tier: flagship"] * 2
+    assert mp.flagship_model_match("box", {}) is None
+
+
 @pytest.mark.parametrize("text", [
     "{torn", "[]", "{}", '{"models": []}', '{"models": {}}', '{"models": {"gpt-9-nova": 3}}', None,
     *(json.dumps({"models": {NEW: {"tier": tier}}}) for tier in (3, None, "", ["flagship"])),

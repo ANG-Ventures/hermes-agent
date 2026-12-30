@@ -520,8 +520,8 @@ def _known_tier(key: str, row: Any) -> Optional[str]:
 
 def _remember_tiers(table: Any) -> None:
     """Record the known tiers of ``table`` in ``_tier_memo``. A model keeps its last one until a row for it says
-    another known tier: a typo, a missing tier or a dropped row lifts no ban (t_9fb77209). A row that is gone is
-    replaced by any row of the same model (:func:`_row_model`), so a re-spelled key takes over."""
+    another known tier: a typo, a missing tier or a dropped row lifts no ban (t_9fb77209). Another spelling of the
+    key (:func:`_answers_for`) says it too; while the old row is still there, only with a tier new in this read."""
     from hermes_constants import get_default_hermes_root
 
     if not isinstance(table, dict):
@@ -529,12 +529,11 @@ def _remember_tiers(table: Any) -> None:
     root = str(get_default_hermes_root())
     rows = {key.strip().lower(): row for key, row in table.items()}
     read = {key: tier for key, row in rows.items() if (tier := _known_tier(key, row))}
-    kept = {key: tier for key, tier in _tier_memo.get(root, {}).items() if key not in read}
-    if read and not kept.keys() <= rows.keys():
-        said = {name for key in read for name in _row_model(key)[1]}
-        kept = {key: tier for key, tier in kept.items() if key in rows or said.isdisjoint(_row_model(key)[1])}
-    if kept or read:
-        _tier_memo[root] = kept | read
+    last = _tier_memo.get(root, {})
+    new = [key for key, tier in read.items() if last.get(key) != tier]
+    kept = {key: tier for key, tier in last.items() if key not in read
+            and not any(_answers_for(other, key) for other in (new if key in rows else read))}
+    _tier_memo[root] = kept | read
 
 
 def _parse_meta_view(data: Any) -> dict[str, dict]:
@@ -728,14 +727,28 @@ def _undotted(name: str) -> str:
     return _CLAUDE_DOTTED_RE.sub(r"\1-\2", name) if "claude-" in name else name
 
 
+def _answers_for(new: str, old: str) -> bool:
+    """Row key ``new`` names the model of row key ``old``: a shared bare name, and the same vendor, none in ``new``,
+    or for an ``old`` without one the vendor a provider adds. ``other/x`` says nothing about ``anthropic/x``."""
+    (vendor, bares), (old_vendor, old_bares) = _row_model(new), _row_model(old)
+    shared = bares & old_bares
+    if not shared or vendor in ("", old_vendor):
+        return bool(shared)
+    return not old_vendor and any(
+        _undotted(name) == vendor + bare for bare in shared for name in _provider_spellings(bare, None))
+
+
 def _row_model(key: str) -> tuple[str, frozenset[str]]:
     """``(vendor/, the bare names of the model)`` of a row key: ``anthropic:claude-nova-9.1-20261227:free`` is
     ``claude-nova-9-1`` and its dated id. A ``:`` splits off a provider when a slash or a second ``:`` follows
-    it or its left side is one, else it starts the tag. A ``-900k`` key names only that alias. A provider's name
+    it or its left side is one, else it starts the tag; config says which ``custom:<name>:`` exist. A ``-900k`` key names only that alias. A provider's name
     is never a model."""
     from agent.model_identity import _spellings
     from agent.model_metadata import _codex_variant_base
+    from hermes_cli.models import parse_model_input
 
+    if key.startswith("custom:"):
+        key = parse_model_input(key, "")[1]
     vendor, slash, base = key.rpartition("/")
     while not slash and ":" in base and (base.count(":") > 1 or _is_provider_name(base.partition(":")[0])):
         base = base.partition(":")[2]
@@ -777,12 +790,18 @@ def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optio
     Remembered in ``_tier_answers``; the rules are in :func:`_read_tier`."""
     from hermes_constants import get_default_hermes_root
 
+    from hermes_cli.config import _load_config_cache_sig, get_config_path
+
     root = get_default_hermes_root()
     _cached_view("model-meta.json", _parse_meta_view, {}, root)  # reads the file when it changed: updates _tier_memo
     rows = _tier_memo.get(str(root), {})
     if not rows or not isinstance(model, str) or not model.strip():
         return None
     name = model.strip().lower()
+
+    def endpoints(asked: bool) -> Any:
+        """What says which ``custom:<name>:`` exist, for the memory's key; None when no such prefix is read."""
+        return _load_config_cache_sig(get_config_path())[1] if asked else None
 
     def read() -> Optional[str]:
         return _read_tier(rows, name, provider)
@@ -791,17 +810,17 @@ def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optio
         tails = (name[i + 1:] for i, char in enumerate(name) if char == ":")
         return _ASK_PREFIX if any(_read_tier(rows, tail, provider) for tail in tails) else read()
 
-    tier = _remembered_tier(rows, (name, provider), read_or_ask)
+    config = endpoints(any(key.startswith("custom:") for key in rows))
+    tier = _remembered_tier(rows, (name, provider, config), read_or_ask)
     if tier != _ASK_PREFIX:
         return tier
-    # A plugin may publish this provider now, as when it is typed; config says which ``custom:<name>:`` exist.
+    # A plugin may publish this provider now, as when it is typed.
     from hermes_cli import provider_seam
-    from hermes_cli.config import _load_config_cache_sig, get_config_path
 
     prefix = name.partition(":")[0].strip()
     provider_seam.refresh("typed", prefix or None)
-    config = _load_config_cache_sig(get_config_path())[1] if prefix == "custom" else None
-    return _remembered_tier(rows, (name, provider, config), read)
+    # ``prefix`` keeps this key apart from the one that remembers _ASK_PREFIX.
+    return _remembered_tier(rows, (name, provider, config or endpoints(prefix == "custom"), prefix), read)
 
 
 def _read_tier(rows: dict[str, str], model: str, provider: Optional[str]) -> Optional[str]:
