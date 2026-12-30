@@ -608,11 +608,14 @@ def test_backfill_leaves_a_dropped_directory_live_that_a_reader_works_in(home, c
     assert not kws.backfill(conn, apply=True)["repaired"] and _rows(conn, tid) == before
 
 
-def test_a_card_whose_path_changed_after_a_studio_run_logs_no_mismatch(home, conn, tmp_path, caplog):
-    """A worktree card ported to a pool host."""
+@pytest.mark.parametrize("carried", [False, True])
+def test_a_card_whose_path_changed_after_a_studio_run_logs_no_mismatch(home, conn, tmp_path, caplog, carried):
+    """A worktree card ported to a pool host; a carried card whose workspace was reset."""
     rec.switch(home, workspaces="shadow")
-    tid, _ = _card(conn, tmp_path)
+    tid, path = _card(conn, tmp_path)
     _run(conn, tid, None)
+    if carried:
+        _carry(conn, tid, path)
     with kb.write_txn(conn):
         conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(tmp_path / "ported"), tid))
     _run(conn, tid, POOL)

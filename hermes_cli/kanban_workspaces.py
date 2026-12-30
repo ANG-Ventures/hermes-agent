@@ -582,9 +582,10 @@ def ran_on_studio(conn: sqlite3.Connection, task_id: str) -> Any:
     own = _own(conn, task_id)
     if not own or _select(conn, f"WHERE {there} LIMIT 1", (STUDIO, path)):
         return NOT_RECORDED
-    # A path that changed without a drop or a transfer (a worktree card ported to a pool host): the Studio's row is
-    # neither held nor moved, and the card's work there still counts.
-    if any(w.host == STUDIO and w.holder_run_id and w.path != path and w.state in ("live", "carrying") for w in own):
+    # A path that changed without a drop or a transfer (a worktree card ported to a pool host): its directory is
+    # neither held nor given away, and the card's work there still counts.
+    kept = {w.path for w in own if w.state in ("live", "carrying")} - {path}
+    if any(w.host == STUDIO and w.holder_run_id and w.path in kept for w in own):
         return NOT_RECORDED
     return False
 
