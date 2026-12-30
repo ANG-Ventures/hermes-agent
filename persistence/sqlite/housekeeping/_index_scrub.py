@@ -7,6 +7,10 @@ first ``'merge'`` with a negative page count puts all segments of that moment in
 carry on, and one that finds nothing to do says it is over. That holds only at a ``usermerge`` of 2 (the floor the
 store's own merges set too): at FTS5's default of 4, two or three segments written meanwhile hide the open merge.
 
+A merge drops delete markers only when it writes to the last level of the index. A lone segment is not merged again, and
+segments that share a level are merged into the next one, which need not be the last: ``spread_segments`` first gives
+the index a layout that FTS5 merges into a new last level.
+
 FTS5's own ``secure-delete`` option is not used: it held the write lock 8 to 10 s for a 40-message chat, and an SQLite
 before 3.42 cannot read an index it touched.
 """
@@ -23,7 +27,7 @@ from .._schema import _FTS_TABLES
 from .._side_checkpoint import truncating_checkpoint
 from ..conversation._store.retirement import INDEX_SCRUB_DUE, mark_wal_scrub_due
 
-__all__ = ["CHECKPOINT_STEPS", "room_for_steps", "scrub_index_step"]
+__all__ = ["CHECKPOINT_STEPS", "room_for_steps", "scrub_index_step", "spread_segments"]
 
 logger = logging.getLogger("hermes_state")
 
@@ -39,11 +43,28 @@ WAL_BYTES_MAX = 64 << 20
 FREE_BYTES_MIN = 256 << 20
 #: How long emptying the ``-wal`` may hold other writers up while it waits for a reader.
 _CHECKPOINT_WAIT_MS = 20
+#: A filler row's text: a few leaf pages in the index of either tokenizer, while its delete marker takes one.
+_FILLER = "xxx " * 10_000
 
 
 def _present(conn) -> list[str]:
     names = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     return [table for table in _FTS_TABLES if table in names]
+
+
+def spread_segments(conn, table: str) -> None:
+    """Leave the segments of *table* on two levels at least, whatever levels they were on, inside the caller's write
+    transaction: the next ``'optimize'`` or negative ``'merge'`` then puts all of them into a merge to a new last level.
+
+    A filler row is written, merged for a page and deleted. Its marker is a new segment on the first level. What the
+    merge finished is on a higher one, and longer than the marker, else FTS5 would move it down beside it; what it did
+    not finish spans two levels. Message ids start at 1, so row 0 is free."""
+    conn.execute(f"INSERT INTO {table}(rowid, content) VALUES(0, ?)", (_FILLER,))
+    conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', -1)")
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name=?", (f"{table}_content",)).fetchone():  # the inline layout
+        conn.execute(f"DELETE FROM {table} WHERE rowid=0")
+    else:
+        conn.execute(f"INSERT INTO {table}({table}, rowid, content) VALUES('delete', 0, ?)", (_FILLER,))
 
 
 def room_for_steps(holder) -> bool:
@@ -80,6 +101,7 @@ def scrub_index_step(conn) -> bool:
         if table in present:  # else a rebuild dropped it, and its words with it
             if not begun:
                 conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('usermerge', 2)")
+                spread_segments(conn, table)
             before = conn.total_changes
             conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)", (STEP_PAGES if begun else -STEP_PAGES,))
             if not begun or conn.total_changes - before >= 2:  # the INSERT itself counts as one
