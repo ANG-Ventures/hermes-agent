@@ -9,13 +9,16 @@ from hermes_cli import kanban_host_affinity as affinity, kanban_host_capabilitie
 from hermes_cli import kanban_pause_hold as pause, kanban_studio_allowlist as allow
 from hermes_cli import kanban_studio_browser_pin as browser, kanban_studio_capability as studio
 from hermes_cli import kanban_studio_gap as gap, kanban_worker_pool as pool, kanban_worktree_port as port
-from tests.hermes_cli.test_dispatch_from_rows import board, card, home
+from tests.hermes_cli import test_dispatch_from_rows as dispatch_rows
+
+board = dispatch_rows.board
+home = dispatch_rows.home
 
 
 @pytest.fixture
 def subject(board, monkeypatch):
     conn, modes = board
-    tid = card(conn, "")
+    tid = dispatch_rows.card(conn, "")
     attrs.set_attr(conn, tid, "host", "ci-a", source="operator")
     attrs.set_attr(conn, tid, "requires", "studio-host", source="operator")
     conn.execute("UPDATE tasks SET body='' WHERE id=?", (tid,))

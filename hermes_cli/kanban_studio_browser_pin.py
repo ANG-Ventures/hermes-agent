@@ -111,6 +111,24 @@ def verdict(body: Optional[str], *, requirements=None) -> Optional[str]:
     return None
 
 
+def edit_preflight(body, override, read_old, read_rows) -> tuple[Optional[str], bool]:
+    """Return the refusal or whether to record an override. Read only for body edits."""
+    from hermes_cli.kanban_records import RecordsUnreadable
+
+    if body is None or not enabled():
+        return None, False
+    old = read_old()
+    if old is None:
+        return None, False
+    try:
+        reason = edit_refusal(read_rows(), body, old.body)
+    except RecordsUnreadable:
+        return "attrs_unreadable", False
+    if reason and override:
+        return None, True
+    return reason, False
+
+
 def edit_refusal(rows, body, old_body):
     """An edit replaces body-owned rows but retains operator requirements."""
     from hermes_cli import kanban_db_attrs as attrs
