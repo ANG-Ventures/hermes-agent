@@ -446,6 +446,7 @@ class StoreHolder:
         self._fts_usermerge_floor_applied = False  # one-shot usermerge-floor write guard
         self._index_scrub_stalled = 0  # calls in a row in which ``scrub_index`` got no step done
         self._deleted_rows_stalled = 0  # calls in a row in which ``drop_deleted_rows`` failed or got no step done
+        self._unreadable_delete_notes: set[str] = set()  # ``state_meta`` keys the log has named
         self._fts_enabled = self._fts_stale = self._trigram_available = False
         self._fts_unavailable_warned = False
         self._trigram_unavailable_warned = False

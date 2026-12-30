@@ -381,6 +381,22 @@ def test_a_late_hook_leaves_a_chat_that_took_a_pruned_id_again_alone(store, tmp_
     assert store.maintenance.owed_deletes() == ()
 
 
+@pytest.mark.parametrize("note", ["{half", b"\xff\xfe", "[]", '{"ids": "kept", "reason": "delete", "primary": null}',
+                                  '{"ids": ["kept", 7], "reason": "delete", "primary": null}', '{"ids": ["a\\u0000b"], "reason": "delete"}'])
+def test_a_note_that_cannot_be_read_holds_up_no_other_delete_and_is_named_once(lcm_home, caplog, note):
+    key = deleted_rows.OWED_HOOKS_PREFIX + "0"  # before any other
+    with open_persistence(profile_scope(home=lcm_home)) as store:
+        raw_holder(store)._execute_write(lambda conn: conn.execute(
+            "INSERT INTO state_meta(key, value) VALUES(?, CAST(? AS TEXT))", (key, note)))
+        _delete(store, lcm_home)
+        for _tick in range(3):
+            housekeeping_settled_results()
+        assert _told_outside(lcm_home) and store.maintenance.owed_deletes() == ()
+        assert store.sessions.get("kept") is not None
+        assert len([r for r in caplog.records if r.levelname == "WARNING" and key in r.getMessage()]) == 1
+    _assert_whole(lcm_home)
+
+
 # ── what stops a step ─────────────────────────────────────────────────────────
 
 

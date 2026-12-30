@@ -77,25 +77,45 @@ def owe_hooks(conn, session_ids: Collection[str], *, reason: str, primary: Optio
             {"ids": list(session_ids), "reason": reason, "primary": primary})))
 
 
-def _owed(conn) -> list[tuple[str, OwedDelete]]:
-    notes = conn.execute("SELECT key, value FROM state_meta WHERE key >= ? AND key < ?", prefix_range(OWED_HOOKS_PREFIX)).fetchall()
+def _read_note(raw: bytes) -> OwedDelete:
+    """ValueError for anything ``owe_hooks`` does not write: what follows removes files by these ids."""
+    note = json.loads(raw)
+    if not isinstance(note, dict):
+        raise ValueError("not an object")
+    ids, reason, primary = note.get("ids"), note.get("reason"), note.get("primary")
+    if not isinstance(ids, list) or not all(isinstance(text, str) for text in (*ids, reason, primary or "")):
+        raise ValueError("a field is missing or of the wrong type")
+    if b"\0" in "".join(ids).encode():  # which fails on half a surrogate pair
+        raise ValueError("an id holds a NUL")
+    return OwedDelete(tuple(SessionId(sid) for sid in ids), reason, primary)
+
+
+def _owed(holder, conn) -> list[tuple[str, OwedDelete]]:
+    """The notes that can be read. One that cannot stays, is named in the log once, and holds up no other."""
     found = []
-    for key, raw in notes:
-        note = json.loads(raw)
-        found.append((key, OwedDelete(tuple(SessionId(sid) for sid in note["ids"]), note["reason"], note["primary"])))
+    # As a blob: SQLite itself fails the whole read on a text that is not UTF-8.
+    for key, raw in conn.execute("SELECT key, CAST(value AS BLOB) FROM state_meta WHERE key >= ? AND key < ?",
+                                 prefix_range(OWED_HOOKS_PREFIX)).fetchall():
+        try:
+            found.append((key, _read_note(raw or b"")))
+        except ValueError as exc:
+            if key not in holder._unreadable_delete_notes:
+                holder._unreadable_delete_notes.add(key)
+                logger.warning("The note %s in %s cannot be read (%s): files and plugin data of the sessions deleted with "
+                               "it may be left. Other deletes go on", key, holder.db_path, type(exc).__name__)
     return found
 
 
 def owed_deletes(holder) -> tuple[OwedDelete, ...]:
     with holder._read_ctx() as conn:
-        return tuple(owed for _key, owed in _owed(conn))
+        return tuple(owed for _key, owed in _owed(holder, conn))
 
 
 def settle_deletes(holder, session_ids: Iterable[str]) -> None:
     """Take back the notes of the writes that deleted none but *session_ids*: a prune is told of several at once."""
     told = set(session_ids)
     holder._execute_write(lambda conn: conn.executemany(
-        "DELETE FROM state_meta WHERE key=?", [(key,) for key, owed in _owed(conn) if told.issuperset(owed.session_ids)]))
+        "DELETE FROM state_meta WHERE key=?", [(key,) for key, owed in _owed(holder, conn) if told.issuperset(owed.session_ids)]))
 
 
 def _next_due(conn, but: Collection[str] = ()) -> Optional[str]:
