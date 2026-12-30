@@ -535,12 +535,12 @@ class ConversationWriter:
             self._settle_conflict(key, exc, upsert, routes)
         self._written[key] = route.row()
 
-    @staticmethod
-    def _settle_conflict(key: str, exc: conversations.ConversationConflict, upsert: Callable[..., str],
+    def _settle_conflict(self, key: str, exc: conversations.ConversationConflict, upsert: Callable[..., str],
                          routes: dict[str, Optional[_Route]]) -> None:
         own, holder = exc.conversation_id, exc.holder_id
         row = conversations.get(holder)
-        if row is not None and row.session_key in routes:
+        # A route of this store holds it only in the same profile: every gateway calls its own profile ``agent:main``.
+        if row is not None and row.session_key in routes and self._profile_of(row.session_key) == row.profile:
             # Two live routes name one chat. The holder keeps the address; nothing is merged, they may split again.
             second = upsert(addressed=False)
             logger.warning("gateway.session: routes %s and %s name one chat: conversation %s has its address, %s "

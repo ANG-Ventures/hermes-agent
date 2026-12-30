@@ -303,7 +303,10 @@ async def handle_interaction(adapter, interaction) -> None:
     event.source.role_authorized = bool(adapter._allowed_role_ids)
     # This answers its own question only, never a newer prompt the session is waiting on.
     event.allow_gateway_control = False
-    key = adapter._ingress_key(event, adapter._event_session_key)
+    try:
+        key = adapter._event_session_key(event)
+    except ConversationStoreUnavailable:
+        key = None  # told below, to who tapped: the question stays open, there is nothing to send again
     logger.info("[%s] ask %s: question %d answered, asked in %s, answer goes to %s",
                 adapter.name, ask_id, q + 1, record["session_key"], key)
     undelivered = (t("platform.discord.prompt.clarify_not_delivered") if key is None

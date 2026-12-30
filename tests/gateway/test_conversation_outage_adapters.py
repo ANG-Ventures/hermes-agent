@@ -96,6 +96,8 @@ async def test_a_discord_tap_leaves_its_question_open(outage):
     tap = _tap(buttons[0])
     await ask_buttons.handle_interaction(adapter, tap)
     tap.followup.send.assert_awaited_once()
+    assert not adapter._background_tasks  # one notice: the chat is not asked to send a tap again
+    adapter.send.assert_not_awaited()
     tap.message.edit.assert_not_awaited()
     assert list(adapter._asks_dir.glob("*.json"))
 

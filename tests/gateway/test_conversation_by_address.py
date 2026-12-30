@@ -235,6 +235,27 @@ def test_a_chat_follows_its_profile_to_the_gateway_that_serves_it_now(two_gatewa
     assert work.get_or_create_session(rig.source).session_id == new.session_id
 
 
+def test_a_chat_moves_to_the_multiplexer_whose_own_bot_has_the_same_dm(two_gateways):
+    """Prism 2e9b4d0afd63: a person has one Telegram chat id with every bot, and each gateway's own profile is ``main``."""
+    rig = two_gateways
+    work = rig.work()
+    work.get_or_create_session(rig.source)
+    rig.switch("on")
+    rig.serving = {rig.work_home}
+    rig.sync(work)
+    before = rig.row()
+    root = rig.root()
+    own = root.get_or_create_session(rig.source)
+    assert own.session_key == before.session_key  # the default profile's, not the row's
+    rig.serving = {rig.root_home}
+    new = root.get_or_create_session(replace(rig.source, profile="work"))
+    rig.sync(root)
+    after = rig.row()
+    assert (after.conversation_id, after.session_key) == (before.conversation_id, new.session_key)
+    assert db.of_key(own.session_key, profile="default") not in (None, after.conversation_id)
+    assert root.get_or_create_session(replace(rig.source, profile="work")).session_id == new.session_id
+
+
 def test_a_move_waits_until_the_owner_of_its_address_is_known(two_gateways):
     """Prism 8588b32eac14: dropped, the two rows would stay two conversations for good."""
     rig = two_gateways
