@@ -12,6 +12,7 @@ import pytest
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_linear_out as lo
+from hermes_cli.kanban_linear_transport import linear_id
 from tests.hermes_cli.linear_fake import PERSON, RewritingLinear
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board, _candidate, _native, _record
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
@@ -315,8 +316,11 @@ def test_an_agent_release_of_a_priority_the_board_took_back_sends_it(bound):
 
 # --- 9. the person sets the board's own priority, its record write is refused, then they put the first one back -------
 
-def test_a_first_priority_put_back_after_an_unrecorded_import_of_the_boards_own_is_imported(bound):
+@pytest.mark.parametrize("settled", ["now", "before the field"])   # the second: 5586c6bf1209, see 10
+def test_a_first_priority_put_back_after_an_unrecorded_import_of_the_boards_own_is_imported(bound, settled):
     fake, card = bound
+    if settled != "now":
+        _settled_before_the_field(card)
     fake.person_edit(NATIVE, priority=0)
     fake.refuse_record = 99
     cli("linear-sync")
@@ -362,3 +366,22 @@ def test_a_title_sent_after_the_record_was_lost_leaves_the_persons_priority(boun
     steps = _settle()
     assert (fake.issues[NATIVE]["title"], fake.issues[NATIVE]["priority"]) == ("bravo charlie card", 1), steps
     assert _state(card) == (90, lo.CONFIRMED, None), steps
+
+
+# --- 12. whose priority the store keeps beside the confirmed one ------------------------------------------------------
+
+def test_only_a_card_on_a_persons_issue_keeps_what_linear_had(bound):
+    fake, card = bound
+    with kb.connect_closing() as conn:
+        other = kb.create_task(conn, title="delta card", assignee="coder", priority=40)
+    assert cli("linear-sync")["exit"] == 0
+    _settled_before_the_field(card)
+    with kb.connect_closing() as conn:
+        issue = linear_id(conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
+                                          (other,)).fetchone()[0])
+    for iid in (NATIVE, issue):
+        fake.person_edit(iid, priority=1)
+    steps = _settle()
+    assert _state(card) == _state(other) == (90, lo.CONFIRMED, None), steps
+    with kb.connect_closing() as conn:
+        assert [lo.confirmed_guard(conn, c, lo.LINEARS_PRIORITY) for c in (card, other)] == ["1", None]

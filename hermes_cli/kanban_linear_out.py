@@ -754,9 +754,9 @@ def _set_texts(conn: sqlite3.Connection, card: str, values: dict, column: str) -
         conn.execute(f"INSERT INTO kanban_linear_out_text (card, field, {column}) VALUES (?, ?, ?) "
                      f"ON CONFLICT (card, field) DO UPDATE SET {column} = excluded.{column}{clear}",
                      (card, field, _guard(field, value)))
-    if column == "hash" and "priority" in values:   # settled: Linear had this one too, not only its own first one
-        conn.execute("UPDATE kanban_linear_out_text SET hash = ? WHERE card = ? AND field = ?",
-                     (_guard("priority", values["priority"]), card, LINEARS_PRIORITY))
+    if column == "hash" and "priority" in values and sr.native_bound(conn, card):
+        # settled: Linear had this one too, not only its own first one
+        _set_texts(conn, card, {LINEARS_PRIORITY: _guard("priority", values["priority"])}, column)
 
 
 def issue_ack(conn: sqlite3.Connection, iid: str) -> Optional[tuple]:
@@ -1604,8 +1604,6 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                              "WHERE linear_id=?", (*first["ack_observed"], first["ack_issue"]))
             km.keep(conn, card, baseline)
             _set_texts(conn, card, baseline, "hash")
-            if held_priority and "initial_priority" in first:   # it is Linear's first one no longer
-                _set_texts(conn, card, {LINEARS_PRIORITY: _guard("priority", live["priority"])}, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
             if stands == "agent" and cap.enrollment(conn) is not None:
