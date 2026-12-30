@@ -80,17 +80,35 @@ def _migrate_sibling_profile_configs(notes: dict[str, list[str]] | None = None,
     return migrated
 
 
+def _not_put_back(what: str, result: dict, profile: str | None = None) -> str:
+    """The lines for a cron loss that a safety net found and could not repair. *profile*: a sibling's name."""
+    if profile is None:
+        from hermes_cli.update_downgrade_guard import _named_profile
+        from hermes_constants import get_hermes_home
+        profile = _named_profile(get_hermes_home())
+    hermes = f"hermes -p {profile}" if profile else "hermes"
+    return (
+        f"{result['lost']} {what} during this update and could NOT be put back: {result['reason']}\n"
+        f"     Once that is resolved, run `{hermes}` and enter `/backup snapshot restore {result['snapshot_id']}`.\n"
+        "     That restores the whole pre-update snapshot: settings and sessions changed since then go back too.\n"
+        "     Do it before the next `hermes update`, which deletes this snapshot.")
+
+
 def _restore_snapshot_safety_nets(pre_update_snapshot_id) -> None:
     """Post-migration safety nets (never break an otherwise-good update): restore cron jobs
     emptied by migrations/the desktop scheduler and protected model settings (model.provider /
     model.default / moa:) rewritten by Desktop repair cycles — for the active profile (from
     *pre_update_snapshot_id*) and every sibling profile (against ITS OWN snapshot)."""
-    def _cron_line(r):
+    def _cron_line(r, profile=None):
+        if not r["restored"]:
+            return _not_put_back("scheduled cron job(s) were lost", r, profile)
         return (
             f"cron/jobs.json lost jobs during this update — restored {r['job_count']} job(s) "
             f"from pre-update snapshot {r['snapshot_id']}.")
 
-    def _prompt_line(r):
+    def _prompt_line(r, profile=None):
+        if not r["restored"]:
+            return _not_put_back("cron job prompt(s) were replaced by the job name", r, profile)
         return (
             f"cron/jobs.json had agent-job prompt(s) replaced by the job name during this "
             f"update — restored {r['prompts']} prompt(s) from pre-update snapshot "
@@ -130,12 +148,12 @@ def _restore_snapshot_safety_nets(pre_update_snapshot_id) -> None:
         from hermes_cli.backup import restore_cron_jobs_all_profiles
         for _restored in restore_cron_jobs_all_profiles(_LAST_SIBLING_SNAPSHOTS):
             print()
-            print(f"  ⚠️  Profile '{_restored['profile']}': {_cron_line(_restored)}")
+            print(f"  ⚠️  Profile '{_restored['profile']}': {_cron_line(_restored, _restored['profile'])}")
     with _best_effort('Sibling cron prompt-field auto-restore check failed: %s'):
         from hermes_cli.backup_cron_prompts import restore_cron_prompt_fields_all_profiles
         for _prompt_restored in restore_cron_prompt_fields_all_profiles(_LAST_SIBLING_SNAPSHOTS):
             print()
-            print(f"  ⚠️  Profile '{_prompt_restored['profile']}': {_prompt_line(_prompt_restored)}")
+            print(f"  ⚠️  Profile '{_prompt_restored['profile']}': {_prompt_line(_prompt_restored, _prompt_restored['profile'])}")
     with _best_effort('Sibling config auto-restore check failed: %s'):
         from hermes_cli.backup import restore_config_model_settings_all_profiles
         for _cfg_restored in restore_config_model_settings_all_profiles(_LAST_SIBLING_SNAPSHOTS):
