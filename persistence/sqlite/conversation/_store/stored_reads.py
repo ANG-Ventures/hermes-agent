@@ -39,14 +39,16 @@ from persistence.sqlite.conversation._store.sql_common import (
 # ``active`` holds nothing else. Each copy is paired with the shown rows after it in Python.
 _HANDOFF_ROW_SQL = (" g.role IN ('user', 'assistant') AND (g._compressed_summary = 1"
                     " OR instr(g.content, '[CONTEXT COMPACTION') > 0 OR instr(g.content, '[CONTEXT SUMMARY]') > 0)")
+# The lineage's sessions that exist: the rows a deleted one left are still going (``deleted_rows``).
+_SEGMENTS_SQL = "(SELECT id FROM sessions WHERE id IN (SELECT value FROM json_each(:segments)))"
 _SHOWN_ROWS_SQL = (
-    "SELECT g.id AS _shown_id, g.message_uid AS _shown_uid, g.session_id IN (SELECT value FROM json_each(:segments))"
-    " AND" + _HANDOFF_ROW_SQL + " AS _holds FROM messages g WHERE g.id IN (SELECT value FROM json_each(:shown))")
+    "SELECT g.id AS _shown_id, g.message_uid AS _shown_uid, g.session_id IN " + _SEGMENTS_SQL
+    + " AND" + _HANDOFF_ROW_SQL + " AS _holds FROM messages g WHERE g.id IN (SELECT value FROM json_each(:shown))")
 # The full rows of the shown rows that can hold a handoff themselves; every other shown row is read for its
 # id, uid and flag only, so an ordinary page never loads its bodies (images, tool results) a second time.
 _HOLDER_ROWS_SQL = "SELECT g.* FROM messages g WHERE g.id IN (SELECT value FROM json_each(:ids))"
 _HANDOFF_COPIES_SQL = " UNION ALL ".join(
-    f"SELECT g.* FROM messages g{index} WHERE g.session_id IN (SELECT value FROM json_each(:segments)) AND {active}"
+    f"SELECT g.* FROM messages g{index} WHERE g.session_id IN {_SEGMENTS_SQL} AND {active}"
     " AND g.message_uid IN (SELECT value FROM json_each(:uids)) AND g.id < :below AND" + _HANDOFF_ROW_SQL
     for index, active in ((' INDEXED BY idx_messages_session_uid', 'g.active = 1'),
                           (' INDEXED BY idx_messages_session_active', 'g.active = 0'), ('', 'g.active IS NULL')))
@@ -297,9 +299,9 @@ def transcript_tool_calls_before(holder: StoreHolder, segment_ids: list[str], be
     *segment_ids* below row id *before_id*, nearest first."""
     with holder._read_ctx() as conn:
         return [tuple(row) for row in conn.execute(
-            "SELECT tool_calls, tool_call_uids FROM messages WHERE session_id IN (SELECT value FROM json_each(?))"
-            " AND role = 'assistant' AND tool_calls IS NOT NULL AND id < ? ORDER BY id DESC LIMIT ?",
-            (json.dumps(list(segment_ids)), int(before_id), int(limit))).fetchall()]
+            f"SELECT tool_calls, tool_call_uids FROM messages WHERE session_id IN {_SEGMENTS_SQL}"
+            " AND role = 'assistant' AND tool_calls IS NOT NULL AND id < :before ORDER BY id DESC LIMIT :limit",
+            {"segments": json.dumps(list(segment_ids)), "before": int(before_id), "limit": int(limit)}).fetchall()]
 
 
 # -- session.list picker fields ----------------------------------------------------------------------

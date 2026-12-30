@@ -1665,6 +1665,7 @@ def get_messages_by_ids(holder: StoreHolder, session_id: str, row_ids: list[int]
     for those ids): one bounded read per id chunk."""
     rows = [row for chunk in _id_chunks(sorted({int(i) for i in row_ids})) for row in holder._read_all(
         f"SELECT * FROM messages WHERE session_id = ? AND active = 1 AND id IN ({_placeholders(chunk)}) "
+        "AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id) "
         "ORDER BY id ASC", (session_id, *chunk))]
     return [_row_to_message_dict(holder, row, warn_context="get_messages_by_ids", summary_flag=True) for row in rows]
 
@@ -1677,6 +1678,7 @@ def find_pr_url_messages(holder: StoreHolder, session_ids: list[str]) -> list[di
             f"""SELECT session_id, content FROM messages
                     WHERE session_id IN ({_placeholders(chunk)})
                       AND role = 'tool' AND content LIKE '%/pull/%'
+                      AND EXISTS (SELECT 1 FROM sessions WHERE id = messages.session_id)
                     ORDER BY id ASC""",
             chunk)]
 

@@ -36,6 +36,7 @@ from .._last_active import _collect_orphan_effective_last_active_targets, _recom
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
 from .._side_checkpoint import truncating_checkpoint
 from ..conversation._store.core import _delete_unreferenced_system_prompts
+from ..conversation._store.deleted_rows import drop_deleted_rows, drop_deleted_rows_now, leave_rows_behind
 from ..conversation._store.retirement import FILE_STORES, INDEX_SCRUB_DUE, WAL_SCRUB_DUE, _local_conversations, retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
@@ -416,11 +417,10 @@ class SQLiteSessionMaintenance(SessionPortability):
                             for chunk in _id_chunks(retired):
                                 ph = _placeholders(chunk)
                                 conn.execute(f"UPDATE sessions SET parent_session_id = NULL WHERE parent_session_id IN ({ph})", chunk)
-                                conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
-                                conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
+                            leave_rows_behind(conn, retired)
                             _recompute_effective_last_active_many(conn, affected_root_ids + orphaned_child_ids)
                             return retired
-                        removed_ids.extend(holder._execute_write(_do_batch))
+                        removed_ids.extend(holder._execute_write(_do_batch, foreign_keys=False))
                 except sqlite3.OperationalError as exc:
                     if not removed_ids or not is_sqlite_lock_error(exc):
                         raise
@@ -438,6 +438,7 @@ class SQLiteSessionMaintenance(SessionPortability):
                         raise
                     incomplete = True
                     logger.warning("prune_sessions deferred post-delete cleanup after %d committed deletes", len(removed_ids))
+                drop_deleted_rows_now(holder)
         return PruneResult(count=len(removed_ids), deleted_ids=tuple(SessionId(sid) for sid in removed_ids),
                            incomplete=incomplete)
 
@@ -614,6 +615,10 @@ class SQLiteSessionMaintenance(SessionPortability):
     def expire_retired_receipts(self) -> int:
         with translated():
             return self._store.holder()._execute_write(prune_retired_tombstones)
+
+    def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
+        with translated():
+            return drop_deleted_rows(self._store.holder(), budget_s)
 
     def scrub_due(self) -> bool:
         with translated():

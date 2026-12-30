@@ -65,6 +65,7 @@ def has_mutation_receipt(holder, principal_id, session_id, request_id):
 def delete_in_transaction(holder, conn, session_id, payload, *, media_root, owner=None):
     from ._runtime_guards import require_idle, delete_targets
     from ..conversation._store.core import _delete_unreferenced_system_prompts
+    from ..conversation._store.deleted_rows import leave_rows_behind
     from ..conversation._store.messages import _bump_conversation_generation
     from ..conversation._store.retirement import FILE_STORES, retire_sessions
     targets = delete_targets(conn, session_id, owner)
@@ -79,8 +80,7 @@ def delete_in_transaction(holder, conn, session_id, payload, *, media_root, owne
     for sid in targets:
         _bump_conversation_generation(holder, conn, sid, 'session_reset')
         conn.execute('UPDATE sessions SET parent_session_id=NULL, runtime_revision=runtime_revision+1 WHERE parent_session_id=?', (sid,))
-        conn.execute('DELETE FROM messages WHERE session_id=?', (sid,))
-    conn.executemany('DELETE FROM sessions WHERE id=?', [(sid,) for sid in targets])
+    leave_rows_behind(conn, targets)
     _delete_unreferenced_system_prompts(conn)
     return set(), {'deleted_ids': targets}
 

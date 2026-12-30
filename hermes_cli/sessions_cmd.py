@@ -108,10 +108,11 @@ _INDEX_BUDGET_S = 2.0
 
 
 def _clear_search_index(store) -> None:
-    """A gateway does this on its next minute; a command may be the only process there is."""
+    """A gateway does this on its next minutes; a command may be the only process there is. So it stays until the
+    messages themselves are gone, however long the chat was."""
     from session_retention import finish_deletes
     try:
-        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S)
+        done = finish_deletes(store, index_budget_s=_INDEX_BUDGET_S, rows_budget_s=float("inf"))
     except Exception:  # health: allow BLE001 -- the delete has committed, and the mark it left stays: said below
         done = False
     if not done:
@@ -959,6 +960,7 @@ def _cmd_prune_or_archive(args, action, *, persistence=None):
                   "read. Check the files back in with: hermes sessions fold --all")
             return 1
         print(f"Pruned {outcome.count} session(s).")
+        _clear_search_index(persistence)
     else:
         from session_retention import archive_sessions
         archived = archive_sessions(persistence, persistence.scope.profile_dir, **bounds, criteria=criteria)
@@ -1118,6 +1120,7 @@ def _cmd_optimize(args, *, persistence=None):
     before_mb = _size_mb(db_path)
     print("Optimizing session store (FTS merge + VACUUM)…")
     try:
+        persistence.maintenance.drop_deleted_rows(budget_s=float("inf"))  # else the merge keeps their words
         n = admin.vacuum()  # merges FTS5 segments then VACUUMs; returns indexes merged
     except Exception as e:
         print(f"Error: optimization failed: {e}")

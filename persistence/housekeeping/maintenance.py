@@ -437,6 +437,10 @@ class SessionMaintenance(Protocol):
         """Reclaim what deleted sessions left, in one write and without deleting any session: retry receipts retired more than ``RETRY_HORIZON_S`` ago (``prune_sessions`` ends with the same pass), and any chat text (a stored result, a goal, loop or heartbeat) an earlier release's delete kept: at once when the session has a retirement marker, else, for an id with no session row, once the text is that old too. Returns the rows of such text dropped."""
         ...
 
+    def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
+        """Take out of the store the messages of deleted sessions that the delete, of any process, left behind: a delete removes the session at once, and no read finds its messages from then on, but the rows of a large one go after it in short writes. It works for about ``budget_s`` seconds, off the write lock for as long as it was on it, and the next call carries on. True when it took out the last one, False when some are left, None when there was none."""
+        ...
+
     def scrub_due(self) -> bool:
         """Whether a user's delete, of any process, has not finished: its own transaction says so, and a ``scrub_wal`` that succeeds takes it back. False on a store that keeps no write-ahead log."""
         ...

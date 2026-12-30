@@ -819,7 +819,17 @@ def add_session_file_home(conn: sqlite3.Connection, *, guards: bool = True) -> N
 # gateway runtime reaches it. Such a release (schema_version 31 too, and it never refuses a newer schema)
 # otherwise dies on the bare FK with no hint. It prints the RAISE text verbatim and buckets errors by phrase,
 # so the text must stay free of the words it reads as storage damage, lock contention or disk trouble.
-DEFERRED_INDEX_SQL = """
+# sessions_deleted_rows_guard: the messages a large deleted chat left (``conversation._store.deleted_rows``) would show
+# up in a new session of the same id, so the id stays taken until they are gone.
+#: ``state_meta`` key prefix, one per deleted session whose messages are still there.
+DELETED_ROWS_PREFIX = "delete.rows.v1:"
+DEFERRED_INDEX_SQL = f"""
+CREATE TRIGGER IF NOT EXISTS sessions_deleted_rows_guard
+BEFORE INSERT ON sessions
+WHEN EXISTS (SELECT 1 FROM state_meta WHERE key = '{DELETED_ROWS_PREFIX}' || new.id)
+BEGIN
+    SELECT RAISE(ABORT, 'Session was deleted and its messages are still being removed; its id cannot be reused yet');
+END;
 DROP TRIGGER IF EXISTS sessions_runtime_ledger_delete_guard;
 CREATE TRIGGER IF NOT EXISTS sessions_runtime_ledger_delete_guard
 BEFORE DELETE ON sessions

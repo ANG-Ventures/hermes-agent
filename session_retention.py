@@ -25,6 +25,9 @@ logger = logging.getLogger("hermes_state")
 #: The automatic VACUUM runs only when more than this fraction of the store's pages is free.
 AUTO_VACUUM_MIN_FREELIST_RATIO = 0.25
 
+#: Seconds one gateway tick spends on the message rows a deleted chat left behind; half of it is spent waiting.
+ROWS_BUDGET_S = 10.0
+
 #: Seconds one gateway tick spends on the words deleted chats left in the search index; half of it is spent waiting.
 INDEX_SCRUB_BUDGET_S = 10.0
 
@@ -102,11 +105,17 @@ def _scrub_wal(store, *, settle: bool) -> None:
         logger.warning("state.db-wal still holds the text of the deleted session(s): %s", exc)
 
 
-def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S) -> bool:
+def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S, rows_budget_s: float = ROWS_BUDGET_S) -> bool:
     """Take the text of deleted chats out of the API server's stores and ``state.db-wal`` when a delete, of any process,
-    died before it did or was stopped by a reader or a lock; then their words out of the search index, which no delete
-    does itself -> whether the index is done. A read each when nothing is due."""
+    died before it did or was stopped by a reader or a lock, and the message rows a large chat left behind; then their
+    words out of the search index, which no delete does itself -> whether the index is done. A read each when nothing
+    is due."""
     _finish_due(store)
+    rows_gone = store.maintenance.drop_deleted_rows(budget_s=rows_budget_s)
+    if rows_gone is False:
+        return False  # the index pass would start over once the last row is gone
+    if rows_gone:  # the last row that pointed at a file is gone too
+        collect_retired_media(store, store.scope.profile_dir)
     done = False
     try:
         done = store.maintenance.scrub_index(budget_s=index_budget_s)

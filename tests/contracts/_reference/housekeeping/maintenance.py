@@ -478,6 +478,10 @@ class InMemoryMaintenance:
         """Reference limit: tombstones never age out here, and its deletes leave no chat text to drop."""
         return 0
 
+    def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
+        """Its deletes take every message with them."""
+        return None
+
     def scrub_due(self) -> bool:
         """It keeps no write-ahead log."""
         return False

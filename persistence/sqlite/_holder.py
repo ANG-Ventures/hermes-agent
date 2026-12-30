@@ -23,7 +23,7 @@ import time
 import uuid
 import weakref
 from collections import deque
-from contextlib import AbstractContextManager, contextmanager, suppress
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Generator, Literal, Optional, Protocol, TypeVar, overload
 
@@ -1082,14 +1082,15 @@ class StoreHolder:
 
     def _execute_write(  # health: allow CC -- lock retry, rollback and repair share one deadline
         self, fn: Callable[[sqlite3.Connection], T], patience_s: Optional[float] = None,
-        *, timings: Optional[dict[str, float]] = None,
+        *, timings: Optional[dict[str, float]] = None, foreign_keys: bool = True,
     ) -> T:
         """Run *fn(conn)* inside BEGIN IMMEDIATE with jittered lock retry; commit
         is handled here (callers must not commit). Returns *fn*'s result.
         BEGIN IMMEDIATE takes the WAL write lock up front so contention surfaces
         immediately; on locked/busy the Python lock is released, a jitter slept,
         and the WHOLE callback retried — *fn* must stay idempotent under retry.
-        ``timings`` receives ``wait_s``, ``exec_s`` and ``commit_s`` of the attempt that ran."""
+        ``timings`` receives ``wait_s``, ``exec_s`` and ``commit_s`` of the attempt that ran.
+        ``foreign_keys=False``: SQLite does not check or cascade them in this one transaction, so *fn* does."""
         check_storage_io("write")
         self._log_reopen_notice("write")
         if patience_s is None:
@@ -1122,12 +1123,15 @@ class StoreHolder:
             ensure_watchdog()
             waiter_timer = self._writer_wait_timer()
             try:
-                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)):
+                with writer_mutex_until(self._lock, deadline, db=self, site=write_site(fn)), ExitStack() as after:
                     if waiter_timer is not None:
                         waiter_timer.cancel()
                     self._raise_if_db_replaced()
                     conn = self._conn if self._conn is not None else self._reopen_after_close_locked(context="write")
                     hold = None
+                    if not foreign_keys:  # the pragma does nothing inside a transaction
+                        after.callback(conn.execute, "PRAGMA foreign_keys=ON")
+                        conn.execute("PRAGMA foreign_keys=OFF")
                     conn.execute("BEGIN IMMEDIATE")
                     try:
                         # Inside the rollback try: nothing between BEGIN and fn may leave the

@@ -96,7 +96,7 @@ def test_the_gateways_tick_takes_a_deleted_chats_words_out_of_both_indexes(store
     for index in INDEXES:
         assert kept | gone <= _rows_in_index(tmp_path, index)
     _delete(store, tmp_path, "gone")
-    assert _held(tmp_path, "heron") and gone <= _rows_in_index(tmp_path, "messages_fts")
+    assert _held(tmp_path, "heron") and gone & _rows_in_index(tmp_path, "messages_fts")
     housekeeping_settled_results()
     for index in INDEXES:
         assert _rows_in_index(tmp_path, index) == kept

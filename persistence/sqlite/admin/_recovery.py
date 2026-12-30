@@ -20,6 +20,7 @@ from persistence.core.admin import SessionRecoveryError, SessionRecoverySafetyEr
 from .._holder import StoreHolder
 from . import session_blocks
 from .._schema_ddl import FTS_STORAGE_VERSION, SCHEMA_VERSION, SESSION_FILE_HOME_TABLES, add_session_file_home
+from ..conversation._store.deleted_rows import drop_all_deleted_rows
 from ..conversation._store.rules import EPOCH_MAX, EPOCH_MIN
 from ..gateway._delivery_ledger import _ensure_obligations_table
 from ..gateway._routes import apply_telegram_topic_migration
@@ -1289,6 +1290,8 @@ def _recover_session_database_output(
                     source_conn, destination_conn, table, salvage=allow_partial, chunk_size=chunk_size,
                     progress_cb=progress_cb, source_rows=inspection["tables"][table].get("rows"),
                 )
+            with _immediate_transaction(destination_conn):  # else the cleanup below would bring a deleted chat back
+                drop_all_deleted_rows(destination_conn)
             orphan_cleanup = _cleanup_partial_orphans(destination_conn) if allow_partial else None
             # Before the guards: its timestamp repair rewrites rows, those of a session in a file among them.
             derived_metadata = _finalize_derived_metadata(destination_conn)

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from typing import Any, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence
+from functools import wraps
+from typing import Any, Callable, ContextManager, Generator, Iterator, Literal, Mapping, Optional, Sequence, TypeVar, cast
 
 from persistence.sqlite._state.errors import classify_persistence_error
 from persistence import (
@@ -26,6 +27,7 @@ from session_rules.turns import (
 
 from .._backend import SQLiteStore, register_repository
 from .._holder import StoreHolder
+from .._schema_ddl import DELETED_ROWS_PREFIX
 from ._store.after_turn import append_outside_turn
 from ._store.api_content import set_latest_user_api_content, set_message_api_content
 from ._store.compression import (
@@ -50,7 +52,7 @@ from ._store.messages import (
 from ._store.mutation_transcript import deactivate_message
 from ._store.reply_delivery import pending_reply_holds, settle_reply_visibility
 from ._store.prune_rewrite import rewrite_pruned_rows, rewritten_held_row_ids
-from ._store.retirement import clear_messages
+from ._store.retirement import RETIRED_PREFIX, clear_messages
 from ._store.rewind import plan_user_turn_rewind, retain_refused_turn_for_display, rewind_user_turn
 from ._store.rules import DB_ROW_SNAPSHOT, RESTORED_FROM_STORE, SPILLOVER_SQL_FILTER, TOOL_WRITE_RETRY
 from ._store.search import SUPERSEDED_ORIGINAL_SQL, get_anchored_view
@@ -99,6 +101,26 @@ def _refusals(holder: StoreHolder, session_id: Optional[str] = None) -> Generato
         if reason is None or session_id is None:
             raise
         raise RewindRefused(SessionId(session_id), reason, str(exc)) from exc
+
+
+_Read = TypeVar("_Read", bound=Callable[..., Any])
+
+
+def _none_when_deleted(read: _Read) -> _Read:
+    """A read of a deleted session finds nothing, also while the rows it left are still going (``_store.deleted_rows``).
+    Asked after the read: one that began before the delete and saw some of the rows gone is caught too."""
+    @wraps(read)
+    def verb(self: "SQLiteMessageRepository", session_id: SessionId, *args: Any, **kwargs: Any) -> Any:
+        found = read(self, session_id, *args, **kwargs)
+        with _refusals(self._store.holder(), session_id):
+            deleted = self._store.holder()._read_one(_DELETED_SQL, (f"{RETIRED_PREFIX}{session_id}", f"{DELETED_ROWS_PREFIX}{session_id}", session_id))
+        return found if deleted is None else read(self, SessionId(""), *args, **kwargs)
+    return cast(_Read, verb)
+
+
+_DELETED_SQL = "SELECT 1 FROM state_meta WHERE key IN (?,?) AND NOT EXISTS (SELECT 1 FROM sessions WHERE id=?)"
+#: For a read that is not by one session id: rows of a deleted session that are still going are not a chat's.
+_OF_A_SESSION = " AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = messages.session_id)"
 
 
 def _visibility(active: Any, compacted: Any) -> RowVisibility:
@@ -594,6 +616,7 @@ class SQLiteMessageRepository:
                               seen=bool(r.get("seen")))
                      for r in reactions)
 
+    @_none_when_deleted
     def take_unseen_reactions(self, session_id: SessionId, *, author: str = "user") -> tuple[UnseenReaction, ...]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -606,6 +629,7 @@ class SQLiteMessageRepository:
     def read_transcript(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> tuple[TranscriptRow, ...]:
         return self.read_transcript_page(session_id, request).rows
 
+    @_none_when_deleted
     def read_transcript_page(self, session_id: SessionId, request: TranscriptRead = TranscriptRead()) -> TranscriptPage:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -657,6 +681,7 @@ class SQLiteMessageRepository:
         return ConversationRevision(lineage_ids=tuple(SessionId(i) for i in ids), active_count=count,
                                     max_active_id=max_id, transcript_revision=revision)
 
+    @_none_when_deleted
     def read_conversation(self, session_id: SessionId,
                           request: ConversationRequest = ConversationRequest()) -> tuple[ConversationMessage, ...]:
         holder = self._store.holder()
@@ -673,6 +698,7 @@ class SQLiteMessageRepository:
     def read_resume_with_prefix(self, session_id: SessionId) -> ResumeConversations:
         return self._read_resume(session_id, with_ancestor_prefix=True)
 
+    @_none_when_deleted
     def _read_resume(self, session_id: SessionId, *, with_ancestor_prefix: bool) -> ResumeConversations:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -685,6 +711,7 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return assert_resume_safe(holder, session_id, max_messages, tip_only=tip_only)
 
+    @_none_when_deleted
     def read_around(self, session_id: SessionId, anchor: MessageId, *, window: int = 5) -> AnchoredWindow:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -692,6 +719,7 @@ class SQLiteMessageRepository:
         return AnchoredWindow(window=tuple(_message_record(r) for r in around["window"]),
                               before=around["messages_before"], after=around["messages_after"])
 
+    @_none_when_deleted
     def read_anchored_view(self, session_id: SessionId, anchor: MessageId, *, window: int = 5, bookend: int = 3,
                            keep_roles: Optional[tuple[str, ...]] = ("user", "assistant")) -> AnchoredView:
         holder = self._store.holder()
@@ -708,11 +736,13 @@ class SQLiteMessageRepository:
             hits = find_pr_url_messages(holder, list(session_ids))
         return tuple(PrUrlHit(session_id=SessionId(h["session_id"]), content=h["content"]) for h in hits)
 
+    @_none_when_deleted
     def latest_todo_result(self, session_id: SessionId, *, max_chars: int) -> Optional[str]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return get_latest_todo_result(holder, session_id, max_chars=max_chars)
 
+    @_none_when_deleted
     def read_session_timeline(self, session_id: SessionId, *, limit: int = 500,
                               after_row_id: int = 0) -> SessionTimeline:
         holder = self._store.holder()
@@ -725,6 +755,7 @@ class SQLiteMessageRepository:
             limit=page["limit"], after_row_id=page["after_row_id"], returned=page["returned"], total=page["total"],
             has_more=page["has_more"], next_cursor=page["next_cursor"])
 
+    @_none_when_deleted
     def read_prompt_page(
         self,
         session_id: SessionId,
@@ -746,6 +777,7 @@ class SQLiteMessageRepository:
                           limit=page["limit"], returned=page["returned"], offset=page["offset"], total=page["total"],
                           has_older=page["has_older"], has_newer=page["has_newer"])
 
+    @_none_when_deleted
     def read_display_message(
         self,
         session_id: SessionId,
@@ -758,11 +790,13 @@ class SQLiteMessageRepository:
             row = get_display_message(holder, session_id, int(message_id), include_ancestors=include_lineage)
         return None if row is None else _transcript_row(row)
 
+    @_none_when_deleted
     def latest_conversation_role(self, session_id: SessionId) -> Optional[str]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return latest_conversation_role(holder, session_id)
 
+    @_none_when_deleted
     def latest_dialogue_message(self, session_id: SessionId) -> Optional[str]:
         # Read with the writer connection's 1 s lock wait.
         holder = self._store.holder()
@@ -903,7 +937,7 @@ class SQLiteMessageRepository:
             with holder._read_ctx() as conn:
                 cur = conn.execute(
                     "SELECT session_id, tool_calls FROM messages WHERE role='assistant' AND tool_calls IS NOT NULL "
-                    "AND tool_calls LIKE '%terminal%' AND timestamp >= ?",
+                    "AND tool_calls LIKE '%terminal%' AND timestamp >= ?" + _OF_A_SESSION,
                     (since_ts,),
                 )
                 while rows := cur.fetchmany(2000):
@@ -916,7 +950,7 @@ class SQLiteMessageRepository:
                 cur = conn.execute(
                     "SELECT session_id, tool_call_id, tool_name, content FROM messages "
                     "WHERE role='tool' AND tool_call_id IS NOT NULL AND timestamp >= ? "
-                    "AND (content LIKE '%BLOCKED%' OR content LIKE '%approval%')",
+                    "AND (content LIKE '%BLOCKED%' OR content LIKE '%approval%')" + _OF_A_SESSION,
                     (since_ts,),
                 )
                 while rows := cur.fetchmany(2000):
@@ -952,6 +986,7 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return _ensure_display_order(holder, session_id)
 
+    @_none_when_deleted
     def display_generations(self, session_id: SessionId, lineage_ids: Sequence[SessionId]) -> tuple[PagedMessage, ...]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -959,6 +994,7 @@ class SQLiteMessageRepository:
         return tuple(PagedMessage(message=ConversationMessage.from_openai_message(message), position=int(durable),
                                   durable_id=MessageId(int(durable))) for message, durable in found)
 
+    @_none_when_deleted
     def transcript_segment_page(self, session_id: SessionId, *, latest: bool, after: Optional[tuple[int, int]], count: int,
                                 inclusive: bool = False) -> SegmentPage:
         holder = self._store.holder()
@@ -977,6 +1013,7 @@ class SQLiteMessageRepository:
             found = stored_reads.transcript_handoff_rows(holder, [int(i) for i in shown_ids], [str(s) for s in segment_ids])
         return {MessageId(shown): tuple(_transcript_row(row) for row in rows) for shown, rows in found.items()}
 
+    @_none_when_deleted
     def transcript_handoffs_shown_before(self, session_id: SessionId, before: int, handoffs: Sequence[tuple[Optional[str], JsonValue]]) -> tuple[TranscriptRow, ...]:
         holder = self._store.holder()
         with _refusals(holder, session_id):

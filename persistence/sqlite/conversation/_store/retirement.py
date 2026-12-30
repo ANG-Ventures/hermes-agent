@@ -155,10 +155,8 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
     marker of every other id says ``deleted``: the user's own delete (``deleted_sessions``), and the text it removes
     is marked as still being in the ``-wal`` (``WAL_SCRUB_DUE``) and the search indexes (``INDEX_SCRUB_DUE``). *files*: the store has session files
     (``FILE_STORES``), so each id gives up its own first."""
-    from persistence.sqlite.conversation._store.media import retire_spillover
     if files:
         _give_up_files(conn, session_ids)
-    retire_spillover(conn, session_ids)  # before the caller's DELETEs take the pointers away
     retire_terminal_receipts(conn, session_ids, media_root=media_root)
     _drop_answers_admitted_elsewhere(conn, session_ids)
     retire_mutation_receipts(conn, session_ids)

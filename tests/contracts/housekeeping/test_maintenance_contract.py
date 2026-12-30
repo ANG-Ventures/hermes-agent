@@ -155,6 +155,18 @@ def test_import_refuses_session_ids_with_control_characters(backend, scope_a):
     assert store_a.maintenance.import_sessions([_payload("agent:main:legacy/session id_2026")]).imported == 1
 
 
+def test_a_deleted_chats_rows_are_all_taken_out_and_only_its_own(backend, scope_a):
+    store_a = backend.open(scope_a)
+    store_a.maintenance.import_sessions([_payload("s-gone"), _payload("s-kept")])
+    kept = store_a.messages.count_all() // 2
+    assert store_a.sessions.delete(SessionId("s-gone"), media_root=MEDIA_ROOT) == (SessionId("s-gone"),)
+    # CONTRACT: no read finds a message of the deleted chat, and the calls end with nothing left to take out.
+    assert store_a.messages.read_transcript(SessionId("s-gone")) == ()
+    while store_a.maintenance.drop_deleted_rows(budget_s=60) is not None:
+        pass
+    assert store_a.messages.count_all() == kept == len(_messages(backend, scope_a, "s-kept"))
+
+
 def test_import_refuses_a_deleted_id_by_name(backend, scope_a):
     store_a = backend.open(scope_a)
     store_a.maintenance.import_sessions([_payload("s-gone", ended_at=_BASE + 60, end_reason="done")])
