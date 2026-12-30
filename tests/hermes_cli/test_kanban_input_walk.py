@@ -19,10 +19,10 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import SimpleQueue
 
 import pytest
 
@@ -432,8 +432,14 @@ def test_a_stderr_nobody_reads_does_not_hold_up_the_time_limit(hosts, tmp_path, 
     ssh, ended = tmp_path / "bin" / "ssh", threading.Event()
     ssh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-c", "import time; time.sleep(60)"]) + "\n")
     monkeypatch.setattr(kco, "CALL_S", 1)
-    popen, started = subprocess.Popen, []
-    monkeypatch.setattr(kco.subprocess, "Popen", lambda *a, **kw: started.append(popen(*a, **kw)) or started[-1])
+    popen, started = subprocess.Popen, SimpleQueue()
+
+    def start(*args, **kw) -> subprocess.Popen:
+        proc = popen(*args, **kw)
+        started.put(proc)
+        return proc
+
+    monkeypatch.setattr(kco.subprocess, "Popen", start)
 
     class Full:
         """A pipe that is full: a write waits until someone reads."""
@@ -449,9 +455,7 @@ def test_a_stderr_nobody_reads_does_not_hold_up_the_time_limit(hosts, tmp_path, 
     with ThreadPoolExecutor(1) as pool:
         call = pool.submit(kco._send_piped, pointer, {"argv": ["comment"]})
         try:
-            while not started:
-                time.sleep(0.05)
-            assert started[0].wait(15) != 0
+            assert started.get(timeout=15).wait(15) != 0
         finally:
             ended.set()
         assert call.result(30) != 0
