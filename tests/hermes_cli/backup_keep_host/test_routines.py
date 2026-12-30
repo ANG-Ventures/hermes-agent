@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from .helpers import _backup, _import, _write
+from .helpers import _backup, _import, _run, _write
 
 
 def _jobs(home: Path) -> dict[str, dict]:
@@ -311,6 +311,36 @@ def test_a_paused_import_keeps_the_clear_its_retired_json_needs(homes, monkeypat
     assert [(job["id"], job["state"]) for job in cron_jobs.load_jobs()] == [(jid, "scheduled")]
     if removed:
         assert cron_jobs.clear_retired_job(gone, by="ace", why="needed"), "the removed job came with its definition"
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_a_paused_import_refuses_a_store_that_would_not_load(homes, monkeypatch, capsys, listed):
+    """f76dcfd13d78: a row whose job is gone from jobs.json replaced a working store with one no load accepts."""
+    from cron import jobs as cron_jobs
+    src, dst, tmp = homes
+    (src / "cron/jobs.json").unlink()
+    with cron_jobs.use_cron_store(src):  # records still off: only the file defines these two
+        gone = [cron_jobs.create_job("Check.", "every 1h", name=name)["id"] for name in ("Kept", "Gone")][1]
+        cron_jobs.mark_job_run(gone, True)
+    doc = json.loads((src / "cron/jobs.json").read_text())
+    doc["jobs"] = [job for job in doc["jobs"] if job["id"] != gone]  # a PR deleted it: its row stays
+    (src / "cron/jobs.json").write_text(json.dumps(doc))
+    _records_on(monkeypatch, src, dst)
+    monkeypatch.setenv("HERMES_HOME", str(dst))
+    cron_jobs.create_job("Check.", "every 1h", name="Mine")
+    if listed:
+        _write(src, "cron/retired.json", json.dumps([{"id": gone, "retired_at": "2026-12-25T10:00:00Z"}]))
+    before = (dst / "cron/jobs.json").read_bytes()
+    archive = _backup(monkeypatch, src, tmp / "src.zip")
+
+    if listed:
+        _import(monkeypatch, dst, archive, keep_host=True, routines_paused=True)
+        assert {name: job["state"] for name, job in _jobs(dst).items()} == {"Kept": "paused"}
+        return
+    assert _run(monkeypatch, dst, archive, keep_host=True, routines_paused=True) is not None
+    assert (dst / "cron/jobs.json").read_bytes() == before
+    assert f"has job(s) {gone}, which its jobs.json does not define" in capsys.readouterr().out
+    assert {name: job["state"] for name, job in _jobs(dst).items()} == {"Mine": "scheduled"}
 
 
 def test_a_paused_backup_refuses_to_drop_a_clear_its_retired_json_needs(homes, monkeypatch, capsys):

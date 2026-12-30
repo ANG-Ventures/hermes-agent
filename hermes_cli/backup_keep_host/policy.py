@@ -476,6 +476,8 @@ class KeepHostImport:
 
         def pause(stage: Path) -> None:
             names = _pause_store(stage)  # both halves stay: the database holds the clears retired.json needs
+            retired = "/".join((*store_home, store_pair.CRON_DIR, store_pair.RETIRED_NAME))
+            _refuse_undefined_jobs(stage, _live(self.root / retired) if retired in self.rels else b"")
             if names:
                 self.paused[f"profile {store_home[1]}" if store_home else "root"] = names
         return pause
@@ -775,6 +777,23 @@ def _pause_store(stage: Path) -> list[str]:
                                     skip_missed=True)
                 names.append(str(job.get("name") or job["id"]))
     return names
+
+
+def _refuse_undefined_jobs(stage: Path, retired: bytes) -> None:
+    """``PairRefused``, before the staged store under *stage* replaces a live one, when its database knows a job that
+    its jobs.json does not define and *retired* (the ``retired.json`` it will sit beside) does not list: with cron
+    records on, every load of that store refuses. Whatever the mode here, which can be switched on later."""
+    cron_dir = stage / store_pair.CRON_DIR
+    if retired:
+        (cron_dir / store_pair.RETIRED_NAME).write_bytes(retired)
+    with cron_jobs.use_cron_store(stage):
+        listed = cron_jobs._peek_jobs_unlocked() or []
+        lost = cron_jobs._lost_job_ids({"jobs": listed}, [job for job in listed if isinstance(job, dict)])
+    if lost:
+        raise store_pair.PairRefused(
+            f"the backup's {store_pair.DB_NAME} has job(s) {', '.join(sorted(lost))}, which its {store_pair.JOBS_NAME} "
+            f"does not define; cron store unchanged. On the agent the backup came from, list them in "
+            f"cron/{store_pair.RETIRED_NAME} or put them back in cron/{store_pair.JOBS_NAME}, then back up again")
 
 
 def pause_staged_pair(stage: Path, names: list[str], source: Path) -> list[str]:
