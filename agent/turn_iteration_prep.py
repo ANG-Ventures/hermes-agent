@@ -573,10 +573,13 @@ def apply_retry_restarts(
             # next user turn (result["pending_steer"]) instead of losing it to clear_interrupt().
             _unapplied = agent._drain_pending_redirect(unapplied=True)
             if _unapplied:
+                from agent.prompt_builder import steer_row_display_metadata
                 from agent.voice_turn_route import spoken_mode
                 _voice = spoken_mode(vars(agent).get("_redirect_last_drain_voices") or [None])
                 _words = vars(agent).get("_redirect_last_drain_words") or ()
-                with steer_senders(None, tuple(_words)):
+                _record = steer_row_display_metadata(
+                    agent, _unapplied, redirect_parts=vars(agent).get("_redirect_last_drain_parts")).get("inbound_record")
+                with steer_senders(None, tuple(_words), _record):
                     agent.steer(_unapplied, **({"voice": _voice} if _voice else {}))
             return _verdict("break")
         # Cancelled request produced no valid assistant item: reuse the same logical

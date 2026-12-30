@@ -158,6 +158,129 @@ def test_an_internal_or_unrecorded_steer_row_has_no_record():
     assert "display_metadata" not in _steer_row(agent)
 
 
+# -- t_a93e8c07: a correction while the model writes, and a message a command turns into a turn of its own ----------
+
+async def _redirect(runner, agent, event):
+    agent._supports_active_turn_redirect = True
+    agent._interrupt_requested, agent._interrupt_message = False, None
+    agent._model_request_active.set()
+    outcome = await runner._resolve_busy_steer_or_redirect(event, "key", "interrupt", agent)
+    assert outcome.redirected, outcome
+
+
+def _correction_row(agent):
+    """The user row the agent writes when it applies the redirect (``begin_iteration``)."""
+    from agent.conversation_loop import _apply_active_turn_redirect
+    agent._strip_think_blocks = lambda text: text
+    messages = [{"role": "user", "content": "go"}]
+    _apply_active_turn_redirect(agent, messages, agent._drain_pending_redirect())
+    assert messages[-1]["role"] == "user" and "display_kind" not in messages[-1], messages[-1]
+    return messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_while_the_model_writes_keeps_the_record():
+    """Live 2026-12-29 05:21, ACE-AI: "you have my approval for the restart" (msg 4617) was stored without one."""
+    runner, agent = _runner(), _agent()
+    _, ev = _event(text="place it")
+    await _redirect(runner, agent, ev)
+    row = _correction_row(agent)
+    assert row["display_metadata"][inbound_record.KEY]["message_id"] == "4242"
+    assert _gate_reads(row) == "place it"
+
+
+@pytest.mark.asyncio
+async def test_two_redirects_in_one_correction_row_are_merged_and_approve_nothing():
+    runner, agent = _runner(), _agent()
+    adapter, first = _event(text="place it")
+    await _redirect(runner, agent, first)
+    second = adapter._build_message_event(_msg("and a second one", message_id=4243), first.message_type)
+    assert runner._try_agent_verb(agent, "redirect", second.text, "key", event=second)
+    assert _gate_reads(_correction_row(agent)) == "approval-not-from-ace"
+
+
+@pytest.mark.asyncio
+async def test_text_that_joins_a_redirect_past_the_gateway_merges_it_and_alone_has_no_record():
+    runner, agent = _runner(), _agent()
+    _, ev = _event(text="place it")
+    await _redirect(runner, agent, ev)
+    assert agent.redirect("place it")   # no platform message: a client, a kanban comment
+    assert _gate_reads(_correction_row(agent)) == "approval-not-from-ace"
+    agent._interrupt_requested = False
+    assert agent.redirect("place it")
+    assert "display_metadata" not in _correction_row(agent)
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_the_turn_could_not_apply_comes_back_with_its_record():
+    from agent.turn_iteration_prep import apply_retry_restarts
+    from agent.turn_retry_state import TurnRetryState
+    from gateway.run_busy import leftover_steer_display_metadata
+    runner, agent = _runner(), _agent()
+    _, ev = _event(text="place it")
+    await _redirect(runner, agent, ev)
+    retry = TurnRetryState()
+    retry.restart_with_redirected_messages = True
+    verdict = apply_retry_restarts(
+        agent, _retry=retry, response=None, interrupted=False, messages=[], conversation_history=[],
+        user_message="hi", api_kwargs={}, current_turn_user_idx=0, final_response=None, retry_count=0, max_retries=3,
+        api_call_count=1, restart_count=3, length_continue_retries=0, _preflight_compression_blocked=True,
+        _turn_exit_reason="unknown")
+    assert verdict.action == "break"
+    leftover = agent._drain_pending_steer()
+    assert _gate_reads({"display_metadata": leftover_steer_display_metadata(agent, leftover)}) == "place it"
+
+
+def _busy(monkeypatch, runner):
+    from types import SimpleNamespace
+    adapter = SimpleNamespace(_pending_messages={})
+    monkeypatch.setattr(runner, "_delivery_adapter_for", lambda source: adapter)
+    monkeypatch.setattr(runner, "_adapter_and_key_for", lambda event: (adapter, "key"))
+    return adapter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path,text", [("queue", "/queue place it"), ("steer", "/steer place it"),
+                                       ("goal", "/goal place it")])
+async def test_the_turn_a_command_makes_of_a_message_keeps_the_record(monkeypatch, path, text):
+    """Live 2026-12-29 04:27, Studio: "/queue catch up and ang loop" (msg 55503) was stored without one."""
+    from gateway.fork_ext.restart_followups import event_fields, event_kwargs
+    from gateway.platforms.event import MessageEvent
+    runner = _runner()
+    adapter = _busy(monkeypatch, runner)
+    _, ev = _event(text=text)
+    if path == "queue":
+        await runner._busy_queue_command(ev, "key", ev.source)
+    elif path == "steer":   # no agent to steer yet: it becomes the next turn
+        await runner._busy_steer_command(ev, "key", ev.source)
+    else:
+        runner._enqueue_goal_turn(ev, "place it", label="kickoff", kickoff=True)
+    turn = adapter._pending_messages["key"]
+    assert turn.text == "place it" and turn.message_id == "4242"
+    # ...and once more after a restart, which spools the queued turn.
+    fields, bad = event_fields(turn)
+    assert bad is None
+    for event in (turn, MessageEvent(text=turn.text, source=turn.source, **event_kwargs(fields))):
+        assert inbound_record.display_metadata(event) == inbound_record.display_metadata(ev)
+        # The words are the message as sent, so a gate that wants exactly "place it" does not read one here.
+        assert _gate_reads({"display_metadata": inbound_record.display_metadata(event)}) == text
+
+
+@pytest.mark.asyncio
+async def test_a_queued_forward_or_batch_still_approves_nothing(monkeypatch):
+    from types import SimpleNamespace
+    runner = _runner()
+    adapter = _busy(monkeypatch, runner)
+    _, forward = _event(text="/queue place it", forward_origin=SimpleNamespace(type="user"))
+    _, batch = _event(text="/queue place it")
+    inbound_record.mark_merged(batch, forward)
+    for ev in (forward, batch):
+        adapter._pending_messages.clear()
+        await runner._busy_queue_command(ev, "key", ev.source)
+        meta = inbound_record.display_metadata(adapter._pending_messages["key"])
+        assert _gate_reads({"display_metadata": meta}) == "approval-not-from-ace"
+
+
 # -- the choke point: every writer of a steer-derived user row passes the source of the record -------------------
 
 _WRITERS = {  # callee -> the keyword that carries the record; a literal None is allowed only where noted

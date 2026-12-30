@@ -19,6 +19,7 @@ import os
 import threading
 import time
 from agent.i18n import t
+from agent.interrupt_control import current_steer_senders
 from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
@@ -287,8 +288,8 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
             with _lock:
                 fresh = _steer_buffer_empty(agent)
                 accepted = _orig(text, **kwargs)   # a client's queued steer has a ticket, a spoken one its voice
-                if accepted:
-                    _record_steer_entry(agent, text, internal=False, fresh=fresh)
+                if accepted:   # a redirect the turn could not apply comes back with its record
+                    _record_steer_entry(agent, text, internal=False, fresh=fresh, record=current_steer_senders()[2])
             return accepted
 
         prev_requeue = attrs.get("_steer_requeue_sink")
@@ -319,10 +320,12 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
         attrs["_steer_wipe_sink"] = _wipe_with_entries
         attrs[_STEER_LOCK_ATTR] = lock
 
-        def _row_display_metadata(text, _attrs=attrs, _lock=lock):
+        def _row_display_metadata(text, redirect_parts=None, _attrs=attrs, _lock=lock):
             """The agent's steer row for drained *text* asks here for its ``display_metadata``
             (``agent.prompt_builder.steer_user_row``): the inbound record of the one message it is,
-            or a merged record (t_b8fbfc54)."""
+            or a merged record (t_b8fbfc54). An applied redirect is no steer drain: it hands over its parts."""
+            if redirect_parts is not None:
+                return inbound_record.steer_display_metadata(text, [(p.text, False, p.record) for p in redirect_parts])
             return _drained_display_metadata(_attrs, _lock, text)
 
         attrs[STEER_ROW_DISPLAY_METADATA_ATTR] = _row_display_metadata
@@ -2962,7 +2965,7 @@ class GatewayBusySessionMixin:
             reply_to_is_own_message=event.reply_to_is_own_message, native_reply=event.native_reply,
             auto_skill=event.auto_skill, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
             internal=event.internal, timestamp=event.timestamp, edit_revision=event.edit_revision,  # an edited /queue is its own input (admission id)
-            wake_kind=getattr(event, "wake_kind", None),
+            wake_kind=getattr(event, "wake_kind", None), metadata=inbound_record.display_metadata(event),
             inbound_merged=bool(getattr(event, "inbound_merged", False)), _said=event._said, _senders=event._senders,
         )
 
@@ -3006,7 +3009,7 @@ class GatewayBusySessionMixin:
                 # object such as a Discord interaction is no chat message, so the turn gets none.
                 raw_message=event.raw_message if isinstance(event.raw_message, dict) else None,
                 message_id=event.message_id, channel_prompt=event.channel_prompt, channel_context=event.channel_context,
-                edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply,
+                metadata=inbound_record.display_metadata(event), edit_revision=event.edit_revision, inbound_merged=event.inbound_merged, native_reply=event.native_reply,
                 reply_to_message_id=event.reply_to_message_id, reply_to_text=event.reply_to_text,
                 reply_to_author_id=event.reply_to_author_id, reply_to_author_name=event.reply_to_author_name,
                 reply_to_is_own_message=event.reply_to_is_own_message), adapter, reply):

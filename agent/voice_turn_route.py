@@ -185,7 +185,7 @@ def flag_spoken_redirect(agent: Any, row: dict[str, Any]) -> dict[str, Any]:
     """The correction row of an applied redirect (``_drain_pending_redirect``), flagged a voice aside when
     every joined correction was said aloud. A live voice restates the change itself: no note is added."""
     if spoken_mode(vars(agent).get("_redirect_last_drain_voices") or [None]):
-        row["display_metadata"] = {VOICE_ASIDE_DISPLAY_METADATA_KEY: True}
+        row["display_metadata"] = {**(row.get("display_metadata") or {}), VOICE_ASIDE_DISPLAY_METADATA_KEY: True}
     return row
 
 

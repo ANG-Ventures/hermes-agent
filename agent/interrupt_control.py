@@ -50,19 +50,20 @@ def late_result_nudge():
 
 
 class _Senders(threading.local):
-    now: tuple = (None, ())
+    now: tuple = (None, (), None)
 
 
 _SENDERS = _Senders()
 
 
 @contextlib.contextmanager
-def steer_senders(senders: Optional[tuple], words: tuple = ()):
+def steer_senders(senders: Optional[tuple], words: tuple = (), record: Optional[dict] = None):
     """Who wrote the text a ``steer()``/``redirect()`` on this thread inside the block hands over (``turn_author.UNKNOWN``
     has the shape), None when the surface does not say. *words*: ``(senders, text)`` of each message, for a text that
-    joins several. For memory attribution only. A context, not a keyword, for the
+    joins several. Both for memory attribution only. *record*: the platform message's inbound record, for the
+    row the text becomes (``gateway.inbound_record``). A context, not a keyword, for the
     reason ``late_result_nudge`` is one."""
-    prev, _SENDERS.now = _SENDERS.now, (senders, words)
+    prev, _SENDERS.now = _SENDERS.now, (senders, words, record)
     try:
         yield
     finally:
@@ -70,7 +71,7 @@ def steer_senders(senders: Optional[tuple], words: tuple = ()):
 
 
 def current_steer_senders() -> tuple:
-    """``steer_senders``'s two arguments, the last fields of a ``SteerPart``."""
+    """``steer_senders``'s arguments, the last fields of a ``SteerPart``."""
     return _SENDERS.now
 
 
@@ -314,12 +315,14 @@ def _ic_slot(agent, lock_attr: str, slot: str):
 class SteerPart(NamedTuple):
     """One buffered steer. ``ticket`` names one submission (a gateway transfer); ``voice`` is the mode the
     surface said it was spoken in (agent/voice_turn_route.py ``VOICE_ASIDE_MODES``), None when typed;
-    ``senders`` is who wrote it, ``words`` its messages when it joins several (``steer_senders``)."""
+    ``senders`` is who wrote it, ``words`` its messages when it joins several, ``record`` the
+    platform message's inbound record (``steer_senders``)."""
     ticket: Any
     text: str
     voice: Optional[str] = None
     senders: Optional[tuple] = None
     words: tuple = ()
+    record: Optional[dict] = None
 
 
 def _steer_parts(agent) -> list:
@@ -977,6 +980,7 @@ class InterruptControlMixin:
                         if part.ticket is not None:
                             _steer_fates(self)[part.ticket] = _SENT
                     self._redirect_last_drain = (text, parts)
+            self._redirect_last_drain_parts = parts
             self._redirect_last_drain_voices = [part.voice for part in parts]
             self._redirect_last_drain_words = [(part.senders, part.text) for part in parts]
         return text

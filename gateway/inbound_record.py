@@ -14,7 +14,9 @@ Readers (hermes-home ``scripts/shopper-codex/chat_gate.py``, Amazon chat-buy
 approvals) treat a row without the record, or with ``forwarded``/``edited``/``merged`` set, as no proof.
 Internal (self-injected) events never carry one. A message steered into a running turn keeps its record on
 the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row built from several steers is
-``merged``.
+``merged``. So does one that redirects the turn while the model writes (its correction row), and the turn a
+command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) makes of its message: ``text`` is the
+message as sent, command included (t_a93e8c07).
 """
 
 from __future__ import annotations
@@ -212,8 +214,9 @@ def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
 
 
 def steering(event: Any, internal: bool) -> Any:
-    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn: unknown without an event."""
-    return steer_senders(NOTICE if internal else _senders(event))
+    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn, with its record: unknown
+    without an event."""
+    return steer_senders(NOTICE if internal else _senders(event), record=display_metadata(event).get(KEY))
 
 
 def shared_chat(source: Any) -> bool:
