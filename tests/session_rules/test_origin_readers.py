@@ -1,5 +1,8 @@
 """Reader agreement on authored, mixed and pre-stamp turns."""
 import ast
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -135,23 +138,49 @@ def test_shadow_once_without_text(switch, caplog):
     assert not turns._is_real_user_turn(m)
 
 
+READER_PATHS = (
+    "session_rules/turns.py",
+    "agent/conversation_compression_scaffolding.py",
+    "agent/conversation_compression_reply_anchor.py",
+    "agent/title_generator.py",
+    "agent/micro_compaction.py",
+    "agent/native_compaction.py",
+    "agent/compaction_display.py",
+    "hermes_cli/cli_agent_setup_mixin.py",
+    "hermes_cli/cli_commands_mixin.py",
+    "hermes_cli/web_routers/sessions.py",
+    "hermes_undo.py",
+    "persistence/sqlite/conversation/_store/core.py",
+    "agent/context_compressor.py",
+)
+
+
+def test_unset_reader_imports_and_api_projection(tmp_path):
+    # The API adapter imports the display fields lazily, only when projecting a row.
+    home = tmp_path / "unset"
+    home.mkdir()
+    paths = (*READER_PATHS, "session_rules/origin.py", "hermes_cli/config_defaults.py",
+             "hermes_cli/record_switch.py")
+    modules = [path.removesuffix(".py").replace("/", ".") for path in paths]
+    subprocess.run(
+        [sys.executable, "-c", """
+import importlib, sys
+for name in sys.argv[1:]:
+    importlib.import_module(name)
+from gateway.platforms.api_server import _project_client_message
+from hermes_cli.record_switch import active_mode
+assert active_mode("message_origin") == "off"
+row = {"role": "user", "content": "ship it"}
+assert _project_client_message(row) == row
+""", *modules],
+        cwd=Path(__file__).resolve().parents[2], env={**os.environ, "HERMES_HOME": str(home)},
+        stdin=subprocess.DEVNULL, check=True, timeout=60,
+    )
+
+
 def test_no_reader_uses_the_column_instead_of_the_parts():
     root = Path(__file__).resolve().parents[2]
-    for path in (
-        "session_rules/turns.py",
-        "agent/conversation_compression_scaffolding.py",
-        "agent/conversation_compression_reply_anchor.py",
-        "agent/title_generator.py",
-        "agent/micro_compaction.py",
-        "agent/native_compaction.py",
-        "agent/compaction_display.py",
-        "hermes_cli/cli_agent_setup_mixin.py",
-        "hermes_cli/cli_commands_mixin.py",
-        "hermes_cli/web_routers/sessions.py",
-        "hermes_undo.py",
-        "persistence/sqlite/conversation/_store/core.py",
-        "agent/context_compressor.py",
-    ):
+    for path in READER_PATHS:
         tree = ast.parse((root / path).read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef) and node.name == "record_absorbed_message":

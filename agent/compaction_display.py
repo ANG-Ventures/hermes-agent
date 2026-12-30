@@ -8,7 +8,11 @@ from typing import Any, Optional
 
 from agent.context_compressor import _LEAN_RECOVERY_HEADING, _LEAN_USER_MESSAGES_HEADING, ContextCompressor
 from session_rules.turns import flatten_message_text, is_compaction_summary_message
-from session_rules.turns import project_compaction_message_for_display as project_compaction_message_for_display
+# The API server also needs the field list when projecting a hidden row.
+from session_rules.turns import (
+    _COMPACTION_INTERNAL_FIELDS as _COMPACTION_INTERNAL_FIELDS,
+    project_compaction_message_for_display as project_compaction_message_for_display,
+)
 
 
 _MODEL_ONLY_SECTIONS = (_LEAN_USER_MESSAGES_HEADING, _LEAN_RECOVERY_HEADING)
