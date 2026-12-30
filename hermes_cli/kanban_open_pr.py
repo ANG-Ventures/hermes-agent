@@ -62,25 +62,57 @@ FLEET_OWNERS = frozenset({"ang-ventures", "kyzcreig"})
 
 
 def read_prs(key, field, legacy, rows, *, home=None):
-    """Keep the two reads independent: neither evaluates the other outside shadow."""
+    """Keep the two reads independent: neither evaluates the other outside shadow. In shadow the legacy answer stands,
+    whatever the rows do."""
     mode = record_switch.mode("prs", home=home)
     if mode == "off":
         return legacy()
+    if mode == "on":
+        return rows()
+    old = legacy()
     try:
         answer = rows()
     except _prs.AmbiguousOwner:
-        # Both boards answered, but there is no single owner to compare.
-        if mode == "on":
-            raise
-        return compare_prs(key, field, legacy(), "AmbiguousOwner")
-    if mode == "on":
-        return answer
-    old = legacy()
+        answer = "AmbiguousOwner"   # both boards answered, but there is no single owner to compare
+    except _prs.rec.RecordsUnreadable as exc:
+        shadow_unread(field, exc)
+        return old
     return compare_prs(key, field, old, answer)
 
 
+_UNREAD: set = set()
+
+
+def shadow_unread(field, exc) -> None:
+    """Once per reader and process: one broken table would log for every card of every tick."""
+    if field not in _UNREAD:
+        _UNREAD.add(field)
+        _log.warning("record_unreadable name=prs field=%s, the legacy answer stands: %s", field, exc)
+
+
+_PR_SPELLING = re.compile(r"(?:https?://github\.com/)?([\w.-]+/[\w.-]+)(?:#|/pull/)(\d+)/?", re.I)
+
+
+def _folded(value):
+    """``value`` with every PR in it spelled as the table stores it, and without the order of a list."""
+    if isinstance(value, _prg.PrRef):
+        value = str(value)
+    if isinstance(value, str):
+        m = _PR_SPELLING.fullmatch(value)
+        return f"{m[1]}#{m[2]}".lower() if m else value
+    if isinstance(value, tuple):
+        if len(value) == 2 and isinstance(value[0], str) and isinstance(value[1], int):
+            return value[0].lower(), value[1]
+        return tuple(map(_folded, value))
+    if isinstance(value, (list, set, frozenset)):
+        return sorted({repr(_folded(v)) for v in value})
+    if isinstance(value, dict):
+        return {k: _folded(v) for k, v in value.items()}
+    return value
+
+
 def compare_prs(key, field, old, answer):
-    if old != answer:
+    if _folded(old) != _folded(answer):
         _log.warning("record_mismatch name=prs key=%s field=%s old=%s new=%s", key, field, old, answer)
     return old
 
@@ -1154,13 +1186,12 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     cache = {}
     budget = MAX_LINT_LOOKUPS
     hits = []
-    mode = record_switch.mode("prs")
+
     for row in rows:
-        if mode != "off":
-            typed = split_fleet(implementing_refs(row["id"], conn=conn, open_only=use_rows))[0]
-        if mode == "on":
-            refs = typed
-        else:
+        def typed():
+            return split_fleet(implementing_refs(row["id"], conn=conn, open_only=use_rows))[0]
+
+        def legacy():
             run = conn.execute(
                 "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
                 "ORDER BY id DESC LIMIT 1",
@@ -1183,8 +1214,9 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
                     known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}
                     refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]
                     refs.extend(split_fleet([ref for ref, reason in implemented if not reason])[0])
-            if mode == "shadow":
-                compare_prs(row["id"], "done", refs, typed)
+            return refs
+
+        refs = read_prs(row["id"], "done", legacy, typed)
         opened = []
         for ref in refs:
             key = (ref.repo.lower(), ref.number)

@@ -263,10 +263,20 @@ def _correct(conn: sqlite3.Connection, task_id: str, ref, role: str, base: str, 
         if taken:
             conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
                          "AND number = ? AND ended_at IS NULL", (int(time.time()), taken, repo, number))
-    if have and role == WORKS_ON:   # also a row that says so already: from here on it is the correction's
+    if have == IMPLEMENTS and role == WORKS_ON:
+        # The ended row stays: whoever implemented the PR once may not sign for it later.
+        now = int(time.time())
+        conn.execute("UPDATE card_prs SET ended_at = ?, end_reason = 'reassigned' WHERE task_id = ? AND repo = ? "
+                     "AND number = ? AND ended_at IS NULL", (now, task_id, repo, number))
+        conn.execute("INSERT INTO card_prs (task_id, repo, number, role, source, base_ref, run_id, created_at) "
+                     "SELECT task_id, repo, number, ?, 'verb', base_ref, ?, ? FROM card_prs WHERE task_id = ? "
+                     "AND repo = ? AND number = ? ORDER BY id DESC LIMIT 1",
+                     (role, run_id, now, task_id, repo, number))
+        got: tuple = (role, None)
+    elif have and role == WORKS_ON:   # a row that says so already: from here on it is the correction's
         conn.execute("UPDATE card_prs SET role = ?, source = 'verb', run_id = ? WHERE task_id = ? AND repo = ? "
                      "AND number = ? AND ended_at IS NULL", (role, run_id, task_id, repo, number))
-        got: tuple = (role, None)
+        got = (role, None)
     else:
         got = _link(conn, task_id, ref, role=role, source="verb", run_id=run_id)
     if base:

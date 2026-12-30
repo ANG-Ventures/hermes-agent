@@ -957,7 +957,8 @@ class _GuardStuckNotifier:
         # An active_pr hold is ONE episode per (card, PR): a requeue/respawn
         # that restarts the streak on the same open PR is not a new episode
         # (r19, t_f1af5dcd). Other guards keep the streak-start episode.
-        episode = (f"pr={item['pr']}" if reason == "active_pr" and item.get("pr")
+        # Folded: the guard spells the PR as a comment does, or as the card's PR row does (lower case).
+        episode = (f"pr={str(item['pr']).lower()}" if reason == "active_pr" and item.get("pr")
                    else str(item.get("guarded_since") or ""))
         return "|".join((str(board), str(item["task_id"]), reason, episode))
 
@@ -997,7 +998,14 @@ class _GuardStuckNotifier:
             import json
 
             data = json.loads(self._state_path.read_text(encoding="utf-8-sig"))
-            return {str(k): float(v) for k, v in data.items()} if isinstance(data, dict) else {}
+            if not isinstance(data, dict):
+                return {}
+            out: dict[str, float] = {}
+            for key, at in data.items():   # ledgers written before the fold hold the comment's spelling
+                head, sep, pr = str(key).partition("|active_pr|pr=")
+                key = head + sep + pr.lower()
+                out[key] = max(float(at), out.get(key, 0.0))
+            return out
         except (OSError, ValueError, TypeError, AttributeError):
             return {}
 

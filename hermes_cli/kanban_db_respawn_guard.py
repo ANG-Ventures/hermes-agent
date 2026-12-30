@@ -371,12 +371,16 @@ def check_respawn_guard(
 
     mode = record_switch.mode("prs")
     owned = {}
-    last_link = 0
     if mode != "off":
-        for link in prs.prs_for_card(task_id, conn=conn):
-            if link.role == prs.IMPLEMENTS:
-                last_link = max(last_link, link.created_at)
-                owned[(link.repo, link.number)] = f"https://github.com/{link.repo}/pull/{link.number}"
+        try:
+            for link in prs.prs_for_card(task_id, conn=conn):
+                if link.role == prs.IMPLEMENTS:
+                    owned[(link.repo, link.number)] = f"https://github.com/{link.repo}/pull/{link.number}"
+        except prs.rec.RecordsUnreadable as exc:
+            if mode == "on":
+                raise
+            op.shadow_unread("respawn", exc)
+            mode = "off"   # nothing to compare: the comments decide, as they do in shadow
     pr_urls: list[str] = []
     newest_pr_comment_at = 0
     owned_comment_id = 0
@@ -393,6 +397,8 @@ def check_respawn_guard(
             # supersede a send-back or nominate work for automatic landing.
             found = [url for url in found if (key := _kb._parse_github_pr_url(url))
                      and prs._key(*key) in owned]
+            # Pages and wakes show the comment's spelling, as they do with the switch off.
+            owned.update((prs._key(*_kb._parse_github_pr_url(url)), url) for url in found)
         if found:
             owned_comment_id = max(owned_comment_id, c["id"])
             pr_urls.extend(found)
@@ -405,7 +411,8 @@ def check_respawn_guard(
             if c["author"] in {assignee, "kanban"} - {""}:
                 newest_pr_comment_at = max(newest_pr_comment_at, commented_at)
     if mode == "on":
-        newest_pr_comment_at = max(newest_pr_comment_at, last_link)
+        # When a PR was linked is not when the worker acted on it: a webhook or a correction can link it after a
+        # send-back that nobody has worked yet, so only the worker's own comments date a handoff.
         pr_urls = list(owned.values())
     elif mode == "shadow":
         legacy = set()

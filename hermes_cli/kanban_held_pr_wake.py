@@ -33,6 +33,11 @@ def enabled(kcfg: Optional[Mapping]) -> bool:
     return bool(val)
 
 
+def _same_pr(a, b) -> bool:
+    """GitHub names fold case, and the guard's spelling can come from a comment or from the card's PR row."""
+    return str(a or "").lower() == str(b or "").lower()
+
+
 def _already_woke(conn, task_id: str, pr: str) -> bool:
     for (raw,) in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
                                (task_id, WAKE_EVENT)):
@@ -40,7 +45,7 @@ def _already_woke(conn, task_id: str, pr: str) -> bool:
             p = json.loads(raw or "{}")
         except (TypeError, ValueError):
             continue
-        if isinstance(p, dict) and p.get("source") == WAKE_SOURCE and p.get("pr") == pr:
+        if isinstance(p, dict) and p.get("source") == WAKE_SOURCE and _same_pr(p.get("pr"), pr):
             return True
     return False
 
@@ -63,7 +68,7 @@ def _held_since(conn, task_id: str, pr: str) -> Optional[int]:
             p = json.loads(raw or "{}")
         except (TypeError, ValueError):
             p = {}
-        if (not isinstance(p, dict) or p.get("reason") != "active_pr" or p.get("pr") != pr
+        if (not isinstance(p, dict) or p.get("reason") != "active_pr" or not _same_pr(p.get("pr"), pr)
                 or p.get("hold") != _kb.RESPAWN_GUARD_HOLD_LABELLED):
             break
         first = int(created)

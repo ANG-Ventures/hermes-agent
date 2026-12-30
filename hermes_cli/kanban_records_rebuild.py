@@ -56,7 +56,9 @@ def setup_parser(sub):
                     "here: 'hermes kanban records change-set' writes it, one row per PR head. "
                     "The state of each PR is asked from GitHub first. Answers are kept in "
                     "<board file>.pr-lookups.jsonl, so running the same command again asks only for the "
-                    "missing ones. PRs still open are asked once more just before the end. Nothing is written to the board while an answer is missing.")
+                    "missing ones. PRs still open are asked once more just before the end. Nothing is written to the board while an answer is missing. "
+                    "--apply commits in batches, so other writers wait only a moment; after an interruption "
+                    "run the same command again and it writes the rest.")
     cards = parser.add_mutually_exclusive_group()
     cards.add_argument('--open-cards', action='store_true', help='Exclude done and archived cards')
     cards.add_argument('--since', type=_since, metavar='DATE',
@@ -65,6 +67,8 @@ def setup_parser(sub):
     parser.add_argument('--rate', type=_rate, default=_RATE, metavar='N',
                         help='PR lookups per minute, retries included (default: %(default)g)')
     parser.add_argument('--apply', action='store_true', help='Commit the records (default: preview only)')
+    parser.add_argument('--undo', action='store_true',
+                        help='Take back what earlier rebuilds wrote to the board; rows written since by live work stay')
     parser.add_argument('--into', type=Path, help='Replay with original proof on an existing offline copy only')
     parser.set_defaults(records_run=_command)
 
@@ -90,6 +94,68 @@ def _author(c, row):
     return by, 'machine', None
 
 
+# What an undo cannot tell from the rows: review_cycles has no proof column, and a rebuilt row can replace an older one.
+# Beside the tables, like review_assignments: older readers build their objects from SELECT *.
+_UNDO_SQL = ('CREATE TABLE IF NOT EXISTS records_rebuilt(tab TEXT NOT NULL, row_id INTEGER NOT NULL, was TEXT, '
+             'PRIMARY KEY(tab, row_id))')
+_BATCH_S, _PAUSE_S = 0.03, 0.01   # one batch holds the write lock this long, then others get a turn
+
+
+def _batches(c, steps, apply):
+    """Run the generator ``steps``, which writes as it goes, and commit between two of its steps when a batch is full.
+    Every step must be safe to find done by the next run. A preview has no other writers and takes one lock."""
+    from hermes_cli import kanban_db as kb
+
+    more = True
+    while more:
+        with kb.write_txn(c):
+            until = time.monotonic() + _BATCH_S
+            while more := next(steps, False) is not False:   # at least one step, however slow the host is
+                if apply and time.monotonic() >= until:
+                    break
+        if apply and more:
+            time.sleep(_PAUSE_S)
+
+
+def _note(c, tab, row_id, was=None):
+    c.execute('INSERT OR IGNORE INTO records_rebuilt VALUES(?,?,?)', (tab, row_id, was and json.dumps(dict(was))))
+
+
+def _delete(c, table, where):
+    """Steps of 500 rows."""
+    while c.execute(f'DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {where} LIMIT 500)').rowcount:
+        yield
+
+
+def _undo(c):
+    """Steps, for :func:`_batches`. The list of what to undo goes last, so an interrupted undo can run again."""
+    for row_id, was in c.execute("SELECT row_id,was FROM records_rebuilt WHERE tab='card_prs'").fetchall():
+        old, now = json.loads(was), c.execute('SELECT * FROM card_prs WHERE id=?', (row_id,)).fetchone()
+        if now is None or old['ended_at'] is None and now['ended_at'] is not None and c.execute(
+                "SELECT 1 FROM card_prs WHERE ended_at IS NULL AND repo=? AND number=? AND source!='rebuilt' "
+                "AND (task_id=? OR (role='implements' AND ?='implements'))",
+                (old['repo'], old['number'], old['task_id'], old['role'])).fetchone():
+            continue   # live work has given the PR to a row since
+        c.execute("DELETE FROM card_prs WHERE id!=? AND ended_at IS NULL AND source='rebuilt' AND repo=? AND number=?",
+                  (row_id, old['repo'], old['number']))
+        c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
+                  (*(old[k] for k in ('role', 'source', 'run_id', 'created_at', 'ended_at', 'end_reason')), row_id))
+        yield
+    yield from _delete(c, 'card_prs', "source='rebuilt'")
+    yield from _delete(c, 'pr_holds', "set_proof='rebuilt'")
+    for table in ('decisions', 'pr_verdicts', 'close_conditions', 'pr_links'):
+        yield from _delete(c, table, "proof='rebuilt'")
+    # A cycle that live work ended, or posted a verdict in, is live history by now.
+    c.execute("DELETE FROM review_cycles WHERE id IN (SELECT row_id FROM records_rebuilt WHERE tab='review_cycles') "
+              'AND closed_at IS NULL AND NOT EXISTS (SELECT 1 FROM pr_verdicts v WHERE v.cycle_id=review_cycles.id) '
+              'AND NOT EXISTS (SELECT 1 FROM review_assignments a WHERE a.cycle_id=review_cycles.id)')
+    kept = c.execute("SELECT count(*) FROM review_cycles WHERE id IN "
+                     "(SELECT row_id FROM records_rebuilt WHERE tab='review_cycles')").fetchone()[0]
+    if kept:
+        print(f'{kept} review cycles stay: live work has used them since')
+    c.execute('DELETE FROM records_rebuilt')
+
+
 def _cycle(c, tid, assignee, created):
     from hermes_cli import kanban_db as kb
 
@@ -106,8 +172,26 @@ def _cycle(c, tid, assignee, created):
             first = (eid, kb._json_dict(payload).get('implementer'), at)
     event, implementer, at = first or (None, None, created)
     reviewer = kb._latest_review_provenance(c, tid) or assignee
-    c.execute('INSERT INTO review_cycles(task_id,implementer,reviewer,opened_at,open_event) VALUES(?,?,?,?,?)',
-              (tid, implementer, reviewer, at, event))
+    _note(c, 'review_cycles', c.execute(
+        'INSERT INTO review_cycles(task_id,implementer,reviewer,opened_at,open_event) VALUES(?,?,?,?,?)',
+        (tid, implementer, reviewer, at, event)).lastrowid)
+
+
+def _cycle_at(c, tid, cid, at):
+    """The cycle that was open when comment ``cid`` was posted, or None when neither events nor times show one."""
+    cycles = c.execute('SELECT id,open_event,opened_at,close_event,closed_at FROM review_cycles WHERE task_id=? '
+                       'ORDER BY id DESC', (tid,)).fetchall()
+    # ``+kind``: by the index on kind SQLite reads every comment event of the board.
+    row = cycles and c.execute("SELECT id FROM task_events WHERE task_id=? AND +kind='commented' AND json_valid(payload) "
+                               "AND json_extract(payload,'$.comment_id')=?", (tid, cid)).fetchone()
+    for cycle, opened, opened_at, closed, closed_at in cycles:
+        if row and opened is not None and (closed_at is None or closed is not None):
+            inside = opened < row[0] and (closed_at is None or row[0] < closed)
+        else:   # an equal second does not say which came first
+            inside = opened_at < at and (closed_at is None or at < closed_at)
+        if inside:
+            return cycle
+    return None
 
 
 def _scope(args):
@@ -123,10 +207,15 @@ def _own(c, scope):
     for run, tid, at, data in c.execute(
             'SELECT r.id,r.task_id,r.started_at,r.metadata FROM task_runs r JOIN tasks t ON t.id=r.task_id '
             f'WHERE r.metadata IS NOT NULL AND {scope} ORDER BY r.id'):
-        own = kb._json_dict(data).get('own_prs')
-        if own:
-            for ref in op.split_fleet(op.extract_pr_refs(metadata={'own_prs': own}))[0]:
-                yield tid, run, at, prs._key(ref.repo, ref.number)
+        said = kb._json_dict(data)
+        # As the live writer reads a hand-back: a run older than ``own_prs`` names its PR in pr_url, pr_urls or pr, and
+        # ``--survivor-pr`` names the PR that holds the card's work. In a card closed as superseded it is another's.
+        kept = said.get('survivor') if not said.get('superseded_by') else None
+        kept = [ref.get('pr') for group in ('refs', 'claims') for ref in kept.get(group) or ()
+                if isinstance(ref, dict) and not ref.get('supersedes')] if isinstance(kept, dict) else []
+        for ref in op.extract_pr_refs(*op.own_pr_slugs(
+                {'own_prs': said['own_prs']} if 'own_prs' in said else said, survivor_pr=kept)):
+            yield tid, run, at, prs._key(ref.repo, ref.number)
 
 
 def _known(c, tid, key):
@@ -251,10 +340,21 @@ def _states(c, scope, path, rate):
     return states
 
 
-def _owners(c, scope, states, copy):
-    for tid, run, at, key in _own(c, scope):
-        if _known(c, tid, key):
-            continue
+def _supersede(c, tid):
+    """End the rows of PRs a park of the card replaced. A link set by hand after the park stands."""
+    parked = c.execute("SELECT max(created_at) FROM task_events WHERE task_id=? AND kind='routed_pr_superseded'",
+                       (tid,)).fetchone()[0]
+    closed = kanban_superseded_open.superseded_prs(c, tid)
+    for row in c.execute('SELECT * FROM card_prs WHERE task_id=? AND ended_at IS NULL', (tid,)).fetchall():
+        if f"{row['repo']}#{row['number']}" in closed and not (row['source'] == 'verb' and row['created_at'] > parked):
+            if row['source'] != 'rebuilt':
+                _note(c, 'card_prs', row['id'], row)
+            c.execute("UPDATE card_prs SET ended_at=?,end_reason='superseded' WHERE id=?", (parked, row['id']))
+
+
+def _owner(c, states, copy, item):
+    tid, run, at, key = item
+    if not _known(c, tid, key):
         if not states.get(key):
             raise ValueError(f'cannot verify merge state of {key[0]}#{key[1]}; retry')
         reason = None
@@ -264,8 +364,14 @@ def _owners(c, scope, states, copy):
             reason = 'superseded'
         role = prs.WORKS_ON if not reason and prs._implementer(c, *key) else prs.IMPLEMENTS
         values = (role, 'handback' if copy else 'rebuilt', run, at, int(time.time()) if reason else None, reason)
-        if not c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? '
-                         'WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL', (*values, tid, *key)).rowcount:
+        have = c.execute('SELECT * FROM card_prs WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL',
+                         (tid, *key)).fetchone()
+        if have:
+            if have['source'] != 'rebuilt':
+                _note(c, 'card_prs', have['id'], have)
+            c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
+                      (*values, have['id']))
+        else:
             c.execute('INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) '
                       'VALUES(?,?,?,?,?,?,?,?,?)', (tid, *key, *values))
 
@@ -295,7 +401,8 @@ def _verdicts(c, row, said, copy, opened):
         return
     last = _last(c, 'pr_verdicts')
     reviews.record_comment(c, tid, said, cid)
-    c.execute('UPDATE pr_verdicts SET created_at=? WHERE id>?', (row['created_at'], last))
+    c.execute('UPDATE pr_verdicts SET created_at=?,cycle_id=? WHERE id>?',
+              (row['created_at'], _cycle_at(c, tid, cid, row['created_at']), last))
     if not copy:
         c.execute("UPDATE pr_verdicts SET proof='rebuilt',head_sha=CASE WHEN verdict!='approve' THEN head_sha END "
                   'WHERE id>?', (last,))
@@ -369,10 +476,14 @@ def _project_holds(c, tid, comments, copy):
                                tuple(row)[1:]).lastrowid)
 
 
-def restored(c, cid, *, actor_proof=None):
+def restored(c, cid, *, actor_proof=None, links=True):
+    """The records of a comment a journal restore put back. ``links=False``: the board is not the default one, whose
+    file holds every link; the restore lists the comment for the operator instead."""
     tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     if tables.isdisjoint(_TABLES):
         return  # pre-D1 snapshot
+    if not links:
+        tables.discard('pr_links')
     row = dict(c.execute('SELECT * FROM task_comments WHERE id=?', (cid,)).fetchone())
     if actor_proof in ('token', 'gateway'):
         row['actor_proof'] = actor_proof
@@ -380,22 +491,42 @@ def restored(c, cid, *, actor_proof=None):
     _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True, tables=tables)
 
 
-def _fill(c, scope, states, copy, local):
+def _fill(c, scope, states, copy, local, apply):
+    """Owners first, in the order of the hand-backs over all cards: the first one implements an open PR."""
     from hermes_cli import kanban_db as kb
 
-    _owners(c, scope, states, copy)
-    for tid, status, assignee, created in c.execute(
-            f'SELECT t.id,t.status,t.assignee,t.created_at FROM tasks t WHERE {scope}'):
+    def card(tid):
+        # Read again: the board goes on between two batches.
+        row = c.execute('SELECT status,assignee,created_at FROM tasks WHERE id=?', (tid,)).fetchone()
+        if row is None:
+            return
+        status, assignee, created = row
         if status == 'review' or (status == 'running' and kb._retry_status_for_run(c, tid) == 'review'):
             _cycle(c, tid, assignee, created)
         holds = []
-        for comment in c.execute('SELECT * FROM task_comments WHERE task_id=? ORDER BY id', (tid,)):
+        for comment in c.execute('SELECT * FROM task_comments WHERE task_id=? ORDER BY id', (tid,)).fetchall():
+            yield
             row = dict(comment)
             _comment(c, row, copy=copy, opened=status not in ('done','archived'), local=local)
             if 'review_coverage:' in row['body'] or 'merge-hold:' in row['body'].lower():
                 holds.append(row)
         if holds:
             _project_holds(c, tid, holds, copy)
+
+    parked = [r[0] for r in c.execute("SELECT DISTINCT e.task_id FROM task_events e JOIN tasks t ON t.id=e.task_id "
+                                      f"WHERE e.kind='routed_pr_superseded' AND {scope}")]
+    own = list(_own(c, scope))   # read before the lock: every run's metadata
+    cards = [r[0] for r in c.execute(f'SELECT t.id FROM tasks t WHERE {scope}')]
+
+    def steps():
+        for tid in parked:
+            yield _supersede(c, tid)
+        for item in own:
+            yield _owner(c, states, copy, item)
+        for tid in cards:
+            yield from card(tid)
+            yield
+    _batches(c, steps(), apply)
 
 
 def _counts(c, default=None):
@@ -440,6 +571,7 @@ def _command(args):
     from hermes_cli import kanban_board_select, kanban_db as kb
     from hermes_cli.kanban_db_board_registry import board_db_layout
 
+    writing = False
     try:
         copy = args.into is not None
         if copy:
@@ -465,12 +597,24 @@ def _command(args):
                     c.executemany('INSERT INTO pr_links VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                                   source.execute('SELECT * FROM pr_links'))
                 default = None
+            if args.undo:
+                with kb.write_txn(c):
+                    c.execute(_UNDO_SQL)
+                before = _counts(c, default)
+                _batches(c, _undo(c), args.apply)
+                after = _counts(c, default)
+                print(f"{board}: rebuild undone{'' if args.apply else ' (dry run)'}")
+                for table in _TABLES:
+                    print(f'{table}: {before[table]} -> {after[table]}')
+                return 0
             scope = _scope(args)
             states = _states(c, scope, path.with_name(path.name + '.pr-lookups.jsonl'), args.rate)  # no network inside a write transaction
             with kb.write_txn(c):
-                before = _counts(c, default)
-                _fill(c, scope, states, copy, copy or not args.apply)
-                after = _counts(c, default)
+                c.execute(_UNDO_SQL)
+            before = _counts(c, default)
+            writing = args.apply
+            _fill(c, scope, states, copy, copy or not args.apply, args.apply)
+            after = _counts(c, default)
         print(f"{board}: {'applied' if args.apply else 'dry run'}")
         if not copy:
             print('Skipping approvals for open cards; rebuilt approvals never permit landing.')
@@ -478,7 +622,8 @@ def _command(args):
             print(f'{table}: {before[table]} -> {after[table]} (+{after[table] - before[table]})')
         return 0
     except KeyboardInterrupt:
-        print('records rebuild: interrupted, no records written; run the same command again to resume', file=sys.stderr)
+        print(f"records rebuild: interrupted, {'part of the' if writing else 'no'} records written; "
+              'run the same command again to resume', file=sys.stderr)
         return 130
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f'records rebuild: {exc}', file=sys.stderr)

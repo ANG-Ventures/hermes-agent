@@ -276,6 +276,7 @@ def test_claimed_review(board):
     tid = _in_review(c)
     assert kb.claim_review_task(c, tid)
     post(c, tid, stamp(hold=True).replace('approve', 'reject'))
+    c.execute('UPDATE task_comments SET created_at=? WHERE task_id=?', (int(time.time()) + 1, tid))
     assert rebuild('--open-cards', '--apply') == 0
     assert c.execute('SELECT 1 FROM pr_verdicts v JOIN review_cycles r ON r.id=v.cycle_id '
                      'WHERE r.closed_at IS NULL AND r.task_id=?', (tid,)).fetchone()
@@ -520,3 +521,158 @@ def test_since_takes_open_cards_and_cards_closed_from_that_date(board, monkeypat
 def test_since_refuses(board, args):
     with pytest.raises(SystemExit):
         rebuild(*args)
+
+
+# --- before records.prs leaves off ---------------------------------------------------------------------
+
+OLD = PR[:-2] + '12'
+
+
+def ran(c, tid, at=1, **metadata):
+    c.execute("INSERT INTO task_runs(task_id,profile,status,started_at,ended_at,metadata) VALUES(?,'builder','done',?,?,?)",
+              (tid, at, at + 1, json.dumps(metadata)))
+
+
+def event(c, tid, kind, at, **payload):
+    return c.execute('INSERT INTO task_events(task_id,kind,payload,created_at) VALUES(?,?,?,?)',
+                     (tid, kind, json.dumps(payload), at)).lastrowid
+
+
+def links(c):
+    return [tuple(r) for r in c.execute('SELECT number,role,source,end_reason FROM card_prs ORDER BY id')]
+
+
+def linked(c, tid, number, *, role='implements', source='handback', at=1):
+    c.execute('INSERT INTO card_prs(task_id,repo,number,role,source,created_at) '
+              "VALUES(?,'ang-ventures/hermes-agent',?,?,?,?)", (tid, number, role, source, at))
+
+
+def test_a_parked_pr_is_ended_although_the_card_has_a_row_for_it(board, monkeypatch):
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 12)
+    event(c, tid, 'routed_pr_superseded', 5, targets=[dict(closed=OLD, successor=PR)])
+    ran(c, tid, own_prs=[PR])
+    for _ in range(2):
+        assert rebuild('--open-cards', '--apply') == 0
+        assert links(c) == [(12, 'implements', 'handback', 'superseded'), (11, 'implements', 'rebuilt', None)]
+    assert rebuild('--undo', '--apply') == 0
+    assert links(c) == [(12, 'implements', 'handback', None)]
+
+
+def test_a_link_set_by_hand_after_the_park_stands(board):
+    c, tid = board
+    event(c, tid, 'routed_pr_superseded', 5, targets=[dict(closed=OLD, successor=PR)])
+    linked(c, tid, 12, source='verb', at=6)
+    assert rebuild('--apply') == 0
+    assert links(c) == [(12, 'implements', 'verb', None)]
+
+
+@pytest.mark.parametrize('told', ['events', 'times', 'same second'])
+def test_a_verdict_is_bound_to_the_review_it_was_posted_in(board, told):
+    c, tid = board
+    c.execute("UPDATE tasks SET status='review' WHERE id=?", (tid,))
+    c.execute('UPDATE task_status_audit SET changed_at=20')
+    c.execute('DELETE FROM task_events')
+    said, at = 'review_coverage: ' + json.dumps(dict(pr=PR, verdict='reject')), {'same second': 20}.get(told, 11)
+
+    def comment(when):
+        cid = c.execute("INSERT INTO task_comments(task_id,author,body,created_at) VALUES(?,'argus',?,?)",
+                        (tid, said, when)).lastrowid
+        if told == 'events':
+            event(c, tid, 'commented', when, comment_id=cid)
+    event(c, tid, 'review_requested', 10)
+    comment(at)
+    event(c, tid, 'changes_requested', 12)
+    event(c, tid, 'review_requested', 20)
+    comment(21)
+    assert rebuild('--open-cards', '--apply') == 0
+    cycle, opened = c.execute('SELECT id,opened_at FROM review_cycles').fetchone()
+    assert opened == 20
+    assert [r[0] for r in c.execute('SELECT cycle_id FROM pr_verdicts ORDER BY id')] == [None, cycle]
+
+
+def test_other_writers_get_the_lock_between_batches_and_a_cut_run_goes_on(board, monkeypatch, capsys):
+    from hermes_cli import kanban_records_rebuild as records
+    c, _ = board
+    ids = owned(c, range(20, 30))
+    for tid in ids[:3]:
+        post(c, tid, 'CHANGES REQUESTED')
+    monkeypatch.setattr(records, '_BATCH_S', 0)
+    monkeypatch.setattr(records, '_PAUSE_S', 0)
+    got = []
+    with closing(sqlite3.connect(kb.kanban_db_path(), timeout=0)) as other:
+        def sleep(_):
+            with other:
+                other.execute("UPDATE tasks SET title='written meanwhile' WHERE id=?", (ids[len(got) % 10],))
+            got.append(1)
+            if len(got) == 5:
+                raise KeyboardInterrupt
+        monkeypatch.setattr(records.time, 'sleep', sleep)
+        assert rebuild('--apply', '--rate', '1e9') == 130
+        assert 'part of the records written' in capsys.readouterr().err
+        assert 0 < len(recorded(c)) < 10
+        assert rebuild('--apply', '--rate', '1e9') == 0
+    assert recorded(c) == list(range(20, 30)) and len(got) > 20
+    assert c.execute('SELECT count(*) FROM pr_verdicts').fetchone()[0] == 3
+    capsys.readouterr()
+    assert rebuild('--apply') == 0
+    assert capsys.readouterr().out.count('(+0)') == 7
+
+
+def test_undo_takes_back_the_rebuild_and_nothing_else(board):
+    c, tid = board
+    kept = kb.create_task(c, title='in review by now')
+    linked(c, kept, 30)
+    linked(c, tid, 11, role='works_on', source='stamp', at=3)
+    ran(c, tid, own_prs=[PR])
+    post(c, tid, 'CHANGES REQUESTED\nmerge-hold: wait\nOPERATOR OVERRIDE: round cap\nclose-on: merged')
+    c.execute("UPDATE tasks SET status='review'")
+    c.execute('DELETE FROM review_cycles')   # as on a board whose switch was off
+    tables = ('card_prs', 'review_cycles', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
+
+    def rows():
+        return {t: [tuple(r) for r in c.execute(f'SELECT * FROM {t} ORDER BY 1')] for t in tables}
+    before = rows()
+    assert rebuild('--apply') == 0
+    assert all(len(rows()[t]) > len(before[t]) for t in ('review_cycles', 'pr_verdicts', 'pr_holds'))
+    after = rows()
+    assert rebuild('--undo') == 0 and rows() == after   # a preview
+    assert rebuild('--undo', '--apply') == 0
+    assert rows() == before
+    assert rebuild('--apply') == 0
+    cycle = c.execute('SELECT id FROM review_cycles WHERE task_id=?', (kept,)).fetchone()[0]
+    c.execute("UPDATE review_cycles SET closed_at=9,outcome='approved' WHERE id=?", (cycle,))
+    assert rebuild('--undo', '--apply') == 0
+    assert [r[0] for r in c.execute('SELECT id FROM review_cycles')] == [cycle]   # live work ended it
+
+
+@pytest.mark.parametrize('metadata,numbers', [
+    ({'pr_url': PR}, [11]), ({'pr': PR, 'own_prs': []}, []), ({'pr_url': 'nousresearch/hermes-agent#11'}, []),
+    ({'own_prs': [PR], 'survivor': {'refs': [{'pr': OLD}]}}, [11, 12]),
+    ({'superseded_by': OLD, 'survivor': {'refs': [{'pr': OLD}]}}, []),
+    ({'auto_routed_open_prs': [PR]}, [])])
+def test_a_closed_card_gets_the_prs_its_hand_back_named(board, metadata, numbers):
+    c, tid = board
+    ran(c, tid, **metadata)
+    c.execute("UPDATE tasks SET status='done' WHERE id=?", (tid,))
+    assert rebuild('--apply') == 0
+    assert recorded(c) == numbers
+
+
+@pytest.mark.parametrize('name', [None, 'other'])
+def test_a_restored_named_board_lists_its_links(board, tmp_path, monkeypatch, name):
+    c, tid = board
+    snapshot, target = tmp_path / 'snapshot', tmp_path / 'target'
+    with closing(sqlite3.connect(snapshot)) as dest:
+        c.backup(dest)
+    line = f'lands-after: {PR} {OLD}'
+    entry = dict(ts=42, task_id=tid, kind='comment_body', payload=dict(author='apollo', actor_proof='gateway',
+                                                                       body=line + '\nclose-on: merged'))
+    monkeypatch.setattr(kanban_journal, 'read_entries', lambda board: [entry])
+    result = kanban_journal_replay.replay_into(name, snapshot, target, since=0)
+    with closing(sqlite3.connect(target)) as db:
+        assert len(db.execute('SELECT * FROM pr_links').fetchall()) == (0 if name else 1)
+        assert db.execute('SELECT kind FROM close_conditions').fetchall() == [('merge',)]
+    assert result.as_dict()['links_not_restored'] == ([(tid, line)] if name else [])
+    assert (line in str(result)) == bool(name)
