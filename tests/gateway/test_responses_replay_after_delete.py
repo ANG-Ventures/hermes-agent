@@ -1,6 +1,7 @@
 """A session delete also takes what the API server's own stores hold of that session: the stored responses and
 replay records of ``response_store.db``, and the runs of ``runs_idempotency.db``. An exact retry and a chain from it
 are refused with ``session_deleted``, and nothing is served while ``state.db`` cannot say what was deleted."""
+import asyncio
 import json
 import logging
 import sqlite3
@@ -13,14 +14,18 @@ from aiohttp.test_utils import TestClient, TestServer
 
 import session_retention
 from hermes_cli import sessions_cmd
+from gateway.config import PlatformConfig
+from gateway.platforms import api_server_response_store, api_server_run_idempotency, api_server_runs
+from gateway.platforms.api_server import APIServerAdapter
+from gateway.platforms.api_server_deleted_sessions import mark_scrub_due
 from gateway.platforms.api_server_response_store import ResponseStore
 from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore, forget_deleted_runs
 from gateway.platforms.api_server_runs import _scrub_stores
 from gateway.run_housekeeping_disk import housekeeping_settled_results
-from persistence import StoreContention
+from persistence import AuthorityRefusal, StoreContention
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite.authority.runtime import SQLiteSessionRuntimeRepository
-from persistence_assembly import open_persistence, profile_scope
+from persistence_assembly import close_stores_under, open_persistence, profile_scope
 from tests.waiting import async_wait_until
 
 _API_KEY = 'replay-after-delete-key'
@@ -39,15 +44,20 @@ def served(api, owner):
         return 'answer ' + event.text
 
     owner.runner._handle_message = handle
+    return _routes(api), calls
+
+
+def _routes(api):
     api._api_key = _API_KEY
     app = web.Application()
     app.router.add_post('/v1/responses', api._handle_responses)
     app.router.add_get('/v1/responses/{response_id}', api._handle_get_response)
+    app.router.add_delete('/v1/responses/{response_id}', api._handle_delete_response)
     app.router.add_post('/v1/runs', api._handle_runs)
     app.router.add_get('/v1/runs/{run_id}', api._handle_get_run)
     app.router.add_get('/v1/runs/{run_id}/events', api._handle_run_events)
     app.router.add_delete('/api/sessions/{session_id}', api._handle_delete_session)
-    return app, calls
+    return app
 
 
 def _answer_on_a_continuation(owner, calls):
@@ -374,6 +384,34 @@ async def test_nothing_is_served_while_the_deletions_cannot_be_read(served, owne
 
 
 @pytest.mark.asyncio
+async def test_a_restarted_gateway_serves_no_run_while_the_deletions_cannot_be_read(api, served, owner, tmp_path, monkeypatch):
+    """The new process has only the stored row to say which session the run came from."""
+    app, _calls = served
+    async with TestClient(TestServer(app)) as client:
+        run_id = await _run(client, tmp_path, 'wren')
+    _cleanup_never_ran(monkeypatch)
+    assert sessions_cmd._delete(owner.persistence, run_id)
+    restarted = APIServerAdapter(PlatformConfig(enabled=True))
+    restarted.gateway_runner, restarted._session_db = owner.runner, owner.persistence
+    # Opening the store has dropped the text: put it back, as when state.db could not be read then either.
+    restarted._run_idempotency_store._conn.execute(
+        'UPDATE run_idempotency SET status_json=?, sessions=?',
+        (json.dumps({'status': 'completed', 'session_id': run_id, 'output': 'answer wren'}), json.dumps([run_id])))
+    restarted._run_idempotency_store._conn.commit()
+
+    def locked(self, session_ids):
+        raise StoreContention('database is locked')
+    async with TestClient(TestServer(_routes(restarted))) as client:
+        with monkeypatch.context() as contended:
+            contended.setattr(SQLiteSessionRuntimeRepository, 'deleted_sessions', locked)
+            for response in (await client.get('/v1/runs/' + run_id, headers=_AUTH), await _post_run(client, 'wren')):
+                assert (response.status, (await response.json())['error']['code']) == (503, 'storage_unavailable')
+        assert (await client.get('/v1/runs/' + run_id, headers=_AUTH)).status == 404
+    restarted._response_store.close()
+    restarted._run_idempotency_store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('stream', [False, True])
 async def test_a_request_asks_state_db_once_for_its_answer(served, monkeypatch, stream):
     app, _calls = served
@@ -428,6 +466,102 @@ async def test_a_reader_delays_the_scrub_until_it_is_gone(api, served, owner, tm
         assert not _held(tmp_path, 'answer wren', 'runs_idempotency.db')
         await _scrubbed(tmp_path, 'answer heron')
         await _scrubbed(tmp_path, 'answer wren')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('gone_first', ['deleted', 'evicted'])
+async def test_a_response_gone_before_its_chat_leaves_the_files_with_it(api, served, owner, tmp_path, gone_first):
+    app, _calls = served
+    async with TestClient(TestServer(app)) as client:
+        first, _ = await _ask(client, 'heron')
+        response_id, = _rows(tmp_path, 'resp_%')
+        if gone_first == 'deleted':
+            assert (await client.delete('/v1/responses/' + response_id, headers=_AUTH)).status == 200
+            assert not _held(tmp_path, 'answer heron')
+        else:
+            api._response_store._max_size = 1
+            await _ask(client, 'bittern')
+            assert _held(tmp_path, 'answer heron')
+        assert _rows(tmp_path, response_id) == {}
+        assert sessions_cmd._delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
+        assert not _held(tmp_path, 'answer heron')
+
+
+def test_a_run_that_aged_out_before_its_chat_leaves_the_files_with_it(tmp_path):
+    runs = RunIdempotencyStore(str(tmp_path / 'runs_idempotency.db'))
+    runs.reserve('scope', 'key', 'print', 'run_old', {'status': 'completed', 'output': 'said heron'})
+    runs.forget('scope', 'key')
+    assert _held(tmp_path, 'said heron', 'runs_idempotency.db')
+    forget_deleted_runs(tmp_path)
+    assert not _held(tmp_path, 'said heron', 'runs_idempotency.db')
+    runs.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('died', ['after the chat', 'after the rows'])
+async def test_a_delete_whose_process_died_is_finished_by_a_timer(api, served, owner, tmp_path, monkeypatch, died):
+    """Nobody asks for the answer again; the text goes all the same."""
+    app, _calls = served
+    async with TestClient(TestServer(app)) as client:
+        first, _ = await _ask(client, 'heron')
+        run_id = await _run(client, tmp_path, 'wren')
+        with monkeypatch.context() as killed:
+            killed.setattr(session_retention, '_scrub_wal', lambda store: None)
+            if died == 'after the chat':
+                _cleanup_never_ran(killed)
+            else:
+                for module in (api_server_response_store, api_server_run_idempotency):
+                    killed.setattr(module, 'scrub', lambda *args, **kwargs: None)
+            for session_id in (first.headers['X-Hermes-Session-Id'], run_id):
+                assert sessions_cmd._delete(owner.persistence, session_id)
+        assert _held(tmp_path, 'answer heron') and _held(tmp_path, 'answer wren', 'runs_idempotency.db')
+        if died == 'after the chat':
+            housekeeping_settled_results()
+        else:
+            await _scrub_stores(api)
+        assert not _held(tmp_path, 'answer heron') and not _held(tmp_path, 'answer wren', 'runs_idempotency.db')
+        await _scrubbed(tmp_path, 'answer heron')
+        await _scrubbed(tmp_path, 'answer wren')
+
+
+@pytest.mark.asyncio
+async def test_the_adapters_minute_timer_runs_the_scrub(api, tmp_path, monkeypatch):
+    path, ticks = tmp_path / 'response_store.db', []
+
+    async def tick(seconds):
+        ticks.append(seconds)
+        if len(ticks) > 1:
+            raise asyncio.CancelledError
+    api._response_store.put('resp_old', {'response': {'text': 'answer heron'}})
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute('PRAGMA secure_delete=ON')
+        conn.execute('DELETE FROM responses')
+        mark_scrub_due(conn)
+    assert _held(tmp_path, 'answer heron')
+    monkeypatch.setattr(api_server_runs.asyncio, 'sleep', tick)
+    with pytest.raises(asyncio.CancelledError):
+        await api._sweep_orphaned_runs()
+    assert ticks == [60, 60] and not _held(tmp_path, 'answer heron')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held_open', [True, False])
+async def test_nothing_is_served_without_a_state_db(api, served, owner, tmp_path, monkeypatch, held_open):
+    """The gateway's open store still knows; without one a missing ``state.db`` is no permission."""
+    app, _calls = served
+    async with TestClient(TestServer(app)) as client:
+        first, _ = await _ask(client, 'heron')
+        response_id, = _rows(tmp_path, 'resp_%')
+        _cleanup_never_ran(monkeypatch)
+        assert sessions_cmd._delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
+        if not held_open:
+            close_stores_under(tmp_path)
+        (tmp_path / 'state.db').rename(tmp_path / 'moved.db')
+        if held_open:
+            assert api._response_store.get(response_id) is None
+        else:
+            with pytest.raises(AuthorityRefusal, match='storage_unavailable'):
+                api._response_store.get(response_id)
 
 
 def test_an_evicted_response_is_zeroed_in_the_file(tmp_path):

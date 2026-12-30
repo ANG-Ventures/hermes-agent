@@ -478,7 +478,11 @@ class InMemoryMaintenance:
         """Reference limit: tombstones never age out here, and its deletes leave no chat text to drop."""
         return 0
 
-    def scrub_wal(self, *, due_only: bool = False) -> bool:
+    def scrub_due(self) -> bool:
+        """It keeps no write-ahead log."""
+        return False
+
+    def scrub_wal(self) -> bool:
         """It keeps no write-ahead log."""
         return True
 

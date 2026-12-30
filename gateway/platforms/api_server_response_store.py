@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from gateway.platforms.api_server_deleted_sessions import (
-    deleted_sessions, prepare_scrub, scrub, scrub_if_due, session_store)
+    deleted_sessions, mark_scrub_due, prepare_scrub, scrub, scrub_if_due, session_store)
 from persistence import STORE_FAILURES, AuthorityRefusal
 from sqlite_support import add_column_if_missing, apply_wal_with_fallback, secure_db_files
 
@@ -47,7 +47,8 @@ def _without_live_turn_keys(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def forget_deleted_sessions(home: Path) -> None:
-    """Drop what *home*'s response store holds of the chats the user deleted: opening the store does it.
+    """Drop what *home*'s response store holds of the chats the user deleted: opening the store does it. Then empty its
+    ``-wal``, also when nothing was dropped: a response evicted or deleted before its chat left its text there.
 
     A connection of its own: the delete may run in another process than the gateway's. It waits a second at most
     for a lock, and what it misses is refused and dropped by the store's next read or write."""
@@ -55,6 +56,7 @@ def forget_deleted_sessions(home: Path) -> None:
     if not path.exists():
         return
     store = ResponseStore(db_path=str(path), busy_s=1.0)
+    store.scrub()
     store.close()
     if store._db_path is None:
         raise OSError("the store could not be opened")
@@ -353,10 +355,18 @@ class ResponseStore:
             # A late observer of an already-retired key may have re-allocated derivative rows.
             for table in ('response_output_order', 'response_admissions'):
                 self._conn.execute(f'DELETE FROM {table} WHERE request_key NOT IN (SELECT request_key FROM response_keys)')
+        if dropped:
+            mark_scrub_due(self._conn)
         self._conn.commit()
-        if dropped and self._db_path is not None:
-            scrub(self._conn, "response_store.db")
+        if dropped:
+            self.scrub()
         return dropped
+
+    @_locked
+    def scrub(self) -> None:
+        """Take text a user's delete removed out of the ``-wal`` too."""
+        if self._db_path is not None:
+            scrub(self._conn, "response_store.db")
 
     @_locked
     def scrub_if_due(self) -> None:
@@ -441,12 +451,14 @@ class ResponseStore:
     @_locked
     def delete(self, response_id: str) -> bool:
         """Remove a response, conversation mappings to it and its settled Idempotency-Key
-        identity (replay record included). True if anything was found and deleted."""
+        identity (replay record included); their text leaves the ``-wal`` too. True if anything was found and deleted."""
         self._conn.execute("DELETE FROM conversations WHERE response_id = ?", (response_id,))
         cursor = self._conn.execute("DELETE FROM responses WHERE response_id = ?", (response_id,))
         self._settle_terminal_admissions(time.time())
         forgotten = self._forget_identities('response_id = ?', (response_id,))
+        mark_scrub_due(self._conn)
         self._conn.commit()
+        self.scrub()
         return cursor.rowcount > 0 or forgotten > 0
 
     @_locked

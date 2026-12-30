@@ -150,10 +150,11 @@ def zero_freed_pages(conn: sqlite3.Connection) -> None:
 
 def empty_wal(conn: sqlite3.Connection, *, wait_ms: int) -> bool:
     """Bring the whole ``-wal`` into the database and truncate it, for text a delete removed; *conn* has no
-    transaction open. False while another connection's read or write stops it, after waiting *wait_ms* for that, and
-    always on a SQLite with the WAL-reset bug, which such a checkpoint beside a live writer can trigger."""
+    transaction open. True for a database that keeps no ``-wal``. False while another connection's read or write stops
+    it, after waiting *wait_ms* for that, and always on a SQLite with the WAL-reset bug, which such a checkpoint beside
+    a live writer can trigger."""
     if is_sqlite_wal_reset_vulnerable():
-        return False
+        return conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal"
     waited = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     conn.execute(f"PRAGMA busy_timeout={min(waited, wait_ms)}")
     try:

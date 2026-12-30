@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any, Dict
 
 from gateway.hosted_room_peer import MAX_STATUS_GRANT_TTL_SECONDS
-from gateway.platforms.api_server_deleted_sessions import deleted_sessions, prepare_scrub, scrub, scrub_if_due
+from gateway.platforms.api_server_deleted_sessions import (
+    deleted_sessions, mark_scrub_due, prepare_scrub, scrub, scrub_if_due)
 from persistence import AuthorityRefusal
 from sqlite_support import add_column_if_missing, apply_wal_with_fallback, secure_db_files
 
@@ -55,12 +56,14 @@ _DELETED_STATUS = _encode_status({"status": "cancelled", "session_deleted": True
 
 def forget_deleted_runs(home: Path) -> None:
     """Take the text of the runs of *home*'s deleted sessions out of every run store of its install: a gateway keeps
-    the runs of all the profiles it serves in the store of its own home. Opening a store does it."""
+    the runs of all the profiles it serves in the store of its own home. Opening a store does it; its ``-wal`` is then
+    emptied, also when nothing was dropped: a run that aged out before its chat was deleted left its text there."""
     from hermes_constants import fleet_home_for
     root = fleet_home_for(home)
     for path in (root / _DB_NAME, *sorted(root.glob(f"profiles/*/{_DB_NAME}"))):
         if path.exists():
             store = RunIdempotencyStore(str(path), busy_s=1.0)
+            store.scrub()
             store.close()
             if not store.durable:
                 raise OSError("a run store could not be opened")
@@ -320,11 +323,16 @@ class RunIdempotencyStore:
                 self._conn.executemany(
                     "UPDATE run_idempotency SET status_json=?, sessions='[]', updated_at=? WHERE run_id=?",
                     [(_DELETED_STATUS, time.time(), found) for found in dropped])
+                mark_scrub_due(self._conn)
                 self._conn.commit()
-            with self._lock:
-                if self._db_path is not None:
-                    scrub(self._conn, _DB_NAME)
+            self.scrub()
         return bool(dropped)
+
+    def scrub(self) -> None:
+        """Take text a user's delete removed out of the ``-wal`` too."""
+        with self._lock:
+            if self._db_path is not None:
+                scrub(self._conn, _DB_NAME)
 
     def scrub_if_due(self) -> None:
         """The minute timer's turn at the ``-wal`` a delete could not empty."""

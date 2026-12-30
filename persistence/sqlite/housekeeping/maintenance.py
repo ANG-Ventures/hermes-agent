@@ -15,7 +15,6 @@ import sqlite3
 from storage_errors import is_sqlite_lock_error
 import os
 import time
-import uuid
 from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
@@ -37,7 +36,7 @@ from .._last_active import _collect_orphan_effective_last_active_targets, _recom
 from .._schema_ddl import SESSIONS_LIST_REVISION_KEY, SESSIONS_LIST_REVISION_TRIGGERS
 from .._side_checkpoint import truncating_checkpoint
 from ..conversation._store.core import _delete_unreferenced_system_prompts
-from ..conversation._store.retirement import FILE_STORES, _local_conversations, retire_prunable
+from ..conversation._store.retirement import FILE_STORES, WAL_SCRUB_DUE, _local_conversations, retire_prunable
 from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _set_lineage_column_in_transaction
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
@@ -47,9 +46,6 @@ from ._retirement import prune_retired_tombstones
 from ._settled_results import compact_settled_results, settled_results_due
 
 __all__ = ["SQLiteSessionMaintenance"]
-
-#: Set in ``state_meta`` while text a delete removed may still be in the ``-wal`` (``scrub_wal``).
-WAL_SCRUB_DUE_KEY = "wal.scrub.due.v1"
 
 # The prune and archive selection SQL.
 _LAST_ACTIVE_SQL = _sql_session_last_active("s")
@@ -615,22 +611,20 @@ class SQLiteSessionMaintenance(SessionPortability):
         with translated():
             return self._store.holder()._execute_write(prune_retired_tombstones)
 
-    def scrub_wal(self, *, due_only: bool = False) -> bool:
+    def scrub_due(self) -> bool:
+        with translated():
+            return self._store.holder().get_meta_committed(WAL_SCRUB_DUE) is not None
+
+    def scrub_wal(self) -> bool:
         with translated():
             holder = self._store.holder()
-            due = holder.get_meta_committed(WAL_SCRUB_DUE_KEY)
-            if due_only and due is None:
-                return True
-            if holder._try_wal_checkpoint(truncating_checkpoint):
-                if due is not None:  # only the mark read before the checkpoint: a later delete's stays
-                    holder._execute_write(lambda conn: conn.execute(
-                        "DELETE FROM state_meta WHERE key=? AND value=?", (WAL_SCRUB_DUE_KEY, due)))
-                return True
-            if not due_only:
-                holder.set_meta(WAL_SCRUB_DUE_KEY, uuid.uuid4().hex)
-                logger.warning("state.db-wal still holds the text of deleted sessions: another connection is using the "
-                               "store. The gateway tries again every minute")
-            return False
+            due = holder.get_meta_committed(WAL_SCRUB_DUE)
+            if not holder._try_wal_checkpoint(truncating_checkpoint):
+                return False
+            if due is not None:  # only the mark read before the checkpoint: a later delete's stays
+                holder._execute_write(lambda conn: conn.execute(
+                    "DELETE FROM state_meta WHERE key=? AND value=?", (WAL_SCRUB_DUE, due)))
+            return True
 
     def compact_settled_results(self) -> int:
         with translated():

@@ -52,14 +52,15 @@ def housekeeping_paste_sweep() -> None:
 
 
 def housekeeping_settled_results() -> None:
-    """Per store this process holds open: compact one bounded batch of aged settled results, and empty the ``-wal`` a
-    session delete, here or in a CLI, could not. A read each and no write when nothing is due."""
+    """Per store this process holds open: compact one bounded batch of aged settled results, and finish what a
+    session delete, here or in a CLI, could not do or died before. A read each and no write when nothing is due."""
     from gateway.run import _housekeeping_chore
     from persistence_assembly import live_stores
+    from session_retention import finish_deletes
     with live_stores() as stores:
         for store in stores:
             _housekeeping_chore("Settled result compaction", store.maintenance.compact_settled_results)
-            _housekeeping_chore("state.db WAL scrub", lambda store=store: store.maintenance.scrub_wal(due_only=True))
+            _housekeeping_chore("state.db WAL scrub", lambda store=store: finish_deletes(store))
 
 
 def housekeeping_scratch_prune(runner) -> None:

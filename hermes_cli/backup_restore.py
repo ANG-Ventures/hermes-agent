@@ -303,7 +303,8 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
         dst_conn = connect_tracked(str(dst), tracking_path=dst, timeout=_RESTORE_BUSY_SECONDS)
         # This connection checkpoints (TRUNCATE, then again at close) and rewrites every page of a possibly
         # live state.db: it needs the same macOS F_FULLFSYNC barrier as the owner's writer (t_e8c62e86).
-        from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full
+        from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full, zero_freed_pages
+        zero_freed_pages(dst_conn)  # as the stores' own connections: the pages it frees may hold a deleted chat's text
         _apply_macos_checkpoint_barrier(dst_conn)
         _enforce_macos_synchronous_full(dst_conn)
         try:

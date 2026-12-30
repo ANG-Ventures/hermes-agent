@@ -4,6 +4,7 @@
 import json
 import logging
 import time
+import uuid
 import weakref
 from persistence.core.errors import AuthorityRefusal
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TEXT_PREFIXES
@@ -13,6 +14,9 @@ from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
 
 
 RETIRED_PREFIX = 'gateway.retired_session.v1.'
+#: The ``state_meta`` row a user's delete writes in its own transaction: the text it removed is still in the ``-wal``.
+#: ``SQLiteSessionMaintenance.scrub_wal`` takes it back.
+WAL_SCRUB_DUE = 'wal.scrub.due.v1'
 logger = logging.getLogger("hermes_state")
 #: The holders of the stores opened under ``sqlite-sessions``, which have the home-file pieces: a delete on one gives
 #: up a session's own file first (``files=holder in FILE_STORES``). On any other store no statement is run for them.
@@ -143,8 +147,9 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
     admitted a second time against it. Every delete path (canonical mutate, legacy
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
     The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon. Without *swept* the
-    marker of every other id says ``deleted``: the user's own delete (``deleted_sessions``). *files*: the store
-    has session files (``FILE_STORES``), so each id gives up its own first."""
+    marker of every other id says ``deleted``: the user's own delete (``deleted_sessions``), and the text it removes
+    is marked as still being in the ``-wal`` (``WAL_SCRUB_DUE``). *files*: the store has session files
+    (``FILE_STORES``), so each id gives up its own first."""
     from persistence.sqlite.conversation._store.media import retire_spillover
     if files:
         _give_up_files(conn, session_ids)
@@ -155,6 +160,13 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
     retire_routes(conn, session_ids, expiring=expiring, swept=swept)
     from persistence.sqlite.conversation._store.local import retire_local_receipts
     retire_local_receipts(conn, session_ids)
+    if not swept and set(session_ids).difference(expiring):
+        _mark_scrub_due(conn)
+
+
+def _mark_scrub_due(conn):
+    conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                 (WAL_SCRUB_DUE, uuid.uuid4().hex))
 
 
 def _in_files(conn, session_ids):
