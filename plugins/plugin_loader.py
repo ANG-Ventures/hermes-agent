@@ -10,6 +10,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import logging
+import os
 import re
 import sys
 import threading
@@ -94,7 +95,8 @@ def user_namespace(namespace: str, plugin_dir: Path) -> str:
 
 def _same_file(mod: Any, init_file: Path) -> bool:
     try:
-        return Path(mod.__file__).resolve() == init_file.resolve()
+        loaded = Path(mod.__file__)
+        return loaded == init_file or loaded.resolve() == init_file.resolve()
     except (OSError, TypeError, ValueError):
         return False
 
@@ -124,7 +126,11 @@ def is_direct_child(path: Path, root: Path) -> bool:
     because ``Path.parents`` is lexical (``root / "../../x"`` lists *root* among its parents); as
     written, because a user-dir symlink into *root* must not count as bundled (it would load
     in-process past ``plugins.isolation: host``, and can be swapped between check and import)."""
-    return path.parent == root and path.resolve().parent == root.resolve()
+    if path.parent != root:
+        return False
+    if os.name != "nt" and path.name != ".." and not path.is_symlink():  # Windows: a junction is no symlink
+        return True  # resolving can only move what is a link itself: *root*'s own links move both sides alike
+    return path.resolve().parent == root.resolve()
 
 
 def iter_plugin_dirs(root: Path) -> list[Path]:

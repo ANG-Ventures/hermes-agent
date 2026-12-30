@@ -223,24 +223,24 @@ def _config_cache_key(config_path: Path) -> Optional[tuple[Any, ...]]:
     return None if version is None else (str(config_path), *version)
 
 
-def _load_skill_config() -> dict[str, Any]:
-    """The active profile's config.yaml as written, from the shared raw-read cache. While the file
-    is unparsable it is the last good parse, so ``skills.disabled`` and the trust lists stay in
-    force (#148812). Raw on purpose: skill paths expand ``~``/``${HOME}`` against the tool HOME
+def _load_skill_config(config_path: Optional[Path] = None) -> dict[str, Any]:
+    """*config_path* (default: the active profile's config.yaml) as written, from the shared
+    raw-read cache. While the file is unparsable it is the last good parse, so ``skills.disabled``
+    and the trust lists stay in force (#148812). Raw on purpose: skill paths expand ``~``/``${HOME}`` against the tool HOME
     (#12260), which the expanding loaders would already have resolved. Never mutate the result."""
     from hermes_cli.config_effective import load_user_config_raw_last_good
-    return load_user_config_raw_last_good()
+    return load_user_config_raw_last_good(config_path)
 
 
-def _skills_cfg() -> Optional[dict[str, Any]]:
+def _skills_cfg(config_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
     """The ``skills:`` mapping from config.yaml, or None when absent/malformed."""
-    skills_cfg = _load_skill_config().get("skills")
+    skills_cfg = _load_skill_config(config_path).get("skills")
     return skills_cfg if isinstance(skills_cfg, dict) else None
 
 
-def _skills_cfg_get(key: str) -> Any:
+def _skills_cfg_get(key: str, config_path: Optional[Path] = None) -> Any:
     """``skills.<key>`` from config.yaml, or None when the section is absent/malformed."""
-    skills_cfg = _skills_cfg()
+    skills_cfg = _skills_cfg(config_path)
     return skills_cfg.get(key) if skills_cfg is not None else None
 
 

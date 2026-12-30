@@ -28,6 +28,7 @@ from agent.prompt_builder import (
     TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, drain_truncation_warnings,
 )
 from agent import prompt_builder as _pb, skills_refresh
+from agent.skills_prompt_wording import skills_prompt_wording
 from agent.prompt_trim import SKILLS_POINTER, agent_prompt_trim
 from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
 from agent.skills_index_delta import index_entries
@@ -372,9 +373,11 @@ def _skills_prompt(agent: Any, *, kept: bool = False) -> Optional[str]:
     build = partial(_pb.build_skills_system_prompt, available_tools=tools, available_toolsets=avail_toolsets,
                     compact_categories=_compact_cats or None, promoted_skills=_promoted or None,
                     skills_dir_override=skills_dir, include_gateway_guides=guides)
-    # config.yaml is not in the key: a change there arrives with the next background pass.
+    # Of config.yaml only the wording is in the key: a session keeps the paragraph it starts with, so one started
+    # right after a switch must not take the old one. Any other change arrives with the next background pass.
     key = ("index", skill_roots_identity(skills_dir), can_read_skills(), _pb._current_session_platform_hint(),
-           _pb._oneshot_prompt_variant(), frozenset(tools), frozenset(avail_toolsets), _compact_cats, _promoted, guides)
+           _pb._oneshot_prompt_variant(), frozenset(tools), frozenset(avail_toolsets), _compact_cats, _promoted, guides,
+           skills_prompt_wording(skills_dir))
     return skills_refresh.read(key, build) if kept else skills_refresh.settled(key, build)
 
 
