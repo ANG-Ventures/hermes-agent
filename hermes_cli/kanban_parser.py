@@ -200,7 +200,10 @@ def _obligation_setup(p: argparse.ArgumentParser) -> None:
 _TASK_ID = _arg("task_id")
 _ATTR_FLAGS = [_arg("--host"), *(_arg("--" + name, action="append")
                                for name in ("requires", "reach", "repo", "kind", "scope"))]
-_WAIT = _arg("--wait", action="append", metavar="KIND:TARGET", help="Additional park condition (repeatable)")
+_WAIT = _arg("--wait", action="append", metavar="KIND:TARGET",
+             help="Additional park condition (repeatable). An ADDED gate: a timed card (--at, --until) wakes only when "
+                  "its time has passed AND every --wait is closed. An 'unblock_when:' line in the text is an early "
+                  "exit instead: the time OR the predicate, whichever comes first.")
 # Operator-Surface S2 (t_cd1bcea4): ONE convention on every lifecycle verb that takes prose /
 # structured input / can refuse. Mapping to each verb's historic field is in the handler.
 _BODY = _arg("--body", metavar="TEXT", help="The verb's text (comment / summary / reason).")

@@ -245,12 +245,24 @@ def creation_hold(data):
     )
 
 
+def _given(data, name='waits'):
+    return [(kind, _target(kind, target), None) for kind, target in data.get(name) or ()]
+
+
+def _source(spec, data, projected):
+    """A caller's wait gates the card's timer. A predicate read from its text (`text_waits`) is an early exit."""
+    return 'declared' if spec in _given(data) and spec not in _given(data, 'text_waits') else projected
+
+
 def _specs(kind, data, body, at):
-    if data.get('waits'):
-        return [(name, _target(name, target), None) for name, target in data['waits']]
     if kind == 'block_loop_detected':
         questions = [spec for spec in _text_specs(at, data.get('reason')) if spec[0] in ('ruling', 'person_step')]
-        return questions or ([('person_step', 'triage', None)] if data.get('kind') == 'needs_input' else [])
+        specs = list(dict.fromkeys(questions + _given(data)))
+        if data.get('kind') == 'needs_input' and not any(spec[0] in ('ruling', 'person_step') for spec in specs):
+            specs.append(('person_step', 'triage', None))
+        return specs
+    if data.get('waits'):
+        return _given(data)
     if kind == 'blocked' and creation_hold(data):
         return [('start_hold', None, None)]
     if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
@@ -331,7 +343,7 @@ def _open(conn, task_id, specs, data, event_id, run_id, source):
         wid = open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
                   reason=data.get('reason', data.get('error')), resume_status=data.get('source_status'),
                   release_by='operator' if _operator_hold(name, data) else 'auto',
-                  source=source, event_id=event_id, run_id=run_id,
+                  source=_source((name, target, due), data, source), event_id=event_id, run_id=run_id,
                   opened_by=_PR_WRITER if name in ('pr_merged', 'pr_deployed') else None)
         # Keep provenance across pruning without imposing a second, sticky limit.
         if name == 'breaker' and _counter_only(data):
@@ -614,8 +626,9 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if kind == 'scheduled' and data.get('waits') and len(specs) == 1 and specs[0][0] == 'event':
             wid = open_wait(conn, task_id, scope='park', kind='event', target=specs[0][1])
             conn.execute("UPDATE task_waits SET opened_event_id=?, opened_run_id=?, opened_at=?, "
-                         "resume_status=?, reason=?, source='declared' WHERE id=?",
-                         (event_id, run_id, at, data.get('source_status'), data.get('reason'), wid))
+                         "resume_status=?, reason=?, source=? WHERE id=?",
+                         (event_id, run_id, at, data.get('source_status'), data.get('reason'),
+                          _source(specs[0], data, 'event'), wid))
             close_waits(conn, task_id, scope='park', state='withdrawn',
                         ids=[wait.id for wait in park(conn, task_id) if wait.id != wid])
             return
@@ -627,7 +640,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             close_waits(conn, task_id, state='withdrawn', ids=[w.id for w in parked if w.id not in carried])
         else:
             close_waits(conn, task_id, scope='park', state='withdrawn')
-        _open(conn, task_id, specs, data, event_id, run_id, 'declared' if data.get('waits') else 'event')
+        _open(conn, task_id, specs, data, event_id, run_id, 'event')
 
 
 def _current(conn, task_id, audit):
