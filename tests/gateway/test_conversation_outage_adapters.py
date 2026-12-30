@@ -1,8 +1,12 @@
 """The adapters that ask for a key before ``handle_message`` does, while no chat can be looked up (t_0458b8aa)."""
+import hashlib
+import hmac
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.parked_route_refusal import PARKED_ROUTE_NOTICE
@@ -17,15 +21,15 @@ from tests.waiting import async_wait_until
 from hermes_cli import conversations
 
 
+def _raise(*args, **kwargs):
+    raise conversations.ConversationStoreUnavailable("gone")
+
+
 @pytest.fixture
 def outage(monkeypatch, tmp_path):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
-    def start():
-        def fail(*args, **kwargs):
-            raise conversations.ConversationStoreUnavailable("gone")
-        monkeypatch.setattr(conversations, "conversation_key", fail)
-    return start
+    return lambda: monkeypatch.setattr(conversations, "conversation_key", _raise)
 
 
 def ready(adapter):
@@ -111,3 +115,38 @@ def test_the_discord_sweep_does_not_read_an_outage_as_a_new_chat(outage, tmp_pat
     outage()
     with pytest.raises(conversations.ConversationStoreUnavailable):
         adapter._resolve_session_id_for_message(message)
+
+
+@pytest.mark.asyncio
+async def test_a_webhook_is_answered_with_an_error_and_its_retry_is_taken(outage, monkeypatch):
+    from gateway.platforms.webhook import WebhookAdapter
+    from tests.gateway.fixtures.webhook_route_authority import mount_authority
+
+    adapter = WebhookAdapter(PlatformConfig(enabled=True, extra={
+        "secret": "s", "routes": {"fixture": {"prompt": "{text}", "deliver": "log"}}}))
+    app = web.Application()
+    mount_authority(app, adapter)
+    app.router.add_post("/webhooks/{route_name}", adapter._handle_webhook)
+    body = b'{"text": "hi"}'
+    headers = {"X-GitHub-Delivery": "one",
+               "X-Hub-Signature-256": "sha256=" + hmac.new(b"s", body, hashlib.sha256).hexdigest()}
+    async with TestClient(TestServer(app)) as client:
+        with monkeypatch.context() as during:
+            during.setattr(conversations, "conversation_key", _raise)
+            assert (await client.post("/webhooks/fixture", data=body, headers=headers)).status >= 500
+        assert (await client.post("/webhooks/fixture", data=body, headers=headers)).status == 202
+
+
+@pytest.mark.asyncio
+async def test_a_relay_frame_is_not_acknowledged(monkeypatch):
+    """Raised, the transport withholds the ACK and the connector gives the frame again."""
+    from gateway.platforms import webhook_ingress
+    from gateway.relay import inbound_admission
+
+    async def admit(adapter, event):
+        _raise()
+
+    monkeypatch.setattr(webhook_ingress, "admit_producer", admit)
+    event = MessageEvent(text="hi", source=SessionSource(Platform.TELEGRAM, "7", user_id="7"))
+    with pytest.raises(conversations.ConversationStoreUnavailable):
+        await inbound_admission._admit(SimpleNamespace(), SimpleNamespace(), event)
