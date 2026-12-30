@@ -24,7 +24,9 @@ jobs:
     name: router-core-lints
     # The mirror is private: hosted ubuntu-latest never starts there (billing), so run where ci.yaml's plumbing runs.
     runs-on: ${{ vars.CI_PLUMBING_RUNNER && fromJSON(vars.CI_PLUMBING_RUNNER) || 'ubuntu-latest' }}
-    timeout-minutes: 10
+    # 5 to 9.3 min on six hosted main runs of 2026-12-30. At 10 it was cut off twice that day,
+    # and one timed-out job makes the whole finished main run end `cancelled` (t_3d6730bd).
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

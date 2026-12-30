@@ -132,7 +132,8 @@ permissions:
 # Release (workflow_call with inputs.release) never cancels and never gets
 # cancelled: its group is github.run_id. PRs collapse per-PR; pushes use the
 # ref as before: push:main is ONE group, so 1 run plus 1 pending, and a newer push
-# replaces the pending one (cancelled with 0 jobs; nothing cancels a started run).
+# replaces the pending one (cancelled with 0 jobs). A push never cancels a started
+# run; one that ends `cancelled` with jobs had a job hit its timeout.
 # The next run tests a tree holding every replaced commit, and all-checks-pass
 # lists them ("Name the main commits this run grades"). Measured 2026-12-30
 # (t_3d6730bd): a main run is ~1,000 runner-minutes (~70 on macOS) and main takes
