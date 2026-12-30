@@ -57,6 +57,7 @@ from hermes_cli.config import (
     load_config, load_config_readonly)
 from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.fallback_config import get_fallback_chain, scoped_fallback_chain
+from hermes_cli.own_python import own_python
 from hermes_time import now as _hermes_now, safe_strftime
 from cron.fork_ext import scheduler_ext
 from cron.fork_ext import logs_digest_gate
@@ -5120,7 +5121,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
     # Captured so a worker that dies before its acknowledgement can name the cause (#112729).
     stderr_path = handoff_dir / f"{execution_id}.stderr"
     command = [
-        sys.executable,
+        own_python(),
         "-m",
         "cron.scheduler",
         "--external-worker-file",

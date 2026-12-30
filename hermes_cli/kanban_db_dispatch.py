@@ -30,6 +30,7 @@ from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl,
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
+from hermes_cli.own_python import own_python
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -9593,8 +9594,9 @@ def _module_hermes_argv() -> list[str]:
 
     ``-P`` keeps the worker's cwd (its task workspace) off its own sys.path, so
     a helper there named like a package (``attr.py``) cannot shadow an import.
-    Not PYTHONSAFEPATH: tool subprocesses inherit env and need script-dir imports."""
-    return [sys.executable, "-P", "-m", "hermes_cli.main"]
+    Not PYTHONSAFEPATH: tool subprocesses inherit env and need script-dir imports.
+    The interpreter is :func:`hermes_cli.own_python.own_python`: this release's, whatever a deploy does meanwhile."""
+    return [own_python(), "-P", "-m", "hermes_cli.main"]
 
 
 def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:

@@ -22,6 +22,7 @@ from terminal_backends.local_env_policy import (
 from terminal_backends.workspace_paths import _TERMINAL_CWD_SENTINELS, _registered_task_cwd_override
 from tools.terminal_tool import tool_session_cwd
 from utils.env import is_truthy_value
+from hermes_cli.own_python import own_python
 
 # Logger name kept as the origin module's so existing log expectations hold.
 logger = logging.getLogger("tools.code_execution_tool")
@@ -318,7 +319,7 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
         _strip_hermes_owned_pythonpath, _validated_runtime_venv, _same_path,
     )
     _runtime_path = None
-    if child_python == sys.executable:
+    if child_python in (sys.executable, own_python()):
         runtime_venv = _validated_runtime_venv(child_env)
         if runtime_venv is not None:
             from pathlib import Path
@@ -419,10 +420,11 @@ def _uses_hermes_python_environment(python_path: str) -> bool:
 
 
 def _resolve_child_python(mode: str, child_cwd: str = "") -> str:
-    """Child interpreter: ``sys.executable`` in strict mode; in project mode the active
-    VIRTUAL_ENV/CONDA_PREFIX python if it exists and passes the 3.8+ probe, else ``sys.executable``."""
+    """Child interpreter: this process's own (``own_python``: ``sys.executable``, named so that a deploy cannot move
+    it to another release) in strict mode; in project mode the active VIRTUAL_ENV/CONDA_PREFIX python if it exists
+    and passes the 3.8+ probe, else this process's own."""
     if mode != "project":
-        return sys.executable
+        return own_python()
     from agent.session_client_env import toolchain_environ
     environ = toolchain_environ()  # a local session's: its client's venv/conda, not the daemon's
     subdir, exe_names = ("Scripts", ("python.exe", "python3.exe")) if _IS_WINDOWS else ("bin", ("python", "python3"))
@@ -439,8 +441,8 @@ def _resolve_child_python(mode: str, child_cwd: str = "") -> str:
                 return candidate
             logger.info("execute_code: skipping %s=%s (Python version < 3.8 or broken). "
                         "Using sys.executable instead.", var, candidate)
-            return sys.executable
-    return sys.executable
+            return own_python()
+    return own_python()
 
 
 # What the fallback notice calls the launch directory when nothing names it (getcwd() cannot).
