@@ -33,7 +33,7 @@ from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
-from hermes_cli.backup_snapshot_prune import contained, prune_automatic_snapshots
+from hermes_cli.backup_snapshot_prune import beyond_slots, contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
@@ -56,7 +56,7 @@ from hermes_cli.backup_restore import (
     _get_config_path_value,
     _import_db_member,
     _is_store_file, copy_out_run, folded_into_copy, is_session_file, linked_store_errors, quick_snapshot_entries, restorable_store_copy,
-    snapshot_restorable, unrestorable_copies, whole_store_copy,
+    named_snapshot_faults, snapshot_restorable, unrestorable_copies, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
@@ -2178,7 +2178,7 @@ def _create_quick_snapshot_locked(
         "file_count": len(manifest),
         "total_size": sum(manifest.values()),
         "files": manifest, "session_files": [],  # state.db names none: what it named was folded into its copy
-        "failed_dbs": failed_dbs,
+        "failed_dbs": failed_dbs, "unrestorable": named_snapshot_faults(staging_dir, manifest),
         "oversized_skipped": oversized_skipped,
     }
     with open(staging_dir / "manifest.json", "w", encoding="utf-8") as f:
@@ -2763,11 +2763,11 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
 
 
 def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> list[str]:
-    """Remove the oldest quick snapshots beyond ``keep``, whoever took them; return their ids."""
+    """Remove the oldest quick snapshots beyond ``keep`` sound ones (``beyond_slots``), whoever took them; return their ids."""
     _sweep_stale_partials(root)  # staging dirs from killed runs, not in the returned ids
     dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial"))
     deleted = []
-    for d in dirs[keep:]:
+    for d in beyond_slots(dirs, keep):
         try:
             shutil.rmtree(d)
             deleted.append(d.name)
@@ -2778,14 +2778,14 @@ def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> list[
 
 def _rotate_quick_snapshots(root: Path, new_id: str, label: Optional[str], keep: Optional[int],
                             failed_dbs: list[str], oversized: list[str]) -> None:
-    """Prune after ``new_id`` was saved, unless it is incomplete: an older snapshot may then hold the only
-    recoverable database (#68805). An explicit ``keep`` is an automatic rotation, which spares a person's snapshots."""
+    """Prune after ``new_id`` was saved. An incomplete or unrestorable one takes no sound snapshot's place: an older
+    one may hold the only recoverable database (#68805). An explicit ``keep`` is an automatic rotation, which spares a person's snapshots."""
     if failed_dbs or oversized:
         if oversized:
-            print("  ⚠ Skipping snapshot prune: DB file(s) skipped for size: " + ", ".join(oversized))
-        logger.warning("Skipping snapshot prune: DB(s) failed to capture: %s; oversized: %s — preserving older "
-                       "snapshots as recovery source", failed_dbs, oversized)
-    elif keep is None:
+            print("  ⚠ Snapshot is incomplete, older complete ones are kept: DB file(s) skipped for size: " + ", ".join(oversized))
+        logger.warning("Snapshot is incomplete: DB(s) failed to capture: %s; oversized: %s — preserving older "
+                       "complete snapshots as recovery source", failed_dbs, oversized)
+    if keep is None:
         _prune_quick_snapshots(root)
     else:
         prune_automatic_snapshots(root, new_id, label, keep)

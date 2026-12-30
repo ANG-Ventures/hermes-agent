@@ -638,26 +638,60 @@ def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True) -
         fault = f"{rel} is listed in the snapshot's manifest and is not in the snapshot"
     elif not os.access(src, os.R_OK):
         fault = f"the snapshot's {rel} cannot be read"
+    elif rel == "auth.json":  # by its place, before any look at its bytes: a database there is no auth store
+        kind = "auth"
+        try:
+            _snapshot_auth_store(src)
+        except ValueError as exc:
+            fault = f"the snapshot's {rel} cannot be restored ({exc})"
     elif is_database_file(src):
         from hermes_cli.backup import verify_sqlite_integrity
 
         kind = "database"
         if pages and not (check := verify_sqlite_integrity(src))["valid"]:
             fault = f"the snapshot's {rel} cannot be restored ({check['message']})"
-    elif rel == "auth.json":
-        kind = "auth"
-        try:
-            _snapshot_auth_store(src)
-        except ValueError as exc:
-            fault = f"the snapshot's {rel} cannot be restored ({exc})"
     return SnapshotEntry(kind, fault)
+
+
+def destination_fault(rel: str, dst: Path) -> Optional[str]:
+    """What stands in the home where a restore writes ``rel`` and keeps the file from being written there: a
+    folder or anything else that is no regular file (a copy "onto" a folder lands inside it, under another name),
+    or a parent that is no folder. None when the place holds a regular file or nothing."""
+    if dst.exists() and not dst.is_file():
+        return f"{rel} in the home is not a regular file, and a restore does not write it (move it away first)"
+    parent = next((p for p in dst.parents if p.exists()), None)
+    if parent is not None and not parent.is_dir():
+        return f"{rel} cannot be written: {parent.name} in the home is not a folder (move it away first)"
+    return None
+
+
+def snapshot_faults(snap_dir: Path, files: Iterable[str], *, pages: bool = True) -> list[str]:
+    """Why a restore would refuse the snapshot in ``snap_dir`` for what the snapshot itself holds: the fault
+    :func:`snapshot_entry` finds in each file its manifest lists (a session's own file is folded, not judged).
+    Empty for a snapshot that is a recovery point. Rotation counts by this (``backup_snapshot_prune``): asked only
+    at restore, a snapshot no restore takes would still take the place of one it does."""
+    return [fault for rel in files if not is_session_file(rel)
+            and (fault := snapshot_entry(rel, snap_dir / rel, snap_dir, pages=pages).fault)]
+
+
+def named_snapshot_faults(staging: Path, files: Iterable[str]) -> list[str]:
+    """:func:`snapshot_faults` of the snapshot being made, each printed: what its manifest records as
+    ``unrestorable``. With any, the snapshot is kept for salvage and takes no restorable one's place. No database
+    is read a second time (``pages=False``): each copy went through :func:`restorable_store_copy` on its way
+    in, and one that failed is in the manifest's ``failed_dbs``, which rotation counts the same way."""
+    faults = snapshot_faults(staging, files, pages=False)
+    for fault in faults:
+        print(f"  ⚠ Snapshot: {fault}; a restore would refuse this snapshot, so older ones are kept")
+        logger.error("Quick snapshot is not restorable: %s", fault)
+    return faults
 
 
 def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path) -> bool:
     """The preflight of a snapshot restore, before it writes anything: False, each reason printed, when a listed
     file cannot be restored (:func:`snapshot_entry`; ``source(rel, src)`` is the file that restore reads), when
-    the place it goes to lies behind a link out of ``home`` (a restore does not write through one), or when a
-    ``state.db`` destination cannot prove its runtime epoch. Found only while writing, any of them leaves a home
+    the place it goes to lies behind a link out of ``home`` (a restore does not write through one) or holds what
+    is no regular file (:func:`destination_fault`), or when a ``state.db`` destination cannot prove its runtime
+    epoch. Found only while writing, any of them leaves a home
     with some files rolled back and others not. A session's own file is not judged here:
     ``restored_snapshot_state`` folds those."""
     refused = []
@@ -670,6 +704,7 @@ def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path) 
             dst = home / rel
             link = f"is a symbolic link to {os.readlink(dst)}" if dst.is_symlink() else "is reached through a link"
             why = f"{rel} {link}, out of the home, and a restore does not write through it (put the file itself there)"
+        why = why or (entry and destination_fault(rel, entry[1]))
         if why:
             refused.append(why)
     for why in refused:
@@ -1043,8 +1078,8 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path, snap_dir: Path) -> b
     """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed, whatever its kind."""
     try:
         entry = snapshot_entry(rel, src, snap_dir, pages=False)
-        if entry.fault:
-            logger.error("Failed to restore %s: %s", rel, entry.fault)
+        if fault := entry.fault or destination_fault(rel, dst):
+            logger.error("Failed to restore %s: %s", rel, fault)
             return False
         dst.parent.mkdir(parents=True, exist_ok=True)
         if entry.kind == "database":

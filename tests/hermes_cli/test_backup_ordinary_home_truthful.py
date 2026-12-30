@@ -11,10 +11,13 @@ the findings an independent reader reproduced on hermes-agent#2277 and at its me
 The same four by other doors (Prism on hermes-agent#2402): the cron store's database copy, a live ``state.db``
 behind a link at restore, a home that holds nothing but a linked store, the automatic backup's salvage archive.
 Second round: a listed file that is a link out of the snapshot or a folder, a damaged database not named ``*.db``.
+Third round: the judge of a restore also judges a snapshot when it is made, and rotation counts by its record; an
+``auth.json`` is judged by its place; a folder where a file is to be written.
 """
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import zipfile
@@ -344,3 +347,98 @@ def test_a_restore_onto_a_config_that_is_a_link_out_of_the_home_fails_and_change
     (full / "config.yaml").symlink_to(tmp_path / "dotfiles-config.yaml")
     said = _refused_whole(full, snapshot, capsys)
     assert "config.yaml is a symbolic link to" in said
+
+
+def _snapshots(home) -> set[str]:
+    return {snap.name for snap in (home / "state-snapshots").iterdir()}
+
+
+def test_a_snapshot_with_an_auth_store_a_restore_refuses_does_not_rotate_the_last_good_one_out(root, capsys):
+    (root / "auth.json").write_text('{"providers": {}}', encoding="utf-8")
+    good = create_quick_snapshot(label="pre-update", hermes_home=root, keep=1)
+    (root / "auth.json").write_text("{invalid-json", encoding="utf-8")
+    bad = create_quick_snapshot(label="pre-update", hermes_home=root, keep=1)
+    said = capsys.readouterr().out
+    assert _snapshots(root) == {good, bad}
+    assert "the snapshot's auth.json cannot be restored" in said and "older ones are kept" in said
+    assert restore_quick_snapshot(bad, hermes_home=root) is False
+    assert restore_quick_snapshot(good, hermes_home=root) is True
+
+
+def test_a_failed_snapshot_does_not_take_the_slot_of_a_usable_one_at_a_later_rotation(root):
+    healthy = create_quick_snapshot(label="pre-update", hermes_home=root, keep=2)
+    _zero_root_page(root / "state.db", "messages")
+    damaged = create_quick_snapshot(label="pre-update", hermes_home=root, keep=2)
+    (root / "state.db").rename(root / "state.db.aside")
+    config_only = create_quick_snapshot(label="pre-update", hermes_home=root, keep=2)
+    assert _snapshots(root) == {healthy, damaged, config_only}
+    assert _texts(root / "state-snapshots" / healthy / "state.db") == TURNS
+
+
+def test_snapshots_no_restore_takes_are_kept_two_deep_and_the_last_good_one_outlives_them(root):
+    (root / "auth.json").write_text('{"providers": {}}', encoding="utf-8")
+    good = create_quick_snapshot(label="pre-update", hermes_home=root, keep=1)
+    (root / "auth.json").write_text("{invalid-json", encoding="utf-8")
+    bad = [create_quick_snapshot(label="pre-update", hermes_home=root, keep=1) for _ in range(4)]
+    assert _snapshots(root) == {good, *bad[-2:]}
+    (root / "auth.json").write_text('{"providers": {}}', encoding="utf-8")
+    again = create_quick_snapshot(label="pre-update", hermes_home=root, keep=1)
+    assert _snapshots(root) == {again, *bad[-2:]}  # a good one took the good one's slot, and only that
+
+
+def test_a_snapshot_from_before_the_record_is_judged_when_an_update_rotates(root):
+    (root / "auth.json").write_text('{"providers": {}}', encoding="utf-8")
+    good = create_quick_snapshot(label="pre-update", hermes_home=root, keep=2)
+    old = create_quick_snapshot(label="pre-update", hermes_home=root, keep=2)
+    manifest = root / "state-snapshots" / old / "manifest.json"
+    meta = json.loads(manifest.read_text(encoding="utf-8"))
+    del meta["unrestorable"]  # as a version before the record wrote it, of a home whose auth.json no restore takes
+    manifest.write_text(json.dumps(meta), encoding="utf-8")
+    (root / "state-snapshots" / old / "auth.json").write_text("{invalid-json", encoding="utf-8")
+    new = create_quick_snapshot(label="pre-update", hermes_home=root, keep=2)
+    assert _snapshots(root) == {good, old, new}
+
+
+def test_a_database_where_the_snapshot_listed_auth_json_is_refused_whole(full, capsys):
+    snapshot = create_quick_snapshot(hermes_home=full)
+    copy = full / "state-snapshots" / snapshot / "auth.json"
+    copy.unlink()
+    shutil.copyfile(full / HISTORY, copy)
+    assert "the snapshot's auth.json cannot be restored" in _refused_whole(full, snapshot, capsys)
+
+
+def _folder(place):
+    place.unlink()
+    place.mkdir()
+    (place / place.name).write_text("inside", encoding="utf-8")  # where a copy "onto" the folder would land
+
+
+def _pipe(place):
+    place.unlink()
+    os.mkfifo(place)
+
+
+def _under_a_file(place):
+    shutil.rmtree(place.parent)
+    place.parent.write_text("not a folder", encoding="utf-8")
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("stands", [_folder, _pipe, _under_a_file], ids=lambda fn: fn.__name__.strip("_"))
+@pytest.mark.parametrize("rel", LISTED)
+def test_a_restore_onto_a_place_that_holds_no_regular_file_changes_no_file(full, capsys, rel, stands):
+    if stands is _under_a_file and rel != HISTORY:
+        pytest.skip("only a file in a folder of the home has a parent that can be a file")
+    if stands is _pipe and rel == "config.yaml":
+        pytest.skip("a pipe as config.yaml blocks every reader of the configuration, before any restore")
+    snapshot = create_quick_snapshot(hermes_home=full)
+    _move_on(full)
+    stands(full / rel)
+    others = [other for other in LISTED if other != rel]
+    before = {other: (full / other).read_bytes() for other in others}
+    assert restore_quick_snapshot(snapshot, hermes_home=full) is False
+    assert {other: (full / other).read_bytes() for other in others} == before
+    if stands is _folder:
+        assert (full / rel / (full / rel).name).read_text(encoding="utf-8") == "inside"
+    said = capsys.readouterr().out
+    assert rel in said and "nothing was restored" in said
