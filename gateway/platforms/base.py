@@ -836,6 +836,7 @@ if (_checkout_root := str(Path(__file__).resolve().parents[2])) not in sys.path:
     sys.path.append(_checkout_root)  # append, never prepend: never shadow same-named installed packages
 from gateway.config import Platform, PlatformConfig
 from gateway import ask_store, inbound_record, inbox_log
+from gateway.conversation_outage import ingress_key, tell_sender
 from gateway.inbound_reply_context import defuse_pasted_origin
 from gateway.obligation_resend import TEARDOWN
 from gateway.platform_registry import registered_trait as _registered_trait
@@ -859,6 +860,7 @@ from gateway.platforms.base_streaming_tts import (
 from agent.secret_scope import is_multiplex_active
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome, TextBatchKey, abandon_processing, closing_turn, shared_sender_suffix, text_batch_slot
 from gateway.warning_notifications import diagnostic_wake_muted
+from hermes_cli.conversations import ConversationStoreUnavailable
 from hermes_cli.observability.shared_metrics_gateway import records_delivery, stop_reply_clock
 from hermes_cli.home_data_layout import CREDENTIAL_STORE_DIRS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES
 from agent.file_safety import HOME_CREDENTIAL_FILES, deny_path_under
@@ -3149,6 +3151,10 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             dm_thread_key_source(source, extra, lambda: session_db_for_source(store, source)), group_sessions_per_user=extra.get("group_sessions_per_user", True),
             thread_sessions_per_user=extra.get("thread_sessions_per_user", False), profile=self._session_key_profile(source))
 
+    def _ingress_key(self, event: MessageEvent, derive: Callable[[MessageEvent], str]) -> Optional[str]:
+        """``derive(event)``; None when the chat cannot be looked up now and the sender was told to send again."""
+        return ingress_key(self, event, derive)
+
     def _text_batch_key(self, event: MessageEvent) -> str:
         """Session- and sender-scoped key for text batching (an override keeps the sender in it)."""
         return self._event_session_key(event) + dm_thread_batch_suffix(event.source, self.config.extra) + shared_sender_suffix(event)
@@ -3157,7 +3163,9 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         """Buffer a text event (merging into a pending one) and restart the flush timer."""
         if self._drop_unresolved(event):
             return
-        key = text_batch_slot(self._pending_text_batches, self._text_batch_key(event), event)
+        if (key := self._ingress_key(event, self._text_batch_key)) is None:
+            return
+        key = text_batch_slot(self._pending_text_batches, key, event)
         existing = self._pending_text_batches.get(key)
         if existing is None:
             existing = self._pending_text_batches[key] = event
@@ -4956,7 +4964,8 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         if (not expected_session_key and getattr(self, "_topic_recovery_fn", None) is not None
                 and event.source.platform == Platform.TELEGRAM and event.source.chat_type == "dm"):
             await asyncio.to_thread(self._apply_topic_recovery, event)
-        session_key = self._event_session_key(event)
+        if (session_key := self._ingress_key(event, self._event_session_key)) is None:
+            return
         if expected_session_key and session_key != expected_session_key:
             logger.warning("Dropping internally routed event: expected session=%s derived=%s",
                            expected_session_key, session_key)
@@ -5040,6 +5049,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                             self._start_session_processing(orphan, session_key)
             except Exception as e:
                 logger.error("[%s] Command '/%s' dispatch failed: %s", self.name, cmd, e, exc_info=True)
+                tell_sender(self, event, e)
             return
         # Clarify bypass: while blocked on clarify_tool the next message must reach the
         # text-intercept so numeric/exact/"Other" answers resolve it and unblock the agent.
@@ -5060,6 +5070,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
                     await self._dispatch_inline_reply(event)
                 except Exception as e:
                     logger.error("[%s] Clarify text-intercept dispatch failed: %s", self.name, e, exc_info=True)
+                    tell_sender(self, event, e)
                 return
         if self._busy_session_handler is not None:
             try:
@@ -5275,7 +5286,10 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
             with self._media_delivery_scope(event.source):
                 enabled = bool(_config_section("gateway").get("page_on_turn_error", True))
             if enabled and turn_error_pager.episode_key(event) is not None:
-                turn_error_pager.maybe_page(event, e, self._event_session_key(event))
+                key = None  # a page about another error goes out without it
+                with contextlib.suppress(ConversationStoreUnavailable):
+                    key = self._event_session_key(event)
+                turn_error_pager.maybe_page(event, e, key)
         except Exception:
             logger.error("[%s] turn-error page not dispatched", self.name, exc_info=True)
 

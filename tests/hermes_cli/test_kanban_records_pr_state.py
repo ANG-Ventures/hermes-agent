@@ -10,6 +10,7 @@ from tests.hermes_cli import kanban_records_board as boards, test_kanban_records
 
 REPO, PR = 'Ang-Ventures/hermes-agent', 'Ang-Ventures/hermes-agent#11'
 A, B = 'a' * 40, 'b' * 40
+CALLER_PROOF, LABEL_PROVEN = rec.caller_proof, ident.operator_label_proven   # before `home` stubs them
 
 
 @pytest.fixture
@@ -150,6 +151,62 @@ def test_first_change_wins(home):
     cli(*args, '--proof', 'generated', '--from-head', B)
     assert state.change_of(REPO, 11, A).proof == 'prose_split'
     assert state.change_of(REPO, 11, B) is None
+
+
+CHANGE = ('change-set', PR, '--head', A, '--merge-base', B, '--base-ref', 'main', '--change-id', PR + ':' + B,
+          '--proof', 'merge_only', '--from-head', B)
+
+
+def _changes():
+    with kb.connect_closing() as c:
+        return [tuple(r) for r in c.execute('SELECT repo,number,head_sha,base_ref,merge_base,change_id,patch_id,proof,'
+                                            'from_head FROM pr_changes')]
+
+
+@pytest.fixture
+def caller(home, monkeypatch):
+    """The real caller_proof, asked by the root profile outside any worker and any gateway."""
+    monkeypatch.setattr(rec, 'caller_proof', CALLER_PROOF)
+    monkeypatch.setattr(ident, 'operator_label_proven', LABEL_PROVEN)
+    monkeypatch.setattr(ident, 'worker_ancestor_profile', lambda: None)
+    monkeypatch.setattr(ident, '_runs_under_operator_gateway', lambda name: False)
+    monkeypatch.delenv(kb.OPERATOR_TOKEN_ENV, raising=False)
+    kb.operator_token_path().parent.mkdir(parents=True, exist_ok=True)
+    kb.operator_token_path().write_text('synthetic-token\n')
+    return monkeypatch
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'on'])
+@pytest.mark.parametrize('kind', ['worker_run', 'unverified', 'machine', 'wrong token'])
+def test_change_set_refuses_every_other_caller(home, caller, capsys, kind, mode):
+    boards.switch(home, changes=mode)
+    if kind == 'worker_run':   # a worker that presents the token is still a worker
+        caller.setattr(ident, 'worker_ancestor_profile', lambda: 'daedalus')
+        caller.setenv(kb.OPERATOR_TOKEN_ENV, 'synthetic-token')
+    elif kind == 'machine':
+        caller.setattr('hermes_cli.profiles.current_profile_name', lambda default=None: 'daedalus')
+    elif kind == 'wrong token':
+        caller.setenv(kb.OPERATOR_TOKEN_ENV, 'other')
+    assert cli(*CHANGE) != 0
+    assert (kind if kind != 'wrong token' else 'unverified') in capsys.readouterr().err
+    assert _changes() == []
+
+
+def test_change_set_refuses_a_subagent_that_has_the_token(home, caller, capsys):
+    from agent.delegation_context import delegated_child_context
+    caller.setenv(kb.OPERATOR_TOKEN_ENV, 'synthetic-token')
+    with delegated_child_context('child'):
+        assert cli(*CHANGE) != 0
+    assert 'delegate_task child' in capsys.readouterr().err
+    assert _changes() == []
+
+
+@pytest.mark.parametrize('mode, rows', [('off', 0), ('shadow', 1), ('on', 1)])
+def test_change_set_writes_for_the_token_holder(home, caller, mode, rows):
+    boards.switch(home, changes=mode)
+    caller.setenv(kb.OPERATOR_TOKEN_ENV, 'synthetic-token')
+    assert (cli(*CHANGE) == 0) == bool(rows)
+    assert _changes() == [(REPO.lower(), 11, A, 'main', B, PR + ':' + B, None, 'merge_only', B)] * rows
 
 
 @pytest.mark.parametrize('mode', ['off', 'shadow', 'on'])
