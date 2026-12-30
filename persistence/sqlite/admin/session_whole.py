@@ -57,9 +57,11 @@ def fetch_from(root: Path) -> SessionFileFetch:
     return fetch
 
 
-def named_in(db_path: Path) -> list[str]:
+def named_in(db_path: Path, *, live: bool = False) -> list[str]:
     """The sessions the copy at ``db_path`` says are in files of their own, in one statement on a read-only
-    connection; the ``-wal`` and ``-shm`` that connection made beside the copy are taken away again. None for a
+    connection; the ``-wal`` and ``-shm`` that connection made beside the copy are taken away again. With ``live``
+    the file is a home's own store, not a copy: another process may have opened it meanwhile, so what the read
+    left beside it stays, as any reader's does. None for a
     copy with no ``sessions.file_state`` column or no ``sessions`` table, and for a file SQLite reads no schema
     from (not a database, a damaged schema, a schema it cannot use): nothing can be folded into those, and the
     caller judges the file as it did before. Any other failure is ``CopyNotWhole``: a copy that cannot say which
@@ -67,7 +69,7 @@ def named_in(db_path: Path) -> list[str]:
     ``unread`` when the copy could not be read that far (locked, a rollback journal it would have to play back,
     a folder that takes no ``-shm``): the caller of a copy it took byte for byte may then keep it with every
     session file beside it, as it did before."""
-    made = [side for side in _SIDES if not os.path.lexists(f"{db_path}{side}")]
+    made = [] if live else [side for side in _SIDES if not os.path.lexists(f"{db_path}{side}")]
     seen = False
     try:
         with closing(connect_tracked(read_only_db_uri(db_path), uri=True, tracking_path=db_path,
