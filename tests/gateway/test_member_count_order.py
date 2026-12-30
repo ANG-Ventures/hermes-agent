@@ -102,6 +102,7 @@ def test_a_running_session_goes_by_the_newest_count(shared_at, unproven, count, 
     (3, 2, False, False), (2, 3, False, True),   # B's request is the newest
     (3, 2, True, True), (2, 3, True, True),      # nobody can tell: shared
     (None, 2, False, False), (None, 3, False, True),
+    (2, None, False, False), (3, None, False, True),   # the newest failed: C is not proven private
 ])
 @pytest.mark.parametrize("before", [2, 3])
 async def test_a_room_goes_by_the_newest_request_whichever_answers_last(
@@ -138,7 +139,8 @@ async def test_a_room_goes_by_the_newest_request_whichever_answers_last(
         stored += shared(sources[name])
     late = await source("C")
     assert len(asked) == 2
-    assert (stored[-1], late.shared_session, late.shared_unproven, *shared(late)) == (room, room, False, room)
+    assert (stored[-1], late.shared_session, late.shared_unproven, *shared(late)) == (
+        room, room or b is None, b is None and not room, room)
     assert sources["A"].shared_session or a == 2   # its own count, or none: this message was not proven private
 
 

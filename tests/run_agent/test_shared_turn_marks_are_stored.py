@@ -11,6 +11,7 @@ from agent.memory_manager import MemoryManager
 from gateway.run import _build_gateway_agent_history
 from gateway.run_turn import bound_model_input_without_hygiene
 from session_rules.shared_turns import mark_shared, shared_mark, without_shared_turns
+from session_rules.turns import _SUMMARY_END_MARKER
 from tests.agent.test_micro_compaction import _compressor
 from tests.agent.test_tool_call_incremental_persistence import (
     _attach_real_session_db, _make_agent, _mock_response, _mock_tool_call)
@@ -112,6 +113,38 @@ def test_a_correction_after_a_summary_took_the_opener_marks_the_stored_summary(c
         chat("DELTA")
         assert [word in chat.provider.transcripts[-1] for word in ("ALPHA", "found DELTA", "SUMMARY", "BRAVO")] == [
             True, True, False, False]
+
+
+@pytest.mark.parametrize("role", ["assistant", "user"])
+@pytest.mark.parametrize("restated", [True, False])
+def test_a_correction_after_a_restated_opener_marks_the_summary_before_it_too(chat, role, restated):
+    """The compressor restates the unfinished request behind its summary, under the request's own uid. An opener that was
+    not restated is in no summary: the one before it is about earlier turns."""
+    def compacted(agent):
+        messages = agent._session_messages
+        opener = next(row for row in messages if row["content"] == "BRAVO")
+        engine = agent.context_compressor = MagicMock(
+            compression_count=1, last_prompt_tokens=0, last_completion_tokens=0, _last_summary_error=None,
+            _last_compress_aborted=False, _last_aux_model_failure_model=None, _last_aux_model_failure_error=None)
+        summary = {"role": role, "content": f"SUMMARY of {'BRAVO' if restated else 'ALPHA'}\n\n{_SUMMARY_END_MARKER}",
+                   "_compressed_summary": True}
+        tail = [{"role": "assistant", "content": "kept"}] if role == "user" else []
+
+        def compress(rows, *_a, **_k):
+            if not restated:
+                return [summary, *tail, *rows[rows.index(opener):]]
+            head = [{"role": "user", "content": "ALPHA"}] if role == "assistant" else []
+            return _compressor("")._reappend_inflight_user_task([*head, summary, *tail], opener)
+        engine.compress.side_effect = compress
+        agent._compression_feasibility_checked, agent.compression_in_place = True, True
+        messages[:] = agent._compress_context(messages, "", approx_tokens=100, force=True)[0]
+        assert any("BRAVO" in str(row["content"]) and row["role"] == "user" and not row.get("_compressed_summary")
+                   for row in messages)
+    chat("ALPHA")
+    chat("BRAVO", correction="CHARLIE", before_correction=compacted)
+    chat("DELTA")
+    text = chat.provider.transcripts[-1]
+    assert [word in text for word in ("found DELTA", "SUMMARY", "BRAVO", "CHARLIE")] == [True, not restated, False, False]
 
 
 def test_a_turn_nobody_corrects_stores_no_mark(chat):

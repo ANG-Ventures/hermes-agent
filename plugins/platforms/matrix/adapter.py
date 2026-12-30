@@ -3084,14 +3084,15 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             has_explicit_name=has_explicit_name, chat_type="dm" if is_likely_dm else "room",
             conflict=bool(is_direct and has_explicit_name and (member_count is None or member_count > 2)), counted_at=counted_at)
         # A request that started later may have answered first: the room goes by its count, not by the last answer to
-        # arrive. Counted at the same moment, more members win. This message alone keeps its own answer when that says
-        # more people read along, or nothing.
+        # arrive, also when that newest count failed. Counted at the same moment, more members win. This message alone
+        # keeps its own answer when that says more people read along than the newest count does, or nothing.
         newest = self._room_identities.get(room_id)
-        if newest is not None and newest.joined_member_count is not None and (
-                newest.counted_at or 0.0, newest.joined_member_count) > (counted_at, member_count or 0):
-            return newest if member_count is not None and member_count <= newest.joined_member_count else identity
-        if is_likely_dm and member_count is not None:
+        newest_count = newest.joined_member_count if newest is not None else None
+        late = newest is not None and (newest.counted_at or 0.0, newest_count or 0) > (counted_at, member_count or 0)
+        if is_likely_dm and member_count is not None and not (late and newest_count is not None):   # the last known count
             (self._group_dm_rooms.add if member_count > 2 else self._group_dm_rooms.discard)(room_id)
+        if late:
+            return newest if member_count is not None and member_count <= (newest_count or 0) else identity
         if len(self._room_identities) >= self._room_identity_cache_max:
             oldest = min(self._room_identity_cached_at, key=self._room_identity_cached_at.get, default=None)
             if oldest:

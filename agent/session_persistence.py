@@ -31,7 +31,7 @@ from session_rules.shared_turns import SHARED_TURN, mark_shared, shared_mark
 from session_rules.tool_call_uids import tool_call_uid_map
 from session_rules.turn_spans import rewrite_user_content, splice_turn_constituent
 from session_rules.turns import (
-    MERGED_TURN_SPANS, message_uid_or_none, repair_message_sequence, turn_row_index, uid_list, _durable_content,
+    INFLIGHT_TASK_RESTATEMENT, MERGED_TURN_SPANS, message_uid_or_none, repair_message_sequence, turn_row_index, uid_list, _durable_content,
     _is_ephemeral_scaffolding,
 )
 from agent.transcript_repair import sync_flushed_message_markers
@@ -344,29 +344,38 @@ def _store_opener_mark(agent, messages: list[dict]) -> None:
     mark = vars(agent).get("_opener_mark")
     if mark is None:
         return
-    index = turn_row_index(messages, vars(agent).get("_current_turn_message_uid"))
-    row = messages[index] if index >= 0 else next(   # a summary took the opener's words
-        (m for m in reversed(messages) if isinstance(m, dict) and m.get(COMPRESSED_SUMMARY_METADATA_KEY)), None)
-    if row is None or (index < 0 and not mark):
-        return
-    if mark or shared_mark(row) is None:   # a merge may have made a private opener shared
-        mark_shared(row, mark)
-    try:
-        stored = _stored_row_id(agent, row)
-    except Exception:
-        logger.warning("the row that opened the turn was not looked up", exc_info=True)
-        return
-    if stored is not None and _merge_row_metadata(agent, stored, {SHARED_TURN: shared_mark(row)}):
+    rows = _opener_rows(messages, vars(agent).get("_current_turn_message_uid"), mark)
+    landed = bool(rows)
+    for row in rows:
+        if mark or shared_mark(row) is None:   # a merge may have made a private opener shared
+            mark_shared(row, mark)
+        try:
+            stored = _stored_row_id(agent, row)
+        except Exception:
+            logger.warning("the row that opened the turn was not looked up", exc_info=True)
+            return
+        landed = stored is not None and _merge_row_metadata(agent, stored, {SHARED_TURN: shared_mark(row)}) and landed
+    if landed:
         agent._opener_mark = None
 
 
+def _opener_rows(messages: list[dict], turn_uid: Any, mark: bool) -> list[dict]:
+    """The rows that hold the words the running turn opened with. A compaction inside the turn puts them in its summary;
+    it may also restate the request in a row behind that summary, and a mark there does not reach back."""
+    index = turn_row_index(messages, turn_uid)
+    opener = messages[index:index + 1] if index >= 0 else []
+    if not mark or (opener and not (opener[0].get("display_metadata") or {}).get(INFLIGHT_TASK_RESTATEMENT)):
+        return opener
+    before = messages[:index] if opener else messages
+    return opener + [m for m in before if isinstance(m, dict) and m.get(COMPRESSED_SUMMARY_METADATA_KEY)][-1:]
+
+
 def _stored_row_id(agent, row: dict) -> Optional[int]:
-    """The active stored row of *row*: a user row by its uid, a summary in the assistant's role by its row id."""
+    """The active stored row of *row*: a user row by its uid, else (a summary may have none) by its row id."""
     verbs = _user_row_verbs(agent)
-    if row.get("role") == "user":
-        find, uid = getattr(verbs, "active_user_row_by_message_uid", None), message_uid_or_none(row)
-        found = find(agent.session_id, uid) if callable(find) and uid else None
-        return found[0] if found else None
+    find, uid = getattr(verbs, "active_user_row_by_message_uid", None), message_uid_or_none(row)
+    if row.get("role") == "user" and callable(find) and uid and (found := find(agent.session_id, uid)):
+        return found[0]
     find, row_id = getattr(verbs, "resolve_active_row_id", None), row.get("_row_id") or row.get("_db_persisted_row_id")
     return find(agent.session_id, row_id) if callable(find) and row_id else None
 
