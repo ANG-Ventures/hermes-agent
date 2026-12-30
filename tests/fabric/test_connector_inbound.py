@@ -914,6 +914,66 @@ async def test_with_no_pager_a_set_down_stays_unpaged_until_there_is_one_and_the
     assert caplog.text.count("not paged, no ") == 1 and "Last error: OperationalError: no room" in caplog.text
 
 
+@pytest.mark.asyncio
+async def test_a_chat_the_holder_sees_for_the_first_time_is_written_down_before_its_message_is_taken(
+        adapter, tmp_path, monkeypatch):
+    """The reader of PR 2381, B6 (Prism 5d2db993ef93): the chats to read again after a restart are written at
+    most every 10 s. A holder killed within 10 s of a chat's first message came back not knowing the chat, and
+    what was typed there meanwhile was lost with no word. Known when the message is handed on: by then the
+    file names the chat; a chat it names already costs no write."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    made = DiscordHolder(adapter(), HolderSettings("http://127.0.0.1:1", "999", HOST), SECRET,
+                         Buffer(path=tmp_path / "holder-999.db"))
+    made._is_our_bot = True
+    recovery, on_disk = made._adapter._restart_recovery, []
+
+    def named():
+        try:
+            return sorted(json.loads(recovery._writer._path.read_text())["active_channels"])
+        except FileNotFoundError:
+            return []
+
+    async def sink(_inbound):
+        on_disk.append((named(), recovery._writer.writes))
+    made._sink = sink
+    for chat_id, thread_id in [("11", None), ("12", "120"), ("11", None)]:
+        await made._take(SimpleNamespace(wire={"source": {"chat_id": chat_id, "thread_id": thread_id}}))
+    assert [chats for chats, _writes in on_disk] == [["11"], ["11", "120"], ["11", "120"]]
+    assert on_disk[2][1] == on_disk[1][1]
+
+
+def test_a_holder_file_that_is_whole_and_locked_stays_where_it_is(tmp_path, monkeypatch):
+    """Prism 0820a3f9bca5: "database is locked" is a ``sqlite3.DatabaseError`` too. A whole file that another
+    writer held past the busy timeout was set aside as damaged, and what it held was offered no more."""
+    import sqlite3
+
+    from fabric.connector.holder import open_buffer
+
+    first = open_buffer(tmp_path, "999")
+    first.add(("discord", "key", "13"), {"text": "held"}, ["5"])
+    path = first.path
+    del first
+    writer = sqlite3.connect(path)
+    writer.execute("BEGIN EXCLUSIVE")
+    connect = sqlite3.connect
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, **{**kwargs, "timeout": 0.05}))
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        open_buffer(tmp_path, "999")
+    writer.rollback()
+    writer.close()
+    assert [one.name for one in path.parent.iterdir() if ".damaged-" in one.name] == []
+    assert open_buffer(tmp_path, "999").chats() == {("discord", "key", "13")}
+
+
+@pytest.mark.asyncio
+async def test_only_the_holders_adapter_has_the_two_heartbeat_rules(adapter, tmp_path):
+    """The reader of PR 2381, A1: a gateway that holds its own connection keeps the old rules
+    (``tests/gateway/test_discord_liveness.py`` says what each set does)."""
+    own, held = adapter(), adapter()
+    DiscordHolder(held, HolderSettings("http://127.0.0.1:1", "999", HOST), SECRET, Buffer(path=tmp_path / "holder-999.db"))
+    assert (own.heartbeat_race_rules, held.heartbeat_race_rules) == (False, True)
+
+
 @pytest.mark.parametrize("content", [b"this is not a database, " * 200, b""], ids=["garbage", "empty"])
 def test_a_holder_file_that_is_damaged_or_empty_is_said_and_the_damaged_one_set_aside(tmp_path, caplog, content):
     """The sixth reader's d: on a ``holder-<bot>.db`` full of garbage the holder exited 1 with a traceback at

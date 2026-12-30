@@ -197,8 +197,15 @@ class DiscordHolder:
         # The sweep after a restart reads the channels marked active. The adapter marks a DM only when it sends
         # there, and here the reply goes out only when the gateway has answered: a DM whose first message was
         # still waiting when the holder went down was not read for what came meanwhile.
-        source = inbound.wire["source"]
-        self._adapter._restart_recovery.mark_channel_active(source.get("thread_id") or source["chat_id"])
+        # A chat seen for the first time is written down before its message is taken: the batched write is up to
+        # 10 s late, and a holder killed inside them came back not knowing the chat (what was typed there
+        # meanwhile was lost with no word).
+        source, recovery = inbound.wire["source"], self._adapter._restart_recovery
+        channel = str(source.get("thread_id") or source["chat_id"])
+        known = channel in recovery.recent_channels(float("inf"))
+        recovery.mark_channel_active(channel)
+        if not known:
+            await asyncio.to_thread(recovery.flush)
         await self._sink(inbound)
 
     async def _say(self, event: Mapping[str, Any], line: str) -> None:
@@ -373,6 +380,10 @@ async def _always() -> bool:
     return True
 
 
+#: The sqlite results that say a file is no database (any more). Every other error leaves the file where it is.
+_NO_DATABASE = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
 def open_buffer(home: Path, bot_id: str) -> Buffer:
     """The holder's file for the bot in *home*. Another bot put in the same home gets a file of its own: it may not
     hand on what was said to the first."""
@@ -382,9 +393,11 @@ def open_buffer(home: Path, bot_id: str) -> Buffer:
     try:
         buffer = Buffer(path=path)
     except sqlite3.DatabaseError as damaged:
+        if getattr(damaged, "sqlite_errorcode", sqlite3.SQLITE_CORRUPT) & 0xFF not in _NO_DATABASE:
+            raise  # locked, busy, the disk: the file is whole, and what it holds is still owed
         # Not a database any more. The holder used to exit 1 on it at every start, for ever. Set aside, never
         # deleted: what it held may still be read by hand.
-        aside = path.with_name(f"{path.name}.damaged-{int(time.time())}")
+        aside = path.with_name(f"{path.name}.damaged-{time.time_ns()}")
         os.replace(path, aside)
         for sidecar in ("-journal", "-wal", "-shm"):
             with contextlib.suppress(FileNotFoundError):
