@@ -105,6 +105,7 @@ from agent.fork_ext.relay_headers import (
     wire_cache_scope,
     wire_session_id,
 )
+from agent.fork_ext.self_served import route_seat, self_served_seat
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current, stream_writer_superseded
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
@@ -368,6 +369,8 @@ def _api_call_identity(
     route = _serving_route(agent, dispatch)
     if provider is None:
         provider = route["provider"]
+    if seat := route_seat(agent, route):
+        return seat, "wire"
     return _route_identity(
         str(provider or "").strip().lower(), headers, agent, dispatch=dispatch,
         base_url=route.get("base_url"),
@@ -639,6 +642,7 @@ def _emit_aux_api_call_record(
             str(provider or "").strip().lower(), dict(pool_headers or {}), agent,
             codex_from_agent=False, base_url=base_url,
         )
+        sub_key = self_served_seat(provider, base_url) or sub_key
         seq = _next_api_call_seq(agent, turn_id)
         from plugins.blackbox import record_api_call
 

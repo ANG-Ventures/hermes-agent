@@ -4,7 +4,8 @@ Read-only (every database opens ``mode=ro``) and telemetry only. The view never 
 not proven stays blank, with the reason. A seat is proven by
 
 * a receipt: ``turn_api_calls.sub_key`` as the serving relay or the used credential named it. A name the record path
-  derived from the provider's own name (a pinned lane without a receipt) is not one.
+  derived from the provider's own name (a pinned lane without a receipt) is not one. On a lane we serve ourselves
+  (``spark-*``) no account is billed: the receipt is ``local:<host>``, the host the call was sent to.
 * a CPA link: hermes-home's ``subs-cpa-links.py`` matched the call's request id to one usage row whose figures agree;
   the seat is that ledger row's. Joined by request id only, never by time.
 

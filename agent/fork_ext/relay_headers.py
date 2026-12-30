@@ -722,9 +722,15 @@ def _direct_face_of(agent, provider) -> bool:
         return False
 
 
+def _self_served(agent, provider) -> bool:
+    from agent.fork_ext.self_served import route_seat
+    return (provider == "custom" or provider.startswith(("spark-", "custom:spark-"))) and bool(route_seat(agent))
+
+
 def stamp_correlation_headers(agent, api_kwargs):
-    """Per HTTP attempt: a FRESH harness route id on pinned claude lanes, and
-    the lane-src classifier string on bpr + pinned lanes.
+    """Per HTTP attempt: a FRESH harness route id on pinned claude lanes and on
+    the lanes we serve ourselves, and the lane-src classifier string on bpr +
+    pinned lanes.
 
     A pooled call never gets a harness id (the relay mints, and its id wins).
     Out-of-scope providers have both headers removed so a reused kwargs dict
@@ -739,8 +745,10 @@ def stamp_correlation_headers(agent, api_kwargs):
     except (TypeError, ValueError):
         return None
     route_id = None
+    # A call id (spark-glm53) already is the attempt's id: the usage ledger joins that gate by it alone.
     if _plain_box_face(provider) == "pin" or (
-            provider and _direct_face_of(agent, provider)):
+            provider and _direct_face_of(agent, provider)) or (
+            CALL_ID_HEADER not in eh and _self_served(agent, provider)):
         route_id = mint_harness_route_id()
         eh[ROUTE_ID_HEADER] = route_id
     else:
@@ -1223,7 +1231,8 @@ def aux_route_headers(provider, base_url=None) -> dict:
         route.origin = None
         route.cpa_trace_id = None
         p = provider.strip().lower() if isinstance(provider, str) else ""
-        if not (takes_aux_route_id(p) or direct_pinned_face(p, base_url)):
+        from agent.fork_ext.self_served import self_served_seat
+        if not (takes_aux_route_id(p) or direct_pinned_face(p, base_url) or self_served_seat(p, base_url)):
             return {}
         route.offered_to.add(p)
         return {ROUTE_ID_HEADER: route.route_id}
