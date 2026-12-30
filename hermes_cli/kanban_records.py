@@ -20,6 +20,8 @@ import re
 import shutil
 import sqlite3
 import sys
+import tempfile
+import time
 from typing import Any, Callable, Iterator, Optional, TypeVar
 
 from hermes_cli import record_switch
@@ -56,15 +58,24 @@ def failed(name: str, exc: BaseException) -> None:
     _log.warning("kanban records: %s failed in shadow, its rows are rolled back (%s: %s)", name, type(exc).__name__, exc)
 
 
-def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object]) -> None:
+def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable[[], object], journals: bool) -> None:
+    from hermes_cli import kanban_db_connect as dbc
+    from hermes_cli.kanban_lock_time import known_board
+
+    boards = known_board(conn) if journals else []   # a slow lookup: before the lock
     wait = conn.execute("PRAGMA busy_timeout").fetchone()[0]
     conn.execute(f"PRAGMA busy_timeout = {_WAIT_MS}")   # the board write is done: its caller does not wait long for us
     try:
         conn.execute("BEGIN IMMEDIATE")
+        if journals:   # the lines of ``fn`` wait for the commit and go with a rollback
+            dbc._post_commit_open(conn)
+            dbc._POST_COMMIT[id(conn)][2].extend(boards)
         fn()
         _leave_room(conn, path)   # after the rows: they count, whatever their size
         conn.execute("COMMIT")
+        dbc._post_commit_run(conn)
     finally:
+        dbc._post_commit_drop(conn)
         with contextlib.suppress(sqlite3.Error):
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -91,7 +102,7 @@ def replay_as(proof: str, *, copy: bool):
 
 
 def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False,
-          when: Optional[Callable[[], object]] = None) -> None:
+          when: Optional[Callable[[], object]] = None, journals: bool = False) -> None:
     """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: in the caller's transaction, and a
     failure fails the board write.
 
@@ -103,7 +114,9 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
     fails a transaction that only reads it, too.
 
     ``in_statement``: called by a trigger. A statement outside any transaction has no commit to wait for, so ``fn``
-    then runs inside it: small rows only, and each statement of ``fn`` right without the next."""
+    then runs inside it: small rows only, and each statement of ``fn`` right without the next.
+
+    ``journals``: ``fn`` appends journal lines of its rows."""
     mode = "on" if _replay_proof.get() else record_switch.mode(name)
     if mode == "off":
         return
@@ -123,7 +136,7 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
                 _leave_room(conn, path)
                 fn()
             else:
-                _own_transaction(conn, path, fn)
+                _own_transaction(conn, path, fn, journals)
         except Exception as exc:  # health: allow BLE001 -- whatever fails here, the board write stands; it is logged
             if getattr(exc, "sqlite_errorcode", 0) & 0xFF == sqlite3.SQLITE_CORRUPT:
                 _DAMAGED.add(path)
@@ -372,11 +385,19 @@ def _layout() -> list:
 
 
 def placement_attrs_for_edit(conn: sqlite3.Connection, task_id: str):
-    """Keep row ownership for edit preflight. None means legacy body mode, not empty rows."""
+    """Keep row ownership for edit preflight; the worker's boot check reads here too. None means legacy body mode,
+    not empty rows."""
     if record_switch.mode("placement") != "on":
         return None
     from hermes_cli.kanban_db_attrs import read_attrs
     return read_attrs(conn, task_id, "requires", "host", "reach")
+
+
+def ready_requirements(conn: sqlite3.Connection) -> dict:
+    """Every claimable card's placement, without loading the cards: the gate asks on each tick."""
+    from hermes_cli.kanban_db_attrs import batch_requirements
+    return batch_requirements(conn, [tid for tid, in conn.execute(
+        "SELECT id FROM tasks WHERE status='ready' AND claim_lock IS NULL")])
 
 
 def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
@@ -409,6 +430,102 @@ def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]
     return out
 
 
+# --- records.landing: what a card closed as, and the undo ----------------------------------------
+
+def historical_close(conn: sqlite3.Connection, task_id: str) -> str:
+    """The close kind of a done card that has none stored: its latest completion, not an earlier cycle before a reopen."""
+    from hermes_cli.kanban_db import _json_dict
+
+    event = conn.execute(
+        "SELECT kind,payload FROM task_events WHERE task_id=? AND kind IN "
+        "('completed','triage_resolved','reopened','descendant_invalidated') ORDER BY id DESC LIMIT 1",
+        (task_id,)).fetchone()
+    if event:
+        payload = _json_dict(event["payload"]) if event["kind"] == "completed" else {}
+        if payload.get("superseded_by"):
+            return "superseded"
+        return "external" if payload.get("external") else "completed"
+    run = conn.execute("SELECT outcome FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                       (task_id,)).fetchone()
+    return run[0] if run and run[0] in ("superseded", "external") else "completed"
+
+
+_RELEASED_EDGES = ("kind='after-merge' AND EXISTS (SELECT 1 FROM task_link_releases r WHERE r.parent_id=task_links.parent_id "
+                   "AND r.child_id=task_links.child_id AND r.released_why NOT LIKE 'shadow:%')")
+_LEFT_BY_LANDING = (   # what is counted, and the statement that removes it; the edges first, they read the rows
+    ("released edges", f"SELECT count(*) FROM task_links WHERE {_RELEASED_EDGES}",
+     f"UPDATE task_links SET kind='derived-from' WHERE {_RELEASED_EDGES}"),
+    ("release rows", "SELECT count(*) FROM task_link_releases", "DELETE FROM task_link_releases"),
+    ("close kinds", "SELECT count(*) FROM tasks WHERE close_kind IS NOT NULL",
+     "UPDATE tasks SET close_kind=NULL WHERE close_kind IS NOT NULL"))
+
+
+def landing_left(conn: sqlite3.Connection) -> dict[str, int]:
+    """``{what: count}`` of the landing records on the board; none on one from before these records."""
+    if not conn.execute("SELECT 1 FROM pragma_table_info('task_link_releases'), pragma_table_info('tasks') t "
+                        "WHERE t.name='close_kind'").fetchone():
+        return {what: 0 for what, _, _ in _LEFT_BY_LANDING}
+    return {what: conn.execute(count).fetchone()[0] for what, count, _ in _LEFT_BY_LANDING}
+
+
+def undo_landing(conn: sqlite3.Connection) -> dict[str, int]:
+    """Turn every released edge into the ``derived-from`` edge a release writes with the switch off, and drop the
+    landing records. Returns ``{what: rows changed}``."""
+    from hermes_cli.kanban_db import write_txn
+
+    with write_txn(conn):
+        return {what: conn.execute(change).rowcount for what, _, change in _LEFT_BY_LANDING}
+
+
+def _undo_board(path, *, apply: bool) -> str:
+    """What the undo changed on one board, or would change. Raises with the board as it was."""
+    from hermes_cli import kanban_db as kb
+
+    backup = ""
+    # Read-only until the backup is there: opening a board for writing may migrate it.
+    with contextlib.closing(kb.connect_readonly(path)) as conn:
+        found = landing_left(conn)
+        if apply and any(found.values()):
+            # A name of its own: a second run in the same second must not copy the changed board over this backup.
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            fd, backup = tempfile.mkstemp(prefix=f"{path.name}.before-landing-undo-{stamp}-", dir=path.parent)
+            os.close(fd)
+            try:
+                # Through SQLite: a plain open and close of the board file would drop the locks this process holds on it.
+                conn.execute("VACUUM INTO ?", (backup,))
+            except sqlite3.Error:
+                os.unlink(backup)
+                raise
+    if backup:
+        with kb.connect_closing(path) as conn:
+            found = undo_landing(conn)
+    return f"{'changed' if apply else 'to change'}: " + ", ".join(f"{n} {what}" for what, n in found.items()) + (
+        f"; backup {backup}" if backup else "")
+
+
+def _cmd_landing_undo(args: argparse.Namespace) -> int:
+    """A board that cannot be read or backed up is named and left as it is, and the others are still done."""
+    from hermes_cli import kanban_db as kb
+
+    if args.apply and caller_proof()[1] == "worker_run":
+        raise ValueError("landing-undo changes whole boards: an operator runs it, not a card's worker")
+    # The switch covers every board of the home, so the undo does too, unless the caller names one.
+    if args.board or kb.raw_db_pin():
+        paths = [kb.kanban_db_path()]
+        if not kb._pin_tree_agrees(paths[0].resolve(), kb.kanban_home().resolve()):
+            raise ValueError(f"{paths[0]} belongs to another home, whose records.landing was not read: run it from there")
+    else:
+        paths = [kb._board_db_path_ignoring_pin(b["slug"]) for b in kb.list_boards(include_archived=False)]
+    failed = 0
+    for path in (p for p in paths if p.is_file()):
+        try:
+            print(f"{path}: {_undo_board(path, apply=args.apply)}")
+        except (sqlite3.Error, OSError, RuntimeError) as exc:   # RuntimeError: what connect raises for a corrupt board
+            failed = 1
+            print(f"{path}: nothing changed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    return failed
+
+
 # --- hermes kanban records ... ------------------------------------------------------------------
 
 def setup_parser(p: argparse.ArgumentParser) -> None:
@@ -420,6 +537,10 @@ def setup_parser(p: argparse.ArgumentParser) -> None:
     kanban_records_close.setup_parser(sub)
     from hermes_cli import kanban_records_rebuild
     kanban_records_rebuild.setup_parser(sub)
+    p = sub.add_parser("landing-undo", help="After records.landing went back to off: put released after-merge edges in "
+                                            "their old form and clear the landing records, on every board")
+    p.add_argument("--apply", action="store_true", help="Back up each board, then change it (default: only count)")
+    p.set_defaults(records_switch="landing", records_undo=True, records_run=_cmd_landing_undo)
 
 
 def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
@@ -428,7 +549,11 @@ def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
     if getattr(args, "records_verb", None) == "rebuild":
         # Dispatch before auto-init: neither a dry run nor --into can migrate the selected board.
         return (0, "")
-    if record_switch.mode(args.records_switch) == "off":
+    mode = record_switch.mode(args.records_switch)
+    if getattr(args, "records_undo", False):   # the other way round: a writer still at work would leave new rows
+        return None if mode == "off" else (
+            1, f"records.{args.records_switch} is {mode}: set it to 'off' first; nothing written")
+    if mode == "off":
         return args.records_off_rc, f"records.{args.records_switch} is off: nothing written"
     return args.records_prepare(args) if hasattr(args, "records_prepare") else None
 

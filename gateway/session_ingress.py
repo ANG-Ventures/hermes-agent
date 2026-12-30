@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
+from gateway import inbound_record
 from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.run_turn_setup_guard import TURN_MARKER_ATTRS
@@ -182,11 +183,11 @@ async def previous_reply_out(authority, ref, live):
 def waits_out_external_drain(authority, ref, row):
     """A person's message, which an operator's external drain keeps queued: claimed, the turn gate in
     ``_handle_message`` would answer it with the maintenance notice and settle it. That gate lets internal and API
-    turns run, and managed workers never reach it. A finite prompt (``chat -q``) still gets the notice: its caller
-    waits for a verdict."""
+    turns run (an automation row is restored as an internal event), and managed workers never reach it. A finite
+    prompt (``chat -q``) still gets the notice: its caller waits for a verdict."""
     payload = row['payload']
     if 'native_text_v1' in payload:
-        return True
+        return 'automation' not in payload['native_text_v1']
     from gateway.config import Platform
     from gateway.session_managed_worker import managed_policy
     from gateway.session_operator import is_viewer_input
@@ -478,8 +479,10 @@ async def _execute_claimed(authority, ref, row):
         event = restore_native(row['payload'], authority.runner)
     else:
         from gateway.session_ingress_media import restore_attachments
-        event = MessageEvent(text=row['payload']['text'], source=live.source,
-                             message_id=row['admission_id'], **restore_attachments(row['payload']))
+        text = row['payload']['text']
+        writers = {} if row_turn_author(local_policy, row) else inbound_record.client_writers(live.source, text)
+        event = MessageEvent(text=text, source=live.source, message_id=row['admission_id'],
+                             **restore_attachments(row['payload']), **writers)
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)

@@ -303,6 +303,17 @@ def resolved_capability(row, caps, stand_in: str, *, conn=None) -> dict:
     return why
 
 
+def review_capability(conn, row, caps, origin_host=None) -> Optional[dict]:
+    """What default-deny resolves for a LOCAL review start, or None for a pool start or a tick with no capability
+    map. Asked at admission, so the placement event records what the gate admitted on (Prism 96a035aa8f84)."""
+    if origin_host is not None or caps is None:
+        return None
+    try:
+        return resolved_capability(row, caps, REVIEW_CAP, conn=conn)
+    except RecordsUnreadable:
+        return {"capability": None, "source": "dispatch", "evidence": "attrs_unreadable"}
+
+
 # t_f914c529: a ported card whose clone on the port host still holds work waits ``port_stranded:<host> (...)``
 # (kanban_worktree_port.STRANDED_PREFIX). It takes the same wake + 60-minute page as a default-deny hold.
 STRANDED_PREFIX = "port_stranded"

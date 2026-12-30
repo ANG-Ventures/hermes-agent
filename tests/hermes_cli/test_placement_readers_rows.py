@@ -8,6 +8,7 @@ from hermes_cli import kanban_continuation as cont, kanban_db as kb, kanban_db_a
 from hermes_cli import kanban_host_affinity as affinity, kanban_host_capabilities as hc
 from hermes_cli import kanban_pause_hold as pause, kanban_studio_allowlist as allow
 from hermes_cli import kanban_studio_browser_pin as browser, kanban_studio_capability as studio
+from hermes_cli.kanban_records import RecordsUnreadable
 from hermes_cli import kanban_studio_gap as gap, kanban_worker_pool as pool, kanban_worktree_port as port
 from tests.hermes_cli import test_dispatch_from_rows as dispatch_rows
 
@@ -51,6 +52,23 @@ def test_remote_pin(subject):
     attrs.set_attr(conn, row["id"], "host", "studio", source="reroute")
     assert not remote()
     assert pause._pin_conflict(row, None, "ci-a", conn) == "host_studio"
+
+
+def test_remote_pin_loads_no_card(subject):
+    """It runs on every gate tick: a claimed card is not asked for, and no card's text is read."""
+    conn, row, _ = subject
+    sql = []
+
+    def opened(**kw):
+        other = kb.connect(**kw)
+        other.set_trace_callback(sql.append)
+        return other
+    assert gate.any_remote_pin([{}], opened, ("ci-a",))
+    cards, = [q for q in sql if "FROM tasks" in q]
+    assert cards.startswith("SELECT id FROM tasks")
+    conn.execute("UPDATE tasks SET claim_lock='x' WHERE id=?", (row["id"],))
+    conn.commit()
+    assert not gate.any_remote_pin([{}], kb.connect, ("ci-a",))
 
 
 def test_resume_rejects_registry_studio_alias(subject, monkeypatch):
@@ -167,19 +185,23 @@ def test_unreadable(subject):
     path = conn.execute("PRAGMA database_list").fetchone()[2]
     assert not gate.any_remote_pin([{}], lambda **kw: sqlite3.connect(path), ("ci-a",))
     assert gap._body_needs(conn, tid) == "attrs_unreadable"
-    assert browser.record_override(conn, tid, "requires: studio-host", "no fallback") is None
-    assert studio.justify(rule="host_studio", affinity=None, body="requires: studio-host", skills=(),
-                          assignee="alpha", cmap=caps.cmap, conn=conn, task_id=tid) is None
+    event = browser.record_override(conn, tid, "requires: studio-host", "no fallback")
+    assert event["rule"] == "attrs_unreadable" and event["pins"] == ["requires: studio-host"]
+    assert conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind=?", (tid, browser.OVERRIDE_EVENT)).fetchone()
+    with pytest.raises(RecordsUnreadable):   # the dispatcher waits attrs_unreadable, never "nothing justified it"
+        studio.justify(rule="host_studio", affinity=None, body="requires: studio-host", skills=(),
+                       assignee="alpha", cmap=caps.cmap, conn=conn, task_id=tid)
+
 
 def test_review_replay_without_connection_never_guesses(subject):
     from hermes_cli import kanban_db_dispatch as dispatch
     conn, row, caps = subject
     row["body"] = "requires: studio-host"
     attrs.remove_attr(conn, row["id"], "requires")
-    why = dispatch._review_studio_capability(row, None, caps, {})
+    why = allow.review_capability(None, row, caps)
     assert why == {"capability": None, "source": "dispatch", "evidence": "attrs_unreadable"}
     view = dispatch._PlacementRow(row, attrs.requirements(conn, row["id"]))
-    assert dispatch._review_studio_capability(view, None, caps, {})["capability"] == allow.REVIEW_CAP
+    assert allow.review_capability(None, view, caps)["capability"] == allow.REVIEW_CAP
 
 
 def test_placement_board_access():

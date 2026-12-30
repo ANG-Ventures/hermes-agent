@@ -20,7 +20,7 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log, owner_inbox_note, wake_digest
+from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.drain_notice import drain_notice
@@ -1980,7 +1980,10 @@ class GatewayBusySessionMixin:
             )
             return False
         put_back, behind = self._take_queued_followup(session_key, adapter, event)
-        if not self._try_agent_verb(running_agent, "steer", steer_text, session_key, event=event):
+        if owner_inbox_steer.is_answer(event):
+            running_agent.add_gateway_notice(owner_inbox_steer.notice(steer_text))
+            behind = []   # it never waits in the steer buffer, so it leaves no place to mark
+        elif not self._try_agent_verb(running_agent, "steer", steer_text, session_key, event=event):
             put_back()
             return False
         # The items still queued arrived after this one: an unread leftover of the steer goes ahead
@@ -2537,8 +2540,11 @@ class GatewayBusySessionMixin:
         if event.internal and (event.allow_gateway_control
                                or (event.metadata or {}).get("hermes_gateway_wake")):
             adapter = self._delivery_adapter_for(event.source)
-            if adapter and session_key in getattr(adapter, "_pending_messages", {}):
+            answer = owner_inbox_steer.is_answer(event)
+            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})):
                 self._queue_or_replace_pending_event(session_key, event)
+                if answer:
+                    await owner_inbox_steer.hand_over(self, event, session_key)
                 return True
             if _is_watch_notification_event(event):   # it lands in the empty head slot: evictable (t_270034fa)
                 event._watch_pristine = _watch_content(event)
@@ -2605,15 +2611,8 @@ class GatewayBusySessionMixin:
                 await self._ref_followup_behind_refs(session_key, running_agent, event.source)
         else:
             event._gateway_accepted = True  # the running turn has the text
-        # Store the message so it's processed as the next turn after the current run finishes (or is
-        # interrupted). Skip this for a successful steer — the text already landed inside the run and must
-        # NOT also be replayed as a next-turn user message. Route through _queue_or_replace_pending_event
-        # (the same FIFO infrastructure used by busy queue-mode and /queue) rather than a raw
-        # merge_pending_message_event(merge_text=True). The raw merge newline-joins consecutive TEXT
-        # follow-ups into a SINGLE pending turn, destroying message boundaries — so two separate user
-        # messages sent while the agent was busy (interrupt mode, or a steer that fell back to queue)
-        # arrived as one mashed-together turn (#43066 sub-bug 2). The FIFO path gives each text its own turn
-        # in arrival order while still preserving photo-burst / album merge semantics for media.
+        # Never the raw merge_pending_message_event(merge_text=True) above: it joined two messages sent while
+        # the agent was busy into one turn (#43066 sub-bug 2). The FIFO keeps photo-burst / album merges.
         await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer,
                                            refused=not event._gateway_accepted)
         return True

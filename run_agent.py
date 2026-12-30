@@ -92,7 +92,7 @@ def _gateway_origin_json(agent: "AIAgent") -> Optional[str]:
 
 
 from agent.iteration_budget import IterationBudget
-from agent.turn_author import turn_speakers
+from agent.turn_author import is_notice, turn_speakers
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 
@@ -1101,7 +1101,8 @@ class AIAgent(
         turn_author = getattr(self, "_turn_author", None)
         # A notice the gateway injected still names the session's user as its author; an API request or a bot's
         # delivery has the same kind but is its author's text (the gateway says so per turn).
-        machinery = getattr(self, "_turn_display_kind", None) in MACHINERY_DISPLAY_KINDS and not getattr(self, "_turn_authored", False)
+        machinery = is_notice(turn_author) or (getattr(self, "_turn_display_kind", None) in MACHINERY_DISPLAY_KINDS
+                                               and not getattr(self, "_turn_authored", False))
         # t_0171c33b: card numbers never reach a memory provider, its capture queue or the prefetch search.
         try:
             from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep, mask_card_numbers_speakers

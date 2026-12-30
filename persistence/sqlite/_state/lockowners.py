@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Optional
 
 from persistence.core.errors import LockWait
+from sqlite_support import name_holder_pid
 
 logger = logging.getLogger("hermes_state_lockowners")
 
@@ -126,11 +127,9 @@ def state_db_write_lock_holders(db_path) -> list[str]:
         except OSError:
             return []
         held.extend(entry for entry in parse_proc_locks(text, inodes) if entry not in held)
-    from persistence.sqlite._state.holders import describe_holder_pid
-
     lines = []
     for pid, kind, sidecar in held:
-        who = describe_holder_pid(pid) if pid > 0 else "OFD lock, owner pid not exported by the kernel"
+        who = name_holder_pid(pid) if pid > 0 else "OFD lock, owner pid not exported by the kernel"
         lines.append(f"{who} holds {kind} lock on {Path(base + sidecar).name}")
     return lines
 
@@ -241,10 +240,8 @@ def _write_record(hold: dict, **fields) -> None:
     Callers hold _publish_lock."""
     try:
         if hold["ledger"] is None:  # resolved lazily: only holds >= _HOLD_RECORD_MIN_S pay for it
-            from persistence.sqlite._state.holders import describe_holder_pid
-
             hold["ledger"] = _ledger_dir(hold["db_path"])
-            hold["who"] = describe_holder_pid(hold["pid"])
+            hold["who"] = name_holder_pid(hold["pid"])
         ledger = hold["ledger"]
         if hold["seq"] < _published_seq.get(ledger, 0):
             return  # a newer hold of this process already owns <pid>.json
@@ -283,8 +280,8 @@ def _write_record(hold: dict, **fields) -> None:
 
 
 def _record(hold: dict, fields: dict) -> dict:
-    return {"pid": hold["pid"], "seq": hold["seq"], "who": hold["who"], "op": hold["op"], "since": hold["since"],
-            **hold.get("extra", {}), **fields}
+    return {"pid": hold["pid"], "seq": hold["seq"], "who": hold["who"], "who_argv": False, "op": hold["op"],
+            "since": hold["since"], **hold.get("extra", {}), **fields}
 
 
 def _write_json(target: str, hold: dict, fields: dict) -> None:
@@ -684,7 +681,8 @@ def recent_ledger_holders(db_path, window_s: float, *, exclude_pid: Optional[int
         if pid == exclude_pid:
             continue
         op = rec.get("op") or "write"
-        who = rec.get("who") or f"PID {pid}"
+        # Without the mark an older release wrote "who": its command line, and this line can reach a chat.
+        who = (rec.get("who") if rec.get("who_argv") is False else None) or f"PID {pid}"
         since = float(rec.get("since") or 0.0)
         if rec.get("state") == "holding" and _pid_alive(pid):
             phase = _phase_suffix(rec, now, released=False)

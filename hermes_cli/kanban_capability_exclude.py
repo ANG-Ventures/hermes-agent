@@ -83,7 +83,7 @@ def exclude(conn, row, only, job, pool_hosts: Iterable[str]):
     if cleared:
         job = dataclasses.replace(job, continuity=None)
     if prose:
-        return type(only)(_drop(cands), _drop(fallback)), job, hit
+        return type(only)(_drop(cands), _drop(fallback), [_drop(w) for w in getattr(only, "wider", ())]), job, hit
     return _drop(cands), job, hit
 
 

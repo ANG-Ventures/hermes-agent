@@ -6828,8 +6828,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             return {"content": content, "view": view}, view
         result = await self._send_prompt(chat_id, metadata, _build, fail_log="send_clarify")
         view = self._clarify_views.get(clarify_id)
-        if result.success and view and view.pending_retire:
-            await view.retire(view.pending_retire)
+        if result.success and view:
+            await view.sent()
         return result
 
     async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:

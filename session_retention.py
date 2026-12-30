@@ -53,6 +53,7 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
             invoke_hook("on_session_delete", **payload)
             if reason == "delete":
                 _forget_in_context_engine(ids)
+                _forget_in_api_stores(home)
         finally:
             if token is not None:
                 reset_hermes_home_override(token)
@@ -67,6 +68,37 @@ def _forget_in_context_engine(ids: list[str]) -> None:
         forget_sessions(ids)
     except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
         logger.warning("the context engine still holds the text of %d deleted session(s): %s", len(ids), exc)
+
+
+def _forget_in_api_stores(store_home: str | Path) -> None:
+    """The chats the user deleted also take their answers out of the API server's stores. A store this misses refuses
+    them itself, and drops them when it is next asked for one or opened."""
+    from gateway.platforms.api_server_response_store import forget_deleted_sessions
+    from gateway.platforms.api_server_run_idempotency import forget_deleted_runs
+    for name, forget in (("response_store.db", forget_deleted_sessions), ("runs_idempotency.db", forget_deleted_runs)):
+        try:
+            forget(Path(store_home))
+        except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
+            logger.warning("%s still holds the text of deleted sessions: %s", name, exc)
+
+
+def _scrub_wal(store) -> None:
+    """The text a user's delete removed also leaves ``state.db-wal``, last: the cleanup before it writes too, and what
+    a crash before this point left undone is found by its mark (``finish_deletes``)."""
+    try:
+        if not store.maintenance.scrub_wal():
+            logger.warning("state.db-wal still holds the text of deleted sessions: another connection is using the "
+                           "store. The gateway tries again every minute")
+    except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
+        logger.warning("state.db-wal still holds the text of the deleted session(s): %s", exc)
+
+
+def finish_deletes(store) -> None:
+    """Take the text of deleted chats out of the API server's stores and ``state.db-wal`` when a delete, of any process,
+    died before it did or was stopped by a reader. One read when nothing is due."""
+    if store.maintenance.scrub_due():
+        _forget_in_api_stores(store.scope.profile_dir)
+        store.maintenance.scrub_wal()
 
 
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:
@@ -96,6 +128,7 @@ def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
     emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
     if gone.reason == "delete":
         remove_session_stores(store, gone.session_ids)
+        _scrub_wal(store)
 
 
 #: Above this many bytes of set-aside session files and staging files, each maintenance pass (one a day) logs one WARNING.
@@ -163,6 +196,8 @@ def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, rea
         if removed_ids:
             remove_session_files(sessions_dir, removed_ids)
             remove_session_stores(store, removed_ids)
+            if reason == "delete":
+                _scrub_wal(store)
 
 
 def _finish_prune(store, store_home, sessions_dir, ids):

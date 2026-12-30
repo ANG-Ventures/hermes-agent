@@ -20,6 +20,7 @@ from typing import Any, Dict, List, Optional
 
 from agent.i18n import t
 from agent.route_note_ingest import relabel_client_history
+from persistence import AuthorityRefusal
 from persistence.conversation.messages import ConversationRequest
 from session_rules.api_payloads import history_without_audio
 from tools.results import persisted_path_line
@@ -127,16 +128,16 @@ def _matching_replay(store, key, binding):
     return True, store.get(key)
 
 
-def _store_nonstream_response(store, snapshot, replay_record, conversation, terminal_replay):
-    """Non-streaming /v1/responses persistence as one store unit: body, conversation pointer, replay record."""
+def _store_nonstream_response(store, snapshot, replay_record, conversation, terminal_replay, sessions):
+    """Non-streaming /v1/responses persistence as one store unit: body, conversation pointer, replay record.
+    *sessions*: the one the turn was admitted on and the one it answered on."""
     if snapshot is not None:
         response_id, data = snapshot
         advance = conversation and (not terminal_replay or store.get_conversation(conversation) in (None, response_id))
-        store.put(response_id, data)
-        if advance:
+        if store.put(response_id, data, sessions=sessions, more=replay_record is not None) and advance:
             store.set_conversation(conversation, response_id)
     if replay_record is not None:
-        store.put(*replay_record)
+        store.put(*replay_record, sessions=sessions)
 
 
 def _response_status(result):
@@ -147,6 +148,11 @@ def _response_status(result):
     if result.get('completed') is False:
         return 'incomplete'
     return 'completed'
+
+
+def _refusal_code(error) -> dict[str, str]:
+    """``{"code": reason}`` of a refused turn (``session_deleted``), as its JSON refusal carries; else ``{}``."""
+    return {"code": error.reason} if isinstance(error, AuthorityRefusal) else {}
 
 
 def _hermes_extras(completed, is_partial, is_failed, err_msg, finish_reason: str, *,
@@ -344,6 +350,7 @@ class _ResponsesStream:
         self.final_response_text = ""
         self.transformed_final = ""  # non-append transform_llm_output rewrite; replaces the deltas
         self.agent_error: Optional[str] = None
+        self.error_code = "agent_error"  # a refused turn puts its wire code here (``session_deleted``)
         self.usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
         self.terminal_snapshot_persisted = False
         self.recorded_events: list[tuple] = []  # (event_type, data) as written, for idempotent replay
@@ -398,7 +405,7 @@ class _ResponsesStream:
         env = self.envelope(status)
         env["output"] = output
         if error is not None:
-            env["error"] = ({"code": "agent_error", "message": error} if self.durable_key
+            env["error"] = ({"code": self.error_code, "message": error} if self.durable_key
                             else {"message": error, "type": "server_error"})
         env["usage"] = self._api._responses_usage_payload(self.usage)
         return env
@@ -411,22 +418,23 @@ class _ResponsesStream:
         if self.store:
             await self.response_store.off_loop(self._persist_snapshot, response_env, history, session_id)
 
-    def _persist_snapshot(self, response_env, history, session_id):
+    def _persist_snapshot(self, response_env, history, session_id, more=False):
         """One store unit (worker thread, store lock held): the settled check, the body and the
         conversation pointer can not interleave with another observer's."""
-        if self.durable_key and _settled(self.response_store.get(self.durable_key[0])):
+        if self.durable_key and self.response_store.has_answer(self.durable_key[0]):
             return  # A concurrent observer already committed the exact terminal envelope.
         if response_env.get('status') == 'incomplete' and self.terminal_snapshot_persisted:
             # A cancel that interrupted the await of a terminal commit: its worker still finished it.
             return
         advance_conversation = self.conversation and (not self.terminal_replay
             or self.response_store.get_conversation(self.conversation) in (None, self.response_id))
-        self.response_store.put(self.response_id, {
+        kept = self.response_store.put(self.response_id, {
             "response": response_env,
             "conversation_history": self._history_with_user() if history is None else history,
             "instructions": self.instructions,
-            "session_id": session_id or self.session_id})
-        if advance_conversation:
+            "session_id": session_id or self.session_id}, sessions=(self.session_id,),
+            more=more or response_env.get('status') == 'in_progress')
+        if advance_conversation and kept:
             self.response_store.set_conversation(self.conversation, self.response_id)
         if response_env.get('status') != 'in_progress':
             # Set by the worker, under the store lock: a cancel of the awaiting handler cannot lose it.
@@ -651,6 +659,10 @@ class _ResponsesStream:
                 self.agent_error = self._api._redact_api_error_text(result["error"])
         except Exception as e:
             logger.error("Error running agent for streaming responses: %s", e, exc_info=True)
+            if isinstance(e, AuthorityRefusal):
+                self.error_code = e.reason
+                if e.reason == 'session_deleted':
+                    self.store = False  # the retry's own input must not come back under the deleted response's id
             self.agent_error = self._api._redact_api_error_text(e)
 
     async def close_message_item(self) -> None:
@@ -725,15 +737,20 @@ class _ResponsesStream:
 
     def _commit_terminal(self, env, full_history, session_id, record):
         """The terminal snapshot plus, when keyed, the replay record and its read-back: one store
-        unit, so no other observer of the same key interleaves between them. -> stored record.
+        unit, so no other observer of the same key interleaves between them. -> the stored record, or None when
+        ``state.db`` cannot vouch for one: this observer then sends the answer it has itself.
         ``store: false`` skips only the snapshot; the keyed replay record is idempotency state."""
         if self.store:
-            self._persist_snapshot(env, full_history, session_id)
+            self._persist_snapshot(env, full_history, session_id, more=record is not None)
         if not self.durable_key:
             return None
-        if record is not None:
-            self.response_store.put(self.durable_key[0], record)
-        return self.response_store.get(self.durable_key[0])
+        if record is not None and not self.response_store.has_answer(self.durable_key[0]):
+            self.response_store.put(self.durable_key[0], record, sessions=(self.session_id, session_id))
+            return record
+        try:
+            return self.response_store.get(self.durable_key[0])
+        except AuthorityRefusal:
+            return None
 
     async def emit_crash(self, exc: BaseException) -> None:
         error = self._api._redact_api_error_text(exc, limit=500)
@@ -1142,7 +1159,7 @@ class OpenAICompatRoutesMixin:
         if authority is None:
             return session_id, None  # admission refuses the unserved profile with its own verdict
         import sqlite3
-        from persistence import STORE_FAILURES, AuthorityRefusal
+        from persistence import STORE_FAILURES
         try:
             return await asyncio.to_thread(implicit_api_session, authority.persistence, session_id,
                                            self._chat_request_id(request)), None
@@ -1169,7 +1186,6 @@ class OpenAICompatRoutesMixin:
         route), folded into the key because the store keeps the fingerprint only as the slot's value.
         """
         from gateway.platforms.api_server import _error_response, _idem_cache, _make_request_fingerprint
-        from persistence import AuthorityRefusal
         idempotency_key = request.headers.get("Idempotency-Key")
         try:
             # Durable /v1/runs admissions own idempotency under session authority; the in-memory
@@ -1284,7 +1300,8 @@ class OpenAICompatRoutesMixin:
                 if err_msg and not presentation_muted:
                     finish_chunk["error"] = {
                         "message": err_msg,
-                        "type": type(agent_error).__name__ if agent_error else "agent_error"}
+                        "type": type(agent_error).__name__ if agent_error else "agent_error",
+                        **_refusal_code(agent_error)}
                 finish_chunk["hermes"] = _hermes_extras(
                     completed, is_partial, is_failed, "" if presentation_muted else err_msg, finish_reason,
                     budget_exhausted=budget_exhausted)
@@ -1447,13 +1464,12 @@ class OpenAICompatRoutesMixin:
         if conversation and previous_response_id:
             return _error_response("Cannot use both 'conversation' and 'previous_response_id'", 400)
         stream = _coerce_request_bool(body.get("stream"), default=False)
-        durable_key, idempotency_scope, idempotency_key, replayed = await self._responses_durable_replay(
-            request, body, stream)
-        if replayed is not None:
-            return replayed
         from gateway.platforms.api_server_response_admissions import prepare_context
-        from persistence import AuthorityRefusal
         try:
+            durable_key, idempotency_scope, idempotency_key, replayed = await self._responses_durable_replay(
+                request, body, stream)
+            if replayed is not None:
+                return replayed
             context, error = await prepare_context(
                 self, request, body, gateway_session_key, durable_key, idempotency_scope, idempotency_key)
         except AuthorityRefusal as exc:
@@ -1514,8 +1530,11 @@ class OpenAICompatRoutesMixin:
             return err
         if durable_key is not None:
             response_store = self._current_response_store()
-            replay = await response_store.off_loop(response_store.get, durable_key[0])
-            if _settled(replay):
+            try:
+                replay = await response_store.off_loop(response_store.get, durable_key[0])
+            except AuthorityRefusal:
+                replay = None  # another observer's copy of this same answer; the turn's own is at hand
+            if replay is not None and _settled(replay):
                 return web.json_response(replay['response'], headers=replay.get('headers') or {})
         result, usage = outcome
         final_response = await asyncio.to_thread(_resolve_media_to_data_urls, result.get("final_response", ""))
@@ -1556,7 +1575,8 @@ class OpenAICompatRoutesMixin:
         if snapshot is not None or replay_record is not None:
             # Awaited before answering, so the returned id (and its replay record) read back at once.
             await response_store.off_loop(_store_nonstream_response, response_store, snapshot, replay_record,
-                                          conversation, bool(context.get('terminal_replay')))
+                                          conversation, bool(context.get('terminal_replay')),
+                                          (session_id, _effective_session_id))
         return web.json_response(response_data, headers=response_headers)
 
     async def _handle_get_response(self, request: web.Request) -> web.Response:
@@ -1567,7 +1587,12 @@ class OpenAICompatRoutesMixin:
             return auth_err
         response_id = request.match_info["response_id"]
         store = self._current_response_store()
-        stored = await store.off_loop(store.get, response_id)
+        try:
+            stored = await store.off_loop(store.get, response_id)
+        except AuthorityRefusal as exc:
+            from gateway.platforms.api_server import _openai_error
+            from gateway.platforms.api_server_authority_runs import store_error_response
+            return store_error_response(_openai_error, exc)
         if stored is None:
             return _error_response(f"Response not found: {response_id}", 404)
         return web.json_response(stored["response"])

@@ -120,10 +120,10 @@ def test_unscoped_worker_keeps_its_env(monkeypatch):
     """Without opt-in, or outside a supervised gateway (detachable by its own session), the env is ``_worker_env``'s."""
     monkeypatch.setattr(managed, '_worker_env', lambda authority: None)
     assert managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, None) == (
-        [managed.sys.executable, '-m', 'agent.managed_worker'], None, False)
+        [managed.own_python(), '-m', 'agent.managed_worker'], None, False)
     monkeypatch.delenv('INVOCATION_ID', raising=False)
     assert managed._worker_launch(_owner(), {'admission_id': 'a' * 32}, DETACHED) == (
-        [managed.sys.executable, '-m', 'agent.managed_worker'], None, True)
+        [managed.own_python(), '-m', 'agent.managed_worker'], None, True)
 
 
 @pytest.mark.platforms('linux')

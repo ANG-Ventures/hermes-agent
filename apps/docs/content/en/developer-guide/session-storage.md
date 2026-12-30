@@ -444,7 +444,8 @@ _CHECKPOINT_EVERY_N_WRITES = 50
 When a writer exhausts its budget the turn ends with
 `session_persistence_failed:locked` and, on Linux, `persistence/sqlite/_state/lockowners.py`
 logs a WARNING naming the process that held the lock at that moment
-(`PID 594094 (hermes --worktree --yolo) holds WAL write lock on state.db-shm`),
+(`PID 594094 (python3.11) holds WAL write lock on state.db-shm`: the executable, never the arguments or the
+process title, which can hold a password),
 read from `/proc/locks` — SQLite's byte-range `fcntl` locks encode the lock kind
 in their offset (`state.db-shm` byte 120 = WAL write, 121 = checkpoint,
 123-127 = read slots; the 1 GiB pending-byte page on `state.db` = rollback-journal
@@ -457,7 +458,7 @@ no `/proc/locks`. So every `SessionDB` writer also keeps a holder-side ledger:
 a write transaction (or VACUUM) still open after 2s is recorded as `holding`,
 and its end is recorded with its duration, in `state.db.lockholders/<pid>.json`
 (latest hold per process, files older than a day are removed). The deadline
-WARNING lists both sources, e.g. `PID 4242 (hermes gateway run) held the write
+WARNING lists both sources, e.g. `PID 4242 (python3.11) held the write
 lock for 74s (prune_sessions), released 3s ago`. A turn stopped as `locked` names
 the refused write, how long it waited and that holder at the end of its stop
 message. Each such turn also adds one line (surface, session, write, seconds

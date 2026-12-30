@@ -1,8 +1,8 @@
 """One row per run a cron job owes: the ``occurrences`` table of ``cron/runtime_state.db``
 (docs/ontology/a1-providers-messages-cron.md, section 9; the table is in ``runtime_state._SCHEMA``).
 
-Every function takes the connection of an open ``cron.jobs._runtime_txn()``, under the jobs lock, so an
-occurrence and the job's run row change together or not at all. Nothing here commits.
+Writers take the open occurrence transaction under the jobs lock. The slot mirror follows the
+committed job fields; active_row reads that mirror for the on-mode planners. Nothing here commits.
 
 ``owner`` names one acquisition, not one scheduler: ``claim_owner()``, taken new for each claim, in the form of
 ``fire_claim["by"]`` (``cron.jobs._machine_id()``, then a random token). The first part says which scheduler has the
@@ -192,3 +192,53 @@ def prune(conn: sqlite3.Connection, *, keep_per_job: int = 50) -> int:
             " UNION SELECT id, retry_of FROM closed WHERE nth <= ? OR (state='done' AND nth_alike=1)"
             " UNION SELECT o.id, o.retry_of FROM kept JOIN occurrences o ON o.id=kept.parent)"
             " SELECT id FROM kept)", (keep_per_job,)).rowcount
+
+
+def record_comparison(conn: sqlite3.Connection, mismatches: int) -> None:
+    """Count every committed comparison, not just the first warning per process."""
+    conn.execute("CREATE TABLE IF NOT EXISTS occurrence_stats (id INTEGER PRIMARY KEY, "
+                 "writes INTEGER NOT NULL, mismatches INTEGER NOT NULL, last_write TEXT NOT NULL)")
+    conn.execute("INSERT INTO occurrence_stats VALUES(1, 1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                 "writes=writes+1, mismatches=mismatches+excluded.mismatches, last_write=excluded.last_write",
+                 (mismatches, _now()))
+
+
+def set_hold(conn: sqlite3.Connection, occ_id: str, reason: HoldReason, until: str) -> None:
+    with _store_errors():
+        conn.execute("UPDATE occurrences SET state='held', hold_reason=?, not_before=?, updated_at=? "
+                     "WHERE id=? AND state IN ('due','held') AND (hold_reason IS NOT ? OR not_before IS NOT ?)",
+                     (reason, until, _now(), occ_id, reason, until))
+
+
+def active_row(job: dict, *, state: State, at: Optional[str] = None) -> Optional[Occurrence]:
+    """C3 readers. A missing mirror (off, initial migration or interrupted second commit)
+    leaves the committed marker in charge. Never authorize a replay from a stale row alone."""
+    from cron import jobs, runtime_state
+    from hermes_cli.record_switch import profile_mode
+
+    directory = jobs._current_cron_store().cron_dir
+    if not job.get("id") or profile_mode("cron_occurrences", directory.parent) != "on":
+        return None
+    with runtime_state.connect(directory, create=False) as conn:
+        if conn is None:
+            return None
+        return next((r for r in open_for(conn, str(job["id"])) if r.state == state
+                     and (at is None or r.due_at == scheduled_instant(at))), None)
+
+
+def stamp_interruption(conn: sqlite3.Connection, jid: str, job: dict, key: str) -> None:
+    """Use the original interruption time, never the boot time, for the age limit."""
+    replay = job.get("replay_pending")
+    marker = replay or job.get("restart_requeue")
+    if not isinstance(marker, dict):
+        return
+    at = scheduled_instant(marker.get("marked_at" if replay else "at"))
+    if not at:
+        return
+    cut = next((r for r in open_for(conn, jid) if r.state == "interrupted"), None)
+    if cut is None:
+        # The watchdog may have spooled this request before shadow was enabled.
+        cut = plan(conn, jid, at, "manual", schedule_key=key)
+        move(conn, cut.id, expect="due", to="interrupted")
+    conn.execute("UPDATE occurrences SET execution_id=coalesce(?, execution_id), updated_at=? WHERE id=?",
+                 (marker.get("run_id"), at, cut.id))

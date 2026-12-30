@@ -10,12 +10,22 @@ CLOSE_KINDS = ("completed", "superseded", "duplicate", "external", "abandoned", 
 LANDINGS = ("not_expected", "pending", "merged", "live", "abandoned", "unknown")
 
 
-def record_close(conn, task_id, kind, *, archive=False):
+# What a completion's metadata may claim. ``superseded`` and ``external`` need the evidence complete_task checks.
+_CLAIMED_KINDS = ("completed", "duplicate", "abandoned", "not_needed")
+
+
+def completion_kind(run_outcome, metadata):
+    """The close kind of a completion: its validated outcome, refined by metadata only for a plain ``completed``."""
+    claimed = metadata.get("close_kind") if isinstance(metadata, dict) else None
+    return claimed if run_outcome == "completed" and claimed in _CLAIMED_KINDS else run_outcome
+
+
+def record_close(conn, task_id, kind, *, keep=False):
+    """Store why the card closed; None when it reopens. ``keep``: a stored kind stays (archiving a done card)."""
     if kind is not None and kind not in CLOSE_KINDS:
-        kind = "completed"
-    # Archiving an already completed card must not replace its close reason.
+        raise ValueError(f"unknown close kind {kind!r}")
     records.write(conn, "landing", lambda: conn.execute(
-        "UPDATE tasks SET close_kind=? WHERE id=? AND (NOT ? OR close_kind IS NULL)", (kind, task_id, archive)))
+        "UPDATE tasks SET close_kind=? WHERE id=? AND (NOT ? OR close_kind IS NULL)", (kind, task_id, keep)))
 
 
 def implementing(conn, task_id):

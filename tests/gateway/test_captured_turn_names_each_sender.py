@@ -6,6 +6,7 @@ store); only the model call is faked. Dana opens the turn, somebody writes while
 
 import asyncio
 import importlib
+import inspect
 import re
 import time
 from types import SimpleNamespace
@@ -51,7 +52,8 @@ def documents(monkeypatch, tmp_path, request):
     """``await documents(mode, *others)``: the stored texts, oldest first, when *others* write into the turn of
     *opener* (Dana), and *then* corrects the turn after it. A plain string is written by a Desktop or API client, which
     hands the agent its text without a sender. *during* ``(agent, runner)`` runs behind the first writers, *after*
-    ``(adapter)`` when the turn is over; whatever is queued then runs too, each item as a turn."""
+    ``(adapter)`` when the turn is over; whatever is queued then runs too, each item as a turn. *arrives*: a turn's text
+    is prepared as an arriving message's is (the ``[Name]`` in front). *opener* may be an event."""
     import run_agent
     real_agent = run_agent.AIAgent
     (_, store, _), new_provider = request.getfixturevalue("stores"), request.getfixturevalue("make")
@@ -62,10 +64,12 @@ def documents(monkeypatch, tmp_path, request):
     monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {
         "api_key": "fake", "base_url": "http://127.0.0.1:1/v1", "provider": "openai-compat"})
 
-    async def run(mode, *others, attribute=True, rounds=1, then=(), opener=DANA, during=None, after=None):
+    async def run(mode, *others, attribute=True, rounds=1, then=(), opener=DANA, during=None, after=None,
+                  arrives=False):
+        opener = opener if isinstance(opener, MessageEvent) else _event(*opener)
         provider = new_provider("hindsight", attribute_turns=attribute)
         provider.initialize("s", platform="telegram", user_id="U1", user_name="Dana Example",
-                            chat_type=_event(*opener).source.chat_type)
+                            chat_type=opener.source.chat_type)
         manager = MemoryManager()
         manager.add_provider(provider)
         adapter = _Adapter()
@@ -101,14 +105,18 @@ def documents(monkeypatch, tmp_path, request):
             _interruptible_streaming_api_call = _interruptible_api_call
 
         monkeypatch.setattr(run_agent, "AIAgent", Agent)
-        event, turn, queued = _event(*opener), runner._session_state(KEY).turn, runner._session_state(KEY).conversation.queued_events
+        event, turn, queued = opener, runner._session_state(KEY).turn, runner._session_state(KEY).conversation.queued_events
         while event is not None:
             turn.event, turn.started_ts = event, time.time()
+            text = event.text if not arrives else await runner._prepare_profile_scoped_inbound_message_text(
+                event=event, source=event.source, history=[], session_key=KEY, session_id="s")
             with scoped_turn_actor(event, turn):
-                await runner._run_agent(message=event.text, context_prompt="", history=[], source=event.source,
+                await runner._run_agent(message=text, context_prompt="", history=[], source=event.source,
                                         session_id="s", session_key=KEY)
             if after:
-                after, _ = None, after(adapter)
+                after, done = None, after(adapter)
+                if inspect.isawaitable(done):
+                    await done
             event = adapter._pending_messages.pop(KEY, None) or (queued.pop(0) if queued else None)
         assert manager.flush_pending(timeout=10)
         _drain(provider._get_capture_pipeline())
