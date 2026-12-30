@@ -60,7 +60,7 @@ async def test_a_queued_follow_up(inbox, tmp_path, monkeypatch):
                             session_key=followup.SESSION_KEY)
     assert followup._TwoTurnAgent.calls == ["first", "B please"]
     [note] = [note for notes in seen for note in notes]
-    assert "A47" in note and f"telegram:{CHAT}:m2" in note
+    assert "A47" in note and "telegram:default:m2" in note
 
 
 @pytest.mark.asyncio
