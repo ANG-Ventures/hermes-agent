@@ -1395,12 +1395,11 @@ def _connect_lease(identity: Any, klass: Any = None) -> Optional[str]:
 def _fallback_call(fn_name: str, arg_defaults: Dict[str, Any], extra_kw: tuple = ()):
     """Adapter from the registry's ``(args, kw)`` to ``<fn_name>(**schema_args, task_id=...)``;
     the function is looked up in module globals at call time so monkeypatching works."""
-    def call(args, kw):
+    def run(args, kw, named_choice):
         # t_db491366: refuse before any session/CDP discovery when the operator's browser
         # cannot exist here (placed kanban worker, or a dead loopback endpoint).
         from tools.rail_preflight import browser_capability_error, browser_rail_error
         # acquiring a lease is identity work even before any override exists (#477 split)
-        named_choice = str(args.get("browser") or "").strip() if fn_name == "browser_navigate" else ""
         rail = ((named_choice and _choose_named_browser(named_choice, args))
                 or browser_capability_error(identity=bool(args.get("lease_identity")))
                 or (args.get("lease_identity") and _connect_lease(args["lease_identity"], args.get("lease_class")))
@@ -1416,6 +1415,17 @@ def _fallback_call(fn_name: str, arg_defaults: Dict[str, Any], extra_kw: tuple =
         if args.get("lease_identity"):
             out = _with_lease_info(out)
         return _with_named_browser(out) if fn_name == "browser_navigate" else out
+
+    def call(args, kw):
+        if fn_name != "browser_navigate":
+            return _with_dropped_choice(run(args, kw, ""))
+        named_choice = str(args.get("browser") or "").strip()
+        if not named_choice:
+            named.end_pick()
+        try:
+            return _with_dropped_choice(run(args, kw, named_choice))
+        finally:
+            named.end_call()
     return call
 
 
@@ -1432,17 +1442,37 @@ def _with_named_browser(out: str) -> str:
     return _dumps({**json.loads(out), "browser": name}) if name else out
 
 
+def _with_dropped_choice(out: Any) -> Any:
+    """Say once that the browser this chat remembered is explicit-only now, then forget it."""
+    name = named.dropped_choice()
+    if not name:
+        return out
+    try:
+        res = json.loads(out)
+    except (TypeError, ValueError):
+        return out  # a native screenshot: the next text answer says it
+    if not isinstance(res, dict):
+        return out
+    named.forget()
+    used = f"browser {now!r}" if (now := named.chosen()) else "the ordinary browser"
+    return _dumps({**res, "browser_note": f"This chat no longer stays on browser {name!r}, which is used only when a "
+                                          f"browser_navigate names it: this call went to {used}."})
+
+
 def _navigate_schema_overrides() -> dict[str, Any]:
     """The ``browser`` argument, advertised only on a profile with ``browser.named_browsers``."""
     names = sorted(named.named_browsers())
     if not names:
         return {}
+    explicit = ", ".join(name for name in names if name in named.explicit_only())
+    not_remembered = (f" Never remembered: {explicit}. Naming it holds for this call and the other browser tools in "
+                      "the same turn, until a browser_navigate without this argument.") if explicit else ""
     params: Any = _BROWSER_SCHEMA_MAP["browser_navigate"]["parameters"]
     return {"parameters": {**params, "properties": {**params["properties"], "browser": {
         "type": "string", "enum": [*names, named.ORDINARY],
         "description": "Named local browser to use, each with its own signed-in account. Remembered for this chat: "
                        f"every browser tool stays on it until another is named. '{named.ORDINARY}' returns to the "
-                       "ordinary browser. If it is closed the call fails; no other browser is used.",
+                       "ordinary browser. If it is closed the call fails; no other browser is used." + not_remembered,
     }}}}
 
 

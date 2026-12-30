@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent import inline_tool_executors
+from agent.aux_accounting import set_blackbox_turn
 from agent.delegation_context import delegated_child_context
 from browser import named
 from browser.supervisor import SUPERVISOR_REGISTRY
@@ -83,9 +84,10 @@ def rig(monkeypatch):
         browser.close()
 
 
-def _call(chat: str, tool: str, *, child: str = "", **args) -> dict:
+def _call(chat: str, tool: str, *, child: str = "", turn: str = "", **args) -> dict:
     def run():
         set_session_vars(session_key=chat, session_id=f"sid-{chat}")
+        set_blackbox_turn(object(), turn)
         if child:
             with delegated_child_context(child):
                 return registry.dispatch(tool, args, task_id=child)
@@ -409,3 +411,121 @@ def test_empty_map_changes_nothing(rig):
 def test_the_argument_lists_the_configured_names(rig):
     spec = bt._navigate_schema_overrides()["parameters"]["properties"]["browser"]
     assert spec["enum"] == ["shop", "work", "default"]
+
+
+# --- browser.named_browsers_explicit_only: ``shop`` is one signed-in window nobody may land in unasked ---
+
+
+@pytest.fixture
+def explicit(rig):
+    """``shop`` is explicit-only; ``reached()``: the browsers commands went to since it was last asked (None: ordinary)."""
+    _explicit_only(rig, ["shop"])
+
+    def reached() -> list:
+        seen = [cdp for _task, command, cdp in rig.commands if command != "close"]
+        rig.commands.clear()
+        return seen
+    rig.reached = reached
+    return rig
+
+
+def _explicit_only(rig, names) -> None:
+    _configure({"named_browsers": {"work": rig.work.url, "shop": rig.shop.url}, "cloud_provider": "local",
+                "named_browsers_explicit_only": names})
+
+
+@pytest.mark.parametrize("before", ["", "work"])
+@pytest.mark.parametrize("turns", [("t1", "t1"), ("t1", "t2"), ("", "")])
+def test_explicit_only_browser_is_never_the_default_of_a_later_navigate(explicit, before, turns):
+    """The fault: a public page opened, no browser named, in the signed-in window."""
+    if before:
+        _call("A", "browser_navigate", url=PAGE, browser=before)
+    explicit.reached()
+    out = _call("A", "browser_navigate", turn=turns[0], url=PAGE, browser="shop")
+    assert out["success"] and out["browser"] == "shop" and set(explicit.reached()) == {explicit.shop.ws}
+    out = _call("A", "browser_navigate", turn=turns[1], url=PAGE)
+    assert out["success"] and out.get("browser", "") == before and "browser_note" not in out
+    assert set(explicit.reached()) == {explicit.work.ws if before else None}
+
+
+@pytest.mark.parametrize("before", ["", "work"])
+def test_other_tools_reach_the_explicit_page_until_the_turn_ends(explicit, before):
+    if before:
+        _call("A", "browser_navigate", url=PAGE, browser=before)
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    explicit.reached()
+    tools = (("browser_snapshot", {}), ("browser_click", {"ref": "@e1"}), ("browser_type", {"ref": "@e1", "text": "x"}))
+    for tool, args in tools:
+        assert _call("A", tool, turn="t1", **args)["success"]
+        assert set(explicit.reached()) == {explicit.shop.ws}, tool
+    _call("B", "browser_snapshot", turn="t1")  # another chat is not moved
+    assert set(explicit.reached()) == {None}
+    _call("A", "browser_snapshot", turn="t2")
+    assert set(explicit.reached()) == {explicit.work.ws if before else None}
+
+
+def test_an_unnamed_navigate_ends_the_explicit_choice_for_the_rest_of_the_turn(explicit):
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    _call("A", "browser_navigate", turn="t1", url=PAGE)
+    explicit.reached()
+    _call("A", "browser_click", turn="t1", ref="@e1")
+    assert set(explicit.reached()) == {None}
+
+
+def test_a_closed_explicit_browser_fails_and_leaves_no_choice(explicit):
+    explicit.shop.close()
+    out = _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    assert "'shop' is closed" in out["error"]
+    assert "'shop' is closed" in _call("A", "browser_click", turn="t1", ref="@e1")["error"]
+    assert explicit.reached() == []
+    assert _call("A", "browser_navigate", turn="t1", url=PAGE)["success"] and set(explicit.reached()) == {None}
+
+
+def test_a_subagent_does_not_start_on_the_chats_explicit_browser(explicit):
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    explicit.reached()
+    assert "browser" not in _call("A", "browser_navigate", child="kid", turn="k1", url=PAGE)
+    assert set(explicit.reached()) == {None}
+
+
+def test_compression_inside_the_turn_keeps_the_explicit_page(explicit):
+    def cli(session_id: str, tool: str, **args) -> dict:
+        def run():
+            set_session_vars(session_id=session_id)
+            set_blackbox_turn(object(), "t1")
+            return registry.dispatch(tool, args, task_id="task")
+        return json.loads(contextvars.Context().run(run))
+    cli("old", "browser_navigate", url=PAGE, browser="shop")
+    explicit.reached()
+    named.carry_choice("old", "new")
+    cli("new", "browser_snapshot")
+    assert set(explicit.reached()) == {explicit.shop.ws}
+
+
+@pytest.mark.parametrize("first,args", [("browser_navigate", {"url": PAGE}), ("browser_snapshot", {})])
+def test_a_choice_stored_before_the_name_became_explicit_only_is_dropped_and_said_once(rig, first, args):
+    _call("A", "browser_navigate", url=PAGE, browser="shop")
+    _explicit_only(rig, ["shop"])
+    rig.commands.clear()
+    out = _call("A", first, turn="t1", **args)
+    assert out["success"] and "browser" not in out
+    assert "'shop'" in out["browser_note"] and "ordinary browser" in out["browser_note"] and "\n" not in out["browser_note"]
+    assert {cdp for _task, command, cdp in rig.commands if command != "close"} == {None}
+    assert "browser_note" not in _call("A", "browser_navigate", turn="t1", url=PAGE)
+
+
+def test_a_bare_name_in_the_config_is_explicit_only_too(rig):
+    """``named_browsers_explicit_only: shop``: a missing pair of brackets must not open the window to every page."""
+    _explicit_only(rig, "shop")
+    _call("A", "browser_navigate", url=PAGE, browser="shop")
+    assert "browser" not in _call("A", "browser_navigate", url=PAGE)
+
+
+def test_the_argument_says_which_names_are_not_remembered(rig):
+    def description() -> str:
+        return bt._navigate_schema_overrides()["parameters"]["properties"]["browser"]["description"]
+    plain = description()
+    _explicit_only(rig, ["shop"])
+    assert description().startswith(plain) and "shop" in description()[len(plain):]
+    _explicit_only(rig, [])
+    assert description() == plain

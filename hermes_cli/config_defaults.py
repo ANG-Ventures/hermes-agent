@@ -558,6 +558,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "refuse_identity_sites": True,  # refuse sites browser_route.py marks refuse-builtin (tools/browser_identity_route.py)
         "cdp_url": "",  # persistent CDP endpoint for attaching to an existing Chromium/Chrome
         "named_browsers": {},  # {name: "http://127.0.0.1:<port>"} a chat picks from by name (browser/named.py)
+        "named_browsers_explicit_only": [],  # names from named_browsers a chat never stays on: used only when named
         # Consent to browse with the user's REAL logins locally: runs on a Hermes-managed SNAPSHOT
         # of the ACTIVE default-Chromium profile (Local State -> profile.last_used; cookies, logins,
         # prefs copied and re-synced per fresh session) driven by Hermes' packaged Chromium. The
