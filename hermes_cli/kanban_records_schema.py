@@ -518,22 +518,17 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
     conn.execute("UPDATE pr_holds SET set_proof = 'imported', lifted_at = NULL, lifted_by = NULL, "
                  "lifted_head = NULL, lift_reason = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
-    # A ruling author without a stamp must not read as a local ruling from before the switch. _may_dispatch asks for the
-    # 'imported' events too, but gc_events prunes those of closed cards.
-    from hermes_cli.kanban_worker_policy import RULING_AUTHORS
-
-    conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL OR "
-                 f"lower(author) IN ({','.join('?' * len(RULING_AUTHORS))})", tuple(RULING_AUTHORS))
+    conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
     conn.execute("DELETE FROM board_identity")
     ensure_identity(conn, slug)
     conn.execute("UPDATE board_identity SET source_board_id = ?", (source_board_id,))
 
 
-def is_imported(conn: sqlite3.Connection) -> bool:
-    """Whether this board came from an archive: the import marks every card, or names the source board."""
-    return bool(conn.execute(
-        "SELECT EXISTS (SELECT 1 FROM task_events WHERE kind = 'imported') "
-        "OR EXISTS (SELECT 1 FROM board_identity WHERE source_board_id IS NOT NULL)").fetchone()[0])
+def is_default_board(conn: sqlite3.Connection) -> bool:
+    """The one board no archive was ever imported as (``kanban_transfer._reserve_slug``). Of any other board nothing
+    lasting says it was not: ``gc_events`` prunes the 'imported' events, and an old archive named no source board."""
+    row = conn.execute("SELECT slug FROM board_identity").fetchone()
+    return row is not None and row[0] == "default"
 
 
 def _set_origin(conn: sqlite3.Connection, task_id: str, name: str, value: str, *, source: str,

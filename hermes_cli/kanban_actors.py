@@ -161,8 +161,12 @@ def resolve(label) -> Actor:
     except (OSError, RegistryError):
         registry = None
     bare, authority = _split(label)
-    # A registry that leaves an operator's row out does not take the operator's authority away: every card would strand.
-    actor = (registry.by_label.get(bare) if registry else None) or FALLBACK.by_label.get(bare)
+    actor = registry.by_label.get(bare) if registry else None
+    if actor is None:
+        # A registry that leaves an operator's row out does not take the operator's authority away: every card would
+        # strand. A row that is there decides for all its labels, also those it does not list.
+        known = FALLBACK.by_label.get(bare)
+        actor = known if known and (registry is None or known.id not in registry.by_label) else None
     if actor is not None:
         return actor if authority else replace(actor, operator=False)
     if registry is not None:

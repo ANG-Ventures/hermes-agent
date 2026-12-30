@@ -28,7 +28,7 @@ from typing import Optional
 
 from hermes_cli import kanban_actors
 from hermes_cli.kanban_identity import actor_answer, actor_evaluation, actor_mode, inherited_card, resolve_actor
-from hermes_cli.kanban_records_schema import is_imported
+from hermes_cli.kanban_records_schema import is_default_board
 
 # Statuses whose creation intent is "queue this for work". Only these are
 # overridden — an explicit ``blocked`` (the human-ops/R3 gate) or an already
@@ -258,11 +258,11 @@ def _may_dispatch(conn, comment) -> bool:
     never authorized dispatch, even if its signer is a ruling author.
 
     No stamp at all is a comment from before the switch: the label was the rule then, and stays it for that comment.
-    A writer under the switch always stamps. On an imported board no stamp says nothing: the archive's comments may
-    have none either, so there a ruling needs proof."""
+    A writer under the switch always stamps. Only on the default board: any other may have been imported, and an
+    archive's comments may have no stamp either, so there a ruling needs proof."""
     proof = comment["actor_proof"]
     if proof is None:
-        return not is_imported(conn)
+        return is_default_board(conn)
     return (
         proof in ("gateway", "token") and kanban_actors.may_rule(resolve_actor(comment["author"]), proof))
 

@@ -193,12 +193,13 @@ def test_ruling_needs_both_old_label_and_proof(home, caplog, monkeypatch):
         assert ruling()["comment_id"] == 3
 
 
-def ruled_board(*comments):
+def ruled_board(*comments, slug="default"):
     db = sqlite3.connect(":memory:")
     db.row_factory = sqlite3.Row
     db.executescript("CREATE TABLE tasks(id, status, assignee); CREATE TABLE task_events(id,task_id,kind,payload);"
                      "CREATE TABLE task_comments(id INTEGER PRIMARY KEY,task_id,author,actor_proof);"
-                     "CREATE TABLE board_identity(source_board_id);")
+                     "CREATE TABLE board_identity(slug);")
+    db.execute("INSERT INTO board_identity VALUES (?)", (slug,))
     for parent, author, proof in comments:
         db.execute("INSERT INTO tasks SELECT ?,'triage','coder' WHERE NOT EXISTS (SELECT 1 FROM tasks WHERE id=?)",
                    (parent, parent))
@@ -239,21 +240,34 @@ def test_an_imported_board_brings_no_ruling(home):
     rec.switch(home, actors="on")
     with kb.connect_closing() as own, kb.connect_closing(board=target) as copy:
         assert policy.find_ruled_parent(own, [tid]) and not policy.find_ruled_parent(copy, [tid])
-        copy.execute("UPDATE task_comments SET actor_proof = NULL")   # as the import left it before it stamped rulings
-        assert not policy.find_ruled_parent(copy, [tid])
+        # As an import from before 2514 left it, once gc_events has pruned its events: nothing says "imported" any more.
+        copy.execute("UPDATE task_comments SET actor_proof = NULL")
+        copy.execute("UPDATE board_identity SET source_board_id = NULL")
+        copy.execute("DELETE FROM task_events")
+        assert policy.find_ruled_parent(own, [tid]) and not policy.find_ruled_parent(copy, [tid])
 
 
-@pytest.mark.parametrize("marker", [
-    "INSERT INTO task_events(task_id,kind) VALUES ('another-card','imported')",
-    "INSERT INTO board_identity VALUES ('brd_source')",
-])
-def test_a_board_imported_before_the_import_stamped_rulings_brings_none(home, marker):
-    """That import left the archive's comments unstamped, as a local ruling from before the switch is."""
-    rec.switch(home, actors="on")
-    with ruled_board(("old", "Apollo", None), ("proven", "apollo", "gateway")) as db:
-        assert policy.find_ruled_parent(db, ["old"])
-        db.execute(marker)
-        assert not policy.find_ruled_parent(db, ["old"]) and policy.find_ruled_parent(db, ["proven"])
+def test_only_the_default_board_keeps_a_ruling_without_a_stamp(home):
+    for slug, keeps in (("default", True), ("default-2", False)):
+        with ruled_board(("old", "Apollo", None), ("proven", "apollo", "gateway"), slug=slug) as db:
+            assert bool(policy.find_ruled_parent(db, ["old"])) == keeps
+            assert policy.find_ruled_parent(db, ["proven"])
+            db.execute("DELETE FROM board_identity")     # a snapshot or a copy
+            assert not policy.find_ruled_parent(db, ["old"])
+
+
+@pytest.mark.parametrize("listed", [True, False])
+def test_an_operator_row_decides_for_the_labels_it_leaves_out(home, listed):
+    path = home / "config/actors.json"
+    doc = json.loads(path.read_text())
+    doc["actors"] = [row for row in doc["actors"] if row["id"] != "apollo"]
+    if listed:
+        doc["actors"].append(dict(id="apollo", aliases=[], operator=False, kind="operator_agent", spawnable=False,
+                                  assignee_label=None))
+    path.write_text(json.dumps(doc))
+    assert kanban_actors.resolve("user").operator is kanban_actors.resolve("apollo").operator is not listed
+    with ruled_board(("p", "user", "token")) as db:
+        assert bool(policy.find_ruled_parent(db, ["p"])) is not listed
 
 
 def test_no_reader_takes_a_decorated_label_as_a_machine_but_one(home, monkeypatch):
@@ -390,6 +404,21 @@ def test_an_evaluation_wraps_plain_functions_only():
     for fn in (coroutine, generator, both):
         with pytest.raises(TypeError, match="cannot wrap"):
             ident.actor_evaluation()(fn)
+
+
+def test_a_childs_note_on_another_card_wakes_its_owner(home, monkeypatch):
+    """Stamped by the kernel: a delegated child's profile is a worker's, and no run is linked to the note."""
+    (home / "profiles/coder").mkdir(parents=True)
+    (home / "profiles/coder/config.yaml").write_text("{}")
+    kb.init_db()
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="parked")
+        cid = kb.add_comment(conn, tid, "coder (subagent)", "note")
+        assert tuple(conn.execute("SELECT actor_kind,actor_proof,run_id FROM task_comments WHERE id=?", (cid,)).fetchone()
+                     ) == ("worker", "none", None)
+        for mode in ("off", "shadow", "on"):
+            assert not owner_wake.machine_comment(
+                "coder (subagent)", "another-session", conn=conn, task_id=tid, comment_id=cid, mode=mode)
 
 
 def stamped_comment(conn, author, kind, proof, run_id=None):
