@@ -274,6 +274,8 @@ class MessageEvent:
     _senders: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(senders, text)`` of each unread steer this event's text joins (``inbound_record.leftover_writers``).
     _parts: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # Whether the gateway put a ``[Name]`` in front of the text its turn runs with; None before that step.
+    _sender_labelled: Optional[bool] = field(default=None, init=False, repr=False, compare=False)
     # The sender used the platform's own reply on ``reply_to_message_id`` (a Discord forward names its message too).
     # Set only by an adapter whose questions such a reply closes (``base_asks.reply_reached_turn``).
     native_reply: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)

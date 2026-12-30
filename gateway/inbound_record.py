@@ -25,8 +25,11 @@ import re
 from typing import Any, NamedTuple
 
 from agent.interrupt_control import steer_senders
-from agent.turn_author import NOTICE, UNKNOWN, joined_names, joint_senders, sender_names
+from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
+from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
+from gateway.session import is_shared_multi_user_session
+from gateway.session_identity import counted_alone, replace_source
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +131,7 @@ def mark_merged(target: Any, *others: Any) -> None:
             target._said = tuple(s for p in parts for s in p or ()) if typed else ()
         target._parts = None   # its text is no longer the joined steers
         target._senders = tuple(dict.fromkeys(s for e in (target, *others) for s in _senders(e)))
+        _share_merged(target, others)
     except Exception:
         pass
     meta = getattr(target, "metadata", None)
@@ -142,6 +146,48 @@ def mark_edited(event: Any) -> None:
     meta = getattr(event, "metadata", None)
     if isinstance(meta, dict) and isinstance(rec := meta.get(KEY), dict):
         event.metadata = {**meta, KEY: {**rec, "edited": True}}
+
+
+def _share_merged(target: Any, others: tuple) -> None:
+    """A batch is shared when one of its messages is, and only a failed member count when no message proves it. On a copy:
+    the messages keep their own source."""
+    said = [(e.source.shared_session, e.source.shared_unproven) for e in (target, *others)]
+    flags = (True, (True, False) not in said) if any(shared for shared, _unproven in said) else said[0]
+    if flags != said[0]:
+        target.source = replace_source(target.source, shared_session=flags[0], shared_unproven=flags[1])
+
+
+def recounted(live: Any, source: Any) -> None:
+    """A person's message whose chat's members could be counted ends the failed count *live* opened with, and one counted
+    at two ends an earlier count of more: text a client sends into that session goes by *live*'s source. Only for a
+    message a person sent (``_admit_native``): a wake counts nobody."""
+    was = getattr(live, "source", None)
+    if was is not None and was.shared_session and (
+            counted_alone(source) or (was.shared_unproven and not source.shared_unproven)):
+        live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False)
+
+
+def label_sender(config: Any, event: Any, source: Any, text: str) -> str:
+    """``[Name] text`` in a session shared across participants, so the agent can tell who spoke; the same label whether
+    the message opens a turn or lands mid-turn (steer / redirect). A client's text (``client_writers``) gets none: it
+    runs on the source of the chat's opener, who did not write it. Display names are attacker-influenceable: newlines
+    and control characters are neutralized, or a hostile name masquerades as a markdown section. On Slack the speaker's
+    verifiable ``<@U…>`` id rides along, a trusted target for "mention me" (#17916). A batch names each of its senders."""
+    from gateway.platforms.helpers import tag_safe_display_name
+    group_per_user, thread_per_user = session_isolation_flags(config, source.platform)
+    if not source.user_name or _senders(event) == UNKNOWN or not is_shared_multi_user_session(
+            source, group_sessions_per_user=group_per_user, thread_sessions_per_user=thread_per_user):
+        return text
+    senders = _senders(event)
+    people = {i or n: (i, n or i or UNKNOWN_SENDER) for i, n, *_bot in senders} if len(senders) > 1 else {
+        None: (source.user_id, source.user_name)}
+
+    def tag(sender_id: Any, name: str) -> str:
+        # The tag's own delimiters are dropped too, so a name can neither end the [Name] prefix early,
+        # forge bracketed structure, nor a second "| Slack user <@id>" span (#127053).
+        name = tag_safe_display_name(name)
+        return f"{name} | Slack user <@{sender_id}>" if source.platform == Platform.SLACK and sender_id else name
+    return f"[{' and '.join(tag(*who) for who in people.values())}] {text}"
 
 
 def _senders(event: Any) -> tuple:
@@ -202,19 +248,21 @@ def share_as_stored(runner: Any, source: Any) -> Any:
     is: the turn matters more than the name its memory carries."""
     try:
         store = getattr(runner, "session_store", None)
-        if store is not None and source.chat_type == "dm" and not source.shared_session:
+        if store is not None and source.chat_type == "dm" and (not source.shared_session or source.shared_unproven):
             entry = store.lookup_by_session_key(store._generate_session_key(source))
-            source.shared_session = getattr(getattr(entry, "origin", None), "shared_session", False) is True
+            if getattr(getattr(entry, "origin", None), "shared_session", False) is True:
+                source.shared_session, source.shared_unproven = True, False
     except Exception:  # noqa: BLE001 -- see above
         logger.warning("could not read whether chat %s is a group DM", getattr(source, "chat_id", None), exc_info=True)
     return source
 
 
 def turn_writers(source: Any) -> tuple:
-    """``(MessageEvent._parts, shared_chat)`` of the turn this context runs. Per turn: people join a room while its agent
-    is cached."""
+    """``(MessageEvent._parts, shared_chat, labelled)`` of the turn this context runs. Per turn: people join a room while
+    its agent is cached. *labelled*: whether the gateway put a ``[Name]`` in front of its text, None when nobody noted it."""
     from gateway.session_context import _SESSION_TURN_EVENT
-    return getattr(_SESSION_TURN_EVENT.get(), "_parts", None), shared_chat(source)
+    event = _SESSION_TURN_EVENT.get()
+    return getattr(event, "_parts", None), shared_chat(source), getattr(event, "_sender_labelled", None)
 
 
 def turn_author(api: Any, source: Any) -> tuple:
