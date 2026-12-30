@@ -37,7 +37,10 @@ def _cc():
 
 
 def _is_summary_marker(entry: Any) -> bool:
-    return isinstance(entry, dict) and bool(entry.get(COMPRESSED_SUMMARY_METADATA_KEY))
+    from session_rules.origin import reader
+    old = isinstance(entry, dict) and bool(entry.get(COMPRESSED_SUMMARY_METADATA_KEY))
+    facts = reader(entry)
+    return facts.choose(entry, "micro", old, facts.summary is not None) if facts else old
 
 
 def _is_micro_marker(entry: Any) -> bool:
@@ -191,7 +194,10 @@ class MicroCompactionMixin:
             # The summary input's own test: notices, background results, nudges and snapshots are not the user.
             if not (self._is_real_user_turn(message) and not is_user_role_scaffolding(message)):
                 continue
-            typed = typed_ask_text(message) or cc._typed_user_text(_content_text_for_contains(message.get("content")))
+            from session_rules.origin import reader
+            facts = reader(message)
+            content = facts.content if facts and facts.mode == "on" else message.get("content")
+            typed = typed_ask_text(message) or cc._typed_user_text(_content_text_for_contains(content))
             if typed.strip():
                 return cc._redact_compaction_text(typed.strip())[:_LANGUAGE_REFERENCE_CHARS]
         return ""

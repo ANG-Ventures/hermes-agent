@@ -119,6 +119,18 @@ def test_uncached_bound_from_the_measured_forks():
     assert ff.first_call_fault(0, 4_000) is None
 
 
+def test_a_first_call_that_read_all_the_parent_had_cached_is_no_miss(caplog):
+    """t_13861fa4: 20261229_001519_dc7fa5 read 376,803 of 376,803 cached; the 4,297 left are the parent's last answer, the
+    frame and the brief. One token short of the parent's cache with that much left is a miss."""
+    caplog.set_level(logging.WARNING)
+    parent = {**_WARM, "cached": 376_803}
+    _obs(_child(parent), usage=_usage(376_803, 381_100))
+    assert _lines(caplog, _COLD) == []
+    _obs(_child(parent), usage=_usage(376_802, 381_100))
+    assert len(_lines(caplog, _COLD)) == 1
+    assert ff.first_call_fault(0, 20_000, 0) == "uncached_bound"   # an OpenAI seat reports no cache write
+
+
 @pytest.mark.parametrize("parent,seat,model,cause", [
     ({**_WARM, "ts": _NOW - 56 * 60}, "sub-b", "m2", "cold_parent_expected"),
     (_WARM, "sub-b", "m2", "seat_differs"),

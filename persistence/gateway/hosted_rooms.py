@@ -525,7 +525,7 @@ class HostedRoomRepository(Protocol):
         ...
 
     def ensure_room_member_session(self, *, session_id: str, title: str) -> str:
-        """One write: an existing row must carry ``title`` and source ``bot_room``, else :class:`HostedRoomRefusal`; otherwise the sanitized title held by another session refuses :class:`HostedRoomRefusal`, else a hidden ``bot_room`` row is inserted. Returns ``session_id``."""
+        """One write: an existing row must carry ``title`` and source ``bot_room``, else :class:`HostedRoomRefusal`; otherwise the sanitized title held by another session refuses :class:`HostedRoomRefusal`, else a hidden ``bot_room`` row is inserted. While the messages of a deleted session of this id are still being removed (``SessionMaintenance.drop_deleted_rows``) it raises :class:`TransientStoreError`. Returns ``session_id``."""
         ...
 
     def rename_room(self, *, placement: HostedPlacement, room_id: str, event_id: str, name: str, now: float | None = None) -> Mapping[str, JsonValue]:

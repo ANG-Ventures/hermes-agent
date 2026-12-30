@@ -9,6 +9,10 @@ AC -> test:
                                 test_delegate_progress_window
   S3 unit: dead pid, unreadable start time, standby, standby/watchdog_tripped, draining
                                 test_delegate_takes_back_when_runner_not_progressing
+  t_43654652: a drain hands the lane to the next runner, for at most RUNNER_HANDOVER_MAX_S
+                                test_the_lane_waits_for_the_next_runner_until_the_bound,
+                                test_no_wait_for_a_runner_that_is_gone_or_never_had_the_lane,
+                                test_a_slot_due_in_the_handover_runs_once_and_is_no_failure
   S3 unit: knob false / missing / "true"     test_delegate_knob
   S3 unit: published field 1 / 0 / flipped mid-run (mutation: constant 1)
                                 test_published_delegation_field_follows_knob,
@@ -115,14 +119,15 @@ def _own_start():
 
 
 def _hb(home: Path, *, state="active", last_ok_s=10.0, at_s=1.0, pid=None, pid_start=None,
-        reason=None, tick_started=None):
+        reason=None, tick_started=None, drain_s=None):
     from cron.lanes import write_runner_heartbeat
 
     payload = {
         "at": (T0 - timedelta(seconds=at_s)).isoformat(),
         "pid": os.getpid() if pid is None else pid,
         "pid_start": _own_start() if pid_start is None else pid_start,
-        "state": state, "standby_reason": reason, "draining_since": None,
+        "state": state, "standby_reason": reason,
+        "draining_since": None if drain_s is None else (T0 - timedelta(seconds=drain_s)).isoformat(),
         "tick_started_at": tick_started,
         "last_ok_at": None if last_ok_s is None else (T0 - timedelta(seconds=last_ok_s)).isoformat(),
         "last_outcome": None, "code_sha": None,
@@ -178,6 +183,89 @@ def test_delegate_takes_back_when_runner_not_progressing(root, clock, monkeypatc
     assert lanes.delegate(root) is False
 
 
+def _gateway_lane(home):
+    """The lane one real gateway tick of *home* is given: ``"agent"``, or None for ``"all"``."""
+    from cron.scheduler_provider import _gateway_lane_tick_kwargs
+
+    return _gateway_lane_tick_kwargs(home)[0].get("lane")
+
+
+def _dead_pid():
+    p = subprocess.Popen(["true"])
+    p.wait()
+    return p.pid
+
+
+def test_the_lane_waits_for_the_next_runner_until_the_bound(root, clock):
+    """t_43654652: during a drain the gateway leaves the script lane alone, also once the runner has
+    exited, and takes it at ``RUNNER_HANDOVER_MAX_S`` when no next runner came."""
+    from cron import lanes
+    from hermes_cli.cron import script_lane_owner_line
+
+    bound = lanes.RUNNER_HANDOVER_MAX_S
+    _hb(root, state="draining", drain_s=5, last_ok_s=50)
+    assert _gateway_lane(root) == "agent"
+    assert "waiting for the next runner" in script_lane_owner_line(root)
+    _hb(root, state="draining", drain_s=bound, last_ok_s=bound + 45, at_s=100, pid=_dead_pid())
+    assert _gateway_lane(root) == "agent"
+    # Still heartbeating past the bound (a run it may not cut), or exited: both are taken over.
+    for pid in (os.getpid(), _dead_pid()):
+        _hb(root, state="draining", drain_s=bound + 1, last_ok_s=bound + 46, at_s=1, pid=pid)
+        assert _gateway_lane(root) is None
+        assert script_lane_owner_line(root).startswith("script lane: gateway")
+    _write_config(root, knob=False)
+    _hb(root, state="draining", drain_s=5, last_ok_s=50)
+    assert _gateway_lane(root) is None
+
+
+def test_no_wait_for_a_runner_that_is_gone_or_never_had_the_lane(root, clock):
+    from cron import lanes
+
+    stale = lanes.RUNNER_PROGRESS_STALE_S
+    assert stale + 1 < lanes.RUNNER_HANDOVER_MAX_S
+    # The heartbeat stopped being rewritten: gone by the staleness rule, before the full bound.
+    _hb(root, state="draining", drain_s=stale + 1, last_ok_s=stale + 40, at_s=stale + 1)
+    assert _gateway_lane(root) is None
+    # A runner writes ``draining`` for homes it only stood by on, and after it stopped progressing.
+    _hb(root, state="draining", drain_s=5, last_ok_s=None)
+    assert _gateway_lane(root) is None
+    _hb(root, state="draining", drain_s=5, last_ok_s=stale + 6)
+    assert _gateway_lane(root) is None
+
+
+@pytest.mark.parametrize("schedule, no_catch_up", [("* * * * *", False), ("56 11 * * *", True)])
+def test_a_slot_due_in_the_handover_runs_once_and_is_no_failure(
+        root, clock, monkeypatch, schedule, no_catch_up):
+    """The next runner's first scan runs what came due in the wait, a daily job that never catches up
+    included, with no failure recorded. The same lateness without a drain still skips that job."""
+    from cron import jobs as cj
+
+    slot = T0 - timedelta(seconds=240)
+
+    def scan(name):
+        extra = {"grace_minutes": 0} if no_catch_up else {}
+        job = cj.create_job(prompt="", schedule=schedule, name=name, script="ok.sh", no_agent=True,
+                            deliver="local", **extra)
+        with cj._jobs_lock():
+            jobs = cj.load_jobs()
+            next(j for j in jobs if j["id"] == job["id"])["next_run_at"] = slot.isoformat()
+            cj.save_jobs(jobs)
+        return job["id"], [j["id"] for j in cj.get_due_jobs(lane="script")]
+
+    (root / "scripts" / "ok.sh").write_text("true\n", encoding="utf-8")
+    monkeypatch.setattr(cj, "_hermes_now", lambda: T0)
+    _hb(root, state="draining", drain_s=250, last_ok_s=290, pid=_dead_pid())
+    job_id, due = scan("waited")
+    assert due == [job_id]
+    row = cj.get_job(job_id)
+    assert not row.get("last_error") and not row.get("last_status")
+    cj.remove_job(job_id)
+    if no_catch_up:
+        _hb(root, last_ok_s=10)
+        job_id, due = scan("missed")
+        assert due == []
+
+
 @pytest.mark.parametrize("knob, expected", [
     (True, True), (False, False), (None, False), ("'true'", False), ("1", False)])
 def test_delegate_knob(root, clock, knob, expected):
@@ -211,7 +299,7 @@ def test_delegate_reads_the_host_root_knob_from_a_profile_gateway(root, clock, m
 def test_knob_default_is_false():
     from hermes_cli.config_defaults import DEFAULT_CONFIG
 
-    assert DEFAULT_CONFIG["cron"]["script_runner"] == {"enabled": False}
+    assert DEFAULT_CONFIG["cron"]["script_runner"]["enabled"] is False
 
 
 # --- the published field ---------------------------------------------------------------------------
