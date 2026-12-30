@@ -397,6 +397,24 @@ def test_a_note_that_cannot_be_read_holds_up_no_other_delete_and_is_named_once(l
     _assert_whole(lcm_home)
 
 
+def test_what_the_context_engine_still_holds_goes_before_the_rows_are_all_gone(lcm_home, monkeypatch):
+    """The rows of a long chat take many ticks: the engine's copy, which a search returns, does not wait for them."""
+    import session_retention
+    from plugins import context_engine
+    monkeypatch.setattr(deleted_rows, "STEP_S", 0)
+    monkeypatch.setattr(session_retention, "CALLER_ROWS_BUDGET_S", 0)
+
+    def busy(*_a, **_k):
+        raise OSError("busy")
+    with open_persistence(profile_scope(home=lcm_home)) as store:
+        with monkeypatch.context() as patched:
+            patched.setattr(context_engine, "forget_sessions", busy)
+            _by_id(store, lcm_home)
+        assert "gone" in _in_the_engine(lcm_home) and store.maintenance.owed_deletes() == ()
+        assert finish_deletes(store, rows_budget_s=0) is False
+        assert _in_the_engine(lcm_home) == {"kept"} and _rows(store)["gone"] > 0
+
+
 # ── what stops a step ─────────────────────────────────────────────────────────
 
 
