@@ -501,13 +501,13 @@ def test_a_link_of_an_earlier_sync_is_not_the_cards_record(b, mover):
     steps = _syncs(b)
     assert b.fake.issues[b.iid]["state"] == f"state-{theirs.lower()}" and b.sent("IssueUpdate") == [], steps
     assert b.state == lo.CONFLICT and b.held[0].startswith(f"status_request local={ours} linear={theirs}"), steps
-    step = _release(b)
-    if step["exit"]:   # the hold did not say yet that the record was lost: named first
-        assert b.held == _asked(ours, theirs), step
-        step = _release(b)
-    assert step["exit"] == 0, step
+    held = b.held
+    if b.name != "large":   # there the hold is of a record that says the first one was lost, and has a release
+        written = len(b.sent("AttachmentCreate"))
+        assert _release(b)["exit"] == 2 and b.held == held and len(b.sent("AttachmentCreate")) == written
+    b.fake.person_edit(b.iid, state=f"state-{ours}")
     steps = _syncs(b)
-    assert (b.state, b.held, b.fake.issues[b.iid]["state"]) == (lo.CONFIRMED, [], f"state-{ours}"), steps
+    assert (b.state, b.held, b.sent("IssueUpdate")) == (lo.CONFIRMED, [], []), steps
     (record,) = b.fake.issues[b.iid]["attachments"].values()
     assert list(record["metadata"]["links"]) == [link] and _record(b)["status"] == ours
 

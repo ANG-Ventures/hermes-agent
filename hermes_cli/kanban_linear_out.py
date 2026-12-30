@@ -1549,7 +1549,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
     stands. ``agent``: the next flush sends the agent's text over what was found. ``person``: the found text is
     applied to the local card and the conflict cleared in ONE local transaction; the card is then pending until a
     flush reads Linear back equal to it. H1: ``person`` over a Linear description led by ``origin:`` is refused
-    (:data:`REFUSE_ORIGIN_LINE`); ``agent`` marks the card for the next flush, which sends the local text."""
+    (:data:`REFUSE_ORIGIN_LINE`); ``agent`` marks the card for the next flush, which sends the local text. An issue
+    without our record: ``kanban_linear_person.release_unrecorded``."""
     if stands not in ("agent", "person"):
         raise ValueError("stands must be 'agent' or 'person'")
     with board_sync_lock(conn):
@@ -1558,14 +1559,16 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             raise LinearOutRefused("linear_no_conflict", f"refused: {card} has no recorded conflict; nothing changed")
         row = conn.execute("SELECT remote_id FROM kanban_linear_out_sent WHERE kind = 'card' AND key = ?",
                            (card,)).fetchone()
-        from hermes_cli import kanban_linear_person as person
-        first, second, undecided = person.release_reads(transport, card, row and str(row[0]))
-        found = _texts(first)
-        if first is None or found is None or first != second:
-            raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
+        first, second = (transport.read("card", str(row[0])) if row else None for _ in range(2))
         reason = str(conn.execute("SELECT reason FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?",
                                   (card,)).fetchone()[0])
         from hermes_cli import kanban_linear_moves as moves, kanban_linear_person as person
+        unrecorded = person.release_unrecorded(transport, card, row and str(row[0]), reason, stands)
+        if unrecorded is not None:
+            first = second = unrecorded
+        found = _texts(first)
+        if first is None or found is None or first != second:
+            raise LinearOutRefused("linear_conflict_unstable", f"refused: {card}'s Linear text is not stable or absent")
         if reason.startswith("status_request ") or first.get("status_request") not in (None, write_back(conn, card)):
             return moves.release(conn, card, reason, first, stands)
         live = _guarded(first)
@@ -1574,7 +1577,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
         # equals), ``agent`` sends the local one over it. Otherwise the local priority stands either way.
         prior = _rows(conn, card).get("priority", (None,))[0]
         prior = first.get("initial_priority", prior)
-        held_priority = undecided or " priority " in f"{reason} " or prior not in (None, _guard("priority", live["priority"]))
+        held_priority = " priority " in f"{reason} " or (
+            prior is not None and prior != _guard("priority", live["priority"]))
         if getattr(transport, "person_edits", False):
             return person.release(conn, transport, card, reason, first, stands)
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
@@ -1612,7 +1616,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                              (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
                 kb.sync_body(conn, card, found["body"], local or "")
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
-    return {**found, "over": person.going_over(conn, card)}
+    return {**found, "over": person.going_over(conn, card, unrecorded is not None)}
 
 
 def _gating_parents(conn: sqlite3.Connection, task_id: str) -> list[str]:

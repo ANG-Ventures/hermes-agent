@@ -1,6 +1,7 @@
 """t_e8b33dc7: a card is held, then its Linear issue loses our record. No sync puts the record back, for every flush skips a held
-card, so ``linear-release`` does it: either side ends the hold, for an issue of ours and for one a person created. Offline: the
-recorded GraphQL fake, synthetic boards and text under ``tmp_path``.
+card, so ``linear-release --stands agent`` does it, for an issue of ours and for one a person created. ``--stands person`` is
+refused: nothing says any more which of Linear's values a person set. Offline: the recorded GraphQL fake, synthetic boards and
+text under ``tmp_path``.
 """
 from __future__ import annotations
 
@@ -8,19 +9,20 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_transport as lt
+from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_person as person, kanban_linear_transport as lt
 from tests.hermes_cli import test_kanban_linear_person_edits as cards
 from tests.hermes_cli.linear_fake import PERSON
 from tests.hermes_cli.test_kanban_linear_lost_record import SEND, Answers
 from tests.hermes_cli.test_kanban_linear_masked_texts import LINE
 from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board, _candidate, _native
-from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS, _settled_before_the_field
+from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS
 from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, Board
 from tests.hermes_cli.test_kanban_linear_person_edits_one_rule import _deaf
 from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
-LOCAL = {0: 0, 1: 90, 2: 70}   # the local priority of an imported bucket
+TITLE_HELD = (lo.CONFLICT, "person_edit title")
+SAME = "; the priority is the same on both sides"
 
 
 class Card:
@@ -73,6 +75,38 @@ class Card:
         steps = self.sync(1)
         assert self.state == (lo.CONFLICT, "person_edit title"), steps
 
+    def set_status(self, status):
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, self.card))
+
+    def agree(self):
+        """A person's issue keeps the state it was taken in with, and beside a lost record that differs like any other."""
+        with kb.connect_closing() as conn:
+            self.person(state=f"state-{kb.get_task(conn, self.card).status}")
+
+    def lose_record(self):
+        """The hold for the title, both sides with one status, and no record any more."""
+        self.held_for_its_title()
+        self.agree()
+        self.records.clear()
+        self.start = len(self.fake.requests)
+
+    def link(self):
+        with kb.connect_closing() as conn:
+            parent = kb.create_task(conn, title="bravo card", body="")
+            kb.link_tasks(conn, parent, self.card, kind="derived-from")
+        return f"{parent}>{self.card}"
+
+    def refused(self, stands, code):
+        """The release is refused with ``code``, nothing is sent and the hold stays."""
+        records, issue, state = dict(self.records), dict(self.fake.issues[self.iid]), self.state
+        start = len(self.fake.requests)
+        step = self.release(stands)
+        assert step["exit"] == 2 and f"linear-release: {code}: " in step["stderr"], step
+        assert [op for op, _ in self.fake.requests[start:] if op not in ("Viewer", "Issue")] == []
+        assert (self.records, self.fake.issues[self.iid], self.state) == (records, issue, state)
+        return step["stderr"]
+
     def sent(self, op):
         return [v for o, v in self.fake.requests[self.start:] if o == op]
 
@@ -98,7 +132,7 @@ def _persons(board, tmp_path, monkeypatch):
 
 
 KINDS = {"own": _own, "persons": _persons}
-ALL = [(kind, board) for kind in KINDS for board in BOARDS] + [("own", "person_edits")]   # refused beside a person's issue
+ALL = [(kind, board) for kind in KINDS for board in BOARDS]
 
 
 @pytest.fixture(params=ALL, ids="-".join)
@@ -109,73 +143,162 @@ def c(request, tmp_path, monkeypatch, all_assignees_spawnable):
     return card
 
 
-@pytest.mark.parametrize("stands", ["agent", "person"])
-def test_a_release_ends_the_hold(c, stands):
-    c.held_for_its_title()
-    c.records.clear()
+def test_an_agent_release_ends_the_hold(c):
+    c.lose_record()
     c.sync()
-    assert c.state == (lo.CONFLICT, "person_edit title") and not c.records
-    step = c.release(stands)
+    assert c.state == TITLE_HELD and not c.records
+    step = c.release("agent")
     assert step["exit"] == 0, step
     steps = c.sync()
-    title = AGENT if stands == "agent" else HUMAN
-    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (title, c.priority), (title, 2)), (step, steps)
+    bucket = {75: 2, 0: 0}[c.priority]
+    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (AGENT, c.priority), (AGENT, bucket)), (step, steps)
     (record,) = c.records.values()
-    assert record["metadata"]["card"]["title"] == title
+    assert record["metadata"]["card"]["title"] == AGENT and record["metadata"]["card"]["priority"] == c.priority
 
 
-# --- what else moved while the card was held ---------------------------------------------------------------------------
+def test_a_person_release_is_refused_and_says_what_to_do(c):
+    """Prism 5b93466d6dd4, 55f2c5cf7520 and 6a632b4aeef5: nothing of an issue without our record goes into the card."""
+    c.lose_record()
+    c.edit(priority=10)
+    c.person(priority=0, description="alpha https://example.test/alpha", state="state-done")
+    before = c.local
+    for state in ("done", "agreed"):   # also after a release that was refused for the status
+        if state == "agreed":
+            c.agree()
+        said = c.refused("person", person.LOST_RECORD)
+        assert "lost our record" in said and "--stands agent" in said and "Edit the card" in said
+        c.sync()
+    assert c.local == before and (c.live, c.sent("IssueUpdate")) == ((HUMAN, 0), [])
 
-@pytest.mark.parametrize("stands", ["agent", "person"])
-def test_a_priority_the_hold_does_not_name_never_goes_over_the_persons_unsaid(c, stands):
-    """The person moves the priority after the hold was made. An agent release sends the board's over it and says so."""
-    c.held_for_its_title()
-    c.person(priority=1)
-    c.records.clear()
-    step = c.release(stands)
-    assert step["exit"] == 0, step
+
+# --- every refusal comes before the record -------------------------------------------------------------------------------
+
+def test_a_status_that_differs_refuses_the_release_until_both_agree(c):
+    c.lose_record()
+    c.set_status("ready")
+    c.person(state="state-done")
+    assert "Linear: Done, board: Ready" in c.refused("agent", "linear_status_request")
+    c.sync()
+    assert c.records == {} and c.sent("IssueUpdate") == [] and c.fake.issues[c.iid]["state"] == "state-done"
+    c.person(state="state-ready")
+    c.sync()
+    assert c.state == TITLE_HELD
+    assert c.release("agent")["exit"] == 0
     steps = c.sync()
-    decided = c.board != "person_edits"   # there a release decides what its hold names, and the poll imports the rest
-    if stands == "agent" and decided:
-        assert "over Linear's: title and priority" in step["stdout"]
-        assert (c.local, c.live) == ((AGENT, c.priority), (AGENT, {75: 2, 0: 0}[c.priority])), steps
+    assert (c.state, c.live[0], c.fake.issues[c.iid]["state"]) == ((lo.CONFIRMED, None), AGENT, "state-ready"), steps
+
+
+@pytest.mark.parametrize("c", [("persons", board) for board in BOARDS], indirect=True, ids="-".join)
+def test_the_state_a_persons_issue_was_taken_in_with_differs_too(c):
+    """Prism 8cf8df3cf073: Linear's status is no baseline of its own, so nothing says that the person never moved it."""
+    c.held_for_its_title()
+    c.records.clear()
+    assert "Linear: Todo, board: Triage" in c.refused("agent", "linear_status_request")
+    c.agree()
+    assert c.release("agent")["exit"] == 0
+    steps = c.sync()
+    assert (c.state, c.live[0], c.fake.issues[c.iid]["state"]) == ((lo.CONFIRMED, None), AGENT, "state-triage"), steps
+
+
+@pytest.mark.parametrize("seen", ["later_page", "foreign"])
+def test_no_record_is_written_over_one_that_may_be_there(c, seen):
+    c.held_for_its_title()
+    c.agree()
+    kept = dict(c.records)
+    if seen == "later_page":
+        c.fake.later_page = True
     else:
-        assert "priority" not in step["stdout"]
-        assert (c.local[1], c.live[1]) == (LOCAL[1], 1), steps
-    assert c.state == (lo.CONFIRMED, None), steps
+        c.records.clear()
+        url = f"{lt.URL_ROOT}synthetic-other/t_00000009"
+        c.records[url] = {**next(iter(kept.values())), "url": url}
+    assert "card_attachments_unproven" in c.refused("agent", "linear_conflict_unstable")
+    if seen == "later_page":
+        c.fake.later_page = False
+        assert c.release("agent")["exit"] == 0
 
 
-@pytest.mark.parametrize("stands", ["agent", "person"])
-def test_a_priority_only_the_board_moved(c, stands):
-    """Ours was 2 on both sides, so the board's goes out. Of a person's issue the lost record alone said that 2 was theirs from the
-    start: the release decides on it, and says so."""
-    c.held_for_its_title()
-    c.edit(priority=10)
+@pytest.mark.parametrize("c", [("own", "plain"), ("own", "house-voice")], indirect=True, ids="-".join)
+def test_a_link_alone_on_a_first_page_refuses_the_release(c):
+    """Prism fca19d87978d: the two reads show a text, and more attachments are to come."""
     c.records.clear()
-    step = c.release(stands)
-    assert step["exit"] == 0, step
-    steps = c.sync()
-    if stands == "agent":
-        assert c.kind == "own" and c.board == "person_edits" or "over Linear's: title and priority" in step["stdout"], step
-    local, bucket = (LOCAL[2], 2) if (c.kind, stands) == ("persons", "person") else (10, 4)
-    assert (c.state, c.local[1], c.live[1]) == ((lo.CONFIRMED, None), local, bucket), (step, steps)
-
-
-@pytest.mark.parametrize("theirs", [0, 1])
-def test_the_persons_priority_stands_with_their_text_when_the_board_moved_its_own(c, theirs):
-    """0 is what the board had confirmed of an untouched card of a person's issue: it looks as if nobody had moved Linear's."""
+    c.link()
+    c.sync()
     c.held_for_its_title()
+    assert ["card" in r["metadata"] for r in c.records.values()] == [False]
+    node = type(c.fake)._node
+
+    def more(self, i):
+        got = node(self, i)
+        got["attachments"] = {**got["attachments"], "pageInfo": {"hasNextPage": True}}
+        return got
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(c.fake), "_node", more)
+        c.refused("agent", "linear_conflict_unstable")
+    assert c.state == TITLE_HELD
+
+
+def test_an_edit_between_the_last_two_reads_refuses_the_release(c):
+    c.lose_record()
+    node, reads = type(c.fake)._node, []
+
+    def moved(self, i):
+        reads.append(i["id"])
+        return {**node(self, i), **({"title": "a third title"} if len(reads) > 3 else {})}
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(c.fake), "_node", moved)
+        assert "issue_not_stable" in c.refused("agent", "linear_conflict_unstable")
+    assert len(reads) == 4
+
+
+def test_a_card_that_is_not_included_refuses_the_release(c):
+    c.lose_record()
+    included = lo.included
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(lo, "included", lambda conn, card: card != c.card and included(conn, card))
+        assert "card_not_included" in c.refused("agent", "linear_conflict_unstable")
+
+
+@pytest.mark.parametrize("landed", [False, True], ids=["not_landed", "reply_lost"])
+def test_a_record_write_that_fails_leaves_the_hold_and_only_an_agent_release(c, landed):
+    """Prism 5b93466d6dd4: a release that stopped after its write leaves a record that says nothing of whose anything is."""
+    c.lose_record()
+    c.edit(priority=10)
+    c.person(priority=0)
+    create = type(c.fake)._AttachmentCreate
+
+    def fails(self, v):
+        if landed:
+            create(self, v)
+        return {"attachmentCreate": None}, "synthetic attachment write failure"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(type(c.fake), "_AttachmentCreate", fails)
+        step = c.release("agent")
+    assert step["exit"] == 2 and "linear_conflict_unstable" in step["stderr"] and len(c.records) == landed, step
+    steps = c.sync()
+    assert c.state == TITLE_HELD and (c.local[1], c.live) == (10, (HUMAN, 0)), steps
+    c.refused("person", person.LOST_RECORD)
+    step = c.release("agent")
+    assert step["exit"] == 0 and "over Linear's: title and priority\n" in step["stdout"], step
+    steps = c.sync()
+    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (AGENT, 10), (AGENT, 4)), steps
+
+
+# --- what the release says ---------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("theirs,confirmed", [(1, True), (0, True), (2, True), (1, False)])
+def test_the_priority_is_named_whatever_the_hold_names(c, theirs, confirmed):
+    """Of a person's issue 0 is what the board had confirmed, so it looks as if nobody had moved Linear's."""
+    c.lose_record()
+    if not confirmed:
+        with kb.connect_closing() as conn, kb.write_txn(conn):
+            conn.execute("DELETE FROM kanban_linear_out_text WHERE card = ? AND field IN ('priority', 'linears_priority')", (c.card,))
     c.person(priority=theirs)
-    c.edit(priority=10)
-    c.records.clear()
-    step = c.release("person")
-    assert step["exit"] in (0, 3), step
-    if c.board == "person_edits":   # both changed it and the hold does not name it: a hold of its own
-        assert c.sync() and c.state == (lo.CONFLICT, f"person_edit priority local=10 linear={theirs}")
-        assert c.live == (HUMAN, theirs)
-        assert c.release("person")["exit"] == 0
+    bucket = {75: 2, 0: 0}[c.priority]
+    step = c.release("agent")
+    said = f"title{SAME}" if theirs == bucket else "title and priority"
+    assert step["exit"] == 0 and f"over Linear's: {said}\n" in step["stdout"], step
     steps = c.sync()
-    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (HUMAN, LOCAL[theirs]), (HUMAN, theirs)), (step, steps)
+    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (AGENT, c.priority), (AGENT, bucket)), steps
 
 
 def test_a_hold_of_the_priority_ends_too(c):
@@ -184,6 +307,7 @@ def test_a_hold_of_the_priority_ends_too(c):
     c.person(priority=1)
     steps = c.sync(1)
     assert c.state == (lo.CONFLICT, "person_edit priority local=10 linear=1"), steps
+    c.agree()
     c.records.clear()
     step = c.release("agent")
     assert step["exit"] == 0 and "over Linear's: priority\n" in step["stdout"], step
@@ -191,118 +315,32 @@ def test_a_hold_of_the_priority_ends_too(c):
     assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (title, 10), (issue_title, 4)), steps
 
 
-# --- a status that differs: only the lost record said whose move it was -------------------------------------------------
-
-def _status_differs(c):
-    c.held_for_its_title()
-    with kb.connect_closing() as conn, kb.write_txn(conn):   # out of intake: Linear's first state is no answer any more
-        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (c.card,))
-    c.person(state="state-done")
-    c.records.clear()
+DEFERRED = pytest.mark.parametrize("c", [*(("own", board) for board in BOARDS), ("persons", "large")], indirect=True, ids="-".join)
 
 
-@pytest.mark.parametrize("stands", ["agent", "person"])
-def test_a_status_that_differs_is_never_sent_unsaid_and_ends_when_both_agree(c, stands):
-    _status_differs(c)
-    step = c.release(stands)
-    assert step["exit"] == 2 and "linear_status_request" in step["stderr"], step
-    assert c.state[0] == lo.CONFLICT and c.sent("IssueUpdate") == [] and c.fake.issues[c.iid]["state"] == "state-done"
-    c.person(state="state-ready")
-    c.sync()
-    if c.state[0] == lo.CONFLICT:
-        assert c.state[1] == "person_edit title"
-        step = c.release(stands)
-        assert step["exit"] == 0, step
+@DEFERRED   # elsewhere the release is sent at once
+def test_an_edit_after_the_release_is_held_and_not_written_over(c):
+    c.lose_record()
+    assert c.release("agent")["exit"] == 0
+    c.person(title="a third title")
     steps = c.sync()
-    title = AGENT if stands == "agent" else HUMAN
-    assert (c.state, c.local[0], c.live[0]) == ((lo.CONFIRMED, None), title, title), (step, steps)
+    assert c.state == TITLE_HELD and c.live[0] == "a third title", steps
 
 
-@pytest.mark.parametrize("c", [("own", board) for board in (*BOARDS, "person_edits")], indirect=True, ids="-".join)
-def test_an_agent_release_of_the_status_and_then_of_the_title_ends_it(c):
-    _status_differs(c)
-    assert c.release("agent")["exit"] == 2
-    assert c.state == (lo.CONFLICT, f"status_request local=ready linear=Done{lo.LOST}")
+@DEFERRED
+def test_a_move_after_the_release_is_asked_about_and_has_a_release_of_its_own(c):
+    c.lose_record()
+    c.set_status("ready")
+    c.agree()
+    assert c.release("agent")["exit"] == 0
+    c.person(state="state-done")
+    steps = c.sync()
+    assert c.state == (lo.CONFLICT, f"status_request local=ready linear=Done{lo.LOST}"), steps
+    assert c.fake.issues[c.iid]["state"] == "state-done" and c.live[0] == HUMAN
     step = c.release("agent")
     assert step["exit"] == 0 and "the agent's status stands" in step["stdout"], step
     steps = c.sync()
-    assert c.state == (lo.CONFLICT, "person_edit title") and c.live[0] == HUMAN, steps   # asked about, not written over
-    step = c.release("agent")
-    assert step["exit"] == 0 and "over Linear's: title" in step["stdout"], step
-    steps = c.sync()
     assert (c.state, c.live[0], c.fake.issues[c.iid]["state"]) == ((lo.CONFIRMED, None), AGENT, "state-ready"), steps
-
-
-@pytest.mark.parametrize("c", [("own", board) for board in BOARDS], indirect=True, ids="-".join)
-@pytest.mark.parametrize("stands", ["agent", "person"])
-def test_a_priority_never_confirmed_is_still_the_releases_once_the_status_was_asked_about(c, stands):
-    """The first release writes the record, and with it goes the last sign that nobody can tell whose Linear's priority is."""
-    _status_differs(c)
-    with kb.connect_closing() as conn, kb.write_txn(conn):
-        conn.execute("DELETE FROM kanban_linear_out_text WHERE card = ? AND field IN ('priority', 'linears_priority')", (c.card,))
-    c.person(priority=1)
-    assert c.release(stands)["exit"] == 2 and len(c.records) == 1
-    c.person(state="state-ready")
-    steps = c.sync()
-    assert c.live == (HUMAN, 1) and c.sent("IssueUpdate") == [], steps   # neither is written over unasked
-    step = c.release(stands)
-    assert step["exit"] == 0 and ("over Linear's: title and priority" in step["stdout"]) == (stands == "agent"), step
-    steps = c.sync()
-    local, live = ((AGENT, 75), (AGENT, 2)) if stands == "agent" else ((HUMAN, LOCAL[1]), (HUMAN, 1))
-    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), local, live), steps
-
-
-@pytest.mark.parametrize("c", [("own", board) for board in ("plain", "house-voice", "person_edits")], indirect=True, ids="-".join)
-@pytest.mark.parametrize("stands", ["agent", "person"])
-def test_a_link_sent_since_the_record_was_lost_is_no_record_and_is_kept(c, stands):
-    c.records.clear()
-    with kb.connect_closing() as conn:
-        parent = kb.create_task(conn, title="bravo card", body="")
-        kb.link_tasks(conn, parent, c.card, kind="derived-from")
-    c.sync()
-    c.held_for_its_title()
-    (record,) = c.records.values()
-    assert "card" not in record["metadata"]
-    step = c.release(stands)
-    assert step["exit"] == 0, step
-    steps = c.sync()
-    title = AGENT if stands == "agent" else HUMAN
-    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (title, 75), (title, 2)), steps
-    (record,) = c.records.values()
-    assert list(record["metadata"]["links"]) == [f"{parent}>{c.card}"] and record["metadata"]["card"]["title"] == title
-
-
-# --- when the record cannot go back --------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("seen", ["later_page", "foreign"])
-def test_no_record_is_written_over_one_that_may_be_there(c, seen):
-    c.held_for_its_title()
-    kept = dict(c.records)
-    if seen == "later_page":
-        c.fake.later_page = True
-    else:
-        c.records.clear()
-        url = f"{lt.URL_ROOT}synthetic-other/t_00000009"
-        c.records[url] = {**next(iter(kept.values())), "url": url}
-    before = dict(c.records)
-    step = c.release("agent")
-    assert step["exit"] == 2 and "card_attachments_unproven" in step["stderr"], step
-    assert c.records == before and c.state == (lo.CONFLICT, "person_edit title") and c.live[0] == HUMAN
-    if seen == "later_page":
-        c.fake.later_page = False
-        assert c.release("agent")["exit"] == 0
-
-
-def test_a_refused_record_write_leaves_the_hold_and_the_next_release_ends_it(c):
-    c.held_for_its_title()
-    c.records.clear()
-    c.fake.refuse_record = 1
-    step = c.release("agent")
-    assert step["exit"] == 2 and "AttachmentCreate: not applied" in step["stderr"], step
-    assert c.state == (lo.CONFLICT, "person_edit title") and c.live[0] == HUMAN
-    assert c.release("agent")["exit"] == 0
-    steps = c.sync()
-    assert (c.state, c.live[0]) == ((lo.CONFIRMED, None), AGENT), steps
 
 
 def test_a_text_that_may_not_go_into_a_record_does_not_keep_the_hold(c):
@@ -312,6 +350,7 @@ def test_a_text_that_may_not_go_into_a_record_does_not_keep_the_hold(c):
     c.person(description=LINE)
     c.sync(1)
     assert c.state[0] == lo.CONFLICT
+    c.agree()
     c.records.clear()
     step = c.release("agent")
     assert step["exit"] == 0 and "over Linear's: description" in step["stdout"], step
@@ -321,17 +360,34 @@ def test_a_text_that_may_not_go_into_a_record_does_not_keep_the_hold(c):
         assert (c.state, c.fake.issues[c.iid]["description"]) == ((lo.CONFIRMED, None), "alpha step two"), steps
 
 
-@pytest.mark.parametrize("c", [("persons", board) for board in BOARDS], indirect=True, ids="-".join)
-@pytest.mark.parametrize("stands,priority", [("agent", (0, 0)), ("person", (70, 2))])
-def test_a_first_priority_nothing_is_left_to_tell_by_goes_with_the_release(c, stands, priority):
-    """Of a card settled before ``linears_priority`` existed nobody can tell that Linear's is the one it was taken in with."""
-    c.held_for_its_title()
-    _settled_before_the_field(c.card)
+@pytest.mark.parametrize("c", [("own", "plain"), ("own", "house-voice")], indirect=True, ids="-".join)
+def test_a_link_sent_since_the_record_was_lost_is_no_record_and_is_kept(c):
     c.records.clear()
-    step = c.release(stands)
-    assert step["exit"] == 0 and ("over Linear's: title and priority" in step["stdout"]) == (stands == "agent"), step
+    link = c.link()
+    c.sync()
+    c.held_for_its_title()
+    (record,) = c.records.values()
+    assert "card" not in record["metadata"]
+    c.refused("person", person.LOST_RECORD)
+    step = c.release("agent")
+    assert step["exit"] == 0, step
     steps = c.sync()
-    assert (c.state, (c.local[1], c.live[1])) == ((lo.CONFIRMED, None), priority), steps
+    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (AGENT, 75), (AGENT, 2)), steps
+    (record,) = c.records.values()
+    assert list(record["metadata"]["links"]) == [link] and record["metadata"]["card"]["title"] == AGENT
+
+
+@pytest.mark.parametrize("c", [("own", "person_edits")], indirect=True, ids="-".join)
+@pytest.mark.parametrize("stands", ["agent", "person"])
+def test_a_person_edits_board_has_no_such_release(c, stands):
+    """Prism 498197e6bf85: there a release decides what its hold names, and nothing would name the priority."""
+    c.lose_record()
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("DELETE FROM kanban_linear_out_text WHERE card = ? AND field = 'priority'", (c.card,))
+    c.person(priority=1)
+    assert "Nothing changed" in c.refused(stands, person.LOST_PERSON_EDITS)
+    c.sync()
+    assert c.state == TITLE_HELD and (c.local, c.live) == ((AGENT, 75), (HUMAN, 1))
 
 
 # --- a large board's receipt without a record --------------------------------------------------------------------------------
@@ -349,26 +405,31 @@ def _receipt_alone(c):
 
 
 @LARGE
-def test_a_receipt_without_a_record_asks_about_no_status_nobody_moved(c):
-    """Prism 4e5900ece3da: an issue a person created keeps the state it was taken in with, and the new record goes out."""
+def test_a_receipt_without_a_record_asks_about_a_status_that_differs_only(c):
+    """Prism 4e5900ece3da: that of a person's issue does from the start, and nothing says any more that they never moved it."""
     _receipt_alone(c)
     steps = c.sync()
+    if c.kind == "persons":
+        assert c.state == (lo.CONFLICT, "status_request local=triage linear=Todo") and not c.records, steps
+        c.refused("agent", "linear_status_request")
+        c.agree()
+        steps = c.sync()
     assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (AGENT, c.priority), (AGENT, 2)), steps
     assert len(c.records) == 1
 
 
 @LARGE
-@pytest.mark.parametrize("stands", ["agent", "person"])
-def test_a_release_ends_a_hold_beside_a_receipt_without_a_record(c, stands):
+def test_an_agent_release_ends_a_hold_beside_a_receipt_without_a_record(c):
     _receipt_alone(c)
+    c.agree()
     c.person(title=HUMAN)
     steps = c.sync()
-    assert c.state == (lo.CONFLICT, "person_edit title"), steps
-    step = c.release(stands)
+    assert c.state == TITLE_HELD, steps
+    c.refused("person", person.LOST_RECORD)
+    step = c.release("agent")
     assert step["exit"] == 0, step
     steps = c.sync()
-    title = AGENT if stands == "agent" else HUMAN
-    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (title, c.priority), (title, 2)), steps
+    assert (c.state, c.local, c.live) == ((lo.CONFIRMED, None), (AGENT, c.priority), (AGENT, {75: 2, 0: 0}[c.priority])), steps
 
 
 @LARGE
