@@ -349,6 +349,7 @@ Abstract base class for memory providers.
 ```python
 class MemoryProvider(ABC):
     pre_compress_checkpoint_api_version = 1
+    exact_text_args: Mapping[str, tuple[str, ...]] = {}
 ```
 
 ### MemoryProvider.name [#memory-provider-name]
