@@ -56,7 +56,7 @@ def setup_parser(sub):
                     "here: 'hermes kanban records change-set' writes it, one row per PR head. "
                     "The state of each PR is asked from GitHub first. Answers are kept in "
                     "<board file>.pr-lookups.jsonl, so running the same command again asks only for the "
-                    "missing ones. Nothing is written to the board while an answer is missing.")
+                    "missing ones. PRs still open are asked once more just before the end. Nothing is written to the board while an answer is missing.")
     cards = parser.add_mutually_exclusive_group()
     cards.add_argument('--open-cards', action='store_true', help='Exclude done and archived cards')
     cards.add_argument('--since', type=_since, metavar='DATE',
@@ -195,14 +195,18 @@ def _ask(todo, rate, keep):
                 todo.clear()
 
 
+def _unrecorded(c, scope):
+    return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key)}
+
+
 def _states(c, scope, path, rate):
-    keys = {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key)}
+    keys = _unrecorded(c, scope)
     kept = _answers(path)
     states = {key: kept[key] for key in keys if key in kept}
     reused, begun = len(states), time.monotonic()
     requests, failed = Counter(), set()
-    todo = deque(sorted(keys - states.keys()))
-    if not todo:
+    refreshed = False
+    if keys == states.keys() and not any(state['state'] == 'OPEN' for state in states.values()):
         print(f'lookups: asked 0, reused {reused}, failed 0')
         return states
     with path.open('a+b') as file:
@@ -218,11 +222,22 @@ def _states(c, scope, path, rate):
             file.flush()
 
         try:
-            for key, answered in _ask(todo, rate, keep):
-                requests[key] += 1
-                (failed.discard if answered else failed.add)(key)
-                if answered and len(states) % 100 == 0:
-                    print(f'{len(states)} of {len(keys)} PRs answered', file=sys.stderr)
+            while True:
+                for key, answered in _ask(deque(sorted(keys - states.keys())), rate, keep):
+                    requests[key] += 1
+                    (failed.discard if answered else failed.add)(key)
+                    if answered and len(states) % 100 == 0:
+                        print(f'{len(states)} of {len(keys)} PRs answered', file=sys.stderr)
+                if keys != states.keys():
+                    break
+                # The lookups can take hours. Nothing ends a row when its PR merges later, so ask once more about
+                # the PRs that were open, and about any handed back meanwhile.
+                keys |= _unrecorded(c, scope)
+                if not refreshed:
+                    states = {key: state for key, state in states.items() if state['state'] != 'OPEN'}
+                    refreshed = True
+                elif keys == states.keys():
+                    break
         finally:
             left = len(keys) - len(states) - len(failed)
             print(f'lookups: asked {len(requests)}, reused {reused}, failed {len(failed)}, not reached {left} '

@@ -461,6 +461,43 @@ def test_old_answer_is_reused_only_for_a_merged_pr(board, monkeypatch):
     assert github.asked == [21]
 
 
+def test_pr_merged_after_its_answer_was_kept_is_recorded_as_merged(board, monkeypatch):
+    c, _ = board
+    owned(c, [20, 21])
+    github = GitHub(monkeypatch, lambda n: 'OPEN' if n == 20 else 'MERGED')
+    assert rebuild('--rate', '6000') == 0   # the preview keeps OPEN for #20
+    github.asked, github.answer = [], lambda n: 'MERGED'
+    assert rebuild('--apply', '--rate', '6000') == 0
+    assert github.asked == [20]
+    assert [r[0] for r in c.execute('SELECT end_reason FROM card_prs')] == ['merged', 'merged']
+
+
+def test_pr_merged_during_the_lookups_is_recorded_as_merged(board, monkeypatch):
+    c, _ = board
+    owned(c, [20, 21])
+    github = GitHub(monkeypatch, lambda n: 'OPEN' if n == 20 and 21 not in github.asked else 'MERGED')
+    assert rebuild('--apply', '--rate', '600') == 0
+    assert github.asked == [20, 21, 20]
+    assert [r[0] for r in c.execute('SELECT end_reason FROM card_prs')] == ['merged', 'merged']
+
+
+def test_pr_handed_back_during_the_lookups_is_asked_too(board, monkeypatch):
+    c, _ = board
+    owned(c, [20])
+    late = []
+
+    def answer(number):
+        if not late:
+            late.append(number)
+            with kb.connect_closing() as other:
+                owned(other, [21])
+        return 'MERGED'
+
+    github = GitHub(monkeypatch, answer)
+    assert rebuild('--apply', '--rate', '6000') == 0
+    assert github.asked == recorded(c) == [20, 21]
+
+
 def test_since_takes_open_cards_and_cards_closed_from_that_date(board, monkeypatch):
     c, _ = board
     day = 1797321600   # 2026-12-15T08:00:00Z
