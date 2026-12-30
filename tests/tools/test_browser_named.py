@@ -529,3 +529,31 @@ def test_the_argument_says_which_names_are_not_remembered(rig):
     assert description().startswith(plain) and "shop" in description()[len(plain):]
     _explicit_only(rig, [])
     assert description() == plain
+
+
+@pytest.mark.parametrize("tool,args", [
+    ("browser_vault_fill", {"handle": "h"}), ("browser_vault_save_login", {"label": "l"}), ("browser_vault_enter_code", {}),
+])
+@pytest.mark.parametrize("case,reaches", [
+    ("same turn", True), ("next turn", False), ("stored before the list", False), ("ordinary is that browser", True),
+    ("empty list", True),
+])
+def test_vault_leaves_the_explicit_page_browser_exec_opened(rig, monkeypatch, case, reaches, tool, args):
+    """browser_exec leaves its page as the vault's target; that must not outlive the right to be in that browser."""
+    if case != "stored before the list":
+        _explicit_only(rig, [] if case == "empty list" else ["shop"])
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    monkeypatch.setattr(browser_use_cli, "is_browser_use_cli_mode", lambda: True)
+    monkeypatch.setattr(browser_use_target, "_routes", {})
+    browser_use_target.record_route("sid-A", {"BU_CDP_WS": rig.shop.ws})
+    if case == "stored before the list":
+        _explicit_only(rig, ["shop"])
+    elif case == "ordinary is that browser":
+        _configure({"named_browsers": {"shop": rig.shop.url}, "named_browsers_explicit_only": ["shop"], "cdp_url": rig.shop.url})
+    elif case == "empty list":
+        contextvars.Context().run(lambda: (set_session_vars(session_key="A"), named.choose("default")))
+    asked: list = []
+    monkeypatch.setattr(browser_use_target, "_daemon_request", lambda route, _request: asked.append(route.cdp_url) or (1, {}))
+    out = _call("A", tool, turn="t1" if case in ("same turn", "empty list") else "t2", **args)
+    assert asked == ([rig.shop.ws] if reaches else [])
+    assert out["error_type"] == "selected_target_unavailable"  # the fake daemon grants no lease either way

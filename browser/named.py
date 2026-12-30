@@ -215,11 +215,14 @@ def current() -> Current:
     return Current(name, ws_url)
 
 
-def is_left_behind(cdp_url: str, ordinary: str) -> bool:
-    """``cdp_url`` is on a configured named browser while the chat has none chosen (it went back to the ordinary
-    browser, or asked for an identity lease) and ``ordinary``, the override in force, is not that browser."""
+def is_left_behind(cdp_url: str, ordinary: str, *, barred_only: bool = False) -> bool:
+    """``cdp_url`` is on a configured named browser (``barred_only``: an explicit-only one) while the chat has none
+    chosen (it went back to the ordinary browser, or asked for an identity lease) and ``ordinary``, the override in
+    force, is not that browser."""
     address = urlsplit(cdp_url).netloc
-    named_addresses = {urlsplit(_loopback_url(a)).netloc for a in named_browsers().values()}
+    barred = explicit_only()
+    named_addresses = {urlsplit(_loopback_url(a)).netloc for name, a in named_browsers().items()
+                       if not barred_only or name in barred}
     return address in named_addresses and address != urlsplit(ordinary).netloc
 
 
