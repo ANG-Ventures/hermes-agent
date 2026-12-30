@@ -5904,7 +5904,6 @@ class GatewayRunner(
         *,
         reason: Optional[str] = None,
         writers: Optional[dict[str, Any]] = None,
-        kept: bool = False,
     ) -> bool:
         """Spool a follow-up the draining gateway cannot run; next boot replays it.
 
@@ -5920,14 +5919,25 @@ class GatewayRunner(
 
         ``writers`` (``inbound_record.leftover_writers``) says who wrote an
         eventless ``pending``: ``source`` names only the turn's opener.
-        ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply.
         """
+        from gateway.fork_ext import restart_followups
+        call = self._followup_to_spool(session_key, pending_event, pending, source, reason=reason, writers=writers)
+        path = None
+        if call is not None:
+            try:
+                path = await asyncio.to_thread(restart_followups.spool_followup, **call)
+            except Exception:
+                logger.debug("restart follow-up spool failed", exc_info=True)
+        return self._followup_spooled(session_key, pending_event, call, path)
+
+    def _followup_to_spool(
+        self, session_key: Optional[str], pending_event: Any, pending: Any, source: Any = None, *,
+        reason: Optional[str] = None, writers: Optional[dict[str, Any]] = None, kept: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        """The ``spool_followup`` arguments for one follow-up; None when it cannot be stored.
+        ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply."""
         from gateway.drain_notice import spool_time
-        from gateway.fork_ext.restart_followups import (
-            admission_fields,
-            event_fields,
-            spool_followup,
-        )
+        from gateway.fork_ext.restart_followups import admission_fields, event_fields
         from gateway.session_identity import transport_profile_of
 
         fields = None
@@ -5935,83 +5945,72 @@ class GatewayRunner(
             fields, bad_field = event_fields(pending_event)
             if fields is None:
                 logger.error(
-                    "PHASE=restart_followup_lost session=%s action=%s field=%s: "
-                    "the pending event cannot be stored durably; it is DROPPED",
-                    session_key or "?",
-                    self._status_action_label(),
-                    bad_field,
-                )
-                return False
+                    "PHASE=restart_followup_lost session=%s action=%s field=%s: the pending event cannot be "
+                    "stored durably; it is DROPPED", session_key or "?", self._status_action_label(), bad_field)
+                return None
             text = str(getattr(pending_event, "text", "") or "")
             # The post-turn drain may already have transcribed the voice
             # follow-up (``pending`` = transcript). Keep that text, and drop
             # the transcribed audio from the carried media so the replay does
             # not transcribe it a second time. A media placeholder is NOT an
             # override: the carried media rebuilds it on replay.
-            if (
-                isinstance(pending, str)
-                and pending.strip()
-                and pending != text
-                and pending != _build_media_placeholder(pending_event)
-            ):
+            if (isinstance(pending, str) and pending.strip() and pending != text
+                    and pending != _build_media_placeholder(pending_event)):
                 urls = list(fields.get("media_urls") or [])
                 types = list(fields.get("media_types") or [])
-                keep = [
-                    i for i in range(len(urls))
-                    if not _event_media_is_stt_input(pending_event, i)
-                ]
+                keep = [i for i in range(len(urls)) if not _event_media_is_stt_input(pending_event, i)]
                 fields["media_urls"] = [urls[i] for i in keep]
                 fields["media_types"] = [types[i] for i in keep if i < len(types)]
                 if not fields["media_urls"] and fields.get("message_type") in (
-                    MessageType.VOICE.value,
-                    MessageType.AUDIO.value,
-                ):
+                        MessageType.VOICE.value, MessageType.AUDIO.value):
                     fields["message_type"] = MessageType.TEXT.value
                 text = pending
         else:
             text = pending if isinstance(pending, str) else ""
             fields = writers or None
         src = getattr(pending_event, "source", None) or source
-        src_dict = None
         try:
             src_dict = src.to_dict() if src is not None else None
+            if not src_dict:
+                return None
+            return {
+                "session_key": session_key or "",
+                "text": text,
+                "source": src_dict,
+                "reason": reason or self._status_action_label(),
+                "event": fields,
+                # Adapter-granted admission (is_bot / role_authorized /
+                # relay) that SessionSource.to_dict never serialises;
+                # MAC-bound so a forged record cannot assert it (t_43e058b7).
+                "admission": admission_fields(src),
+                # The bot that RECEIVED it: under multiplexing the source's
+                # runtime profile does not name it, so a bot_profile route's
+                # replay would look for the runtime profile's bot (Prism efa8beb427b3).
+                "transport_profile": transport_profile_of(src),
+                "now": spool_time(self, session_key, pending_event, kept),
+                "kept": kept,
+                "replaces": getattr(pending_event, "_followup_files", ()),
+            }
         except Exception:
-            src_dict = None
-        path = None
-        if src_dict:
-            try:
-                path = await asyncio.to_thread(
-                    spool_followup,
-                    session_key or "",
-                    text,
-                    src_dict,
-                    reason=reason or self._status_action_label(),
-                    event=fields,
-                    # Adapter-granted admission (is_bot / role_authorized /
-                    # relay) that SessionSource.to_dict never serialises;
-                    # MAC-bound so a forged record cannot assert it (t_43e058b7).
-                    admission=admission_fields(src),
-                    # The bot that RECEIVED it: under multiplexing the source's
-                    # runtime profile does not name it, so a bot_profile route's
-                    # replay would look for the runtime profile's bot (Prism efa8beb427b3).
-                    transport_profile=transport_profile_of(src),
-                    now=spool_time(self, session_key, pending_event, kept),
-                    kept=kept,
-                    replaces=getattr(pending_event, "_hermes_restart_followup_path", None),
-                )
-            except Exception:
-                logger.debug("restart follow-up spool failed", exc_info=True)
+            logger.debug("restart follow-up record failed", exc_info=True)
+            return None
+
+    def _followup_spooled(self, session_key: Optional[str], pending_event: Any, call: Optional[dict[str, Any]], path: Any) -> bool:
+        """Log what became of one follow-up; True when it is stored at ``path``."""
         if path is not None:
-            if pending_event is not None:
-                pending_event._hermes_spooled_as = str(path)
+            from gateway.drain_notice import stored_again
+            stored_again(self, pending_event, path)
             logger.warning(
                 "PHASE=restart_followup_spooled session=%s action=%s chars=%d: "
                 "pending follow-up preserved; it replays on the next boot",
                 session_key or "?",
                 self._status_action_label(),
-                len(text),
+                len(call["text"]) if call else 0,
             )
             return True
+        if call is not None and call["kept"]:
+            logger.warning("PHASE=restart_followup_not_kept session=%s: its sender gets the usual reply", session_key or "?")
+            return False
         logger.error(
             "PHASE=restart_followup_lost session=%s action=%s: could not spool "
             "the pending follow-up; it is DROPPED",
@@ -6262,7 +6261,8 @@ class GatewayRunner(
             pass
 
         seconds_since_boot = time.time() - getattr(self, "_startup_time", 0.0)
-        in_scope = _tgr.in_redelivery_scope(
+        # One ``drain_notice.load_kept`` offers again is no re-delivery: it found no answer to it.
+        in_scope = not getattr(event, "_maybe_answered", False) and _tgr.in_redelivery_scope(
             update_id, self._tg_redelivery_boot_hwm,
             seconds_since_boot=seconds_since_boot,
         )
@@ -7546,7 +7546,7 @@ class GatewayRunner(
                 # not the runtime profile's bot; a record without the field replays as before.
                 restore_identity(source, runner=self, transport_profile=restored_transport_profile(record))
                 # In-process only: lets the intake report a replay it refuses
-                # as restart_followup_lost (the spool file is already acked).
+                # as restart_followup_lost (its file goes once the chat is idle).
                 source._restart_followup_session = record.get("session_key")
                 event = MessageEvent(
                     text=record["text"],

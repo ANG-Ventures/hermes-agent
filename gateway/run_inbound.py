@@ -28,7 +28,7 @@ from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from session_rules.fork_markers import defuse_steer_origin
-from gateway.drain_notice import carry_silently, drain_notice, park_during_start, queues_in_drain
+from gateway.drain_notice import carry_silently, drain_notice, park_during_start, question_stays_open, queues_in_drain
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
 from gateway import inbox_log, owner_inbox_fast_close, owner_inbox_note, session_ingress
@@ -477,7 +477,7 @@ class GatewayInboundMixin(
             # Selection-shaped but invalid (out-of-range number, bad comma-list): keep the clarify
             # armed for retry — don't cancel, don't treat as an unrelated follow-up.
             return _retain("invalid selection attempt")
-        if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE:
+        if _text_outcome == _clarify_mod.TEXT_REJECTED_PROSE and not question_stays_open(self, source):
             # Native-choice prompts reject unmatched prose so it continues through normal busy
             # routing. Release this clarify first: redirect() degrades to steer() while tools
             # execute, and that steer cannot drain until the clarify tool returns.

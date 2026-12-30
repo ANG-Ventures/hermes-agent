@@ -48,10 +48,13 @@ class _Life:
             await take(event)
 
         self.adapter.handle_message = _take
-        self.hold = asyncio.Event()  # a turn on "long" runs until it is set
+        self.hold = asyncio.Event()  # a turn on one of ``held`` runs until it is set
+        self.held = {"long"}
+        self.turns = []  # the messages a turn was started for
 
         async def _turn(event, source, quick_key, run_generation):
-            if event.text == "long":
+            self.turns.append(event)
+            if event.text in self.held:
                 await self.hold.wait()
                 return None
             return f"answer to {event.text}"
@@ -113,9 +116,9 @@ async def test_message_during_the_drain_is_silent_and_answered_by_the_next_proce
     new = _Life(home, notices=False)
     await new.start()
     await new.answered("hello")
+    await async_wait_until(lambda: not _spooled(), what="the deletion of the answered message")
     await new.stop()
     assert new.sent == ["answer to hello"]
-    assert _spooled() == []
 
 
 @pytest.mark.asyncio
@@ -134,7 +137,7 @@ async def test_a_message_that_cannot_be_stored_gets_the_notice(home, monkeypatch
     life = _Life(home, notices=False)
     await life.start()
     life.drain()
-    monkeypatch.setattr(rf, "spool_followup", lambda *a, **k: None)
+    monkeypatch.setattr(rf, "_write", lambda *a: None)
     await life.write("hello")
     assert len(life.sent) == 1 and "not accepting new work" in life.sent[0]
     await life.stop()
@@ -151,7 +154,8 @@ async def test_a_called_off_restart_answers_the_message_in_this_process(home):
     assert life.sent == []
     _reopen_after_restart(life.runner, "test")
     await life.answered("hello")
-    assert life.sent == ["answer to hello"] and _spooled() == []
+    await async_wait_until(lambda: not _spooled(), what="the deletion of the answered message")
+    assert life.sent == ["answer to hello"]
     await life.stop()
 
 

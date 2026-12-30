@@ -11,26 +11,29 @@ back"; nothing carried the text across the restart, so four sessions went
 silent until he re-sent by hand.
 
 This module is the durable carrier: one JSON file per follow-up under
-``<home>/gateway/restart_followups/``, written by the draining process and
-loaded by the next boot and acknowledged only after adapter acceptance, which
-feeds each record into the existing startup-restore inbound queue. A failed
-boot or interrupted replay leaves unaccepted records on disk. Best-effort: a
-spool failure is logged LOUDLY by the caller, never raised into the turn.
+``<home>/gateway/restart_followups/``, written by the draining process, loaded
+by the next boot into the existing startup-restore inbound queue and deleted
+only when the follow-up is answered (``gateway.drain_notice``). While a process
+works on one, its name says so (``mark_in_work``): a process that dies leaves it
+to the next one, which offers it again. Best-effort: a spool failure is logged
+LOUDLY by the caller, never raised into the turn.
 """
 
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Collection, Dict, List, Optional, Tuple
 
 try:  # POSIX; without it rotation falls back to the unlocked recheck
     import fcntl
@@ -49,6 +52,9 @@ SET_ASIDE_KEEP_S = 7 * 86400.0
 # Most messages ``gateway.drain_notice`` may keep without a word (``kept``): per chat, and in all.
 MAX_KEPT_PER_CHAT = 32
 MAX_KEPT = 500
+# A follow-up handed over this often, each time by a process that then died, may be what kills it: no more.
+MAX_OFFERS = 5
+_IN_WORK = re.compile(r"\.work-([0-9a-f]+)-(\d+)\.json$")
 
 
 def spool_dir(home: Optional[Path] = None) -> Path:
@@ -273,7 +279,7 @@ def event_fields(event: Any) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
 
 
 # init=False MessageEvent flags that ARE carried: set on the rebuilt event by ``restore_carried_flags``.
-CARRIED_FLAGS = ("_leftover_steer", "_absorbed_person_input")
+CARRIED_FLAGS = ("_leftover_steer", "_absorbed_person_input", "_maybe_answered")
 
 
 def restore_carried_flags(event: Any, fields: Any) -> None:
@@ -310,24 +316,50 @@ def event_kwargs(fields: Dict[str, Any]) -> Dict[str, Any]:
     return kwargs
 
 
-def spool_followup(
+class _Spool:
+    """The folder, its key and the names of its kept files, each read once for all that one write stores: the
+    messages of a backlog are only in memory until it is done."""
+
+    def __init__(self, home: Optional[Path]) -> None:
+        self.home = home
+
+    @functools.cached_property
+    def directory(self) -> Path:
+        directory = spool_dir(self.home)
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            directory.chmod(0o700)  # message text
+        except OSError as exc:  # another owner, or a mount without modes: the files are 0600 all the same
+            logger.warning("restart follow-up folder keeps its mode (%s): %s", type(exc).__name__, directory)
+        return directory
+
+    @functools.cached_property
+    def key(self) -> Optional[bytes]:
+        return _spool_key(self.home, create=True)
+
+    @functools.cached_property
+    def names(self) -> List[str]:
+        return [p.name for p in self.directory.glob("*.kept-*.json")]
+
+
+def _prepare(
+    spool: _Spool,
     session_key: str,
     text: str,
     source: Dict[str, Any],
     *,
     reason: str = "restart",
-    home: Optional[Path] = None,
     now: Optional[float] = None,
     event: Optional[Dict[str, Any]] = None,
     admission: Optional[Dict[str, bool]] = None,
     transport_profile: Optional[str] = None,
     kept: bool = False,
-    replaces: Optional[str] = None,
-) -> Optional[Path]:
-    """Durably record ONE follow-up. Returns the file path, or None on failure.
+    replaces: Collection[str] = (),
+) -> Optional[Tuple[Path, Dict[str, Any]]]:
+    """``(file path, record)`` for one follow-up, not written yet; None when it must not be stored.
 
     ``kept`` marks a message its sender is told nothing about: refused (None) over
-    ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` is the file this one takes over from.
+    ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` are the files this one takes over from.
 
     ``event`` is the ``event_fields`` dict of the parked MessageEvent; without
     it the record replays as a plain user text message (version 1 shape).
@@ -362,27 +394,33 @@ def spool_followup(
     if admission or "transport_profile" in record:
         if admission:
             record["admission"] = {k: admission.get(k) is True for k in ADMISSION_FIELDS}
-        key = _spool_key(home, create=True)
-        if key is not None:
-            record["mac"] = _record_mac(key, record)
+        if spool.key is not None:
+            record["mac"] = _record_mac(spool.key, record)
     try:
-        directory = spool_dir(home)
-        directory.mkdir(parents=True, exist_ok=True)
-        directory.chmod(0o700)  # message text
         chat = ""
         if kept:
             # The file name says which chat it is for, so that counting reads no file.
             chat = f".kept-{hashlib.sha256(session_key.encode('utf-8')).hexdigest()[:12]}"
-            names = [p.name for p in directory.glob("*.kept-*.json") if str(p) != replaces]
-            if len(names) >= MAX_KEPT or sum(f"{chat}." in n for n in names) >= MAX_KEPT_PER_CHAT:
-                logger.warning("PHASE=restart_followup_limit session=%s kept=%d", session_key, len(names))
+            others = [n for n in spool.names if str(spool.directory / n) not in replaces]
+            if len(others) >= MAX_KEPT or sum(f"{chat}." in n for n in others) >= MAX_KEPT_PER_CHAT:
+                logger.warning("PHASE=restart_followup_limit session=%s kept=%d", session_key, len(others))
                 return None
         # Time-ordered name so boot replays in arrival order (FIFO per chat).
         name = f"{int(ts * 1e6):020d}-{uuid.uuid4().hex[:8]}{chat}.json"
-        final = directory / name
-        tmp = directory / (name + ".tmp")
+        if kept:
+            spool.names.append(name)
+        return spool.directory / name, record
+    except Exception:
+        logger.debug("restart follow-up spool write failed", exc_info=True)
+        return None
+
+
+def _write(final: Path, content: Any) -> Optional[Path]:
+    """The whole file is on disk under its name, or nothing is (None)."""
+    tmp = final.with_name(final.name + ".tmp")
+    try:
         with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:  # windows-footgun: ok
-            json.dump(record, fh, sort_keys=True)
+            json.dump(content, fh, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, final)
@@ -390,6 +428,55 @@ def spool_followup(
     except Exception:
         logger.debug("restart follow-up spool write failed", exc_info=True)
         return None
+
+
+def spool_followup(*args: Any, home: Optional[Path] = None, **kwargs: Any) -> Optional[Path]:
+    """Durably record ONE follow-up (the arguments: ``_prepare``). Returns the file path, or None on failure."""
+    prepared = _prepare(_Spool(home), *args, **kwargs)
+    return _write(*prepared) if prepared is not None else None
+
+
+def spool_batch(calls: List[Dict[str, Any]]) -> List[Optional[Path]]:
+    """``spool_followup(**call)`` for each of ``calls``. All of them first go to disk in ONE file: a process
+    killed while it writes the single ones has lost none, the next one finishes them (``_finish_batches``)."""
+    spool = _Spool(None)
+    prepared = [_prepare(spool, **call) for call in calls]
+    ready = {final.name: record for final, record in filter(None, prepared)}
+    ahead = _write(spool.directory / f"{uuid.uuid4().hex}.batch", ready) if len(ready) > 1 else None
+    paths = [_write(*one) if one is not None else None for one in prepared]
+    if ahead is not None:
+        acknowledge_followup(str(ahead))
+    return paths
+
+
+def _finish_batches(directory: Path) -> None:
+    """Write the single files a killed process did not get to. Its batch file goes before any of them is
+    handed over, so one that is missing was never written."""
+    for ahead in directory.glob("*.batch"):
+        try:
+            records = json.loads(ahead.read_text(encoding="utf-8-sig"))
+            missing = [name for name in records if not (directory / name).exists()]
+            for name in missing:  # the one it was killed at
+                (directory / f"{name}.tmp").unlink(missing_ok=True)
+            if None not in [_write(directory / Path(name).name, records[name]) for name in missing]:
+                acknowledge_followup(str(ahead))
+            logger.warning("PHASE=restart_followup_batch_finished count=%d of=%d", len(missing), len(records))
+        except (OSError, ValueError, AttributeError, TypeError):
+            logger.warning("restart follow-up batch %s not readable", ahead.name, exc_info=True)
+            set_aside(ahead, ".bad")
+
+
+def mark_in_work(path: str, boot: str) -> str:
+    """Rename a record this process (``boot``) hands over, counting the times that was done. Returns the
+    new path. A later process that finds it knows that it was taken, and that nobody finished it."""
+    old = Path(path)
+    taken = _IN_WORK.search(old.name)
+    if taken is not None and taken[1] == boot:
+        return path
+    stem, times = (old.name[:taken.start()], int(taken[2])) if taken else (old.name[:-len(".json")], 0)
+    new = old.with_name(f"{stem}.work-{boot}-{times + 1}.json")
+    os.replace(old, new)
+    return str(new)
 
 
 def set_aside(path: Any, suffix: str) -> None:
@@ -414,15 +501,16 @@ def delete_old_set_aside(home: Optional[Path] = None, *, now: Optional[float] = 
 
 def take_followups(
     home: Optional[Path] = None, *, now: Optional[float] = None,
-    missed: Optional[Callable[[Dict[str, Any]], bool]] = None,
+    missed: Optional[Callable[[Dict[str, Any]], bool]] = None, skip: Collection[str] = (),
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Load follow-ups (oldest first) without deleting unaccepted messages.
 
     Returns ``(records, stale_count)``. Each record carries an internal
-    ``_spool_path`` for acknowledgement after adapter acceptance. Stale /
-    malformed files are left on disk (renamed ``*.stale`` / ``*.bad``) for a week.
+    ``_spool_path`` for its later deletion, and ``_offered``: how often a process
+    that died took it. Stale / malformed files are left on disk (renamed ``*.stale`` /
+    ``*.bad``) for a week. ``skip``: files the caller already holds.
 
-    ``missed(record)`` True returns a stale record as well, marked ``_missed``: the
+    ``missed(record)`` True returns a stale record (or one over ``MAX_OFFERS``) as well, marked ``_missed``: the
     caller tells its sender, then sets it aside.
     """
     records: List[Dict[str, Any]] = []
@@ -430,7 +518,8 @@ def take_followups(
     try:
         directory = spool_dir(home)
         delete_old_set_aside(home, now=now)
-        files = sorted(directory.glob("*.json"))
+        _finish_batches(directory)
+        files = sorted(p for p in directory.glob("*.json") if str(p) not in skip)
     except Exception:
         return records, stale
     current = time.time() if now is None else float(now)
@@ -452,7 +541,9 @@ def take_followups(
             age = current - float(record.get("ts", 0.0))
             # A /queue item held by /stop never auto-runs (it is restored to the held store), so
             # downtime cannot make it stale (spec 2026-10-12 D22).
-            if age > MAX_REPLAY_AGE_S and record.get("reason") != "queue_held":
+            taken = _IN_WORK.search(path.name)
+            record["_offered"] = int(taken[2]) if taken else 0
+            if (age > MAX_REPLAY_AGE_S and record.get("reason") != "queue_held") or record["_offered"] >= MAX_OFFERS:
                 stale += 1
                 record["_missed"] = True
             mac = record.get("mac")
@@ -474,7 +565,7 @@ def take_followups(
 
 
 def acknowledge_followup(path: str) -> bool:
-    """Remove a spooled record only after its adapter accepted the replay."""
+    """Remove a spooled record only once it is answered, or stored elsewhere."""
     try:
         Path(path).unlink()
         return True
@@ -486,8 +577,8 @@ def acknowledge_followup(path: str) -> bool:
 def report_refused_followup(source: Any, reason: str) -> None:
     """A replayed restart follow-up refused at intake is LOST, never silent.
 
-    Its spool file was acknowledged when the adapter accepted the replay, so this
-    log line is the only remaining trace (t_43e058b7). No-op for a source that is
+    Its spool file is deleted once the chat is idle again, so this log line is the
+    only remaining trace (t_43e058b7). No-op for a source that is
     not a replay (``_restart_followup_session`` is set only by the boot loader).
     """
     session = getattr(source, "_restart_followup_session", None)

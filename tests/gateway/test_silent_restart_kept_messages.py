@@ -14,8 +14,10 @@ from types import SimpleNamespace
 import pytest
 
 from gateway.config import Platform, PlatformConfig
-from gateway.drain_notice import MISSED, carry_silently, restart_notices_off
+from gateway.drain_notice import (
+    MISSED, SETTLE_POLL_S, carry_silently, drop_unwanted_notices, kept, load_kept, mark_loaded, replay_carried, restart_notices_off, tell_missed)
 from gateway.fork_ext import restart_followups as rf
+from gateway.inbound_record import mark_merged
 from gateway.platforms.base import MessageEvent, SendResult
 from gateway.restart_when_idle import _reopen_after_restart
 from gateway.session import SessionSource
@@ -50,8 +52,12 @@ def _past_setup(life, route):
 
 
 async def _settled(life):
-    await async_wait_until(lambda: not life.runner._startup_restore_queue and not life.adapter._background_tasks,
-                           what="the replay")
+    await async_wait_until(lambda: not life.runner._startup_restore_queue and not life.adapter._background_tasks
+                           and not kept(life.runner).in_work, what="the replay")
+
+
+async def _emptied():
+    await async_wait_until(lambda: not _spooled(), what="the deletion of what was answered")
 
 
 # ---- the start window ----
@@ -69,7 +75,7 @@ async def test_a_start_that_dies_leaves_its_message_to_the_next_one(home):
     await second.answered("two")
     assert _answers(second) == ["answer to one", "answer to two"]
     await _settled(second)
-    assert _spooled() == []
+    await _emptied()
     await second.stop()
 
 
@@ -77,13 +83,13 @@ async def test_a_start_that_dies_leaves_its_message_to_the_next_one(home):
 async def test_a_slow_disk_in_the_start_neither_speaks_nor_reorders(home, monkeypatch):
     life = await _started(home)
     life.runner._startup_restore_in_progress = True
-    store, disk = rf.spool_followup, threading.Event()
+    store, disk = rf.spool_batch, threading.Event()
 
-    def _slow(*args, **kwargs):
+    def _slow(calls):
         assert disk.wait(30)
-        return store(*args, **kwargs)
+        return store(calls)
 
-    monkeypatch.setattr(rf, "spool_followup", _slow)
+    monkeypatch.setattr(rf, "spool_batch", _slow)
     for text in "abc":
         await life.write(text)
     assert _spooled() == []  # the chat does not wait for the disk
@@ -101,19 +107,22 @@ async def test_a_slow_disk_in_the_start_neither_speaks_nor_reorders(home, monkey
 async def test_a_start_that_ends_during_the_store_answers_once(home, monkeypatch):
     life = await _started(home)
     life.runner._startup_restore_in_progress = True
-    real = life.runner._preserve_followup_across_restart
+    real, disk = rf.spool_batch, threading.Event()
 
-    async def _slow(*args, **kwargs):
-        life.runner._startup_restore_in_progress = False
-        life.runner._schedule_startup_restore_queue_drain()
-        await _yield()
-        return await real(*args, **kwargs)
+    def _slow(calls):
+        assert disk.wait(30)
+        return real(calls)
 
-    monkeypatch.setattr(life.runner, "_preserve_followup_across_restart", _slow)
+    monkeypatch.setattr(rf, "spool_batch", _slow)
     await life.write("hello")
+    life.runner._startup_restore_in_progress = False
+    life.runner._schedule_startup_restore_queue_drain()
+    await _yield()
+    disk.set()
     await life.answered("hello")
     await _settled(life)
-    assert life.sent == ["answer to hello"] and _spooled() == []
+    await _emptied()
+    assert life.sent == ["answer to hello"]
     await life.stop()
 
 
@@ -121,7 +130,7 @@ async def test_a_start_that_ends_during_the_store_answers_once(home, monkeypatch
 async def test_a_start_message_that_cannot_be_stored_is_told(home, monkeypatch):
     life = await _started(home)
     life.runner._startup_restore_in_progress = True
-    monkeypatch.setattr(rf, "spool_followup", lambda *a, **k: None)
+    monkeypatch.setattr(rf, "_write", lambda *a: None)
     await life.write("hello")
     await async_wait_until(lambda: life.sent, what="the reply")
     assert len(life.sent) == 1 and "Still starting up" in life.sent[0]
@@ -136,6 +145,219 @@ async def test_a_stranger_is_not_stored_in_the_start(home):
     (event,) = life.runner._startup_restore_queue
     await event._hermes_storing
     assert _spooled() == [] and life.sent == []
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_backlog_is_safe_before_its_first_single_file_is_written(home, monkeypatch):
+    """A kill in the middle of the start must not find only the head of the backlog on disk."""
+    life = await _started(home)
+    life.runner._startup_restore_in_progress = True
+    real, disk, batches = rf.spool_batch, threading.Event(), []
+
+    def _slow(calls):
+        assert disk.wait(30)
+        batches.append(len(calls))
+        return real(calls)
+
+    write, killed = rf._write, threading.Event()
+
+    def _killed_after_five(final, content):
+        if final.suffix == ".json" and len(_spooled()) >= 5:
+            if not killed.is_set():
+                final.with_name(final.name + ".tmp").write_text("{half", encoding="utf-8")
+            killed.set()
+            return None
+        return write(final, content)
+
+    monkeypatch.setattr(rf, "spool_batch", _slow)
+    monkeypatch.setattr(rf, "_write", _killed_after_five)
+    monkeypatch.setattr(rf, "acknowledge_followup", lambda path: False)
+    texts = [f"m{n}" for n in range(40)]
+    for n, text in enumerate(texts):
+        await life.write(text, chat=str(800 + n))
+    disk.set()
+    await async_wait_until(killed.is_set, what="the kill")
+    await async_wait_until(lambda: sum(batches) == 40 and life.runner._kept_messages.writer.done(), what="the end of the write")
+    assert len(batches) <= 2 and len(_spooled()) == 5
+    monkeypatch.undo()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    records, stale = rf.take_followups()
+    assert [r["text"] for r in records] == texts and stale == 0
+    assert not list(rf.spool_dir().glob("*.batch"))
+    assert len(rf.take_followups()[0]) == 40
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_start_message_is_not_queued_twice_by_a_later_load(home):
+    life = await _started(home)
+    life.runner._startup_restore_in_progress = True
+    await life.write("hello")
+    await async_wait_until(_spooled, what="the store")
+    await life.runner._load_restart_followups()
+    assert [e.text for e in life.runner._startup_restore_queue] == ["hello"]
+    await life.stop()
+
+
+# ---- the process dies after the hand-over ----
+
+async def _handed_over(home, mode, *texts):
+    """A process that took *texts* from the spool and is at work on the first."""
+    old = await _started(home)
+    old.drain()
+    for text in texts:
+        await old.write(text)
+    await old.stop()
+    life = _Life(home, False)
+    life.held = {texts[0]}
+    life.runner._busy_input_mode = mode
+    await life.start()
+    await async_wait_until(lambda: life.turns and not life.runner._startup_restore_queue, what="the hand-over")
+    return life
+
+
+@pytest.mark.asyncio
+async def test_a_message_is_on_disk_until_it_is_answered(home):
+    life = await _handed_over(home, "queue", "one")
+    await asyncio.sleep(4 * SETTLE_POLL_S)  # health: allow HX013 -- the file must outlast several looks at the chat
+    (path,) = _spooled()
+    assert f".work-{kept(life.runner).boot}-1.json" in path.name
+    life.hold.set()
+    await _emptied()
+    await life.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["interrupt", "queue", "steer"])
+async def test_a_kill_during_the_first_of_two_messages_loses_neither(home, mode, caplog):
+    await _handed_over(home, mode, "one", "two")
+    assert len(_spooled()) == 2
+    # No stop(): the process is killed here.
+    second = _Life(home, False)
+    second.runner._busy_input_mode = mode
+    with caplog.at_level("WARNING"):
+        await second.start()
+    await async_wait_until(lambda: {"one", "two"} <= {line for e in second.turns for line in e.text.split("\n")},
+                           what="both messages")
+    assert all(e._maybe_answered for e in second.turns)
+    assert "PHASE=restart_followups_offered_again count=2 already_answered=0" in caplog.text
+    await _settled(second)
+    await _emptied()
+    await second.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply, again", [("done", False), (None, True), ("failed", True)])
+async def test_a_message_its_chat_history_shows_answered_is_not_offered_again(home, reply, again):
+    from agent.turn_failure_copy import FAILED_TURN_WIRE_MARKER
+    first = await _handed_over(home, "queue", "one")
+    store = first.runner.session_store
+    session = store.get_or_create_session(_source()).session_id
+    store.append_to_transcript(session, {"role": "user", "content": "one", "message_id": "one"})
+    if reply:
+        text = FAILED_TURN_WIRE_MARKER if reply == "failed" else reply
+        store.append_to_transcript(session, {"role": "assistant", "content": text})
+    second = await _started(home)
+    assert len(second.runner._kept_messages.queued) == again
+    await _settled(second)
+    assert ([e.text for e in second.turns] == ["one"]) is again
+    await _emptied()
+    await second.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offered_again", [False, True])
+async def test_the_telegram_redelivery_check_lets_a_message_offered_again_pass(monkeypatch, tmp_path, offered_again):
+    """A failed turn leaves its row behind, which that check reads as an answer."""
+    from tests.fork_canaries._gateway_turn_rig import CHAT, GatewayBoot
+    first = GatewayBoot(monkeypatch, tmp_path)
+    await first.deliver("pay it", message_id="500", update_id=1000)
+    assert first.runner._tg_redelivery_hwm.maybe_checkpoint(force=True)
+    second = GatewayBoot(monkeypatch, tmp_path)
+    event = MessageEvent(text="pay it", message_id="500", platform_update_id=1000, source=SessionSource(
+        platform=Platform.TELEGRAM, chat_id=CHAT, chat_type="dm", user_id="u1"))
+    event._maybe_answered = offered_again
+    await second.adapter.handle_message(event)
+    await async_wait_until(lambda: not [t for t in second.adapter._session_tasks.values() if not t.done()], what="the turn")
+    assert len(second.turns) == offered_again
+
+
+def test_a_joined_message_answers_for_every_file_it_holds():
+    first, second = MessageEvent(text="a", source=_source()), MessageEvent(text="b", source=_source())
+    first._followup_files, second._followup_files = ("1.json",), ("2.json", "1.json")
+    second._maybe_answered = True
+    mark_merged(first, second)
+    assert first._followup_files == ("1.json", "2.json") and first._maybe_answered is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resumed", [False, True])
+async def test_a_turn_the_next_drain_cuts_before_an_answer_keeps_its_file(home, resumed):
+    """``resumed``: the model had begun, so the next process goes on with the turn itself."""
+    life = await _handed_over(home, "queue", "one")
+    store, route = life.runner.session_store, life.runner._session_key_for_source(_source())
+    session = store.get_or_create_session(_source()).session_id
+    store.append_to_transcript(session, {"role": "user", "content": "one", "message_id": "one"})
+    if resumed:
+        store.append_to_transcript(session, {"role": "assistant", "content": "I look it up"})
+    life.drain()
+    assert store.mark_resume_pending(route)
+    life.hold.set()
+    if resumed:
+        await _emptied()
+    else:
+        await async_wait_until(lambda: not life.adapter._session_tasks, what="the end of the turn")
+        await asyncio.sleep(4 * SETTLE_POLL_S)  # health: allow HX013 -- the file must outlast several looks at the chat
+        assert len(_spooled()) == 1
+    await life.stop()
+
+
+def test_the_model_is_told_that_a_message_may_have_been_answered():
+    from gateway.inbound_reply_context import MAYBE_ANSWERED, with_reply_pointer
+    event = MessageEvent(text="pay it", source=_source())
+    assert with_reply_pointer(event, _source(), "pay it") == "pay it"
+    event._maybe_answered = True
+    assert with_reply_pointer(event, _source(), "pay it") == f"{MAYBE_ANSWERED}\n\npay it"
+    assert "may already have been answered before a crash" in MAYBE_ANSWERED and "not repeat an action" in MAYBE_ANSWERED
+
+
+def test_the_file_paths_of_a_message_are_not_stored_with_it():
+    event = MessageEvent(text="x", source=_source())
+    event._followup_files = ("/spool/1.json",)
+    fields, bad = rf.event_fields(event)
+    assert bad is None and "/spool/1.json" not in json.dumps(fields)
+
+
+@pytest.mark.asyncio
+async def test_a_held_item_does_not_name_its_deleted_file(home):
+    rf.spool_followup("agent:main:telegram:dm:701", "held", _source().to_dict(), reason="queue_held")
+    life = await _started(home)
+    (event,) = life.runner._session_state("agent:main:telegram:dm:701").conversation.held_queue
+    assert event.text == "held" and event._followup_files == () and _spooled() == []
+    await life.stop()
+
+
+def test_a_message_that_kills_every_process_is_given_up(tmp_path):
+    path = str(rf.spool_followup("k", "text", {"platform": "telegram", "chat_id": "1"}, home=tmp_path))
+    for n in range(rf.MAX_OFFERS):
+        (record,), stale = rf.take_followups(tmp_path)
+        assert (record["_offered"], stale) == (n, 0)
+        path = rf.mark_in_work(path, f"{n:08x}")
+        assert rf.mark_in_work(path, f"{n:08x}") == path  # once per process
+    assert rf.take_followups(tmp_path) == ([], 1)
+
+
+@pytest.mark.asyncio
+async def test_a_stored_restart_command_ends_one_process_only(home, monkeypatch):
+    """Its file goes at the hand-over: the process it ends would not live to see its chat idle."""
+    monkeypatch.setattr("gateway.drain_notice.SETTLE_POLL_S", 3600)
+    path = rf.spool_followup("k", "/restart", _source().to_dict(), kept=True)
+    life = _Life(home, False)
+    life.adapter.handle_message = lambda event: _note(life.taken, event.text)
+    await life.start()
+    await async_wait_until(lambda: life.taken == ["/restart"] and not _spooled(), what="the command")
+    assert not path.exists()
     await life.stop()
 
 
@@ -194,6 +416,48 @@ async def test_a_typed_answer_in_the_start_is_not_stored(home, prompt):
     await life.stop()
 
 
+@pytest.mark.asyncio
+async def test_typed_text_that_fits_no_choice_leaves_the_question_open_in_the_drain(home):
+    from approval import clarify_gateway
+    life = await _started(home)
+    await life.busy()
+    route = life.runner._session_key_for_source(_source())
+    _past_setup(life, route)
+    clarify_gateway.register("c2", route, "Which one?", ["red", "green"], authority={})
+    try:
+        life.drain()
+        await life.write_busy("blue")
+        await async_wait_until(lambda: life.sent, what="the reply")
+        assert len(life.sent) == 1 and NOT_ACCEPTING in life.sent[0]
+        # A withdrawn question stays listed until its waiting turn wakes up: look at its answer.
+        assert not clarify_gateway.get_pending("c2").event.is_set() and _spooled() == []
+        assert not life.adapter._pending_messages
+    finally:
+        clarify_gateway.clear_session(route)
+    life.hold.set()
+    await life.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+@pytest.mark.parametrize("text, stored", [("/disk", False), ("/d", False), ("/greet", True), ("hello", True)])
+async def test_a_shell_quick_command_is_refused_now_not_run_after_the_restart(home, caplog, busy, text, stored):
+    life = await _started(home)
+    life.runner.config.quick_commands = {
+        "disk": {"type": "exec", "command": "touch ran"}, "d": {"type": "alias", "target": "/disk"},
+        "greet": {"type": "alias", "target": "/unknown"}}
+    if busy:
+        await life.busy()
+    life.drain()
+    await (life.write_busy if busy else life.write)(text)
+    await async_wait_until(lambda: life.sent or _spooled(), what="the outcome")
+    assert len(_spooled()) == stored and len(life.sent) == (not stored)
+    if not stored:
+        assert NOT_ACCEPTING in life.sent[0] and "PHASE=restart_command_not_kept" in caplog.text
+    life.hold.set()
+    await life.stop()
+
+
 # ---- the restart is called off ----
 
 @pytest.mark.asyncio
@@ -208,7 +472,8 @@ async def test_called_off_under_an_operator_drain_answers_when_that_drain_lifts(
     life.runner._exit_external_drain()
     await life.answered("hello")
     await _settled(life)
-    assert life.sent == ["answer to hello"] and _spooled() == []
+    await _emptied()
+    assert life.sent == ["answer to hello"]
     await life.stop()
 
 
@@ -268,7 +533,8 @@ async def test_two_call_offs_before_the_replay_answer_once(home):
     life.runner._schedule_startup_restore_queue_drain()
     await life.answered("two")
     await _settled(life)
-    assert _answers(life) == ["answer to one", "answer to two"] and _spooled() == []
+    await _emptied()
+    assert _answers(life) == ["answer to one", "answer to two"]
     await life.stop()
 
 
@@ -276,15 +542,15 @@ async def test_two_call_offs_before_the_replay_answer_once(home):
 @pytest.mark.parametrize("operator_drain", [False, True])
 async def test_called_off_during_the_store_answers(home, monkeypatch, operator_drain):
     life = await _started(home)
-    real = life.runner._preserve_followup_across_restart
+    real = life.runner._followup_spooled
 
-    async def _slow(*args, **kwargs):
-        stored = await real(*args, **kwargs)
+    def _called_off(*args):
+        stored = real(*args)
         life.runner._external_drain_active = operator_drain
         _reopen_after_restart(life.runner, "test")
         return stored
 
-    monkeypatch.setattr(life.runner, "_preserve_followup_across_restart", _slow)
+    monkeypatch.setattr(life.runner, "_followup_spooled", _called_off)
     life.drain()
     await life.write("hello")
     if operator_drain:
@@ -292,6 +558,65 @@ async def test_called_off_during_the_store_answers(home, monkeypatch, operator_d
         assert life.sent == [] and len(_spooled()) == 1
         life.runner._exit_external_drain()
     await life.answered("hello")
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_replayed_while_the_process_stops_and_only_once_after_a_call_off(home, monkeypatch):
+    life = await _started(home)
+    loads = []
+    monkeypatch.setattr(life.runner, "_load_restart_followups", lambda: _note(loads, "load"))
+    kept(life.runner).owed = True
+    life.runner._stop_task = asyncio.current_task()
+    replay_carried(life.runner)
+    await _yield()
+    assert loads == []
+    life.runner._stop_task = None
+    replay_carried(life.runner)
+    replay_carried(life.runner)
+    await _yield()
+    assert loads == ["load"]
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_second_drain_dates_older_messages_by_itself(home):
+    """Not by the first drain: hours later that would make them too old to answer."""
+    life = await _started(home)
+    life.drain()
+    await life.write("hello")
+    _reopen_after_restart(life.runner, "test")
+    await life.answered("hello")
+    await _settled(life)
+    called_off = time.time()
+    route = life.runner._session_key_for_source(_source())
+    assert await life.runner._preserve_followup_across_restart(
+        route, MessageEvent(text="q0", source=_source(), message_id="q0"), "q0")
+    (path,) = _spooled()
+    assert json.loads(path.read_text(encoding="utf-8"))["ts"] >= called_off
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_chat_that_waits_for_its_platform_keeps_its_order(home):
+    life = await _started(home)
+    for text, chat in (("a1", "a"), ("a2", "a"), ("b1", "b")):
+        life.runner._queue_startup_restore_event(MessageEvent(text=text, message_id=text, source=SessionSource(
+            platform=Platform.SIGNAL, chat_id=chat, chat_type="dm", user_id="u1")))
+    heads = []
+    find, back = life.runner._adapter_for_source, []
+
+    def _down(source):
+        if source.platform is not Platform.SIGNAL:
+            return find(source)
+        heads.append([e.text for e in life.runner._startup_restore_queue if e.source.chat_id == "a"])
+        return SimpleNamespace(handle_message=lambda event: _note(back, event.text)) if len(heads) > 12 else None
+
+    life.runner._adapter_for_source = _down
+    life.runner._schedule_startup_restore_queue_drain()
+    await async_wait_until(lambda: len(back) == 3, what="the platform that is back", timeout=30)
+    assert [t for t in back if t[0] == "a"] == ["a1", "a2"]
+    assert all(h == ["a1", "a2"] for h in heads[:12])
     await life.stop()
 
 
@@ -359,7 +684,7 @@ def test_a_message_kept_again_does_not_count_against_itself(tmp_path, monkeypatc
     chat = {"platform": "telegram", "chat_id": "1"}
     first = rf.spool_followup("k", "text", chat, home=tmp_path, kept=True)
     assert rf.spool_followup("k", "text", chat, home=tmp_path, kept=True) is None
-    assert rf.spool_followup("k", "text", chat, home=tmp_path, kept=True, replaces=str(first)) is not None
+    assert rf.spool_followup("k", "text", chat, home=tmp_path, kept=True, replaces=(str(first),)) is not None
 
 
 @pytest.mark.platforms("posix")
@@ -383,6 +708,29 @@ def test_set_aside_files_are_deleted_after_seven_days(tmp_path):
     kept = rf.spool_followup("k", "waiting", {"platform": "telegram", "chat_id": "1"}, home=tmp_path)
     assert rf.delete_old_set_aside(tmp_path, now=now + 7.1 * 86400) == 3
     assert list(spool.iterdir()) == [kept]
+
+
+@pytest.mark.asyncio
+async def test_the_hourly_housekeeping_deletes_old_set_aside_files(home):
+    life = await _started(home)
+    old = rf.spool_dir() / "x.stale"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_text("{}", encoding="utf-8")
+    os.utime(old, (time.time() - 8 * 86400,) * 2)
+    life.runner._last_session_store_prune_ts = 0.0
+    await life.runner._session_housekeeping()
+    assert not old.exists()
+    await life.stop()
+
+
+@pytest.mark.parametrize("kept_silently", [False, True])
+def test_a_folder_that_refuses_chmod_still_stores(tmp_path, monkeypatch, caplog, kept_silently):
+    def _refused(self, mode, **kwargs):
+        raise PermissionError("not the owner")
+
+    monkeypatch.setattr(type(tmp_path), "chmod", _refused)
+    assert rf.spool_followup("k", "text", {"platform": "telegram", "chat_id": "1"}, home=tmp_path, kept=kept_silently)
+    assert "restart follow-up folder keeps its mode" in caplog.text
 
 
 # ---- a message that is too old to answer ----
@@ -440,6 +788,63 @@ async def test_a_notice_that_cannot_be_sent_is_tried_at_the_next_boot(home, monk
     second = await _started(home)
     await async_wait_until(lambda: second.sent == [MISSED], what="the notice")
     await second.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("days, told", [(6.9, True), (7.1, False)])
+async def test_after_seven_days_nobody_is_told(home, days, told):
+    rf.spool_followup("k", "old", _source().to_dict(), now=time.time() - days * 86400)
+    life = await _started(home)
+    await _settled(life)
+    assert life.sent == ([MISSED] if told else []) and _spooled() == []
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_each_thread_and_each_bot_tells_for_itself(home):
+    """Telegram's private chat id is the same for every bot a person writes to."""
+    life = await _started(home)
+    old = time.time() - 7 * 3600
+    for thread, profile in ((None, None), ("5", None), (None, "two"), (None, "two")):
+        source = {**_source().to_dict(), "thread_id": thread, "profile": profile}
+        path = rf.spool_followup("k", "old", source, now=old)
+        event = MessageEvent(text="old", source=SessionSource.from_dict(source))
+        event._followup_files = (str(path),)
+        await tell_missed(life.runner, life.adapter, event)
+    assert life.sent == [MISSED] * 3 and _spooled() == []
+    await life.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_missed_message_does_not_hold_back_the_chats_own_resume(home):
+    """The resume of a cut turn gives way to a waiting person's message; nobody waits for a turn on this one."""
+    life = await _started(home)
+    rf.spool_followup("k", "old", _source().to_dict(), now=time.time() - 7 * 3600)
+    life.runner._startup_restore_in_progress = True
+    await life.runner._load_restart_followups()
+    (event,) = life.runner._startup_restore_queue
+    assert event.internal
+    await life.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("served", [False, True])
+async def test_a_served_profiles_missed_message_follows_its_own_setting(home, served):
+    """The spool is read before the served profiles are: launch profile on, served one off, and the reverse."""
+    life = _Life(home, not served)
+    life.runner.config.multiplex_profiles = True
+    rf.spool_followup("agent:other:telegram:dm:701", "old", {**_source().to_dict(), "profile": "other"},
+                      now=time.time() - 7 * 3600)
+    records, stale = await load_kept(life.runner)
+    assert [r["text"] for r in records] == ["old"] and stale == 1
+    entry = PlatformConfig(enabled=True, token="t", gateway_restart_notification=served)
+    life.runner._profile_configs = {"other": SimpleNamespace(platforms={Platform.TELEGRAM: entry})}
+    event = MessageEvent(text="old", source=SessionSource.from_dict(records[0]["source"]))
+    mark_loaded(event, records[0])
+    queue = [event]
+    await drop_unwanted_notices(life.runner, queue)
+    assert queue == ([] if served else [event])
+    assert len(list(rf.spool_dir().glob("*.stale"))) == served
 
 
 # ---- what the notice and the carry leave alone ----
