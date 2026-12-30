@@ -289,8 +289,8 @@ class _Reader:
 def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, str]:
     """t_49153e95: ``{card: the line linear-sync prints}`` of the flushed cards (``outs``) whose title or body is refused
     while nobody waits for them: closed, and no open card's prerequisite. They are not pending work. One that has no issue
-    in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does. With it go the links to it: another card
-    that only waits for those has no line ('')."""
+    in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does. Another card that
+    only waits to send links to these has no line ('')."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
     lines = {}
     for card, out in outs.items():
