@@ -35,7 +35,7 @@ from datetime import datetime, timedelta, UTC
 from functools import lru_cache
 from pathlib import Path
 from agent.deadline import poll_until
-from agent.lane_facts import lane_of
+from agent.lane_facts import lane_family
 from hermes_constants import get_hermes_home
 from cron.constants import (
     CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS, is_recurring)
@@ -5431,11 +5431,10 @@ def _apply_a_lane_default_fallback(job: dict[str, Any]) -> None:
     carries a ``fallback`` or the opt-in is left alone. A rung whose lane list refuses the model
     is dropped (never a route the job cannot fire on); an unreadable list is admitted, as
     ``_require_known_job_route`` does."""
-    lane = lane_of(job.get("provider"))
     model = job.get("model")
     from cron.lanes import job_lane
 
-    if (job_lane(job) == "script" or not model or lane is None or lane.family != "a"
+    if (job_lane(job) == "script" or not model or lane_family(job.get("provider")) != "a"
             or job.get("fallback") or "allow_cross_provider_fallback" in job):
         return
     from hermes_cli.model_registry import resolve, slot_resolve
