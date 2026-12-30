@@ -68,11 +68,6 @@ _RUNTIME_RETRYABLE_ERRORS = frozenset({"send_path_degraded", "relay routing meta
 # One tier per in-process retry; the last budgeted attempt is left to the boot sweep (retry_not_before).
 _RETRY_BACKOFF_SECONDS = (30.0, 120.0)
 assert len(_RETRY_BACKOFF_SECONDS) == MAX_ATTEMPTS - 1
-# A reconnect-only row is also sent again by a timer, at these ages of the reply: its send can fail with the
-# adapter up (the platform's API out of reach, its websocket fine), and then no reconnect ever comes to send it.
-# Fixed ages, so a claim released unsent (no adapter) cannot bring the timer back at once; after the last one,
-# and for the last budgeted attempt, the row waits for a reconnect or a boot as before.
-_RECONNECT_ONLY_TIMER_AGES = (30.0, 60.0, 120.0, 240.0, 480.0)
 
 # A final send the platform refused with flood control is the other transient case: a 429 means the
 # refused request was never accepted, and the platform said how long to wait. Adapters fail such sends
@@ -111,14 +106,6 @@ def _raw_flood_wait(text: str) -> Optional[float]:
 def is_reconnect_only(error: Any) -> bool:
     """True for a row that only an adapter reconnect may retry (no timer, no backoff)."""
     return str(error or "").strip().lower() in _RUNTIME_RETRYABLE_ERRORS
-
-
-def reconnect_only_timer(created_at: Any, updated_at: Any, attempts: Any) -> Optional[float]:
-    """When the redelivery timer next sends a reconnect-only row that failed at ``updated_at``, or ``None``."""
-    if int(attempts or 0) >= MAX_ATTEMPTS - 1:
-        return None
-    created, failed = _failed_stamp(created_at), _failed_stamp(updated_at)
-    return next((created + age for age in _RECONNECT_ONLY_TIMER_AGES if created + age > failed), None)
 
 
 def is_flood_error(error: Any) -> bool:
@@ -548,17 +535,12 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
         rows = store.coordination.list_owned_failed_obligations(owner=OwnerStamp(pid=pid, started_at=started))
     earliest: dict[tuple, float] = {}
     for row in rows:
-        # Reconnect-only rows are re-claimed by the reconnect sweep, and by the timer at a few fixed ages only:
-        # a timer on the failure's own stamp would claim and release them every tick until the adapter is back.
+        # Reconnect-only rows (a claim released because the adapter was gone) are re-claimed by the
+        # reconnect sweep; a timer would claim and release them every tick until the adapter is back.
         if not row.error_kind and row.retry_after is None and is_reconnect_only(row.last_error):
-            # Only a send the platform's own path refused: a row with no route has nothing a later try could find.
-            if str(row.last_error or "").strip().lower() != "send_path_degraded":
-                continue
-            due = reconnect_only_timer(row.created_at, row.updated_at, row.attempts)
-        else:
-                due = retry_not_before(
-                row.updated_at, row.last_error, row.attempts, platform=row.platform,
-                obligation_id=row.obligation_id, error_kind=row.error_kind, retry_after=row.retry_after)
+            continue
+        due = retry_not_before(row.updated_at, row.last_error, row.attempts, platform=row.platform,
+                               obligation_id=row.obligation_id, error_kind=row.error_kind, retry_after=row.retry_after)
         if due is None or row.attempts >= MAX_ATTEMPTS or (now - row.created_at) > STALE_AFTER_SECONDS:
             continue
         key = (row.platform, row.adapter_profile or "default")
