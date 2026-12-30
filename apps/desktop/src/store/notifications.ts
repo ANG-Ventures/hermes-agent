@@ -2,6 +2,7 @@ import { type GatewayFailureKind, gatewayFailureKind } from '@hermes/shared'
 import { atom } from 'nanostores'
 
 import { translateNow } from '@/i18n'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { sshAttachMessage } from '@/lib/boot-copy'
 import { offerCloudSignInRefusal } from '@/lib/browser-transport'
 import { cloudSignInNoticeId } from '@/lib/cloud-signin-refusal'
@@ -307,7 +308,8 @@ const ERROR_SUMMARIES: ErrorSummaryRule[] = [
     test: msg => isOutOfSyncRpcParams(msg),
     summarize: () => translateNow('notifications.errors.rpcOutOfSync'),
     // A Webapp served by Hermes Cloud has no updater: reloading picks up the agent's new app.
-    action: () => (servedByHermesCloud() ? RECOVERY_ACTIONS.reload() : RECOVERY_ACTIONS.openUpdates())
+    // Nor has a build whose administrator installs updates.
+    action: () => (servedByHermesCloud() || adminManagesUpdates() ? RECOVERY_ACTIONS.reload() : RECOVERY_ACTIONS.openUpdates())
   },
   {
     category: 'restart_required',

@@ -3,6 +3,7 @@
 // The stamp declares 'external' when the package owner handles updates
 // without an in-app check or apply action.
 
+import { ADMIN_MANAGED_UPDATE_MESSAGE, adminManagesUpdates } from '../admin-managed-updates'
 import type { InstallStamp } from '../install-stamp'
 
 import type { UpdaterApplyResultWire, UpdaterStatusWire } from './index'
@@ -13,11 +14,21 @@ export const COMMIT_BUILD_UPDATE_MESSAGE: string =
   "This build doesn't get updates. Ask the developer who gave it to you for a new build."
 
 export class ExternalStrategy {
-  constructor(private readonly stamp: Pick<InstallStamp, 'source'> | null = null) {}
+  constructor(private readonly stamp: Pick<InstallStamp, 'adminManagedUpdates' | 'source'> | null = null) {}
   readonly mechanism = 'external' as const
   readonly supported = false
 
   async check(): Promise<UpdaterStatusWire> {
+    if (adminManagesUpdates(this.stamp)) {
+      return {
+        supported: false,
+        mechanism: 'external',
+        reason: 'admin-managed',
+        message: ADMIN_MANAGED_UPDATE_MESSAGE,
+        fetchedAt: Date.now()
+      }
+    }
+
     return {
       supported: false,
       mechanism: 'external',
@@ -28,6 +39,10 @@ export class ExternalStrategy {
   }
 
   async apply(): Promise<UpdaterApplyResultWire> {
+    if (adminManagesUpdates(this.stamp)) {
+      return { ok: false, mechanism: 'external', error: 'admin-managed', message: ADMIN_MANAGED_UPDATE_MESSAGE }
+    }
+
     if (this.stamp?.source === 'commit-build') {
       return { ok: false, mechanism: 'external', error: 'commit-build', message: COMMIT_BUILD_UPDATE_MESSAGE }
     }

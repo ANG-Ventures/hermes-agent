@@ -46,6 +46,7 @@ import {
 import type { BrowserWindowConstructorOptions, Session } from 'electron'
 
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
+import { ADMIN_MANAGED_UPDATE_MESSAGE, adminManagesUpdates, checkForUpdatesMenuItems } from './admin-managed-updates'
 import { ExpectedApiNotFound } from './api-expected-404'
 import {
   destroyKeepaliveAgents,
@@ -6057,17 +6058,14 @@ function sendWindowStateChanged(nextIsFullscreen?: boolean, target = mainWindow)
 function buildApplicationMenu() {
   const template: MenuItemConstructorOptions[] = []
 
-  const checkForUpdatesItem = {
-    label: 'Check for Updates…',
-    click: () => sendOpenUpdatesRequested()
-  }
+  const checkForUpdatesItems = checkForUpdatesMenuItems(sendOpenUpdatesRequested)
 
   if (IS_MAC) {
     template.push({
       label: APP_NAME,
       submenu: [
         { label: `About ${APP_NAME}`, click: () => showAboutPanelFresh() },
-        checkForUpdatesItem,
+        ...checkForUpdatesItems,
         { type: 'separator' },
         { role: 'services' },
         { type: 'separator' },
@@ -6162,7 +6160,7 @@ function buildApplicationMenu() {
   template.push({
     label: 'Help',
     role: 'help',
-    submenu: [checkForUpdatesItem]
+    submenu: checkForUpdatesItems
   })
 
   return Menu.buildFromTemplate(template)
@@ -14092,6 +14090,11 @@ async function requestManagedSshUpdate(rawId) {
   }
 
   const correlationId = crypto.randomUUID()
+
+  if (adminManagesUpdates()) {
+    return refusedManagedSshUpdate(connectionId, correlationId, ADMIN_MANAGED_UPDATE_MESSAGE)
+  }
+
   const registry = readDesktopConnectionsRegistry()
   const source = registry.connections.find(connection => connection.id === connectionId)
 
@@ -14140,6 +14143,11 @@ ipcMain.handle('hermes:connections:update-all', async (_event, payload) => {
     payload,
     async (connection: RegistryConnection) => {
       const base = { connectionId: connection.id, label: connection.label, kind: connection.kind }
+
+      if (adminManagesUpdates()) {
+        return { ...base, ok: false, skipped: true, reason: 'admin-managed', detail: ADMIN_MANAGED_UPDATE_MESSAGE }
+      }
+
       const eligibility = updateEligibility(connection)
 
       if (!eligibility.eligible) {

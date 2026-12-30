@@ -1,3 +1,4 @@
+import { ADMIN_MANAGED_UPDATE_MESSAGE, adminManagesUpdates } from './admin-managed-updates'
 import { isCanaryTag } from './feature-flags'
 import type { InstallStamp } from './install-stamp'
 import { COMMIT_BUILD_UPDATE_MESSAGE } from './updater/external'
@@ -125,6 +126,10 @@ export function desktopVersionInfo(
 }
 
 export function assertSourceUpdateChannel(stamp: Readonly<InstallStamp> | null): void {
+  if (adminManagesUpdates(stamp)) {
+    throw new Error(ADMIN_MANAGED_UPDATE_MESSAGE)
+  }
+
   if (stamp?.source === 'commit-build') {
     throw new Error(COMMIT_BUILD_UPDATE_MESSAGE)
   }
