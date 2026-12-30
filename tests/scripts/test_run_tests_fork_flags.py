@@ -7,16 +7,25 @@ from pathlib import Path
 
 import pytest
 
+from scripts.run_tests_parallel import _load_durations
+from tests.scripts.test_run_tests_parallel import _probe_root
+
 ROOT = Path(__file__).resolve().parents[2]
-RUNNER = ROOT / "scripts" / "run_tests_parallel.py"
 
 
 def _run(tmp_path, *args, **env):
     clean = {k: v for k, v in os.environ.items() if not k.startswith(("HERMES_TEST_", "CI_TEST_"))}
     # A nested runner must not wait for a machine-wide slot: this file already holds one.
     clean["HERMES_TEST_WORKER_SLOT"] = os.environ.get("HERMES_TEST_WORKER_SLOT", "nested")
-    return subprocess.run([sys.executable, str(RUNNER), *args], cwd=tmp_path, env={**clean, **env},
-                          capture_output=True, text=True, timeout=120)
+    # A copy of the runner: it keeps its duration cache in its own checkout, which must not be this one.
+    runner = _probe_root(tmp_path) / "scripts" / "run_tests_parallel.py"
+    # An older run may have left entries for these very paths (pytest reuses its temp names): compare, not absence.
+    cached = _load_durations(ROOT)
+    ran = subprocess.run([sys.executable, str(runner), *args], cwd=tmp_path, env={**clean, **env},
+                         capture_output=True, text=True, timeout=120)
+    after = _load_durations(ROOT)
+    assert [after.get(a) for a in args] == [cached.get(a) for a in args]
+    return ran
 
 
 def _file(tmp_path, name, body):
