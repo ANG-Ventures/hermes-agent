@@ -6,7 +6,10 @@ The command that starts that tick (hermes-home ``scripts/fabric/cron_rows.py``) 
 ``HERMES_CRON_DELIVERY_COMMAND``, an absolute path to its ``pool-notify.py``. Then every Discord and Telegram line of the
 tick goes to that program, which hands it to the Studio over ssh. The Studio decides as it does for a job of its own:
 #alerts, the agent inbox, #logs or the agent log. So this runs BEFORE the audience gates, whose inbox and logs would be
-this computer's, read by nobody.
+this computer's, read by nobody. For the same reason this computer's ``suppress_warning_notifications`` is not asked.
+
+Script jobs only: that tick runs ``--lane script``. An agent job's result goes through cron/delivery_queue.py to a
+gateway, which does not have the variable.
 
 Never silent: a line that was not taken comes back as this run's delivery error. Without the variable nothing here runs:
 the sender is never searched for, and whether a platform works on this computer is never guessed.
