@@ -26,6 +26,7 @@ subscriber's chat, as before.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
 ROUTE_HOME = "home"
@@ -130,23 +131,40 @@ def chat_row(chat) -> dict:
                                        "thread_id": chat.thread_id})}
 
 
-def read_session_row(session_id: str) -> Optional[dict]:
+def read_session_row(session_id: str, home: Optional[Path] = None) -> Optional[dict]:
     """Blocking, READ-ONLY state.db lookup (FleetReview #987); worker thread only.
 
-    ``None`` = the read worked and no such session exists. A failed read raises
-    :class:`SessionLookupError`, so a locked state.db never looks like no home."""
+    ``home`` is the profile home to read, the active one when None. Returns ``None`` when the read worked and no
+    such session exists. A failed read raises :class:`SessionLookupError`, so a locked state.db never looks like
+    no home."""
     try:
         from persistence_assembly import open_persistence_reader, profile_scope
 
-        with open_persistence_reader(profile_scope().profile_dir) as store:
+        with open_persistence_reader(home or profile_scope().profile_dir) as store:
             record = store.sessions.get(session_id)
             return None if record is None else record.as_session_row()
     except Exception as exc:
         raise SessionLookupError(f"state.db lookup for {session_id} failed: {exc}") from exc
 
 
-def read_routed_session_id(session_key: Optional[str]) -> Optional[str]:
-    """Blocking, READ-ONLY: the session the gateway routes ``session_key`` to now, or ``None``.
+def session_owner_home(session_id: str) -> Optional[Path]:
+    """The home of the profile that owns ``session_id``, which may not be the caller's; None when none does."""
+    from hermes_cli.kanban_db_notify import owner_profile
+    from hermes_cli.profiles import get_profile_dir
+
+    owner = owner_profile(session_id)
+    return get_profile_dir(owner) if owner else None
+
+
+def read_owned_session_row(session_id: str) -> Optional[dict]:
+    """:func:`read_session_row` from the profile that owns the session, else from the active one."""
+    home = session_owner_home(session_id)
+    return read_session_row(session_id, home) if home else read_session_row(session_id)
+
+
+def read_routed_session_id(session_key: Optional[str], home: Optional[Path] = None) -> Optional[str]:
+    """Blocking, READ-ONLY: the session the gateway of ``home`` (the active profile's when None) routes
+    ``session_key`` to now, or ``None``.
 
     This is the chat's current session even after ``/resume``, which links no parent. A failed read
     raises :class:`SessionLookupError`."""
@@ -158,7 +176,7 @@ def read_routed_session_id(session_key: Optional[str]) -> Optional[str]:
         from gateway.config import gateway_sessions_dir
         from persistence_assembly import open_persistence_reader, profile_scope
 
-        home = profile_scope().profile_dir
+        home = home or profile_scope().profile_dir
         scope = str(gateway_sessions_dir(home).resolve())
         with open_persistence_reader(home) as store:
             entry = store.routing.load_routing_entries(routing_scope=scope).get(session_key)

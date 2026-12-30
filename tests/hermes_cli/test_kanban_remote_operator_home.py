@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from persistence.conversation.sessions import NewSession
+from persistence_assembly import open_persistence, profile_scope
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_notify as kbn
 
@@ -51,8 +53,8 @@ def board(tmp_path, monkeypatch):
     return home, resumed.session_id
 
 
-def _create(home, *args):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(_IDENTITY)}
+def _create(home, *args, **extra_env):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(_IDENTITY)} | extra_env
     proc = subprocess.run(
         [sys.executable, "-m", "hermes_cli.main", "kanban", "create", "card", "--board", "default",
          "--assignee", "peer", "--json", "--home", home, *args],
@@ -61,13 +63,17 @@ def _create(home, *args):
     return json.loads(proc.stdout)
 
 
-def test_remote_operator_agent_card_is_homed_and_wakes_the_live_session(board):
-    _, live_sid = board
-    card = _create("operator", "--created-by", "agora")
+@pytest.mark.parametrize("profile", ["", "profiles/peer"])
+def test_remote_operator_agent_card_is_homed_and_wakes_the_live_session(board, profile):
+    """The caller's profile does not matter: the session and its route are the owning profile's."""
+    home, live_sid = board
+    caller = home / profile
+    caller.mkdir(parents=True, exist_ok=True)
+    card = _create("operator", "--created-by", "agora", HERMES_HOME=str(caller))
     assert card["home"] == live_sid
     with kb.connect_closing() as conn:
-        assert [(s["chat_id"], s["delivery_mode"]) for s in kbn.list_notify_subs(conn, card["id"])] == [
-            ("chat-op", "notify+wake")]
+        assert [(s["chat_id"], s["delivery_mode"], s["notifier_profile"])
+                for s in kbn.list_notify_subs(conn, card["id"])] == [("chat-op", "notify+wake", "default")]
 
 
 @pytest.mark.parametrize("creator", [["--created-by", "some-cron"], ["--created-by", "apollo"], []])
@@ -81,4 +87,12 @@ def test_an_explicit_pseudo_home_is_kept(board):
 
 def test_no_live_operator_session_still_mints_on_the_pseudo_home(board):
     (board[0] / "config" / "pipeline-owner.json").write_text(json.dumps({"session": "20260101_000000_gone"}))
+    assert _create("operator", "--created-by", "agora")["home"] == kb.OPERATOR_HOME_SESSION
+
+
+def test_a_live_session_with_no_chat_is_not_a_home(board):
+    """A CLI session has nobody to wake, so the card keeps the home any operator may act on."""
+    with open_persistence(profile_scope()) as store:
+        store.sessions.create(NewSession(session_id="20260101_000000_cli", source="cli"))
+    (board[0] / "config" / "pipeline-owner.json").write_text(json.dumps({"session": "20260101_000000_cli"}))
     assert _create("operator", "--created-by", "agora")["home"] == kb.OPERATOR_HOME_SESSION

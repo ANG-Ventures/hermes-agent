@@ -318,8 +318,11 @@ def _operator_session_for(created_by: Optional[str]) -> Optional[str]:
     types ``create`` over ssh, so no session of its own exists here and ``operator:apollo`` wakes nobody
     (t_b86b213c). Its cards go to the chat of the session config/pipeline-owner.json names: the session the
     gateway routes that chat to now (``/resume`` moves it to a transcript with no parent link), else the
-    named one. None (every other creator, no config, nothing live, unreadable state.db) keeps the pseudo-home."""
-    from gateway.kanban_home_route import SessionLookupError, read_routed_session_id, read_session_row
+    named one. Both are read from the profile that owns the named session, whichever profile the caller runs
+    under. None (every other creator, no config, nothing live with a chat, unreadable state.db) keeps the
+    pseudo-home."""
+    from gateway.kanban_home_route import (SessionLookupError, home_from_row, read_routed_session_id,
+                                           read_session_row, session_owner_home)
     from hermes_cli import kanban_actors, kanban_db as kb
 
     actor = kanban_actors.resolve(created_by)
@@ -327,14 +330,17 @@ def _operator_session_for(created_by: Optional[str]) -> Optional[str]:
         return None
     try:
         owner = json.loads((kb.kanban_home() / "config" / "pipeline-owner.json").read_text(encoding="utf-8-sig"))
-        named = read_session_row(str(owner.get("session") or "").strip()) if isinstance(owner, dict) else None
+        sid = str(owner.get("session") or "").strip() if isinstance(owner, dict) else ""
+        home = session_owner_home(sid)
+        named = read_session_row(sid, home) if home else None
         if named is None:
             return None
-        routed = read_routed_session_id(named["session_key"])
-        rows = [read_session_row(routed) if routed else None, named]
+        routed = read_routed_session_id(named["session_key"], home)
+        rows = [read_session_row(routed, home) if routed else None, named]
     except (OSError, ValueError, SessionLookupError):
         return None
-    return next((r["id"] for r in rows if r and r["ended_at"] is None and not r["archived"]), None)
+    return next((r["id"] for r in rows if r and r["ended_at"] is None and not r["archived"]
+                 and home_from_row(r["id"], r).target is not None), None)
 
 
 def apply_home_flags(args) -> Optional[str]:
