@@ -171,6 +171,7 @@ def test_ci_report_counts_the_real_check_runs_only(runs, want):
     ("ci/x", OTHER, "success", ""), ("ci/x", OTHER, "failure", "commit status failure"),
     ("prism", APP, "failure", "no CI result: every check run was skipped"),
     ("prism", APP, "success", "no CI result: every check run was skipped"),
+    ("fleet/landable/pr-1", OTHER, "success", "no CI result: every check run was skipped"),
     ("prism", OTHER, "failure", "commit status failure")])
 def test_ci_that_is_a_commit_status_counts_beside_skipped_jobs(context, creator, state, want):
     def gh(path, *flags):

@@ -214,12 +214,13 @@ def _ci_report(gh: GhFn, repo: str, sha: str, items=_UNREAD) -> str:
         parts.append("pending: " + ", ".join(sorted(set(pending))[:5]))
     status = gh(f"repos/{repo}/commits/{sha}/status?per_page=100")
     state, current = str((status or {}).get("state") or ""), (status or {}).get("statuses") or []
-    if state != "success" and len(current) < 100 and any(s.get("context") == REVIEW_CONTEXT for s in current):
+    unjudged = all(r.get("conclusion") == "skipped" for r in items)
+    if (state != "success" or unjudged) and len(current) < 100 and any(s.get("context") == REVIEW_CONTEXT for s in current):
         # An open Prism finding is a review, not red CI (t_ba39110a). Only the list names who set a status.
         rows = (gh(f"repos/{repo}/commits/{sha}/statuses?per_page=100", "--jq", "{statuses: .}") or {}).get("statuses")
-        state = ci_state(current) if newest_is_review(rows) else state
-        current = [s for s in current if s.get("context") != REVIEW_CONTEXT] if newest_is_review(rows) else current
-    if not current and all(r.get("conclusion") == "skipped" for r in items):
+        if newest_is_review(rows):
+            state, current = ci_state(current), [s for s in current if s.get("context") != REVIEW_CONTEXT]
+    if unjudged and all(str(s.get("context")).startswith("fleet/") for s in current):  # the landing lane's own posts
         return "no CI result: every check run was skipped" if items else "no check runs"
     # "pending" with zero statuses is GitHub's shape for "no legacy statuses".
     if state in ("failure", "error") or (state == "pending" and (status or {}).get("total_count")):
