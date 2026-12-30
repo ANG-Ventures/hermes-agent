@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -37,6 +38,7 @@ from typing import Any, Awaitable, Callable, Literal, Optional
 from gateway.kanban_watchers_common import _run_in_fresh_context
 from hermes_cli.kanban_identity import actor_evaluation
 from hermes_cli.sqlite_util import is_busy_error
+from hermes_constants import get_hermes_home
 
 logger = logging.getLogger(__name__)
 
@@ -346,16 +348,50 @@ async def _close_ledger(entry: dict, reason: str) -> None:
         logger.debug("kanban boomerang-wake: ledger close failed: %s", exc)
 
 
+#: t_4759f1ab, read every tick: present = a card under an operator's ``merge-hold:`` comment gets the first-read child
+#: again; absent = its hand-off to a human reviewer wakes the home session at once.
+MERGE_HOLD_STOP_FILE = "boomerang-wake-merge-hold.disabled"
+# hermes-home scripts/lib/land_on_approve.py MERGE_HOLD_RX, copied verbatim: both must read the same lines.
+_MERGE_HOLD_RE = re.compile(r"^merge-hold:[ \t]*(\S[^\n]*?)[ \t]*$", re.M | re.I)
+
+
+def merge_hold_stop_file_path() -> Path:
+    return get_hermes_home() / "state" / MERGE_HOLD_STOP_FILE
+
+
+def merge_hold(task_id: str, read_comments: Callable[[], list]) -> bool:
+    """An operator's ``merge-hold: <reason>`` comment is active on the card, by the lander's own rule (hermes-home
+    ``land_on_approve.merge_hold_reason``): the newest line of an operator writing outside a worker run wins, and
+    ``merge-hold: release`` lifts it. Comments that cannot be read count as a hold. False while the row's stop file
+    is present."""
+    from hermes_cli.kanban_close_on_guard import comment_can_hold
+
+    if merge_hold_stop_file_path().exists():
+        return False
+    held = False
+    try:
+        for c in sorted(read_comments(), key=lambda c: (c.created_at, c.id)):
+            lines = _MERGE_HOLD_RE.findall(c.body or "")
+            if lines and c.run_id is None and comment_can_hold(c.author, c.body):
+                held = lines[-1].strip().lower() != "release"
+    except Exception as exc:  # health: allow BLE001 -- unread comments may hold a hold: the owner reads the PR
+        logger.warning("kanban boomerang-wake: comments of %s not read for a merge-hold (%s); surfacing", task_id, exc)
+        return True
+    return held
+
+
 def classify_now(kb: Any, conn: Any, task: Any, ev: Any, retries: int, pr_health: Any, memo: dict) -> Any:
     """The disposition of one card event against ``task`` as given (blocking: PR health)."""
     from gateway import kanban_boomerang_wake as ah
 
     payload = ev.payload
     if ev.kind == "review_requested":
-        payload = ah.review_payload(kb, conn, ah._field(task, "id"), ah._field(task, "result"), ev.payload, ev.run_id,
+        tid = str(ah._field(task, "id"))
+        payload = ah.review_payload(kb, conn, tid, ah._field(task, "result"), ev.payload, ev.run_id,
                                     pr_health, memo)
         payload["human_reviewer"] = ah.human_reviewer(ev.payload, task)
         payload["operator_read"] = ah.operator_read(task)
+        payload["merge_hold"] = merge_hold(tid, lambda: kb.list_comments(conn, tid))
         payload["park_return"] = ah.park_return(ev.payload, task)
     return ah.classify_event(ev.kind, payload, task, retries)
 
@@ -462,9 +498,9 @@ def start_check(runner: Any, claim: dict, state: Any) -> StartCheck:
         return StartCheck("drop", "the review was answered", home)
     # A crash wake already counted its own retry when it was claimed.
     retries = 0 if claim.get("row") == "crash_first_occurrence" else state.retries(tid)
-    # The review's own run is the one thing the classifier reads from the board: it is on ``card``.
-    runs = SimpleNamespace(get_run=lambda _conn, _run_id: card.run)
-    disp = classify_now(runs, None, card.task, ev, retries, ah._health_fn(), {})
+    # The review's own run and the comments are all the classifier reads from the board: they are on ``card``.
+    read = SimpleNamespace(get_run=lambda _conn, _run_id: card.run, list_comments=lambda _conn, _tid: card.comments)
+    disp = classify_now(read, None, card.task, ev, retries, ah._health_fn(), {})
     switched = disp.row in (ah.ROW_REVIEW_DEADMAN, ah.ROW_MECHANICAL_WAKE) and not ah.row_enabled(disp.row)
     if disp.verdict != AUTO or switched:
         return StartCheck("surface", f"the card is now the owner's to read (row {disp.row}{', off' if switched else ''})", home)

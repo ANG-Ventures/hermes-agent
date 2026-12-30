@@ -24,7 +24,7 @@ from typing import Optional
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from hermes_cli.conversations import Conversation
-    from hermes_cli.kanban_db import Event, Run, Task
+    from hermes_cli.kanban_db import Comment, Event, Run, Task
     from hermes_cli.record_switch import Mode
 
 # The three plain modes are the only STORED modes.
@@ -1093,6 +1093,7 @@ class WakeCard:
     run: Optional[Run]        # the run the wake's own event names
     subs: list[dict]
     waker: Optional[dict]
+    comments: list[Comment]
 
 
 def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) -> WakeCard:
@@ -1104,7 +1105,8 @@ def read_wake_card(task_id: str, event_id: int, *, board: Optional[str] = None) 
         run_id = next((e.run_id for e in events if e.id == event_id), None)
         return WakeCard(task=_kb.get_task(conn, task_id), events=events,
                         run=_kb.get_run(conn, run_id) if run_id is not None else None,
-                        subs=list_notify_subs(conn, task_id), waker=card_waker(conn, task_id))
+                        subs=list_notify_subs(conn, task_id), waker=card_waker(conn, task_id),
+                        comments=_kb.list_comments(conn, task_id))
 
 
 def board_events_after(cursor: Optional[int], *, board: Optional[str] = None,

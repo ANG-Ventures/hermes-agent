@@ -31,6 +31,8 @@ its ``trigger``. The payload is the event payload, plus two keys the caller reso
   card's assignee) is the human sentinel and the row's stop file is absent (t_efb6f435).
 - ``operator_read``: True only when the card body says ``operator-read: required`` and that row's stop
   file is absent (t_e5ac47cf).
+- ``merge_hold``: True only when an operator's ``merge-hold:`` comment is active on the card (or the comments
+  cannot be read) and that row's stop file is absent (t_4759f1ab).
 - ``park_return``: True only when the event is the board's ``lifecycle_entry_repair`` re-entry into
   review, its reviewer is the human sentinel and the row's stop file is absent (t_ff6f4be4).
 
@@ -139,6 +141,11 @@ _TABLE: tuple = (
     _Row(3, "own_repo_review_operator_read",
          lambda c: _own_review(c) and c.payload.get("human_reviewer") is True
          and c.payload.get("operator_read") is True and _pr_state(c) in ("green", "pending", "red"), SURFACE),
+    # Tier 3 — the same for a card the operator holds with a ``merge-hold:`` comment: a child whose read passes
+    # could approve, and the lander does not ask that comment about its stamp (t_4759f1ab).
+    _Row(3, "own_repo_review_merge_hold",
+         lambda c: _own_review(c) and c.payload.get("human_reviewer") is True
+         and c.payload.get("merge_hold") is True and _pr_state(c) in ("green", "pending", "red"), SURFACE),
     # Tier 3 — a mechanical own-repo handback: every open Prism key is answered in the
     # handback text, so posting those lines, the coverage and the enqueue is not a verdict
     # (t_6e9f48cc). Above the green and red rows: the queue owns CI (a red row's existing

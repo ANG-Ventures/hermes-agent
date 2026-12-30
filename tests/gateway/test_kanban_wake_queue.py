@@ -24,9 +24,10 @@ from hermes_cli import kanban_db_notify as kbn
 from hermes_constants import get_hermes_home, reset_hermes_home_override, set_hermes_home_override
 from tests.waiting import async_wait_until
 from tests.gateway.test_kanban_boomerang_wake_dispatch import (  # noqa: F401
-    _REAL_ALIVE, _REAL_RUN_ENTRY, HUMAN, _card, _claimed_entry, _claims, _config, _kill, _mechanical_card, _reconcile,
-    _resolved, _sub, _tick, _verdict, _worker_close, ah, env as wake_env,
+    _REAL_ALIVE, _REAL_RUN_ENTRY, HUMAN, _card, _claimed_entry, _claims, _config, _green, _human_handback, _kill,
+    _mechanical_card, _reconcile, _resolved, _sub, _tick, _verdict, _worker_close, ah, env as wake_env,
 )
+from tests.gateway.test_kanban_boomerang_merge_hold import _comment
 
 
 @pytest.fixture
@@ -531,6 +532,28 @@ def test_a_wake_that_waited_acts_on_the_card_as_it_is_now(executor, change, ran,
     assert _claims()[key]["outcome"] == outcome
     assert _requeued(card) == (1 if outcome == "retry" else 0)
     assert [e.text for e in executor["adapter"].handled] == (["card crashed"] if outcome == "owner_review" else [])
+
+
+@pytest.mark.parametrize("comment, ran", [("merge-hold: I read it first", []),
+                                          ("merge-hold: release", ["own_repo_review_human"])])
+def test_a_merge_hold_posted_while_the_review_wake_waited_starts_no_child(executor, comment, ran):
+    """t_4759f1ab: the class is read again after the wait, from the comments as they are then."""
+    _green(executor, 3231)
+    card = _card(executor, title="card")
+    _human_handback(card, 3231)
+    with kb.connect_closing() as conn:
+        event_id = [e.id for e in kb.list_events(conn, card) if e.kind == "review_requested"][-1]
+    executor["action"] = "surface"
+
+    async def go():
+        await _wake(executor, executor["busy"], 100)
+        await _wake(executor, card, event_id, row="own_repo_review_human", kind="review_requested", text="handback")
+        await asyncio.to_thread(_comment, card, "apollo", comment)
+        await _drain(executor)
+
+    asyncio.run(go())
+    assert executor["children_run"] == ran
+    assert len(executor["adapter"].handled) == 1
 
 
 def _reports(env, *tids):

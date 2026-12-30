@@ -4563,8 +4563,8 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
             if i.get("kind") == "review_requested":
                 # queued only when its fleet PR is red/dirty, or (no pr_state: surface) on an operator-homed card
                 payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
-                               human_reviewer=human_reviewer(i.get("payload"), task),
-                               operator_read=operator_read(task))
+                               human_reviewer=human_reviewer(i.get("payload"), task), operator_read=operator_read(task),
+                               merge_hold=wake_queue.merge_hold(task_id, lambda: kb.list_comments(conn, task_id)))
                 if row_enabled(ROW_REVIEW_ALL_ANSWERED):
                     payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
             disp = classify_event(str(i.get("kind") or ""), payload, task, retries)
