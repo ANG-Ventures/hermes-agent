@@ -348,15 +348,14 @@ def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
     """``(head_sha, pr)`` of the card's routed/declared PR; ``(None, None)`` when it has none,
     ``(None, pr)`` when it has one whose head could not be read."""
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_open_pr import extract_pr_refs, recorded_pr_refs, split_fleet
-
-    from hermes_cli.kanban_open_pr import implementing_refs, read_prs
+    from hermes_cli import kanban_records_prs as prs
+    from hermes_cli.kanban_open_pr import extract_pr_refs, implementing_refs, read_prs, recorded_pr_refs, split_fleet
 
     def latest(active=None):
         for run in reversed(kb.list_runs(conn, task_id)):
             refs = split_fleet(extract_pr_refs(*recorded_pr_refs(run.metadata)))[0]
             if active is not None:
-                refs = [active[key] for ref in refs if (key := (ref.repo.lower(), ref.number)) in active]
+                refs = [active[key] for ref in refs if (key := prs._key(ref.repo, ref.number)) in active]
             if refs:
                 return refs
         return []
