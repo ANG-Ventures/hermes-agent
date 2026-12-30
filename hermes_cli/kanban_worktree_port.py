@@ -67,6 +67,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from hermes_cli.kanban_db_attrs import own_body
 from hermes_cli.kanban_studio_capability import placement_requirements
 from hermes_cli.kanban_records import RecordsUnreadable
 
@@ -1705,7 +1706,7 @@ def hard_missing(row, caps, host: str, *, conn=None) -> List[str]:
         req = placement_requirements(conn, row=row)
     except RecordsUnreadable:
         return []  # keep the bind; never hand over on an unknown requirement
-    reqs, _none = _khc.derive(row["body"], skills, caps.cmap, requirements=req)
+    reqs, _none = _khc.derive(own_body(row), skills, caps.cmap, requirements=req)
     pool = tuple(getattr(caps, "pool_hosts", ()) or ()) + (host,)
     return sorted({r.cap for r in reqs if r.strength == "hard" and not _khc._satisfied(r.cap, caps, host)
                    and not any(r.cap in _khc._host_caps(caps, h.lower()) for h in pool)})
