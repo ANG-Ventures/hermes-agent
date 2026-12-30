@@ -624,7 +624,7 @@ def test_force_refuses_a_store_that_a_process_holds_and_says_who(home, unit, cap
         assert _import_unit(own.name, "--force") == 1
         said = capsys.readouterr().out
         assert "was not touched" in said and "--even-if-held" in said
-        assert (f"process {runner.pid} " in said and "state.db open" in said) if held == "open" else "holds its write lock" in said
+        assert (f"process {runner.pid} " in said and "has state.db" in said) if held == "open" else "holds its write lock" in said
         assert (own.is_dir(), _landed(home), Path(f"{own}.left").exists()) == (True, [], True)
         assert _import_unit(own.name, "--even-if-held") == 1 and "was not touched" in capsys.readouterr().out, "not without --force"
         other.close()
@@ -633,6 +633,29 @@ def test_force_refuses_a_store_that_a_process_holds_and_says_who(home, unit, cap
         else:
             assert _import_unit(own.name, "--force") == 0, "nobody holds it any more"
     assert (_store(home, unit.attempt), _landed(home)) == (None, _LANDED)
+
+
+@pytest.mark.parametrize("flags", [(), ("--force",), ("--set-aside", "--yes")])
+@pytest.mark.parametrize("finished", [False, True], ids=["store", "leftover of a finished import"])
+def test_the_verb_asks_who_holds_a_store_whose_unit_has_ended(home, unit, capsys, finished, flags):
+    """The unit's process is gone, so nothing asked for another one that has the store open (Prism 195d8337e54f)."""
+    if finished and "--set-aside" in flags:
+        pytest.skip("nothing to set aside")
+    own = unit_store_dir(home, unit.attempt)
+    Path(f"{own}.left").touch()
+    if finished:
+        assert dus._import_now(home, own)
+        shutil.copytree(home, own.parent / f"{own.name}.1.done", ignore=lambda d, names: {n for n in names if n != "state.db"})
+    before, path = _landed(home), own.parent / f"{own.name}.1.done" if finished else own
+    held = f"import sqlite3; c = sqlite3.connect({str(path / 'state.db')!r}); c.execute('SELECT 1 FROM sessions').fetchall(); "
+    with _live_runner("another-card", held) as other:
+        assert akb.runner_gone(unit.task_id, own)
+        assert _import_unit(own.name, *flags) == 1
+        said = capsys.readouterr().out
+        assert f"process {other.pid} " in said and "was not touched" in said and "--even-if-held" in said
+        assert (path.is_dir(), _landed(home)) == (True, before)
+        assert _import_unit(own.name, *flags, "--even-if-held") == 0 and f"process {other.pid} " in capsys.readouterr().out
+        assert not path.exists()
 
 
 @pytest.mark.platforms("posix")
@@ -689,6 +712,40 @@ def test_the_wait_for_the_lock_on_renames_ends_with_the_pass(home, unit, monkeyp
         assert _store(home, unit.attempt).suffix == ".closing" and not dus.left_note(own).exists()
     monkeypatch.setattr(dus, "OVERRUN_SECONDS", 60.0)
     assert (_drain(home), _store(home, unit.attempt)) == ([unit.did], None)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("stopped_in", ["the first rename", "the last rename"])
+def test_a_lock_on_renames_that_stays_held_does_not_hold_the_result_for_ever(home, unit, monkeypatch, stopped_in):
+    """An importer stopped inside its rename (Prism f631f5083a28). Before the last rename each pass reads the store with
+    success, which must not start the 10 minutes anew."""
+    import fcntl
+
+    monkeypatch.setattr(dus, "_locked_since", {})
+    own, clock = unit_store_dir(home, unit.attempt), [0.0]
+    if stopped_in == "the last rename":
+        monkeypatch.setattr(akb, "UNIT_IMPORT_BUDGET_SECONDS", 0.0)
+        assert (_drain(home), _drain(home), _landed(home)) == ([], [], _LANDED)
+        monkeypatch.setattr(akb, "UNIT_IMPORT_BUDGET_SECONDS", 10.0)
+    monkeypatch.setattr(dus, "OVERRUN_SECONDS", 0.2)
+    monkeypatch.setattr(akb, "UNIT_IMPORT_BUDGET_SECONDS", 0.2)
+    real = time.monotonic
+    monkeypatch.setattr(dus, "time", SimpleNamespace(monotonic=lambda: real() + clock[0], time_ns=time.time_ns))
+    monkeypatch.setattr(akb, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: real() + clock[0]}))
+    with open(home / "delegation-units.lock", "a+b") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        for _ in range(3):
+            assert _drain(home) == [] and not dus.left_note(own).exists()
+            _steps_ended()
+        clock[0] = dus.LOCKED_STORE_SECONDS + 1.0
+        queued = []
+        for _ in range(3):
+            queued += _drain(home)
+            _steps_ended()
+        assert queued == [unit.did] and "lock on renames" in dus.why_left(own)
+        assert _store(home, unit.attempt) is not None
+    monkeypatch.setattr(dus, "OVERRUN_SECONDS", 60.0)
+    assert _import_unit(own.name) == 0 and (_landed(home), _store(home, unit.attempt)) == (_LANDED, None)
 
 
 def test_a_store_moved_aside_between_two_looks_is_not_taken_for_imported(home, unit, monkeypatch):
@@ -827,6 +884,24 @@ def test_only_a_units_store_is_checked_at_the_commit(home, unit, own, put_back):
     assert outcomes == (["refused", "refused"] if own else ["written", "written" if put_back else "refused"])
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("own", [False, True], ids=["home store", "unit's store"])
+def test_a_units_store_moved_before_its_identity_was_known_takes_no_write(home, unit, monkeypatch, own):
+    """Moved between the open and the first look at the file: the holder never learnt which file it has. The home store
+    answers as it did."""
+    directory = unit_store_dir(home, unit.attempt) if own else home
+    file, record = directory / "state.db", StoreHolder._record_db_file_identity
+
+    def _moved_first(holder):
+        if holder.db_path == file and file.exists():
+            file.rename(directory / "away.db")
+        record(holder)
+    monkeypatch.setattr(StoreHolder, "_record_db_file_identity", _moved_first)
+    with open_persistence(ProfileScope(profile_dir=home, name="default", store_dir=directory if own else None), eager=True) as db:
+        with pytest.raises(PersistenceError) if own else contextlib.nullcontext():
+            db.messages.append_batch("parent-1", [NewMessage(role="user", content="late")])
+
+
 def test_switched_off_the_gateway_leaves_every_store_alone_and_says_so_once(home, unit, monkeypatch, caplog, capsys):
     monkeypatch.setattr(akb, "_said_not_imported", set())
     monkeypatch.setattr(akb, "LEFT_UNIT_RETRY_SECONDS", 0.0)
@@ -896,7 +971,8 @@ def test_a_foreign_lock_on_a_units_file_does_not_hold_its_result_for_ever(home, 
         if ended_by == "the time limit":
             monkeypatch.setattr(dus, "LOCKED_STORE_SECONDS", 0.0)
             assert _drain(home) == [unit.did] and "held the write lock" in Path(f"{own}.left").read_text()
-        assert _import_unit(own.name, "--set-aside", "--yes") == 0
+        assert _import_unit(own.name, "--set-aside", "--yes") == 1, "it is still held"
+        assert _import_unit(own.name, "--set-aside", "--yes", "--even-if-held") == 0
         if ended_by == "the operator":
             assert _drain(home) == [unit.did]
     kept, = own.parent.iterdir()

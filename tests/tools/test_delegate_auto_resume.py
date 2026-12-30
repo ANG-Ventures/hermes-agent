@@ -253,3 +253,34 @@ def test_a_leftover_store_with_no_readable_file_holds_back_only_the_children_of_
         went_on = json.loads(continue_subagent(sid, "go on", parent, background=True))
         assert "error" not in went_on, went_on
         _settled(went_on["delegation_id"])
+
+
+@pytest.mark.parametrize("mode", ["home", "own"])
+def test_a_grandchild_is_held_by_the_unreadable_store_it_wrote_to(mode):
+    """A child joined inside a unit's child writes the outer unit's store, while its record names only its own inline
+    delegation (Prism f7cd5e929c6f): it went on from the part of its transcript that had reached the home store."""
+    from agent.subagents.continuation import continue_subagent
+    from agent.subagents.spawn import delegate_task
+    from persistence_assembly import profile_scope
+    from tests.fixtures.storage_seed import seed_messages, seed_session
+    from tools.delegation_unit_store import STILL_MOVING, open_unit_store, unit_store_dir
+
+    _enable(unit_store=mode)
+    model, parent, attempt = _ScriptedModel(), _parent(), "deleg_outer:g0:0000aaaa"
+    with patch("run_agent.AIAgent", side_effect=model):
+        with open_unit_store(attempt, parent.session_id) as own:
+            out = json.loads(delegate_task(tasks=[{"goal": "write the parser"}], background=False,
+                                           parent_agent=_parent(db=own)))
+        (sid, (_state, _pinned, record)), = _db_rows(parent).items()
+        assert "deleg_outer" not in (record["unit_id"], record["delegation_id"]), out
+        seed_session(parent.persistence, record["session_id"], "subagent", parent_session_id=parent.session_id)
+        seed_messages(parent.persistence, record["session_id"], {"role": "user", "content": "write the parser"})
+        directory = unit_store_dir(profile_scope().profile_dir, attempt)
+        for name in ("state.db", "unit.json"):
+            (directory / name).write_bytes(b"not a database" * 500)
+        refused = json.loads(continue_subagent(sid, "go on", parent, background=True))
+        assert STILL_MOVING in refused.get("error", "") and directory.name in refused["error"], refused
+        directory.rename(directory.with_name("deleg_outer_g0_0000bbbb"))  # another attempt's
+        went_on = json.loads(continue_subagent(sid, "go on", parent, background=True))
+        assert "error" not in went_on, went_on
+        _completion(went_on["delegation_id"])

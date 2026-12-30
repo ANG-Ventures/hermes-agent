@@ -190,7 +190,7 @@ def _start(
     with _transcript_store(parent_agent) as db:
         if db is not None and db.scope.store_dir is None and (
                 hold := transcript_hold(db.scope.profile_dir, sid, spec["session_id"],
-                                        [(record or {}).get(key) for key in ("unit_id", "delegation_id")])):
+                                        [(record or {}).get(key) for key in ("unit_store", "unit_id", "delegation_id")])):
             return None, f"Subagent '{sid}': {hold}"
         session_id = _segment_tip(db, sid, spec["session_id"])
         history = _conversation(db, session_id) if db is not None else []

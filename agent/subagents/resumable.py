@@ -103,6 +103,13 @@ def _db_path_for(parent_agent: Any = None) -> Any:
     return profile_scope()
 
 
+def _unit_store_of(parent_agent: Any) -> Optional[str]:
+    """The directory name of the background unit's own store the parent's children write to; None: the home store."""
+    from persistence_assembly import Persistence
+    db = getattr(parent_agent, "_session_db", None)
+    return db.scope.store_dir.name if isinstance(db, Persistence) and db.scope.store_dir is not None else None
+
+
 def _write(target: Any, fn, *, on_error: Any = None) -> Any:
     """``fn(ledger)`` on the subagent records of *target*'s profile store (a ``state.db`` path or a profile scope);
     None when there is no store to write, ``on_error`` when the write failed."""
@@ -283,6 +290,7 @@ def record_start(run: Any) -> None:
     if spec is None or not sid:
         return
     path = _db_path_for(run.parent_agent)
+    unit_store = _unit_store_of(run.parent_agent)
     cwd = _child_cwd(run)
     from agent.subagents.registry import _recent_subagents, _active_subagents_lock, ancestor_session_ids
     owners = {str(getattr(child, "_parent_session_id", "") or "") or str(getattr(run.parent_agent, "session_id", "")
@@ -326,6 +334,9 @@ def record_start(run: Any) -> None:
                       # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
                       "run_origin": origin, "run_started_at": durable["run_started_at"], "auto_promised": False, **auto}
             record["repo_baselines"] = durable["baselines"]
+            record.pop("unit_store", None)  # an earlier run's
+            if unit_store is not None:  # the ids do not say it: a child joined inside a unit's child writes the outer unit's
+                record["unit_store"] = unit_store
             # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
             # must not hand its tree to the sweep. Bounded by the same TTL.
             columns: dict[str, Any] = dict(state="running", pinned=True,

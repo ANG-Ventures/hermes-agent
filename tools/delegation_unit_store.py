@@ -75,7 +75,8 @@ WRITE_HOLD_SECONDS = 0.1
 #: How long an import waits for a write to the unit's store that had begun when its directory was renamed.
 LAST_WRITE_SECONDS = 5.0
 #: How long what may pass by itself keeps an import waiting before the store is left: a process that is not the unit's
-#: holding the write lock of the unit's file, or this process having no free file handle.
+#: holding the write lock of the unit's file, another importer holding the lock on renames, or this process having no
+#: free file handle.
 LOCKED_STORE_SECONDS = 600.0
 _locked_since: dict[str, float] = {}
 #: How long a call waits past its deadline for the step an import is in: a small store's step ends in that time, so
@@ -172,12 +173,18 @@ def proves_owner(directory: Path) -> bool:
 
 def store_holders(directory: Path) -> list[str]:
     """Who has the attempt's store open or holds its write lock, a line each; empty when nobody is found. Such a
-    process may not know yet which file it opened: what it writes after an import is acknowledged to it and lost
-    (``StoreHolder._db_file_was_replaced`` takes a file it has no identity of for its own). A scan that failed is a
-    line too: it proved nothing."""
+    process may write the file without the storage layer: what it writes after an import is acknowledged to it and
+    lost. A scan that failed is a line too: it proved nothing. With no store left to import, asked of what a finished
+    import left behind."""
     path = _present(directory)
-    file = path / "state.db" if path is not None else None
-    if file is None or not file.is_file():
+    if path is None:
+        return [line for done in sorted(directory.parent.glob(f"{directory.name}.*.done")) for line in _holders_of(done)]
+    return _holders_of(path)
+
+
+def _holders_of(path: Path) -> list[str]:
+    file = path / "state.db"
+    if not file.is_file():
         return []
     admin = open_store_admin(file)
     if isinstance(admin, AdminUnsupported):
@@ -211,8 +218,8 @@ def _command_of(pid: int) -> str:
 def transcript_hold(home: Path, subagent_id: str, session_id: str, units: Collection[Optional[str]] = ()) -> str:
     """Why the home store may hold only the first part of a child's conversation, or none of it, and what ends that;
     "" when it has all that any unit's store holds of it. *session_id*: the first segment that is asked for. *units*:
-    the background units the child's own record says it last ran in (their ids), which is all that tells whose a
-    store is when neither of its files can be read."""
+    the background units the child's own record says it last ran in (their ids) and the store it says it wrote to (its
+    directory's name), which is all that tells whose a store is when neither of its files can be read."""
     root = Path(home) / "delegation-units"
     names = {path.name.partition(".")[0] for path in root.iterdir() if path.suffix != SET_ASIDE} if root.is_dir() else ()
     for name in sorted(names):
@@ -250,11 +257,13 @@ def _holds_part(home: Path, path: Path, subagent_id: str, session_id: str, units
     except Exception as exc:  # health: allow BLE001 -- a damaged store of some other unit must not stop a continue
         logger.warning("delegation unit store %s cannot be read: %s", path, exc)
     # An import names the sessions before it writes the first: with no names here the home store has none of them. With
-    # neither file readable only the directory's name says whose store it is: an attempt of one of the child's units.
+    # neither file readable only the directory's name says whose store it is: the one the child wrote to, or an attempt
+    # of one of its units.
     if manifest is not None:
         return session_id in manifest.get("sessions", ())
-    unit = re.sub(r"_g\d+_[0-9a-f]{8}$", "", path.name.partition(".")[0])  # ``async_delegation_store._attempt_id``
-    return any(unit == unit_store_dir(home, str(of)).name for of in units if of)
+    name = path.name.partition(".")[0]
+    unit = re.sub(r"_g\d+_[0-9a-f]{8}$", "", name)  # ``async_delegation_store._attempt_id``
+    return any(unit_store_dir(home, str(of)).name in (name, unit) for of in units if of)
 
 
 def _manifest(path: Path) -> Optional[dict[str, Any]]:
@@ -520,7 +529,7 @@ def _step(step: Future, home: Path, directory: Path, deadline: Optional[float]) 
 
 def _import_now(home: Path, directory: Path, deadline: Optional[float] = None) -> bool:
     """``import_unit_store`` in the calling thread."""
-    scope = profile_scope(home=home)
+    scope, renames = profile_scope(home=home), f"{directory}.renames"
     while (path := _present(directory)) is not None:
         landed, moved = path != directory, _Rename(path)
         try:
@@ -536,12 +545,15 @@ def _import_now(home: Path, directory: Path, deadline: Optional[float] = None) -
             moved.to(f"{directory}.closing", deadline)
             moved.release()
         if isinstance(moved.failed, _RenameLockHeld):
-            logger.warning("delegation unit store %s waits: %s", path, moved.failed)
-            return False  # nothing was renamed, and what was compared is compared again
-        if isinstance(moved.failed, FileNotFoundError):
-            continue  # another importer (the gateway, the operator's verb) took it from here
-        if moved.failed is not None:
-            why = f"it could not be moved aside: {moved.failed}"
+            if _may_pass(path, str(moved.failed), renames):
+                return False  # nothing was renamed, and what was compared is compared again
+            why = f"another importer has held the lock on renames for {LOCKED_STORE_SECONDS / 60:.0f} minutes"
+        else:
+            _locked_since.pop(renames, None)
+            if isinstance(moved.failed, FileNotFoundError):
+                continue  # another importer (the gateway, the operator's verb) took it from here
+            if moved.failed is not None:
+                why = f"it could not be moved aside: {moved.failed}"
         if landed or why:
             _importing.pop(str(path), None)
         if why and _no_free_handles(why) and _may_pass(path, "this process has no free file handle"):
@@ -590,14 +602,16 @@ def _no_free_handles(why: str) -> bool:
     return False
 
 
-def _may_pass(path: Path, what: str) -> bool:
+def _may_pass(path: Path, what: str, clock: str = "") -> bool:
     """*what* keeps the store at *path* from being imported and may pass by itself: a later call tries again, until
-    it has lasted ``LOCKED_STORE_SECONDS`` over all the calls. False: that long, the store is left now."""
-    waited = time.monotonic() - _locked_since.setdefault(str(path), time.monotonic())
+    it has lasted ``LOCKED_STORE_SECONDS`` over all the calls. False: that long, the store is left now. *clock*: its
+    own time, for what a successful reading of the store (which ends the wait under *path*) does not end."""
+    clock = clock or str(path)
+    waited = time.monotonic() - _locked_since.setdefault(clock, time.monotonic())
     if waited < LOCKED_STORE_SECONDS:
         logger.warning("delegation unit store %s is not imported yet, a later pass tries again: %s", path, what)
         return True
-    del _locked_since[str(path)]
+    del _locked_since[clock]
     return False
 
 
