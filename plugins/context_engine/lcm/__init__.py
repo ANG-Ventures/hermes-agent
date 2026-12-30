@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -340,9 +341,14 @@ def forget_sessions(session_ids, hermes_home: str) -> None:
                 len(session_ids), counts["messages_deleted"], counts["nodes_deleted"], files)
 
 
+@lru_cache(maxsize=1)
+def _skill_root() -> Path:
+    return Path(__file__).resolve().parent / "skills" / "hermes-lcm"
+
+
 def register(ctx):
     """Plugin entry point — register the LCM context engine and tools."""
-    from .config import LCMConfig
+    from .config import LCMConfig, one_config_read
     from .engine import LCMEngine, resolve_active_lcm_engine
     from .schemas import (
         LCM_GREP,
@@ -362,8 +368,6 @@ def register(ctx):
         LCM_DOCTOR,
     )
 
-    config = LCMConfig.from_env()
-
     # Resolve hermes_home for profile-scoped storage
     hermes_home = ""
     try:
@@ -373,7 +377,8 @@ def register(ctx):
         import os
         hermes_home = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
 
-    engine = LCMEngine(config=config, hermes_home=hermes_home)
+    with one_config_read():
+        engine = LCMEngine(config=LCMConfig.from_env(), hermes_home=hermes_home)
 
     # Register as the context engine (replaces ContextCompressor)
     ctx.register_context_engine(engine)
@@ -382,7 +387,7 @@ def register(ctx):
     # registration (explicit qualified loads) and the installer's ordinary
     # profile skill link (normal discovery). Older hosts simply lack this
     # capability and keep their existing schema-driven behavior.
-    skill_root = Path(__file__).resolve().parent / "skills" / "hermes-lcm"
+    skill_root = _skill_root()
     register_skill = getattr(ctx, "register_skill", None)
     if callable(register_skill):
         try:

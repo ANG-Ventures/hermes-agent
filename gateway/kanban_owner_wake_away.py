@@ -26,8 +26,11 @@ class _RowByRow:
     left owed the same way. At ``until`` the scan stops where it is: the cursors it reached are its answer and the
     next scan goes on from them, and from the owed row it read last (``state.resume``)."""
 
-    def __init__(self, left: Any, until: Optional[float]) -> None:
+    def __init__(self, left: Any, until: Optional[float], gives_up: bool = False) -> None:
         self.left, self.until, self.boards_left = left, until, 1
+        # The scan on this computer has nobody to name a row to: after ``ROW_RETRY_LIMIT`` failed reads it skips an
+        # owed row, loudly, as it skips a new one. The scan a gateway asks its board's home for keeps and names it.
+        self.gives_up = gives_up
 
     def share(self) -> Optional[float]:
         """When the board that starts now stops: its equal part of the time that is left, so one slow board does
@@ -98,6 +101,10 @@ class _RowByRow:
         fkey = f"{slug}|{event_id}"
         state.row_failures[fkey] = state.row_failures.get(fkey, 0) + 1
         state.cursors[slug] = max(state.cursors[slug], event_id)
+        if self.gives_up and state.row_failures[fkey] >= ROW_RETRY_LIMIT:
+            logger.warning("kanban owner-wake: event %s on %s failed %d times (%s); skipping it",
+                           event_id, slug, state.row_failures.pop(fkey), exc)
+            return
         # A PR GitHub does not answer for is not a bad row yet: it is read again, and named when it stays unknown.
         if not isinstance(exc, PrHealthUnknown) or state.row_failures[fkey] >= ROW_RETRY_LIMIT:
             self.left.note(slug, exc, f"event {event_id}")

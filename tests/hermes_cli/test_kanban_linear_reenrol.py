@@ -8,10 +8,11 @@ import sys
 
 import pytest
 
-from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_out as lo
-from hermes_cli import kanban_linear_transport as lt
+from hermes_cli import kanban_comment_archive as ca, kanban_db as kb, kanban_linear_checkpoint as cp
+from hermes_cli import kanban_linear_out as lo, kanban_linear_transport as lt
+from hermes_cli.kanban_archive_read import exact_rows
 from tests.hermes_cli import linear_fake as lf
-from tests.hermes_cli.test_kanban_linear_split_index import _board, _cold, _stored
+from tests.hermes_cli.test_kanban_linear_split_index import CHECKPOINT, _board, _cold, _stored
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -147,11 +148,140 @@ def test_without_the_switch_the_closed_card_is_named_and_nothing_is_certified(ro
     _assert_same(fake, past={HOT: 16})
 
 
+def _take_out(card, *, archive):
+    """The comments of ``card`` leave the rolled-back board as the retention job takes them: into the archive, with no
+    record of it on the board. Without ``archive`` they are just gone."""
+    path = kb.kanban_db_path().with_name(ca.ARCHIVE_NAME)
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        rows = exact_rows(conn, "SELECT * FROM task_comments WHERE task_id = ? ORDER BY id", (card,))
+        if archive:
+            with ca._archive(path, write=True) as arch:
+                ca._store(arch, list(rows[0]), rows, 1)
+        conn.execute("DELETE FROM task_comments WHERE task_id = ?", (card,))
+    return rows
+
+
+def _put_back(rows):
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.executemany(f"INSERT INTO task_comments ({', '.join(rows[0])}) VALUES ({', '.join('?' * len(rows[0]))})",
+                         [tuple(row.values()) for row in rows])
+
+
+def test_a_comment_that_left_the_board_while_out_is_refused_by_name(tmp_path, monkeypatch, all_assignees_spawnable):
+    """t_48f28107: no checkpoint of such an enrolment could ever confirm. KEEP's are in the archive, HOT's nowhere."""
+    fake = _board(tmp_path, monkeypatch, [3, 2, 1], extra=SWITCHES + CONTINUES)
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"]
+    _status(KEEP, "done")
+    assert cli("linear-sync")["exit"] == 0 and _unenrol() == []
+    kept, lost = _take_out(KEEP, archive=True), _take_out(HOT, archive=False)
+    tables, requests = _rows("SELECT name FROM sqlite_master ORDER BY name"), len(fake.http)
+    for step in (cli("linear-sync", "--dry-run"), cli("linear-sync")):
+        assert step["exit"] == 2 and "refused (linear_enrol_comment_missing): 5 comment(s) " in step["stderr"], step
+        assert "nothing enrolled, nothing sent. kanban-archive.db has 3 of them: " in step["stderr"], step
+        assert [line for line in step["stderr"].splitlines() if line.startswith(ca.ENROL_MISSING)] == [
+            f"linear_enrol_comment_missing:{KEEP}/{kept[0]['id']} and 2 more",
+            f"linear_enrol_comment_missing:unknown/{lost[0]['id']} and 1 more"], step
+    assert "WriteBatch" not in fake.http[requests:] and len(fake.comments) == 6
+    assert _rows("SELECT name FROM sqlite_master ORDER BY name") == tables
+
+    _put_back(kept)
+    assert "missing): 2 comment(s) " in cli("linear-sync")["stderr"]
+    _put_back(lost)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and len(fake.comments) == 6, step
+    assert _cold(tmp_path, monkeypatch, KEEP, HOT)[0]["exit"] == 0
+
+
+@pytest.mark.parametrize("checkpointed", [True, False])
+def test_a_comment_deleted_while_enrolled_is_no_reason_to_refuse(tmp_path, monkeypatch, all_assignees_spawnable, checkpointed):
+    """Capture keeps its text, and the next enrolment takes that over, also from one that had no checkpoint."""
+    _board(tmp_path, monkeypatch, [3, 2], extra=SWITCHES + CONTINUES)
+    cfg = kb.kanban_home() / "config.yaml"
+    config = cfg.read_text()
+    if not checkpointed:
+        cfg.write_text(config.replace(CHECKPOINT + SWITCHES, ""))
+    assert ("checkpoint: confirmed" in cli("linear-sync")["stdout"]) == checkpointed
+    _take_out(KEEP, archive=False)
+    assert cli("linear-sync")["exit"] == 0 and _unenrol() == []
+    cfg.write_text(config)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"], step
+    assert _cold(tmp_path, monkeypatch, KEEP)[0]["exit"] == 0
+
+
+def test_the_missing_comments_of_many_cards_are_counted(tmp_path, monkeypatch, all_assignees_spawnable):
+    _board(tmp_path, monkeypatch, [1] * 23, extra=SWITCHES + CONTINUES)
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"] and _unenrol() == []
+    for n in range(23):
+        _take_out(f"t_{n:08x}", archive=True)
+    said = cli("linear-sync")["stderr"].splitlines()
+    assert len([line for line in said if line.startswith(ca.ENROL_MISSING)]) == 20 and said[-1] == "and 3 more card(s)", said
+
+
 def test_a_card_deleted_while_out_is_named(rolled_back):
+    """With its comments: the switch goes on with everything, so it is refused. Without the switch it is left behind."""
     assert cli("archive", CLOSED)["exit"] == cli("archive", "--rm", CLOSED)["exit"] == 0
     step = cli("linear-sync")
+    assert step["exit"] == 2 and "refused (linear_enrol_comment_missing): 4 comment(s) " in step["stderr"], step
+    assert f"cards deleted from the board since: {CLOSED}\n" in step["stderr"], step
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace(CONTINUES, ""))
+    step = cli("linear-sync")
     assert f"out of scope here: {CLOSED} (deleted)" in step["stdout"], step
-    assert f"a mapped card is missing or excluded: {CLOSED}\n" in step["stdout"], step
+    assert f"a mapped card is missing or excluded: {CLOSED}, {REOPENED}\n" in step["stdout"], step
+
+
+def test_a_card_deleted_while_out_is_named_when_its_comments_were_deleted_before(tmp_path, monkeypatch, all_assignees_spawnable):
+    """What capture kept of a comment is no use without its card: nothing reads it back, so it is refused as well."""
+    fake = _board(tmp_path, monkeypatch, [3, 2], extra=SWITCHES + CONTINUES)
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"]
+    kept = _take_out(KEEP, archive=False)
+    assert cli("linear-sync")["exit"] == 0 and _unenrol() == []
+    assert cli("archive", KEEP)["exit"] == cli("archive", "--rm", KEEP)["exit"] == 0
+    requests, step = len(fake.http), cli("linear-sync")
+    assert step["exit"] == 2 and f"\n{ca.ENROL_MISSING}:{KEEP}/{kept[0]['id']} and 2 more\n" in step["stderr"], step
+    assert f"cards deleted from the board since: {KEEP}\n" in step["stderr"] and "WriteBatch" not in fake.http[requests:], step
+
+
+def _delete_the_row(card):
+    """A raw maintenance delete: the card's row goes, its comments stay in the live table."""
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("DELETE FROM tasks WHERE id = ?", (card,))
+
+
+def test_a_comment_that_outlived_its_card_in_the_live_table_is_refused_by_name(tmp_path, monkeypatch, all_assignees_spawnable):
+    """t_c59cf230: capture reads such a row as gone, so it is as missing as one that left the board."""
+    fake = _board(tmp_path, monkeypatch, [3, 2], extra=SWITCHES + CONTINUES)
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"] and _unenrol() == []
+    _delete_the_row(KEEP)
+    (first, count), = _rows(f"SELECT MIN(id), COUNT(*) FROM task_comments WHERE task_id = '{KEEP}'")
+    assert count == 3
+    requests, step = len(fake.http), cli("linear-sync")
+    assert step["exit"] == 2 and "refused (linear_enrol_comment_missing): 3 comment(s) " in step["stderr"], step
+    assert f"\n{ca.ENROL_MISSING}:{KEEP}/{first} and 2 more\n" in step["stderr"], step
+    assert f"cards deleted from the board since: {KEEP}\n" in step["stderr"] and "WriteBatch" not in fake.http[requests:], step
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_a_new_checkpoint_takes_no_comment_over_whose_card_is_gone(tmp_path, monkeypatch, all_assignees_spawnable, raw):
+    """t_c59cf230: without reenrol_continues nothing is refused. The deleted card is named, and none of its comments waits
+    for a read-back that cannot come: the next roll-back has none to name."""
+    _board(tmp_path, monkeypatch, [3, 2], extra=SWITCHES)
+    cfg = kb.kanban_home() / "config.yaml"
+    config = cfg.read_text()
+    cfg.write_text(config.replace(CHECKPOINT + SWITCHES, ""))
+    assert cli("linear-sync")["exit"] == 0
+    if not raw:
+        _take_out(KEEP, archive=False)
+        assert cli("linear-sync")["exit"] == 0
+    assert _unenrol() == []
+    _delete_the_row(KEEP)
+    cfg.write_text(config)
+    step = cli("linear-sync")
+    assert f"out of scope here: {KEEP} (deleted)" in step["stdout"], step
+    assert f"a mapped card is missing or excluded: {KEEP}\n" in step["stdout"], step
+    assert _rows("SELECT * FROM kanban_capture_retained") == []
+    assert _unenrol() == []
 
 
 def test_over_the_cap_with_the_kept_cards_is_refused_by_name_before_anything_is_sent(rolled_back, monkeypatch):

@@ -38,6 +38,7 @@ from agent.deadline import poll_until
 from agent.lane_facts import lane_of
 from hermes_constants import get_hermes_home
 from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM, FIRE_CLAIM_SKEW_SECONDS, FIRE_CLAIM_TTL_SECONDS
+from agent.secret_scope import override_scope_read
 from cron.env_settings import cron_env_setting
 from cron.jobs_invariants import _validate_job_mode_invariants, validate_pause_options, validate_schedule_knobs
 from cron.jobs_tristate import normalize_catch_up as _normalize_catch_up, normalize_wrap_response
@@ -423,7 +424,8 @@ def _jobs_lock():
     otherwise a `cron pause` could be clobbered and keep firing). Nested calls in one thread
     reuse the held lock. Without a flock backend, or on flock timeout (logged loudly), it
     degrades to in-process-only locking: a briefly torn cross-process write beats a dead
-    scheduler."""
+    scheduler. The tick runs with no secret scope bound, so a store setting read in the section
+    builds the profile's: once for all of them, not once each (10 in one advance, t_2df41ecd)."""
     depth = getattr(_jobs_lock_state, "depth", 0)
     if depth:
         _jobs_lock_state.depth = depth + 1
@@ -481,7 +483,10 @@ def _jobs_lock():
                 record_lock_wait(caller_section_label(sys._getframe(1)),
                                  time.monotonic() - _lock_wait_started)
             try:
-                yield
+                # Fresh, and only now that both locks are held: a setting read before the wait
+                # (the flush's due check) may be one a sibling has changed since.
+                with override_scope_read(fresh=True):
+                    yield
             finally:
                 if lock_fd is not None:
                     _release_flock(lock_fd)
@@ -493,7 +498,8 @@ def _jobs_lock():
             _jobs_lock_state.degraded = False
             _jobs_lock_state.no_backend = False
     # Outside the lock: the coalesced jobs.json mirror (t_94e91559) takes its own section.
-    _mirror_after_section()
+    with override_scope_read():
+        _mirror_after_section()
 
 
 @contextlib.contextmanager
@@ -2459,7 +2465,9 @@ def _show_records(jobs: list[dict[str, Any]], file_jobs: list[dict[str, Any]], r
             with _runtime_txn(lands=False) as conn:
                 _rs.keep_definitions(conn, dropped, _current_cron_store().jobs_file.name, finished=True)
         _write_shown_file(payload, removed_ids=records.standing)
-        ids = _rs.foldable(records, payload) if _record_mode() == "0" else set()
+        with override_scope_read(fresh=True):  # not the section's memo: folding deletes the records
+            folds = _record_mode() == "0"
+        ids = _rs.foldable(records, payload) if folds else set()
         for job in payload:  # the file's definition wins over a local one: journal what the fold then drops
             if (jid := str(job.get("id"))) in ids and jid in records.local:
                 local = _rs._apply_overrides(records.local[jid], records.overrides.get(jid, {}))[0]
@@ -4675,11 +4683,12 @@ def _file_mirror_mark(jobs_file: Path) -> Optional[tuple[float, float]]:
         return None
 
 
-def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str] = None,
+def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str] = None, settled: bool = False,
                        newer_than: Optional[tuple[float, float]] = None) -> Optional[Path]:
     """The one rename over jobs.json for every save (two-phase definition save AND the coalesced
     mirror flush, Prism 093e1acfc350). In sqlite mode it first rolls forward a generation a sibling
-    published since our recovery, because the rename erases the marker that commits it. Returns
+    published since our recovery, because the rename erases the marker that commits it (*settled*: the caller
+    has applied it, and what is left of it cannot be read). Returns
     the path the rename landed on (``atomic_replace`` resolves symlinks).
 
     ``newer_than`` (mirror flush, Prism e5b0da3eb246): our ``(epoch, seq)``. When the file on disk
@@ -4698,7 +4707,7 @@ def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str]
             logger.info("cron runtime-state: skipped a stale jobs.json mirror (seq %s < %s on "
                         "disk)", newer_than[1], on_disk[1])
             return None
-    if _split_store() and _runtime_db_path().exists():
+    if not settled and _split_store() and _runtime_db_path().exists():
         _roll_forward_published_sibling(own_gen)
     if own_gen:
         # R2: the commit marker lives in the database, set in its own transaction BEFORE the

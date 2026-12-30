@@ -271,13 +271,14 @@ def _count_replayed_thinking(api_kwargs: Dict[str, Any]) -> int:
     return count
 
 
-def log_input_transformations(message: Any, api_kwargs: Dict[str, Any], *, log_prefix: str = "") -> Optional[Dict[str, Any]]:
-    """INFO line per response naming what the API did to the replayed thinking.
+def log_input_transformations(message: Any, api_kwargs: Dict[str, Any], agent: Any) -> Optional[Dict[str, Any]]:
+    """INFO line per response naming what the API did to the replayed thinking, for which session, model and lane.
 
     ``input_transformations`` is present only when the binding-controls beta reached the API, so
     its absence is silent (DEBUG): on an unflagged lane there is nothing to report. Returns the
     summary dict for tests/telemetry, None when the key is absent.
     """
+    log_prefix = getattr(agent, "log_prefix", "")
     transformations = getattr(message, "input_transformations", None)
     if transformations is None and isinstance(message, dict):
         transformations = message.get("input_transformations")
@@ -291,8 +292,9 @@ def log_input_transformations(message: Any, api_kwargs: Dict[str, Any], *, log_p
         reasons[reason] = reasons.get(reason, 0) + 1
     summary = {"replayed_thinking_blocks": _count_replayed_thinking(api_kwargs), "dropped": len(entries), "reasons": reasons}
     logger.info(
-        "%sinput_transformations: replayed=%d dropped=%d reasons=%s paths=%s",
-        log_prefix, summary["replayed_thinking_blocks"], summary["dropped"],
+        "%sinput_transformations: session=%s model=%s provider=%s replayed=%d dropped=%d reasons=%s paths=%s",
+        log_prefix, getattr(agent, "session_id", None) or "-", api_kwargs.get("model") or "-",
+        getattr(agent, "provider", None) or "-", summary["replayed_thinking_blocks"], summary["dropped"],
         reasons or "{}", [t.get("path") for t in entries if t.get("path")] or "[]",
     )
     return summary

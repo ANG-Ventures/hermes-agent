@@ -349,7 +349,7 @@ def test_typed_breaker(c, recover):
     from hermes_cli.kanban_db_dispatch import _record_task_failure
     t = card(c)
     assert _record_task_failure(c, t, 'provider denied access', outcome='provider_rejected',
-                                force_trip=True, block_kind='needs_input')
+                                force_trip=True, block_kind='capability')
     assert rows(c) == [('breaker', 'provider_rejected', event(c))]
     c.execute('DELETE FROM task_waits')
     recover()
@@ -382,7 +382,7 @@ def test_body_predicate_changes_in_same_park(c, recover):
 def test_undo_replacement(c, recover):
     from hermes_cli import kanban_wait_backfill as bf
     t = card(c)
-    assert kb.block_task(c, t, kind='needs_input', reason='pending')
+    assert kb.block_task(c, t, kind='capability', reason='pending')
     assert rows(c) == [('unknown', None, event(c))]
     c.execute('UPDATE tasks SET body=? WHERE id=?', (PR, t))
     assert bf.main(['--apply']) == bf.main(['--undo']) == 0

@@ -70,7 +70,7 @@ _version_info._cached_version_info = _SEEDED_VERSION_INFO
 # later importers get a brand-new module object, so a subsequent test patches an
 # orphaned copy while the code under test imports a different one.
 # Opt out with @pytest.mark.allow_sys_modules_purge (and say why).
-pytest_plugins = ["tests.sys_modules_leak_gate", "tests._fixtures.lane_table"]
+pytest_plugins = ["tests.sys_modules_leak_gate", "tests._fixtures.lane_table", "tests._fixtures.record_switch"]
 
 
 def _strip_nonsandbox_file_handlers(sandbox_prefix=None):
@@ -2372,7 +2372,7 @@ def _relocate_basetemp_outside_operator_home(config) -> None:
 
 def _pytest_disk_temp_root(native: Path) -> Path:
     """The root for relocated basetemps: the disk-backed runner root when the host has
-    one (``scripts/run_tests_parallel.py::_runner_scratch_root``), else a plain (not
+    one (``scripts/run_tests_launch.py::runner_scratch_root``), else a plain (not
     dot-prefixed — hidden-dir search tests would see every fixture as hidden) sibling of
     the native home. Entries idle for a day are swept on the way in."""
     from hermes_constants_scratch import prune_idle_entries

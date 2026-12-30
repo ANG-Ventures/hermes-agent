@@ -2,23 +2,27 @@
 
 ``ChatResends`` keeps the rows each chat is owed. A chat's *line* is the one task that sends them, oldest first,
 so a blocked send holds its own chat only. A new reply waits until its chat's older rows are settled
-(``older_replies_first``). A line whose send hangs, or that has run for ``LINE_DEADLINE_SECONDS``, is parked: its
-rows go back to ``failed`` for the retry timer and the chat moves on, so those rows may arrive out of order.
+(``older_replies_first``), for ``LINE_DEADLINE_SECONDS`` at most. Then it goes first, and the rows it went past stay
+queued until it is out. A line that has run for that long makes room for the other chats and starts again later.
 """
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.config import Platform
 from gateway.inbound_reply_context import record_replayed_cron, recording_cron_delivery
 from gateway.relay.obligation_replay import (
     record_delivered, relay_refused_before_sending, resolve_obligation_adapter, send_relay_obligation)
+
+if TYPE_CHECKING:  # never at import: gateway.platforms imports this module while it is being imported itself
+    from gateway.platforms._shared import SendProgress
 
 logger = logging.getLogger("gateway.run")
 
@@ -27,8 +31,9 @@ logger = logging.getLogger("gateway.run")
 # one slot, so this caps open requests; the request rate is at most this over the platform's round trip. It is
 # also the most replies one crash can show twice.
 MAX_CONCURRENT_RESENDS = 2
-# For one send, and for a line to start its last one. Longer than one request may take on its own (Telegram gives
-# up after 30 s, Matrix after 45 s), with room for a long split reply, so a cut send is one that hangs.
+# For one send (from the start of its request, where the adapter tells it: ``request_starts``), for a line to start its
+# last send, for a new reply to wait, and for the rows it went past to wait for it. Longer than one request may take
+# on its own (Telegram gives up after 30 s, Matrix after 45 s), with room for a long split reply.
 LINE_DEADLINE_SECONDS = 120.0
 _UNWIND_SECONDS = 5.0  # how long a cancelled send may take to end
 _HELD = "resend held back"  # an ordinary error to the ledger, so the retry timer owns the row
@@ -39,6 +44,10 @@ _OWED = "_owed"  # set on a claimed row by ChatResends.add
 
 Bot = tuple[str, str]
 Chat = tuple[str, str, str, str]
+
+
+class AttemptNotSaved(Exception):
+    """The store did not take the attempt, so its request was not made: the row goes back unspent."""
 
 
 def chat_key(platform: Any, profile: Optional[str], chat_id: Any, thread_id: Any) -> Chat:
@@ -65,19 +74,25 @@ def chat_resends(runner) -> "ChatResends":
     return runner.__dict__.setdefault("_chat_resends", ChatResends(runner))
 
 
-async def older_replies_first(runner, key: Chat, obligation_id: str) -> None:
-    """Called before a new reply's send. Free when nothing is being resent."""
+@asynccontextmanager
+async def older_replies_first(runner, key: Chat, obligation_id: str):
+    """Around a new reply's send: waits for the chat's older ones. Free when nothing is being resent."""
     resends = getattr(runner, "__dict__", {}).get("_chat_resends")
     if resends is None:
+        yield
         return
     try:
-        await resends.older_first(key)
+        await resends.older_first(key, obligation_id)
     except asyncio.CancelledError as cut:
         if TEARDOWN in cut.args:  # never sent, and its sender dies with the old adapter. A user's /stop is not this.
             await runner._release_runtime_claim_quiet(obligation_id, "failed to hold back reply %s", error=_HELD)
             if not resends._closed:
                 await runner._arm_flood_timers_quiet()
         raise
+    try:
+        yield
+    finally:
+        resends.new_reply_ended(obligation_id)
 
 
 async def close_resends(runner) -> None:
@@ -93,6 +108,8 @@ class ChatResends:
         self._passes: dict[Bot, asyncio.Lock] = {}
         self._pass_tasks: set[asyncio.Task] = set()
         self._refunded: set[str] = set()  # last attempts given back once after a hung send
+        self._waiters: dict[Chat, list[float]] = {}  # when each new reply stops waiting for its chat's older ones
+        self._going_first: dict[str, tuple[Chat, asyncio.TimerHandle]] = {}  # new replies being sent; older ones wait
         self._closed = False
 
     async def run_pass(self, bot: Bot, claim: Callable[[], Awaitable[int]]) -> int:
@@ -120,26 +137,64 @@ class ChatResends:
     def fill(self, bot: Bot) -> None:
         """Start waiting chats of ``bot``, longest waiting first, up to the bound."""
         free = MAX_CONCURRENT_RESENDS - sum(key[:2] == bot for key in self.lines)
-        waiting = [key for key in self.owed if key[:2] == bot and key not in self.lines]
+        waiting = [key for key in self.owed if key[:2] == bot and key not in self.lines and not self._gives_way(key)]
         for key in waiting[:max(free, 0)]:
             self._start(key)
 
-    async def older_first(self, key: Chat) -> None:
-        """Wait until every row the chat was owed before now is settled. It starts the chat's line even
-        with every slot taken: a new reply must not wait for other chats' blocked sends."""
-        before = time.time()
-        while not self._closed:
-            # Asked again after every wait: a running pass may hold rows of this chat that are not queued yet.
-            claiming = self._passes.get(key[:2])
-            if claiming is not None and claiming.locked():
-                with suppress(TimeoutError):
-                    async with asyncio.timeout(LINE_DEADLINE_SECONDS), claiming:
-                        pass
-            older = [o.settled for o in self.owed.get(key, ()) if o.row["created_at"] < before]
-            if not older:
-                return
-            self._start(key)
-            await asyncio.wait(older)
+    async def older_first(self, key: Chat, obligation_id: str) -> None:
+        """Wait until every row the chat was owed before now is settled, or this reply has waited for one deadline
+        and goes first. It starts the chat's line even with every slot taken: a new reply must not wait for other
+        chats' blocked sends."""
+        before, loop, waited = time.time(), asyncio.get_running_loop(), False
+        until = loop.time() + LINE_DEADLINE_SECONDS
+        waiters = self._waiters.setdefault(key, [])
+        waiters.append(until)
+        try:
+            while not self._closed:
+                # Asked again after every wait: a running pass may hold rows of this chat that are not queued yet.
+                claiming = self._passes.get(key[:2])
+                if claiming is not None and claiming.locked():
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout_at(until), claiming:
+                            pass
+                older = [o.settled for o in self.owed.get(key, ()) if o.row["created_at"] < before]
+                if not older:
+                    break
+                waited = True
+                if key not in self.lines:
+                    if loop.time() + LINE_DEADLINE_SECONDS / 2 >= until:
+                        break
+                    if not self._gives_way(key):
+                        self._start(key)
+                # A running line ends by itself when this reply has waited long enough.
+                line = self.lines.get(key)
+                await asyncio.wait([line, *older] if line else older, return_when=asyncio.FIRST_COMPLETED,
+                                   timeout=None if line else until - loop.time())
+            if waited:  # a row that a timer or a reconnect brings back now does not go past it
+                self._going_first[obligation_id] = key, loop.call_later(
+                    LINE_DEADLINE_SECONDS, self.new_reply_ended, obligation_id)
+        finally:
+            waiters.remove(until)
+            if not waiters:
+                self._waiters.pop(key, None)
+            self.fill(key[:2])
+
+    def new_reply_ended(self, obligation_id: str) -> None:
+        """A new reply is out, stopped, or has taken too long: the rows it went past may go."""
+        if (went := self._going_first.pop(obligation_id, None)) is not None:
+            key, timer = went
+            timer.cancel()
+            self.fill(key[:2])
+
+    def _gives_way(self, key: Chat) -> bool:
+        """No resend of the chat may start: a new reply is going first, or would before the send is over."""
+        return (any(chat == key for chat, _timer in self._going_first.values())
+                or asyncio.get_running_loop().time() + LINE_DEADLINE_SECONDS / 2 >= self._waited_until(key))
+
+    def _waited_until(self, key: Chat) -> float:
+        """When the first new reply of the chat stops waiting. No resend starts in the last half of its wait: it
+        might be cut in the middle of a healthy request."""
+        return min(self._waiters.get(key, ()), default=math.inf)
 
     async def close(self) -> None:
         """Gateway stop: end every pass and send, wait for them, and give every unsent row back."""
@@ -165,37 +220,33 @@ class ChatResends:
         try:
             while rows := self.owed.get(key):
                 owed = min(rows, key=lambda o: o.row["created_at"])
-                delivered = await self._resend(owed) if clock() < until else None
+                delivered = await self._resend(owed) if clock() < until and not self._gives_way(key) else None
                 if delivered is None:
-                    await self._park(key, keep_last_attempts=True)
-                    return
+                    self.owed[key] = self.owed.pop(key)  # behind the other waiting chats
+                    break
                 rows.remove(owed)
                 owed.settle(delivered)
                 refused |= not delivered
                 if refused and not rows:
                     refused = False
                     await self.runner._arm_flood_timers_quiet()
-            self.owed.pop(key, None)
+            else:
+                self.owed.pop(key, None)
+            if refused:
+                await self.runner._arm_flood_timers_quiet()
         except Exception:
             logger.exception("resending to one %s chat failed; its rows go back to the ledger", key[0])
             await self._park(key)
         finally:
             self.lines.pop(key, None)
-            if self.owed.get(key):  # kept, or queued while this line was parking
-                self._start(key)
             if not self._closed:
                 self.fill(key[:2])
 
-    async def _park(self, key: Chat, *, keep_last_attempts: bool = False) -> None:
+    async def _park(self, key: Chat) -> None:
         """Give the chat's unsettled rows back without spending an attempt (the ledger skips the settled ones)
-        and arm their timer. One thread hop, which a cancel cannot cut short. No timer retries a row whose last
-        attempt this claim is, so ``keep_last_attempts`` leaves those queued for the chat's next line."""
+        and arm their timer. One thread hop, which a cancel cannot cut short."""
         from gateway.delivery_ledger import MAX_ATTEMPTS, is_reconnect_only, release_runtime_claim
         parked = self.owed.pop(key, [])
-        if keep_last_attempts:
-            if kept := [owed for owed in parked if owed.row["attempts"] >= MAX_ATTEMPTS]:
-                self.owed[key] = kept
-            parked = [owed for owed in parked if owed not in kept]
 
         def release() -> None:
             for row in (owed.row for owed in parked):
@@ -216,9 +267,10 @@ class ChatResends:
             await self.runner._arm_flood_timers_quiet()
 
     async def _resend(self, owed: Owed, cut_by=None) -> Optional[bool]:
-        """True: delivered. False: not, and the ledger knows why. None: the chat cannot go on now; park it.
+        """True: delivered. False: not, and the ledger knows why. None: no request was made; the row stays queued.
         ``cut_by`` is the adapter whose teardown ended the send before this one."""
         from gateway.delivery_ledger import MAX_ATTEMPTS, is_flood_error
+        from gateway.platforms._shared import SendProgress
         row, runner = owed.row, self.runner
         adapter = await resolve_obligation_adapter(runner, row)
         if adapter is None:
@@ -226,12 +278,17 @@ class ChatResends:
         if adapter is cut_by:
             raise RuntimeError("the adapter is being torn down")
         relay = getattr(adapter, "platform", None) is Platform.RELAY and row["platform"] != "relay"
-        send = asyncio.create_task(self._send(adapter, row, relay), name="resend-send")
+        clock = asyncio.get_running_loop().time
+        progress = SendProgress(clock(), partial(self._spend, row["obligation_id"]))
+        send = asyncio.create_task(self._send(adapter, row, relay, progress), name="resend-send")
         # Only the adapter that sends may cut the send: a replaced one's teardown must not.
         if isinstance(tasks := getattr(adapter, "_background_tasks", None), set):
             runner._track_task_in(tasks, send)
         try:
-            await asyncio.wait({send}, timeout=LINE_DEADLINE_SECONDS)
+            # A new reply that has waited long enough cuts the send too.
+            while not send.done() and (left := min(
+                    progress.at + LINE_DEADLINE_SECONDS, self._waited_until(owed.key)) - clock()) > 0:
+                await asyncio.wait({send}, timeout=left)
         except asyncio.CancelledError:
             await self._cut(send)
             if _succeeded(send):  # the platform answered as the gateway stopped
@@ -240,12 +297,14 @@ class ChatResends:
         if not send.done():
             await self._cut(send)
             if not _succeeded(send):
+                if progress.waiting:  # nothing was sent, so no attempt is spent, however often this happens
+                    return None
                 oid, error = row["obligation_id"], str(row.get("last_error") or "")
                 if row["attempts"] < MAX_ATTEMPTS or oid in self._refunded:
                     await self._refused(row, "resend timed out")
-                    return False if oid in self._refunded else None
-                # It may only have waited for the adapter's own send lock, and a spent last attempt is never sent
-                # again: refund it, once. A flood row keeps its timer; any other goes at the next reconnect or boot.
+                    return False
+                # It may never have started (not every adapter says), and a spent last attempt is never sent again:
+                # refund it, once. A flood row keeps its timer; any other goes at the next reconnect or boot.
                 self._refunded.add(oid)
                 await runner._release_runtime_claim_quiet(
                     oid, "failed to refund resend %s", error=error if is_flood_error(error) else "send_path_degraded")
@@ -253,7 +312,9 @@ class ChatResends:
         if send.cancelled():
             row["needs_marker"] = True  # the platform may have accepted the cut one
             return await self._resend(owed, cut_by=adapter)
-        if (failure := send.exception()) is not None:
+        if isinstance(failure := send.exception(), AttemptNotSaved):
+            raise failure
+        if failure is not None:
             logger.warning("obligation %s: redelivery send raised: %s", row["obligation_id"], failure)
         result = None if failure else send.result()
         if relay and result is None and not failure:
@@ -272,17 +333,39 @@ class ChatResends:
                                 retry_after=getattr(result, "retry_after", None))
         return False
 
-    async def _send(self, adapter, row: dict, relay: bool) -> Any:
+    async def _send(self, adapter, row: dict, relay: bool, progress: "SendProgress") -> Any:
         from gateway.delivery_ledger import RECOVERED_MARKER
-        content = row["content"]
-        if row.get("needs_marker"):
-            content = row.get("marker", RECOVERED_MARKER) + content
+        from gateway.platforms._shared import request_starts, send_progress
+        item = (row.get("routing_metadata") or {}).get("attachment")
+        send_progress.set(progress)  # this task's own context
+        if item or getattr(adapter, "tells_request_start", False) is not True:
+            await request_starts()
+            send_progress.set(None)  # a file that falls back to ``send()`` is not back to "nothing sent"
+        marker = row.get("marker", RECOVERED_MARKER) if row.get("needs_marker") else ""
+        content, send_file = marker + row["content"], None
         metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
-        send = (send_relay_obligation(self.runner, adapter, row, content, metadata) if relay else
-                adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata))
+        if item:
+            from gateway.platforms.base import _media_failure_text
+            from gateway.platforms.base_attachment_ledger import attachment_name, attachment_resend
+            send_file = await attachment_resend(self.runner, adapter, row, item, marker)
+            content = _media_failure_text("file", attachment_name(item))  # said when the file is gone
+        if relay:
+            send = send_relay_obligation(self.runner, adapter, row, content, metadata, send_file)
+        elif send_file is not None:
+            send = send_file(metadata)
+        else:
+            send = adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
         if (row.get("session_key") or "").startswith("cron:"):
             send = recording_cron_delivery(send, partial(record_replayed_cron, row))
         return await send
+
+    @staticmethod
+    async def _spend(obligation_id: str) -> None:
+        from gateway.delivery_ledger import spend_claim
+        try:
+            await asyncio.to_thread(spend_claim, obligation_id)
+        except Exception as exc:
+            raise AttemptNotSaved(obligation_id) from exc
 
     @staticmethod
     async def _cut(send: asyncio.Task) -> None:

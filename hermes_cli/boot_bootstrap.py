@@ -15,7 +15,7 @@ is gone does this revision's maintenance.
 """
 from __future__ import annotations
 
-from pm.environments import install_state_dir
+from pm.environments import dependency_home_root, install_key, named_install_state_dir
 import json
 import logging
 import os
@@ -126,11 +126,15 @@ def _argv_ignores_config(argv: list[str]) -> bool:
 
 
 def record_path(project_root: Path) -> Path:
-    """Each profile completes its own home maintenance for this installation."""
+    """Each profile completes its own home maintenance for this installation.
+
+    Kept under the home's own root, not the host's shared install state: every card's run home on a
+    pool host is a new home, and another card's record must not mark its maintenance done."""
     from hermes_cli.profiles import get_active_profile_name
 
     name = get_active_profile_name() or "default"
-    return install_state_dir(project_root) / "bootstrap" / f"{name}.json"
+    state = named_install_state_dir() or dependency_home_root() / "installs" / install_key(project_root)
+    return state / "bootstrap" / f"{name}.json"
 
 
 def read_last_known(path: Path) -> dict:

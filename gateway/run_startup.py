@@ -600,7 +600,7 @@ class GatewayStartupMixin:
             for _profile, _adapters in _profile_adapters.items():
                 _deliverable_targets.update((_pval(p), _profile) for p in _adapters)
             claimed = await asyncio.to_thread(
-                sweep_recoverable, None,
+                sweep_recoverable, None, spend=False,
                 deliverable_platforms={platform for platform, _ in _deliverable_targets},
                 deliverable_targets=_deliverable_targets,
             )
@@ -722,7 +722,7 @@ class GatewayStartupMixin:
                 # Cancelling this task cannot stop the worker thread committing the claim: shield it so
                 # a stop landing mid-claim still learns which rows it now owns.
                 claim = asyncio.ensure_future(asyncio.to_thread(
-                    sweep_failed_for_runtime, platform.value, profile=profile,
+                    sweep_failed_for_runtime, platform.value, profile=profile, spend=False,
                     relay_reconnected=relay_adapter is not None,
                 ))
                 claimed = await asyncio.shield(claim)

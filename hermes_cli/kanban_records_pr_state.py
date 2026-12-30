@@ -150,7 +150,7 @@ def _can_release(record):
         return False
     if who == 'boomerang/operator':
         try:
-            names = json.loads((kb.kanban_home() / 'config/operator-approvers.json').read_text()).get('approvers')
+            names = json.loads((kb.kanban_home() / 'config/operator-approvers.json').read_text(encoding='utf-8-sig')).get('approvers')
             return isinstance(names, list) and who in names
         except (OSError, ValueError, AttributeError):
             return False
@@ -233,7 +233,7 @@ def _pr_key(text):
     return _key(m[1], m[2])
 
 
-def _link(c, source, target, by, proof):
+def _link(c, source, target, by, proof, *, local=False):
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import _main_db_file
 
@@ -242,7 +242,7 @@ def _link(c, source, target, by, proof):
     # Keep the edge in the comment transaction even on a named board. Never create a missing default DB.
     path = kb._board_db_path_ignoring_pin(kb.DEFAULT_BOARD).resolve()
     db = 'main'
-    if _main_db_file(c) != str(path):
+    if not local and _main_db_file(c) != str(path):
         db = 'records_default'
         attached = {name: file for _, name, file in c.execute('PRAGMA database_list')}
         if db not in attached:
@@ -262,7 +262,7 @@ def _link(c, source, target, by, proof):
                      (*source, *target, by, proof, int(time.time()))).rowcount
 
 
-def _comment_links(c, tid, body, by, proof):
+def _comment_links(c, tid, body, by, proof, *, local=False):
     sources = [tuple(r) for r in c.execute("SELECT repo,number FROM card_prs WHERE task_id=? AND role='implements' "
                                             'AND ended_at IS NULL', (tid,))]
     for value in _markers(body, 'lands-after', 'stacked-on'):
@@ -283,7 +283,7 @@ def _comment_links(c, tid, body, by, proof):
         except ValueError:   # not a declaration
             continue
         if source != target:
-            _link(c, source, target, by, proof)
+            _link(c, source, target, by, rec._link_proof.get() or proof, local=local)
 
 
 def record_comment(c, tid, author, body, *, run_id, grant_id=None):
@@ -375,7 +375,7 @@ def _set_many(c, args, who, proof):
                     set_at=int(time.time()), cause=args.cause, reads=args.reads), proof)
     if proof != 'operator' or args.pr:
         raise ValueError('hold set --batch is operator only and takes no PR argument')
-    rows = json.loads(Path(args.batch).read_text(encoding='utf-8'))
+    rows = json.loads(Path(args.batch).read_text(encoding='utf-8-sig'))
     if not isinstance(rows, list):
         raise ValueError('batch must be a JSON array')
     count = 0

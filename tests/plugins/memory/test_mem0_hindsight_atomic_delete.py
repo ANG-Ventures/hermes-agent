@@ -161,7 +161,7 @@ def test_explicit_invalid_backend_never_deletes_imported_copy(make, stores, valu
     assert _call(make(hindsight_atomic_delete=True), DELETE, memory_id="turn")["deleted"] == 1
 
 
-@pytest.mark.parametrize("key", ["hindsight_atomic_delete", "hindsight_curate"])
+@pytest.mark.parametrize("key", ["hindsight_atomic_delete", "hindsight_curate", "hindsight_direct_delete_cap"])
 @pytest.mark.parametrize("value", ["treu", "true", "false", "", None, 1, 0])
 def test_invalid_switch_cannot_cancel_waiting_save(make, stores, key, value):
     p = make("hindsight", **{key: value})

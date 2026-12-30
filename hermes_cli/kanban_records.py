@@ -71,6 +71,25 @@ def _own_transaction(conn: sqlite3.Connection, path: Optional[str], fn: Callable
         conn.execute(f"PRAGMA busy_timeout = {wait}")
 
 
+# Explicit reconstruction runs the same parsers synchronously, even before rollout.
+# Never let the process doing recovery lend its own identity to stored comments.
+_replay_proof: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("records_replay", default=None)
+
+
+_link_proof: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("records_link_proof", default=None)
+
+
+@contextlib.contextmanager
+def replay_as(proof: str, *, copy: bool):
+    token = _replay_proof.set(proof)
+    link = _link_proof.set(None if copy else "rebuilt")
+    try:
+        yield
+    finally:
+        _link_proof.reset(link)
+        _replay_proof.reset(token)
+
+
 def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_statement: bool = False,
           when: Optional[Callable[[], object]] = None) -> None:
     """Run ``fn``, which writes rows of record ``name``. ``off``: nothing. ``on``: in the caller's transaction, and a
@@ -85,7 +104,7 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
 
     ``in_statement``: called by a trigger. A statement outside any transaction has no commit to wait for, so ``fn``
     then runs inside it: small rows only, and each statement of ``fn`` right without the next."""
-    mode = record_switch.mode(name)
+    mode = "on" if _replay_proof.get() else record_switch.mode(name)
     if mode == "off":
         return
     if mode == "on":
@@ -117,7 +136,7 @@ def write(conn: sqlite3.Connection, name: str, fn: Callable[[], object], *, in_s
 def prepare(name: str, fn: Callable[[], Optional[T]]) -> Optional[T]:
     """``fn()``: what a later :func:`write` needs, read at the time of the board write, or before its lock when it is
     slow. None when ``name`` is off, or when ``fn`` failed in shadow."""
-    mode = record_switch.mode(name)
+    mode = "on" if _replay_proof.get() else record_switch.mode(name)
     if mode == "off":
         return None
     try:
@@ -298,6 +317,8 @@ def comment_proof(author: str, *, run_id: Optional[int], grant_id: Optional[str]
     operator label AND :func:`kanban_identity.operator_label_proven`."""
     from hermes_cli import kanban_identity as ident
 
+    if stored := _replay_proof.get():
+        return stored
     if grant_id:
         return "grant"
     if run_id is not None or ident.worker_ancestor_profile():
@@ -350,6 +371,14 @@ def _layout() -> list:
     return [(slug, path) for slug, path in boards if slug == kb.DEFAULT_BOARD or path.exists()]
 
 
+def placement_attrs_for_edit(conn: sqlite3.Connection, task_id: str):
+    """Keep row ownership for edit preflight. None means legacy body mode, not empty rows."""
+    if record_switch.mode("placement") != "on":
+        return None
+    from hermes_cli.kanban_db_attrs import read_attrs
+    return read_attrs(conn, task_id, "requires", "host", "reach")
+
+
 def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
     """What a dispatcher turn is decided on: the card's row, its newest comment that is not the dispatcher's own (the turn
     itself may have written one) and the board's newest run. None for a card that is gone."""
@@ -383,22 +412,30 @@ def read_everywhere(cls: type[T], table: str, tail: str, args: tuple) -> list[T]
 # --- hermes kanban records ... ------------------------------------------------------------------
 
 def setup_parser(p: argparse.ArgumentParser) -> None:
-    from hermes_cli import kanban_records_pr_state, kanban_records_prs
+    from hermes_cli import kanban_records_close, kanban_records_pr_state, kanban_records_prs
 
     sub = p.add_subparsers(dest="records_verb", required=True)
     kanban_records_prs.setup_parser(sub)
     kanban_records_pr_state.setup_parser(sub)
+    kanban_records_close.setup_parser(sub)
+    from hermes_cli import kanban_records_rebuild
+    kanban_records_rebuild.setup_parser(sub)
 
 
 def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
     """``(exit code, why)`` when the verb writes nothing, so the CLI opens no board for it. Else None, with
     ``args.task_id`` set, from which the CLI finds the board."""
+    if getattr(args, "records_verb", None) == "rebuild":
+        # Dispatch before auto-init: neither a dry run nor --into can migrate the selected board.
+        return (0, "")
     if record_switch.mode(args.records_switch) == "off":
         return args.records_off_rc, f"records.{args.records_switch} is off: nothing written"
     return args.records_prepare(args) if hasattr(args, "records_prepare") else None
 
 
 def cmd_records(args: argparse.Namespace) -> int:
+    if getattr(args, "records_verb", None) == "rebuild":
+        return args.records_run(args)
     nothing = nothing_to_do(args)
     if nothing is None:
         return args.records_run(args)

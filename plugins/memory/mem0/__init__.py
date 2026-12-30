@@ -1,11 +1,12 @@
-"""Mem0 memory plugin — MemoryProvider interface.
+"""Fleet memory plugin — MemoryProvider interface. The name mem0 is historical.
 
-Server-side LLM fact extraction, semantic search with reranking, and
-automatic deduplication via the Mem0 Platform API.
+The store is picked by mem0.json ``backend`` (README "Backends"). The fleet's profiles are on
+``hindsight`` since 2026-12-24 (hindsight_backend.py); ``mem0``, the default, is the Mem0 Platform
+API or a self-hosted mem0 server.
 
 Original PR #2933 by kartik-mem0, adapted to MemoryProvider ABC.
 
-Config via environment variables:
+Config of the mem0 backend via environment variables:
   MEM0_API_KEY       — Mem0 Platform API key (required)
   MEM0_HOST          — Self-hosted OSS server URL (direct REST mode)
   MEM0_ADMIN_API_KEY — Self-hosted OSS server admin API key
@@ -1072,7 +1073,7 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def _record_success(self):
         if self._consecutive_failures >= _BREAKER_THRESHOLD:
-            logger.warning("Mem0 circuit breaker closed: the store answered again.")
+            logger.warning("Memory store circuit breaker closed: the store answered again.")
         self._consecutive_failures = 0
 
     def _read_failure_text(self, what: str, exc: Exception) -> str:
@@ -1082,7 +1083,7 @@ class Mem0MemoryProvider(MemoryProvider):
         from .capture_drain import _classify_add_error
         if _classify_add_error(exc) == "deterministic_client_error":
             return f"{what}: {exc}"
-        return (f"{what}: mem0 memory store is DOWN or unreachable ({exc}). This is NOT an empty "
+        return (f"{what}: memory store is DOWN or unreachable ({exc}). This is NOT an empty "
                 f"result: tell the user memory is unavailable right now.")
 
     def _record_failure(self):
@@ -1092,7 +1093,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._breaker_open_until = time.monotonic() + _BREAKER_COOLDOWN_SECS
             if not was_open:
                 logger.warning(
-                    "Mem0 circuit breaker tripped after %d consecutive failures. "
+                    "Memory store circuit breaker tripped after %d consecutive failures. "
                     "Pausing API calls for %ds.",
                     self._consecutive_failures, _BREAKER_COOLDOWN_SECS,
                 )
@@ -1616,8 +1617,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
         # attribute_turns (default OFF): a captured turn's text starts with its surface and sender.
-        self._attribute_lane = (attribution.lane_of(kwargs)
-                                if self._truthy(self._config.get("attribute_turns", False)) else None)
+        self._attribute_lane = attribution.lane_of(kwargs) if self._truthy(self._config.get("attribute_turns", False)) else None
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -1804,10 +1804,10 @@ class Mem0MemoryProvider(MemoryProvider):
         if self._read_only:
             return {"error": "Memory is read-only for this profile. Nothing was stored.", "verdict": "refused"}
         if not str((self._config or {}).get("user_id") or "").strip():
-            return {"error": "memory_remember needs a configured mem0 user_id (pin_user_id or MEM0_USER_ID); "
+            return {"error": "memory_remember needs a configured user_id (pin_user_id or MEM0_USER_ID); "
                              "refusing to write into a default bucket.", "verdict": "refused"}
         if self._is_breaker_open() and not self._window_open():
-            return {"error": "Mem0 temporarily unavailable. The change was NOT applied. Re-issue it when the "
+            return {"error": "Memory store temporarily unavailable. The change was NOT applied. Re-issue it when the "
                              "store is back.", "verdict": "error"}
         from .capture_scrub import scan as _secret_scan
         if (hits := _secret_scan(fact) + _secret_scan(supersedes or "")):
@@ -1911,7 +1911,7 @@ class Mem0MemoryProvider(MemoryProvider):
             logger.warning("memory_conclude could not be queued (fact NOT stored): %s", e)
             return None
         logger.warning("memory_conclude queued for retry (store unreachable: %s)", reason[:200])
-        return json.dumps({"result": "queued (store unreachable); will land when mem0 is back",
+        return json.dumps({"result": "queued (store unreachable); will land when the store is back",
                            "queued": True})
 
     def _conclude_payload(self, conclusion: str) -> Dict[str, Any]:
@@ -2746,7 +2746,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
-                  turn_is_machinery: bool = False) -> None:
+                  turn_is_machinery: bool = False, turn_speakers: Optional[List[Dict[str, Any]]] = None,
+                  turn_shared: bool = False) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2766,8 +2767,7 @@ class Mem0MemoryProvider(MemoryProvider):
         #   - if the USER side alone exceeds the cap -> skip (true poison prompt, can't succeed), else
         #   - keep the turn but TRUNCATE the assistant side to the remaining budget, preserving the
         #     user fact while staying under the provider's malformed-payload ceiling.
-        user_content = user_content or ""
-        assistant_content = assistant_content or ""
+        user_content, assistant_content = user_content or "", assistant_content or ""
         if len(user_content) > _CAPTURE_MAX_TURN_CHARS:
             logger.debug("mem0 sync_turn: user content exceeds capture size cap (%d chars) — skipped",
                          len(user_content))
@@ -2789,8 +2789,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
             attributed = {}
-            if self._attribute_lane:
-                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery)
+            if self._attribute_lane:   # after the size cap: names and "> " never cost a turn its place or its reply
+                user_content = attribution.user_side(user_content, turn_speakers, shared=turn_shared)
+                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery, speakers=turn_speakers)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",
@@ -2820,7 +2821,7 @@ class Mem0MemoryProvider(MemoryProvider):
             return [PROFILE_SCHEMA, SEARCH_SCHEMA]
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
-            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete())
+            schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete(), config=self._config)
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
@@ -2837,12 +2838,12 @@ class Mem0MemoryProvider(MemoryProvider):
         if side._is_breaker_open() and not (tool_name in ("memory_forget", "memory_delete") and self._window_open()) and not (
                 tool_name in ("memory_forget", "memory_delete") and self._save_waits(args)):
             if tool_name == "memory_conclude" and args.get("conclusion"):
-                queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
-                if queued is not None:
+                if (queued := self._queue_conclude(args["conclusion"], "circuit breaker open")) is not None:
                     return queued
             left = max(0, int(side._breaker_open_until - time.monotonic()))
+            store = self._host if side is self else str((self._config or {}).get("hindsight_host") or "").strip()
             return tool_error(
-                f"mem0 memory store is DOWN ({self._host or 'mem0 cloud'}: {side._consecutive_failures} "
+                f"memory store is DOWN ({_url_origin(store) if store else 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
                 f"do not answer as if nothing was stored."

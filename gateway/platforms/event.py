@@ -231,6 +231,10 @@ class MessageEvent:
     # producer will not retry, so a restart drain runs this event instead of refusing it at the
     # drain gate or discarding it as a queued follow-up (#138123).
     _admitted_before_drain: bool = field(default=False, init=False, repr=False, compare=False)
+    # A durable row an external drain would have kept queued: claimed before it began, so its turn runs.
+    _claimed_before_external_drain: bool = field(default=False, init=False, repr=False, compare=False)
+    # The chat route a durable turn's no-waiter reply is owed to (``session_ingress.deliver_settled``).
+    _reply_route: Optional[str] = field(default=None, init=False, repr=False, compare=False)
     # A drained admission's admitting raw message, for its adapter's per-row reply scope
     # (``session_ingress._adapter_turn``); process-local, None for any row without one.
     _admission_raw: Any = field(default=None, init=False, repr=False, compare=False)
@@ -268,6 +272,8 @@ class MessageEvent:
     _said: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # ``(id, name)`` of each sender once several messages merged into this one (``inbound_record.mark_merged``).
     _senders: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
+    # ``(senders, text)`` of each unread steer this event's text joins (``inbound_record.leftover_writers``).
+    _parts: Optional[tuple] = field(default=None, kw_only=True, repr=False, compare=False)
     # The sender used the platform's own reply on ``reply_to_message_id`` (a Discord forward names its message too).
     # Set only by an adapter whose questions such a reply closes (``base_asks.reply_reached_turn``).
     native_reply: Optional[bool] = field(default=None, kw_only=True, repr=False, compare=False)

@@ -127,9 +127,10 @@ async def resolve_obligation_adapter(runner, row: dict):
     return adapter
 
 
-async def send_relay_obligation(runner, adapter, row, content, metadata):
+async def send_relay_obligation(runner, adapter, row, content, metadata, send_file=None):
+    """``send_file(metadata)`` sends the row's attachment in place of *content*."""
     platform = Platform(row["platform"])
-    routing = row.get("routing_metadata") or {}
+    routing = {key: value for key, value in (row.get("routing_metadata") or {}).items() if key != "attachment"}
     if not (routing.get("scope_id") or routing.get("user_id")):
         await runner._release_runtime_claim_quiet(
             row["obligation_id"],
@@ -142,13 +143,16 @@ async def send_relay_obligation(runner, adapter, row, content, metadata):
     metadata = {**(metadata or {}), **routing}
     transport = getattr(adapter, "_transport", None)
     written = getattr(transport, "write_attempts", None)
-    result = await adapter.send_for_platform(
-        platform,
-        row["chat_id"],
-        content,
-        metadata=metadata,
-        replay=True,
-    )
+    if send_file is not None:
+        result = await send_file({**metadata, "_relay_logical_platform": platform.value})
+    else:
+        result = await adapter.send_for_platform(
+            platform,
+            row["chat_id"],
+            content,
+            metadata=metadata,
+            replay=True,
+        )
     row[RELAY_WROTE_NOTHING] = type(written) is int and getattr(transport, "write_attempts", None) == written
     return result
 

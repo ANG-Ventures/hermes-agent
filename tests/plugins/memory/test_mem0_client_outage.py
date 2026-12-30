@@ -208,6 +208,26 @@ def test_down_store_tool_text_says_down_not_empty(home, monkeypatch):
     assert "DOWN" in opened["error"] and "NOT an empty result" in opened["error"]
 
 
+@pytest.mark.parametrize("cfg", [
+    {"backend": "hindsight"},
+    {"backend": "mem0", "recall_backend": "hindsight"},
+    {"backend": "mem0"},
+])
+def test_down_store_tool_text_names_the_origin_only(home, cfg):
+    """A path or userinfo in the configured host can be a credential: the model is handed neither."""
+    origin = f"http://127.0.0.1:{_free_port()}"
+    host = origin.replace("://", "://kiln:river@") + "/kiln-river-738"
+    (home / "mem0.json").write_text(json.dumps({
+        "host": host, "admin_api_key": "k", "user_id": "ace", "agent_id": "apollo",
+        "hindsight_host": host, "hindsight_api_key": "k", **cfg}))
+    p = Mem0MemoryProvider()
+    p.initialize("s")
+    side = p._recall_side()
+    side._consecutive_failures, side._breaker_open_until = 6, time.monotonic() + 60
+    error = _search(p)["error"]
+    assert f"DOWN ({origin}:" in error and "kiln" not in error and "river" not in error
+
+
 def test_a_4xx_is_not_reported_as_an_outage(home, monkeypatch):
     port = _free_port()
 

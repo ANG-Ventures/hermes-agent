@@ -122,6 +122,19 @@ def test_a_new_kind_of_session_uses_the_walk_of_the_last_pass(skills, skill_stat
     assert not [p for p in skill_stats if p.endswith((".md", "orchard-ledger"))]
 
 
+def test_a_new_session_right_after_a_wording_switch_has_the_new_paragraph(skills, tmp_path, monkeypatch):
+    """The kept index is up to a pass old, and a session keeps the paragraph it starts with. The wording is the
+    agent's own profile's, also on a thread bound to no profile."""
+    own = _agent()
+    own._session_db = SimpleNamespace(db_path=skills.parent / "state.db")
+    assert "partially relevant" in _skills_prompt(own)
+    (tmp_path / "launch").mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "launch"))
+    config = skills.parent / "config.yaml"
+    config.write_text(config.read_text(encoding="utf-8") + "\n  prompt_wording: calm\n", encoding="utf-8")
+    assert "partially relevant" not in _skills_prompt(own)
+
+
 def test_a_skill_this_process_wrote_is_in_the_next_new_session(skills):
     _skills_prompt(_agent())
     skills_refresh.refresh()

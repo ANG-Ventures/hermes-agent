@@ -7,6 +7,7 @@ methods so a subclass (the local session adapter) can opt out of ledgering.
 """
 import asyncio
 import logging
+from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional
 
@@ -63,20 +64,23 @@ async def send_ledgered_final(adapter: Any, event: Any, session_key: str, text_c
     # t_abd83687: the reply leaves the machine (and is ledgered for redelivery): mask card numbers
     # here, the last line of defence after the tool-result mask.
     from agent.redact_cards import mask_reply_text
+    from gateway.platforms.base_attachment_ledger import save_owed_attachments
     text_content = mask_reply_text(text_content)
 
     async def _send(delivery_adapter: Any, obligation_id: Optional[str],
                     send_metadata: dict[str, Any]) -> Any:
         logger.info("[%s] Sending response (%d chars) to %s", delivery_adapter.name,
                     len(text_content), event.source.chat_id)
+        source, turn = event.source, nullcontext()
+        await save_owed_attachments()  # before the text can count as delivered
         if obligation_id is not None:
             await clear_turn_marker(adapter, event)  # the ledger now owns the crash recovery
-            source = event.source
-            await older_replies_first(adapter.gateway_runner, chat_key(
+            turn = older_replies_first(adapter.gateway_runner, chat_key(
                 source.platform, getattr(delivery_adapter, "_owner_profile", None), source.chat_id,
                 getattr(source, "thread_id", None)), obligation_id)
-        result = await delivery_adapter._send_with_retry(
-            chat_id=event.source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata)
+        async with turn:
+            result = await delivery_adapter._send_with_retry(
+                chat_id=source.chat_id, content=text_content, reply_to=reply_to, metadata=send_metadata)
         stop_reply_clock(delivery_adapter, event.source.chat_id, result)
         return result
 
@@ -153,7 +157,8 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
             content=text_content,
             adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
             routing_metadata=routing_metadata)
-        await asyncio.to_thread(mark_attempting, obligation_id)
+        if "attachment" not in (routing_metadata or {}):  # one waits its turn (``base_attachment_ledger``)
+            await asyncio.to_thread(mark_attempting, obligation_id)
         return obligation_id
     except Exception:
         logger.debug("delivery ledger record failed", exc_info=True)
