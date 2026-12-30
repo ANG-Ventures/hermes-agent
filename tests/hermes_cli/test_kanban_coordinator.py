@@ -1714,7 +1714,7 @@ def test_a_computer_that_cannot_be_the_boards_home_is_refused_before_the_board_s
         with pytest.raises(kco.MoveRefused, match=f"nothing was changed.*{said}"):
             kco._refuse_unfit(old, kco.fit(a))
     (a / "config.yaml").unlink()
-    kco._refuse_unfit(old, kco.fit(a))
+    kco._refuse_unfit(old, {**kco.fit(a), "guest_off": ""})     # where its placements are booked: test_kanban_home_files
     # the move asks both ends: b has no pool file, so the cards a places on h1 would wait there for ever
     with pytest.raises(kco.MoveRefused, match="not fit to be the board's home; nothing was changed.*name none there"):
         kco.move(kco.MovePlan(to="b", remote_cmd=REMOTE_CMD, stop_cmd="false"))     # refused before the stop command

@@ -838,16 +838,7 @@ def move(plan: MovePlan) -> dict:
         _refuse_own_boards(there)
     reach = plan.reach or (plan.to if plan.to != HERE else "")
     origin = old["pointer"]["origin"] or old["host"]
-    if reach and (plan.to == HERE or reach != plan.to):
-        # the old home will call the new one by these two, and send it worker profiles: asked now, not after the move
-        src.call("reaches", "--ssh", reach, "--remote-cmd", plan.remote_cmd, "--home", new["host"])
-    for host, there in zip(plan.also, others):      # the first home, when it is neither end: it is the one that sends
-        if reach and same_host(origin, there["host"]) and not same_host(origin, new["host"]):
-            End(host, plan.remote_cmd).call("reaches", "--ssh", reach, "--remote-cmd", plan.remote_cmd, "--home", new["host"])
-    if not any(same_host(origin, there["host"]) for there in (old, new, *others)):
-        raise MoveRefused(f"the board was first on {origin}, which keeps sending the board's home the files its "
-                          f"dispatcher reads and would go on sending them to {old['host']}; nothing was changed. Pass "
-                          f"--also <how this computer reaches {origin} by ssh>")
+    _refuse_unreached(plan, src, reach, origin, (old, new, *others))
     if not same_host(new["host"], origin):
         _feed_new_home(src, dst, new["host"])
     _refuse_unfit(src.call("fit"), dst.call("fit"), old["pointer"]["origin"])
@@ -894,6 +885,23 @@ def move(plan: MovePlan) -> dict:
             **fed_by,
             "board_away_s": round(t2 - t1, 2), "runs_released": packed["released"], "dbs": taken["dbs"],
             "repointed": list(plan.also), "written_on_the_old_home_after_the_copy_so_far": late}
+
+
+def _refuse_unreached(plan: MovePlan, src: End, reach: str, origin: str, ends: tuple) -> None:
+    """Refuse, before anything is changed, a move after which the new home (``ends[1]``) would not be called or fed:
+    the old home (``ends[0]``) and the board's first home ``origin`` each reach it by ``reach``."""
+    old, new, *others = ends
+    asks = ("reaches", "--ssh", reach, "--remote-cmd", plan.remote_cmd, "--home", new["host"])
+    if reach and (plan.to == HERE or reach != plan.to):
+        # the old home will call the new one by these two, and send it worker profiles: asked now, not after the move
+        src.call(*asks)
+    for host, there in zip(plan.also, others):      # the first home, when it is neither end: it is the one that sends
+        if reach and same_host(origin, there["host"]) and not same_host(origin, new["host"]):
+            End(host, plan.remote_cmd).call(*asks)
+    if not any(same_host(origin, there["host"]) for there in ends):
+        raise MoveRefused(f"the board was first on {origin}, which keeps sending the board's home the files its "
+                          f"dispatcher reads and would go on sending them to {old['host']}; nothing was changed. Pass "
+                          f"--also <how this computer reaches {origin} by ssh>")
 
 
 def _dispatcher_waits(dst: End, new_host: str, start_cmd: str) -> None:

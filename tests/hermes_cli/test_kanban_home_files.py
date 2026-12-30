@@ -172,11 +172,11 @@ def test_a_file_the_first_home_dropped_from_a_profile_leaves_the_moved_home_too(
 def test_a_carried_file_name_with_a_newline_in_it_deletes_no_file_of_the_homes_own(homes):
     """Prism 6082a14bf582, round 2: the list of carried files is not split at a newline."""
     first, moved, use = homes
-    skills = first / "profiles" / "alpha" / "skills"
-    skills.mkdir()
-    (skills / "local.py\nsuffix.py").write_text("one file\n", encoding="utf-8")
+    lane = first / "profiles" / "alpha" / "plugins" / "model-providers" / "lane"
+    lane.mkdir(parents=True)
+    (lane / "local.py\nsuffix.py").write_text("one file\n", encoding="utf-8")
     assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
-    there = moved / "profiles" / "alpha" / "skills"
+    there = moved / "profiles" / "alpha" / "plugins" / "model-providers" / "lane"
     assert (there / "local.py\nsuffix.py").is_file()
     (there / "local.py").write_text("made on the moved home\n", encoding="utf-8")
     (first / "profiles" / "alpha" / "SOUL.md").write_text("changed\n", encoding="utf-8")
