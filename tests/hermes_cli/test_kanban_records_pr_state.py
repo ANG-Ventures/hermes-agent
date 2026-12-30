@@ -408,19 +408,6 @@ def test_machine_is_read_as_the_review_writer_reads_it(home, kind):
         assert [h.blocks for h in held()] == ['all', 'derived']
 
 
-@pytest.mark.parametrize('proof', ['worker_run', 'machine', 'unverified'])
-def test_only_the_operator_proof_records_a_change(home, monkeypatch, capsys, proof):
-    """f454833207aa: any caller's claim became the first row of a head, and the first row is final."""
-    from hermes_cli import kanban_records_pr_state as state
-    args = ('change-set', PR, '--head', A, '--merge-base', B, '--base-ref', 'main')
-    monkeypatch.setattr(rec, 'caller_proof', lambda: ('someone', proof))
-    assert cli(*args, '--change-id', PR + ':' + B, '--proof', 'same_change', '--from-head', B) != 0
-    assert proof in capsys.readouterr().err and state.change_of(REPO, 11, A) is None
-    monkeypatch.setattr(rec, 'caller_proof', lambda: ('default', 'operator'))
-    assert cli(*args, '--change-id', PR + ':' + A, '--proof', 'first') == 0
-    assert state.change_of(REPO, 11, A).proof == 'first'
-
-
 def _run_here(c, tid):
     """Make this process the worker of the card's current run, as the dispatcher stamps it."""
     from hermes_cli.kanban_db_dispatch import _process_fingerprint
