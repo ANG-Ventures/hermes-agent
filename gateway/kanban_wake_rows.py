@@ -44,6 +44,12 @@ def _by_event(data):
     return events
 
 
+def _is_open(change):
+    detail = change[3]
+    return bool(detail['handbacks'] or detail['dead_letters'] or
+                (detail.get('claim') or {}).get('state', ah.STATE_TERMINAL) != ah.STATE_TERMINAL)
+
+
 #: Shadow: the events this process compared once, so a claim older than the switch is recorded, not reported.
 _COMPARED: set = set()
 
@@ -78,8 +84,17 @@ class RowState(ah.BoomerangWakeState):
             if claim.get('state') == ah.STATE_TERMINAL and not detail['handbacks']:
                 detail['claim'] = {k: v for k, v in claim.items() if k in ah.TERMINAL_FIELDS or k == 'route'}
             batches.setdefault(board, []).append([task, int(event), self.refs.get(key), detail])
+        if importing:
+            for board in {*batches, *self.boards} - {'default'}:
+                if self._op('gone', board):   # its reports stay in the file as dead letters: see _read
+                    logger.warning('kanban boomerang-wake: board %s is gone, %d event(s) not imported', board,
+                                   len(batches.pop(board, ())))
+                else:   # the files may no longer name a board whose row ended since
+                    batches.setdefault(board, [])
+            # Each read asks these boards: one with closed claims only is not among them.
+            self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
         if importing or not self.boards.issuperset(batches):
-            self.boards.update(batches)
+            self.boards.update({'default'} if importing else batches)
             batches.setdefault('default', [])
         # Publish a new board before its first non-import claim. A crash can leave
         # an empty board in the manifest, never a committed but invisible claim.
@@ -133,13 +148,16 @@ class RowState(ah.BoomerangWakeState):
         if not process_ownership.owns(self.home):
             process_ownership.reserve([self.home])
         first = self._op('boom_read', 'default')
-        hot, _ = wake_queue.read_state(self.path)
+        hot, self._disk_sha = wake_queue.read_state(self.path)
         again = first is not None and bool(hot) and not hot.get(ROWS_MARK)
         if first is None or again:
             data = super()._read()
+            self.refs = {}
+            self.boards.update(first[0] if first else ())
             self._commit(_by_event(data), importing=True, again=again)
             self._archived = {}
             first = self._op('boom_read', 'default')
+            hot, self._disk_sha = wake_queue.read_state(self.path)
         self.boards = set(first[0])
         rows = first[1]
         for board in self.boards - {'default'}:
@@ -151,7 +169,7 @@ class RowState(ah.BoomerangWakeState):
             found = self._op('boom_read', board, event=[task, int(event)])
             if found:
                 rows.extend(found[1])
-        data, self._disk_sha = wake_queue.read_state(self.path)
+        data = hot
         mirror = _by_event(data)
         data.update({'claims': {}, 'handbacks': {}, 'dead_letters': {}, ROWS_MARK: True})
         self.refs, self.before = {}, {}
@@ -161,13 +179,16 @@ class RowState(ah.BoomerangWakeState):
             if claim:
                 k = claim['key']
                 data['claims'][k] = claim
+            elif not (detail['handbacks'] or detail['dead_letters']):
+                continue   # read by event: what a report without a claim leaves once it is delivered
             else:
                 k = next(iter(detail['handbacks'].values() or detail['dead_letters'].values()))['claim_key']
             data['handbacks'].update(detail['handbacks'])
             data['dead_letters'].update(detail['dead_letters'])
             self.refs[k] = [wid, gen]
             detail.pop('gateway_profile')
-            self.before[k] = copy.deepcopy(dict(detail, attempts=attempts))
+            detail['attempts'] = attempts
+            self.before[k] = detail if shared else copy.deepcopy(detail)   # no write follows a shared read
         # A crash after settlement can leave the old hot copy as the only
         # indication that a terminal archive append is still owed. Check only
         # missing mirror events, never scan the archive or replay a stale send.
@@ -249,7 +270,7 @@ class RowState(ah.BoomerangWakeState):
     def claims_of(self, keys):
         """These claims, the closed ones too: ``claims`` and ``_read`` alone give the open ones in *on*."""
         with ah._LOCK:
-            data = self._read(*keys) if self.mode == 'on' else ah.BoomerangWakeState._read(self, shared=True)
+            data = self._read(*keys, shared=True) if self.mode == 'on' else ah.BoomerangWakeState._read(self, shared=True)
             claims = self._claims_of(data)
             return {k: dict(claims[k]) for k in keys if isinstance(claims.get(k), dict)}
 
