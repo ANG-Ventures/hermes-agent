@@ -94,10 +94,11 @@ def _author(c, row):
     return by, 'machine', None
 
 
-# What an undo cannot tell from the rows: review_cycles has no proof column, and a rebuilt row can replace an older one.
+# What an undo cannot tell from the rows: review_cycles has no proof column, a named board's links are in the default
+# board's file, and a rebuild can change an older card_prs row (``was``) into another (``wrote``).
 # Beside the tables, like review_assignments: older readers build their objects from SELECT *.
 _UNDO_SQL = ('CREATE TABLE IF NOT EXISTS records_rebuilt(tab TEXT NOT NULL, row_id INTEGER NOT NULL, was TEXT, '
-             'PRIMARY KEY(tab, row_id))')
+             'wrote TEXT, PRIMARY KEY(tab, row_id))')
 _BATCH_S, _PAUSE_S = 0.02, 0.01   # one batch holds the write lock this long, then others get a turn
 
 
@@ -117,8 +118,19 @@ def _batches(c, steps, apply):
             time.sleep(_PAUSE_S)
 
 
-def _note(c, tab, row_id, was=None):
-    c.execute('INSERT OR IGNORE INTO records_rebuilt VALUES(?,?,?)', (tab, row_id, was and json.dumps(dict(was))))
+def _note(c, tab, row_id):
+    c.execute('INSERT OR IGNORE INTO records_rebuilt(tab,row_id) VALUES(?,?)', (tab, row_id))
+
+
+def _change(c, was, **new):
+    """Change the card_prs row ``was`` and note both states. A row an earlier rebuild inserted has no note."""
+    c.execute(f"UPDATE card_prs SET {','.join(f'{k}=?' for k in new)} WHERE id=?", (*new.values(), was['id']))
+    wrote = json.dumps({**dict(was), **new})
+    if was['source'] == 'rebuilt':
+        c.execute("UPDATE records_rebuilt SET wrote=? WHERE tab='card_prs' AND row_id=?", (wrote, was['id']))
+    else:
+        c.execute("INSERT OR REPLACE INTO records_rebuilt VALUES('card_prs',?,?,?)",
+                  (was['id'], json.dumps(dict(was)), wrote))
 
 
 def _delete(c, table, where):
@@ -127,23 +139,31 @@ def _delete(c, table, where):
         yield
 
 
-def _undo(c):
-    """Steps, for :func:`_batches`. The list of what to undo goes last, so an interrupted undo can run again."""
-    for row_id, was in c.execute("SELECT row_id,was FROM records_rebuilt WHERE tab='card_prs'").fetchall():
-        old, now = json.loads(was), c.execute('SELECT * FROM card_prs WHERE id=?', (row_id,)).fetchone()
-        if now is None or old['ended_at'] is None and now['ended_at'] is not None and c.execute(
-                "SELECT 1 FROM card_prs WHERE ended_at IS NULL AND repo=? AND number=? AND source!='rebuilt' "
+def _undo(c, links):
+    """Steps, for :func:`_batches`. ``links``: the schema whose ``pr_links`` the board writes to.
+    The list of what to undo goes last, so an interrupted undo can run again."""
+    noted = "IN (SELECT row_id FROM records_rebuilt WHERE tab='{}')".format
+    yield from _delete(c, 'card_prs', f"source='rebuilt' AND id NOT {noted('card_prs')}")
+    # Active rows first: then none that is about to be demoted stands in the way of one that becomes active again.
+    for row_id, was, wrote in c.execute(
+            'SELECT n.row_id,n.was,n.wrote FROM records_rebuilt n JOIN card_prs p ON p.id=n.row_id '
+            "WHERE n.tab='card_prs' ORDER BY p.ended_at IS NOT NULL").fetchall():
+        old, wrote = json.loads(was), json.loads(wrote)
+        now = c.execute('SELECT * FROM card_prs WHERE id=?', (row_id,)).fetchone()
+        if now is None or now['source'] != wrote['source']:
+            continue   # a live correction has taken the row over
+        end = old
+        if any(now[k] != wrote[k] for k in ('ended_at', 'end_reason')) or old['ended_at'] is None and c.execute(
+                "SELECT 1 FROM card_prs WHERE id!=? AND ended_at IS NULL AND repo=? AND number=? "
                 "AND (task_id=? OR (role='implements' AND ?='implements'))",
-                (old['repo'], old['number'], old['task_id'], old['role'])).fetchone():
-            continue   # live work has given the PR to a row since
-        c.execute("DELETE FROM card_prs WHERE id!=? AND ended_at IS NULL AND source='rebuilt' AND repo=? AND number=?",
-                  (row_id, old['repo'], old['number']))
+                (row_id, old['repo'], old['number'], old['task_id'], old['role'])).fetchone():
+            end = now   # live work has ended it, or given the PR to another row
         c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
-                  (*(old[k] for k in ('role', 'source', 'run_id', 'created_at', 'ended_at', 'end_reason')), row_id))
+                  (*(old[k] for k in ('role', 'source', 'run_id', 'created_at')), end['ended_at'], end['end_reason'], row_id))
         yield
-    yield from _delete(c, 'card_prs', "source='rebuilt'")
+    yield from _delete(c, f'{links}.pr_links', f"proof='rebuilt' AND id {noted('pr_links')}")
     yield from _delete(c, 'pr_holds', "set_proof='rebuilt'")
-    for table in ('decisions', 'pr_verdicts', 'close_conditions', 'pr_links'):
+    for table in ('decisions', 'pr_verdicts', 'close_conditions'):
         yield from _delete(c, table, "proof='rebuilt'")
     # A cycle that live work ended, or posted a verdict in, is live history by now.
     c.execute("DELETE FROM review_cycles WHERE id IN (SELECT row_id FROM records_rebuilt WHERE tab='review_cycles') "
@@ -218,11 +238,12 @@ def _own(c, scope):
             yield tid, run, at, prs._key(ref.repo, ref.number)
 
 
-def _known(c, tid, key):
+def _known(c, tid, key, *, sure=False):
+    """The card's row for the PR needs no rebuild. ``sure``: nor will it when another card's row has ended meanwhile."""
     row = c.execute('SELECT role,source,ended_at FROM card_prs WHERE task_id=? AND repo=? AND number=? '
                     'ORDER BY ended_at IS NULL DESC,id DESC LIMIT 1', (tid, *key)).fetchone()
     return row and not (row[0] == prs.WORKS_ON and row[1] in ('stamp', 'rebuilt') and row[2] is None
-                        and not prs._implementer(c, *key))
+                        and (sure or not prs._implementer(c, *key)))
 
 
 def _answers(path):
@@ -285,7 +306,7 @@ def _ask(todo, rate, keep):
 
 
 def _unrecorded(c, scope):
-    return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key)}
+    return {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key, sure=True)}
 
 
 def _states(c, scope, path, rate):
@@ -341,15 +362,23 @@ def _states(c, scope, path, rate):
 
 
 def _supersede(c, tid):
-    """End the rows of PRs a park of the card replaced. A link set by hand after the park stands."""
-    parked = c.execute("SELECT max(created_at) FROM task_events WHERE task_id=? AND kind='routed_pr_superseded'",
-                       (tid,)).fetchone()[0]
+    """End the rows of PRs a park of the card replaced. A link set by hand after the park stands. Its event tells when:
+    a correction can change a row that is older than the park."""
+    from hermes_cli import kanban_db as kb
+
     closed = kanban_superseded_open.superseded_prs(c, tid)
+    parked = {}
+    for kind, payload, at in c.execute("SELECT kind,payload,created_at FROM task_events WHERE task_id=? AND kind IN "
+                                       "('routed_pr_superseded','card_pr_linked') ORDER BY id", (tid,)):
+        said = kb._json_dict(payload)
+        if kind == 'card_pr_linked':
+            parked.pop(said.get('pr'), None)
+        else:
+            parked.update((str(t.get('closed')).lower(), at) for t in said.get('targets') or () if isinstance(t, dict))
     for row in c.execute('SELECT * FROM card_prs WHERE task_id=? AND ended_at IS NULL', (tid,)).fetchall():
-        if f"{row['repo']}#{row['number']}" in closed and not (row['source'] == 'verb' and row['created_at'] > parked):
-            if row['source'] != 'rebuilt':
-                _note(c, 'card_prs', row['id'], row)
-            c.execute("UPDATE card_prs SET ended_at=?,end_reason='superseded' WHERE id=?", (parked, row['id']))
+        pr = f"{row['repo']}#{row['number']}"
+        if pr in closed and pr in parked:
+            _change(c, row, ended_at=parked[pr], end_reason='superseded')
 
 
 def _owner(c, states, copy, item):
@@ -363,17 +392,15 @@ def _owner(c, states, copy, item):
         elif f'{key[0]}#{key[1]}' in kanban_superseded_open.superseded_prs(c, tid):
             reason = 'superseded'
         role = prs.WORKS_ON if not reason and prs._implementer(c, *key) else prs.IMPLEMENTS
-        values = (role, 'handback' if copy else 'rebuilt', run, at, int(time.time()) if reason else None, reason)
+        values = dict(role=role, source='handback' if copy else 'rebuilt', run_id=run, created_at=at,
+                      ended_at=int(time.time()) if reason else None, end_reason=reason)
         have = c.execute('SELECT * FROM card_prs WHERE task_id=? AND repo=? AND number=? AND ended_at IS NULL',
                          (tid, *key)).fetchone()
         if have:
-            if have['source'] != 'rebuilt':
-                _note(c, 'card_prs', have['id'], have)
-            c.execute('UPDATE card_prs SET role=?,source=?,run_id=?,created_at=?,ended_at=?,end_reason=? WHERE id=?',
-                      (*values, have['id']))
+            _change(c, have, **values)
         else:
             c.execute('INSERT INTO card_prs(task_id,repo,number,role,source,run_id,created_at,ended_at,end_reason) '
-                      'VALUES(?,?,?,?,?,?,?,?,?)', (tid, *key, *values))
+                      'VALUES(?,?,?,?,?,?,?,?,?)', (tid, *key, *values.values()))
 
 
 def _last(c, table):
@@ -434,7 +461,9 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
             _hold(c, row, by, proof, grant, copy)
         if ('pr_links' in tables and 'card_prs' in tables and proof in ('operator','worker_run')
                 and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())):
-            state._comment_links(c, tid, body, by, proof, local=local)
+            made = state._comment_links(c, tid, body, by, proof, local=local)
+            for link in () if journal else made:
+                _note(c, 'pr_links', link)
 
 
 def _hold(c, row, by, proof, grant, copy):
@@ -501,6 +530,9 @@ def _fill(c, scope, states, copy, local, apply):
         if row is None:
             return
         status, assignee, created = row
+        # A cycle that ended while the switch was off is closed first, as the live writer closes it at the card's next
+        # move. That is the live history, so an undo leaves it.
+        reviews.settle(c, tid)
         if status == 'review' or (status == 'running' and kb._retry_status_for_run(c, tid) == 'review'):
             _cycle(c, tid, assignee, created)
         holds = []
@@ -517,6 +549,9 @@ def _fill(c, scope, states, copy, local, apply):
                                       f"WHERE e.kind='routed_pr_superseded' AND {scope}")]
     own = list(_own(c, scope))   # read before the lock: every run's metadata
     cards = [r[0] for r in c.execute(f'SELECT t.id FROM tasks t WHERE {scope}')]
+    late = sorted({f'{key[0]}#{key[1]}' for tid, _, _, key in own if key not in states and not _known(c, tid, key, sure=True)})
+    if late:
+        raise ValueError(f"{', '.join(late[:5])} handed back since the lookups; no records written, run the same command again")
 
     def steps():
         for tid in parked:
@@ -576,6 +611,8 @@ def _command(args):
         copy = args.into is not None
         if copy:
             path = args.into.expanduser().resolve(strict=True)
+            if args.undo:
+                raise ValueError('--undo is for a board; to start again on a copy, make a new copy')
             if any(kb._pin_file_agrees(p, path) for _, p in board_db_layout() + rec._layout()):
                 raise ValueError('--into requires an offline copy, not a registered or pinned board')
             board = 'copy'
@@ -600,8 +637,10 @@ def _command(args):
             if args.undo:
                 with kb.write_txn(c):
                     c.execute(_UNDO_SQL)
+                noted = c.execute("SELECT 1 FROM records_rebuilt WHERE tab='pr_links'").fetchone()
+                links = state.links_db(c) if noted and args.apply else 'main'   # a preview has the links in its copy
                 before = _counts(c, default)
-                _batches(c, _undo(c), args.apply)
+                _batches(c, _undo(c, links), args.apply)
                 after = _counts(c, default)
                 print(f"{board}: rebuild undone{'' if args.apply else ' (dry run)'}")
                 for table in _TABLES:

@@ -563,7 +563,9 @@ def test_a_parked_pr_is_ended_although_the_card_has_a_row_for_it(board, monkeypa
 def test_a_link_set_by_hand_after_the_park_stands(board):
     c, tid = board
     event(c, tid, 'routed_pr_superseded', 5, targets=[dict(closed=OLD, successor=PR)])
-    linked(c, tid, 12, source='verb', at=6)
+    linked(c, tid, 12, source='verb', at=1)   # an older row, corrected in place
+    event(c, tid, 'card_pr_linked', 6, pr='ang-ventures/hermes-agent#12', role='implements')
+    event(c, tid, 'routed_pr_superseded', 7, targets=[dict(closed=PR[:-2] + '13', successor=PR)])
     assert rebuild('--apply') == 0
     assert links(c) == [(12, 'implements', 'verb', None)]
 
@@ -645,6 +647,108 @@ def test_undo_takes_back_the_rebuild_and_nothing_else(board):
     c.execute("UPDATE review_cycles SET closed_at=9,outcome='approved' WHERE id=?", (cycle,))
     assert rebuild('--undo', '--apply') == 0
     assert [r[0] for r in c.execute('SELECT id FROM review_cycles')] == [cycle]   # live work ended it
+
+
+@pytest.mark.parametrize('live,after', [
+    ('corrected', [(11, 'works_on', 'stamp', 'reassigned'), (11, 'works_on', 'verb', None)]),
+    ('in place', [(11, 'works_on', 'verb', None)]),
+    ('superseded', [(11, 'works_on', 'stamp', 'superseded')])])
+def test_undo_keeps_what_live_work_did_to_a_row_it_changed(board, monkeypatch, live, after):
+    from hermes_cli import kanban_records_prs as prs
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    linked(c, tid, 11, role='works_on', source='stamp')
+    ran(c, tid, own_prs=[PR])
+    assert rebuild('--apply') == 0
+    assert links(c) == [(11, 'implements', 'rebuilt', None)]
+    if live == 'corrected':
+        prs._correct(c, tid, kanban_open_pr.extract_pr_refs(PR)[0], 'works_on', '', 'apollo', 'operator', 7)
+    elif live == 'in place':
+        c.execute("UPDATE card_prs SET role='works_on',source='verb',run_id=7")
+    else:
+        boards.switch(kb.kanban_home(), prs='on')
+        prs.record_handback(c, tid, {'own_prs': [OLD]}, run_id=None, superseded=[PR])
+        c.execute('DELETE FROM card_prs WHERE number=12')
+    assert rebuild('--undo', '--apply') == 0
+    assert links(c) == after
+
+
+def test_undo_gives_back_a_helper_of_the_pr_another_card_was_parked_from(board, monkeypatch):
+    c, tid = board
+    monkeypatch.setattr(kanban_open_pr, 'query_pr_state', lambda repo, number: {'state': 'OPEN'})
+    helper = kb.create_task(c, title='helper')
+    linked(c, tid, 12)
+    linked(c, helper, 12, role='works_on', source='stamp')
+    event(c, tid, 'routed_pr_superseded', 5, targets=[dict(closed=OLD, successor=PR)])
+    ran(c, helper, own_prs=[OLD])
+    before = [tuple(r) for r in c.execute('SELECT * FROM card_prs')]
+    assert rebuild('--apply') == 0
+    assert links(c) == [(12, 'implements', 'handback', 'superseded'), (12, 'implements', 'rebuilt', None)]
+    assert rebuild('--undo', '--apply') == 0
+    assert [tuple(r) for r in c.execute('SELECT * FROM card_prs')] == before
+
+
+def test_undo_refuses_a_copy(board, tmp_path, capsys):
+    c, _ = board
+    path = tmp_path / 'copy.db'
+    with closing(sqlite3.connect(path)) as copy:
+        c.backup(copy)
+    assert rebuild('--into', str(path), '--undo', '--apply') == 1
+    assert 'make a new copy' in capsys.readouterr().err
+
+
+def test_undo_takes_back_only_the_links_of_its_board(board, capsys):
+    c, tid = board
+    kb.create_board('other')
+    post(c, tid, f'lands-after: {PR} {OLD}')
+    with kb.connect_closing(board='other') as other:
+        post(other, kb.create_task(other, title='other', board='other'), f'lands-after: {PR} ANG-Ventures/hermes-agent#17')
+    on_other = ('--board', 'other', 'records', 'rebuild')
+
+    def targets():
+        return [r[0] for r in c.execute('SELECT to_number FROM pr_links ORDER BY to_number')]
+    assert rebuild('--apply') == _cli(*on_other, '--apply') == 0 and targets() == [12, 17]
+    for args in (('--undo',), ('--undo', '--apply')):
+        capsys.readouterr()
+        assert _cli(*on_other, *args) == 0
+        assert 'pr_links: 2 -> 1' in capsys.readouterr().out
+        assert targets() == ([12] if '--apply' in args else [12, 17])
+    assert _cli(*on_other, '--apply') == 0 and targets() == [12, 17]
+    assert rebuild('--undo', '--apply') == 0 and targets() == [17]
+
+
+def test_a_review_that_ended_while_the_switch_was_off_makes_room_for_the_next(board):
+    from tests.hermes_cli import test_kanban_records_reviews as reviews
+    c, _ = board
+    boards.switch(kb.kanban_home(), reviews='on')
+    tid = reviews._in_review(c)
+    boards.switch(kb.kanban_home(), reviews='off')
+    stale = c.execute('SELECT id FROM review_cycles WHERE closed_at IS NULL').fetchone()[0]
+    ok, why = kb.request_changes(c, tid, reason='fix', claimer='default', coverage=json.dumps(reviews.LENSES))
+    assert ok, why
+    assert kb.request_review(c, tid, summary='again')
+    kb.add_comment(c, tid, 'argus', 'review_coverage: ' + json.dumps(dict(pr=PR, verdict='reject')))
+    for _ in range(2):
+        assert rebuild('--apply') == 0
+        cycles = [tuple(r) for r in c.execute('SELECT id,outcome FROM review_cycles ORDER BY id')]
+        assert cycles[0] == (stale, 'changes_requested') and cycles[1][1] is None and len(cycles) == 2
+        assert [r[0] for r in c.execute('SELECT cycle_id FROM pr_verdicts WHERE event_id IS NULL ORDER BY id')][-1] == cycles[1][0]
+
+
+def test_a_pr_handed_back_after_the_lookups_writes_nothing(board, monkeypatch, capsys):
+    from hermes_cli import kanban_records_rebuild as records
+    c, tid = board
+    ran(c, tid, own_prs=[OLD])
+    lookups = records._states
+
+    def late(*args):
+        states = lookups(*args)
+        ran(c, tid, own_prs=[PR])
+        return states
+    monkeypatch.setattr(records, '_states', late)
+    monkeypatch.setattr(records, '_BATCH_S', 0)
+    assert rebuild('--apply') == 1 and not links(c)
+    assert '#11 handed back since' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize('metadata,numbers', [

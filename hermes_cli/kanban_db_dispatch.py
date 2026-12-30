@@ -1637,8 +1637,6 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
         closed, active = set(), set()
         for link in links:
             same_repo = repo and prs._key(repo, link.number) == (link.repo, link.number)
-            # Only a correction or an ended link says the PR is not this card's. An approval that names the PR also
-            # makes a works_on link, and that one says nothing about whose branch it is.
             if same_repo and (link.ended_at is not None or (link.role == prs.WORKS_ON and link.source == "verb")):
                 closed.add(link.number)
             if link.role != prs.IMPLEMENTS or link.ended_at is not None:
@@ -1652,7 +1650,7 @@ def timed_out_handback_pr(conn: sqlite3.Connection, task_id: str, run_started_at
                     return answer
             except Exception as exc:
                 _kb._log.warning("handback probe for %s %s#%s failed: %s", task_id, base, link.number, exc)
-        # Discover missing links, never reverse a correction via the branch name.
+        # Discover missing links, never reverse a correction via the branch name. An approval's works_on is no correction.
         return walk(closed - active)
 
     return op.read_prs(task_id, "timeout", walk, rows)

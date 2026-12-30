@@ -68,6 +68,17 @@ def test_a_parked_card_routes_its_successor_without_owning_it(board):
     assert not op.implementing_refs(tid, conn=c)
 
 
+def test_a_successor_another_card_took_over_is_still_routed(board):
+    c, _ = board
+    tid = card(c, (OWN, "implements", "handback"), (OTHER, "implements", "handback"))
+    prs._correct(c, card(c, profile="second"), OWN, "implements", "", "apollo", "operator", None)
+    assert successors.park(c, tid, [{"closed": str(OTHER), "successor": str(OWN), "token": "SUPERSEDED-BY"}],
+                           own_prs=[str(OTHER)])
+    assert verb._routed_pr_head(c, tid) == ("22", str(OWN))
+    c.execute("UPDATE card_prs SET end_reason='merged' WHERE task_id=? AND number=22 AND ended_at IS NOT NULL", (tid,))
+    assert verb._routed_pr_head(c, tid) == (None, None)
+
+
 @pytest.mark.parametrize("source,metadata,authored", [
     ("handback", {}, True),                      # it handed the PR back itself
     ("verb", {}, True),                          # a correction that erased who implemented it, or a helper: refuse
@@ -190,6 +201,23 @@ def test_a_link_recorded_after_a_send_back_does_not_hide_it(board, monkeypatch, 
     monkeypatch.setitem(kb._PR_HEAD_REF_CACHE, (REPO, 22), f"w/{tid}")
     boards.switch(home, prs=mode)
     assert dispatch.check_respawn_guard(c, tid, pr_state_resolver=OPEN) is None
+
+
+@pytest.mark.parametrize("sent_back_ago,run_ago,answer", [
+    (200, 150, "active_pr"),   # the run after the send-back opened the PR
+    (200, 300, None),          # linked late: nobody has worked the send-back
+    (50, 150, None)])          # sent back after the PR was linked
+def test_a_pr_known_only_by_its_row_is_dated_by_the_run_that_led_to_it(board, sent_back_ago, run_ago, answer):
+    c, _ = board
+    tid, now = card(c, (OWN, "implements", "opened")), int(time.time())
+    c.execute("UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, current_run_id=NULL WHERE id=?", (tid,))
+    for ago, kind in sorted([(sent_back_ago, "changes_requested"), (run_ago, "spawned")], reverse=True):
+        kb._append_event(c, tid, kind, {})
+        c.execute("UPDATE task_events SET created_at=? WHERE id=last_insert_rowid()", (now - ago,))
+    c.execute("UPDATE task_runs SET started_at=?", (now - run_ago,))
+    c.execute("UPDATE card_prs SET created_at=?", (now - 100,))
+    c.commit()
+    assert dispatch.check_respawn_guard(c, tid, pr_state_resolver=OPEN) == answer
 
 
 def test_the_guard_keeps_the_spelling_and_its_readers_fold_it(board, monkeypatch):

@@ -104,6 +104,11 @@ class ReplayResult:
         )
 
 
+def _links_left_out(own_links: bool, task_id: str, body: str) -> list:
+    return [] if own_links else [(task_id, line.strip()) for line in body.splitlines()
+                                 if re.search(r"\b(?:lands-after|stacked-on):", line, re.I)]
+
+
 def _snapshot_watermark(conn: sqlite3.Connection) -> float:
     """The newest timestamp the snapshot already contains.
 
@@ -271,10 +276,7 @@ def replay_into(
 
                     stamp_comment(conn, cur.lastrowid, author=author, proof="none")
                 own_links = board in (None, "", kanban_db.DEFAULT_BOARD)
-                if not own_links:
-                    result.links_not_restored += [
-                        (task_id, line.strip()) for line in body.splitlines()
-                        if re.search(r"\b(?:lands-after|stacked-on):", line, re.I)]
+                result.links_not_restored += _links_left_out(own_links, task_id, body)
                 # Derived records must never cost recovery the original comment.
                 conn.execute("SAVEPOINT comment_records")
                 try:

@@ -38,6 +38,17 @@ def _same_pr(a, b) -> bool:
     return str(a or "").lower() == str(b or "").lower()
 
 
+def fold_pages(data: Mapping) -> dict[str, float]:
+    """The gateway's ledger of guard pages with each PR in lower case, as its keys are now: an older ledger holds the
+    comment's spelling, and a PR paged under two spellings was last paged at the later time."""
+    out: dict[str, float] = {}
+    for key, at in data.items():
+        head, sep, pr = str(key).partition("|active_pr|pr=")
+        key = head + sep + pr.lower()
+        out[key] = max(float(at), out.get(key, 0.0))
+    return out
+
+
 def _already_woke(conn, task_id: str, pr: str) -> bool:
     for (raw,) in conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
                                (task_id, WAKE_EVENT)):

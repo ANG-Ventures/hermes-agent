@@ -369,18 +369,7 @@ def check_respawn_guard(
     #    one-shot continuation. Both are consumed by the next spawn.
     from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs, record_switch
 
-    mode = record_switch.mode("prs")
-    owned = {}
-    if mode != "off":
-        try:
-            for link in prs.prs_for_card(task_id, conn=conn):
-                if link.role == prs.IMPLEMENTS:
-                    owned[(link.repo, link.number)] = f"https://github.com/{link.repo}/pull/{link.number}"
-        except prs.rec.RecordsUnreadable as exc:
-            if mode == "on":
-                raise
-            op.shadow_unread("respawn", exc)
-            mode = "off"   # nothing to compare: the comments decide, as they do in shadow
+    mode, owned, linked_at = _row_prs(conn, task_id, record_switch.mode("prs"))
     pr_urls: list[str] = []
     newest_pr_comment_at = 0
     owned_comment_id = 0
@@ -395,10 +384,10 @@ def check_respawn_guard(
         if mode == "on":
             # Comments still date handoffs, but an unrelated mention cannot
             # supersede a send-back or nominate work for automatic landing.
-            found = [url for url in found if (key := _kb._parse_github_pr_url(url))
-                     and prs._key(*key) in owned]
-            # Pages and wakes show the comment's spelling, as they do with the switch off.
-            owned.update((prs._key(*_kb._parse_github_pr_url(url)), url) for url in found)
+            named = [(prs._key(*key), url) for url in found if (key := _kb._parse_github_pr_url(url))]
+            named = [(key, url) for key, url in named if key in owned]
+            found = [url for _, url in named]
+            owned.update(named)   # pages and wakes show the comment's spelling, as they do with the switch off
         if found:
             owned_comment_id = max(owned_comment_id, c["id"])
             pr_urls.extend(found)
@@ -412,7 +401,8 @@ def check_respawn_guard(
                 newest_pr_comment_at = max(newest_pr_comment_at, commented_at)
     if mode == "on":
         # When a PR was linked is not when the worker acted on it: a webhook or a correction can link it after a
-        # send-back that nobody has worked yet, so only the worker's own comments date a handoff.
+        # send-back that nobody has worked yet, so only the worker's own comments date a handoff. With none, the run
+        # that led to the link does: it has worked every handoff before it.
         pr_urls = list(owned.values())
     elif mode == "shadow":
         legacy = set()
@@ -423,6 +413,8 @@ def check_respawn_guard(
     if pr_urls:
         if mode == "on":
             resume = _kb._unused_operator_intent_after_pr(conn, task_id, (owned_comment_id, newest_pr_comment_at))
+            newest_pr_comment_at = newest_pr_comment_at or max(
+                (run.started_at for run in _kb.list_runs(conn, task_id) if run.started_at <= linked_at), default=0)
         else:
             resume = _kb._unused_operator_intent_after_pr(conn, task_id)
         if resume:
@@ -545,6 +537,24 @@ def _blocker_evidence(stamp: Any, latest_run: Optional[sqlite3.Row]) -> Optional
     if latest_run["error"] is not None:
         return _kb._lossy_text(latest_run["error"])
     return _kb._lossy_text(stamp) if latest_run["outcome"] in _STAMPING_OUTCOMES else None
+
+
+def _row_prs(conn: sqlite3.Connection, task_id: str, mode: str) -> tuple[str, dict, int]:
+    """``(mode, {PR: url}, newest link time)`` of the PRs the card's rows say it implements. A correction's time is
+    not a link time: nobody pushed anything then. Shadow without readable rows has nothing to compare, so it is off."""
+    from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs
+
+    if mode == "off":
+        return mode, {}, 0
+    try:
+        links = [link for link in prs.prs_for_card(task_id, conn=conn) if link.role == prs.IMPLEMENTS]
+    except prs.rec.RecordsUnreadable as exc:
+        if mode == "on":
+            raise
+        op.shadow_unread("respawn", exc)
+        return "off", {}, 0
+    return (mode, {(link.repo, link.number): f"https://github.com/{link.repo}/pull/{link.number}" for link in links},
+            max((link.created_at for link in links if link.source != "verb"), default=0))
 
 
 def _rows_since(conn: sqlite3.Connection, table: str, task_id: str, since: int, where: str = "", *,

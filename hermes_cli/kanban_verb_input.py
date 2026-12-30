@@ -402,8 +402,9 @@ def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
     def routed():
         # Repeated handbacks reuse the link. Runs rank eligible rows, never add one.
         # A verified park also routes its successor, which another card may implement.
+        # Only the PR's own end takes it out: one that went to another card, or was parked back onto, is still open.
         ended = {(r.repo, r.number) for r in prs.prs_for_card(task_id, open_only=False, conn=conn)
-                 if r.role == prs.IMPLEMENTS and r.ended_at is not None}
+                 if r.role == prs.IMPLEMENTS and r.end_reason in ("merged", "abandoned")}
         parked: dict = {}
         superseded_prs(conn, task_id, successors=parked)
         successors = [ref for ref in extract_pr_refs(*reversed(parked)) if (ref.repo, ref.number) not in ended]
