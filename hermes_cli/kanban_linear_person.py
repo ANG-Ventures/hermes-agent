@@ -309,10 +309,8 @@ def _landed(conn: sqlite3.Connection, rev: lo.Revision) -> None:
 
 def landed_unread(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, taken: bool, raised: bool) -> None:
     """``rev`` was sent and its read-back failed. ``taken``: Linear said that it took its priority. Then, on any board, one it
-    has from now on is a person's, also the older one."""
-    if raised:
-        return
-    if getattr(transport, "person_edits", False):
+    has from now on is a person's, also the older one. ``raised``: something of the flush failed, maybe after that."""
+    if not raised and getattr(transport, "person_edits", False):
         _landed(conn, rev)
     if taken and rev.kind == "card" and lo.confirmed_guard(conn, rev.key, "priority") is not None:
         with lo._txn(conn):

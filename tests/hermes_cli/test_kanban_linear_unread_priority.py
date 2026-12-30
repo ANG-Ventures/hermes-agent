@@ -152,6 +152,42 @@ def test_a_priority_linear_took_beside_one_it_did_not(tmp_path, monkeypatch, all
     assert (b.local[2], b.issue[2], theirs["priority"], b.held) == (70, 2, 3, []), steps
 
 
+@pytest.mark.parametrize("fails", ["no_reply", "refused"])
+def test_a_priority_linear_took_before_a_later_request_of_the_flush_failed(b, fails):
+    """Prism 746f7c07c5c7 at 4c878ca52f6: the comment's index write fails after the priority was taken, and so does the
+    read-back. The one cannot undo the other."""
+    write, read, writes = b.fake._write_batch, b.fake._ReadBatch, []
+
+    def lost(*_):
+        raise OSError("synthetic outage")
+
+    def index_fails(query, v):
+        writes.append(query)
+        if len(writes) == 1:
+            return write(query, v)
+        b.monkeypatch.setattr(b.fake, "_ReadBatch", lost)
+        if fails == "no_reply":
+            lost()
+        b.fake.fail_alias["AttachmentCreate"] = "synthetic refusal"
+        return write(query, v)
+    b.monkeypatch.setattr(b.fake, "_write_batch", index_fails)
+    b.edit("--priority", "10")
+    assert b.run("comment", b.card, "alpha comment")["exit"] == 0
+    b.sync()
+    b.monkeypatch.setattr(b.fake, "_write_batch", write)
+    b.monkeypatch.setattr(b.fake, "_ReadBatch", read)
+    assert "issueUpdate" in writes[0] and "commentCreate" in writes[0] and "attachmentCreate" in writes[1]
+    assert (b.local[2], b.issue[2], b.state, b.held) == (10, 4, lo.PENDING, [])
+    b.fake.person_edit(b.iid, priority=2)
+    start = len(b.fake.requests)
+    steps = _settle(b)
+    assert [v for op, v in b.fake.requests[start:] if op == "IssueUpdate"] == [], steps
+    if b.large:
+        assert b.held == ["person_edit priority local=10 linear=2"] and (b.local[2], b.issue[2]) == (10, 2), steps
+    else:
+        assert (b.local[2], b.issue[2], b.state, b.held) == (70, 2, lo.CONFIRMED, []), steps
+
+
 def test_a_read_back_without_the_issue_is_an_unread_one(b):
     """Prism 746f7c07c5c7 at a3b5c364972: the reply is a good one and the issue is not in it."""
     read = b.fake._ReadBatch
