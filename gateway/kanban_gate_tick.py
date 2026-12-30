@@ -299,11 +299,16 @@ class ProbeFanout:
     what :func:`kwp.probe_host`'s memory holds. A host still unanswered when the tick moves on is never asked a
     second time while that probe runs, and reads this tick as a failed probe did: its last sample (load and
     pressure only) inside the grace ``kwp.PROBE_GRACE_FAILS`` / ``PROBE_GRACE_SECONDS``, else unreachable. Its
-    answer, when it comes, is in the memory for the next tick. Every unanswered host is logged."""
+    answer, when it comes, is in the memory, and the next tick reads it once if that tick's own probe is
+    unanswered too: a host that always answers after the wait is placed on one tick late, not never, and a host
+    key that changed is still raised to the plan. A late sample carries load and pressure only, like the grace's.
+    Every unanswered host is logged."""
 
     def __init__(self, wait_s: float = PROBE_WAIT_S) -> None:
         self._wait_s = wait_s
         self._flights: Dict[str, concurrent.futures.Future] = {}
+        self._read: set = set()                    # hosts whose current flight the plan has read
+        self._late: Dict[str, concurrent.futures.Future] = {}   # ended after its tick moved on, kept one tick
 
     @staticmethod
     def _fly(fut: concurrent.futures.Future, probe: Callable, host, kw: dict) -> None:
@@ -318,13 +323,17 @@ class ProbeFanout:
         """Start this tick's probes and return the ``probe`` :func:`kwp.plan` calls."""
         paths = workspace_paths or {}
         waited = []
+        self._late = {}
         for h in hosts:
             held = tuple(paths.get(h.name, ()))
             if not ((h.enabled and h.state == "active") or held):
                 self._flights.pop(h.name, None)    # the plan does not ask a host that takes no work
                 continue
             fut = self._flights.get(h.name)
-            if fut is None or fut.done():          # an answer from before this tick is the memory's, not ours
+            if fut is None or fut.done():
+                if fut is not None and h.name not in self._read:
+                    self._late[h.name] = fut       # it answered after its tick moved on: read once, below
+                self._read.discard(h.name)
                 fut = self._flights[h.name] = concurrent.futures.Future()
                 kw = {"workspace_paths": held} if held else {}
                 threading.Thread(target=contextvars.copy_context().run, args=(self._fly, fut, probe, h, kw),
@@ -342,10 +351,25 @@ class ProbeFanout:
             if fut is None:
                 return probe(h, **kw)
             if fut.done():
+                self._read.add(h.name)
+                self._late.pop(h.name, None)
                 return fut.result()
+            late = self._late.pop(h.name, None)
+            if late is not None:
+                return self._answered_late(h, late)
             return self._unanswered(h)
 
         return asked
+
+    def _answered_late(self, h, late: concurrent.futures.Future):
+        got = late.result()                        # raises what the probe raised (HostKeyChanged)
+        if isinstance(got, kwp.HostSample) and got.workspace_states is not None:
+            got = dataclasses.replace(got, workspace_states=None)
+        logger.warning(
+            "kanban pool: ssh probe %s has not answered, still running; this tick reads %s", h.target,
+            "the answer its last probe gave after that tick moved on" if got is not None
+            else "it unreachable, as its last probe ended")
+        return got
 
     def _unanswered(self, h):
         rec = kwp._PROBE_MEMORY.get(h)

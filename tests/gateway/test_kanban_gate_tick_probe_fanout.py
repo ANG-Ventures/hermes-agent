@@ -98,6 +98,39 @@ def test_an_unanswered_host_reads_its_last_sample_inside_the_grace_and_unreachab
     assert fanout.tick(pool.probe, [pool.hosts[0], away, pool.hosts[2]], None)(away) is None
 
 
+def test_an_answer_that_comes_after_the_wait_is_read_by_the_next_tick_once(monkeypatch):
+    """A roaming host (no grace) whose probe always outlasts the wait is placed on one tick late, not never, and
+    a host key that changed after the wait still reaches the plan."""
+    monkeypatch.setattr(kwp, "_PROBE_MEMORY", kwp.ProbeMemory())
+    slow, keyed = _host("alpha-box", absence="optional"), _host("beta-box", absence="optional")
+    hosts, gates, ended = [slow, keyed], [], []
+
+    def probe(h, **kw):
+        gate = threading.Event()
+        gates.append(gate)
+        gate.wait(30)
+        ended.append(h.name)
+        if h is keyed:
+            raise kwp.HostKeyChanged(h.name)
+        return kwp.HostSample(1.0, 16, workspace_states={"/w/t_1": "nonempty"})
+
+    def tick():
+        paths = {"beta-box": ["/w/t_1"]}
+        return kwp.plan(hosts, {}, probe=fanout.tick(probe, hosts, paths), workspace_paths=paths)
+
+    fanout = kgt.ProbeFanout(wait_s=0.05)
+    assert tick().slots == {"alpha-box": 0, "beta-box": 0}
+    for gate in list(gates):                       # both probes answer, after their tick moved on
+        gate.set()
+    wait_until(lambda: len(ended) == 2, what="the first probes to end")
+    plan = tick()                                  # this tick's own probes are unanswered again
+    assert plan.slots == {"alpha-box": 2, "beta-box": 0}
+    assert plan.continuation_states == {("beta-box", "/w/t_1"): "host_key_mismatch"}
+    assert tick().slots == {"alpha-box": 0, "beta-box": 0}, "one late answer was read by two ticks"
+    for gate in gates:
+        gate.set()
+
+
 def test_a_host_that_takes_no_work_and_holds_no_state_is_not_probed(pool):
     draining = dataclasses.replace(pool.hosts[0], state="draining")
     hosts = [draining, pool.hosts[2]]
