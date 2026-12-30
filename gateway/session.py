@@ -24,7 +24,8 @@ from .whatsapp_identity import canonical_whatsapp_identifier
 from utils import atomic_replace
 from agent.persistent_reasoning import is_persistent_config
 from gateway.session_detached import detached_route_of
-from gateway.session_identity import BROADCAST_DM_PLATFORMS, receiving_bridge_home, transport_profile_of
+from gateway.session_identity import (
+    BROADCAST_DM_PLATFORMS, counted_alone, receiving_bridge_home, refresh_shared, replace_source, transport_profile_of)
 from gateway.session_persistence import ConversationWriter, RoutingFile, SessionPersistenceMixin, RESUME_RESET, _DB_UNPINNED, _SESSIONS_JSON_README
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
@@ -85,7 +86,7 @@ def _is_path_unsafe(value: object, *, strict: bool = True) -> bool:
     return len(s) >= 2 and s[0].isalpha() and s[1] == ":"
 
 
-_CHAT_TYPE_PREFIX = {"group": "group: ", "channel": "channel: "}
+_CHAT_TYPE_PREFIX = {"group": "group: ", "channel": "channel: ", "group dm": "group DM: "}
 
 
 @dataclass
@@ -124,6 +125,9 @@ class SessionSource:
     # The adapter declares this chat's session shared by every participant even though the
     # sender id is kept (Telegram observe mode: commands keep user_id for slash access checks).
     shared_session: bool = False
+    # ``shared_session`` is only the safe answer: the adapter could not count the room's members (Matrix).
+    # Such a message shares its own turn; it is not stored on the session and puts no name before a text.
+    shared_unproven: bool = False
     # Wire-INVISIBLE trust signal (never in to_dict/from_dict, so a peer cannot forge it): came
     # over the authenticated relay WebSocket. ``platform`` is the UNDERLYING platform, not
     # ``relay``, so authz must key upstream trust off THIS flag.
@@ -147,12 +151,17 @@ class SessionSource:
         return f"{_CHAT_TYPE_PREFIX.get(chat_type, '')}{chat_label}"
 
     @property
+    def _described_type(self) -> str:
+        """``chat_type``, but a group DM is no "DM with" whoever wrote last: the session prompt would change per sender."""
+        return "group dm" if self.chat_type == "dm" and self.shared_session and not self.shared_unproven else self.chat_type
+
+    @property
     def description(self) -> str:
         """Human-readable description of the source."""
         if self.platform == Platform.LOCAL:
             return "CLI terminal"
         user, chat = self.user_name or self.user_id or "user", self.chat_name or self.chat_id
-        desc = self._describe(self.chat_type, user, chat)
+        desc = self._describe(self._described_type, user, chat)
         return f"{desc}, thread: {self.thread_id}" if self.thread_id else desc
 
     # Wire layout (order matters for byte-stable JSON): always-present, then truthy-only
@@ -180,11 +189,13 @@ class SessionSource:
         _optional(self._OPTIONAL_TAIL)
         if self.shared_session:
             d["shared_session"] = True
+        if self.shared_unproven:
+            d["shared_unproven"] = True
         return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SessionSource":
-        plain = {
+        plain: dict[str, Any] = {
             name: data.get(name)
             for name in cls._ALWAYS_FIELDS[1:] + cls._OPTIONAL_PRE_SCOPE + cls._OPTIONAL_POST_SCOPE + cls._OPTIONAL_TAIL
             if name != "chat_type"
@@ -194,7 +205,8 @@ class SessionSource:
             chat_type=data.get("chat_type", "dm"),
             scope_id=data.get("scope_id", data.get("guild_id")),
             auto_thread_created=bool(data.get("auto_thread_created", False)),
-            shared_session=bool(data.get("shared_session", False)), **plain,
+            shared_session=bool(data.get("shared_session", False)),
+            shared_unproven=bool(data.get("shared_unproven", False)), **plain,
         )
 
 
@@ -496,7 +508,7 @@ def build_session_context_prompt(context: SessionContext, *, redact_pii: bool = 
             # Safe description without raw IDs (note: no thread suffix).
             user = src.user_name or (_hash_sender_id(src.user_id) if src.user_id else "user")
             chat = src.chat_name or _chat_label(src.chat_id)
-            desc = SessionSource._describe(src.chat_type, user, chat)
+            desc = SessionSource._describe(src._described_type, user, chat)
         lines.append(f"**Source:** {platform_name} ({_format_untrusted_prompt_value(desc)})")
 
     if src.chat_topic:
@@ -902,35 +914,14 @@ def is_shared_multi_user_session(
     source: SessionSource, *, group_sessions_per_user: bool = True,
     thread_sessions_per_user: bool = False,
 ) -> bool:
-    """True when a non-DM session is shared across participants (mirrors the
-    isolation rules in :func:`build_session_key`)."""
+    """True when a session is shared across participants (mirrors the isolation rules in
+    :func:`build_session_key`). A DM is when its adapter says several people write in it (a Slack group DM);
+    not on a failed count: the session prompt would change for that one message."""
+    if getattr(source, "shared_session", False) and not getattr(source, "shared_unproven", False):
+        return True
     if source.chat_type == "dm":
         return False
-    if getattr(source, "shared_session", False):
-        return True
     return not (thread_sessions_per_user if source.thread_id else group_sessions_per_user)
-
-
-def label_shared_sender(
-    source: SessionSource, text: str, *, group_sessions_per_user: bool = True,
-    thread_sessions_per_user: bool = False,
-) -> str:
-    """``[Name] text`` in a session shared across participants, so the agent can tell who spoke; the
-    same label whether the message opens a turn or lands mid-turn (steer / redirect). Display names
-    are attacker-influenceable: newlines and control characters are neutralized, or a hostile name
-    masquerades as a markdown section. On Slack the speaker's verifiable ``<@U…>`` id rides along, a
-    trusted target for "mention me" (#17916)."""
-    if not (source.user_name and is_shared_multi_user_session(
-            source, group_sessions_per_user=group_sessions_per_user,
-            thread_sessions_per_user=thread_sessions_per_user)):
-        return text
-    # The tag's own delimiters are dropped too, so a name can neither end the [Name] prefix early,
-    # forge bracketed structure, nor a second "| Slack user <@id>" span (#127053).
-    from gateway.platforms.helpers import tag_safe_display_name
-    name = tag_safe_display_name(source.user_name)
-    if source.platform == Platform.SLACK and source.user_id:
-        name = f"{name} | Slack user <@{source.user_id}>"
-    return f"[{name}] {text}"
 
 
 def _session_key_namespace(profile: Optional[str]) -> str:
@@ -1413,6 +1404,9 @@ class SessionStore(
         """One routing transition for the single-flight owner. All blocking I/O (SQLite SELECTs,
         index rewrite + fsync, recovery queries) runs *outside* ``self._lock``, which protects
         only ``_entries`` / ``_loaded`` mutations."""
+        alone = counted_alone(source)
+        if source.shared_unproven:
+            source = replace_source(source, shared_session=False, shared_unproven=False)
         session_key = self._generate_session_key(source)
         now = _now()
         # Before any write: a Matrix room whose shape changed (dm <-> group) still owns a route
@@ -1450,7 +1444,7 @@ class SessionStore(
                                 if stale and not reset_reason else None),
             )
         # Phase 2 (lock): apply the decisions to _entries.
-        decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source)
+        decision = self._apply_route_checks(session_key, checks, force_new, touch_activity, now, source, alone)
         if decision.touch_only and not persist_touch:
             decision.needs_save = decision.metadata_only_save = False
 
@@ -1487,7 +1481,7 @@ class SessionStore(
 
     def _apply_route_checks(
         self, session_key: str, checks: Optional[_RouteChecks], force_new: bool,
-        touch_activity: bool, now: datetime, source: Optional[SessionSource] = None,
+        touch_activity: bool, now: datetime, source: Optional[SessionSource] = None, alone: bool = False,
     ) -> _RouteDecision:
         """Apply stale/reset decisions to ``_entries`` under ``_lock``. If another thread replaced
         the entry during the lock-free window the snapshot no longer applies: route is healthy."""
@@ -1553,10 +1547,7 @@ class SessionStore(
                 # Only real inbound messages carry the live name; internal events may replay an
                 # older persisted chat_name and must not roll a rename back.
                 renamed = touch_activity and self._refresh_display_name_locked(entry, source)
-                # A DM that became a group DM, or whose session a wake opened: turns the gateway opens there read it here.
-                if (touch_activity and source is not None and source.shared_session and source.chat_type == "dm"
-                        and entry.origin is not None and not entry.origin.shared_session):
-                    entry.origin, renamed = replace(entry.origin, shared_session=True), True
+                renamed = (touch_activity and refresh_shared(entry, source, alone)) or renamed
                 # Creation is the only other writer of origin, so an entry persisted without one
                 # (#146696) stays unroutable for completions, recovery and lane naming until an
                 # inbound turn on this very route fills it.

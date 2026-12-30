@@ -24,7 +24,7 @@ _BOT = "bot "
 _PART_GAPS = ("\n\n[Additional user correction]\n", "\n")
 
 # Letters and symbols that show as nothing, and the letters a memory provider drops because they look like a colon.
-_UNSEEN = "\u115f\u1160\u3164\uffa0\u2800" + "\u02d0\ua4fd"
+_UNSEEN = "\u115f\u1160\u3164\uffa0\u2800" + "\u02d0\ua4fd\u0903\u0a83"
 
 _MAX_FIELD_LEN = 200
 _MAX_CHAIN_HOPS = 1000
@@ -108,9 +108,12 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
 
 def _look(name: str) -> str:
     """What is left of *name* for a reader: its letters, digits and emoji in one case. Coarser than what a provider keeps
-    of a name (mem0's ``attribution._plain``), so two names it writes alike are alike here too."""
-    return "".join(c for c in name if c not in _UNSEEN
-                   and (unicodedata.category(c)[0] in "LN" or unicodedata.category(c) == "So")).casefold()
+    of a name (mem0's ``attribution._plain``), so two names it writes alike are alike here too. One letter in two encodings
+    (an accent of its own, full width) is one letter: NFKC, once what no reader sees is out from between them."""
+    def kept(text: str, majors: str) -> str:
+        return "".join(c for c in text if c not in _UNSEEN
+                       and (unicodedata.category(c)[0] in majors or unicodedata.category(c) == "So"))
+    return kept(unicodedata.normalize("NFKC", kept(name, "LMN")), "LN").casefold()
 
 
 def sender_names(groups: Any) -> list[list[str]]:
@@ -158,7 +161,7 @@ def _messages(parts: Any, text: str) -> list:
 
 
 def _unlabelled(parts: Any, text: str) -> str:
-    """*text* without the name the gateway put in front of it (``[Name] ``, ``gateway.session.label_shared_sender``), when
+    """*text* without the name the gateway put in front of it (``[Name] ``, ``gateway.inbound_record.label_sender``), when
     *parts* (its messages, as they were written) says who wrote it: the name is the chat's opener's, whoever wrote. Any
     other text is returned as it is."""
     for gap in _PART_GAPS if parts else ():
@@ -174,11 +177,11 @@ def _unlabelled(parts: Any, text: str) -> str:
 
 def turn_speakers(author: Optional[dict[str, Any]], text: str, words: Any, *, parts: Any = (), machinery: bool = False,
                   shared: bool = False) -> Optional[list]:
-    """``[{"names", "text", "during"}]`` of a *shared* chat's turn that several wrote in, one per message; None for any
+    """``[{"names", "text", "during", "labelled"}]`` of a *shared* chat's turn that several wrote in, one per message; None for any
     other turn, except one whose text the gateway put a name in front of (``_unlabelled``): a single record, without that
     name. *words* is what ``note_corrections`` kept (``during`` the turn), *parts* the messages its opening *text* was
     joined from; unknown ones make one record with all their names. Words without a recorded sender (a Desktop or API
-    client) are an unknown sender's."""
+    client) are an unknown sender's. ``labelled``: the text may still begin with the name the gateway put there."""
     if not shared:
         return None
     author = author or {}
@@ -190,7 +193,7 @@ def turn_speakers(author: Optional[dict[str, Any]], text: str, words: Any, *, pa
     groups = [who or UNKNOWN for who, _text in (*said, *corrections)]
     if opening == labelled and (len(groups) == 1 or len({s[0] or tuple(s[:2]) for group in groups for s in group}) == 1):
         return None
-    return [{"names": names, "text": message, "during": n >= len(said)}
+    return [{"names": names, "text": message, "during": n >= len(said), "labelled": n == 0 and opening == labelled}
             for n, (names, (_who, message)) in enumerate(zip(sender_names(groups), (*said, *corrections)))]
 
 
