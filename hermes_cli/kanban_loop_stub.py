@@ -243,9 +243,9 @@ def is_fleet_gate(hook: Any) -> bool:
     installed = get_default_hermes_root() / FLEET_GATE[0]
     if argv != [_GATE_PYTHON, str(installed.joinpath(*FLEET_GATE[1:]))]:
         return False
-    try:
-        script = Path(argv[1]).resolve()
-        return script.parts[-2:] == FLEET_GATE[2:] and script.parent.parent.parent == installed.resolve()
+    try:    # the tree is the root's own folder, and only ``current`` leads on, to a release in it
+        script, tree = Path(argv[1]).resolve(), get_default_hermes_root().resolve() / FLEET_GATE[0]
+        return script.parts[-2:] == FLEET_GATE[2:] and script.parent.parent.parent == tree == installed.resolve()
     except (OSError, RuntimeError):     # a link that cannot be followed is not the installed gate
         return False
 

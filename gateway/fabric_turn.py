@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -89,6 +90,9 @@ def _refusal(config: Any) -> str:
 #: gateway that is killed in it has the message nowhere else: no transcript holds it before it is sent. A line
 #: leaves the file when its message is sent (it is a row of the gateway's record then) or refused to the user.
 WAITING_DIR = "fabric-waiting"
+#: One writer of a waiting file at a time: a stopped turn's release runs on a thread the stop does not end, and
+#: the next turn's message must not be appended between its read and its rewrite.
+_waiting_lock = threading.Lock()
 
 
 def _waiting_file(home: Path, session_id: str) -> Path:
@@ -116,28 +120,30 @@ def waiting(home: Path, session_id: str) -> list[dict]:
 def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
     """*entry* is on disk before its turn waits for a computer; the answer is every message that waits, it last.
     None adds nothing: the turn a restart resumes brings no message of its own."""
-    if entry is not None:
-        path = _waiting_file(home, session_id)
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-        held = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            os.write(held, (json.dumps(entry) + "\n").encode())
-            os.fsync(held)
-        finally:
-            os.close(held)
-    return waiting(home, session_id)
+    with _waiting_lock:
+        if entry is not None:
+            path = _waiting_file(home, session_id)
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            held = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:    # on a line of its own, also after a line a kill cut short
+                os.write(held, ("\n" + json.dumps(entry) + "\n").encode())
+                os.fsync(held)
+            finally:
+                os.close(held)
+        return waiting(home, session_id)
 
 
 def release(home: Path, session_id: str, owners: Any) -> None:
     """The entries *owners* wait no more: sent, or refused to the user."""
-    left = [entry for entry in waiting(home, session_id) if entry["owner"] not in owners]
-    path = _waiting_file(home, session_id)
-    if not left:
-        path.unlink(missing_ok=True)
-        return
-    fresh = path.with_name(path.name + ".new")
-    fresh.write_text("".join(json.dumps(entry) + "\n" for entry in left), encoding="utf-8")
-    os.replace(fresh, path)
+    with _waiting_lock:
+        left = [entry for entry in waiting(home, session_id) if entry["owner"] not in owners]
+        path = _waiting_file(home, session_id)
+        if not left:
+            path.unlink(missing_ok=True)
+            return
+        fresh = path.with_name(path.name + ".new")
+        fresh.write_text("".join(json.dumps(entry) + "\n" for entry in left), encoding="utf-8")
+        os.replace(fresh, path)
 
 
 def _entry(message: Any, inbound_message_id: Optional[str], persist: Optional[dict]) -> Optional[dict]:
@@ -382,7 +388,10 @@ def _write_held(store: Any, home: Any, session_id: str, held: list) -> None:
             if not written:
                 store.append_to_transcript(session_id, entry["row"])
     finally:
-        release(home, session_id, {entry["owner"] for entry in held})
+        try:
+            release(home, session_id, {entry["owner"] for entry in held})
+        except OSError:     # the rows are written (or their turn's end writes them): the file's fault is its own
+            logger.exception("fabric session %s: its sent messages still wait in %s", session_id, WAITING_DIR)
 
 
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
@@ -487,6 +496,12 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     except host_pin.PinWaitCancelled:
         await refused_own()
         return {"final_response": "", "messages": [], "api_calls": 0, "tools": [], "interrupted": True, **recorded}
+    except asyncio.CancelledError:
+        # The user's /stop or /new ends the wait this way (the run is no longer current): the message they
+        # stopped is not kept for a later turn. A gateway that stops keeps it: its restart sends it.
+        if own is not None and not still_current() and not getattr(runner, "_draining", False):
+            release(home, session_id, {own["owner"]})
+        raise
     reply = result["final_response"]
     if reply:
         # In a message of its own, before the reply: its send result says whether the owner has the line, and only

@@ -727,6 +727,8 @@ class GatewayTurnPersistenceMixin:
             # as model-view content in the gateway's fallback transcript write.
             _user_row.setdefault("display_metadata", {})[WITHHELD_PROMPT] = _user_row["content"]
             _user_row["content"] = OVERSIZED_USER_PROMPT  # sidecar-exempt: a user row, written here for the first time
+            if agent_result.get("input_owners"):    # a turn on a pool computer wrote the full text when it was sent
+                await store.take_back_inputs(sid, agent_result["input_owners"])
 
         if is_context_overflow_failure:
             # Skip all transcript writes — don't grow a broken session. A turn on a pool computer wrote its

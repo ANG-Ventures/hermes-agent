@@ -137,8 +137,9 @@ def spoken_rows(history):
 
 
 @pytest.mark.parametrize("verdict", [{"failed": True, "failure_reason": "content_policy_blocked"},
-                                     {"failed": True, "compression_exhausted": True}],
-                         ids=["the provider refused the message", "the conversation is too long"])
+                                     {"failed": True, "compression_exhausted": True},
+                                     {"failed": True, "failure_reason": "oversized_user_message"}],
+                         ids=["the provider refused the message", "the conversation is too long", "the message is too long"])
 def test_a_message_the_provider_refused_is_not_sent_to_the_model_again(tmp_path, monkeypatch, verdict):
     """P1-1. The row written when the turn was sent stayed after a refusal: once the chat ran in the gateway again
     (`/host clear`) the refused text was sent with every later message, and each was refused. A turn the gateway
@@ -243,3 +244,41 @@ def test_a_message_that_waited_is_in_the_gateways_record_when_the_chat_runs_here
         assert users(store.load_transcript(session_id)) == ["the code word is BANANA"]
         assert fabric_turn.waiting(tmp_path, session_id) == []
     chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_the_user_stopped_while_it_waited_is_not_sent_with_the_next_one(tmp_path, monkeypatch):
+    """Prism 62d5d6af6b1c: `/stop` cancels the turn's task after it made the run no longer current; the message
+    stayed on disk and went out joined to the next message."""
+    async def steps(rig, store, _key, session_id, turn):
+        current = [True]
+        monkeypatch.setattr(Runner, "_run_still_current_fn", lambda *_a: lambda: current[0])
+        asked = asyncio.Event()
+
+        async def slow(*_where):
+            asked.set()
+            await asyncio.Event().wait()
+        start, rig.hosts._process = rig.hosts._process, slow
+        waiting = turn("stop me", [])
+        await asyncio.wait_for(asked.wait(), 10)
+        current[0] = False
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+        current[0], rig.hosts._process = True, start
+        again = turn("the next one", [], message_id="m2")
+        assert (await sent_to(rig, again))["message"] == "the next one"
+        again.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_line_a_kill_cut_short_does_not_take_the_next_message_with_it(tmp_path):
+    """Prism 26fadc4b6943: the next message was appended to the damaged line and both were read as nothing."""
+    first = fabric_turn._entry("one", "m1", None)
+    fabric_turn.hold(tmp_path, "s1", first)
+    with open(fabric_turn._waiting_file(tmp_path, "s1"), "a", encoding="utf-8") as torn:
+        torn.write('{"owner":')
+    second = fabric_turn._entry("two", "m2", None)
+    assert [entry["message"] for entry in fabric_turn.hold(tmp_path, "s1", second)] == ["one", "two"]
+    fabric_turn.release(tmp_path, "s1", {first["owner"]})
+    assert [entry["message"] for entry in fabric_turn.waiting(tmp_path, "s1")] == ["two"]

@@ -35,19 +35,27 @@ def _relinked(root, name, to):
     link.symlink_to(guard)
 
 
+def _moved_out(root):
+    """The whole installed tree is a link to a folder outside the root (Prism 4137bde6a05b)."""
+    outside = root.parent / "outside"
+    (root / "hooks-installed").rename(outside)
+    (root / "hooks-installed").symlink_to(outside)
+
+
 @pytest.mark.parametrize("lookalike", [
     lambda root, gate: _own_gate(root, "profiles/p1/hooks/gate.py"),
     lambda root, gate: _own_gate(root, "workspace/any/hooks/gate.py"),
     lambda root, gate: _own_gate(root, "hooks/gate.py"),
     lambda root, gate: _relinked(root, "d-a394fdc25b88/hooks/gate.py", "other.py") or gate,
     lambda root, gate: _relinked(root, "current", "elsewhere") or gate,
+    lambda root, gate: _moved_out(root) or gate,
     lambda root, gate: gate.replace("python3 ", "python3 -c'import guard' "),
     lambda root, gate: gate + " --rules=/x",
     lambda root, gate: gate.replace("python3 ", "python3 -I "),
     lambda root, gate: gate.replace("/usr/bin/python3", "/usr/local/bin/python-guard"),
     lambda root, gate: gate.replace("hooks-installed/current", "hooks-installed/d-a394fdc25b88"),
 ], ids=["a profile's own hooks/gate.py", "a hooks/gate.py of a workspace", "hooks/gate.py of the root",
-        "gate.py is a link to another guard", "current is a link out of the installed tree", "python runs other code first",
+        "gate.py is a link to another guard", "current is a link out of the installed tree", "hooks-installed is a link out of the root", "python runs other code first",
         "an argument of the profile's own", "an option its config does not have", "an interpreter of another name",
         "a release that is not the current one"])
 def test_a_hook_that_only_looks_like_the_fleets_gate_refuses_placement(tmp_path, monkeypatch, lookalike):
