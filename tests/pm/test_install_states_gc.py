@@ -132,7 +132,7 @@ def test_retention_days_from_config_yaml_decides_reclaim(tmp_path, days, reclaim
 def _age(state, days):
     then = time.time() - days * 86400
     for path in sorted(state.rglob("*"), reverse=True) + [state]:
-        os.utime(path, (then, then), follow_symlinks=False)
+        os.utime(path, (then, then))
 
 
 @pytest.mark.parametrize(("root_days", "profile_days", "reclaimed"), [(0, 14, False), (14, 0, True)])
@@ -325,20 +325,36 @@ def test_pm_gc_keeps_an_owner_another_install_root_still_holds(gc_home, tmp_path
     assert (store / "facts.json").read_bytes() == before and (store / "solo-1").is_dir()
 
 
-def test_pm_gc_claims_a_pinned_row_whose_only_owner_is_gone(gc_home, monkeypatch, tmp_path):
+@pytest.mark.parametrize("stale", [[], ["already-pruned"]])
+def test_pm_gc_claims_a_pinned_row_whose_last_living_owner_is_gone(gc_home, monkeypatch, tmp_path, stale):
+    """``stale``: an owner whose state an automatic sweep removed without touching facts.json."""
     from pm.cli import main
     from pm.lock import Lockfile, install_owner
 
     states, store = gc_home
+    facts = json.loads((store / "facts.json").read_text(encoding="utf-8"))
+    facts["packages"]["solo"]["owners"] = [*stale, "gone"]
+    (store / "facts.json").write_text(json.dumps(facts), encoding="utf-8")
     lock = Lockfile(tmp_path / "pins.json")
     lock.set_pin("solo", "1", {})
     monkeypatch.setattr("pm.cli._lockfile", lambda: lock)
     assert _gc(main) == 0
     assert not states["gone"].exists() and (store / "solo-1").is_dir()
     packages = json.loads((store / "facts.json").read_text(encoding="utf-8"))["packages"]
-    assert packages["solo"]["owners"] == [install_owner()]
-    # The claim is backed by state, so another checkout's gc honours it.
-    assert (states["present"].parent / install_owner() / "inputs" / ".project-root").is_file()
+    assert packages["solo"]["owners"] == [*stale, install_owner()]
+    # The claim is backed by state, so the gc of a checkout with another pin honours it.
+    monkeypatch.setattr("pm.cli._lockfile", lambda: Lockfile(tmp_path / "lock.json"))
+    assert _gc(main) == 0
+    assert (store / "solo-1").is_dir()
+
+
+@pytest.mark.platforms("windows")  # only there is the store root spelled extended-length
+def test_pm_gc_dry_run_lists_the_tools_of_a_gone_install_on_windows(gc_home, capsys):
+    from pm.cli import main
+
+    _states, store = gc_home
+    assert _gc(main, "--dry-run") == 0
+    assert f"would remove {store / 'solo-1'} (" in capsys.readouterr().out
 
 
 @pytest.mark.platforms("posix")  # Windows drops a trailing space from a directory name

@@ -15,7 +15,7 @@ import urllib.error
 from pathlib import Path
 
 from pm import termux_libs
-from pm.filesystem import long_root
+from pm.filesystem import long_root, native
 from pm.install import _SET_ASIDE_PREFIX, _facts, _lockfile, _reclaim_set_aside, _store, ensure, stage_only
 from pm.operations import lock_project
 from pm.package import InstallError
@@ -563,12 +563,17 @@ def _doctor_uv_cache(*, repair: bool) -> int:
 def _install_exists(store, gone=()):
     """Whether an owner key still has a state dir: this home's, or one beside a shared ``store``.
     The key hashes a checkout path, so both can hold the same one; ``gone`` names the state dirs
-    (not the keys) to judge as already removed."""
+    (not the keys) to judge as already removed. Compared in the ordinary spelling: on Windows
+    ``store.root`` is extended-length and ``installs_root()`` is not."""
     from pm.environments import installs_root
 
     roots = {installs_root(), store.root.parent / "installs"}
-    removed = {state.resolve() for state in gone}
-    return lambda owner: any((root / owner).is_dir() and (root / owner).resolve() not in removed for root in roots)
+
+    def resolved(state: Path) -> Path:
+        return Path(native(state)).resolve()
+
+    removed = {resolved(state) for state in gone}
+    return lambda owner: any((root / owner).is_dir() and resolved(root / owner) not in removed for root in roots)
 
 
 def _live_pin(store, lockfile, gone=()):
@@ -637,7 +642,7 @@ def _gc_store(store, facts, *, gone=()) -> tuple[int, int]:
         facts.forget(RETIRED_DEFAULTS)
         facts.drop_dead_pins(_live_pin(store, _lockfile()))
         exists = _install_exists(store)
-        facts.drop_owners({state.name for state in gone if not exists(state.name)})
+        facts.drop_owners({state.name for state in gone if not exists(state.name)}, exists)
         keep = facts.entries_in_use()
         collect_partials(partials_dir)
         removed += _reclaim_set_aside(store)
@@ -698,7 +703,7 @@ def _gc_dry_run(store, facts) -> int:
     for path, why in plan:
         size = _disk_size(path)
         total += size
-        print(f"would remove {path} ({_fmt_bytes(size)}): {why}")
+        print(f"would remove {native(path)} ({_fmt_bytes(size)}): {why}")
     print(f"gc: dry run, nothing removed; would remove {len(plan)} item(s), {_fmt_bytes(total)}")
     return 0
 
