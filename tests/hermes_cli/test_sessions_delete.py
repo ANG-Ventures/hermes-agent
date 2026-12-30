@@ -147,7 +147,7 @@ def test_a_delete_command_clears_the_search_index_or_says_the_words_remain(tmp_p
         monkeypatch.setattr(shutil, "disk_usage", lambda _path: SimpleNamespace(total=1 << 40, used=0, free=0))
     monkeypatch.setattr(sys, "argv", ["hermes", "sessions", *command])
     main_mod.main()
-    assert ("still in the search index" in capsys.readouterr().out) is not room
+    assert ("still in state.db or its search index" in capsys.readouterr().out) is not room
     with open_persistence(profile_scope(home=tmp_path)) as store:
         assert (raw_holder(store).get_meta_committed("fts.scrub.due.v1") is None) is room
 
