@@ -114,7 +114,7 @@ _cls("claim_liveness", "tools.kanban_tools.", "<dynamic:fn>")
 
 _cls("local_only", _KB,
      "apply_batch_route_writes", "arm_review_stale_alerts", "backfill_notify_sub_user_ids",
-     "backfill_unhomed", "card_home_fields", "clear_all_lane_model_overrides", "clear_lane_model_override",
+     "backfill_unhomed", "card_home_fields", "card_records", "clear_all_lane_model_overrides", "clear_lane_model_override",
      "clear_pin_flagship_reason", "created_skills_auto_added", "find_homeless_open_tasks",
      "find_stranded_by_triage", "get_lane_model_override", "list_lane_model_overrides",
      "pin_flagship_reason", "reset_stranded_workspace", "review_awaiting_human",

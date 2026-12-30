@@ -5876,6 +5876,19 @@ def needs_input_page_candidates(
             channel = target[0] if target else None
         else:
             channel = origin_discord_channel(row["body"])
+            if sid and not _origin_line(row["body"]):
+                # Typed creates keep the body verbatim. Use the birth channel only
+                # while the card still belongs to that session, never pager ambient state.
+                from hermes_cli import record_switch
+                if record_switch.mode('attrs') == 'on' or record_switch.mode('placement') == 'on':
+                    birth = conn.execute(
+                        "SELECT payload FROM task_events WHERE task_id=? AND kind='created' ORDER BY id LIMIT 1",
+                        (row["id"],),
+                    ).fetchone()
+                    if birth:
+                        data = _json_dict(birth[0])
+                        if data.get('origin_session') == sid:
+                            channel = data.get('origin_channel')
         if priority < int(min_priority) and channel is None:
             continue
         if not needs_input_page_enabled(conn, row["id"]):
@@ -6645,6 +6658,137 @@ def _insert_task_row(conn, fields):
     _kbn.record_home(conn, fields['id'])
 
 
+CARD_FLAGS = {'requires': 'requires', 'host': 'host', 'reach': 'reach',
+              'repo': 'repo', 'kind': 'work_kind', 'scope': 'scope_path'}
+
+
+def card_records(table, parts, *, conn=None, check=False, reason=None, on=None, author=None):
+    """List or change card records on the selected board; show reuses its read handle."""
+    from hermes_cli import kanban_db_attrs as kattrs, kanban_db_waits as kwaits, kanban_records
+
+    with (connect_closing() if conn is None else contextlib.nullcontext(conn)) as conn:
+        if check and not parts:
+            return [row[0] for row in conn.execute(
+                "SELECT id FROM tasks WHERE status IN ('blocked','scheduled') "
+                "AND NOT EXISTS (SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id "
+                "AND w.scope='park' AND w.state='open') ORDER BY id")]
+        if len(parts) == 1:
+            try:
+                return kwaits.open_waits(conn, parts[0]) if table == 'waits' else kattrs.read_attrs(conn, parts[0])
+            except kanban_records.RecordsAbsent:
+                return ()  # read-only show on a pre-records board
+        if os.environ.get('HERMES_KANBAN_TASK'):
+            raise ValueError(f'kanban {table} writes are orchestrator-only')
+        if table == 'waits' and kwaits.mode() != 'on':
+            raise ValueError('wait changes require records.waits: on')
+        with write_txn(conn):
+            if table == 'waits' and len(parts) == 2 and parts[0] == 'close':
+                wid = int(parts[1])
+                row = conn.execute("SELECT task_id FROM task_waits WHERE id=? AND state='open'", (wid,)).fetchone()
+                if not row or not (reason or '').strip():
+                    raise ValueError('waits close needs an open id and --reason')
+                tid = row[0]
+                check_home_session(conn, tid, 'unblock')
+                kwaits.close_waits(conn, tid, state='released', ids=[wid], evidence=reason,
+                                   closed_by=author)
+                return (wid,)
+            if len(parts) < 3:
+                raise ValueError('expected verb CARD value')
+            op, tid, *values = parts
+            check_home_session(conn, tid, 'unblock')
+            if not get_task(conn, tid):
+                raise ValueError(f'unknown card {tid}')
+            if table == 'waits' and op == 'open' and len(values) == 1:
+                kind, target = kwaits.parse_spec(values[0])
+                actor = (on or '').strip() or None
+                if kind == 'verdict' and not actor:
+                    raise ValueError('verdict needs --on ACTOR')
+                wid = kwaits.open_wait(conn, tid, scope=kwaits._ONLY_SCOPE.get(kind, 'park'),
+                                       kind=kind, target=target, on_actor=actor,
+                                       release_by='operator' if kind in kwaits._OPERATOR else 'auto')
+                return (wid,)
+            elif table == 'attr' and op in ('set', 'rm') and len(values) == 2:
+                name, value = values
+                flag = {'work_kind': 'kind', 'scope_path': 'scope'}.get(name, name)
+                if flag not in CARD_FLAGS:
+                    raise ValueError(f'unknown flag attribute {name}')
+                apply_card_flags(conn, tid, card_flags({flag: value}), remove=op == 'rm')
+            else:
+                raise ValueError(f'invalid {table} command')
+    return ()
+
+
+def card_flags(fields):
+    from hermes_cli import kanban_db_attrs as attrs, record_switch
+
+    result = []
+    for flag, name in CARD_FLAGS.items():
+        values = fields.get(flag)
+        if values is None:
+            continue
+        switch = 'placement' if flag in ('requires', 'host', 'reach') else 'attrs'
+        if record_switch.mode(switch) != 'on':
+            raise ValueError(f'--{flag} requires records.{switch}: on')
+        if isinstance(values, str):
+            values = [values]
+        if not isinstance(values, list) or not values or (flag == 'host' and len(values) != 1):
+            raise ValueError(f'invalid --{flag}')
+        for raw in values:
+            if not isinstance(raw, str) or len(raw.splitlines()) != 1:
+                raise ValueError(f'invalid --{flag}')
+            value, _, reason = raw.partition('=') if flag == 'requires' else (raw, '', '')
+            result.append((name, attrs._check(name, value), reason.strip() or None))
+    return result
+
+
+def apply_card_flags(conn, task_id, flags, *, remove=False, creator_task_id=None, creating=False, overrides=None):
+    """Validate the combined declarations under the caller's write lock, never rewrite prose."""
+    from hermes_cli import kanban_db_attrs as attrs, kanban_worker_pool as pool
+    from hermes_cli import kanban_requires_words, kanban_retired_repo, kanban_studio_browser_pin
+    from hermes_cli import kanban_studio_capability, kanban_host_capabilities
+
+    for name, value, reason in flags:
+        if remove:
+            if not attrs.remove_attr(conn, task_id, name, value):
+                raise ValueError(f'no such attribute: {name}={value}')
+            continue
+        if name == 'host':
+            for old in attrs.read_attrs(conn, task_id, name):
+                if old.source == 'flag':
+                    attrs.remove_attr(conn, task_id, name, old.value)
+        attrs.set_attr(conn, task_id, name, value, reason=reason, source='flag')
+    title, body = conn.execute('SELECT title, body FROM tasks WHERE id=?', (task_id,)).fetchone()
+    rows = attrs.read_attrs(conn, task_id)
+    req = attrs.from_attrs(rows)
+    view = '\n'.join([attrs.placement_lines(req), body or '', *(
+        f"kind: {a.value.replace('_', '-')}" if a.name == 'work_kind' else f'repo: {a.value}' for a in rows
+        if a.name in ('work_kind', 'repo'))])
+    # Create validates the whole card. Edits check new words/slugs only, but
+    # a pin and its justification must be evaluated together across all rows.
+    changed = {name for name, *_ in flags}
+    added = '\n'.join(f'{name}: {value}' for name, value, _ in flags if not remove)
+    placement = creating or bool(changed & {'host', 'requires'})
+    for key, guard, text in (
+        ('unknown', kanban_requires_words, view if creating else added),
+        ('retired', kanban_retired_repo, view if creating else added),
+        ('studio', kanban_studio_browser_pin, view if placement else ''),
+    ):
+        if problem := guard.refusal(text):
+            if not overrides or not overrides.get(key):
+                raise ValueError(problem)
+            # The operator CLI audits the actual declarations after commit.
+            overrides.setdefault('audit', {})[key] = view
+    if placement and req.host:
+        _, hosts, aliases = attrs.pin_registry()
+        pin, _ = pool.resolve_pin(f'host: {req.host}', hosts, aliases)
+        if pin in (pool.PIN_STUDIO, pool.STUDIO_HOST):
+            reasons = kanban_studio_capability.create_reasons(kanban_host_capabilities.load_map(kanban_home() / 'fleet'))
+            if not reasons or not pool.studio_pin_justified(view, reasons):
+                raise ValueError('host: studio requires a Studio-served reason')
+    if creating or changed & {'repo', 'work_kind'}:
+        check_factory_first(title, view, creator_task_id)
+
+
 @ask_once()
 def create_task(
     conn: sqlite3.Connection,
@@ -6705,6 +6849,7 @@ def create_task(
     owner_notices: Optional[str] = None, delegation_unit: bool = False,  # kanban_delegations_board.creation_kind
     _fixed_id: Optional[_FixedTaskId] = None,
     _native_intake_grant: Optional[object] = None,
+    typed_attrs=(), flag_overrides=None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -6938,12 +7083,26 @@ def create_task(
         raise OrchestratorHomeRequired(f"kanban create: {refusal}")
     created_by = created_by or _ambient_session_env("HERMES_SESSION_PROFILE") or None
     requested_session_id, unstamped_body = session_id, body
+    def birth_origin(home, origin, source):
+        if source and not origin:
+            from hermes_cli import record_switch
+            if record_switch.mode('attrs') == 'on' or record_switch.mode('placement') == 'on':
+                event = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id=? AND kind='created' ORDER BY id LIMIT 1",
+                    (source,),
+                ).fetchone()
+                data = _json_dict(event[0]) if event else {}
+                if data.get('origin_session') == home and data.get('origin_channel'):
+                    return f"origin: discord ({data['origin_channel']}) · session {home}"
+        return origin
+
     birth = _resolve_birth_session(
         conn, session_id, parents, explicit=session_explicit,
         creator_task_id=creator_task_id,
         caller_over_foreign_parent=not home_with_parent,
     )
     session_id, inherited_origin, home_from = birth
+    inherited_origin = birth_origin(*birth)
     # ``require_home`` (the ``hermes kanban create`` CLI and the
     # ``kanban_create`` tool): a caller with NO session identity and no homed
     # parent/worker lineage would mint an ``unhomed`` card that no session can
@@ -6968,10 +7127,8 @@ def create_task(
             f"{'/'.join(sorted(OPERATOR_PROFILES))} session), or --unhomed to "
             "mint it unhomed on purpose (the orphan watch then infers a home)."
         )
-    body = stamp_origin_body(
-        body,
-        inherited_origin or format_origin_line(session_id, created_by=created_by),
-    )
+    if not typed_attrs:
+        body = stamp_origin_body(body, inherited_origin or format_origin_line(session_id, created_by=created_by))
     # Only hard parent declarations inherit; body sniffs and Studio-only words never do (t_1aea9763).
     from hermes_cli import kanban_requires_inherit as _kri
     birth_body = body
@@ -7064,7 +7221,8 @@ def create_task(
         if moratorium_scoped is None:
             moratorium_forced = {"created_by": exc.created_by, "reason": force_reason}
     try:
-        check_factory_first(title, body, creator_task_id)
+        if not typed_attrs:
+            check_factory_first(title, body, creator_task_id)
     except FactoryFirstError:
         _ledger_mint_cap(conn, "factory_first_refused", created_by=(created_by or "").strip(),
                          title=(title or "")[:120], idempotency_key=idempotency_key)
@@ -7125,7 +7283,8 @@ def create_task(
                 if rebirth != birth:
                     birth = rebirth
                     session_id, inherited_origin, home_from = rebirth
-                    birth_body = stamp_origin_body(
+                    inherited_origin = birth_origin(*rebirth)
+                    birth_body = unstamped_body if typed_attrs else stamp_origin_body(
                         unstamped_body,
                         inherited_origin
                         or format_origin_line(session_id, created_by=created_by),
@@ -7351,6 +7510,9 @@ def create_task(
                 })
                 for word, source, reason in pending_attrs:
                     _kri.attrs.set_attr(conn, task_id, 'requires', word, source=source, reason=reason)
+                if typed_attrs:
+                    apply_card_flags(conn, task_id, typed_attrs, creator_task_id=creator_task_id,
+                                     creating=True, overrides=flag_overrides)
                 _krc.created(conn, task_id, condition, now)
                 bring_back_parents(conn, parents, parents_kind)
                 for pid in parents:
@@ -7387,6 +7549,9 @@ def create_task(
                         "model_override": model_override,
                         "provider_override": provider_override,
                         "minted_by": _minted_by(create_origin),
+                        **({"origin_channel": origin_discord_channel(
+                            inherited_origin or format_origin_line(session_id, created_by=created_by)),
+                            "origin_session": session_id} if typed_attrs else {}),
                         **({"brain": brain} if brain else {}),
                         "boomerang_wake": bool(boomerang_wake),
                         "boomerang_wake_source": boomerang_source,
@@ -14148,7 +14313,7 @@ def edit_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
-    metadata: Optional[dict] = None, board: Optional[str] = None,
+    metadata: Optional[dict] = None, board: Optional[str] = None, typed_attrs=(), flag_overrides=None,
 ) -> bool:
     """Edit task fields, optionally backfilling a completed task's result."""
     from hermes_cli.kanban_ruling_citation import validate_fields
@@ -14177,11 +14342,15 @@ def edit_task(
             assignments.append("result = ?")
             params.append(result)
             changed_fields.append("result")
-        if not assignments:
+        if not assignments and not typed_attrs:
             return False
-        conn.execute(f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?", (*params, task_id))
+        if assignments:
+            conn.execute(f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?", (*params, task_id))
         if body is not None:
             sync_body(conn, task_id, body, old, studio=studio[0] if studio else None)
+        if typed_attrs:
+            apply_card_flags(conn, task_id, typed_attrs, overrides=flag_overrides)
+            changed_fields.append('attrs')
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
         if result is None:
@@ -15192,7 +15361,7 @@ def block_task(
     expected_run_id: Optional[int] = None,
     until: Optional[int] = None,
     require_unclaimed_ready: bool = False,
-    loop_breaker: bool = True,
+    loop_breaker: bool = True, wait=None,
 ) -> bool:
     """Transition ``running``/``ready`` → ``blocked`` (or route elsewhere).
 
@@ -15258,6 +15427,10 @@ def block_task(
             f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None"
         )
 
+    from hermes_cli.kanban_db_schedule import wait_input
+    reason, declared = wait_input(wait, reason, block=True)
+    if declared and kind == "dependency":
+        raise BlockRefused("dependency goes to todo; cannot add park waits")
     if until is not None and kind != "deferred":
         raise BlockRefused("until only applies to kind 'deferred'")
     if kind == "deferred" and until is None:
@@ -15270,14 +15443,20 @@ def block_task(
     recurrences = 0
     with _krec.journal_at_commit(conn), write_txn(conn):
         cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences, claim_lock, current_run_id FROM tasks WHERE id = ?",
+            "SELECT status, block_kind, block_recurrences, claim_lock, current_run_id, body FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if cur_row is None:
             return False
         if expected_run_id is not None and cur_row["current_run_id"] != expected_run_id:
             return False
-        if (kind is None and cur_row["status"] in ('running', 'ready', 'review')
+        if declared and _kwaits.mode() == 'on':
+            for name, target, due in _kwaits._text_specs(int(time.time()), reason, cur_row['body']):
+                if due is not None or name == 'unknown':
+                    raise BlockRefused('cannot combine --wait with an invalid or timed unblock_when line')
+                if (name, target) not in declared['waits']:
+                    declared['waits'].append((name, target))
+        if (not declared and kind is None and cur_row["status"] in ('running', 'ready', 'review')
                 and not re.search(r"(?m)^unblock_when:\s*\S+:\S+", reason or "")):
             raise BlockRefused("block needs a kind or an explicit unblock_when predicate")
         if require_unclaimed_ready and (cur_row["status"] != "ready" or cur_row["claim_lock"] is not None):
@@ -15311,7 +15490,7 @@ def block_task(
                 synthesize=bool(reason),
             )
             _append_event(conn, task_id, "scheduled", {
-                "reason": reason, "kind": "deferred", "until": int(until),
+                "reason": reason, "kind": "deferred", "until": int(until), **declared,
                 "source_status": parked_from,
             }, run_id=run_id)
             return True
@@ -15343,7 +15522,7 @@ def block_task(
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True,
+                "kind": kind, "reason": reason, "classified_in_place": True, **declared,
             })
             return True
         source_status = (
@@ -15529,6 +15708,7 @@ def block_task(
                     "reason": reason,
                     "kind": kind,
                     "recurrences": recurrences,
+                    **declared,
                     "source_status": source_status,
                 },
                 run_id=run_id,
@@ -17732,6 +17912,7 @@ def unblock_task(
     expect_card_digest: Optional[str] = None,
     start_beside: Optional[int] = None,
     expect_host_wait: Optional[int] = None,
+    scheduled_due: Optional[int] = None,
 ) -> bool:
     """Transition ``blocked``/``scheduled`` to its safe resumable phase.
 
@@ -17763,6 +17944,19 @@ def unblock_task(
     """
     now = int(time.time())
     with _comments_inside(comment), _krec.journal_at_commit(conn), write_txn(conn):
+        if scheduled_due is not None:
+            if not conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='scheduled' AND next_eligible_at<=?",
+                                (task_id, scheduled_due)).fetchone():
+                return False
+            if _kwaits.mode() == 'on':
+                park = _kwaits.open_waits(conn, task_id, scope='park')
+                # A deferred block's projected predicates are early exits, not extra gates.
+                timers = {w.opened_event_id for w in park if w.kind == 'time' and w.opened_event_id is not None}
+                for w in park:
+                    if w.source in ('event', 'backfill') and w.opened_event_id in timers:
+                        continue
+                    if w.kind != 'time' or w.due_at > scheduled_due:
+                        return False
         if expect_host_wait is not None:
             if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked':
                 return False
@@ -19633,7 +19827,7 @@ def set_schedule_wake(
     *,
     wake_at: int,
     actor: str,
-    reason: Optional[str] = None,
+    reason: Optional[str] = None, wait=None,
 ) -> tuple[bool, Optional[str]]:
     """Give a ``scheduled`` card a timed wake: the dispatcher returns it to
     ``ready`` (``todo`` while parents are open) on its first tick at or after
@@ -19668,9 +19862,16 @@ def set_schedule_wake(
         )
         if cur.rowcount != 1:
             return False, f"task {task_id} changed state concurrently; retry"
+        from hermes_cli.kanban_db_schedule import wait_input
+        _, declared = wait_input(wait)
+        if _kwaits.mode() == 'on':
+            for w in _kwaits.open_waits(conn, task_id, scope='park'):
+                if w.source == 'declared' and w.kind != 'time':
+                    declared.setdefault('waits', []).append((w.kind, w.target))
+                    declared.setdefault('carried_wait_ids', []).append(w.id)
         _append_event(
             conn, task_id, "schedule_wake_set",
-            {"actor": actor, "reason": reason, "wake_at": int(wake_at)},
+            {"actor": actor, "reason": reason, "wake_at": int(wake_at), **declared},
         )
     return True, None
 
