@@ -592,15 +592,15 @@ def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verd
     # measured from its start would already be over when it returns, so every read would re-probe.
     now = time.monotonic()
 
-    def store(verdict: bool, due: float) -> None:
-        at = due - _CHECK_FN_TTL_SECONDS  # where no refresher can start, the verdict ends when it is due
+    def store() -> None:
+        due = now + _CHECK_FN_TTL_SECONDS
         if refreshing is not None:
-            refreshing.value, refreshing.at, refreshing.due, refreshing.reads = verdict, at, due, reads
+            refreshing.value, refreshing.at, refreshing.due, refreshing.reads = value, now, due, reads
         else:
             others = [entry for entry in _check_fn_cache.get(cache_key, ()) if not secret_reads_hold(entry.reads)]
             if len(others) >= _CHECK_FN_VERSIONS_MAX:
                 others.remove(min(others, key=lambda entry: entry.read_at))
-            _check_fn_cache[cache_key] = [_Verdict(verdict, at, due, now, copy_context(), env_stamp, reads), *others]
+            _check_fn_cache[cache_key] = [_Verdict(value, now, due, now, copy_context(), env_stamp, reads), *others]
             _ensure_check_fn_refresher()
         _note_verdict_expiry(due)
 
@@ -613,12 +613,15 @@ def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verd
             others = [good for good in _check_fn_last_good.get(cache_key, ()) if not secret_reads_hold(good[1])]
             _check_fn_last_good[cache_key] = [(now, reads), *others[:_CHECK_FN_VERSIONS_MAX - 1]]
             _check_fn_ever_good.add(cache_key)
-            store(True, now + _CHECK_FN_TTL_SECONDS)
+            store()
             return True
         last_good = next((at for at, read in _check_fn_last_good.get(cache_key, ()) if secret_reads_hold(read)), None)
         if last_good is not None and now - last_good < _CHECK_FN_FAILURE_GRACE_SECONDS:
-            # Recent success → flake: serve last-good True and ask again in a few seconds, once for all readers.
-            store(True, min(now + _CHECK_FN_GRACE_REUSE_SECONDS, last_good + _CHECK_FN_FAILURE_GRACE_SECONDS))
+            # Recent success → flake: serve last-good True, do NOT cache (ask again in a few seconds).
+            retry = min(now + _CHECK_FN_GRACE_REUSE_SECONDS, last_good + _CHECK_FN_FAILURE_GRACE_SECONDS)
+            if refreshing is not None:
+                refreshing.due = retry
+            _note_verdict_expiry(retry)
             logger.warning(
                 "check_fn %s failed (%s) within %.0fs of last success; "
                 "treating as transient and keeping tool(s) available",
@@ -645,7 +648,7 @@ def _probe_and_record(fn: Callable, cache_key: tuple, refreshing: Optional[_Verd
             log(
                 "check_fn %s %s; dependent tools will be unavailable this turn", _fn_label(fn), outcome,
                 exc_info=exc_info)
-        store(False, now + _CHECK_FN_TTL_SECONDS)
+        store()
         return False
 
 

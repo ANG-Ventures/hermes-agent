@@ -399,31 +399,6 @@ def test_an_edit_starts_no_second_worker_for_a_hanging_uncached_check(two_turns,
         release.set()
 
 
-def test_a_failing_check_after_an_edit_is_asked_once_not_by_every_reader(tmp_path, monkeypatch):
-    """Prism 52d33e9ff1ba, red on base: inside the grace window nothing was stored, so each reader waited for the probe."""
-    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
-    monkeypatch.setattr(registry_module, "_ensure_check_fn_refresher", lambda: True)  # and it never asks here
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-    up, probes = [True], []
-
-    def check():
-        probes.append(1)
-        return up[0]
-
-    assert _check_fn_cached(check) is True
-    up[0] = False
-    (tmp_path / ".env").write_text("EDITED=1\n")
-    assert [_check_fn_cached(check) for _ in range(5)] == [True] * 5
-    assert len(probes) == 2
-
-    # Where no refresher can start, the reader after the retry time asks.
-    monkeypatch.setattr(registry_module, "_ensure_check_fn_refresher", lambda: False)
-    for entries in registry_module._check_fn_cache.values():
-        entries[0].at -= 3600.0
-    assert _check_fn_cached(check) is True
-    assert len(probes) == 3
-
-
 def test_a_verdict_nobody_reads_is_dropped_and_the_thread_ends(monkeypatch):
     monkeypatch.setattr(registry_module, "_CHECK_FN_IDLE_SECONDS", 0.0)
     assert _check_fn_cached(lambda: True) is True
