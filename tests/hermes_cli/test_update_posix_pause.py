@@ -273,6 +273,7 @@ def launchd_pause(tmp_path, monkeypatch):
     job = {"kind": "launchd", "label": "ai.hermes.gateway", "domain": "gui/501", "plist": str(plist), "pid": 999999999,
            "home": None}
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("HERMES_GATEWAY_INSTALL_DISABLED", raising=False)
     monkeypatch.setattr(subprocess, "run", lambda cmd, *_a, **_k: calls.append(" ".join(cmd[:2]))
                         or subprocess.CompletedProcess(cmd, 0, "", ""))
     monkeypatch.setattr(gw, "get_launchd_label", lambda: job["label"])
@@ -292,6 +293,7 @@ def launchd_pause(tmp_path, monkeypatch):
     monkeypatch.setattr(pause, "_RUN", pause._empty_token())
     yield plist, calls, monkeypatch
     if plist.exists():
+        plist.chmod(0o644)
         _lock(plist, False)
 
 
@@ -322,7 +324,28 @@ def test_a_locked_plist_refuses_the_update_before_the_job_is_booted_out(launchd_
 
 
 @pytest.mark.platforms("posix")
-@pytest.mark.parametrize("why", ["writable", "left alone by the refresh", "another profile's", "missing"])
+@pytest.mark.parametrize("why", ["no permission", "UTF-16"])
+def test_a_plist_the_restart_cannot_read_refuses_the_update(launchd_pause, why):
+    """The restart compares the plist before it loads the job, so an unreadable one left the gateway down.
+    The real protection check runs here: it calls an unreadable file protected, which skipped the refusal."""
+    from hermes_cli import gateway as gw, update_cmd_posix_pause as pause
+    from hermes_cli.gateway_service_launcher import _service_definition_is_protected
+    plist, calls, monkeypatch = launchd_pause
+    monkeypatch.setattr(gw, "_service_definition_is_protected", _service_definition_is_protected)
+    if why == "UTF-16":
+        plist.write_text("<old/>", encoding="utf-16")
+    else:
+        plist.chmod(0)
+        if os.access(plist, os.R_OK):
+            pytest.skip("this account (root) can read any file")
+    refused = pause.pause_at_commit_point()
+    assert calls == []
+    assert refused and f"{plist} cannot be read" in refused
+    assert not pause.gateways_paused()
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("why", ["writable", "left alone by the refresh", "service writes disabled", "another profile's", "missing"])
 def test_only_a_plist_the_restart_must_rewrite_can_refuse_the_update(launchd_pause, why):
     from hermes_cli import gateway as gw, update_cmd_posix_pause as pause
     plist, calls, monkeypatch = launchd_pause
@@ -332,6 +355,8 @@ def test_only_a_plist_the_restart_must_rewrite_can_refuse_the_update(launchd_pau
         _lock(plist, True)
     if why == "left alone by the refresh":
         monkeypatch.setattr(gw, "_service_definition_is_protected", lambda *_a: True)
+    if why == "service writes disabled":
+        monkeypatch.setenv("HERMES_GATEWAY_INSTALL_DISABLED", "1")
     if why == "another profile's":
         monkeypatch.setattr(gw, "get_launchd_label", lambda: "ai.hermes.gateway-work")
     assert pause.pause_at_commit_point() is None

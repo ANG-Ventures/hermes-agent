@@ -178,6 +178,14 @@ def test_hand_edited_plist_names_the_program_launchd_runs(monkeypatch, tmp_path,
     assert _out_lines(capsys)[2:6] == _hand_edited(starts or _this_install())
 
 
+def test_the_replace_hint_names_the_profile_it_reports_on(monkeypatch, tmp_path, capsys):
+    """Without it the pasted command replaced the default profile's plist, not the one status named."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "aegis"))
+    _launchd_status(monkeypatch, tmp_path, FLEET_PLIST, listed=False)
+    gateway_cli.launchd_status()
+    assert _out_lines(capsys)[5] == LEAVES_ALONE.replace("hermes gateway", "hermes --profile aegis gateway")
+
+
 def test_generated_stale_plist_keeps_start_advice(monkeypatch, tmp_path, capsys):
     # A plist this CLI generated (osascript launcher) that has since drifted is stale: the old advice stands.
     def stale():

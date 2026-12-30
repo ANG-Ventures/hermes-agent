@@ -958,18 +958,30 @@ def _mark_isolated_targets(services: list[dict], manual: list[dict], target_pids
 
 def _refuse_locked_service_file(jobs: list[dict]) -> None:
     """Refuse the update while the plist it regenerates before it starts the gateway again (``_start_job``:
-    the invoking profile's) cannot be written: found out after the bootout, that left the gateway down.
-    Whether the new code changes the file is unknown here. A plist the refresh leaves alone needs no write."""
+    the invoking profile's) cannot be read or written: found out after the bootout, that left the gateway down.
+    Whether the new code changes the file is unknown here. A plist the refresh leaves alone needs no write, but
+    the refresh reads every plist first, to compare it."""
     from hermes_cli.gateway import _service_definition_is_protected, get_launchd_label
+    from hermes_cli.gateway_service_owner import caller_home, mutation_blocker
     for job in jobs:
         plist = Path(job["plist"])
-        if job["label"] != get_launchd_label() or _service_definition_is_protected(plist, "launchd plist"):
+        if job["label"] != get_launchd_label():
+            continue
+        try:
+            plist.read_text(encoding="utf-8-sig")  # as launchd_plist_is_current reads it
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError) as exc:
+            why = "it is not UTF-8 text" if isinstance(exc, UnicodeDecodeError) else exc.strerror or exc
+            raise OwnerStillLive(
+                f"the gateway service file {plist} cannot be read ({why}), and the gateway was not stopped. "
+                "Make it a UTF-8 file this account can read, then run the update again") from exc
+        if (mutation_blocker(plist, "rewrite the gateway plist", caller_home(), quiet=True)
+                or _service_definition_is_protected(plist, "launchd plist")):
             continue
         try:
             with plist.open("r+b"):  # opened for writing, never written: a locked file fails here
                 pass
-        except FileNotFoundError:
-            continue
         except OSError as exc:
             raise OwnerStillLive(
                 f"the gateway service file {plist} cannot be written ({exc.strerror or exc}), and the gateway was "

@@ -226,9 +226,12 @@ def _protected_plist_report(plist_path: Path) -> str:
     """What ``gateway status`` says about a launchd plist this install leaves alone
     (``_service_definition_is_protected``): whose launcher it starts, and how to replace it."""
     from hermes_cli._launchers import installation_command
+    from hermes_cli.gateway import _profile_arg
 
     kind = "launchd plist"
-    leaves = ("  This install leaves it alone. To replace it deliberately, run `hermes gateway install` with --force "
+    # Without the profile the command would replace the default profile's plist instead of this one.
+    install = " ".join(filter(None, ("hermes", _profile_arg(), "gateway install")))
+    leaves = (f"  This install leaves it alone. To replace it deliberately, run `{install}` with --force "
               f"or set {_FOREIGN_SERVICE_OVERWRITE_ENV}=1.")
     try:
         installed = plist_path.read_text(encoding="utf-8-sig")
