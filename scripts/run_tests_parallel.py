@@ -1554,12 +1554,12 @@ def _run_one_file_once(
             junit.unlink(missing_ok=True)
         if idle_killed:
             output = (
-                f"(no test progress for {idle_timeout:.0f}s -- hang; "
+                f"(no test progress for {idle_timeout:g}s -- hang; "
                 f"process tree SIGKILL'd)\n{output}"
             )
         elif kill_reason == "wall":
             output = (
-                f"({file_timeout:.0f}s exceeded; process tree SIGKILL'd at the absolute "
+                f"({file_timeout:g}s exceeded; process tree SIGKILL'd at the absolute "
                 f"ceiling, while still progressing)\n{output}"
             )
         else:
@@ -1599,12 +1599,12 @@ def _run_one_file_once(
         # event instead: how far the run got before it was killed.
         summary.update(_parse_timeout_progress(output))
         summary["timed_out"] = 1
-        summary["stopped_after_secs"] = round(stopped_after)
+        summary["stopped_after_secs"] = round(stopped_after, 1)
         if kill_reason == "wall":  # the limit that stopped it, and only that one
-            summary["timeout_secs"] = int(file_timeout)
+            summary["timeout_secs"] = file_timeout
         if idle_killed:
             summary["idle_killed"] = 1
-            summary["idle_secs"] = int(idle_timeout)
+            summary["idle_secs"] = idle_timeout
     if rc == 5:
         # No tests collected — every test in the file was filtered out.
         # Treat as a pass (a correctly marker-filtered file SHOULD be a
@@ -1682,9 +1682,9 @@ def _looks_like_no_collection(output: str, summary: dict) -> bool:
 def _stop_cause(summary: dict) -> str:
     """How long a file the runner stopped had run, and which limit stopped it."""
     if summary.get("idle_killed"):
-        why = f"no output for {summary.get('idle_secs', 0)}s"
+        why = f"no output for {summary.get('idle_secs', 0):g}s"
     elif "timeout_secs" in summary:
-        why = f"{summary['timeout_secs']}s file limit"
+        why = f"{summary['timeout_secs']:g}s file limit"
     else:
         why = "cause not recorded"
     return f"stopped after {summary.get('stopped_after_secs', '?')}s ({why})"
@@ -1693,14 +1693,16 @@ def _stop_cause(summary: dict) -> str:
 def _format_timeout_verdict(output: str, summary: dict) -> str:
     """Human verdict for a file the runner killed.
 
-    e.g. ``TIMED OUT after 402s at ~39% (81 collected), last test reached:
-    tests/x.py::test_foo``. Each clause is emitted only when the evidence for
+    e.g. ``TIMED OUT after 402.3s (402s file limit, still progressing) at ~39%
+    (81 collected), last test reached: tests/x.py::test_foo``. Each clause is emitted only when the evidence for
     it is actually present in the captured output — no invented numbers.
     """
     if summary.get("idle_killed"):
-        parts = [f"HUNG: no test progress for {summary.get('idle_secs', 0)}s"]
+        parts = [f"HUNG: no test progress for {summary.get('idle_secs', 0):g}s, "
+                 f"stopped after {summary.get('stopped_after_secs', '?')}s"]
     elif "timeout_secs" in summary:
-        parts = [f"TIMED OUT after {summary['timeout_secs']}s (still progressing)"]
+        limit = summary["timeout_secs"]
+        parts = [f"TIMED OUT after {summary.get('stopped_after_secs', limit)}s ({limit:g}s file limit, still progressing)"]
     else:
         parts = [f"TIMED OUT: {_stop_cause(summary)}"]
     pct = summary.get("progress_pct")
@@ -3112,9 +3114,10 @@ def main() -> int:
     # aggregate no-op gate can see exit-5→0-coerced zero-collect files that
     # never enter `failures`. Without this the silent no-op is invisible.
     all_summaries: list[tuple[Path, dict[str, int]]] = []
-    # Final exit code per file for the --result-file manifest (-1 = the
-    # runner itself crashed on this file: no junit, gating).
-    file_rcs: dict[Path, int] = {}
+    # Exit code of each all_summaries entry, same index, for the --result-file
+    # manifest (-1 = the runner itself crashed on this file: no junit, gating).
+    # Not one per file: a file run as -k chunks has several.
+    unit_rcs: list[int] = []
     started = time.monotonic()
     files_done = 0
     tests_done = 0
@@ -3162,7 +3165,7 @@ def main() -> int:
             )
             file_times.append((fpath, subproc_wall))
             all_summaries.append((fpath, summary))
-            file_rcs[fpath] = file_rcs.get(fpath, 0) or rc
+            unit_rcs.append(rc)
             if rc == 0:
                 pass_count += 1
             else:
@@ -3229,6 +3232,7 @@ def main() -> int:
             if rc2 == 0:
                 fail_count -= 1
                 pass_count += 1
+                unit_rcs[idx] = 0  # only this entry: another failure of the same file still counts
                 slow_rescued.append((fpath, _stop_cause(old_summary), wall2))
             else:
                 failures.append((fpath, f"{old_output}\n--- isolated retry ---\n{out2}", summ2))
@@ -3366,7 +3370,7 @@ def main() -> int:
     if args.result_file:
         _write_result_file(
             Path(args.result_file), final_rc, bool(noop_red),
-            bool(no_tests_ran_at_all), file_rcs, all_summaries, repo_root,
+            bool(no_tests_ran_at_all), unit_rcs, all_summaries, repo_root,
         )
     return final_rc
 
@@ -3376,12 +3380,15 @@ def _write_result_file(
     runner_rc: int,
     noop_red: bool,
     no_tests_ran_at_all: bool,
-    file_rcs: dict[Path, int],
+    unit_rcs: list[int],
     all_summaries: list[tuple[Path, dict[str, int]]],
     repo_root: Path,
 ) -> None:
     """Manifest the flake-quarantine verdict reads (schema 1)."""
     timed_out = {f for f, s in all_summaries if s.get("timed_out")}
+    file_rcs: dict[Path, int] = {}
+    for (f, _s), rc in zip(all_summaries, unit_rcs, strict=True):
+        file_rcs[f] = file_rcs.get(f, 0) or rc
     files = []
     for f, rc in sorted(file_rcs.items(), key=lambda kv: str(kv[0])):
         junit = _junit_path(f, repo_root)
