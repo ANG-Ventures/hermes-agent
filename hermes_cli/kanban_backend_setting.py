@@ -39,6 +39,7 @@ from typing import Any, Optional
 
 from hermes_cli.kanban_linear_checkpoint import AS_OF as AS_OF_KEY, KEY as CHECKPOINT_KEY, TEXTS as WITHHELD_TEXTS_KEY
 from hermes_cli.kanban_linear_checkpoint import MASKED as MASKED_TEXTS_KEY
+from hermes_cli.kanban_linear_switch import as_seen
 
 DEFAULT_BACKEND = "hermes"
 LINEAR = "linear"
@@ -115,6 +116,12 @@ def _profile_writes_backend() -> bool:
 
 
 def _board_owner_kanban_section() -> dict:
+    """:func:`owner_section_as_written` as every reader but the switch sees it: a board that ``linear-off`` switched off
+    is on ``hermes`` (:mod:`hermes_cli.kanban_linear_switch`), whatever the file says."""
+    return as_seen(owner_section_as_written())
+
+
+def owner_section_as_written() -> dict:
     """The board owner's ``kanban`` section as written (managed overlay applied, NO ``${VAR}``
     expansion: the value is validated literally, the same in every profile). Raises when unparseable."""
     from hermes_cli import kanban_db as kb

@@ -141,6 +141,10 @@ class WriteBatch:
             if self.large or self.person_edits:
                 err, paths = self._not_applied(op, data, err, paths, alias_of)
             for alias, n in alias_of.items():
+                if queued[n][0] == "IssueUpdate" and "stateId" in queued[n][1]["input"] and (
+                        (data or {}).get(alias) or {}).get("success") is True:
+                    with lo._txn(self.conn):   # it was for this one write, whatever becomes of the record or the read-back
+                        lo.spend_write_back(self.conn, revs[owners[n]].key)
                 if not err:   # W7: any error may have rolled back this request
                     self._keep_stored(*queued[n], reply := (data or {}).get(alias))
                     if queued[n][0] == "IssueUpdate" and "priority" in queued[n][1]["input"] and (reply or {}).get("success") is True:
