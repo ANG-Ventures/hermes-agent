@@ -20,6 +20,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.scripts.test_run_tests_parallel import _probe_root
+
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _RUNNER = _REPO_ROOT / "scripts" / "run_tests_parallel.py"
 
@@ -32,10 +34,11 @@ def _load_runner():
 
 
 def _run(files, timeout_s: str, tmp_path: Path) -> subprocess.CompletedProcess:
+    root = _probe_root(tmp_path)  # the runner writes its duration cache into its own checkout
     return subprocess.run(
-        [sys.executable, str(_RUNNER), "-j", "2", "--file-timeout", timeout_s,
+        [sys.executable, str(root / "scripts" / _RUNNER.name), "-j", "2", "--file-timeout", timeout_s,
          "--files", ":".join(str(f) for f in files)],
-        cwd=_REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=120,
     )
 

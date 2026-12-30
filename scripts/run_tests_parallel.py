@@ -83,7 +83,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts.run_tests import slots
 from scripts.run_tests.split import plan_chunks
-from scripts.run_tests_launch import runner_scratch_root as _runner_scratch_root, start_pytest
+from scripts.run_tests_launch import retry_alone, runner_scratch_root as _runner_scratch_root, start_pytest
 
 
 def _sweep_killed_run_roots(root: str) -> None:
@@ -1230,8 +1230,8 @@ def _clean_pass_durations(
     file that hung once is cached at ~300s, gets a 900s bound next run,
     hangs again and is cached at ~900s, and so on until the job timeout
     is the only bound left. A duration is a measurement of a healthy run
-    or it is not a measurement; failed and retried files keep their last
-    known-good entry instead.
+    or it is not a measurement; failed and FLAKY files keep their last
+    known-good entry. A stopped file that passed alone has that pass's time.
     """
     excluded = {f for f, _o, _s in failures} | {f for f, _o in flaky}
     # A file split into -k chunks (--split-over) records one wall per chunk;
@@ -1590,7 +1590,7 @@ def _run_one_file_once(
         # status the failure dump shows only a green pytest summary.
         output += f"(pytest child exit status {rc})\n"
 
-    summary = _parse_pytest_summary(output)
+    summary: dict = _parse_pytest_summary(output)
     if timed_out:
         # The per-file wall ceiling fired and we SIGKILL'd pytest. A killed
         # pytest never prints its `=== N passed ... ===` summary, so the
@@ -1599,6 +1599,7 @@ def _run_one_file_once(
         # event instead: how far the run got before it was killed.
         summary.update(_parse_timeout_progress(output))
         summary["timed_out"] = 1
+        summary["pytest_args"] = pytest_args  # retry_alone runs these again: a -k chunk, not its whole file
         summary["stopped_after_secs"] = round(stopped_after, 1)
         if kill_reason == "wall":  # the limit that stopped it, and only that one
             summary["timeout_secs"] = file_timeout
@@ -3198,9 +3199,10 @@ def main() -> int:
     # ── Isolated retry of timed-out files ───────────────────────────────
     # A file killed at the per-file wall while N workers shared the box may be
     # slow, not hung. Re-run each one ONCE, alone, now that the pool has
-    # drained. Pass => counted as passed and reported as SLOW (fix it); a file
-    # that times out alone too stays failed. --file-retries 0 disables this.
+    # drained. Pass => counted as passed and reported as SLOW (fix it); a file that
+    # times out alone too, or passes no test, stays failed. --file-retries 0 disables this.
     slow_rescued: list[tuple[Path, str, float]] = []
+    healthy_times = list(file_times)
     if args.file_retries > 0:
         for entry in [e for e in failures if e[2].get("timed_out")]:
             fpath, old_output, old_summary = entry
@@ -3210,10 +3212,8 @@ def main() -> int:
                 flush=True,
             )
             with slots.worker_slot(os.getcwd()):
-                _f, rc2, out2, summ2, wall2 = _run_one_file_once(
-                    fpath, pytest_passthrough, repo_root, args.file_timeout,
-                    args.idle_timeout,
-                )
+                rc2, out2, summ2, wall2 = retry_alone(
+                    _run_one_file_once, fpath, old_summary, repo_root, args.file_timeout, args.idle_timeout)
             idx = next(i for i, (f, s) in enumerate(all_summaries)
                        if f == fpath and s is old_summary)
             all_summaries[idx] = (fpath, summ2)
@@ -3233,6 +3233,7 @@ def main() -> int:
                 fail_count -= 1
                 pass_count += 1
                 unit_rcs[idx] = 0  # only this entry: another failure of the same file still counts
+                healthy_times[idx] = (fpath, wall2)  # the stopped time is no healthy duration
                 slow_rescued.append((fpath, _stop_cause(old_summary), wall2))
             else:
                 failures.append((fpath, f"{old_output}\n--- isolated retry ---\n{out2}", summ2))
@@ -3312,9 +3313,7 @@ def main() -> int:
     # Save durations for future runs (LPT slicing and the per-file timeout
     # scaler, see _effective_file_timeout). _save_durations merges with any
     # existing cache so entries from previous runs aren't lost.
-    clean_times = _clean_pass_durations(
-        file_times, failures, _FLAKY_RESULTS,
-    )
+    clean_times = _clean_pass_durations(healthy_times, failures, _FLAKY_RESULTS)
     if clean_times:
         _save_durations(clean_times, repo_root)
         print(f"  Durations cached to {_DURATIONS_FILE} ({len(clean_times)} files)")
