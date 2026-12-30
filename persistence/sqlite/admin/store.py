@@ -28,9 +28,9 @@ class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
             return session_whole.make_whole_file(
                 self.db_path, session_whole.fetch_from(fetch) if isinstance(fetch, Path) else fetch)
 
-    def sessions_named_in_files(self, *, live: bool = False) -> list[str]:
+    def sessions_named_in_files(self, *, live: bool = False, strict: bool = False) -> list[str]:
         with translated():
-            return session_whole.named_in(self.db_path, live=live)
+            return session_whole.named_in(self.db_path, live=live, strict=strict)
 
     def set_session_files_aside(self, session_ids: Iterable[str]) -> SessionFilesAside:
         moved, left, home = [], [], self.db_path.parent
@@ -51,3 +51,9 @@ class SQLiteStoreAdmin(DoctorAdmin, MaintenanceAdmin, BackupAdmin):
 
     def is_session_file(self) -> bool:
         return session_move.record_of(self.db_path) is not None
+
+    def is_other_programs_database(self) -> bool:
+        return session_whole.other_programs(self.db_path)
+
+    def session_place(self, session_id: str) -> Path:
+        return session_file.path_for(self.db_path.parent, session_id)

@@ -55,8 +55,7 @@ from hermes_cli.backup_restore import (
     _import_db_member,
     _is_store_file, _snapshot_epochs_restorable, copy_out_run, folded_into_copy, is_session_file, quick_snapshot_entries, restorable_store_copy, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
-    _restore_auth_json,
-    _restore_snapshot_entry,
+    _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
     _validate_backup_zip,
@@ -2314,7 +2313,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         entry = _entry_paths(rel)
         if entry and entry[1].suffix == ".db" and not is_session_file(rel):  # a session file's home is ``home``
             homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
-    with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths) as state:
+    with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
         if not (_snapshot_epochs_restorable(files, _entry_paths) and state.whole):

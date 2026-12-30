@@ -596,14 +596,22 @@ def _own_word_session_file(path: Path) -> bool:
     return _file_door(path).is_session_file()
 
 
-def sessions_named_by(db_path: Path) -> list[str]:
+def sessions_named_by(db_path: Path, *, strict: bool = False) -> list[str]:
     """The sessions a ``state.db`` says are in files of their own, in one read. ``CopyNotWhole`` when that cannot
     be told: a COPY that cannot say it is not put into a home."""
     door = _file_door(db_path)
     if not hasattr(door, "sessions_named_in_files"):  # a chat left open over the update that brought this code
         raise CopyNotWhole(None, "restart", "this process loaded Hermes's storage code before an update and cannot "
                                             "say which sessions a state.db names in files: restart it and run this again")
-    return door.sessions_named_in_files()
+    return door.sessions_named_in_files(strict=strict)
+
+
+def places_named_by(db_path: Path) -> frozenset[str]:
+    """Where, relative to its home, each file lies that a ``state.db`` names (``sessions_named_by``). A file is a
+    named session's by its PLACE: one with the session's name in another shard is a file nobody names."""
+    door = _file_door(db_path)
+    return frozenset(door.session_place(session_id).relative_to(db_path.parent).as_posix()
+                     for session_id in sessions_named_by(db_path))
 
 
 def not_whole_reason(what: str, exc: CopyNotWhole) -> str:
@@ -705,7 +713,8 @@ def fetch_from_snapshot(root: Path) -> Callable[[Path], Callable[[str, Path], bo
 
 
 @contextmanager
-def whole_state_db(source: Path, home: Path, fetch: Callable[[Path], Any], *, take: bool = False):
+def whole_state_db(source: Path, home: Path, fetch: Callable[[Path], Any], *, take: bool = False,
+                   strict: bool = False):
     """A ``state.db`` that names no session in a file, to put into ``home`` in place of ``source`` (an archive's
     member, a snapshot's file): ``source`` itself when it names none, which is one read of it. Else a copy in a
     folder of its own under ``home`` (never beside ``source``: a snapshot is not written in), with every file it
@@ -714,7 +723,7 @@ def whole_state_db(source: Path, home: Path, fetch: Callable[[Path], Any], *, ta
     whole; nothing in ``home`` but that folder was touched, and a kill leaves the folder for a later call, which
     knows it by the marker written into it (``mark_staging``) and removes no other folder (``sweep_staging``)."""
     sweep_staging(home)
-    if not sessions_named_by(source):
+    if not sessions_named_by(source, strict=strict):
         yield source
         return
     with _staging(home, _WHOLE_PREFIX) as work:
@@ -745,7 +754,7 @@ class SessionFileMembers:
         sweep_staging(root)
 
     def _names(self, state_member: str) -> Optional[frozenset[str]]:
-        """The sessions the archive's ``state_member`` says are in files; None when the archive has no such
+        """Where the files lie that the archive's ``state_member`` names (``places_named_by``); None when the archive has no such
         member. None are known when it cannot be told: that member then fails on its own."""
         if state_member not in self._named:
             self._named[state_member] = None
@@ -754,7 +763,7 @@ class SessionFileMembers:
                 self._named[state_member] = frozenset()
                 _member_to(self.zf, state_member, work / "state.db")
                 with suppress(PersistenceError):
-                    self._named[state_member] = frozenset(sessions_named_by(work / "state.db"))
+                    self._named[state_member] = places_named_by(work / "state.db")
         return self._named[state_member]
 
     def left_out(self, member: str, target: Path) -> Optional[str]:
@@ -772,7 +781,7 @@ class SessionFileMembers:
         if not session_file_place(target.relative_to(self.root).parts):
             return None
         named = self._names(member[:-len("/".join(target.parts[-3:]))] + "state.db")
-        if named and target.stem in named:
+        if named and "/".join(target.parts[-3:]) in named:
             return ""
         with _staging(self.root, _MEMBER_PREFIX) as work:
             taken = work / target.name
@@ -829,13 +838,24 @@ class _RestoredSnapshotState:
             return False
         left = set_replaced_aside(self._live, self._replaced)
         for src in self._unnamed:
+            rel = src.relative_to(src.parents[2]).as_posix()
             try:
-                if kept := _carried(self._live.parent, src):
-                    logger.warning("Restore: the snapshot's %s is a session's own file that its state.db does not "
-                                   "name; its turns are not in state.db unless that held them already. It is kept "
-                                   "as %s, which only `hermes sessions purge` removes", src.name, kept)
+                kept, proven = _carried(self._live.parent, src)
             except (PersistenceError, OSError) as exc:
-                left.append(f"the snapshot's {src.name}, a file its state.db does not name, was not carried ({exc})")
+                left.append(f"the snapshot's {rel}, a file its state.db does not name, was not carried ({exc})")
+                continue
+            if kept is None:
+                print(f"  ⚠ Snapshot restore: {rel} is another program's database and was left out (session files "
+                      "lie at such a place); it is still in the snapshot")
+                logger.warning("Restore: the snapshot's %s is another program's database and was left out", rel)
+            elif proven:
+                logger.warning("Restore: the snapshot's %s is a session's own file that its state.db does not "
+                               "name; its turns are not in state.db unless that held them already. It is kept "
+                               "as %s, which only `hermes sessions purge` removes", rel, kept)
+            else:
+                left.append(f"the snapshot's {rel}, a file its state.db does not name, cannot be read as a session's "
+                            f"file by this release (damaged, or of a newer version). It may hold turns and is kept "
+                            f"as {kept}, which nothing removes on its own")
         for line in left:
             logger.error("Restore: %s", line)
         return bool(left)
@@ -850,32 +870,44 @@ class _RestoredSnapshotState:
         return listed
 
 
-def _carried(home: Path, src: Path) -> Optional[Path]:
-    """Carry ``src``, a session file of a snapshot that the snapshot's ``state.db`` does not name, into ``home``'s
-    ``sessions/.trash`` by a copy (a snapshot is not written in), and say where it is. None for another program's
-    database: only a session's own file, by its own word, can hold turns."""
+def _carried(home: Path, src: Path) -> tuple[Optional[Path], bool]:
+    """Carry ``src``, a file at a session's place in a snapshot that the snapshot's ``state.db`` does not name,
+    into ``home``'s ``sessions/.trash`` by a copy (a snapshot is not written in): ``(where it is, whether it is a
+    session's own file by its own word)``. ``(None, False)`` only for a file shown to be another program's
+    database. A file that shows neither (damaged, a newer version) may be somebody's turns and is carried too,
+    byte for byte when SQLite cannot copy it."""
     with _staging(home, _MEMBER_PREFIX) as work:
         taken = work / src.name
-        if not _copied_leaving_nothing(src, taken):
-            raise OSError(f"{src} could not be copied")
-        return _file_door(taken, read_only=False).keep_aside(home) if _own_word_session_file(taken) else None
+        try:
+            copied = _copied_leaving_nothing(src, taken)
+        except PersistenceError:
+            copied = False
+        if not copied:
+            shutil.copyfile(src, taken)
+        door = _file_door(taken, read_only=False)
+        if door.is_other_programs_database():
+            return None, False
+        proven = door.is_session_file()
+        return door.keep_aside(home), proven
 
 
 def _unnamed_in_snapshot(files, root: Path, state: Path) -> list[Path]:
     """The session files the snapshot in ``root`` lists and holds that its ``state.db`` does not name; a file a
     link leads to is not held. A snapshot that lists none (every default home's) costs no read."""
     listed = [rel for rel in files if is_session_file(rel)]
-    named = set(sessions_named_by(state)) if listed else set()
-    return [root / rel for rel in listed if Path(rel).stem not in named
+    named = places_named_by(state) if listed else frozenset()
+    return [root / rel for rel in listed if Path(rel).as_posix() not in named
             and (root / rel).is_file() and (root / rel).resolve() == root.resolve() / rel]
 
 
 @contextmanager
-def restored_snapshot_state(files, entry_paths):
+def restored_snapshot_state(files, entry_paths, records_session_files: bool = True):
     """Before a snapshot restore changes any file, under the home's reservation: have the snapshot's
     ``state.db`` whole (``whole_state_db``; the files it names are fetched from the snapshot, which is not
     written in), and read which sessions the home's ``state.db`` says are in files. ``whole`` is False, with the
-    reason printed, when the snapshot's ``state.db`` cannot be made whole: nothing is restored then."""
+    reason printed, when the snapshot's ``state.db`` cannot be made whole: nothing is restored then. So too when
+    it cannot be read at all and the manifest does not record session files (``records_session_files``; a snapshot
+    of an earlier release): that ``state.db`` is then the only word on which files are its own."""
     entry = entry_paths("state.db") if "state.db" in files else None
     if entry is None or not entry[0].exists():
         yield _RestoredSnapshotState(True, None, None, [])
@@ -883,14 +915,18 @@ def restored_snapshot_state(files, entry_paths):
     src, dst = entry
     with ExitStack() as held:
         try:
-            copy = held.enter_context(whole_state_db(src, dst.parent, fetch_from_snapshot(src.parent)))
+            copy = held.enter_context(whole_state_db(src, dst.parent, fetch_from_snapshot(src.parent),
+                                                     strict=not records_session_files))
         except CopyNotWhole as exc:
             from hermes_cli.backup import verify_sqlite_integrity
 
-            if exc.reason in ("registry", "unread") and not verify_sqlite_integrity(src)["valid"]:
+            if (exc.reason in ("registry", "unread") and records_session_files
+                    and not verify_sqlite_integrity(src)["valid"]):
                 # Not a file SQLite reads at all: the restore refuses it below in its own words, as before.
                 yield _RestoredSnapshotState(True, None, None, [])
                 return
+            # A snapshot from before its manifest recorded session files has only its state.db to say which
+            # it names: one that cannot be read restores nothing, as before.
             why = not_whole_reason("the snapshot's state.db", exc)
             print(f"  ✗ Restore: {why}; nothing was restored")
             logger.error("The snapshot's state.db cannot be made whole; nothing was restored: %s", exc)

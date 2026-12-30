@@ -483,7 +483,7 @@ def test_a_default_home_gets_two_reads_and_nothing_else(tmp_path, monkeypatch):
     with zipfile.ZipFile(archive, "w") as zf:
         zf.write(staged, "state.db")
     reads, real, live = [], backup_restore.sessions_named_by, backup_restore.replaced_registry
-    monkeypatch.setattr(backup_restore, "sessions_named_by", lambda path: reads.append("copy") or real(path))
+    monkeypatch.setattr(backup_restore, "sessions_named_by", lambda path, **kw: reads.append("copy") or real(path, **kw))
     monkeypatch.setattr(backup_restore, "replaced_registry", lambda path: reads.append("live") or live(path))
     forbidden = lambda *a, **k: pytest.fail("a default home was given more than the reads")  # noqa: E731
     monkeypatch.setattr(backup_restore, "set_replaced_aside", lambda path, named: [] if not named else forbidden())
@@ -649,7 +649,7 @@ def test_a_restore_folds_no_file_from_outside_the_snapshot(home, capsys):
 @pytest.mark.platforms("posix")
 def test_a_snapshot_state_db_that_cannot_be_opened_is_judged_as_before(tmp_path, monkeypatch, caplog):
     """Reader 3 B7: a snapshot in a folder that cannot be written restores its other files; its ``state.db`` is
-    refused by the restore's own check, in the restore's own words."""
+    refused by the restore's own check, in the restore's own words, and the restore is not a success."""
     home = tmp_path / "plain"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -662,7 +662,7 @@ def test_a_snapshot_state_db_that_cannot_be_opened_is_judged_as_before(tmp_path,
     folder = home / "state-snapshots" / snapshot
     folder.chmod(0o500)
     try:
-        assert restore_quick_snapshot(snapshot, hermes_home=home) is True
+        assert restore_quick_snapshot(snapshot, hermes_home=home) is False
     finally:
         folder.chmod(0o700)
     assert (home / "config.yaml").read_text(encoding="utf-8") == "model: old\n"
@@ -711,6 +711,129 @@ def test_a_restore_in_a_process_that_loaded_the_storage_code_before_the_update_i
 
     assert restore_quick_snapshot(snapshot, hermes_home=home) is False
     assert "restart" in capsys.readouterr().out and (home / "state.db").read_bytes() == before
+
+
+def _listed(folder: Path, rel: str, src: Path) -> None:
+    """Put a copy of the database ``src`` into a snapshot at ``rel`` and list it in the manifest."""
+    _copy(src, folder / rel)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["files"][rel] = (folder / rel).stat().st_size
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+
+def test_a_snapshot_that_records_no_session_files_and_whose_state_db_cannot_be_read_restores_nothing(
+        tmp_path, monkeypatch, capsys):
+    """Reader 7 F1, an ordinary home: a snapshot from before its manifest had ``session_files`` has only its
+    ``state.db`` to say which session files are its own. One that cannot be read restores nothing and is a failure."""
+    home = tmp_path / "plain"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "config.yaml").write_text("model: in the snapshot\n", encoding="utf-8")
+    store = persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home))
+    seed_session(store, "one", "telegram")
+    persistence_assembly.close_all_stores()
+    folder = home / "state-snapshots" / create_quick_snapshot(hermes_home=home)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest.pop("session_files", None)
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with (folder / "state.db").open("r+b") as stream:
+        stream.seek(100)
+        stream.write(b"\x55" * 2900)
+    (home / "config.yaml").write_text("model: live\n", encoding="utf-8")
+    before = (home / "state.db").read_bytes()
+
+    assert restore_quick_snapshot(folder.name, hermes_home=home) is False
+    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: live\n"
+    assert (home / "state.db").read_bytes() == before and "nothing was restored" in capsys.readouterr().out
+
+
+def test_an_import_carries_a_file_with_a_named_sessions_name_in_another_shard(home, tmp_path, capsys):
+    """Reader 7 F2: the archive's ``state.db`` names session one's file by its place. A file called ``one.db`` in
+    another shard is a file nobody names: it is carried with its turns, and that is said."""
+    _heated(home, "in the named file")
+    stray = tmp_path / "stray.db"
+    _copy(_place(home), stray)
+    with closing(sqlite3.connect(stray)) as conn:
+        conn.execute(INSERT, ("only in the other shard",) * 2)
+        conn.commit()
+    other = "sessions/ff/one.db"
+    assert other != _place(home).relative_to(home).as_posix()
+    archive = _archive(home, tmp_path)
+    with zipfile.ZipFile(archive, "a") as zf:
+        zf.write(stray, other)
+
+    assert _import(archive) is None
+    assert other in capsys.readouterr().out and not (home / other).exists()
+    assert ["before the heat", "in the named file", "only in the other shard"] in list(map(_texts, _replaced(home)))
+    assert _texts(home / "state.db") == ["before the heat", "in the named file"]
+
+
+def test_a_restore_carries_a_file_with_a_named_sessions_name_in_another_shard(home, tmp_path, caplog):
+    """Reader 7 F3: the same file in a snapshot."""
+    _heated(home, "in the named file")
+    folder = home / "state-snapshots" / _old_snapshot(home)
+    stray = tmp_path / "stray.db"
+    _copy(_place(home), stray)
+    with closing(sqlite3.connect(stray)) as conn:
+        conn.execute(INSERT, ("only in the other shard",) * 2)
+        conn.commit()
+    _listed(folder, "sessions/ff/one.db", stray)
+
+    with caplog.at_level("WARNING"):
+        assert restore_quick_snapshot(folder.name, hermes_home=home) is True
+    persistence_assembly.close_all_stores()
+    assert "sessions/ff/one.db is a session's own file" in caplog.text and not (home / "sessions/ff/one.db").exists()
+    assert ["before the heat", "in the named file", "only in the other shard"] in list(map(_texts, _replaced(home)))
+
+
+@pytest.mark.parametrize("kind", ["newer", "damaged"])
+def test_a_restore_carries_an_unnamed_file_it_cannot_read_and_is_not_a_success(home, tmp_path, caplog, kind):
+    """Reader 7 F4: a file at a session's place that the snapshot's ``state.db`` does not name and that this
+    release cannot read (a newer file version, damage) may be somebody's turns. It is kept in ``sessions/.trash``
+    byte for byte, and the restore says so and is not a success."""
+    snapshot = create_quick_snapshot(hermes_home=home)
+    _heated(home, "turn only in the file")
+    folder, rel = home / "state-snapshots" / snapshot, _place(home).relative_to(home).as_posix()
+    _listed(folder, rel, _place(home))
+    if kind == "newer":
+        with closing(sqlite3.connect(folder / rel)) as conn:
+            conn.execute("UPDATE schema_version SET version = version + 50")
+            conn.commit()
+    else:
+        with (folder / rel).open("r+b") as stream:
+            stream.seek(100)
+            stream.write(b"\x55" * 2900)
+    held = (folder / rel).read_bytes()
+
+    assert restore_quick_snapshot(snapshot, hermes_home=home) is False
+    persistence_assembly.close_all_stores()
+    assert "cannot be read as a session's file by this release" in caplog.text
+    assert len(_replaced(home)) == 2  # the snapshot's file, carried, and the live one, set aside
+    assert kind == "newer" or [path for path in _replaced(home) if path.read_bytes() == held]
+    assert _texts(home / "state.db") == ["before the heat"]
+
+
+def test_a_restore_names_another_programs_database_it_leaves_out(tmp_path, monkeypatch, capsys):
+    """Reader 7 F5, an ordinary home: a snapshot of an earlier release holds another program's database at a
+    session file's place. It is not put back (ruled), and one line names it; nothing is carried."""
+    home = tmp_path / "plain"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    store = persistence_assembly.open_persistence(persistence_assembly.profile_scope(home=home))
+    seed_session(store, "one", "telegram")
+    persistence_assembly.close_all_stores()
+    folder = home / "state-snapshots" / create_quick_snapshot(hermes_home=home)
+    notes = tmp_path / "notes.db"
+    with closing(sqlite3.connect(notes)) as conn:
+        conn.execute("CREATE TABLE notes (t)")
+        conn.commit()
+    _listed(folder, "sessions/ab/notes.db", notes)
+
+    assert restore_quick_snapshot(folder.name, hermes_home=home) is True
+    out = capsys.readouterr().out
+    assert "sessions/ab/notes.db is another program's database and was left out" in out
+    assert not list(home.glob("sessions/ab/*")) + list(home.glob("sessions/.trash/*"))
+    assert (folder / "sessions/ab/notes.db").is_file()
 
 
 # update guard
