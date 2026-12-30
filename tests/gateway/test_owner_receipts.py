@@ -21,7 +21,7 @@ from plugins.platforms.discord.adapter_owner_intake import discord_receipts
 from plugins.platforms.matrix.adapter_sync import matrix_receipts
 from plugins.platforms.telegram.telegram_intake import telegram_receipts
 
-HIM = {"discord": "117431298246705156", "telegram": "571820863", "matrix": "@ace:x"}
+HIM = {"discord": "1000000000000000001", "telegram": "100000001", "matrix": "@ace:x"}
 SENT = datetime(2026, 12, 29, 12, 0, 5, tzinfo=timezone.utc)
 
 
@@ -157,7 +157,7 @@ def test_discord_edits_and_deletions_follow_a_signed_message(book):
     _telegram("channel_post"),
     _telegram("business_message"),
     # he pressed a button under the bot's own message
-    SimpleNamespace(message=None, edited_message=None, callback_query=object(), effective_user=SimpleNamespace(id=571820863),
+    SimpleNamespace(message=None, edited_message=None, callback_query=object(), effective_user=SimpleNamespace(id=100000001),
                     effective_message=_telegram().message),
 ])
 def test_telegram_signs_only_what_he_wrote_to_the_bot(book, update):
@@ -314,14 +314,14 @@ def test_a_reader_that_fails_costs_only_the_receipt(book, caplog):
 async def test_listen_is_off_without_a_key_and_on_with_one(tmp_path, monkeypatch):
     monkeypatch.setattr(owner_receipts, "_active", None)
     monkeypatch.setattr(owner_receipts, "ledger_path", lambda: tmp_path / "state/ledger.jsonl")
-    config = {"gateway": {"owner_reach": {"owner_ids": {"telegram": 571820863}}}}
+    config = {"gateway": {"owner_reach": {"owner_ids": {"telegram": 100000001}}}}
     monkeypatch.setattr("hermes_cli.config.read_host_root_config", lambda: config)
     monkeypatch.setattr(owner_receipts, "KEY", tmp_path / "etc/signing.key")
     await owner_receipts.listen("default")
     assert owner_receipts._active is None
     _key(tmp_path / "etc", "ace-ai")
     await owner_receipts.listen("default")
-    assert owner_receipts._active.owner_ids == {"telegram": frozenset({"571820863"})}
+    assert owner_receipts._active.owner_ids == {"telegram": frozenset({"100000001"})}
     assert owner_receipts._active.signer.host == "ace-ai"
     assert owner_receipts._active.profile == "default"
     config["gateway"]["owner_receipts"] = {"owner_ids": {"discord": "1"}}
