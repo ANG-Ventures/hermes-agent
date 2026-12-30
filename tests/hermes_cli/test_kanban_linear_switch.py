@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -237,6 +238,54 @@ def test_off_waits_for_the_sync_that_runs_and_needs_no_second_try(board, monkeyp
         assert not order and lsw.sync_refused("default", None) == 0             # off already, before the unenrol
     off.join(timeout=30)
     assert order == ["unenrol", 0]
+
+
+def test_off_during_a_sync_that_holds_the_sync_lock_ends_both(board, monkeypatch):
+    """The sync takes the run lock before any sync lock, as ``linear-off`` does: neither waits for the other for ever."""
+    import threading
+    _do(kb.create_task, title="alpha card", body="")
+    assert cli("linear-sync")["exit"] == 0
+    _do(kb.create_task, title="beta card", body="")
+    held, order, offs, flock, build = [], [], [], klr._flock, lt.build
+    syncing = threading.get_ident()
+
+    @contextlib.contextmanager
+    def traced(lock, *args):
+        with flock(lock, *args):
+            mine = threading.get_ident() == syncing
+            order.extend([(lock, tuple(held))] if mine else [])
+            held.extend([lock] if mine else [])
+            try:
+                yield
+            finally:
+                held.remove(lock) if mine else None
+    path = str(kb.kanban_db_path()) + klr.LOCK_SUFFIX
+
+    def off_under_the_lock(url, body, *rest):
+        if path in held and not offs:
+            offs.append(threading.Thread(target=lambda: offs.append(lsw.verb_off(SimpleNamespace(switch_boards=[]))), daemon=True))
+            offs[0].start()
+            wait_until(lambda: lsw.off("default") and lsw.record_path().exists(), timeout=10)
+        return board.post(url, body, *rest)
+    monkeypatch.setattr(klr, "_flock", traced)
+    monkeypatch.setattr(lt, "build", lambda e, **kw: _with_post(build(e, **kw), off_under_the_lock))
+    step = cli("linear-sync")
+    assert offs and step["exit"] == 0 and "linear-sync: Linear is switched off" in step["stdout"], step
+    offs[0].join(timeout=30)
+    assert offs[1:] == [0] and _do(cap.enrollment) is None
+    assert [under for lock, under in order if lock == path + klr.RUN_SUFFIX] == [()], order
+
+
+def test_a_sync_that_failed_as_the_board_went_off_names_its_exit(board, monkeypatch):
+    _do(kb.create_task, title="alpha card", body="")
+
+    def failing(*_args, **_kwargs):
+        lsw.kill_path().touch()
+        return kc._err("kanban: something else broke", 1), None
+    monkeypatch.setattr(kc, "_linear_sync_run", failing)
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "something else broke" in step["stderr"], step
+    assert "ended with exit 1" in step["stdout"] and "nothing sent" not in step["stdout"], step
 
 
 def test_a_board_with_a_lost_checkpoint_and_a_lost_trigger_goes_off(board):

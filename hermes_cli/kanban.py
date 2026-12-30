@@ -5996,7 +5996,7 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
         refused = kbs.person_lists_refusal(board)   # an enrolled board too: never read as an empty or absent list
         if refused:
             return _err(f"kanban: refused: kanban.linear.boards.{board}.{refused}", 2)
-        try:   # every poll, enrol and flush below takes the board sync lock
+        try:   # no lock is held here; every poll, enrol and flush below takes the board sync lock itself
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
             return lsw.sync_run(conn, board, args, lambda: _linear_sync_run(

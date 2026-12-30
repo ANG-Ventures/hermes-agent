@@ -38,11 +38,10 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 HERMES, LINEAR = "hermes", "linear"
 _EMPTY: dict = {"boards": {}, "continue": []}
-_CACHE: dict[str, tuple] = {}   # record path -> (file signature, record)
 
 
 def _home() -> Path:
@@ -71,21 +70,15 @@ def _signature(path: Path) -> Optional[tuple]:
 
 def _record() -> Optional[dict]:
     """The record; None when there is one that cannot be read."""
-    path = record_path()
-    sig = _signature(path)
-    if not sig:
-        return _EMPTY if sig is None else None
-    kept = _CACHE.get(str(path))
-    if kept is None or kept[0] != sig:
-        rec: Optional[dict] = None
-        try:
-            rec = json.loads(path.read_text(encoding="utf-8-sig"))
-            boards, resumed = rec["boards"], rec["continue"]
-            good = isinstance(boards, dict) and isinstance(resumed, list) and all(isinstance(b, dict) for b in boards.values())
-        except (OSError, ValueError, KeyError, TypeError):
-            good = False
-        kept = _CACHE[str(path)] = (sig, rec if good else None)
-    return kept[1]
+    try:
+        rec = json.loads(record_path().read_text(encoding="utf-8-sig"))
+        boards, resumed = rec["boards"], rec["continue"]
+    except (FileNotFoundError, NotADirectoryError):
+        return _EMPTY
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    good = isinstance(boards, dict) and isinstance(resumed, list) and all(isinstance(b, dict) for b in boards.values())
+    return rec if good else None
 
 
 # --- what everybody else asks -----------------------------------------------------------------------------------------
@@ -115,10 +108,6 @@ def off_for(team_id: str, namespace: str) -> bool:
     return killed() or rec is None or any(
         isinstance(e := b.get("entry"), dict) and (e.get("team_id"), e.get("namespace")) == (team_id, namespace)
         for b in rec["boards"].values())
-
-
-def still_on(boards: Iterable[str]) -> list[str]:
-    return [b for b in boards if not off(b)]
 
 
 def as_seen(section: dict) -> dict:
@@ -152,13 +141,13 @@ def claim(conn: sqlite3.Connection, task_id: str, claim_: Callable, **kw: Any) -
     return claim_(conn, task_id, **kw)
 
 
-def sync_refused(board: str, args: Any) -> Optional[int]:
+def sync_refused(board: str, args: Any, what: str = "nothing sent, nothing read") -> Optional[int]:
     """The exit code of ``linear-sync`` for a board that is off, said why; None: it is on. An ordinary sync has nothing to
     do and that is no failure, what an operator asked for by name did not run."""
     if not (why := reason(board)):
         return None
     asked = any(getattr(args, name, False) for name in ("rebuild", "dry_run", "checkpoint_bootstrap", "attribution_upgrade"))
-    print(f"linear-sync: {why}; nothing sent, nothing read", file=sys.stderr if asked else sys.stdout)
+    print(f"linear-sync: {why}; {what}", file=sys.stderr if asked else sys.stdout)
     return 2 if asked or _record() is None else 0
 
 
@@ -180,10 +169,10 @@ def still_enrolled(conn: sqlite3.Connection, board: str, dry_run: bool) -> Any:
 
 
 def sync_ended(args: Any, rc: int) -> int:
-    """The exit code of a ``linear-sync`` that ended with ``rc``: one that the switch cut off, wherever it was, failed at
-    nothing."""
+    """The exit code of a ``linear-sync`` that ended with ``rc``: one that the switch overtook, wherever it was, is
+    no failure of a board that is on. The line names ``rc``: what the sync said before may be about something else."""
     from hermes_cli.kanban_db import get_current_board
-    late = sync_refused(get_current_board(), args) if rc else None
+    late = sync_refused(get_current_board(), args, f"the sync under way ended with exit {rc}") if rc else None
     return rc if late is None else late
 
 

@@ -11381,7 +11381,7 @@ def linear_backend_boards() -> list[str]:
         cfg = _board_home_config_raw(kanban_home() / "config.yaml")
         from hermes_cli import kanban_linear_switch as lsw, managed_scope
         boards = managed_scope.apply_managed_overlay(cfg if isinstance(cfg, dict) else {})["kanban"]["backend"]["boards"]
-        return lsw.still_on(sorted(b for b, v in boards.items() if isinstance(b, str) and v == "linear"))
+        return sorted(b for b, v in boards.items() if isinstance(b, str) and v == "linear" and not lsw.off(b))
     except Exception:
         return []
 
