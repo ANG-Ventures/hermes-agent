@@ -8,8 +8,12 @@ from hermes_cli import kanban_attr_backfill as backfill, kanban_db as kb, kanban
 from hermes_cli import kanban_create_placement as preview, kanban_requires_words as words
 from hermes_cli import kanban_placement_block as blocks, kanban_placement_failfast as failfast
 from hermes_cli import kanban_worker_pool as pool, kanban_worker_hosts as hosts
-from tests.hermes_cli.test_dispatch_from_rows import board, home, card, tick, _host
+from tests.hermes_cli import test_dispatch_from_rows as dispatch_rows
+from tests.hermes_cli.test_dispatch_from_rows import card, tick, _host
 from tests.hermes_cli.test_kanban_placement_block import _placed_block
+
+home = dispatch_rows.home
+board = dispatch_rows.board
 
 
 @pytest.fixture

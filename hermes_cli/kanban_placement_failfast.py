@@ -510,7 +510,7 @@ def boot_check(task_id: str, environ: Optional[Mapping[str, str]] = None, *,
     # the exit seam; the env record may since have been dropped or rewritten (0c0e383033ed). An
     # explicit ``environ`` is a complete fixture and speaks for itself.
     host = (kwh.BOOT_PLACED_HOST if environ is None else None) or record.get("host")
-    if not kwh.is_pool_host(host):
+    if host is None or not kwh.is_pool_host(host):
         return None
     if record.get("host") != host:
         record = {}         # a stamp for another (or no) placement is not trusted: re-derive

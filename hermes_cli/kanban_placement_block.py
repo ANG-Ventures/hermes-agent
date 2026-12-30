@@ -285,6 +285,48 @@ def _json(raw) -> dict:
     return v if isinstance(v, dict) else {}
 
 
+def _write_reroute_rows(conn, row, rows_only, text, host: str, words, reason, note):
+    """Validate the snapshot inside the caller's body-write transaction; retry stale cards next tick."""
+    from hermes_cli import kanban_db as _kb, kanban_db_attrs as attrs, record_switch
+    from hermes_cli import kanban_host_capabilities as _khc
+
+    tid = row["id"]
+    written = []
+    if rows_only != (record_switch.mode("placement") == "on"):
+        return None  # retry next tick with a consistent placement view
+    current = _kb.get_task(conn, tid)
+    if not current or current.status != 'blocked' or current.body != row["body"]:
+        return None
+    if rows_only and attrs.placement_lines(attrs.requirements(conn, tid)) != text:
+        return None
+    if rows_only or record_switch.mode("attrs") != "off":
+        changes = [] if attrs.requirements(conn, tid).host == host else [("host", host)]
+        changes.extend(("requires", w) for w in words if w not in _khc.declared_words(text))
+        for name, value in changes:
+            previous = conn.execute(
+                "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
+                (tid, name, value)).fetchone()
+            attrs.set_attr(conn, tid, name, value, source="reroute", reason=reroute_note(reason))
+            written.append((previous, conn.execute(
+                "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
+                (tid, name, value)).fetchone()[0]))
+        if rows_only:
+            note += " Undo with " + " and ".join(
+                f"`kanban attr rm {tid} {name} {value}`" for name, value in changes) + "."
+    return written, note
+
+
+def _rollback_reroute_rows(conn, written, now):
+    """Undo our row changes before the caller restores and syncs the body."""
+    # A replacement, even for the same value, has a fresh id.
+    for previous, rid in written:
+        retired = conn.execute(
+            "UPDATE task_attrs SET removed_at=? WHERE id=? AND removed_at IS NULL", (now, rid))
+        if retired.rowcount and previous:
+            # Only our still-live replacement can undo a soft-to-hard promotion.
+            conn.execute("UPDATE task_attrs SET removed_at=NULL WHERE id=?", (previous[0],))
+
+
 def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                              studio_reasons: Optional[frozenset] = None) -> Tuple[List[Tuple[str, str]], List[str]]:
     """One pass over the board: ``([(task_id, host)] re-routed, [task_id] newly unroutable)``.
@@ -339,12 +381,11 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
                                                               "cure": CLONE_CURE, "run_id": row["run_id"]})
             rerouted.append((tid, CLONE_CURE))
             continue
-        if action == CLONE_CURE:
-            action = "reroute"               # triage / too old: the same escalation as a pin re-route
-        if action == "reroute" and row["status"] != "blocked":
+        # Triage / too old: a clone cure follows the same escalation as a pin re-route.
+        if action in ("reroute", CLONE_CURE) and row["status"] != "blocked":
             # The unblock-loop breaker already sent it to triage (a 2nd same-kind block): a human's card.
             action, arg = "unroutable", "in triage after a repeated capability block"
-        elif action == "reroute" and now - int(row["blocked_at"] or now) > REROUTE_MAX_AGE_SECONDS:
+        elif action in ("reroute", CLONE_CURE) and now - int(row["blocked_at"] or now) > REROUTE_MAX_AGE_SECONDS:
             action, arg = "unroutable", f"blocked > {REROUTE_MAX_AGE_SECONDS // 3600} h ago; re-pin or close it by hand"
         if action == "unroutable":
             if row["noted"]:
@@ -355,6 +396,7 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
             unroutable.append(tid)
             continue
         reason = str(blk.get("reason") or "")
+        assert arg is not None  # Only CLONE_CURE has no host, handled above.
         new_body = pin_body(text, arg, reason=reason, studio_reasons=studio_reasons, pool=pool,
                             strict=strict)
         if new_body is None:
@@ -378,29 +420,11 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
         # compare-and-swap on the body read above (a concurrent edit is never overwritten), then the unblock,
         # and the placement_rerouted marker ONLY after the unblock landed. A failed unblock reverts the pin
         # under the same CAS, so the card stays blocked, unmarked, and is retried next tick, never escalated.
-        written = []
         with _kb.write_txn(conn):
-            if rows_only != (record_switch.mode("placement") == "on"):
-                continue  # retry next tick with a consistent placement view
-            current = _kb.get_task(conn, tid)
-            if not current or current.status != 'blocked' or current.body != row["body"]:
+            result = _write_reroute_rows(conn, row, rows_only, text, arg, words, reason, note)
+            if result is None:
                 continue
-            if rows_only and attrs.placement_lines(attrs.requirements(conn, tid)) != text:
-                continue
-            if rows_only or record_switch.mode("attrs") != "off":
-                changes = [] if attrs.requirements(conn, tid).host == arg else [("host", arg)]
-                changes.extend(("requires", w) for w in words if w not in _khc.declared_words(text))
-                for name, value in changes:
-                    previous = conn.execute(
-                        "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
-                        (tid, name, value)).fetchone()
-                    attrs.set_attr(conn, tid, name, value, source="reroute", reason=reroute_note(reason))
-                    written.append((previous, conn.execute(
-                        "SELECT id FROM task_attrs WHERE task_id=? AND name=? AND value=? AND removed_at IS NULL",
-                        (tid, name, value)).fetchone()[0]))
-                if rows_only:
-                    note += " Undo with " + " and ".join(
-                        f"`kanban attr rm {tid} {name} {value}`" for name, value in changes) + "."
+            written, note = result
             if not rows_only:
                 conn.execute("UPDATE tasks SET body=? WHERE id=?", (new_body, tid))
                 _kb.sync_body(conn, tid, new_body)
@@ -410,13 +434,7 @@ def reroute_placement_blocks(conn, pool, *, now: Optional[int] = None,
         finally:
             if not unblocked:
                 with _kb.write_txn(conn):
-                    # A replacement, even for the same value, has a fresh id.
-                    for previous, rid in written:
-                        retired = conn.execute(
-                            "UPDATE task_attrs SET removed_at=? WHERE id=? AND removed_at IS NULL", (now, rid))
-                        if retired.rowcount and previous:
-                            # Only our still-live replacement can undo a soft-to-hard promotion.
-                            conn.execute("UPDATE task_attrs SET removed_at=NULL WHERE id=?", (previous[0],))
+                    _rollback_reroute_rows(conn, written, now)
                     if not rows_only:
                         conn.execute("UPDATE tasks SET body=? WHERE id=? AND status='blocked' AND body IS ?",
                                      (row["body"], tid, new_body))
