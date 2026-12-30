@@ -3767,6 +3767,31 @@ def _model_force_comment(provider: Optional[str], model: Optional[str], reason: 
     return f"{MODEL_FORCE_COMMENT_PREFIX} {provider or '?'}/{model} not on the lane list; reason={reason.strip()}"
 
 
+def _trusted_decisions(conn, task_id, kind, subject=None):
+    from hermes_cli import kanban_sign_grants as grants
+
+    for row in _krd.decisions(conn=conn, task_id=task_id, kind=kind, subject=subject):
+        if row.proof == "operator":
+            yield row
+        elif row.proof == "grant" and row.grant_id and grants.enabled():
+            # grants.get treats OperationalError as absence. A failed decision read must raise.
+            grant = conn.execute(
+                "SELECT g.* FROM sign_grants g JOIN task_comments c ON c.task_id=g.task_id AND c.grant_id=g.grant_id "
+                "WHERE g.task_id=? AND g.grant_id=? AND c.id=? AND c.author=?",
+                (task_id, row.grant_id, row.comment_id, grants.granted_author(row.by_actor, row.grant_id)),
+            ).fetchone()
+            if grants._grant_live(grant, row.by_actor, int(time.time())):
+                yield row
+
+
+def _route_allowed(conn, task_id, subject, legacy):
+    def recorded():
+        row = next(_trusted_decisions(conn, task_id, "model_route", subject), None)
+        return row is not None and row.value == "allowed"
+
+    return _record_answer("decisions", task_id, subject, legacy, recorded)
+
+
 def model_force_comment_present(
     conn: sqlite3.Connection, task_id: str, provider: Optional[str], model: Optional[str],
 ) -> bool:
@@ -3780,6 +3805,11 @@ def model_force_comment_present(
     """
     if not model:
         return False
+    return _route_allowed(conn, task_id, f"{provider or '?'}/{model}",
+                          lambda: _force_comment(conn, task_id, provider, model))
+
+
+def _force_comment(conn, task_id, provider, model):
     # Prism 20f583066d18 (#1912): SQLite LIKE is ASCII-case-insensitive, so `custommodel` would inherit
     # `CustomModel`'s exemption. Match the exact token bytes: a case-sensitive prefix via substr().
     token = f"{MODEL_FORCE_COMMENT_PREFIX} {provider or '?'}/{model} "
@@ -5036,15 +5066,27 @@ def home_ruling_msg_id(
     ``operator_override`` events. ``None`` when it cited none."""
     sids = set(home_ids(home)) | {home}
     refs = {derive_session_ref(s) for s in sids}
-    best: Optional[int] = None
-    for r in conn.execute(
-        "SELECT body, session_ref FROM task_comments WHERE task_id = ?",
-        (task_id,),
-    ):
-        if r["session_ref"] in refs and _HOME_RULING_COMMENT_RE.search(r["body"] or ""):
-            mid = ruling_msg_id(r["body"])
-            if mid is not None and (best is None or mid > best):
-                best = mid
+
+    def legacy():
+        best: Optional[int] = None
+        for r in conn.execute(
+            "SELECT body, session_ref FROM task_comments WHERE task_id = ?",
+            (task_id,),
+        ):
+            if r["session_ref"] in refs and _HOME_RULING_COMMENT_RE.search(r["body"] or ""):
+                mid = ruling_msg_id(r["body"])
+                if mid is not None and (best is None or mid > best):
+                    best = mid
+        return best
+
+    def recorded():
+        # Decisions carry the citation; only the source comment carries the session stamp.
+        ids = {r[0] for r in conn.execute("SELECT id, session_ref FROM task_comments WHERE task_id=?", (task_id,))
+               if r[1] in refs}
+        return max((int(row.source_msg) for row in _trusted_decisions(conn, task_id, "ruling")
+                    if row.comment_id in ids and row.source_msg is not None and row.value == "answered"), default=None)
+
+    event_msg = None
     for r in conn.execute(
         "SELECT payload FROM task_events WHERE task_id = ? "
         "AND kind = 'operator_override'",
@@ -5057,9 +5099,14 @@ def home_ruling_msg_id(
         if not isinstance(p, dict) or not (set(p.get("by_sessions") or ()) & sids):
             continue
         mid = ruling_msg_id(str(p.get("reason") or ""))
-        if mid is not None and (best is None or mid > best):
-            best = mid
-    return best
+        if mid is not None and (event_msg is None or mid > event_msg):
+            event_msg = mid
+
+    def newest(msg):
+        return max((mid for mid in (msg, event_msg) if mid is not None), default=None)
+
+    return _record_answer("decisions", task_id, "home_ruling_msg_id",
+                          lambda: newest(legacy()), lambda: newest(recorded()))
 
 
 def _origin_channel(conn: sqlite3.Connection, task_id: str) -> str:
@@ -5718,8 +5765,19 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
         return max((w.opened_event_id for w in _kwaits.park(conn, task_id)
                     if w.kind in ('ruling', 'person_step') and w.opened_event_id is not None), default=None)
 
-    return _kwaits.answer('answered', task_id, lambda: _answered_after(conn, task_id, latest()),
-                          lambda: _answered_after(conn, task_id, question()), hold=False)
+    def legacy():
+        return _kwaits.answer('answered', task_id, lambda: _answered_after(conn, task_id, latest()),
+                              lambda: _answered_after(conn, task_id, question()), hold=False)
+
+    def recorded():
+        # A3 stamps the event id at write time, including for same-second re-blocks.
+        block = latest()
+        if block is None:
+            return False
+        row = next(_trusted_decisions(conn, task_id, "ruling", str(block)), None)
+        return row is not None and row.value == "answered"
+
+    return _record_answer("decisions", task_id, "answered", legacy, recorded)
 
 
 def _answered_after(conn, task_id, event_id):
@@ -8095,7 +8153,11 @@ def _check_flagship_override_body(author: str, body: str) -> None:
 
 
 def _card_flagship_authorized(conn: sqlite3.Connection, task_id: str) -> bool:
-    """THE flagship override reader: the card carries a ``flagship override:``
+    return _route_allowed(conn, task_id, "flagship", lambda: _flagship_comment(conn, task_id))
+
+
+def _flagship_comment(conn, task_id):
+    """Legacy reader: the card carries a ``flagship override:``
     comment whose author is an operator label (``is_operator_label``) and that
     was not written from a worker run (``run_id`` NULL). Exactly the authors
     :func:`authorize_flagship` admits; a worker's own ``kanban_comment`` body,
@@ -10571,7 +10633,11 @@ RESUME_PHASE_KEYS: tuple[str, ...] = ("resume_status", "retry_status", "source_s
 
 
 def _review_answer(key, field, legacy, recorded):
-    mode = record_switch.mode("reviews")
+    return _record_answer("reviews", key, field, legacy, recorded)
+
+
+def _record_answer(name, key, field, legacy, recorded):
+    mode = record_switch.mode(name)
     if mode == "off":
         return legacy()
     answer = recorded()
@@ -10579,7 +10645,7 @@ def _review_answer(key, field, legacy, recorded):
         return answer
     old = legacy()
     if old != answer:
-        _log.warning("record_mismatch name=reviews key=%s field=%s old=%r new=%r", key, field, old, answer)
+        _log.warning("record_mismatch name=%s key=%s field=%s old=%r new=%r", name, key, field, old, answer)
     return old
 
 
