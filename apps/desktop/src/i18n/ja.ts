@@ -1112,6 +1112,7 @@ export const jaOverrides = {
     about: {
       updates: '更新',
       channel: jaUpdateChannel,
+      adminManaged: 'このコンピューターの更新は管理者がインストールします',
       prestageTitle: 'バックグラウンドで更新を準備',
       prestageDesc: 'Hermes の実行中に更新をダウンロードして準備し、数秒で再起動できるようにします。',
       prestageFailed: 'バックグラウンド更新の設定を保存できませんでした'

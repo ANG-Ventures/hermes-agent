@@ -499,6 +499,8 @@ declare global {
       localModelsEnabled?: boolean
       /** Dev-only launch flag (`--fresh-install`, unpackaged builds): onboarding treats this launch as a fresh install. */
       assumeFreshInstall?: boolean
+      /** Build fact (HERMES_DESKTOP_MANAGED=1): an administrator installs updates; the app never checks or offers one. */
+      adminManagedUpdates?: boolean
       /** Main-process fact: this app launch's id, the same in every window until the app quits. */
       launchId?: string
       /** Sanitized local `display.skin`, available before any gateway connects. */
