@@ -121,6 +121,7 @@ def _review(c, tid, status, assignee, created):
     if not parked or kb._cycle_resume(c, tid) != 'review':
         _cycle(c, tid, assignee, created)
         row = reviews._open_row(c, tid)
+        assert row is not None
         if status in ('blocked', 'triage') or parked and reviews._blocked(c, tid, row[1] or 0, sys.maxsize):
             # A block withdraws the cycle; reviews._parked finds it again as long as nothing else has happened since.
             event = reviews._newest(c, tid, 'gave_up', *reviews.BLOCKS, 'review_requested', 'completed')
@@ -134,7 +135,7 @@ def _review(c, tid, status, assignee, created):
                      '(SELECT max(id) FROM review_cycles WHERE task_id=?)', (tid, tid)).fetchone():
         given = reviews._newest(c, tid, 'assigned', 'review_requested') or 0
         reviews._assignment(c, tid, reviews._Seen(given, 0, status), kb._review_cycle_scan(c, tid)[1])
-    return None if kb._last_cycle(c, tid)['implementer'] else 'unnamed'
+    return None if kb._row_get(kb._last_cycle(c, tid), 'implementer') else 'unnamed'
 
 
 def _scope(args):

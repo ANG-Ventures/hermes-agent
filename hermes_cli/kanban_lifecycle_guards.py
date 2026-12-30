@@ -168,13 +168,12 @@ def _trigger_definitions() -> dict[str, str]:
             INSERT INTO task_events(task_id, kind, payload, created_at)
             VALUES(NEW.id, 'review_requested', json_object(
                 'implementer', COALESCE(
-                    (SELECT profile FROM task_runs WHERE id=OLD.current_run_id
-                     AND task_id=NEW.id AND length(profile)>0 AND role IS NOT 'review'),
-                    (SELECT profile FROM task_runs WHERE task_id=NEW.id AND role IS NOT 'review'
-                     AND outcome IN ('completed','review_requested') AND profile IS NOT NULL
-                     ORDER BY id DESC LIMIT 1),
-                    CASE WHEN OLD.assignee != 'human' AND OLD.assignee NOT LIKE 'human:%'
-                          AND NOT EXISTS (SELECT 1 FROM task_runs WHERE id=OLD.current_run_id AND role='review')
+                    (SELECT profile FROM task_runs WHERE task_id=NEW.id AND length(profile)>0
+                     AND role IS NOT 'review'
+                     AND (id=OLD.current_run_id OR outcome IN ('completed','review_requested'))
+                     ORDER BY id IS OLD.current_run_id DESC, id DESC LIMIT 1),
+                    CASE WHEN OLD.current_run_id IS NULL
+                          AND OLD.assignee != 'human' AND OLD.assignee NOT LIKE 'human:%'
                          THEN OLD.assignee END, 'human:operator'),
                 'reviewer', NEW.assignee, 'source', 'lifecycle_entry_repair',
                 'review_exit_id', (SELECT COALESCE(max(id), 0) FROM task_status_audit

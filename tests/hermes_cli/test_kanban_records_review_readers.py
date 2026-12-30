@@ -5,6 +5,7 @@ import sqlite3
 import pytest
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_records_reviews import fill_open_run_roles
 from tests.hermes_cli import kanban_records_board as rec
 from tests.hermes_cli import test_kanban_records_reviews as board
 
@@ -69,12 +70,12 @@ def test_fill_undo_only_ids_actually_written(conn, capsys):
     untouched = kb.get_task(conn, other).current_run_id
     conn.execute("UPDATE task_runs SET role=NULL WHERE task_id=?", (tid,))
     assert kb._retry_status_for_run(conn, tid) == "review"
-    assert kb.fill_open_run_roles(conn) == [run]
+    assert fill_open_run_roles(conn) == [run]
     assert conn.execute("SELECT role FROM task_runs WHERE id=?", (run,)).fetchone()[0] is None
     capsys.readouterr()
-    changed = kb.fill_open_run_roles(conn, apply=True)
+    changed = fill_open_run_roles(conn, apply=True)
     assert changed == [run] and str(run) in capsys.readouterr().out
-    assert kb.fill_open_run_roles(conn, apply=True) == []
+    assert fill_open_run_roles(conn, apply=True) == []
     assert conn.execute("SELECT role FROM task_runs WHERE id=?", (run,)).fetchone()[0] == "review"
     conn.executemany("UPDATE task_runs SET role=NULL WHERE id=?", [(i,) for i in changed])
     assert conn.execute("SELECT role FROM task_runs WHERE id=?", (untouched,)).fetchone()[0] == "implement"
@@ -122,7 +123,7 @@ def test_bad_claim_is_reported_not_filled(conn, caplog):
     good = board._card(conn, "good")
     conn.execute("UPDATE task_runs SET role=NULL")
     conn.execute("UPDATE task_events SET payload='[]' WHERE task_id=? AND kind='claimed'", (bad,))
-    assert kb.fill_open_run_roles(conn, apply=True) == [kb.get_task(conn, good).current_run_id]
+    assert fill_open_run_roles(conn, apply=True) == [kb.get_task(conn, good).current_run_id]
     assert f"run={kb.get_task(conn, bad).current_run_id}" in caplog.text
     assert conn.execute("SELECT role FROM task_runs WHERE task_id=?", (bad,)).fetchone()[0] is None
 
@@ -199,7 +200,8 @@ def test_pruned_claim_verdict(conn):
     assert board._verdicts(conn, "verdict", "run_id", "head_sha")[-1] == ("changes_requested", run, board.BASE)
 
 
-@pytest.mark.parametrize("pruned", ["kind='claimed' AND run_id=(SELECT current_run_id FROM tasks WHERE id=task_id)", "1"])
+@pytest.mark.parametrize("pruned", ["kind='claimed' AND run_id=(SELECT current_run_id FROM tasks WHERE id=task_id)", "1"],
+                         ids=["claim", "history"])
 @pytest.mark.parametrize("reviewer", ["human:one", "reviewer-a"])
 def test_retry_of_a_pruned_claim_keeps_the_implementer_after_a_rollback(conn, tmp_path, pruned, reviewer):
     tid = board._in_review(conn, reviewer=reviewer)

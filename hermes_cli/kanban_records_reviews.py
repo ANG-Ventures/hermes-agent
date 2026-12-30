@@ -16,6 +16,7 @@ do not confirm has none.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sqlite3
@@ -550,6 +551,28 @@ def record_reopened(conn: sqlite3.Connection, task_id: str, to_status: str, revi
         if to_status == "review" and reviewer:
             _assignment(conn, task_id, seen, True)
     rec.write(conn, "reviews", rows)
+
+
+def fill_open_run_roles(conn: sqlite3.Connection, *, apply: bool = False) -> list[int]:
+    """Print the rollback list after commit. No claim means no evidence to fill."""
+    from hermes_cli import kanban_db as kb
+
+    ids = []
+    with kb.write_txn(conn) if apply else contextlib.nullcontext():
+        for run, tid in conn.execute("SELECT id,task_id FROM task_runs WHERE ended_at IS NULL AND role IS NULL ORDER BY id"):
+            event = kb._latest_event(conn, tid, "claimed", run)
+            if event is None:
+                continue
+            payload = kb._json_or(event["payload"], None)
+            if not isinstance(payload, dict):
+                kb._log.warning("Skipping unreadable claim run=%s", run)
+                continue
+            role = "review" if payload.get("source_status") == "review" else "implement"
+            if not apply or conn.execute("UPDATE task_runs SET role=? WHERE id=? AND ended_at IS NULL AND role IS NULL",
+                                         (role, run)).rowcount:
+                ids.append(run)
+    print("set" if apply else "would set", len(ids), "run ids:", ids)
+    return ids
 
 
 # --- pr_verdicts ----------------------------------------------------------------------------------

@@ -105,7 +105,7 @@ def main() -> None:
     conn = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True, timeout=30)
     try:
         if args.open_run_roles:
-            from hermes_cli.kanban_db import fill_open_run_roles
+            from hermes_cli.kanban_records_reviews import fill_open_run_roles
             conn.row_factory = sqlite3.Row
             fill_open_run_roles(conn, apply=args.apply)
         else:

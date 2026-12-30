@@ -11830,25 +11830,6 @@ def _retry_status_for_run(
     return _review_answer(f"{task_id}:{run_id}", "retry", legacy, recorded)
 
 
-def fill_open_run_roles(conn: sqlite3.Connection, *, apply: bool = False) -> list[int]:
-    """Print the rollback list after commit. No claim means no evidence to fill."""
-    ids = []
-    with write_txn(conn) if apply else contextlib.nullcontext():
-        for run, tid in conn.execute("SELECT id,task_id FROM task_runs WHERE ended_at IS NULL AND role IS NULL ORDER BY id"):
-            event = _latest_event(conn, tid, "claimed", run)
-            if event is None:
-                continue
-            payload = _json_or(event["payload"], None)
-            if not isinstance(payload, dict):
-                _log.warning("Skipping unreadable claim run=%s", run)
-                continue
-            role = "review" if payload.get("source_status") == "review" else "implement"
-            if not apply or conn.execute("UPDATE task_runs SET role=? WHERE id=? AND ended_at IS NULL AND role IS NULL",
-                                         (role, run)).rowcount:
-                ids.append(run)
-    print("set" if apply else "would set", len(ids), "run ids:", ids)
-    return ids
-
 # Run outcome -> lifecycle status a goal loop should report for a handed-off run.
 _RUN_OUTCOME_TERMINAL_STATUS = {
     "completed": "done",
@@ -15636,7 +15617,7 @@ def block_task(
         # ``block_kind`` and no ``blocked`` event -- the policy is the
         # supervisor's, not the kernel's -- but the transition guard below only
         # matches running/ready/review, so that policy could never be attached
-        # later (#117363). Classify in place; never re-type or flap status. A
+        # later (#117363). Classify in place; never re-type, flap status or lose its phase. A
         # caller asserting run ownership (``expected_run_id``) cannot own a
         # parked card -- its run is over -- so it is refused like any stale worker.
         # A creation hold (initial_status=blocked) typed as a dependency wait is
@@ -15659,11 +15640,8 @@ def block_task(
             ).rowcount
             if classified != 1:
                 return False
-            # The breaker's own event says which phase the card goes back to, and this one supersedes it.
-            _append_event(conn, task_id, "blocked", {
-                "kind": kind, "reason": reason, "classified_in_place": True, **declared,
-                "source_status": _resume_status_from_events(conn, task_id),
-            })
+            _append_event(conn, task_id, "blocked", {"kind": kind, "reason": reason, "classified_in_place": True,
+                                                     **declared, "source_status": _resume_status_from_events(conn, task_id)})
             _krv.record_blocked_again(conn, task_id)
             return True
         source_status = (
@@ -17295,9 +17273,7 @@ def request_changes(
         # Read before the claim below (which adds no review_requested): a
         # refused handoff is judged before _open_review_run journals its
         # ``claimed`` (Prism ce26bdc8d833).
-        implementer = _review_handoff_implementer(conn, task_id)
-        if implementer is None and is_worker_assignee(named) and record_switch.mode("reviews") == "on":
-            implementer = named
+        implementer = _implementer_or(conn, task_id, named)
         handoff_error = None if implementer else _missing_implementer(conn, task_id)
         if claimer and expected_run_id is None and task_row["status"] == "review":
             if coverage_body is None and operator_reason is None:
@@ -17559,6 +17535,13 @@ def _review_handoff_implementer(conn: sqlite3.Connection, task_id: str) -> Optio
 
     return _review_answer(task_id, "implementer", legacy,
                           lambda: _nonblank_str(_row_get(_last_cycle(conn, task_id), "implementer")))
+
+
+def _implementer_or(conn, task_id, named):
+    known = _review_handoff_implementer(conn, task_id)
+    if known is None and is_worker_assignee(named) and record_switch.mode("reviews") == "on":
+        return named
+    return known
 
 
 def _missing_implementer(conn, task_id):
