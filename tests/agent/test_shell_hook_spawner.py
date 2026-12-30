@@ -29,6 +29,11 @@ pytestmark = pytest.mark.skipif(not hasattr(os, "setpriority"), reason="POSIX pr
 REPO = Path(__file__).resolve().parents[2]
 NICE = os.getpriority(os.PRIO_PROCESS, 0) if hasattr(os, "getpriority") else 0
 
+# The worker and what it starts at nice 19 get what the rest of a 4-CPU slice leaves over: beside a file that keeps every
+# core busy these ran past 60 s, on the retry too (run 52745571752). How fast the worker starts is not what they test.
+WORKER_WAIT_S = 180
+nice_19 = pytest.mark.slow_test(WORKER_WAIT_S + 30, reason="a nice-19 worker waits for the other files of the slice")
+
 HOOK = """import json, os, sys
 sys.stdin.read()
 idle = getattr(os, "SCHED_IDLE", None)
@@ -88,7 +93,7 @@ def _run_worker(tmp_path: Path, mode: str = "plain", nice: int = 19, prefix: tup
     env = {**os.environ, "PYTHONPATH": str(REPO), "HERMES_HOME": str(tmp_path / "home"), "HOOK_ENV_MARKER": "m1"}
     proc = subprocess.run([*kpb.worker_limits_launcher_argv(None, nice), *prefix,
                            sys.executable, str(worker), str(hook), mode],
-                          capture_output=True, text=True, timeout=120, env=env, cwd=tmp_path)
+                          capture_output=True, text=True, timeout=WORKER_WAIT_S, env=env, cwd=tmp_path)
     assert proc.stdout.strip(), proc.stderr
     return json.loads(proc.stdout.strip().splitlines()[-1])
 
@@ -104,6 +109,7 @@ def _gone(pid: int) -> bool:
     return False
 
 
+@nice_19
 def test_hook_server_and_forked_hook_keep_normal_priority_under_a_nice_19_agent(tmp_path):
     got = _run_worker(tmp_path)
     assert (got["server_nice"], got["hook"]["nice"]) == (NICE, NICE)
@@ -127,6 +133,7 @@ def test_hook_server_escapes_the_darwin_clamp(tmp_path):
     assert (got["server_nice"], got["hook"]["nice"], got["hook"]["darwin_bg"]) == (NICE, NICE, 0)
 
 
+@nice_19
 def test_dead_spawner_falls_back_to_a_direct_spawn(tmp_path):
     """Losing the spawner costs priority, never the hook's verdict."""
     got = _run_worker(tmp_path, "kill-spawner")
@@ -134,12 +141,14 @@ def test_dead_spawner_falls_back_to_a_direct_spawn(tmp_path):
     assert got["after_kill"]["rc"] == 0
 
 
+@nice_19
 def test_dead_server_is_replaced_at_normal_priority(tmp_path):
     got = _run_worker(tmp_path, "kill-server")
     assert got["server_rc"] == -9
     assert got["after_kill"] == {"rc": 0, "nice": NICE}
 
 
+@nice_19
 def test_spawner_and_server_exit_with_a_killed_agent(tmp_path):
     got = _run_worker(tmp_path, "die")
     assert len(got["spawners"]) == 1
@@ -194,7 +203,7 @@ sys.exit(1)
 """
 
 
-@pytest.mark.parametrize("nice", [19, 0])
+@pytest.mark.parametrize("nice", [pytest.param(19, marks=nice_19), 0])
 def test_judge_and_pre_pr_check_run_at_normal_priority(tmp_path, nice):
     """nice 0 is a worker with no spawner: the same calls take the plain-child path."""
     from hermes_cli import kanban_db as kb
@@ -206,7 +215,7 @@ def test_judge_and_pre_pr_check_run_at_normal_priority(tmp_path, nice):
     clamp = kb.worker_darwin_qos_prefix("idle") if nice and sys.platform == "darwin" else []
     proc = subprocess.run([*kpb.worker_limits_launcher_argv(None, nice), *clamp,
                            sys.executable, str(worker), str(stub), str(grandchild)],
-                          capture_output=True, text=True, timeout=120, env=env, cwd=tmp_path)
+                          capture_output=True, text=True, timeout=WORKER_WAIT_S, env=env, cwd=tmp_path)
     assert proc.stdout.strip(), proc.stderr
     got = json.loads(proc.stdout.strip().splitlines()[-1])
     assert got["agent_nice"] == max(nice, NICE)
