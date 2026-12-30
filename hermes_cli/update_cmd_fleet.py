@@ -1419,12 +1419,13 @@ def _restart_one_systemd_gateway_unit(
 
 def _restart_systemd_gateway_units(
     restarted_services, failed_or_stale_units, restarted_scoped_units, drain_budget, self_restart_pending=None,
-    left_running=None,
+    left_running=None, failed_scoped_units=None,
 ):
     """Restart every active hermes-gateway*/hermes-serve* systemd unit (user + system).
 
     Settled units → ``restarted_services`` (bare) and ``restarted_scoped_units``
-    (``scope/name``); failures → ``failed_or_stale_units``. Per-unit timeouts isolated.
+    (``scope/name``); failures → ``failed_or_stale_units`` and ``failed_scoped_units``.
+    Per-unit timeouts isolated.
     """
     from hermes_cli.gateway import supports_systemd_services, _ensure_user_systemd_env
     if not supports_systemd_services():
@@ -1485,7 +1486,7 @@ def _restart_systemd_gateway_units(
             restarted_scoped_units.add(key)
             continue
         # Scope-qualify before the next unit; ``finally`` so a mid-pass abort keeps settled units.
-        _scope_mark = len(restarted_services)
+        _scope_mark, _failed_mark = len(restarted_services), len(failed_or_stale_units)
         try:
             _restart_one_systemd_gateway_unit(
                 svc_name,
@@ -1502,6 +1503,8 @@ def _restart_systemd_gateway_units(
             _on_unit_timeout(svc_name, exc)
         finally:
             restarted_scoped_units.update(f"{scope}/{name}" for name in restarted_services[_scope_mark:])
+            if failed_scoped_units is not None:
+                failed_scoped_units.update(f"{scope}/{name}" for name in failed_or_stale_units[_failed_mark:])
 
 
 def _unit_main_pid(scope_cmd: list, svc_name: str) -> int:
@@ -1542,6 +1545,8 @@ class _GatewayRestartOutcome:
     #: ``scope/name`` of every settled systemd unit; the fleet probe stops waiting for a state stamp
     #: once none of them is active or activating any more (the successor died, nothing will publish).
     restarted_scoped_units: set = field(default_factory=set)
+    #: ``scope/name`` of every systemd unit the restart pass recorded in ``failed_or_stale_units``.
+    failed_scoped_units: set = field(default_factory=set)
     #: Gateways that are ANCESTORS of this updater and accepted a self-restart request
     #: (``_drain_or_signal_gateway_for_update`` branch 1): they restart only after this process
     #: exits, so the fleet matrix renders them as pending instead of STALE (#119597).
@@ -1865,7 +1870,7 @@ def _restart_gateway_fleet_after_update(_pre_update_plan, gateway_mode: bool):
 
         _restart_systemd_gateway_units(
             out.restarted_services, out.failed_or_stale_units, restarted_scoped_units, _drain_budget,
-            out.self_restart_pending_pids, out.left_running_units,
+            out.self_restart_pending_pids, out.left_running_units, out.failed_scoped_units,
         )
 
         # macOS: EVERY ai.hermes.gateway* LaunchAgent (systemd parity).
