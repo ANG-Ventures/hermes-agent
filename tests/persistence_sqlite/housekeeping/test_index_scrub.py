@@ -196,6 +196,91 @@ def test_every_later_delete_in_a_store_leaves_no_row_or_marker(tmp_path, words):
         assert len(store.search.search_messages("bittern", limit=50)) == 20
 
 
+def _levels(store, index):
+    """The segments on each level of *index*, lowest first (the "structure record", row 10 of its data)."""
+    with raw_holder(store)._read_ctx() as conn:
+        block = conn.execute(f"SELECT block FROM {index}_data WHERE id=10").fetchone()[0]
+    count, at = _varint(block, 4)
+    levels = []
+    for _ in range(2):  # how many segments, a write counter
+        _, at = _varint(block, at)
+    for _ in range(count):
+        _merging, at = _varint(block, at)
+        segments, at = _varint(block, at)
+        for _ in range(3 * segments):
+            _, at = _varint(block, at)
+        levels.append(segments)
+    return levels
+
+
+def _healthy(store, index):
+    raw_holder(store)._execute_write(lambda conn: conn.execute(f"INSERT INTO {index}({index}, rank) VALUES('integrity-check', 1)"))
+
+
+def test_the_levels_of_the_indexes_do_not_grow_with_the_chats_deleted(store, tmp_path):
+    """FTS5 adds levels to an index with every merge of all of it, takes none away, and lets one message's automatic merge
+    write 64 pages for each: at 65 levels some messages took over a second beside a pass."""
+    most = _index_scrub.LEVELS_KEPT + 2
+    assert most < 20
+    for n in range(8):
+        _chat(store, f"gone {n}", f"heron{n}")
+        _delete(store, tmp_path, f"gone {n}")
+        while not store.maintenance.scrub_index(budget_s=0):
+            assert all(len(_levels(store, index)) <= most for index in INDEXES)
+        assert all(len(_levels(store, index)) <= most for index in INDEXES), n
+    for index in INDEXES:
+        _healthy(store, index)
+        assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept") | _rows_of(store, "gone")
+
+
+@pytest.mark.parametrize("clean", ["pass", "optimize"])
+def test_an_index_that_already_has_many_levels_comes_down(store, tmp_path, monkeypatch, clean):
+    """As an earlier release leaves it; a connection that has read the index before goes on finding the same messages."""
+    with monkeypatch.context() as earlier:
+        earlier.setattr(_index_scrub, "_drop_empty_levels", lambda *_: None)
+        while len(_levels(store, INDEXES[1])) < 65:
+            for index in INDEXES:
+                raw_holder(store)._execute_write(lambda conn, index=index: _index_scrub.spread_segments(conn, index))
+    find = "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'bittern'"
+    with closing(sqlite3.connect(tmp_path / "state.db")) as other:
+        assert other.execute(find).fetchone()[0] == 12
+        _delete(store, tmp_path, "gone")
+        if clean == "pass":
+            assert finish_deletes(store)
+        else:
+            assert optimize_fts(store) == len(INDEXES)
+        for index in INDEXES:
+            assert len(_levels(store, index)) <= _index_scrub.LEVELS_KEPT + 2
+            _healthy(store, index)
+            assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept")
+        assert other.execute(find).fetchone()[0] == 12
+        assert len(store.search.search_messages("bittern", limit=50)) == 12
+
+
+def test_dropping_levels_keeps_segments_their_order_and_an_open_merge(store):
+    """The empty levels go from the top; a merge that is open reads one level and writes to the next."""
+    index = INDEXES[0]
+    conn = raw_holder(store)._conn
+
+    def record(levels):
+        body = b"".join(bytes([merging, len(segments)]) + b"".join(bytes([n, 1, 1]) for n in segments) for merging, segments in levels)
+        return b"\0\0\0\7" + bytes([len(levels), sum(len(segments) for _, segments in levels), 0x81, 0x05]) + body
+
+    def dropped(block):
+        conn.execute(f"UPDATE {index}_data SET block=? WHERE id=10", (block,))
+        _index_scrub._drop_empty_levels(conn, index)
+        return conn.execute(f"SELECT block FROM {index}_data WHERE id=10").fetchone()[0]
+    none = (0, [])
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        assert dropped(record([(0, [9]), none, (0, [7, 8]), *[none] * 20, (2, [5, 6]), (0, [4]), none, none, (0, [3])])) == record(
+            [(0, [9]), none, (0, [7, 8]), *[none] * 5, (2, [5, 6]), (0, [4]), (0, [3])])
+        for unchanged in (record([(0, [2]), none, (0, [1])]), b"\0\0\0\7\xff\0\0\1" + bytes([40, 0, 0]) + bytes(80)):
+            assert dropped(unchanged) == unchanged
+    finally:
+        conn.rollback()
+
+
 def test_a_pass_clears_markers_an_earlier_merge_kept(store, tmp_path):
     rows = _marked_rows(store, tmp_path)
     assert _index_due(store) and finish_deletes(store)
