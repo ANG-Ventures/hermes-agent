@@ -183,6 +183,15 @@ def test_nested_call_is_judged_by_the_outer_call(linter, tmp_path, source, expec
     ('open(p, encoding="utf-8", errors="strict" if Path("/proc/version").exists() else "replace")', [(1, READ)]),
     ('open(f"/proc/{pid}/stat", encoding="utf-8")', []),
     ('open(file="/sys/a", encoding="utf-8")', []),
+    # Also when both calls cover the same lines (Prism 7e4add7dc4d6); a marker on the reported line covers that line.
+    ('open(open(\n    "p", encoding="utf-8",  # windows-footgun: ok\n).name)', [(1, OPEN)]),
+    ('dst.write_text(src.read_text(),  # windows-footgun: ok\n    encoding="utf-8-sig")', []),
+    # An escaped line break right before the name hides no call (Prism c02ae8167088).
+    ("run([sys.executable, '-c', \"pass\\nopen('c', 'w', encoding='utf-8-sig')\"])", [(1, WRITE)]),
+    ("run([sys.executable, '-c', \"pass\\x0aopen('c', 'w', encoding='utf-8-sig')\"])", [(1, WRITE)]),
+    ("s = ('import sys'\n     '\\nopen(\"b\")')", [(2, OPEN)]),
+    # Python ends a line on a carriage return too (Prism 3bcbdc65c418).
+    ("s = \"open('a')\\ropen('b')\"", [(1, OPEN)]),
 ])
 def test_calls_are_read_from_the_syntax_tree(linter, tmp_path, source, expected):
     path = tmp_path / "input.py"

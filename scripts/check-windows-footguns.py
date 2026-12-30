@@ -148,6 +148,8 @@ class FileCall:
     encoding: str | None  # the literal, if it is one
     may_set_encoding: bool
     names_pseudo_file: bool
+    # The call itself, and before it the string literal that holds it, if one does.
+    nodes: tuple[ast.AST, ...]
 
     def is_text_without_encoding(self) -> bool:
         return not self.may_set_encoding and any(mode is None or "b" not in mode for mode in self.modes)
@@ -753,7 +755,9 @@ _FILE_CALLS: dict[str, tuple[int | None, int, str | None]] = {
     "read_text": (None, 0, "r"),
     "write_text": (None, 1, "w"),
 }
-_FILE_CALL_HINT = re.compile(r"\b(?:open|fdopen|read_text|write_text)\s*\(")
+# In source text a name can follow an escape: the `n` of `"pass\nopen(p)"` is no part of it.
+_NAME_START = r"(?:\b|\\(?:[abfnrtv]|x\w{2}|u\w{4}|U\w{8}|[0-7]{1,3}))"
+_FILE_CALL_HINT = re.compile(_NAME_START + r"(?:open|fdopen|read_text|write_text)\s*\(")
 # Prose writes "failed open (no holders)" and "the open() call"; code has the bracket on the name and an argument.
 # "Path.read_text() needs encoding=" is prose too: a real call is on an instance.
 _EMBEDDED_CALL = re.compile(r"(?:\.|(?<!\w))(?:open|fdopen)\((?!\s*\))|(?<!\bPath)\.(?:read_text|write_text)\(")
@@ -806,6 +810,7 @@ def _file_call(node: ast.Call) -> FileCall | None:
         may_set_encoding=encoding is not None or splat,
         names_pseudo_file=opened is not None
         and any((_literal(n) or "").startswith(("/proc/", "/sys/")) for n in ast.walk(opened)),
+        nodes=(node,),
     )
 
 
@@ -854,13 +859,13 @@ def _quoted_file_calls(nodes: list[ast.AST], lines: list[str]) -> list[FileCall]
         for call in script_calls:
             start, stop = spans[call.first_line - 1] if spans else (first, last)
             # One line of the script can be written over several source lines: take the one that names the call.
-            spelled = re.compile(rf"\b{call.name.lstrip('.')}\s*\(")
+            spelled = re.compile(rf"{_NAME_START}{call.name.lstrip('.')}\s*\(")
             named = [n for n in range(start, stop + 1) for _ in spelled.finditer(lines[n - 1])] or [start]
             key = (call.name, call.first_line)
             at = named[met[key]] if len(named) == same_line[key] else named[0]
             met[key] += 1
             end = spans[call.last_line - 1][0] if spans else at + call.last_line - call.first_line
-            calls.append(replace(call, first_line=at, last_line=max(at, min(last, end))))
+            calls.append(replace(call, first_line=at, last_line=max(at, min(last, end)), nodes=(node, *call.nodes)))
     return calls
 
 
@@ -870,7 +875,7 @@ _STRING_START = re.compile(r"""(?P<prefix>[A-Za-z]{0,2})(?P<quote>\"{3}|'{3}|"|'
 def _script_line_spans(node: ast.Constant | ast.JoinedStr, script: str, lines: list[str]) -> list[tuple[int, int]] | None:
     """For each line of a string's value, the first and last source line it is written on.
 
-    None when the literal cannot be followed (a newline spelled ``\\x0a``, quotes nested in an f-string).
+    None when the literal cannot be followed (a line break spelled ``\\r`` or ``\\x0a``, quotes nested in an f-string).
     """
     first, last = node.lineno, node.end_lineno or node.lineno
     # ast counts columns in UTF-8 bytes. The text after the literal on its last line is cut off first.
@@ -909,7 +914,7 @@ def _script_line_spans(node: ast.Constant | ast.JoinedStr, script: str, lines: l
             pos += size
         pos += len(quote)
     spans.append((start or last, last))
-    return spans if len(spans) == script.count("\n") + 1 else None
+    return spans if len(spans) == len(re.split(r"\r\n|\r|\n", script)) else None
 
 
 def _script_calls(script: str) -> list[FileCall]:
@@ -964,7 +969,7 @@ def _modes(node: ast.expr) -> tuple[str | None, ...]:
     return (mode if mode is not None and _MODE_LITERAL.fullmatch(mode) else None,)
 
 
-def _multiline_subprocess_text_true(nodes: list[ast.AST]) -> list[tuple[int, int, int]]:
+def _multiline_subprocess_text_true(nodes: list[ast.AST]) -> list[tuple[int, int, int, tuple[ast.AST, ...]]]:
     """AST pass for the ``text=True`` rule: subprocess calls split over lines.
 
     The line-based rule needs ``subprocess.X(`` and ``text=True`` on the same
@@ -974,13 +979,13 @@ def _multiline_subprocess_text_true(nodes: list[ast.AST]) -> list[tuple[int, int
     span more than one line, pass literal ``text=True``, and pass neither
     ``encoding=`` nor ``**kwargs`` (encoding may be in the dict — same
     conservative skip as the open() rule). Single-line calls are left to the
-    line rule. Returns ``(text_kw_line, call_first_line, call_last_line)``.
+    line rule. Returns ``(text_kw_line, call_first_line, call_last_line, (call,))``.
     """
     aliases = {"subprocess", "_sp"}
     for node in nodes:
         if isinstance(node, ast.Import):
             aliases.update(a.asname or a.name for a in node.names if a.name == "subprocess")
-    hits: list[tuple[int, int, int]] = []
+    hits: list[tuple[int, int, int, tuple[ast.AST, ...]]] = []
     for node in nodes:
         if not isinstance(node, ast.Call) or node.end_lineno == node.lineno:
             continue
@@ -1000,7 +1005,7 @@ def _multiline_subprocess_text_true(nodes: list[ast.AST]) -> list[tuple[int, int
             continue
         if "encoding" in kwargs or None in kwargs:
             continue
-        hits.append((text_kw.lineno, node.lineno, node.end_lineno))
+        hits.append((text_kw.lineno, node.lineno, node.end_lineno or node.lineno, (node,)))
     return hits
 
 
@@ -1183,9 +1188,9 @@ def scan_file(
     # splits on \f, \v, \x1c... and would drift the report line.
     lines = re.split(r"\r\n|\r|\n", text)
     nodes = list(ast.walk(tree))
-    # (line to report, first and last line of the call, rule)
+    # (line to report, first and last line of the call, its nodes, rule)
     found = [
-        (call.first_line, call.first_line, call.last_line, fg)
+        (call.first_line, call.first_line, call.last_line, call.nodes, fg)
         for call in ([*_file_calls(nodes), *_quoted_file_calls(nodes, lines)] if call_rules else ())
         for fg in call_rules
         if fg.call_filter and fg.call_filter(call)
@@ -1193,12 +1198,12 @@ def scan_file(
     if text_rule is not None:
         found += [(*hit, text_rule) for hit in _multiline_subprocess_text_true(nodes)]
     seen = {(ln, fg.name) for ln, _, fg in matches}
-    for report, first, last, fg in found:
+    for report, first, last, call_nodes, fg in found:
         line = lines[report - 1]
         if (
             (report, fg.name) in seen
             or any(
-                SUPPRESS_MARKER.search(lines[n - 1]) and (n == report or not _in_nested_finding(n, first, last, found))
+                SUPPRESS_MARKER.search(lines[n - 1]) and (n == report or not _in_nested_finding(n, call_nodes[-1], found))
                 for n in range(first, last + 1)
             )
             or any(hint in line for hint in GUARD_HINTS)
@@ -1210,12 +1215,10 @@ def scan_file(
     return matches
 
 
-def _in_nested_finding(line: int, first: int, last: int, found: list[tuple[int, int, int, Footgun]]) -> bool:
+def _in_nested_finding(line: int, call: ast.AST, found: list[tuple[int, int, int, tuple[ast.AST, ...], Footgun]]) -> bool:
     """A suppression marker counts anywhere in its call, but one on a flagged inner call is that call's own."""
-    return any(
-        first <= inner_first <= line <= inner_last <= last and (inner_first, inner_last) != (first, last)
-        for _, inner_first, inner_last, _ in found
-    )
+    inside = set(ast.walk(call)) - {call}
+    return any(first <= line <= last and not inside.isdisjoint(nodes) for _, first, last, nodes, _ in found)
 
 
 def _line_matches(footguns: list[Footgun], text: str) -> list[tuple[int, str, Footgun]]:
