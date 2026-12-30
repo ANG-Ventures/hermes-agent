@@ -21,6 +21,7 @@ from gateway.outbound.senders import (
     SharedBotTargetRefused, _adapter_media_method, _error, _live_adapter, _media_caption_split,
     _optional_sender_kwargs, _plugin_standalone_sender, _registry_standalone_send, _resolve_slack_user_target,
     _sanitize_error_text, _send_matrix_via_adapter)
+from gateway.platforms import on_behalf
 from gateway.platforms.docker_media_paths import stage_docker_media
 from gateway.relay.holder_switch import connects_elsewhere, send_only
 from tools.context import run_async
@@ -818,6 +819,8 @@ async def _send_chunks(chunks, send_one):
                 result = outcome.failure(result)
             break
         outcome.landed(result.get("message_id") if isinstance(result, dict) else None)
+        if behalf := on_behalf.current():
+            behalf.posted += 1
     if isinstance(result, dict) and not result.get("error"):
         result = {**result, **outcome.split_fields()}
     return result
@@ -865,7 +868,7 @@ async def _send_plugin_standalone(platform_name, pconfig, chat_id, message, chun
             return await sender(pconfig, chat_id, "", thread_id=thread_id, media_files=media_files,
                                 caption=caption, **extra, **first_only)
 
-    if policy.reply_file_over and not media_files and len(chunks) > policy.reply_file_over:
+    if policy.reply_file_over and not on_behalf.current() and not media_files and len(chunks) > policy.reply_file_over:
         as_file, thread_id = await _send_reply_file_standalone(sender, pconfig, chat_id, message, thread_id, extra)
         if as_file is not None:
             return as_file
@@ -961,8 +964,11 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
         return err or await sender(pconfig, chat_id, message, thread_id=thread_id, media_files=media_files,
                                    force_document=force_document, **_optional_sender_kwargs(sender, notify=notify))
     from gateway.platforms.base import BasePlatformAdapter
-    max_len = _platform_max_length(platform)
-    chunks = BasePlatformAdapter.truncate_message(message, max_len) if max_len else [message]
+    max_len, behalf = _platform_max_length(platform), on_behalf.current()
+    room = max_len and max_len - (len(behalf.mark) + 1 if behalf else 0)
+    chunks = BasePlatformAdapter.truncate_message(message, room) if room else [message]
+    if behalf:
+        chunks = [behalf.signed(chunk) for chunk in chunks]
     policy = _standalone_send_policy(platform_name)
     if policy is not None and (policy.all_sends or (policy.mentions and mentions) or (media_files and policy.media)):
         return await _send_plugin_standalone(platform_name, pconfig, chat_id, message, chunks, media_files,

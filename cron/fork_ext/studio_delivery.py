@@ -13,7 +13,8 @@ Script jobs only: that tick runs ``--lane script``. An agent job's result goes t
 gateway, which does not have the variable.
 
 The Studio's end is ``deliver_here`` (``hermes cron deliver-run``): that computer's own ``_deliver_result``, for a job of its
-own store. The text comes from another computer, so it may name no file and reaches chats only.
+own store. The text comes from another computer, so it may name no file, reaches chats only, notifies nobody by a
+mention, and every message says which computer it is from (gateway/platforms/on_behalf.py).
 
 Never silent: a line that was not taken comes back as this run's delivery error. Without the variable nothing here runs:
 the sender is never searched for, and whether a platform works on this computer is never guessed.
@@ -27,6 +28,8 @@ import os
 import subprocess
 import sys
 from typing import Optional
+
+from gateway.platforms import on_behalf
 
 logger = logging.getLogger(__name__)
 
@@ -47,9 +50,15 @@ def hand_over(job: dict, target: dict, handed: dict, *, success: bool, for_failu
     return handed["answer"]
 
 
-def deliver_here(request: dict) -> Optional[str]:
-    """Deliver what a run on another computer printed, as this scheduler would its own. ``{id, success, failure, text}``;
-    returns the delivery error."""
+def deliver_here(request: dict, host: str) -> tuple[Optional[str], int]:
+    """Deliver what a run on ``host`` printed, as this scheduler would its own. ``{id, success, failure, text}``;
+    returns the delivery error and how many messages went out."""
+    with on_behalf.sending_for(host) as behalf:
+        error = _deliver(request)
+    return error, behalf.posted
+
+
+def _deliver(request: dict) -> Optional[str]:
     from cron.jobs import get_job
     from cron.scheduler_delivery import _deliver_result, _resolve_delivery_targets
     from gateway.platforms.base import BasePlatformAdapter

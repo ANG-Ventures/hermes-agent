@@ -5025,13 +5025,20 @@ CARRIED_FIELDS = (
 
 def carry_run(job_id: str, runtime: dict[str, Any]) -> bool:
     """Take over the last run a job made on another computer (``runs_on``, t_087e291a), so this scheduler does not run
-    that slot again. False, with nothing written, when this store knows a newer run or has no such job."""
+    that slot again. The count of a job with a run limit comes along, and a job that used up its runs there is finished
+    here. False, with nothing written, when this store knows a newer run or has no such job."""
     def apply(jobs, _i, job):
         theirs, ours = _parse_aware(runtime.get("last_run_at")), _parse_aware(job.get("last_run_at"))
         if theirs is None or (ours is not None and _instant_after(ours, theirs)):
             return False
         job.pop("pending_slot", None)
         job.update({k: runtime.get(k) for k in CARRIED_FIELDS})
+        repeat, done = job.get("repeat"), runtime.get("repeat.completed")
+        if isinstance(repeat, dict) and done is not None:
+            repeat["completed"] = done
+            _normalize_repeat_completed(job)
+            if 0 < (repeat.get("times") or 0) <= repeat["completed"]:
+                _complete_job_record(job)
         save_jobs(jobs)
         return True
 

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from cron.fork_ext import alerts_audience_gate, logs_audience_gate, logs_digest_gate, studio_delivery
+from gateway.platforms import on_behalf
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +32,13 @@ def file_elsewhere(job: dict, target: dict, handed: dict, *, success: bool, for_
     ``handed``: see studio_delivery.hand_over."""
     # A pool host has no platform of its own: the Studio's notifier decides and delivers. First, because the gates
     # below would file on this computer.
-    handed = studio_delivery.hand_over(
+    refused = studio_delivery.hand_over(
         job, target, handed, success=success, for_failure=for_failure, has_media=has_media,
         text=text)
-    if handed is not None:
-        return Filed(error=handed, landed=not handed)
+    if refused is not None:
+        return Filed(error=refused, landed=not refused)
+    behalf = on_behalf.current()  # the output of another computer: what is filed says so, as what is posted does
+    text = behalf.filed(text) if behalf else text
     line = {"platform": target["platform"], "chat_id": target["chat_id"], "thread_id": target.get("thread_id"),
             "success": success, "has_media": has_media, "text": text, "get_home": get_home}
     # #logs carries only human lines (t_2b76e2d8): an agent-audience delivery is one agent-log row (a failed run also
@@ -44,8 +47,9 @@ def file_elsewhere(job: dict, target: dict, handed: dict, *, success: bool, for_
     if logs_audience == "agent":
         return Filed(landed=bool(planned))
     # #logs is a digest, not a stream (t_42a9c32b): a green no_agent run bound for #logs joins notify.py's digest spool
-    # while it is armed. A human-audience line posts now (t_b3cb7cf7): the digest rollup is agent-audience.
-    if logs_audience != "human" and logs_digest_gate.maybe_spool(job, demoted=bool(prefix), **line):
+    # while it is armed. A human-audience line posts now (t_b3cb7cf7): the digest rollup is agent-audience. So does
+    # another computer's: the digest is posted later, by a sender that knows nothing of it.
+    if not behalf and logs_audience != "human" and logs_digest_gate.maybe_spool(job, demoted=bool(prefix), **line):
         logger.info("Job '%s': spooled for the #logs digest", job["id"])
         return Filed()
     # #alerts carries only what a human acts on (t_6a4c207a): the rest goes to the agent inbox, as notify.py's sends do.

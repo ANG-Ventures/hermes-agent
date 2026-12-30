@@ -282,6 +282,30 @@ def test_a_moved_row_takes_its_last_run_along_and_repeats_no_slot(rig):
     assert not rig.on("setup", pool, jobs.carry_run, "nobody", last(studio))
 
 
+@pytest.mark.parametrize("times, here", [(4, 2), (2, 1), (2, 2)])
+def test_a_run_limit_holds_across_a_move_out_and_back(rig, times, here):
+    """The count of runs went with nothing: a limit of 4 ran 6, a limit of 2 ran 4 (t_087e291a, second reader)."""
+    hourly = row("few", "0 * * * *", at=T0 + timedelta(hours=1), repeat={"times": times, "completed": 0})
+    studio, pool = rig.store("studio", [hourly]), rig.store("pool", [{**hourly, "runs_on": "msa2-1"}])
+
+    def carry(source, target):
+        job = rig.on("setup", source, jobs.get_job, "few")
+        return rig.on("setup", target, jobs.carry_run, "few", {**job, "repeat.completed": job["repeat"]["completed"]})
+
+    def hours(host, home, start, end, **kwargs):
+        for hour in range(start, end):
+            rig.now = T0 + timedelta(hours=hour, seconds=30)
+            rig.tick(host, home, **kwargs)
+
+    hours("mac-studio", studio, 0, here + 1)
+    assert carry(studio, pool)
+    hours("msa2-1", pool, here + 1, 5, named_rows_only=True)
+    assert carry(pool, studio)
+    hours("mac-studio", studio, 5, 12)
+    assert len(rig.ran) == times
+    assert rig.on("setup", studio, jobs.get_job, "few")["state"] == "completed"
+
+
 def test_a_named_rows_tick_frees_its_lock_while_a_job_runs(rig, monkeypatch):
     """The next tick is another process a minute later: a slow job must not make it skip the others."""
     home = rig.store("pool", [row("slow", runs_on="msa2-1")])

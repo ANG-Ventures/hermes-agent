@@ -425,11 +425,14 @@ def cron_tick(lane="all", named_rows_only=False):
     return 0
 
 
-def cron_deliver_run():
-    """Deliver the output of a run another computer made of a job of this store (JSON on stdin, t_087e291a)."""
+def cron_deliver_run(host):
+    """Deliver the output of a run ``host`` made of a job of this store (JSON on stdin, t_087e291a). Says on stdout how
+    many messages went out, also when some did not."""
     from cron.fork_ext.studio_delivery import deliver_here
 
-    if error := deliver_here(json.load(sys.stdin)):
+    error, posted = deliver_here(json.load(sys.stdin), host)
+    print(f"posted {posted}")
+    if error:
         print(f"not delivered: {error}", file=sys.stderr)
         return 1
     return 0
@@ -440,7 +443,8 @@ def cron_carry_run():
     from cron.jobs import carry_run
 
     for job_id, runtime in json.load(sys.stdin).items():
-        print(f"{job_id}: {'taken over' if carry_run(job_id, runtime) else 'kept: the run known here is newer'}")
+        runs = f", {runtime['repeat.completed']} runs counted" if "repeat.completed" in runtime else ""
+        print(f"{job_id}: {f'taken over{runs}' if carry_run(job_id, runtime) else 'kept: the run known here is newer'}")
     return 0
 
 
@@ -1588,7 +1592,7 @@ _CRON_SUBCOMMANDS = {
     "doctor": lambda a: cron_doctor(),
     "runtime-export": lambda a: cron_runtime_export(a),
     "tick": lambda a: cron_tick(getattr(a, "lane", "all"), getattr(a, "named_rows_only", False)),
-    "deliver-run": lambda a: cron_deliver_run(),
+    "deliver-run": lambda a: cron_deliver_run(a.host),
     "carry-run": lambda a: cron_carry_run(),
     "runner": lambda a: cron_runner(a),
     "runs": lambda a: cron_runs(getattr(a, "job_id", None), getattr(a, "limit", 20)) or 0,

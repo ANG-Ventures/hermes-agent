@@ -369,13 +369,13 @@ What they do:
   that the job's `runs_on` does not name. When that computer has no chat platform, set
   `HERMES_CRON_DELIVERY_COMMAND` to the absolute path of a Python program that makes its Discord and
   Telegram deliveries (one JSON request on stdin: the job's id, how the run ended and its text, never a
-  chat; exit 0 = delivered). The main computer answers it with `hermes cron deliver-run`, which delivers to
-  the chats of its own copy of the job. It covers the script jobs
+  chat; exit 0 = delivered). The main computer answers it with `hermes cron deliver-run --from HOST`, which delivers
+  to the chats of its own copy of the job; every message ends in `-# from HOST`, and no mention in it notifies anyone. It covers the script jobs
   (`--lane script`) of a tick started with it: an agent job's result is queued for the gateway, which
   does not hand it over. The main computer's `suppress_warning_notifications` applies to those
   deliveries, this computer's does not. A `--named-rows-only` tick lets the next one start while its jobs
-  run. `hermes cron carry-run` takes over a job's last run (JSON on stdin) when the job moves between
-  computers, so an old slot does not run again.
+  run. `hermes cron carry-run` takes over a job's last run and its count of runs (JSON on stdin) when
+  the job moves between computers, so an old slot does not run again and a `repeat` limit holds across both.
 
 **Name-based lookup.** The mutating verbs (`pause`, `resume`, `run`, `cancel`, `remove`, `edit`) plus the agent's `cronjob_manage` tool now accept a job **name** (case-insensitive) in place of the hex ID. The agent and CLI both prefer an exact ID match if one exists; ambiguous name matches (multiple jobs sharing the same name) are refused with the full list of candidate IDs so you can pick one explicitly. Names are not unique, so this guard is load-bearing — it prevents silently mutating the wrong job when two share a name.
 

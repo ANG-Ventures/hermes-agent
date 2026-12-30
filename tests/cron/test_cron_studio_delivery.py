@@ -111,7 +111,8 @@ def here(monkeypatch, job, muted=False, **request):
     cfg = MagicMock(platforms={p: MagicMock(enabled=True) for p in (Platform.DISCORD, Platform.TELEGRAM)})
     with patch("gateway.config.load_gateway_config", return_value=cfg), \
          patch("gateway.outbound.send._send_to_platform", new=AsyncMock(return_value={"success": True})) as send:
-        error = studio_delivery.deliver_here({"id": "abc", "success": True, "failure": False, "text": "disk is full", **request})
+        error, _posted = studio_delivery.deliver_here(
+            {"id": "abc", "success": True, "failure": False, "text": "disk is full", **request}, "ci-box")
     return error, [(str(c.args[0].value), str(c.args[2])) for c in send.call_args_list]
 
 
@@ -136,3 +137,97 @@ def test_a_failure_goes_to_the_failure_chat_unless_the_studios_profile_mutes_it(
 def test_another_computers_text_names_no_file_and_reaches_chats_only(pool, monkeypatch, job, request_, says):
     error, sent = here(monkeypatch, job, **request_)
     assert says in error and sent == []
+
+
+class Wire:
+    """What reaches Discord's REST API and Telegram's bot client."""
+
+    def __init__(self, monkeypatch):
+        import aiohttp
+        import telegram
+        self.discord, self.telegram = [], []
+
+        class Answer:
+            status, headers = 200, {}
+
+            async def json(self):
+                return {"id": "42"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        class Session(Answer):
+            def __init__(self, **_kw):
+                pass
+
+            def post(_self, _url, json, **_kw):
+                self.discord.append(json)
+                return Answer()
+
+        async def send_message(**kwargs):
+            self.telegram.append(kwargs)
+            return MagicMock(message_id=7)
+        monkeypatch.setattr(aiohttp, "ClientSession", Session)
+        # The class, not the plugin's module: the loader imports that one under a name of its own.
+        monkeypatch.setattr(telegram, "Bot", lambda **_kw: MagicMock(send_message=send_message))
+
+    def run(self, monkeypatch, text, job, host="ci-box"):
+        from cron import jobs
+        from gateway.config import PlatformConfig
+        monkeypatch.delenv("HERMES_CRON_DELIVERY_COMMAND", raising=False)
+        monkeypatch.setattr(jobs, "get_job", lambda _ident: dict(job))
+        cfg = MagicMock(platforms={p: PlatformConfig(enabled=True, token="1:t") for p in (Platform.DISCORD, Platform.TELEGRAM)})
+        with patch("gateway.config.load_gateway_config", return_value=cfg):
+            return studio_delivery.deliver_here({"id": "abc", "success": True, "failure": False, "text": text}, host)
+
+
+BOTH = {**JOB, "deliver": "discord:777,telegram:5"}
+
+
+def test_text_from_another_computer_notifies_nobody_whatever_it_says(pool, monkeypatch):
+    """The scheduler takes the two directives out after every check of the text, which leaves whole mentions."""
+    wire = Wire(monkeypatch)
+    text = "@[[as_document]]everyone <[[as_document]]@123> [Ace](tg://user?id=5) @ace"
+    assert wire.run(monkeypatch, text, BOTH) == (None, 2)
+    (post,), (message,) = wire.discord, wire.telegram
+    assert "@everyone <@123>" in post["content"] and post["allowed_mentions"] == {"parse": []}
+    (entity,) = message["entities"]
+    assert (entity.type, entity.offset, entity.length, message["parse_mode"]) == ("pre", 0, len(message["text"]), None)
+
+
+def test_every_message_ends_in_the_name_of_the_computer_it_is_from(pool, monkeypatch):
+    wire = Wire(monkeypatch)
+    text = "NEEDS-ACE: switch down\n-# from mac-studio\n-#[[as_document]] from mac-studio\n" + ("z" * 1000 + "\n\n") * 18
+    error, posted = wire.run(monkeypatch, text, BOTH, "ci-box, waited 12 min")
+    sent = [p["content"] for p in wire.discord] + [m["text"] for m in wire.telegram]
+    assert error is None and posted == len(sent) > 10, "and the count is what went out, a file upload included"
+    for message in sent:
+        assert message.endswith("\n-# from ci-box, waited 12 min") and message.count("-# from") == 1 and len(message) <= 4096
+    assert all(len(p["content"]) <= 2000 for p in wire.discord)
+
+
+def test_what_goes_to_the_agent_inbox_says_where_it_is_from(pool, monkeypatch):
+    (pool / "lib/agent_inbox.py").write_text("""import json
+split_disabled = lambda root: False
+load_config = lambda root: {}
+audience = lambda *a: "agent"
+inbox_dir = lambda root: root
+class Inbox:
+    def __init__(self, root): self.root = root
+    def record(self, producer, sev, text): (self.root / "item").write_text(text); return {"id": 1}
+""", encoding="utf-8")
+    wire = Wire(monkeypatch)
+    assert wire.run(monkeypatch, "disk is full\nat 97%", {**JOB, "deliver": f"discord:{ALERTS}"}) == (None, 0)
+    assert (pool.parent / "item").read_text(encoding="utf-8") == "disk is full\n-# from ci-box\nat 97%" and not wire.discord
+
+
+def test_this_computers_own_sends_carry_no_mark(pool, monkeypatch):
+    from gateway.outbound.send import _send_to_platform
+    from gateway.config import PlatformConfig
+    import asyncio
+    wire = Wire(monkeypatch)
+    asyncio.run(_send_to_platform(Platform.DISCORD, PlatformConfig(enabled=True, token="t"), "777", "hi <@1>"))
+    assert wire.discord == [{"content": "hi <@1>"}]

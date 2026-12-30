@@ -14,6 +14,7 @@ import re
 from types import SimpleNamespace
 
 from agent.redact import redact_sensitive_text
+from gateway.platforms import on_behalf
 from plugins.platforms.telegram.rich_code_regions import strip_code
 from plugins.platforms.telegram.telegram_send_errors import SAME_REQUEST_ATTEMPTS, is_entity_parse_error
 from pm import install_hint
@@ -365,6 +366,33 @@ def _rich_send_result(rich, chat_id, outcome) -> dict:
     return outcome.failure(_error(f"Telegram send failed: {rich.error}"), never_sent=never_sent)
 
 
+async def _send_literal(bot, chat_id, message, behalf, text_kwargs, outcome) -> dict:
+    """``message`` as preformatted text: Telegram makes no mention and no link inside a ``pre`` entity."""
+    from telegram import MessageEntity  # ty: ignore[missing-module-member]
+    from gateway.platforms.base import BasePlatformAdapter, utf16_len
+    last_id = None
+    for chunk in BasePlatformAdapter.truncate_message(message, 4096 - utf16_len(behalf.mark) - 1, len_fn=utf16_len):
+        text = behalf.signed(chunk)
+        whole = [MessageEntity(MessageEntity.PRE, 0, utf16_len(text))]
+        sent = await _telegram_send_text_chunk(
+            bot, chat_id, text, None, True, {**text_kwargs, "entities": whole}, outcome=outcome)
+        last_id = getattr(sent, "message_id", None)
+        outcome.landed(last_id)
+        behalf.posted += 1
+    return _success(chat_id, message_id=str(last_id), **outcome.split_fields())
+
+
+async def _send_text_whole(bot, extra, chat_id, message, text_kwargs, outcome, **rich_kwargs) -> dict | None:
+    """The finished result when the text needs none of the formatting and chunking below: a send for another
+    computer, or a rich message. None: send it the usual way."""
+    from plugins.platforms.telegram.telegram_ids import normalize_telegram_chat_id
+    from plugins.platforms.telegram.telegram_outbound import send_rich_standalone
+    if behalf := on_behalf.current():
+        return await _send_literal(bot, normalize_telegram_chat_id(chat_id), message, behalf, text_kwargs, outcome)
+    rich = await send_rich_standalone(bot, extra, chat_id, message, **rich_kwargs)
+    return None if rich is None else _rich_send_result(rich, chat_id, outcome)
+
+
 async def _send_telegram(token, chat_id, message, media_files=None, thread_id=None, disable_link_previews=False,
                          force_document=False, extra=None, notify=None):
     """One-shot Telegram Bot API send over the platform's ``extra`` (base_url, proxy, fallback IPs,
@@ -382,8 +410,7 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
     last_msg, outcome = None, DeliveryOutcome()
     try:
         from plugins.platforms.telegram.telegram_outbound import (
-            is_visually_empty, notification_kwargs, resolve_notifications_mode, send_album_standalone,
-            send_rich_standalone)
+            is_visually_empty, notification_kwargs, resolve_notifications_mode, send_album_standalone)
         if is_visually_empty(message):
             message = ""  # invisible-only text would land as an empty bubble
         formatted, send_parse_mode, _has_html = _telegram_format(message)
@@ -400,10 +427,11 @@ async def _send_telegram(token, chat_id, message, media_files=None, thread_id=No
         text_kwargs = {**thread_kwargs, **({"disable_web_page_preview": True} if disable_link_previews else {})}
         warnings, _tg_caption = [], None
         if message and not media_files:
-            rich = await send_rich_standalone(bot, {**(extra or {}), "disable_link_previews": disable_link_previews},
-                                              chat_id, message, thread_id=thread_id, notify=notify)
-            if rich is not None:
-                return _rich_send_result(rich, chat_id, outcome)
+            whole = await _send_text_whole(
+                bot, {**(extra or {}), "disable_link_previews": disable_link_previews}, chat_id, message, text_kwargs,
+                outcome, thread_id=thread_id, notify=notify)
+            if whole is not None:
+                return whole
         # MEDIA caption rides on the bubble as its *formatted* caption; formatting can inflate a
         # raw <1024 string past Telegram's cap, so re-check in UTF-16 units.
         _cap, _ = _media_caption_split(message, media_files)
