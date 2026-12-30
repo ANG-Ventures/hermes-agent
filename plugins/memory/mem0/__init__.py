@@ -2199,8 +2199,8 @@ class Mem0MemoryProvider(MemoryProvider):
             job.done.set()
 
     def _consume_turn_handle(self, handle: "_TurnSearch", query: str, session_id: Any = "") -> str:
-        """Serve the turn that holds ``handle``, once. Wait for its own search up to its deadline,
-        never past it; a ready result is used whenever it finished. Timeout, error or a search that
+        """Serve the turn that holds ``handle``, once. Wait for its own search up to its deadline
+        (and ``prefetch_grace_ms``); a ready result is used whenever it finished. Timeout, error or a search that
         never ran: no mem0 block. Only this wait moves the breaker. The document block is the one
         warmed for the handle's own non-empty session id, injected only when the consuming call's
         ``session_id`` is that same id (a rotated or emptied id gets none); a busy turn gets none."""
@@ -2216,7 +2216,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._log_turn_wait(handle, "mismatch")
             else:
                 t0 = time.monotonic()
-                finished = handle.done.wait(timeout=max(0.0, handle.deadline - t0))
+                finished = handle.wait((self._config or {}).get("prefetch_grace_ms"))
                 waited = time.monotonic() - t0
                 if not finished:
                     # Same as a join timeout: a store that never answers trips the breaker.
@@ -2229,7 +2229,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     mem0_text = handle.result or ""
                     if handle.answered:
                         self._recall_side()._record_success()
-                    self._log_turn_wait(handle, "ok", waited, f" late={handle.late}" if handle.late else "")
+                    self._log_turn_wait(handle, "ok", waited, handle.marks())
         mem0_block = f"## Fleet Memory\n{mem0_text}" if mem0_text else ""
         if handle.docs is not None:
             own = handle.query == query and handle.session_id and session_id == handle.session_id
@@ -3402,9 +3402,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     @staticmethod
     def _restored(done: Any) -> dict:
-        """For the reply and the ledger: the facts that the restore of a whole document brought back (``hindsight_curate``)."""
-        ids = done.get("facts_restored") if isinstance(done, dict) else None
-        return {"facts_restored": ids} if ids else {}
+        """For the reply and the ledger: how many facts a restore brought back (Hindsight), and which, of a document (``hindsight_curate``)."""
+        return {k: done[k] for k in ("facts", "facts_restored") if k in done} if isinstance(done, dict) else {}
 
     def _restore(self, client, mid, **change) -> Any:
         """The change itself. One that stops halfway names its facts too: the same call again names only the rest."""
@@ -3434,9 +3433,9 @@ class Mem0MemoryProvider(MemoryProvider):
             if not done.get("facts"):
                 return json.dumps({"tool": "memory_forget", "result": "not forgotten — no-op", "id": mid})
             named = self._restored(done)
-            self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, "facts": done["facts"], **named, "outcome": "ok"})
+            self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, **named, "outcome": "ok"})
             self._record_success()
-            return json.dumps({"tool": "memory_forget", "result": "restored", "id": mid, "facts": done["facts"], **named})
+            return json.dumps({"tool": "memory_forget", "result": "restored", "id": mid, **named})
         original = meta.get("original_text")
         if not original:
             # fall back to history()
@@ -3455,10 +3454,11 @@ class Mem0MemoryProvider(MemoryProvider):
         meta.update({"forgotten": False, "restored_at": time.time(), "restored_by": self._agent_id})
         meta.pop("original_text", None)
         named = self._restored(self._restore(client, mid, text=original, metadata=meta))
-        self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": 1, **named, "outcome": "ok"})
+        back = named.get("facts") != 0   # 0: the store keeps all of it hidden, as a scrubbed secret
+        self._ledger_append({"op": "restore", "mode": "id", "id": mid, "rows": int(back), **named, "outcome": "ok" if back else "noop"})
         self._record_success()
-        return json.dumps({"tool": "memory_forget", "result": "restored", "id": mid, **named,
-                           **self._was(original, "text")})
+        return json.dumps({"tool": "memory_forget", "result": "restored" if back else "nothing eligible to restore", "id": mid, **named,
+                           **(self._was(original, "text") if back else {})})
 
     # --- delete handler ------------------------------------------------------
 

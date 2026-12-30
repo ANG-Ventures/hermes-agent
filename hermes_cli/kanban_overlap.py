@@ -267,8 +267,8 @@ def find_overlaps(
     threshold: int = OVERLAP_THRESHOLD,
 ) -> list[dict]:
     """Cards from another origin session in the window that share the incident."""
-    from .kanban_db_notify import homes_mode
-    from .kanban_db import conversation_ids, recorded_creator_session
+    from .kanban_db_notify import conversation_ids, homes_mode
+    from .kanban_db import recorded_creator_session
 
     typed = homes_mode() == "on"
     if typed and task_id:

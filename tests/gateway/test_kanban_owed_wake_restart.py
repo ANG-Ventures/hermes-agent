@@ -141,20 +141,22 @@ def test_away_owner_round_trip(rig, monkeypatch):
 
     block(rig)
     calls = []
-    pointer = object()
+    pointer = coordinator.Pointer(state=coordinator.AWAY, home="b-host", ssh="b")
+
+    readers = {"gateway-wakes": kanban_wakes.gateway_op, "notify-owner-scan": owner.home_scan}
 
     def rpc(reader, target, **kwargs):
-        assert target is pointer and coordinator.READERS[reader] == "hermes_cli.kanban_wakes:gateway_op"
-        calls.append(kwargs["action"])
+        assert target is pointer
+        calls.append(kwargs.get("action", reader))
         with monkeypatch.context() as m:
             m.setattr(coordinator, "away", lambda: None)
-            answer = kanban_wakes.gateway_op(**json.loads(json.dumps(kwargs)))
+            answer = readers[reader](**json.loads(json.dumps(kwargs)))
         return json.loads(json.dumps(answer))
 
     monkeypatch.setattr(coordinator, "away", lambda: pointer)
     monkeypatch.setattr(coordinator, "at_home", rpc)
     assert scan(rig) == 1
-    assert calls == ["pending", "scan", "card", "owner", "finish"]
+    assert calls == ["pending", "notify-owner-scan", "card", "owner", "finish"]
 
 
 def test_control_metadata(rig):
@@ -275,8 +277,10 @@ def test_structured_board_overrides_rendered_claim():
     from gateway import kanban_wake_freshness as fresh
     text = ("[obligations] card t_aaa has 1 open decision(s); claim one to hold it:\n"
             "- ob_abc (open): choose\n  claim: hermes kanban --board default obligation claim ob_abc")
-    _, meta = fresh.obligation_wake(text, board="ops", detail=dict(card_id="t_aaa", obligation_ids=["ob_abc"]))
-    assert [row["board"] for row in meta[fresh.OBLIGATION_META_KEY]["rows"]] == ["ops"]
+    sent, meta = fresh.obligation_wake(text, board="ops", detail=dict(card_id="t_aaa", obligation_ids=["ob_abc"]))
+    row, = meta[fresh.OBLIGATION_META_KEY]["rows"]
+    assert row["board"] == "ops" and sent == meta[fresh.OBLIGATION_META_KEY]["text"]
+    assert "hermes kanban --board ops obligation claim ob_abc" in sent and "--board default" not in sent
 
 
 def test_structured_control_preserves_claim_rows():

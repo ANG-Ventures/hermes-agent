@@ -4173,7 +4173,7 @@ def dispatch_once(conn: sqlite3.Connection, **kwargs) -> DispatchResult:
     """One dispatcher tick (:func:`_dispatch_once_steps`) inside a tick step scope (t_97a78e19): the result's
     ``steps_ms`` is where this board's tick wall went, and an enclosing gateway tick scope receives the same steps."""
     from hermes_cli import kanban_tick_steps as _kts
-    with _kts.scope() as steps:
+    with _kts.scope() as steps, _kb.release_tick():
         result = _dispatch_once_steps(conn, **kwargs)
     if result is not None:
         result.steps_ms = {k: round(v, 3) for k, v in sorted(steps.items())}
@@ -4928,7 +4928,7 @@ def _workspace_binds(conn, rows, *, dry_run: bool = False) -> dict:
         tid = r["id"]
         of = _kb._row_get(r, "workspace_of")
         if of:
-            owner, host = _kbw.resolve_bind(conn, of)
+            owner, host = _kbw.resolve_bind(conn, of, r["workspace_path"])
             prow = conn.execute("SELECT status, workspace_path FROM tasks WHERE id = ?",
                                 (owner,)).fetchone()
             gone = prow is None or (host is None and prow[0] in _kbw._TERMINAL_STATUSES and not (
