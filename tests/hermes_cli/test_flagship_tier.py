@@ -250,6 +250,7 @@ NOVA = ("claude-nova-9-1", "claude-nova-9.1", "anthropic/claude-nova-9-1", "anth
     "anthropic/claude-nova-9-1-20261227", "claude-nova-9.1-20261227", "anthropic/claude-nova-9-1-20261227:free",
     "anthropic:claude-nova-9-1:free", "anthropic:claude-nova-9-1", "openai:claude-nova-9-1",
     "unloaded-lane:claude-nova-9-1:free", "openrouter:anthropic/claude-nova-9-1:free",
+    "openrouter/anthropic/claude-nova-9-1",
 ])
 def test_a_dated_or_provider_prefixed_row_bans_the_model_and_no_other(home, key):
     _rows(home, {key: {"tier": "flagship"}})
@@ -294,6 +295,9 @@ def test_a_respelled_row_keeps_the_ban_until_it_says_another_tier(home, old, new
 
 @pytest.mark.parametrize("old, new, lifted", [
     ("anthropic/claude-nova-9-1", "other/claude-nova-9-1", False), ("claude-nova-9-1", "other/claude-nova-9-1", False),
+    ("openrouter/anthropic/claude-nova-9-1", "openrouter:anthropic/claude-nova-9.1", True),
+    ("openrouter:anthropic/claude-nova-9-1", "openrouter/anthropic/claude-nova-9.1", True),
+    ("openrouter/anthropic/claude-nova-9-1", "openrouter/other/claude-nova-9-1", False),
     ("anthropic/claude-nova-9-1", "claude-nova-9.1", True), ("claude-nova-9-1", "anthropic/claude-nova-9.1", True),
 ])
 def test_only_a_row_of_the_same_vendor_lifts_a_kept_ban(home, old, new, lifted):
@@ -304,11 +308,13 @@ def test_only_a_row_of_the_same_vendor_lifts_a_kept_ban(home, old, new, lifted):
         assert (mp.flagship_model_match(old, {}) is None) is lifted, left
 
 
-def test_a_typo_beside_a_standing_standard_row_lifts_no_ban(home):
+def test_a_typo_or_a_deleted_row_beside_a_standing_standard_row_lifts_no_ban(home):
     other = {"anthropic/claude-nova-9.1": {"tier": "standard"}}
-    for word in ("flagship", "flaghsip", None):
-        _rows(home, {"claude-nova-9-1": {"tier": word}, **other})
-        assert mp.flagship_model_match("claude-nova-9-1", {}) == "tier: flagship", word
+    for row in ({"tier": "flagship"}, {"tier": "flaghsip"}, {"tier": None}, None):  # None: the row is deleted
+        _rows(home, {**({"claude-nova-9-1": row} if row else {}), **other})
+        assert mp.flagship_model_match("claude-nova-9-1", {}) == "tier: flagship", row
+    _rows(home, {"claude-nova-9-1": {"tier": "standard"}, **other})
+    assert mp.flagship_model_match("claude-nova-9-1", {}) is None
 
 
 @pytest.mark.parametrize("key", [f"custom:box:{NEW}", f"custom:box:{NEW}:free", f"custom:box:openai/{NEW}"])

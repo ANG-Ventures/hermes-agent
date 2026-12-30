@@ -521,7 +521,7 @@ def _known_tier(key: str, row: Any) -> Optional[str]:
 def _remember_tiers(table: Any) -> None:
     """Record the known tiers of ``table`` in ``_tier_memo``. A model keeps its last one until a row for it says
     another known tier: a typo, a missing tier or a dropped row lifts no ban (t_9fb77209). Another spelling of the
-    key (:func:`_answers_for`) says it too; while the old row is still there, only with a tier new in this read."""
+    key (:func:`_answers_for`) says it too, but only with a tier that is new in this read."""
     from hermes_constants import get_default_hermes_root
 
     if not isinstance(table, dict):
@@ -531,8 +531,8 @@ def _remember_tiers(table: Any) -> None:
     read = {key: tier for key, row in rows.items() if (tier := _known_tier(key, row))}
     last = _tier_memo.get(root, {})
     new = [key for key, tier in read.items() if last.get(key) != tier]
-    kept = {key: tier for key, tier in last.items() if key not in read
-            and not any(_answers_for(other, key) for other in (new if key in rows else read))}
+    kept = {key: tier for key, tier in last.items()
+            if key not in read and not any(_answers_for(other, key) for other in new)}
     _tier_memo[root] = kept | read
 
 
@@ -741,8 +741,9 @@ def _answers_for(new: str, old: str) -> bool:
 def _row_model(key: str) -> tuple[str, frozenset[str]]:
     """``(vendor/, the bare names of the model)`` of a row key: ``anthropic:claude-nova-9.1-20261227:free`` is
     ``claude-nova-9-1`` and its dated id. A ``:`` splits off a provider when a slash or a second ``:`` follows
-    it or its left side is one, else it starts the tag; config says which ``custom:<name>:`` exist. A ``-900k`` key names only that alias. A provider's name
-    is never a model."""
+    it or its left side is one, else it starts the tag; config says which ``custom:<name>:`` exist. A provider
+    before a vendor is a lane too: ``openrouter/anthropic/x`` is ``anthropic/x``, but ``openrouter/auto`` keeps its
+    vendor. A ``-900k`` key names only that alias. A provider's name is never a model."""
     from agent.model_identity import _spellings
     from agent.model_metadata import _codex_variant_base
     from hermes_cli.models import parse_model_input
@@ -750,11 +751,14 @@ def _row_model(key: str) -> tuple[str, frozenset[str]]:
     if key.startswith("custom:"):
         key = parse_model_input(key, "")[1]
     vendor, slash, base = key.rpartition("/")
+    vendor = vendor.rpartition(":")[2]
+    while "/" in vendor and _is_provider_name(vendor.partition("/")[0]):
+        vendor = vendor.partition("/")[2]
     while not slash and ":" in base and (base.count(":") > 1 or _is_provider_name(base.partition(":")[0])):
         base = base.partition(":")[2]
     base = base.partition(":")[0]
     names = [base] if _codex_variant_base(base) else _spellings(base)
-    return vendor.rpartition(":")[2] + slash, frozenset(_undotted(n) for n in names if n and not _is_provider_name(n))
+    return vendor + slash, frozenset(_undotted(n) for n in names if n and not _is_provider_name(n))
 
 
 #: ``bound home -> (state, {(model, provider): tier})``: :func:`registry_tier` runs for every candidate card of a
