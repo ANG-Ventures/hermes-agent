@@ -550,9 +550,10 @@ def test_undo_leaves_shadow_edges_alone(board, capsys):
     assert not board.execute("SELECT 1 FROM task_link_releases").fetchone()
 
 
+@pytest.mark.usefixtures("kanban_home")
 @pytest.mark.parametrize("broken", ["default", "second"])
-def test_undo_goes_on_past_a_broken_board(kanban_home, capsys, broken):
-    switch(kanban_home, "on")
+def test_undo_goes_on_past_a_broken_board(capsys, broken):
+    switch(kb.kanban_home(), "on")
     kb.create_board("second")
     healthy = "second" if broken == "default" else "default"
     with kb.connect_closing(board=healthy) as conn:
@@ -562,7 +563,7 @@ def test_undo_goes_on_past_a_broken_board(kanban_home, capsys, broken):
     for side in ("-wal", "-shm"):
         bad.with_name(bad.name + side).unlink(missing_ok=True)
     bad.write_bytes(b"not a database" * 500)
-    switch(kanban_home, "off")
+    switch(kb.kanban_home(), "off")
     rc, said = undo(capsys, "records", "landing-undo", "--apply")
     assert rc == 1 and f"{bad}: nothing changed" in said
     with kb.connect_closing(board=healthy) as conn:
