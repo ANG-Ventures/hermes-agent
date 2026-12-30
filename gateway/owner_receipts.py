@@ -130,7 +130,7 @@ class OwnerReceipts:
         self.signer, self.ledger, self.profile, self.owner_ids = signer, ledger, profile, owner_ids
         self._seen: dict[tuple[str, str, str, str, str], float] = {}  # what was signed, so a repeated sync signs nothing twice
         self._pending: set[tuple[str, str, str, str]] = set()  # messages being read back
-        self._reading: set[asyncio.Task] = set()
+        self._reading: set[asyncio.Future] = set()
         self._unwritten: list[bytes] = []  # lines the disk refused so far; only the disk thread touches it
         self._disk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="owner-receipts")  # in order, off the loop
         ledger.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -188,7 +188,14 @@ class OwnerReceipts:
     async def _confirm(self, key: tuple[str, str, str, str], row: dict, read_back: ReadBack) -> None:
         platform, profile, chat_id, message_id = key
         try:
-            live = Live(*await asyncio.wait_for(read_back(chat_id, message_id), READ_BACK_S))
+            # Never cancelled: discord.py 2.7.1 blocks its client for good when a request that waits out a global rate
+            # limit is. After the timeout it ends by itself, and what it answers then is dropped.
+            asked = asyncio.ensure_future(read_back(chat_id, message_id))
+            self._reading.add(asked)
+            asked.add_done_callback(self._read)
+            if not (await asyncio.wait({asked}, timeout=READ_BACK_S))[0]:
+                raise TimeoutError
+            live = Live(*asked.result())
             why = _mismatch(row, live) or ("" if key in self._pending else "it was edited or deleted meanwhile")
             if not why:
                 self.add(platform, profile, {**row, "read_back": {
@@ -200,6 +207,11 @@ class OwnerReceipts:
             self._pending.discard(key)
         if why:
             logger.warning("owner receipts: none for %s message %s in %s: %s", platform, message_id, chat_id, why)
+
+    def _read(self, asked: asyncio.Future) -> None:
+        self._reading.discard(asked)
+        if not asked.cancelled():
+            asked.exception()  # taken here, or asyncio logs a late one with its traceback
 
     def add(self, platform: str, profile: str, row: dict) -> None:
         now = time.time()

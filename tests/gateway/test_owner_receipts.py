@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import gc
 import hashlib
 import json
 import shutil
@@ -474,6 +475,33 @@ async def test_an_api_that_never_answers_gives_no_receipt(book, caplog, monkeypa
     await _discord_socket(book, asyncio.Event().wait)(_discord())
     assert _rows(book) == []
     assert "TimeoutError" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late", [_live(), _Refused("restart it")])
+async def test_a_read_back_that_is_given_up_on_is_never_cancelled(book, caplog, monkeypatch, late):
+    """discord.py blocks every later request of the client when a request that waits out a global rate limit is cancelled."""
+    monkeypatch.setattr(owner_receipts, "READ_BACK_S", 0.01)
+    api, ended = asyncio.Event(), []
+
+    async def slow():
+        try:
+            await api.wait()
+        except asyncio.CancelledError:
+            ended.append("cancelled")
+            raise
+        ended.append("answered")
+        return late
+
+    await _discord_socket(book, slow)(_discord())
+    assert ended == [] and len(book._reading) == 1  # given up on, still running, and held so that it is not collected
+    api.set()
+    await asyncio.wait(book._reading)
+    await asyncio.sleep(0)
+    gc.collect()  # an error nobody took would be logged here
+    assert ended == ["answered"] and not book._reading
+    assert _rows(book) == []
+    assert ["TimeoutError" in r.getMessage() for r in caplog.records] == [True]
 
 
 @pytest.mark.asyncio
