@@ -794,7 +794,11 @@ def decide_rebuild_for_agent(agent: Any, *, user_route: bool = False) -> str:
     ``user_route`` (the user just ran ``/model``): close every active episode on
     the lineage and start on the requested primary, never resume."""
     try:
-        if not user_route and leave_refused_primary(agent):
+        if user_route:  # before the sticky switch: this memory does not depend on it
+            from agent.context_ceilings import forget_refusals
+
+            forget_refusals(fss.lineage_root_for_agent(agent))
+        elif leave_refused_primary(agent):
             return "resume"
         if not sticky_policy_enabled():
             return "primary"

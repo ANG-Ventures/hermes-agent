@@ -53,11 +53,13 @@ class Rig:
     def serve(self, agent, kwargs):
         route = (agent.provider, agent.model)
         self.calls.append(route)
-        if self.refuses(route, len(kwargs["messages"])):
+        refused = self.refuses(route, len(kwargs["messages"]))
+        if refused:
+            error = refused if isinstance(refused, dict) else self.error
             request = httpx.Request("POST", "https://relay.example/v1/chat/completions")
             raise openai.BadRequestError(
-                f"Error code: 400 - {{'error': {self.error}}}", body=self.error,
-                response=httpx.Response(400, request=request, json={"error": self.error}))
+                f"Error code: 400 - {{'error': {error}}}", body=error,
+                response=httpx.Response(400, request=request, json={"error": error}))
         message = SimpleNamespace(content=f"served by {route[0]}", tool_calls=None)
         return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")],
                                model=route[1], usage=None)
@@ -205,6 +207,54 @@ def test_a_chain_walked_to_its_end_is_open_again_on_the_next_turn():
     rig.refuses = lambda route, _: route != BACKUP
     assert rig.turn(agent, _history(1_000))["final_response"] == "served by prov-b"
     assert PRIMARY not in rig.calls[3:]
+
+
+MEASURED = {"type": "invalid_request_error", "code": "context_length_exceeded",
+            "message": "prompt is too long: 250000 tokens > 128000 maximum"}
+
+
+@pytest.mark.parametrize("third,expected", [(True, "served by prov-c"), (False, None)], ids=["next-serves", "none-left"])
+def test_a_fallback_that_is_really_too_small_never_resets_the_session(third, expected):
+    chain = [*CHAIN, {"provider": "prov-c", "model": "third-model"}] if third else CHAIN
+    rig = Rig(lambda route, _: route == PRIMARY or (route == BACKUP and MEASURED))
+    result = rig.turn(rig.agent(chain=chain), _history(250_000))
+    assert "compression_exhausted" not in result
+    if expected:
+        assert result["final_response"].startswith(expected)
+        # The backup is asked twice: once more after its quoted 128,000 limit is learned.
+        assert rig.calls == [PRIMARY, BACKUP, BACKUP, ("prov-c", "third-model")]
+
+
+def test_a_pass_that_stays_over_the_local_threshold_still_reaches_the_fallback():
+    """The shrunk request is over compression.threshold_tokens with the attempt budget spent."""
+    rig = Rig(_primary_refuses, compress=lambda msgs, sysmsg, **_: (msgs[1:], sysmsg))
+    agent = rig.agent()
+    agent.context_compressor.threshold_tokens, agent.max_compression_attempts = 200_000, 1
+    with patch("agent.turn_context_compaction.run_turn_start_compaction", side_effect=_no_turn_start_compaction), \
+         patch.object(agent.context_compressor, "should_defer_preflight_to_real_usage", return_value=True):
+        result = rig.turn(agent, _history(250_000))
+    assert result["final_response"].startswith("served by prov-b"), result
+
+
+def test_a_model_pick_clears_the_memory_with_the_sticky_policy_off():
+    from agent.fallback_wiring import decide_rebuild_for_agent
+
+    context_ceilings.remember_refusal("s-refused", *PRIMARY)
+    with patch("agent.fallback_wiring.sticky_policy_enabled", return_value=False):
+        decide_rebuild_for_agent(Rig(_primary_refuses).agent(), user_route=True)
+    assert not context_ceilings.any_refusals()
+
+
+def test_a_paused_compression_without_a_fallback_names_the_way_out():
+    rig = Rig(_primary_refuses)
+    agent = rig.agent(chain=[])
+
+    def _paused(msgs, sysmsg, **_):
+        agent._compression_blocked_transient = "cooldown:60"
+        return msgs, sysmsg
+
+    rig.compress.side_effect = _paused
+    assert "/model" in rig.turn(agent, _history(250_000))["final_response"]
 
 
 def test_a_paused_compression_falls_back_instead_of_deferring_the_turn():

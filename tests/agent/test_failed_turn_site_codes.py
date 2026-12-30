@@ -108,7 +108,7 @@ def test_loopback_relay_context_rejection_compresses_once(provider, caplog):
         155_618, window=1_000_000, base_url="http://127.0.0.1:18816/v1/", provider=provider, error=error,
     )
     assert compressed and verdict.action == "break"
-    assert verdict.provider_overflow_recovery_pending
+    assert not verdict.provider_overflow_recovery_pending  # that gate can end the turn with a session reset
     assert "155618" in caplog.text and "observed_rejected_request_tokens" in caplog.text
     verdict, compressed = _context_rejection(
         155_618, window=1_000_000, base_url="http://127.0.0.1:18816/v1/", provider=provider,

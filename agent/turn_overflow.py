@@ -624,9 +624,10 @@ def _unexplained_rejection_kept(st: _Recovery, request_tokens: int, window: int,
     session: no ``compression_exhausted`` (``gateway/run_turn.py::_hmwa_compression_exhaustion_reset``
     would wipe it), retryable. The provider's limit may not live in this transcript at all."""
     agent = st.agent
+    below = request_tokens < window  # false for a fallback that took the turn over and is really too small
     return st.fail_turn(
         site_copy("provider_context_rejection", model=agent.model, tokens=request_tokens, window=window,
-                  basis=_BASIS_COPY[basis]),
+                  basis=_BASIS_COPY[basis]) if below else site_copy("context_overflow", model=agent.model),
         log=(
             "%sProvider context rejection below the window persisted (~%s %s of %s tokens, %d compression "
             "attempts); keeping the session", agent.log_prefix, f"{request_tokens:,}", basis, f"{window:,}",
@@ -842,9 +843,17 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
             reason=FailoverReason.server_error.value, retryable=True, context_overflow=False,
         )
 
+    # A fallback that took the turn over from a refusing route may really be too small: it compresses like
+    # any overflow, but what does not fit it goes to the next fallback, never to a session reset.
+    keep_session = keep_session or agent._context_refusal_route is not None
+
+    def _leave_or_keep() -> OverflowVerdict:
+        return (_leave_refusing_route(st, _retry, request_tokens)
+                or _unexplained_rejection_kept(st, request_tokens, window, basis))
+
     exhausted = st.count_attempt("context_overflow", compression_exhausted=True)
     if exhausted is not None:
-        return _unexplained_rejection_kept(st, request_tokens, window, basis) if keep_session else exhausted
+        return _leave_or_keep() if keep_session else exhausted
     agent._buffer_diagnostic_status(COMPRESSION_RETRY_TOO_LARGE_STATUS_TEMPLATE.format(
         tokens=st.approx_tokens, attempt=st.compression_attempts, cap=st.max_compression_attempts,
     ))
@@ -857,7 +866,7 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
         # A pass that failed or is cooling down removed nothing either. A held lock is another pass at
         # work on this history, and a Stop ends the turn: both keep their verdict.
         if keep_session and (deferred.result or {}).get("compression_deferred") and not compression_skipped_due_to_lock(agent):
-            return _leave_refusing_route(st, _retry, request_tokens) or deferred
+            return _leave_or_keep()
         return deferred
     st.approx_tokens = new_tokens
     if shrank or (new_ctx and new_ctx < old_ctx):
@@ -869,12 +878,13 @@ def _recover_context_length(st: _Recovery, _retry: TurnRetryState, error_msg: st
             return st.done("return", stopped)
         # Rebuild the full request and force normal preflight to honor it; message
         # count alone doesn't prove system/tool-inclusive pressure fell.
-        st.provider_overflow_recovery_pending = True
+        # Not for a kept session: that gate judges by the local threshold, which the refusal says nothing
+        # about, and it ends the turn with a session reset before the retry or a fallback is tried.
+        st.provider_overflow_recovery_pending = not keep_session
         return st.done("break")
 
     if keep_session:
-        return (_leave_refusing_route(st, _retry, request_tokens)
-                or _unexplained_rejection_kept(st, request_tokens, window, basis))
+        return _leave_or_keep()
     # Can't compress further and already at minimum tier.
     return st.fail_turn(
         site_copy("context_overflow", model=agent.model),

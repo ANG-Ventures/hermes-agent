@@ -230,7 +230,7 @@ def _forget_refusal_if_shrunk(agent, before: list, after: list) -> None:
     if not context_ceilings.any_refusals():
         return
     from agent.model_metadata import estimate_messages_tokens_rough
-    if len(after) < len(before) or estimate_messages_tokens_rough(after) < estimate_messages_tokens_rough(before) * 0.95:
+    if estimate_messages_tokens_rough(after) < estimate_messages_tokens_rough(before) * 0.95:
         from agent.fallback_sticky_store import lineage_root_for_agent
         context_ceilings.forget_refusals(lineage_root_for_agent(agent))
 
