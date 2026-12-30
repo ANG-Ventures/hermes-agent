@@ -2,7 +2,9 @@
 (t_adaefd15). The tell for "the checkpoint ran inside the commit" is the main file: a checkpoint copies the WAL into it."""
 
 import os
+import sqlite3
 import threading
+from contextlib import closing
 
 import pytest
 
@@ -83,7 +85,7 @@ def test_saves_and_close_do_not_wait_for_a_running_checkpoint(tmp_path, switch, 
     try:
         _save(store, 50)
         assert entered.wait(10)
-        _save(store, 120)  # returns while the checkpoint is held, and starts no second one
+        _save(store, 120)  # returns while the checkpoint is held; the one it asks for is void once the stores close
         store.close()
         dag.close()
         assert len(ran) == 1
@@ -92,6 +94,88 @@ def test_saves_and_close_do_not_wait_for_a_running_checkpoint(tmp_path, switch, 
         finish.set()
     wait_until(lambda: side._conn is None, timeout=10)  # the checkpoint closes its connection once nobody uses the file
     assert not _side_checkpoint._shared
+
+
+@pytest.fixture
+def side(tmp_path):
+    """The checkpointer of a small database, held once."""
+    from persistence.sqlite import _side_checkpoint
+
+    path = tmp_path / "plain.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE t (x)")
+    checkpointer = _side_checkpoint.SideCheckpointer(path)
+    checkpointer._holders = 1
+    yield checkpointer
+    checkpointer._holders = 0
+    checkpointer._close_if_unused()
+
+
+def _commit(side, times: int) -> None:
+    for _ in range(times):
+        side.wrote()
+
+
+def test_the_side_connection_syncs_what_it_copies_on_every_platform(side, monkeypatch):
+    """Red on base: only the macOS helper set it, so a SQLite built with synchronous=OFF for WAL copied unsynced."""
+    from persistence.sqlite import _side_checkpoint
+
+    connect = _side_checkpoint._connect_tracked_db
+
+    def built_with_off(*args, **kwargs):
+        conn = connect(*args, **kwargs)
+        conn.execute("PRAGMA synchronous=OFF")
+        return conn
+
+    monkeypatch.setattr(_side_checkpoint, "_connect_tracked_db", built_with_off)
+    monkeypatch.setattr(_side_checkpoint, "_enforce_macos_synchronous_full", lambda conn: None)
+    _commit(side, 50)
+    wait_until(lambda: side._conn is not None and not side._running, timeout=10)
+    assert side._conn.execute("PRAGMA synchronous").fetchone()[0] == 2
+
+
+def test_an_interval_that_ends_during_a_checkpoint_gets_one_more(side, monkeypatch):
+    """Red on base: it was dropped, and its pages stayed in the WAL until the next interval."""
+    from persistence.sqlite import _side_checkpoint
+
+    entered, finish, ran = threading.Event(), threading.Event(), []
+
+    def held(conn, path):
+        ran.append(path)
+        entered.set()
+        assert finish.wait(30)
+
+    monkeypatch.setattr(_side_checkpoint, "passive_checkpoint", held)
+    _commit(side, 50)
+    assert entered.wait(10)
+    _commit(side, 100)  # two intervals: one checkpoint covers both
+    finish.set()
+    assert wait_until(lambda: not side._running, timeout=10)
+    assert len(ran) == 2
+
+
+def test_a_queued_worker_does_not_recreate_a_deleted_database(side, monkeypatch, tmp_path):
+    """Red on base: the worker opened the path after a reset had deleted the file, and left an empty database."""
+    from persistence.sqlite import _side_checkpoint
+
+    queued = []
+
+    class Queued:
+        def __init__(self, target, **_kwargs):
+            queued.append(target)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(_side_checkpoint.threading, "Thread", Queued)
+    _commit(side, 50)
+    for holders in (0, 1):  # released; and still held, or acquired again, when the file goes
+        side._holders, side._running = holders, True
+        side._db_path.unlink(missing_ok=True)
+        queued[0]()
+        assert not list(tmp_path.glob("plain.db*"))
+        assert side._conn is None and not side._running
 
 
 @pytest.mark.usefixtures("wal_reset_fixed")

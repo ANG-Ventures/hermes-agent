@@ -61,9 +61,10 @@ def wal_header_damage(db_path: Path) -> Optional[str]:
     return None
 
 
-def open_checkpoint_connection(db_path: Path) -> sqlite3.Connection:
+def open_checkpoint_connection(db_path: Path, *, create: bool = True) -> sqlite3.Connection:
     conn = _connect_tracked_db(
-        db_path, tracking_path=db_path, check_same_thread=False, timeout=1.0, isolation_level=None,
+        db_path if create else f"{db_path.as_uri()}?mode=rw", uri=not create,
+        tracking_path=db_path, check_same_thread=False, timeout=1.0, isolation_level=None,
     )
     # Per-connection pragmas: the writer's barrier does not reach the connection that actually
     # checkpoints. Without F_FULLFSYNC a panic after the WAL reset can lose the copied pages (t_e8c62e86).
@@ -87,7 +88,8 @@ class SideCheckpointer:
 
     Each connection that runs with ``wal_autocheckpoint=0`` holds it from :func:`acquire` to :meth:`release` and calls
     :meth:`wrote` after each of its commits, with the database's write lock let go. The last release closes the
-    checkpoint connection, or leaves that to a checkpoint still running, so a close never waits for one."""
+    checkpoint connection, or leaves that to a checkpoint still running, so a close never waits for one. After it no
+    checkpoint starts and no file is created: a reset may have deleted the database by then."""
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
@@ -95,13 +97,17 @@ class SideCheckpointer:
         self._holders = 0
         self._writes = 0
         self._running = False
+        self._pending = False  # an interval ended during the running checkpoint, which may have missed its commits
         self._conn: Optional[sqlite3.Connection] = None
 
     def wrote(self) -> None:
         with self._lock:
             self._writes += 1
-            if self._writes % CHECKPOINT_EVERY_N_WRITES or self._running:
-                return  # a checkpoint already running absorbs this one
+            if self._writes % CHECKPOINT_EVERY_N_WRITES:
+                return
+            if self._running:
+                self._pending = True
+                return
             self._running = True
         try:
             threading.Thread(  # health: allow HX012 -- it checkpoints one named file and reads no profile state
@@ -111,16 +117,28 @@ class SideCheckpointer:
             logger.warning("WAL checkpoint (PASSIVE) of %s could not start", self._db_path, exc_info=True)
 
     def _checkpoint(self) -> None:
+        again = True
+        while again:
+            if self._holders:
+                self._checkpoint_once()
+            with self._lock:
+                again = self._running = self._pending and self._holders > 0
+                self._pending = False
+        self._close_if_unused()
+
+    def _checkpoint_once(self) -> None:
         try:
             if self._conn is None:
-                self._conn = open_checkpoint_connection(self._db_path)
+                self._conn = self._open()
             passive_checkpoint(self._conn, self._db_path)
         except Exception as exc:  # health: allow BLE001 -- a failed checkpoint is logged; the write has committed
             logger.warning("WAL checkpoint (PASSIVE) of %s failed: %s", self._db_path, exc)
-        finally:
-            with self._lock:
-                self._running = False
-            self._close_if_unused()
+
+    def _open(self) -> sqlite3.Connection:
+        conn = open_checkpoint_connection(self._db_path, create=False)
+        # Whatever this SQLite was built with: the writer may reuse the WAL once the pages count as copied.
+        conn.execute("PRAGMA synchronous=FULL")
+        return conn
 
     def release(self) -> None:
         with _shared_lock:
