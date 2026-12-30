@@ -942,7 +942,7 @@ def _carried(args: argparse.Namespace) -> list[dict]:
     refused, files = kvi.input_refusal(args, args.kanban_action), []
     for option, token in _named_files(args).items():
         named = token[1:] if option in AT_PATH_FLAGS else token
-        path, sent = Path(os.path.expanduser(named)), {"option": option, "token": token}
+        path, sent = Path(os.path.expanduser(Path(named))), {"option": option, "token": token}
         try:
             if refused:
                 raise OSError(errno.ECANCELED, f"not opened ({refused})", named)

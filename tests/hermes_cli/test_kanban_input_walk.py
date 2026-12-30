@@ -357,6 +357,23 @@ def test_the_gate_file_is_the_one_of_the_computer_it_is_typed_on(hosts, tmp_path
     assert ask(away, tmp_path / "a", card, "--gate", str(tmp_path / "pipe")) == ask(here, tmp_path / "b", card)
 
 
+def test_a_body_file_is_the_same_file_with_the_board_away(hosts, tmp_path):
+    here, away, card = _away(hosts)
+    home, cwd = tmp_path / "typist", tmp_path / "work"
+    (cwd / "~").mkdir(parents=True)
+    home.mkdir()
+    (cwd / "~" / "body.md").write_text("")
+    for env, text in ((here, "typed here"), (away, "typed away")):
+        (home / "body.md").write_text(text)
+        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "--board", "default", "edit", card,
+                               "--body-file", "./~/body.md"], env={**env, "HOME": str(home)}, cwd=cwd,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120,
+                              check=False)
+        assert done.returncode == 0, done.stderr
+        with kbc.connect_closing() as conn:
+            assert kb.get_task(conn, card).body == text
+
+
 def _typed(argv: list, env: dict, *, script: Path | None = None) -> tuple[int, str, str]:
     """The answer to a command an agent types into its terminal tool, or to one in a script it runs there."""
     command = shlex.join([sys.executable, "-m", "hermes_cli.main", *argv])
