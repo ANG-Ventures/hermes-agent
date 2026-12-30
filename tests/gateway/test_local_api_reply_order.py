@@ -118,9 +118,9 @@ async def sessions(tmp_path, monkeypatch):
         attached = await connection.dispatch({'id': 0, 'method': 'session.resume', 'params': {'session_id': sid}})
         assert 'result' in attached, attached
 
-        async def say(text):
+        async def say(text, **params):
             sent = await connection.dispatch({'id': text, 'method': 'prompt.submit', 'params': {
-                'session_id': sid, 'input_id': text, 'text': text}})
+                'session_id': sid, 'input_id': text, 'text': text, **params}})
             assert 'result' in sent, sent
         clients.append(viewer)
         return SimpleNamespace(say=say, client=viewer, sid=sid)
@@ -181,7 +181,8 @@ async def test_a_client_that_never_takes_its_reply_does_not_hold_the_session(ses
     first, rest = await _first_reply_stuck(session, kind, how)
     await async_wait_until(lambda: _states(session) == ['terminal', 'terminal'],
                            timeout=SOON, what='the second turn, behind a reply nobody takes')
-    assert not getattr(session.authority, 'replies_owed', None), 'a reply the queue would wait for'
+    await async_wait_until(lambda: not getattr(session.authority, 'replies_owed', None), timeout=SOON,
+                           what='no reply left that the queue would wait for')
     if kind == 'api':
         assert b'reply to two' in await asyncio.wait_for(rest[0][0].read(), SOON)
     if how == 'hangs':
@@ -259,3 +260,40 @@ def test_their_adapters_send_never_waits(kind):
                else APIServerAdapter(PlatformConfig(enabled=True)))
     with pytest.raises(StopIteration):
         adapter.send('chat', 'reply').send(None)
+
+
+@pytest.mark.asyncio
+async def test_a_local_send_that_never_returns_does_not_hold_a_restart_past_its_drain_budget(sessions, monkeypatch):
+    """Forced: the real send cannot hang (above). The restart drops nothing: message 2 is still queued."""
+    from gateway.session_local import LocalSessionAdapter
+    from tests.gateway.test_chat_reply_order import _stopped, _stored
+    session, sending = await sessions('local'), asyncio.Event()
+
+    async def hung(self, *args, **kwargs):
+        sending.set()
+        await asyncio.Event().wait()
+    monkeypatch.setattr(LocalSessionAdapter, 'send', hung)
+    await session.say('one')
+    await asyncio.wait_for(sending.wait(), SOON)
+    await session.say('two')
+    await _stopped(session.runner)
+    assert _stored('session_admissions', 'status') == ['terminal', 'queued']
+    assert session.ran == ['one']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['prompt', 'finite'])
+async def test_a_local_prompt_under_an_external_drain(sessions, monkeypatch, kind):
+    """A person's prompt stays queued and is answered when the drain lifts. A finite one (``chat -q``) gets its
+    verdict now: a script waits for it."""
+    session = await sessions('local')
+    monkeypatch.setattr(session.runner, '_running', True)
+    session.runner._enter_external_drain()
+    await session.say('one', **({'finite': True} if kind == 'finite' else {}))
+    live = session.authority.sessions[session.sid]
+    await async_wait_until(lambda: live.task is not None and live.task.done(), timeout=SOON, what='the drain to exit')
+    assert _states(session) == ['queued' if kind == 'prompt' else 'terminal']
+    session.runner._exit_external_drain()
+    if kind == 'prompt':
+        await async_wait_until(lambda: _states(session) == ['terminal'], timeout=SOON, what='the answer')
+    assert session.ran == (['one'] if kind == 'prompt' else [])

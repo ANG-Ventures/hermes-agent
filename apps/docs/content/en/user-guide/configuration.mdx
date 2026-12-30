@@ -216,22 +216,23 @@ The kanban board can store facts about a card as rows instead of working them ou
 
 ```yaml
 records:
+  actors: "off"          # record who wrote each comment and how the kernel verified it; no change to permissions
   attrs: "off"           # record card body declarations
+  card_homes: "off"      # the chat a card belongs to, who created it, and the chat of each subscription
+  changes: "off"         # the change identified at each PR head
   close: "off"           # record --close-when; "on" requires it for a Done when line, "shadow" only warns
+  conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
+  decisions: "off"       # card rulings, round-cap overrides, model routes and waivers from comments
+  holds: "off"           # PR holds, card holds and releases at a particular head
+  landing: "off"         # record how cards close and which after-merge dependencies have been satisfied
+  links: "off"           # which PR must land before another
+  owed_wakes: "off"      # which card events still need to wake a chat
   placement: "off"       # needs attrs; shadow compares routes, on dispatches from rows and requires successful writes
   prs: "off"             # which pull requests belong to a card
   reviews: "off"         # review turns, and the verdicts on pull requests
-  decisions: "off"       # card rulings, round-cap overrides, model routes and waivers from comments
-  waits: "off"           # record what blocked and scheduled cards await; does not change when they resume
-  holds: "off"           # PR holds, card holds and releases at a particular head
-  changes: "off"         # the change identified at each PR head
-  links: "off"           # which PR must land before another
   run_workers: "off"     # each worker process of a run, with its exit code
+  waits: "off"           # record what blocked and scheduled cards await; does not change when they resume
   workspaces: "off"      # which machine holds a card's working directory
-  conversations: "off"   # one lasting id per chat, in gateway/conversations.db; the gateway writes it
-  card_homes: "off"      # the chat a card belongs to, who created it, and the chat of each subscription
-  actors: "off"          # record who wrote each comment and how the kernel verified it; no change to permissions
-  owed_wakes: "off"      # which card events still need to wake a chat
 ```
 
 | Value | Effect |
@@ -250,7 +251,7 @@ For `records.conversations`, `shadow` and `on` do the same: a row that fails is 
 
 `records.owed_wakes` controls how the notifier tracks wakes for subscriptions with a conversation ID. With `"off"` (default), the notifier uses the existing delivery path. With `"shadow"`, it also writes wake rows and logs mismatches without changing delivery. With `"on"`, it uses the rows to wake the stored chat and retry unfinished wakes after a restart.
 
-`records.board_refs` controls the worker check against the board ID supplied by the dispatcher. In the board owner’s `config.yaml`, use `"shadow"` to log a mismatch or `"on"` to refuse the connection. The default is `"off"`. If either ID is absent, the worker can still connect.
+`records.board_refs` controls the worker check against the board ID supplied by the dispatcher. In the board owner’s `config.yaml`, use `"shadow"` to log a mismatch or `"on"` to refuse the connection: the worker then ends before its first model call, and `kanban.failure_limit` such runs in a row block the card with the refusal as its error. The dispatcher records the refusal and releases the card once the card's own board file is back at that path; until then the card stays claimed in the file that was moved away. The default is `"off"`. If either ID is absent, the worker can still connect.
 
 `records.delegation_units` is separate: it belongs to one profile, not to the board, and is read from that profile's own `config.yaml`. It keeps each background `delegate_task` unit as a row in `state/delegation_units.db` next to `state/async-delegations.json`:
 
@@ -3709,7 +3710,6 @@ delegation:
 **Separate session stores for background units (`unit_store`):** With `own`, a background unit writes its sub-agents' sessions to `delegation-units/<attempt>/state.db`. When the unit ends, the gateway imports that file into the profile's store and then delivers the result. A file it cannot import stays, with the reason in `delegation-units/<attempt>.left`; `hermes sessions import-unit <attempt>` imports it later. With `home` (the default) the gateway never touches `delegation-units/`: after a switch back from `own` it delivers results without their transcripts, logs once per start how many stores are still there, and `hermes sessions import-unit` imports each one by hand. Limits of `own`:
 
 - Not imported: the marks that a tool call had started (`tool_attempts`) and the sessions' rows in `state_meta`.
-- When the session store already has a usage entry of the same model and provider, its first and last use times (`first_seen`, `last_seen`) are not compared with the unit's.
 - Hermes's own writes to a unit's store are refused once its import has begun. A program that writes the SQLite file directly is not stopped, and what it writes then can be lost.
 - A unit in another process namespace (a second container on the same volume) looks as if it had ended. Its store is imported, and what it writes afterwards is refused.
 - When another process holds the write lock of a unit's file for 10 minutes, the gateway gives up on that import, leaves the store and delivers the result.

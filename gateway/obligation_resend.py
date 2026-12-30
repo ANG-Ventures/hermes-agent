@@ -274,12 +274,20 @@ class ChatResends:
 
     async def _send(self, adapter, row: dict, relay: bool) -> Any:
         from gateway.delivery_ledger import RECOVERED_MARKER
-        content = row["content"]
-        if row.get("needs_marker"):
-            content = row.get("marker", RECOVERED_MARKER) + content
+        marker = row.get("marker", RECOVERED_MARKER) if row.get("needs_marker") else ""
+        content, send_file = marker + row["content"], None
         metadata = {"thread_id": row["thread_id"]} if row.get("thread_id") else None
-        send = (send_relay_obligation(self.runner, adapter, row, content, metadata) if relay else
-                adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata))
+        if item := (row.get("routing_metadata") or {}).get("attachment"):
+            from gateway.platforms.base import _media_failure_text
+            from gateway.platforms.base_attachment_ledger import attachment_name, attachment_resend
+            send_file = await attachment_resend(self.runner, adapter, row, item, marker)
+            content = _media_failure_text("file", attachment_name(item))  # said when the file is gone
+        if relay:
+            send = send_relay_obligation(self.runner, adapter, row, content, metadata, send_file)
+        elif send_file is not None:
+            send = send_file(metadata)
+        else:
+            send = adapter.send(chat_id=row["chat_id"], content=content, metadata=metadata)
         if (row.get("session_key") or "").startswith("cron:"):
             send = recording_cron_delivery(send, partial(record_replayed_cron, row))
         return await send

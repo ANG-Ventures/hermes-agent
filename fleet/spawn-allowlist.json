@@ -115,6 +115,14 @@
    "expires": "2027-05-31"
   },
   {
+   "path": "hermes_cli/kanban_coordinator.py",
+   "scope": "_send_piped",
+   "kind": "ssh",
+   "count": 1,
+   "reason": "forwards one `hermes kanban` call to the computer that has the board and passes stdin through (t_61e81f26); it places no work, and the target is the board's one home, not a host the router could choose. `_send` beside it makes the same call through `_run`",
+   "expires": "2027-05-31"
+  },
+  {
    "path": "hermes_cli/kanban_loop_host.py",
    "scope": "_ask_stop",
    "kind": "ssh",

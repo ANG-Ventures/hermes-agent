@@ -157,14 +157,11 @@ class Settings:
 
 
 def host_root() -> Path:
-    """The root whose config.yaml holds this host's switches. A card's loop on a pool host runs in a
-    throwaway home, ``~/.hermes-worker/runs/<run>/profiles/<name>`` (``kanban_loop_remote.make_home``),
-    whose own root carries no host settings: the host's are in ``~/.hermes-worker`` (t_b1f717cf)."""
-    from hermes_constants import get_default_hermes_root
+    """The root whose config.yaml holds this host's switches: a card's run home on a pool host carries
+    none, the host's are in ``~/.hermes-worker`` (t_b1f717cf)."""
+    from pm.environments import host_root as shared_root
 
-    root = get_default_hermes_root()
-    worker = Path.home() / ".hermes-worker"
-    return worker if root.parent.resolve() == (worker / "runs").resolve() else root
+    return shared_root()
 
 
 def host_config() -> dict:

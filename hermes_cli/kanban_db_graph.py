@@ -305,7 +305,7 @@ def lane_cards(board: str, assignee: str) -> list[dict[str, Any]]:
             (assignee, *_LANE_STATUSES)).fetchall()
         return [{**dict(card), "waiting": [row["title"] for row in conn.execute(
             "SELECT c.title FROM task_links l JOIN tasks c ON c.id = l.child_id WHERE l.parent_id = ? "
-            "AND l.kind IN (?, ?) AND c.status NOT IN ('done', 'archived') ORDER BY c.created_at",
+            f"AND l.kind IN (?, ?){_kb.unreleased_sql(conn)} AND c.status NOT IN ('done', 'archived') ORDER BY c.created_at",
             (card["id"], *_kb.GATING_LINK_KINDS))]}
             for card in cards if _kb._parents_satisfied(conn, card["id"])]
 
