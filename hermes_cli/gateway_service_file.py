@@ -65,6 +65,8 @@ def _advice(path: str, code: int | None) -> str:
         return "Free disk space"
     if code in (errno.EACCES, errno.EROFS):
         return "Make it and its folder writable"
+    if code == errno.EBUSY:
+        return f"Unmount it (`sudo umount {shlex.quote(os.path.realpath(path))}`)"
     return "Check that its folder is writable and that the disk is not full"
 
 
@@ -136,15 +138,31 @@ def remove_service_file(path: Path) -> None:
         raise ServiceFileWriteError(path, exc, verb="remove", kept=f"{path.name} is unchanged") from exc
 
 
+def _is_mount_point(path: Path) -> bool:
+    """``os.path.ismount`` misses a file bind-mounted from its own filesystem; Linux lists every mount."""
+    real = os.path.join(os.path.realpath(path.parent), path.name)
+    if os.path.ismount(real):
+        return True
+    try:
+        mounts = Path("/proc/self/mountinfo").read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:  # not Linux
+        return False
+    listed = real.replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011").replace("\n", r"\012")
+    return any(line.split(" ")[4] == listed for line in mounts.split("\n") if line)
+
+
 def exit_unless_removable(path: Path) -> None:
     """Before an uninstall stops anything: exit 1 with one line when *path* is installed and could not be deleted.
 
     A delete needs an unlocked file in a folder that takes changes. Creating a file there proves the folder; a full
-    disk fails that but not the delete. The file's own read-only bit does not stop a delete either."""
+    disk fails that but not the delete. The file's own read-only bit does not stop a delete either. A file that is a
+    mount point passes both, and its delete fails with EBUSY."""
     if not path.exists():
         return
     probe = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
     try:
+        if _is_mount_point(path):
+            raise OSError(errno.EBUSY, "it is a mount point")
         try:
             os.close(os.open(path, os.O_WRONLY | os.O_NOFOLLOW))  # a link is deleted itself, whatever its target is
         except OSError as exc:
