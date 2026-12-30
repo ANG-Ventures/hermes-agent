@@ -1,0 +1,53 @@
+{
+ "_about": "The 8 surfaced notes of children that a stopped landing job woke, 2026-12-28 to 12-30, as their card comments hold them (t_b2b74dcd, t_bd061fc5). Every one was cut at 300 characters or sooner; the rest of each text was not kept.",
+ "notes": [
+  {
+   "card": "t_96338e25",
+   "delegation": "del-20261230-001104-9cc8",
+   "job": "land-22415c",
+   "note": "del-20261230-001104-9cc8: land-22415c was refused for a third reason, not lints (graded green locally in 222 s) and not Prism (0 unanswered P0/P1): the stamp was not posted because review fork del-20261230-000330-8fb6 surfaced at 00:04:29, after the operator's last card comment (23:54:56);…"
+  },
+  {
+   "card": "t_1da40648",
+   "delegation": "del-20261230-115826-84c6",
+   "job": "land-22716",
+   "note": "del-20261230-115826-84c6: land-22716 did not merge hermes-home#22716 only because the stamp was refused while review fork del-20261230-115327-1fb2 was still running (Prism ARM, 0 unanswered, lints green at 54d0d149c691);…"
+  },
+  {
+   "card": "t_1da40648",
+   "delegation": "del-20261230-120220-4fea",
+   "job": "land-22716b",
+   "note": "del-20261230-120220-4fea: land-22716b did not merge hermes-home#22716 only because the stamp was refused for a review-fork comment (12:00:52) newer than the operator's last comment (11:56:09); Prism ARM, 0 unanswered and lints green at 54d0d149c691, PR still open and held.…"
+  },
+  {
+   "card": "t_ea44d752",
+   "delegation": "del-20261229-175404-ae93",
+   "job": "land-2316",
+   "note": "del-20261229-175404-ae93: land-2316 stamped hermes-agent#2316 at 1bf8ca336ed0 but the lander refused it (workflow-size-unreadable: the branch is behind main with 5 merge commits, so the lint.yml merge cannot be computed);…"
+  },
+  {
+   "card": "t_ea44d752",
+   "delegation": "del-20261229-175838-66b9",
+   "job": "land-2316b",
+   "note": "del-20261229-175838-66b9: hermes-agent#2316 is stamped at 790f2b3fd915 but both land jobs (land-2316, land-2316b) ended unmerged on workflow-size-unreadable, because the branch carries 6 merge commits while 2 behind main so the lint.yml merge is not computable (the file is only 23 KB);…"
+  },
+  {
+   "card": "t_ea44d752",
+   "delegation": "del-20261229-180251-522a",
+   "job": "land-2316c",
+   "note": "del-20261229-180251-522a: land-2316c stamped hermes-agent#2316 at 790f2b3fd915 but the lander refused (workflow-size-unreadable: the branch has 6 merge commits and is 3 behind main, so the merged lint.yml cannot be computed; the file itself is 23 KB, far under the limit);…"
+  },
+  {
+   "card": "t_ea44d752",
+   "delegation": "del-20261229-180544-c793",
+   "job": "land-2316d",
+   "note": "del-20261229-180544-c793: land-2316d did not merge hermes-agent#2316 (open at 790f2b3fd915); it is the fourth land job and the stamp is refused in a loop, each failed land spawns a review fork whose surfaced comment is newer than the operator's last comment, so the operator should queue no further…"
+  },
+  {
+   "card": "t_91d491ad",
+   "delegation": "del-20261229-131025-ea4d",
+   "job": "land-22122b",
+   "note": "del-20261229-131025-ea4d: the land-22122b refusal is superseded: the parent's re-queue land-22122c ended green and hermes-home#22122 is merged (head 4f7496afc674), obligations dropped; t_91d491ad is still in review on human:apollo, so the owner should close it with the survivor PR;…"
+  }
+ ]
+}

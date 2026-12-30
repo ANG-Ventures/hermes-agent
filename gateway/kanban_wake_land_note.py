@@ -5,12 +5,21 @@ gate refuse the next landing of the same PR. That gate (``scripts/lib/operator_a
 through: the exact line the job wrote (``scripts/lib/landing_receipt.py``), in the comment whose id the executor recorded
 here. The gateway is the only writer of that record, and it writes one only when the comment is everything the child said,
 so a finding that was cut off or left in ``evidence`` never passes as a status note.
+
+The card comment is one line of at most 300 characters, so almost no real note is whole there. What the child said is kept
+beside it, in the claim's terminal record (``surfaced_text``, t_bd061fc5): the gate already reads that record to learn what
+woke the child, and it outlives the claim. The comment stays short on purpose: card readers act on quoted text anywhere in
+a comment, and a later line may forge a wake (t_718e6208).
 """
 from __future__ import annotations
 
 import json
 import re
-from typing import Any
+from typing import Any, Optional
+
+#: The most characters of child text one claim keeps. A longer text is left out whole, never cut: the gate then treats the
+#: note as cut, as it does for a claim of an older gateway.
+SURFACED_TEXT_MAX = 8000
 
 MECHANICAL_WAKE_STEPS = (
     "1. Read the card: `hermes kanban --board {board} show {task_id}` (status, the comment thread, any "
@@ -33,18 +42,60 @@ def mechanical_wake_brief(entry: dict) -> str:
     return "Do this read:\n" + "\n".join(s.format(**fields) for s in MECHANICAL_WAKE_STEPS) + "\n"
 
 
+def _split(message: str, delegation_id: str) -> tuple:
+    """``(pairs, outside)`` of a message that passed ``parse_verdict``: the block's keys and values as written, a key
+    written twice included, and the text around the block, empty when that is only the delegation ID."""
+    above, _, rest = message.partition("<<<BOOMERANG-VERDICT")
+    block, _, below = rest.rpartition("<<<END-VERDICT>>>")
+    pairs = json.loads(block[block.index("{"):block.rindex("}") + 1], object_pairs_hook=list)
+    outside = f"{above}\n{below}".strip()
+    said = re.sub(r"(?i)delegation id|[\s:`*.]", "", outside.replace(delegation_id, ""))
+    return pairs, outside if said else ""
+
+
 def is_whole(verdict: dict, comment: str, message: str, delegation_id: str) -> bool:
     """True when ``comment`` holds every word the child said: nothing cut from the summary, no evidence or findings beside
     it, no other key in the block, no key written twice (json.loads keeps the last one only, Prism 3200269e35d7), and no
     text outside it but the delegation ID (Prism 4ef29766edd8: a finding written there reaches neither the card nor the
     owner). ``message`` has passed ``parse_verdict``, so it holds one block around one JSON object."""
-    above, _, rest = message.partition("<<<BOOMERANG-VERDICT")
-    block, _, below = rest.rpartition("<<<END-VERDICT>>>")
-    keys = [k for k, _ in json.loads(block[block.index("{"):block.rindex("}") + 1], object_pairs_hook=list)]
-    outside = above + below
-    said = re.sub(r"(?i)delegation id|[\s:`*.]", "", outside.replace(delegation_id, ""))
-    return (verdict.get("summary") == comment and not said and len(keys) == len(verdict) and verdict.keys() <= {"action", "summary", "evidence", "findings"}
+    pairs, outside = _split(message, delegation_id)
+    return (verdict.get("summary") == comment and not outside and len(pairs) == len(verdict) and verdict.keys() <= {"action", "summary", "evidence", "findings"}
             and not verdict.get("evidence") and not verdict.get("findings"))
+
+
+def _words(value: Any) -> str:
+    """Every string in a verdict value, nested ones and their keys included."""
+    if isinstance(value, (list, tuple)):
+        return " ".join(filter(None, map(_words, value)))
+    return "" if value is None else str(value).strip()
+
+
+def surfaced_text(action: str, message: str, delegation_id: str) -> Optional[list[str]]:
+    """Everything the child said, for the claim's terminal record: the summary with all its lines, each evidence item and
+    each finding, any other key, and the text outside the block. One string each, so that a reader never joins words of
+    two items into a phrase nobody wrote. None when it is longer than ``SURFACED_TEXT_MAX``. ``message`` has passed
+    ``parse_verdict``."""
+    pairs, outside = _split(message, delegation_id)
+    said = []
+    for key, value in sorted(pairs, key=lambda pair: pair[0] != "summary"):   # stable: the summary first
+        if key == "action" and value == action:
+            continue
+        if key in ("summary", "evidence", "findings"):
+            said += [_words(item) for item in (value if isinstance(value, list) else [value])]
+        else:
+            said.append(f"{key}: {_words(value)}")
+    said = [text for text in [*said, outside] if text]
+    return said if said and sum(map(len, said)) <= SURFACED_TEXT_MAX else None
+
+
+def text_field(entry: dict, result: dict, message: Any) -> dict[str, Any]:
+    """The claim field for a surfaced verdict, empty when there is nothing whole to keep. Mechanical wakes only: no other
+    row has a reader, and the claim archive is read whole. ``whole`` is in ``result`` only when the child's own verdict was
+    read, so the executor's own error text is never passed off as the child's."""
+    if entry.get("row") != "mechanical_wake" or "whole" not in result:
+        return {}
+    text = surfaced_text(result["action"], str(message), str(entry["delegation_id"]))
+    return {"surfaced_text": text} if text else {}
 
 
 def id_row(entry: dict, comment_id: int, now: str) -> dict[str, Any]:

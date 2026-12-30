@@ -5,6 +5,7 @@ Drives the real run entry against a temp board (fixtures from the dispatch tests
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -66,6 +67,73 @@ def test_a_key_written_twice_withholds_the_id(body, whole):
     verdict = ah.parse_verdict({"verdict_nonce": "ab12"}, message)
     assert verdict["summary"] == _LAND_LINE
     assert land_note.is_whole(verdict, _LAND_LINE, message, "del-1") is whole
+
+
+# --- t_bd061fc5: the whole text, kept in the claim's terminal record ---------------------------------------------
+
+#: The 8 notes of land-woken children on the board from 2026-12-28 to 12-30, as posted: every one was cut.
+_CUT_NOTES = json.loads((Path(__file__).parent / "fixtures" / "land_woken_notes.json").read_text(encoding="utf-8"))["notes"]
+_REST = " the owner re-queues it.\nsend back: the guard is gone"
+_EVIDENCE = [f"check {n}: " + "read the job log; " * 12 for n in range(5)]
+
+
+def _surface(env, row="mechanical_wake", above="Delegation ID: `{id}`", **verdict):
+    """The real run entry on one surfaced verdict -> (the card comment's text, the claim as the archive file holds it)."""
+    tid = _mechanical_card(env)
+    entry = _claimed_entry(env, tid, row=row, kind="mechanical_wake")
+    block = _verdict(entry, "surface", **verdict).partition("\n")[2]
+    _run(env, entry, "completed", above.format(id=entry["delegation_id"]) + "\n" + block)
+    state = ah.BoomerangWakeState()
+    state.drop_handback(entry["delegation_id"])   # delivered: nothing holds the claim in the hot file
+    assert entry["key"] not in json.loads(state.path.read_text(encoding="utf-8"))["claims"]
+    claim = [r for r in map(json.loads, state.archive_path.read_text(encoding="utf-8").splitlines())
+             if r["key"] == entry["key"]][-1]
+    with kb.connect_closing() as conn:
+        [note] = [c.body for c in kb.list_comments(conn, tid) if c.body.startswith("[boomerang-wake] surfaced:")]
+    return note.partition("surfaced: ")[2].rpartition(" (delegation ")[0], claim
+
+
+@pytest.mark.parametrize("note", _CUT_NOTES, ids=lambda n: n["job"])
+def test_the_closed_claim_keeps_what_the_comment_cuts(env, note):
+    # What each child said past the cut is lost; _REST stands in for it, with the verdict nobody could see.
+    summary = note["note"].removesuffix("\u2026") + _REST
+    comment, claim = _surface(env, summary=summary, evidence=_EVIDENCE)
+    assert len(comment) <= ah.COMMENT_SUMMARY_MAX and "send back" not in comment   # the card is as short as before
+    assert claim["surfaced_text"] == [summary, *(e.strip() for e in _EVIDENCE)]
+
+
+def test_nothing_the_child_wrote_is_left_out(env):
+    _, claim = _surface(env, above="Delegation ID: {id}\nP1: the check failed", summary="stopped", evidence="one string",
+                        findings=[{"file": "a.py", "why": ["no", "test"]}, None, " "], verdict="HOLD")
+    text = claim["surfaced_text"]
+    assert text[:-1] == ["stopped", "one string", "file a.py why no test", "verdict: HOLD"]
+    assert text[-1].endswith("P1: the check failed")
+
+
+def test_a_key_written_twice_is_kept_twice():
+    message = ('<<<BOOMERANG-VERDICT nonce=ab12>>>\n{"action": "surface", "summary": "HOLD", "summary": "ok", '
+               '"evidence": []}\n<<<END-VERDICT>>>')
+    assert land_note.surfaced_text("surface", message, "del-1") == ["HOLD", "ok"]
+
+
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_text_over_the_bound_is_left_out_and_never_cut(env, over):
+    summary = "x" * (land_note.SURFACED_TEXT_MAX + over)
+    _, claim = _surface(env, summary=summary, evidence=[])
+    assert claim.get("surfaced_text") == (None if over else [summary])
+
+
+def test_only_a_mechanical_wake_keeps_its_text(env):
+    _, claim = _surface(env, row="own_repo_review_red", summary="x" * 400)
+    assert claim["outcome"] == "surfaced" and "surfaced_text" not in claim
+
+
+def test_the_executors_own_error_is_not_the_childs_text(env):
+    def broken(*_a, **_k):
+        raise RuntimeError("board gone")
+    env["monkeypatch"].setattr(ah, "_surface_result", broken)
+    _, claim = _surface(env, summary="stopped")
+    assert claim["outcome"] == "surfaced" and "surfaced_text" not in claim
 
 
 def test_the_child_is_told_to_copy_the_line(env):
