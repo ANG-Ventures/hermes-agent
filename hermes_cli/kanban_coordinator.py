@@ -873,18 +873,30 @@ def _forwarded_env() -> dict:
     return {**env, "HERMES_PROFILE": current_profile_name() or env.get("HERMES_PROFILE", "")}
 
 
-def _caller() -> dict:
+def _caller_chats(session: Optional[str]) -> dict:
+    """``{session: the ids of the chat that calls}`` by this side's conversation store: the gateway here writes it, and
+    the board's home may have none, or one that has not seen the chat's last ``/new``."""
+    from hermes_cli import conversations, kanban_db_notify as kbn
+    try:
+        ids = kbn.caller_chat(session) if session else ()
+    except (conversations.ConversationConflict, conversations.ConversationStoreUnavailable):
+        ids = ()
+    return {session: ids} if ids else {}
+
+
+def _caller(session: Optional[str] = None) -> dict:
     """What a forwarded call says about its caller. ``hand``: a person typed it (this side's terminal is not there)."""
     from hermes_cli import kanban_db as kb
-    return {"env": _forwarded_env(), "hand": kb.classify_create_origin() == kb.CREATE_ORIGIN_HAND,
+    return {"env": _forwarded_env(), "chats": _caller_chats(session), "hand": kb.classify_create_origin() == kb.CREATE_ORIGIN_HAND,
             "external_server": kanban_identity.external_server}
 
 
 def _as_caller(payload: dict) -> None:
     """This process answers for the caller: what the caller did not send is unset, not this computer's own."""
     global vouched_sessions
-    from hermes_cli import kanban_db as kb
+    from hermes_cli import kanban_db as kb, kanban_db_notify as kbn
     env = payload.get("env") or {}
+    kbn.forwarded_chats = {sid: tuple(ids) for sid, ids in (payload.get("chats") or {}).items()}
     kb.HAND_TYPED_SLASH.set(bool(payload.get("hand")))
     vouched_sessions = frozenset(payload.get("sessions") or ())
     kanban_identity.external_server = bool(payload.get("external_server"))
@@ -1043,6 +1055,7 @@ def kanban_entry(args: argparse.Namespace) -> int:
     if pointer is None or not action or action in LOCAL_VERBS:
         from hermes_cli.kanban import kanban_command
         return kanban_command(args)
+    from hermes_cli import kanban
     from hermes_cli.kanban_read import is_read
     refusal = _not_forwarded(pointer, action, reads=is_read(args))
     try:
@@ -1053,7 +1066,7 @@ def kanban_entry(args: argparse.Namespace) -> int:
         print(f"kanban: {refusal}", file=sys.stderr)
         return MOVING_EXIT if pointer.state == MOVING else 1
     argv = sys.argv[sys.argv.index("kanban") + 1:] if "kanban" in sys.argv else []
-    payload = {"argv": argv, **_caller(), "files": files, "typed": kvi._typed_in_agent_shell()}
+    payload = {"argv": argv, **_caller(kanban._caller_session_id()), "files": files, "typed": kvi._typed_in_agent_shell()}
     if kvi.names_stdin(args):
         return _send_piped(pointer, payload)
     return _send(pointer, "serve", payload, capture=False).returncode
@@ -1080,7 +1093,8 @@ def tool_door(name: str, handler: Callable[..., str]) -> Callable[..., str]:
             except Unreadable as exc:
                 return tool_error(f"kanban_attach: {exc}")
         from tools.kanban_tools import caller_sessions
-        caller, (session, vouched) = _caller(), caller_sessions(args)
+        session, vouched = caller_sessions(args)
+        caller = _caller(session)
         caller["env"]["HERMES_SESSION_ID"] = session
         done = _send(pointer, "serve-tool", {"name": name, "args": args, "task_id": kw.get("task_id"), **caller,
                                              "sessions": vouched}, capture=True)
@@ -1181,7 +1195,8 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
         raise KanbanBoardAway(pointer.line())
     typed = reader.startswith("slash") and kvi._typed_in_agent_shell()
     try:
-        done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env(), "typed": typed},
+        done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env(), "typed": typed,
+                                                "chats": _caller_chats(kwargs.get("session_id"))},
                      capture=True, timeout=NOTIFY_S if reader.startswith("notify-") else CALL_S)
     except subprocess.TimeoutExpired as exc:    # the home may have run it: for the caller, an answer that was lost
         raise HomeUnanswered(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
@@ -1366,7 +1381,7 @@ def _serve_reader(payload: dict) -> int:
     if pointer is not None:     # the board moved on from here: what this computer holds is an old copy
         print(f"kanban: {pointer.line()}; a forwarded call is not forwarded again", file=sys.stderr)
         return 1
-    _as_caller({"env": payload.get("env"), "typed": payload.get("typed")})
+    _as_caller({k: payload.get(k) for k in ("env", "typed", "chats")})
     module, _, name = READERS[str(payload["reader"])].partition(":")
     route = contextlib.nullcontext()
     if payload["reader"] in ("slash", "slash-created"):

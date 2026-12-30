@@ -4480,44 +4480,12 @@ def home_ids(session_id: Optional[str], *, db_path: Any = None) -> frozenset[str
     return home_lineage(session_id, db_path=db_path)[0]
 
 
-def _caller_conversation(sid: str) -> Optional[str]:
-    # One transcript can be current in two chats. Only the bound route can
-    # distinguish them; never borrow another gateway turn's environment.
-    from gateway.session_context import bound_session_key
-    from hermes_cli import conversations
-
-    key = bound_session_key()
-    if not key and not _process_is_gateway() and _ambient_session_env("HERMES_SESSION_ID") == sid:
-        key = _ambient_session_env("HERMES_SESSION_KEY")
-    return conversations.of_session(sid, session_key=key or None)
-
-
-def conversation_ids(session_ids: Iterable[str]) -> Optional[frozenset[str]]:
-    """None means legacy comparison. An ambiguous or unknown caller owns no typed chat."""
-    from hermes_cli import conversations
-
-    if _kbn.homes_mode() != "on":
-        return None
-    ids = set()
-    try:
-        for sid in session_ids:
-            try:
-                cid = _caller_conversation(sid)
-            except conversations.ConversationConflict:
-                continue
-            if cid and cid not in ids:
-                ids.update(conversations.ids_for(cid))
-    except conversations.ConversationStoreUnavailable:
-        return None
-    return frozenset(ids)
-
-
 def home_filter(lineage: Iterable[str], *, callers: Optional[Iterable[str]] = None,
                 operator: Optional[bool] = None, typed_only: bool = False) -> tuple[str, list[str]]:
     """Shared WHERE for tasks and the home index. Never expand a caller's chat via a legacy ancestor."""
     legacy = list(lineage)
     sessions = legacy if callers is None else list(callers)
-    chats = conversation_ids(sessions)
+    chats = _kbn.conversation_ids(sessions)
     stamp = "NULL" if typed_only else f"session_id IN ({','.join('?' * len(legacy))})"
     if _kbn.homes_mode() != "on":
         return stamp, legacy
@@ -4566,6 +4534,18 @@ def recorded_homes(conn: sqlite3.Connection, card_ids: list[str], viewer_filter:
             chat = chats[cid]
             recorded[tid] = (chat.platform, chat.chat_id) if chat else None
     return recorded, matches
+
+
+def own_cards(conn: sqlite3.Connection, tasks: Iterable[Task], *, callers: Iterable[str],
+              lineage: Iterable[str]) -> frozenset[str]:
+    """Which of *tasks* a list shows as the caller's own: those the home guard lets it change."""
+    tasks, lineage = list(tasks), frozenset(lineage)
+    if _kbn.homes_mode() != "on" or "home_kind" not in {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}:
+        return frozenset(t.id for t in tasks if t.session_id and t.session_id in lineage)
+    clause, params = home_filter(lineage, callers=callers)
+    return frozenset(r[0] for r in conn.execute(
+        f"SELECT id FROM tasks WHERE {clause} AND id IN (SELECT value FROM json_each(?))",
+        (*params, json.dumps([t.id for t in tasks]))))
 
 
 def typed_home_match(conn: sqlite3.Connection, task_id: str, callers: Sequence[str], *,
@@ -5977,7 +5957,8 @@ def needs_input_page_candidates(
             "kind": row["block_kind"],
             "reason": reason or "(no reason given)",
             "channel": channel,
-            **({"recorded_profile": target[1] if target else None} if typed and cid else {}),
+            # The bot goes with the channel: the sender asks nobody again who has this chat.
+            **({"recorded_profile": target[1] if target else None} if typed and (cid or target) else {}),
             "session_id": sid,
             # A dependency wait has no block of its own, so nothing was woken for it.
             "woken_block_at": _kbn.woken_block_at(conn, row["id"]) if row["block_kind"] == "needs_input" else None,
@@ -10231,7 +10212,7 @@ def _append_event(
         from hermes_cli import conversations
 
         try:
-            cid = _caller_conversation(actor_session_id)
+            cid = next(iter(_kbn.caller_chat(actor_session_id)), None)
         except (conversations.ConversationConflict, conversations.ConversationStoreUnavailable):
             cid = None
         if cid:

@@ -1495,6 +1495,46 @@ def inherited_home(conn: sqlite3.Connection, card_id: Optional[str]) -> dict[str
     return {"home_kind": "conversation", "home_conversation_id": row[0]} if row and row[0] else {}
 
 
+# session -> the ids of its chat, as the computer that asks knows them (``kanban_coordinator._as_caller``). Its gateway
+# writes the conversation store; the board's home may have none, or an old copy.
+forwarded_chats: dict[str, tuple[str, ...]] = {}
+
+
+def caller_chat(session_id: str) -> tuple[str, ...]:
+    """The ids of the chat that calls from *session_id*, the live one first; empty when none is known. Raises
+    ``ConversationConflict`` and ``ConversationStoreUnavailable``."""
+    # One transcript can be current in two chats. Only the bound route can
+    # distinguish them; never borrow another gateway turn's environment.
+    from gateway.session_context import bound_session_key
+    from hermes_cli import conversations
+
+    if session_id in forwarded_chats:
+        return forwarded_chats[session_id]
+    key = bound_session_key()
+    if not key and not _kb._process_is_gateway() and _kb._ambient_session_env("HERMES_SESSION_ID") == session_id:
+        key = _kb._ambient_session_env("HERMES_SESSION_KEY")
+    cid = conversations.of_session(session_id, session_key=key or None)
+    return (cid, *sorted(conversations.ids_for(cid) - {cid})) if cid else ()
+
+
+def conversation_ids(session_ids: Iterable[str]) -> Optional[frozenset[str]]:
+    """None means legacy comparison. An ambiguous or unknown caller owns no typed chat."""
+    from hermes_cli import conversations
+
+    if homes_mode() != "on":
+        return None
+    ids: set[str] = set()
+    try:
+        for sid in session_ids:
+            try:
+                ids.update(caller_chat(sid))
+            except conversations.ConversationConflict:
+                continue
+    except conversations.ConversationStoreUnavailable:
+        return None
+    return frozenset(ids)
+
+
 class SessionsUnreadable(RuntimeError):
     """A profile's sessions could not be read. Never evidence that a session does not exist."""
 
@@ -1524,10 +1564,11 @@ def _session_row(session_id: str) -> tuple[str, Optional[dict]]:
     return "", None
 
 
-def _conversation_of(session_id: str, *, create: bool) -> Optional[str]:
+def _conversation_of(session_id: str, *, create: bool, calling: bool) -> Optional[str]:
     """The conversation of a session. One that the gateway has not listed (it ended before the store existed, or its
     ``/new`` was a moment ago) is found by its chat's key. A CLI or TUI session has no chat: it gets a conversation
-    here (``create``), unless ``records.conversations`` is off. Raises ``ConversationStoreUnavailable`` and
+    here (``create``), unless ``records.conversations`` is off. *calling*: the session is the caller's own, so when two
+    chats run it, it is the one that calls, not the one that resumed it last. Raises ``ConversationStoreUnavailable`` and
     ``SessionsUnreadable``."""
     from gateway.config import Platform
     from gateway.session import SessionSource
@@ -1537,6 +1578,8 @@ def _conversation_of(session_id: str, *, create: bool) -> Optional[str]:
 
     lost: Optional[Exception] = None
     try:
+        if calling and (chat := caller_chat(session_id)):
+            return chat[0]
         if found := conversations.of_session(session_id):
             return found
     except conversations.ConversationConflict as exc:   # two chats have run it: its row names the one that has it now
@@ -1561,14 +1604,14 @@ def _conversation_of(session_id: str, *, create: bool) -> Optional[str]:
     return None
 
 
-def home_of(session_id: Optional[str], *, create: bool = True) -> CardHome:
+def home_of(session_id: Optional[str], *, create: bool = True, calling: bool = False) -> CardHome:
     """The home that a ``tasks.session_id`` stands for. Raises as :func:`_conversation_of` does."""
     sid = str(session_id or "").strip()
     if not sid or _kb.is_unhomed(sid):
         return CardHome("none")
     if _kb.is_operator_home(sid):
         return CardHome("operator", actor_id=sid.removeprefix(_kb.OPERATOR_HOME_PREFIX))
-    return CardHome("conversation", _conversation_of(sid, create=create))
+    return CardHome("conversation", _conversation_of(sid, create=create, calling=calling))
 
 
 def _sub_conversation(sub: Mapping[str, Any], chats: Iterable[Conversation], home_id: Optional[str]) -> Optional[str]:
@@ -1608,7 +1651,9 @@ def record_home(conn: sqlite3.Connection, *task_ids: str) -> None:
 
     def fill() -> None:
         try:
-            homes = HomeFiller(conn)
+            from hermes_cli.kanban import _caller_session_id
+
+            homes = HomeFiller(conn, caller=_caller_session_id())
             for task_id in task_ids:
                 homes.fill(task_id)
         except Exception as exc:  # health: allow BLE001 -- the card is committed: too late to fail it; logged
@@ -1620,14 +1665,15 @@ def record_home(conn: sqlite3.Connection, *task_ids: str) -> None:
 class HomeFiller:
     """Fills the empty home columns of cards, and the conversations of their subscriptions."""
 
-    def __init__(self, conn: sqlite3.Connection, *, apply: bool = True) -> None:
-        self._conn, self._apply = conn, apply
+    def __init__(self, conn: sqlite3.Connection, *, apply: bool = True, caller: Optional[str] = None) -> None:
+        self._conn, self._apply, self._caller = conn, apply, caller
         self._homes: dict[Optional[str], CardHome] = {}
         self._chats: Optional[list[Conversation]] = None
 
     def _home(self, session_id: Optional[str]) -> CardHome:
         if session_id not in self._homes:
-            self._homes[session_id] = home_of(session_id, create=self._apply)
+            self._homes[session_id] = home_of(session_id, create=self._apply,
+                                              calling=bool(session_id) and session_id == self._caller)
         return self._homes[session_id]
 
     def fill(self, task_id: str) -> tuple[CardHome, CardHome, list[tuple[dict, Optional[str]]]]:

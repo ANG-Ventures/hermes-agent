@@ -1128,11 +1128,11 @@ def _handle_list(args: dict, **kw) -> str:
         if not flat:
             from agent.subagents.background import _current_origin_session_id
 
-            for sid in (_current_origin_session_id(), _current_session_id()):
-                home |= kb.home_ids(sid)
+            callers = [sid for sid in (_current_origin_session_id(), _current_session_id()) if sid]
+            home = home.union(*map(kb.home_ids, callers))
         if home:
-            mine = [t for t in tasks if t.session_id and t.session_id in home]
-            others = [t for t in tasks if not (t.session_id and t.session_id in home)]
+            own = kb.own_cards(conn, tasks, callers=callers, lineage=home)
+            mine, others = [t for t in tasks if t.id in own], [t for t in tasks if t.id not in own]
             grouped = {
                 "grouped": True,
                 "this_session_count": len(mine),

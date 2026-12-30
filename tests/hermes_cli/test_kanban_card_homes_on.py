@@ -115,9 +115,10 @@ def test_a_card_belongs_to_the_chat_that_made_it_not_to_the_one_that_resumed_its
     session = first.session_id
     second = store.switch_session(second.session_key, session)
     _settled(store)
-    for route, other in ((first.session_key, second.session_key), (second.session_key, first.session_key)):
-        parent, child = (_tool("kanban_create", session, route, title=f"{name} of {route}",
-                               assignee="human:ace")["task_id"] for name in ("parent", "child"))
+    for route, other, titles in ((first.session_key, second.session_key, ("buy paint", "call the plumber")),
+                                 (second.session_key, first.session_key, ("water plants", "renew passport"))):
+        parent, child = (_tool("kanban_create", session, route, title=title, assignee="human:ace")["task_id"]
+                         for title in titles)
         with kb.connect_closing() as conn:
             recorded = conversations.get(home_of(conn, child)[1])
         assert recorded.session_key == route
@@ -209,6 +210,8 @@ def test_a_forwarded_call_names_the_chat_by_the_gateways_own_store(hosts, store_
     chat("A", "s-new")      # an unlinked /new, known to the gateway's store only
     assert tid in say("A", "s-new", "list --home --json")
     assert tid not in say("B", "s-b", "list --home --json")
+    assert tid in {t["id"] for t in _tool("kanban_list", "s-new", key("A"))["tasks"]}
+    assert tid not in {t["id"] for t in _tool("kanban_list", "s-b", key("B"))["tasks"]}
     assert "refused" in say("B", "s-b", f"archive {tid}")
     assert "refused" not in say("A", "s-new", f"archive {tid}")
     hosts("b")

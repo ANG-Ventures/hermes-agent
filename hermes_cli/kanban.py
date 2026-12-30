@@ -1559,6 +1559,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
         held = klh.holds(conn, tasks)
         homes = _card_homes(kb.card_home_fields(conn, tasks))
         origins = _krs.card_origins(conn) if getattr(args, "json", False) else {}
+        flat = getattr(args, "flat_all", False) or args.session or home_session_ids is not None
+        caller = None if flat else _caller_session_id()
+        mine = kb.own_cards(conn, tasks, callers=[caller], lineage=kb.home_ids(caller)) if caller else frozenset()
     if _json_out(args, [{**_task_to_dict(t), **homes[t.id], **klh.field(held.get(t.id)),
                          **({"card_origin": origins[t.id]} if t.id in origins else {})} for t in tasks]):
         return 0
@@ -1581,10 +1584,6 @@ def _cmd_list(args: argparse.Namespace) -> int:
         if other_boards:
             print(other_boards)
         return 0
-    caller = None
-    if not (getattr(args, "flat_all", False) or args.session
-            or home_session_ids is not None):
-        caller = _caller_session_id()
     if not caller:
         for t in tasks:
             print(_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) + _home_suffix(t, homes[t.id]))
@@ -1593,7 +1592,7 @@ def _cmd_list(args: argparse.Namespace) -> int:
             # kanban-home-cards block reads, C5 #32), so its hint is true.
             print(other_boards)
         return 0
-    print(_format_session_grouped(tasks, kb.home_ids(caller), homes, refusals, held))
+    print(_format_session_grouped(tasks, mine, homes, refusals, held))
     return 0
 
 
@@ -1613,7 +1612,7 @@ def _home_cards_on_other_boards(
         return None
     from hermes_cli import kanban_home_index
     try:
-        cards = kanban_home_index.open_cards(list(session_ids), timeout_s=1.0)
+        cards = kanban_home_index.open_cards(list(session_ids), caller=_caller_session_id(), timeout_s=1.0)
     except kanban_home_index.IndexUnavailable as exc:
         return f"(other boards: home index unavailable: {exc})"
     except Exception as exc:  # listing must never fail on the extra section
@@ -1674,15 +1673,15 @@ def _cmd_home_lint(args: argparse.Namespace) -> int:
     return 1 if ids else 0
 
 
-def _format_session_grouped(tasks, home: frozenset[str], homes, refusals=None, held=None) -> str:
+def _format_session_grouped(tasks, own: frozenset[str], homes, refusals=None, held=None) -> str:
     """Session-first listing: this session's cards in full, every other
     session's cards collapsed to one ``id · status · title`` line each.
 
     A session sees its OWN work first; foreign cards stay visible (for
     mentions/comments) but read as someone else's. ``--all`` = flat view.
     """
-    mine = [t for t in tasks if t.session_id and t.session_id in home]
-    others = [t for t in tasks if not (t.session_id and t.session_id in home)]
+    mine = [t for t in tasks if t.id in own]
+    others = [t for t in tasks if t.id not in own]
     lines = [f"THIS SESSION ({len(mine)})"]
     refusals, held = refusals or {}, held or {}
     lines += [_fmt_task_line(t, refusals.get(t.id), held.get(t.id)) + _home_suffix(t, homes[t.id])
@@ -5174,6 +5173,7 @@ def _cmd_home_index(args: argparse.Namespace) -> int:
             print(f"  {line}")
         for err in report["errors"]:
             print(f"  error: {err}")
+        print(*(f"  no home columns yet: {slug}\n" for slug in report["unmigrated"]), sep="", end="")
     if report["errors"]:
         return 2
     return 1 if (check and report["drift"]) else 0

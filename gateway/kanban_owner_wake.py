@@ -1241,8 +1241,8 @@ class _Board:
         """Whether a held event is still owed. It ages out, unless it was held while the board was on another
         computer (``held_away``, saved with it): then it is kept until it is delivered or its card is gone, also
         after the board is back. The time it was held is the time the home was silent or the board was moving, not
-        its owner's."""
-        return bool(item.get("held_away")) or now - float(item.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS
+        its owner's. The same for ``held_new_session``: the conversation store is behind the chat's own session."""
+        return bool(item.get("held_away") or item.get("held_new_session")) or now - float(item.get("queued_at", now)) <= PENDING_MAX_AGE_SECONDS
 
 
 def routed_recipient(item: dict) -> str:
@@ -1788,11 +1788,6 @@ def _live_items(card, current, now):
     return live
 
 
-def _loading_here(chat, hosted):
-    return (chat and chat.state == "live" and chat.profile in hosted
-            and chat.session_key and chat.current_session_id)
-
-
 def _expire_held(state, key, now):
     card = state.pending[key]
     # Expire legacy items by their own age, never a fresh event with an old card.
@@ -1934,11 +1929,10 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         try:
             entry = await asyncio.to_thread(resolve_card_owner, kb, runner, card, current, _hr.read_session_row)
             cid = None if card.get("recipient") else current.get("home_conversation_id")
-            if mode == "on" and cid and entry is None:
-                chat = await asyncio.to_thread(conversations.get, cid)
-                if _loading_here(chat, hosted):
-                    _expire_held(state, key, now)
-                    continue
+            if cid and entry is None and await asyncio.to_thread(
+                    _hr.owner_unsettled, getattr(runner, "session_store", None), cid, hosted, card, mode):
+                _expire_held(state, key, now)
+                continue
         except (_hr.SessionLookupError, conversations.ConversationStoreUnavailable) as exc:
             logger.warning("kanban owner-wake: home of %s unknown (%s); retrying", key, exc)
             continue
