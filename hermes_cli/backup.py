@@ -2150,17 +2150,11 @@ def _create_quick_snapshot_locked(
         # Critical: update path used to log-and-continue with exit 0, so a
         # missing state.db backup looked like a successful pre-update snapshot
         # (#68474). Surface this on stdout where operators actually look.
-        print(
-            "  ⚠ CRITICAL: could not snapshot DB file(s): "
-            + ", ".join(failed_dbs)
-        )
+        print("  ⚠ CRITICAL: could not snapshot DB file(s): " + ", ".join(failed_dbs))
         print(
             f"  ⚠ If sessions disappear after the update, check {root}. {_snapshot_recovery_hint()}"
         )
-        logger.error(
-            "Quick snapshot failed to capture DB file(s): %s",
-            ", ".join(failed_dbs),
-        )
+        logger.error("Quick snapshot failed to capture DB file(s): %s", ", ".join(failed_dbs))
 
     if not manifest:
         shutil.rmtree(staging_dir, ignore_errors=True)
