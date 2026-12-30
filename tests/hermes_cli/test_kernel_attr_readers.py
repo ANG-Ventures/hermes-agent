@@ -1,7 +1,9 @@
 """Kernel consumers of scope, factory declarations and durable link releases."""
+import sqlite3
+
 import pytest
 
-from hermes_cli import kanban_after_merge as am, kanban_branch_base as base
+from hermes_cli import kanban_after_merge as am, kanban_attr_backfill as backfill, kanban_branch_base as base
 from hermes_cli import kanban_db as kb, kanban_db_attrs as attrs, kanban_records as records
 from tests.hermes_cli import test_kanban_after_merge as after_merge
 from tests.hermes_cli.test_kanban_after_merge import _oracle, _parent_with_pr
@@ -114,15 +116,112 @@ def test_event_alone_cannot_release_creation_hold(board):
     assert kb.get_task(board, child).status == "blocked"
 
 
-def test_unreadable_release_table_does_not_promote(board):
-    import sqlite3
+def _released(board, **child):
+    """A done parent whose edge was released, and its child."""
+    parent = kb.create_task(board, title="prless", assignee="builder")
+    child = kb.create_task(board, title="gated", assignee="builder", parents=[parent],
+                           parents_kind="after-merge", **child)
+    assert kb.claim_task(board, parent) and kb.complete_task(board, parent, summary="done")
+    return child
 
-    child = kb.create_task(board, title="hold", assignee="builder", initial_status="blocked")
-    kb._append_event(board, child, "after_merge_released", {})
-    board.execute("DROP TABLE task_link_releases")
-    with pytest.raises(sqlite3.OperationalError, match="task_link_releases"):
-        kb.recompute_ready(board)
-    assert kb.get_task(board, child).status == "blocked"
+
+@pytest.mark.parametrize("held", ["todo", "ready", "blocked"])
+def test_unreadable_releases_hold_only_the_cards_that_need_them(board, all_assignees_spawnable, caplog, held):
+    child = _released(board, **({"initial_status": "blocked"} if held == "blocked" else {}))
+    board.execute("UPDATE tasks SET status=? WHERE id=?", (held, child))
+    parent = kb.create_task(board, title="plain parent", assignee="human")
+    kb.claim_task(board, parent)
+    due = kb.create_task(board, title="plain child", assignee="builder", parents=[parent])
+    board.execute("UPDATE tasks SET status='done' WHERE id=?", (parent,))
+    assert board.execute("SELECT count(*) FROM task_link_releases").fetchone()[0] == 1
+    # Dropping the table is no use here: the tick's own schema check puts an empty one back.
+    board.set_authorizer(lambda action, table, *_: sqlite3.SQLITE_DENY if table == "task_link_releases"
+                         and action == sqlite3.SQLITE_READ else sqlite3.SQLITE_OK)
+    spawned = []
+    for _ in range(2):
+        caplog.clear()
+        kb._kbd.dispatch_once(board, spawn_fn=lambda task, *a, **kw: spawned.append(task.id))
+        assert [r.message for r in caplog.records if "task_link_releases" in r.message
+                and r.name == "hermes_cli.kanban_release_readers"] == [
+            "kanban tick: the after-merge releases cannot be read; the cards behind such an edge stay held "
+            "(DatabaseError: access to task_link_releases.released_why is prohibited)"]
+        assert not [r for r in caplog.records if "after-merge release failed" in r.message]
+    assert spawned == [due]
+    assert kb.get_task(board, child).status == ("blocked" if held == "blocked" else "todo")
+    # Outside a tick a reader still says that it cannot answer, and the card goes on once the releases read again.
+    with pytest.raises(sqlite3.DatabaseError):
+        kb.gating_parents(board, child)
+    board.set_authorizer(None)
+    kb._kbd.dispatch_once(board, spawn_fn=lambda task, *a, **kw: spawned.append(task.id))
+    assert spawned == [due, child]
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+@pytest.mark.parametrize("actor, status", [("linear:user-1", "ready"), ("apollo", "blocked")])
+def test_only_a_board_relink_voids_a_legacy_release(board, kanban_home, mode, actor, status):
+    """Linear lays a ``blocks`` over the released edge and gives the old link back; a person on the board decides anew."""
+    cfg = kanban_home / "config.yaml"
+    cfg.write_text(f"records: {{landing: '{mode}'}}\n")
+    assert kb.record_switch.mode("landing", fresh=True) == mode
+    parent = kb.create_task(board, title="prless", assignee="builder")
+    child = kb.create_task(board, title="held", assignee="human", initial_status="blocked",
+                           parents=[parent], parents_kind="after-merge")
+    assert kb.claim_task(board, parent) and kb.complete_task(board, parent, summary="done")
+    kb.recompute_ready(board)
+    with kb.event_actor(actor):
+        kb.link_tasks(board, parent, child, kind="blocks")
+        kb.link_tasks(board, parent, child, kind="derived-from")
+    cfg.write_text("records: {landing: 'on'}\n")
+    assert kb.record_switch.mode("landing", fresh=True) == "on"
+    assert kb.assign_task(board, child, "builder")
+    kb.recompute_ready(board)
+    assert kb.get_task(board, child).status == status
+
+
+def _unparsable(monkeypatch):
+    def broken(body):
+        raise RuntimeError("cannot parse")
+    monkeypatch.setattr(kb, "card_declared_scope", broken)
+
+
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_a_scope_parser_that_raises_does_not_end_the_handback(kanban_home, monkeypatch, caplog, mode):
+    (kanban_home / "config.yaml").write_text(f"records: {{attrs: '{mode}'}}\n")
+    with kb.connect() as conn:
+        task = kb.get_task(conn, kb.create_task(conn, title="scope", body="Compare src/old.py", assignee="builder"))
+        _unparsable(monkeypatch)
+        kb._enforce_branch_base(conn, task, {})
+    assert "branch-base guard skipped" in caplog.text
+
+
+def test_scope_check_refuses_until_declared_scopes_have_rows(kanban_home, capsys):
+    cfg = kanban_home / "config.yaml"
+    kb.create_board("second")
+    bodies = {"block": "## Declared file scope\n- src/a.py\n", "any": "scope: any\n", "prose": "Compare src/old.py",
+              "none": "no paths", "closed": "## Declared file scope\n- src/b.py\n"}
+    with kb.connect_closing(board="second") as conn:
+        ids = {name: kb.create_task(conn, title=name, body=body, assignee="builder") for name, body in bodies.items()}
+        conn.execute("UPDATE tasks SET status='done' WHERE id=?", (ids["closed"],))
+    path = kb.kanban_db_path(board="second")
+    assert backfill.main(["--scope-check", "--list-prose"]) == 1
+    said = capsys.readouterr().out
+    assert f"{path} {ids['block']} declared scope, no row" in said and f"{ids['any']} declared scope, no row" in said
+    assert f"{path} {ids['prose']} prose only" in said
+    assert ids["none"] not in said and ids["closed"] not in said
+    assert said.endswith("open=4 declared_without_row=2 prose_only=1\n"
+                         "REFUSED: do not set records.attrs to 'on'; backfill the declared scopes first\n")
+    cfg.write_text("records: {attrs: shadow}\n")
+    assert backfill.main(["--db", str(path), "--apply"]) == 0
+    capsys.readouterr()
+    assert backfill.main(["--scope-check"]) == 0
+    assert capsys.readouterr().out == "open=4 declared_without_row=0 prose_only=1\nscope rows are complete\n"
+
+
+def test_scope_check_refuses_a_board_without_the_table(board, capsys):
+    kb.create_task(board, title="scope", body="## Declared file scope\n- src/a.py\n", assignee="builder")
+    board.execute("DROP TABLE task_attrs")
+    assert backfill.main(["--scope-check"]) == 1
+    assert "no table task_attrs" in capsys.readouterr().out
 
 
 def test_marker_has_no_effect(board, monkeypatch):

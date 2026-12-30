@@ -39,6 +39,7 @@ from typing import Callable, Optional
 from hermes_cli import kanban_card_state as landing, kanban_records as records, record_switch
 from hermes_cli import kanban_event_status as _status
 from hermes_cli import kanban_superseded_open as _sopen
+from hermes_cli.kanban_release_readers import releases_unreadable
 
 QueryFn = Callable[[str, int], Optional[dict]]
 
@@ -298,6 +299,8 @@ def release_merged_edges(
     from hermes_cli import kanban_db as kb
 
     kb._landing_on(conn, refresh=True)
+    if releases_unreadable(conn):
+        return []
     edges = conn.execute(
         "SELECT l.parent_id, l.child_id FROM task_links l "
         "JOIN tasks c ON c.id = l.child_id "
@@ -384,6 +387,8 @@ def release_prless_closed_parents(conn: sqlite3.Connection) -> list[tuple[str, s
     from hermes_cli import kanban_db as kb
 
     kb._landing_on(conn, refresh=True)
+    if releases_unreadable(conn):
+        return []
     # Start from the few open children, not the ~32k closed parents (56 -> 0.2 ms per tick,
     # t_f6296902). CROSS JOIN pins that order; the IN list is the complement of done/archived.
     open_statuses = sorted(kb.VALID_STATUSES - {"done", "archived"})

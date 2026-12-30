@@ -160,6 +160,12 @@ def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Att
         return tuple(Attr(*row) for row in rows)
 
 
+def handback_scope(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """The paths a handback may touch; empty is unrestricted."""
+    paths = {a.value for a in read_attrs(conn, task_id, "scope_path")}
+    return [] if paths == {"any"} else sorted(paths)
+
+
 def requirements(conn: sqlite3.Connection, task_id: str) -> Requirements:
     return from_attrs(read_attrs(conn, task_id, "requires", "host", "reach"))
 

@@ -89,6 +89,7 @@ from hermes_cli.kanban_release_readers import (
     _landing_on as _landing_on,
     _legacy_hold_releases as _legacy_hold_releases,
     _restore_legacy_hold_releases,
+    release_tick,
     unreleased_sql,
 )
 from hermes_cli import kanban_records_decisions as _krd
@@ -10771,6 +10772,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
     return resume_status
 
 
+@release_tick()
 def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) -> int:
     """Promote ``todo``/``blocked`` tasks whose parents are all done/archived;
     returns the count. Opens its own IMMEDIATE txn — call OUTSIDE any write txn.
@@ -12912,16 +12914,9 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
     return merged
 
 
-def _handback_scope(conn: sqlite3.Connection, task: Task) -> list[str]:
-    mode = record_switch.mode("attrs")
-    paths = _read_attrs_for_kernel(mode, lambda: [
-        a.value for a in _attrs.read_attrs(conn, task.id, "scope_path")])
-    if paths is not None:
-        scope = [] if paths == ["any"] else sorted(set(paths))
-        if mode == "on":
-            return scope
+def _legacy_handback_scope(task: Task, recorded: Optional[list[str]]) -> list[str]:
     legacy = card_declared_scope(task.body)[0]
-    if paths is not None and scope != legacy:
+    if recorded is not None and recorded != legacy:
         _log.warning("records.attrs shadow: scope_path differs for %s", task.id)
     return legacy
 
@@ -12949,9 +12944,12 @@ def _enforce_branch_base(
     """
     from hermes_cli import kanban_branch_base as _bb
 
-    # A records failure must not enter the checkout guard's best-effort catch.
-    scope = _handback_scope(conn, task)
+    # A records failure must not enter the guard's best-effort catch; a body the old parser cannot read must.
+    mode = record_switch.mode("attrs")
+    scope = _read_attrs_for_kernel(mode, lambda: _attrs.handback_scope(conn, task.id))
     try:
+        if mode != "on":
+            scope = _legacy_handback_scope(task, scope)
         checked = _bb.enforce_handoff(
             task.id,
             workspace_path=task.workspace_path,

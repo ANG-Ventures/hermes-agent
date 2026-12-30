@@ -1,12 +1,13 @@
 """Reconcile open cards only. Dry run by default; --undo removes the D2 body projection only."""
 import argparse
 import re
+import sqlite3
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
 from hermes_cli import kanban_db as kb, kanban_db_attrs as attrs, kanban_host_capabilities as caps
-from hermes_cli import kanban_worker_pool as pool, record_switch
+from hermes_cli import kanban_records as records, kanban_worker_pool as pool, record_switch
 from hermes_cli.kanban_archive_read import ARCHIVE_NAME
 
 
@@ -26,6 +27,47 @@ def reconcile(conn, *, apply=False, undo=False):
         if apply or undo:
             attrs.replace_body(conn, tid, wanted)
     return len(cards), changed
+
+
+def scope_gaps(conn):
+    """``(declared, prose, open cards)``: the ids that would hand back unrestricted under the rows alone, because the
+    body's declared scope has no row, or because the body only names paths in prose and so never gets one."""
+    declared, prose = [], []
+    ids = [tid for tid, in conn.execute("SELECT id FROM tasks WHERE status NOT IN ('done','archived') ORDER BY id")]
+    for tid in ids:
+        if attrs.read_attrs(conn, tid, "scope_path"):
+            continue
+        paths, source = kb.card_declared_scope(kb.get_task(conn, tid).body)
+        if source != "inferred":
+            declared.append(tid)
+        elif paths:
+            prose.append(tid)
+    return declared, prose, len(ids)
+
+
+def _scope_check(paths, list_prose):
+    """May records.attrs go on? Reads every board; one that cannot be read is a no."""
+    total = missing = only_prose = unread = 0
+    for path in paths:
+        try:
+            with closing(kb.connect_readonly(path)) as conn:
+                conn.row_factory = sqlite3.Row   # get_task reads by name
+                conn.execute("BEGIN")
+                declared, prose, cards = scope_gaps(conn)
+        except (sqlite3.Error, records.RecordsUnreadable) as exc:
+            unread += 1
+            print(path, f"cannot be read: {exc}")
+            continue
+        total, missing, only_prose = total + cards, missing + len(declared), only_prose + len(prose)
+        for tid in declared:
+            print(path, tid, "declared scope, no row")
+        for tid in prose if list_prose else ():
+            print(path, tid, "prose only")
+    print(f"open={total} declared_without_row={missing} prose_only={only_prose}")
+    refused = bool(missing or unread)
+    print("REFUSED: do not set records.attrs to 'on'; backfill the declared scopes first" if refused
+          else "scope rows are complete")
+    return int(refused)
 
 
 def _declared(line, words, hosts, aliases):
@@ -215,9 +257,16 @@ def main(argv=None):
     group = parser.add_mutually_exclusive_group()
     for action in ("apply", "undo", "check"):
         group.add_argument("--" + action, action="store_true")
+    group.add_argument("--scope-check", action="store_true",
+                       help="Before records.attrs goes on: exit 1 while an open card on any live board (or --db) has a "
+                            "declared file scope and no scope row")
+    parser.add_argument("--list-prose", action="store_true",
+                        help="With --scope-check: also name the cards whose paths are prose only; they become unrestricted")
     parser.add_argument("--to-body", action="store_true", help="Restore placement lines on all live boards or --db")
     args = parser.parse_args(argv)
-    if args.to_body:
+    if args.to_body or args.scope_check:
+        if args.to_body and args.scope_check:
+            parser.error("--scope-check only reads; run it on its own")
         if args.undo or (args.apply and record_switch.mode("attrs") == "off"):
             parser.error("restore bodies before disabling attributes; --undo is a separate operation")
         paths = [args.db] if args.db else [
@@ -225,6 +274,8 @@ def main(argv=None):
         ]
         if not paths or not all(p.is_file() for p in paths):
             parser.error("expected existing boards")
+        if args.scope_check:
+            return _scope_check(paths, args.list_prose)
         return int(bool(_to_body(paths, args.apply)) and (args.apply or args.check))
     args.db = args.db or kb.kanban_db_path()
     writing = args.apply or args.undo
