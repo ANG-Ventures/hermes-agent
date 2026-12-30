@@ -97,6 +97,114 @@ def test_an_edited_env_file_is_asked_by_the_next_reader(tmp_path, monkeypatch):
     assert read({"REFRESH_PROBE_KEY": "k"}) is True
 
 
+@pytest.fixture
+def two_turns(tmp_path, monkeypatch):
+    """``read(turn)`` asks under the secrets that turn loaded at its start; ``edit(text)`` changes the ``.env``."""
+    from agent.secret_scope import build_profile_secret_scope, get_secret, reset_secret_scope, set_secret_scope
+
+    monkeypatch.setattr(registry_module, "_CHECK_FN_TTL_SECONDS", 3600.0)  # the refresher stays idle
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 0.0)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.delenv("REFRESH_PROBE_KEY", raising=False)
+
+    class Turns:
+        probes = []
+        start = staticmethod(lambda: build_profile_secret_scope(tmp_path))
+        edit = staticmethod((tmp_path / ".env").write_text)
+
+        def keyed(self):
+            self.probes.append(bool(get_secret("REFRESH_PROBE_KEY")))
+            return self.probes[-1]
+
+        def read(self, secrets):
+            token = set_secret_scope(secrets)
+            try:
+                return _check_fn_cached(self.check)
+            finally:
+                reset_secret_scope(token)
+
+    turns = Turns()
+    turns.probes, turns.check = [], turns.keyed
+    turns.edit("OTHER=1\n")
+    return turns
+
+
+def test_a_turn_from_before_an_edit_does_not_answer_for_a_new_session(two_turns):
+    """Prism aa1aba4c0f94 / b5ea2a7213d6, red on base: the old turn's False was stored as the edited file's answer."""
+    old = two_turns.start()
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert [two_turns.read(old), two_turns.read(old)] == [False, False]
+    assert two_turns.probes == [False], "the old turn keeps its own answer"
+    new = two_turns.start()
+    assert two_turns.read(new) is True
+
+    # Read by the old turn again: the verdict and the secrets the refresher asks with stay the new session's.
+    two_turns.read(old)
+    (entry,) = registry_module._check_fn_cache.values()
+    entry.due = 0.0
+    registry_module._refresh_check_fns()
+    assert two_turns.probes == [False, True, True]
+    assert two_turns.read(new) is True
+
+
+def test_an_old_turns_slow_probe_neither_serves_nor_replaces_a_new_sessions(two_turns, monkeypatch):
+    entered, release, keyed = threading.Event(), threading.Event(), two_turns.keyed
+
+    def slow_with_the_old_secrets():
+        answer = keyed()
+        if not answer:
+            entered.set()
+            assert release.wait(30)
+        return answer
+
+    two_turns.check = slow_with_the_old_secrets
+    old, answers = two_turns.start(), []
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    turn = threading.Thread(target=lambda: answers.append(two_turns.read(old)), daemon=True)
+    turn.start()
+    assert entered.wait(10)
+    try:
+        assert two_turns.read(two_turns.start()) is True  # its own probe, not the one already running
+    finally:
+        release.set()
+    turn.join(10)
+    assert answers and two_turns.read(two_turns.start()) is True
+
+
+def test_a_removed_key_gets_no_grace_from_an_old_turn(two_turns, monkeypatch):
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    old = two_turns.start()
+    two_turns.edit("")
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    assert two_turns.read(old) is True
+    assert two_turns.read(two_turns.start()) is False
+
+
+def test_a_failing_check_after_an_edit_is_asked_once_not_by_every_reader(tmp_path, monkeypatch):
+    """Prism 52d33e9ff1ba, red on base: inside the grace window nothing was stored, so each reader waited for the probe."""
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    monkeypatch.setattr(registry_module, "_ensure_check_fn_refresher", lambda: True)  # and it never asks here
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    up, probes = [True], []
+
+    def check():
+        probes.append(1)
+        return up[0]
+
+    assert _check_fn_cached(check) is True
+    up[0] = False
+    (tmp_path / ".env").write_text("EDITED=1\n")
+    assert [_check_fn_cached(check) for _ in range(5)] == [True] * 5
+    assert len(probes) == 2
+
+    # Where no refresher can start, the reader after the retry time asks.
+    monkeypatch.setattr(registry_module, "_ensure_check_fn_refresher", lambda: False)
+    (entry,) = registry_module._check_fn_cache.values()
+    entry.at -= 3600.0
+    assert _check_fn_cached(check) is True
+    assert len(probes) == 3
+
+
 def test_a_verdict_nobody_reads_is_dropped_and_the_thread_ends(monkeypatch):
     monkeypatch.setattr(registry_module, "_CHECK_FN_IDLE_SECONDS", 0.0)
     assert _check_fn_cached(lambda: True) is True

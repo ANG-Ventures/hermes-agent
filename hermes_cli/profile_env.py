@@ -130,6 +130,15 @@ def invalidate_env_file_cache(env_path: Optional[Path] = None) -> None:
             _ENV_FILE_CACHE.pop(str(env_path), None)
 
 
+def dotenv_stamp(home: Path) -> Optional[tuple[int, int]]:
+    """Which version of *home*'s ``.env`` is on disk now; ``None`` without one."""
+    try:
+        stat = (Path(home) / ".env").stat()
+    except OSError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
 def _parse_env_text(text: str) -> dict[str, str]:
     """Tokenize already-read ``.env`` text with the loader's own tokenizer. See :func:`load_env_file`."""
     return {name: value for name, value in _dotenv_parser.parse_dotenv_text(text) if value is not None}
