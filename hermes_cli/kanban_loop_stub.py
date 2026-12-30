@@ -873,6 +873,12 @@ def main() -> int:
         _log(refusal)
         write_exit_status(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
         return KANBAN_TERMINAL_PROVIDER_EXIT_CODE
+    from hermes_cli.kanban_board_ref import start_refusal
+    if refusal := start_refusal():      # every board call of the loop would be refused here; do not start it
+        from hermes_cli.kanban_worker_exit import write_exit_status
+        _log(refusal)
+        write_exit_status(1)
+        return 1
     stub = Stub(commit)
     tied = os.environ.pop(WAITS_ENV, None) is None
     if not stub.kt.register_current_worker_from_env():

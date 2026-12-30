@@ -835,7 +835,10 @@ def _try_place(child_task_id: str, cancelled: Callable[[], bool], bad: Optional[
             f"after you finish. Put every file somebody needs later where the task says; if it names no place, push it to "
             # no-tmp: ok — names it as a place that does not last
             f"a branch or save it under ~/<job name>/ on this host. /tmp, /srv/ci/scratch and {os.path.dirname(workspace)}/ "
-            f"are swept too. Give the absolute path or the branch in your final answer.")
+            f"are swept too. Data a test keeps rewriting (databases, crash tests, a tree copy per case) goes in $TMPDIR, "
+            # One such test in its starting directory wrote 149 GB to a host's drive in 48 minutes (t_adae3036).
+            f"which is RAM on a pool host and shared: under 4 GB at once, delete each case as it ends. "
+            f"Give the absolute path or the branch in your final answer.")
     return lease, note, Outcome(host.name, True)
 
 

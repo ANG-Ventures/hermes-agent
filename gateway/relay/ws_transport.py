@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from agent.proxy_bypass import is_loopback_host
+from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from gateway.session import SessionSource
 from gateway.relay.descriptor import CapabilityDescriptor
@@ -939,7 +940,20 @@ class WebSocketRelayTransport:
         try:
             await self._send(frame)
             frame_sent = True
-            return await asyncio.wait_for(fut, timeout=self._outbound_timeout_s)
+            # asyncio.wait, not wait_for: a cancel must leave the answer to be waited for below.
+            if not (await asyncio.wait({fut}, timeout=self._outbound_timeout_s))[0]:
+                raise TimeoutError
+            return fut.result()
+        except asyncio.CancelledError as cut:
+            # A user's /stop or /new cannot recall a frame the connector already has, and the chat's next
+            # turn waits for this sender to end: end once the connector has answered, or the stopped reply
+            # could still be posted after the next one. A second cancel (a teardown) ends the wait.
+            if USER_STOP in cut.args:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait({fut}, timeout=self._outbound_timeout_s)
+                if fut.done():
+                    fut.exception()  # read, or a disconnect's is logged as never retrieved
+            raise
         except TimeoutError:
             # AMBIGUOUS by contract: the frame reached the wire and only the ack is
             # missing — the connector may have applied it. The fail-fast paths
