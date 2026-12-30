@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.i18n import t
 from gateway.config import GatewayConfig, Platform
 from gateway.platforms.base import SendResult
 from gateway.platforms.event import MessageEvent
@@ -132,20 +133,6 @@ def _stored(table, column):
 
 def _ledger_states():
     return _stored('delivery_obligations', 'state')
-
-
-@pytest.fixture
-def later(monkeypatch):
-    """``later(seconds)`` moves the loop's clock: every timer due by then fires now."""
-    loop_offset = [0.0]
-
-    def move(seconds):
-        loop = asyncio.get_running_loop()
-        if not loop_offset[0]:
-            real = loop.time
-            monkeypatch.setattr(loop, 'time', lambda: real() + loop_offset[0], raising=False)
-        loop_offset[0] += seconds
-    return move
 
 
 @pytest.mark.asyncio
@@ -274,13 +261,21 @@ async def test_a_command_ends_the_held_reply_before_the_next_turn(monkeypatch, d
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('command', ['/stop', '/new', '/reset'])
 @pytest.mark.parametrize('held', ['one', 'two'], ids=['first', 'follow-up'])
-async def test_stop_is_acknowledged_while_a_reply_holds_the_chats_send_lock(monkeypatch, durable_chat_queue, held):
+async def test_a_command_is_answered_while_a_reply_holds_the_chats_send_lock(
+        monkeypatch, durable_chat_queue, held, command):
     chat = await _chat(monkeypatch, adapter=HeldAdapter(one_at_a_time=True))
     await _sending(chat, held)
-    await chat.say('/stop')
-    await async_wait_until(lambda: any('stop' in text.lower() for text in chat.adapter.sent), what='the /stop reply')
+    await chat.say(command)
+
+    def answers():
+        return [text for text in chat.adapter.sent if not text.startswith('reply to')]
+    await async_wait_until(answers, what=f'the answer to {command}')  # the reply is never released
+    if command == '/stop':
+        assert answers()[0].startswith(t('gateway.stop.stopped')), 'it did stop a reply'
     assert 'reply to ' + held not in chat.adapter.sent
+    await async_wait_until(lambda: set(_ledger_states()) == {'delivered'}, what='the stopped reply to be closed')
 
 
 @pytest.mark.asyncio

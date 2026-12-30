@@ -387,7 +387,14 @@ Semantics are honest at-least-once:
   permanently unreachable chat (blocked bot, deleted group) is not retried.
 - Each chat (or topic) resends on its own, oldest reply first, at most 2 chats at a time per bot. A
   blocked resend does not hold other chats. A new reply that is not streamed waits for the older ones
-  of its chat; a chat that is still blocked after 2 minutes is retried later and no longer waited for.
+  of its chat, 2 minutes at most: then it goes out first and the older ones follow it, marked as
+  recovered. The one that was being sent at that moment is cut and comes last.
+- A resend that takes longer than 2 minutes is cut and tried again later. If a long reply is cut after
+  some of its messages are out, you later see the whole reply again from its first part, marked as a
+  possible duplicate. On Telegram a resend that only waited behind another send of the same chat, such
+  as a long upload, uses up no attempt.
+- A reply you stopped with `/stop`, `/new` or `/reset` while it was being sent is not sent again. Its
+  row in the ledger reads `delivered`, which there means that nothing is owed any more.
 - Redelivery is bounded: 3 attempts, 24-hour freshness, then the row is
   abandoned. Delivered rows are pruned after 7 days.
 

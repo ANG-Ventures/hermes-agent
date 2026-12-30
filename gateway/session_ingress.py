@@ -214,16 +214,17 @@ def resume_paused_drains(runner):
 
 
 def cancel_owed_reply(authority, route):
-    """/stop and /new: the reply still being sent to *route* is not sent any more. The chat's next turn
-    waits for the sender to end, not for the command. Returns whether there was one."""
-    sending = [reply for reply in _registry(authority, 'replies_owed').get(route, ()) if not reply[0].is_set()]
-    for _released, sender, source in sending:
-        if not sender.cancelling():  # a second cancel would cut its cleanup short
+    """/stop and /new: the reply still being sent to *route* is not sent any more; True when there was one. The
+    chat's next turn waits for the sender to end, not for the command."""
+    stopped = False
+    for released, sender, source in _registry(authority, 'replies_owed').get(route, ()):
+        stopped = stopped or not released.is_set()
+        if not (released.is_set() or sender.cancelling()):  # a second cancel would cut its cleanup short
             expected = getattr(authority.runner._adapter_for_source(source), '_expected_cancelled_tasks', set())
             expected.add(sender)  # reported as cancelled, not failed
             sender.add_done_callback(expected.discard)
             sender.cancel(USER_STOP)  # nothing is owed: the next boot does not send it either
-    return bool(sending)
+    return stopped
 
 
 def _marker_adopters(authority):
