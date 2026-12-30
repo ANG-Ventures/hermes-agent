@@ -51,14 +51,14 @@ FABRIC_ON = {"placement": {"sessions": "fabric"}}
 class Rig:
     """A holder on loopback: its platform, its coordinator and its clocks are the test's."""
 
-    def __init__(self, home="", buffer=None, keys=KEYS, dead_letter=None):
+    def __init__(self, home="", buffer=None, keys=KEYS, dead_letter=None, **options):
         self.clock, self.wall_ms, self.coordinator = 1000.0, NOW_MS, True
         self.sent, self.said, self.platform_result = [], [], {"success": True}
         self.server = ConnectorServer(lambda host: [SECRET] if host in (A, B) else [])
         self.server.front("999", discord_descriptor(2000, ["send", "edit", "typing"]))
         self.own = ChatOwnership(self.server, keys, self._send, say=self._say, coordinator_up=self._coordinator_up,
                                  home=home, buffer=buffer, dead_letter=dead_letter, clock=lambda: self.clock,
-                                 wall_ms=lambda: self.wall_ms)
+                                 wall_ms=lambda: self.wall_ms, **options)
 
     async def _send(self, _link, frame):
         self.sent.append(frame["action"])
@@ -1151,3 +1151,94 @@ async def test_with_the_switch_on_every_frame_carries_session_epoch_and_key():
     assert [wire.validate("frame_header", header) for header in headers] == [[]] * len(BASE_FRAMES)
     assert [(header["session_id"], header["epoch"]) for header in headers] == [("s1", 3)] * len(BASE_FRAMES)
     assert [header["key"] for header in headers] == [wire.frame_key("s1", "row-1", part) for part in range(6)]
+
+
+# ---- the sixth reader's faults (reader-holder-r6.md, card t_17a5d7b8) -----------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_failed_offer_is_made_again_on_a_link_that_stays_up_and_then_set_down(tmp_path, caplog):
+    """The sixth reader's f: a message whose admission raises was tried once per link. On a link that stays up
+    it was never offered again, so it never reached the five failed offers that set it down: held without end,
+    and the holder logged nothing. It is offered again on the same link, each failed offer is logged with its
+    chat, and the fifth sets it down."""
+    set_down = []
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=set_down.append, offer_again_s=(0.01,))
+    await rig.server.start("127.0.0.1", 0)
+    host = await Host.dial(rig, A)
+    await rig.message(1)
+    await rig.message(2)
+    await async_wait_until(lambda: host.messages() == ["1", "2"], what="both, on the one link")
+    await host.ack(host.inbound[1][1])
+    with caplog.at_level(logging.WARNING, logger="fabric.connector.ownership"):
+        for offer in range(1, MAX_OFFERS + 1):
+            await async_wait_until(lambda: host.messages().count("1") == offer, what=f"offer {offer} on the same link")
+            assert set_down == []
+            rig.wall_ms += int(SET_DOWN_SPAN_S * 1000) // (MAX_OFFERS - 1)
+            await host.failed("1", f"RuntimeError: try {offer}")
+            if offer == 1:                                       # the host takes another message meanwhile
+                await rig.message(3)
+                await async_wait_until(lambda: "3" in host.messages(), what="a later message")
+                await host.ack(next(buffer_id for number, buffer_id in host.inbound if number == "3"))
+    entry, = set_down
+    assert [one["error"] for one in entry.tries] == [f"RuntimeError: try {offer}" for offer in range(1, 6)]
+    assert rig.own.buffer.unacked(rig.own.buffer.chats()) == []
+    said = [record.getMessage() for record in caplog.records if "could not take message 1" in record.getMessage()]
+    assert len(said) == MAX_OFFERS and all("'13'" in line for line in said)
+    await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_message_no_link_can_carry_is_answered_at_once_also_with_its_host_away(dial_home, caplog):
+    """The sixth reader's i: the size was looked at only when a link was there to write to, so with the gateway
+    away the sender got the notice when it was back. And the message is not read again from the history."""
+    rig, _dial = dial_home
+    with caplog.at_level(logging.ERROR, logger="fabric.connector.ownership"):
+        await rig.own.take(SimpleNamespace(session_key="1", message_ids=["77"], wire={
+            "text": "x" * (MAX_FRAME_BYTES + 1), "message_type": "text", "message_id": "77",
+            "source": {"platform": "discord", "chat_id": "13", "scope_id": "1"}}))
+    assert rig.said == [("13", TOO_LARGE_LINE)]
+    assert (rig.own.buffer.chats(), rig.own.buffer.has_taken("77")) == (set(), True)
+    assert "('discord', '1', '13')" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_message_the_full_buffer_drops_is_said_in_its_chat_and_the_log_names_the_chat(caplog):
+    """The sixth reader's i: the buffer's own bound dropped the oldest message with a line that named no chat,
+    and the sender was told nothing."""
+    from fabric.connector.ownership import DROPPED_LINE
+
+    rig = Rig(home=A, buffer=Buffer(max_entries=2))
+    with caplog.at_level(logging.ERROR, logger="fabric.connector.buffer"):
+        await rig.message(1, chat_id="13")
+        await rig.message(2, chat_id="14")
+        await rig.message(3, chat_id="14")
+    assert rig.said == [("13", DROPPED_LINE)]
+    assert "('discord', '1', '13')" in caplog.text
+    assert [entry.event["message_id"] for entry in rig.own.buffer.unacked(rig.own.buffer.chats())] == ["2", "3"]
+
+
+@pytest.mark.asyncio
+async def test_the_homes_own_session_whose_grant_no_longer_verifies_does_not_speak_without_a_header(tmp_path):
+    """Prism cc0e1540668c (open at #1842): a session of the HOME computer, kept over a restart under a grant the
+    keyring no longer accepts. Its chat was the home's by its host, so the home's headerless send was posted."""
+    async def started(keys):
+        rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), keys=keys)
+        await rig.server.start("127.0.0.1", 0)
+        return rig
+    rig = await started(KEYS)
+    home = await Host.dial(rig, A)
+    assert await home.hold(rig.grant("s1", A, 1)) == {"s1": ""}
+    assert (await home.call(op="send", chat_id="13", content="no header"))["success"]
+    await home.close()
+    await rig.server.stop()
+
+    rig = await started({"fleet-2": b"n" * 32})
+    home = await Host.dial(rig, A)
+    assert (await home.call(op="send", chat_id="13", content="no header"))["code"] == FENCED
+    assert (await home.call(op="send", chat_id="14", content="another chat"))["success"]
+    assert [action["chat_id"] for action in rig.sent] == ["14"]
+    assert await home.hold(rig.grant("s1", A, 1, key_id="fleet-2", key=b"n" * 32)) == {"s1": ""}
+    assert (await home.call(op="send", chat_id="13", content="no header"))["success"]
+    await home.close()
+    await rig.server.stop()

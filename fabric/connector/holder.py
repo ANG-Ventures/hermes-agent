@@ -33,6 +33,7 @@ import json
 import logging
 import os
 import secrets
+import sqlite3
 import sys
 import time
 from dataclasses import replace
@@ -65,6 +66,8 @@ PAGER_TIMEOUT_S = 60.0
 #: Ends a line that a write cut short left with no end. With it the line is not JSON, whatever was written of it.
 _CUT_SHORT = b" (cut short)\n"
 _DISCORD_EPOCH_MS = 1_420_070_400_000
+#: The pager scripts this process has said are missing.
+_NO_PAGER_SAID: set[str] = set()
 
 
 class HolderFailed(RuntimeError):
@@ -138,6 +141,8 @@ class DiscordHolder:
         self._full_page: asyncio.Task[None] | None = None
         self._to_page.set()  # what the holder before this one wrote and did not page for
         if self._dead is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.chmod(self._dead, 0o600)  # one that came with another mode holds the users' text all the same
             forget_set_down(buffer, self._dead)
         # No session host shows a grant yet, so no key is known and every chat is the gateway's.
         self.ownership = ChatOwnership(self.server, {}, out.handle, say=self._say, coordinator_up=_always,
@@ -154,6 +159,8 @@ class DiscordHolder:
         at = urlsplit(self._holder.url)
         await self.server.start("127.0.0.1", at.port or (443 if at.scheme == "https" else 80))
         pages = asyncio.ensure_future(self._page_set_down(self._dead)) if self._dead is not None else None
+        lost = asyncio.ensure_future(_page_until_taken(
+            f"file-lost-{self._holder.bot_id}-{int(self._buffer.since)}", self._buffer.lost)) if self._buffer.lost else None
         try:
             if not await self._adapter.connect():
                 raise HolderFailed(self._adapter.fatal_error_message or "no connection to Discord")
@@ -166,7 +173,7 @@ class DiscordHolder:
                 await self._adapter.disconnect()
                 await self.server.stop()
             finally:
-                paging = [task for task in (pages, self._full_page) if task is not None]
+                paging = [task for task in (pages, lost, self._full_page) if task is not None]
                 for task in paging:
                     task.cancel()
                 await asyncio.gather(*paging, return_exceptions=True)  # each ends the pager it runs
@@ -186,6 +193,11 @@ class DiscordHolder:
 
     async def _take(self, inbound: InboundEvent) -> None:
         self._check_bot()  # Discord sends messages before ``connect`` has returned
+        # The sweep after a restart reads the channels marked active. The adapter marks a DM only when it sends
+        # there, and here the reply goes out only when the gateway has answered: a DM whose first message was
+        # still waiting when the holder went down was not read for what came meanwhile.
+        source = inbound.wire["source"]
+        self._adapter._restart_recovery.mark_channel_active(source.get("thread_id") or source["chat_id"])
         await self._sink(inbound)
 
     async def _say(self, event: Mapping[str, Any], line: str) -> None:
@@ -224,16 +236,17 @@ class DiscordHolder:
             out.flush()
             os.fsync(out.fileno())
         self._full_paged = False
-        logger.error("holder: %s", self._set_down_text(path, record))
+        last = entry.tries[-1]["error"] if entry.tries else ""
+        logger.error("holder: %s Last error: %s", self._set_down_text(path, record), last[:200])
         self._to_page.set()
 
     def _set_down_text(self, path: Path, record: Mapping[str, Any]) -> str:
-        tries = record["tries"]
-        last = tries[-1]["error"] if tries else ""
+        """What the page says. Not the gateway's error text, which may quote the message: that is in the file
+        and in this computer's log."""
         return (f"Discord holder, bot {self._holder.bot_id}: a message in chat {record['chat'][2]} failed "
-                f"{len(tries)} times at gateway {self._holder.gateway_id} and is set down. Nobody read it. "
-                f"It is the line with buffer_id {record['buffer_id']} in {path}; the chat's later messages go on. "
-                f"Last error: {last[:200]}")
+                f"{len(record['tries'])} times at gateway {self._holder.gateway_id} and is set down. Nobody read "
+                f"it. It is the line with buffer_id {record['buffer_id']} in {path}, with the error of each try; "
+                f"the chat's later messages go on.")
 
     async def _page_set_down(self, path: Path) -> None:
         """Page for each line of the dead-letter file *path* not paged for yet, one at a time and in order: also
@@ -280,8 +293,12 @@ async def _page(key: str, text: str) -> bool:
 
     script = get_default_hermes_root() / "scripts" / "lib" / "episode_pager.py"
     if not script.is_file():
-        logger.error("holder: not paged, no %s on this computer", script)
-        return True
+        # Not taken: the line stays unpaged, and is paged for once a pager is here. Said once, not at every try.
+        if str(script) not in _NO_PAGER_SAID:
+            _NO_PAGER_SAID.add(str(script))
+            logger.error("holder: not paged, no %s on this computer: the ERROR line above is all anyone is told "
+                         "until there is one", script)
+        return False
     pager = None
     try:
         pager = await asyncio.create_subprocess_exec(
@@ -360,4 +377,27 @@ def open_buffer(home: Path, bot_id: str) -> Buffer:
     hand on what was said to the first."""
     path = home / "connector" / f"holder-{bot_id}.db"
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return Buffer(path=path)
+    was_empty = path.exists() and path.stat().st_size == 0
+    try:
+        buffer = Buffer(path=path)
+    except sqlite3.DatabaseError as damaged:
+        # Not a database any more. The holder used to exit 1 on it at every start, for ever. Set aside, never
+        # deleted: what it held may still be read by hand.
+        aside = path.with_name(f"{path.name}.damaged-{int(time.time())}")
+        os.replace(path, aside)
+        for sidecar in ("-journal", "-wal", "-shm"):
+            with contextlib.suppress(FileNotFoundError):
+                os.replace(f"{path}{sidecar}", f"{aside}{sidecar}")
+        buffer = Buffer(path=path)
+        buffer.lost = (f"Discord holder, bot {bot_id}: its file {path} was damaged ({damaged}) and is set aside as "
+                       f"{aside}. The messages it held for the gateway are not offered any more, and nobody "
+                       f"read them: they are in that file, if it can still be read. The holder goes on with a "
+                       f"new file.")
+    else:
+        if was_empty:
+            # sqlite takes an empty file for a new database, with no word.
+            buffer.lost = (f"Discord holder, bot {bot_id}: its file {path} was there and empty. If it was cut "
+                           f"to nothing, the messages it held for the gateway are gone, and nobody read them.")
+    if buffer.lost:
+        logger.error("holder: %s", buffer.lost)
+    return buffer

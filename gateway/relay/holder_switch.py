@@ -23,8 +23,14 @@ watcher ticks, then less and less often, until a read works (``gateway.run_platf
 empty or gone counts as such a read (half a write), so going back is ``connection: local``, written out. Only a
 home's first read ever has no last answer: when that one fails, the gateway connects by itself until the next
 tick's read works. When the kept answer is there and cannot be read either (too many open files takes both),
-nobody knows who has the connection, and that load opens none (:data:`NOT_KNOWN`). A home with no kept answer
-never named a holder, and connects by itself whatever fails.
+nobody knows who has the connection, and that load opens none (:data:`NOT_KNOWN`). The same when the kept answer
+is damaged (empty, cut short, not the three values): it is logged, and the next load that reads config.yaml writes
+it anew. A home with no kept answer never named a holder, and connects by itself whatever fails.
+
+Discord switched off (``enabled: false``) with ``connection: holder`` still in the file is kept as "no connection
+from here": the next start that cannot read config.yaml connects nowhere, where it used to connect from the
+bot's token beside a holder that may still run. Going back to this gateway's own connection is
+``connection: local``, written out.
 """
 
 from __future__ import annotations
@@ -61,6 +67,19 @@ class Holder:
 
 #: The holder of a load that could read neither config.yaml nor the answer the home keeps.
 NOT_KNOWN = Holder("", "", "")
+
+#: The windows of the re-dial to a holder (``redial_backoff``), and the most the gateway's reconnect watcher waits
+#: between two tries to connect to one. A relay's ladder climbs to minutes to spread a fleet over a connector that
+#: restarted; a holder has this one gateway, whose turns wait for the link (measured before these: re-dials 0.8, 2,
+#: 6.2 and 18.5 s after a holder restart, and 111 s to the first link of a gateway started before its holder).
+HOLDER_REDIAL_FIRST_S = 1.0
+HOLDER_REDIAL_MAX_S = 5.0
+
+
+def holder_retry_delay(platform: Any, delay: float) -> float:
+    """*delay*, the watcher's wait before it next tries to connect *platform*: at most ``HOLDER_REDIAL_MAX_S``
+    for the relay that is the link to a holder."""
+    return min(delay, HOLDER_REDIAL_MAX_S) if getattr(platform, "value", platform) == "relay" and discord_holder() else delay
 
 
 def parse_holder(discord: Mapping[str, Any]) -> Optional[Holder]:
@@ -169,7 +188,15 @@ def _last_answer(home: Any, asker: tuple) -> Optional[Holder]:
     known = _answers.get(str(home))
     if known is not None and known[0][2:] == asker:
         return known[1]
-    return None if asker[1] else _read_last_answer(Path(home) / LAST_ANSWER_FILE)
+    if asker[1]:
+        return None
+    kept = _read_last_answer(Path(home) / LAST_ANSWER_FILE)
+    if kept is None and known is not None and not known[0][3]:
+        # The home's own answer, given in this process to an asker under another secret scope, and not written
+        # yet: the gateway writes the file off its loop, after its first load. A read that failed in between
+        # said "no holder", and Discord was connected from here.
+        return known[1]
+    return kept
 
 
 def _keep(home: Any, read_from: Optional[tuple], answer: Optional[tuple[Optional[Holder], list[str]]],
@@ -197,20 +224,37 @@ def remember(home: Any, loaded: Optional[tuple[Optional[Holder], bool]]) -> None
 def _read_last_answer(path: Path) -> Optional[Holder]:
     """The holder *path* keeps; None when it keeps none; :data:`NOT_KNOWN` when it is there and cannot be read."""
     try:
-        return Holder(**json.loads(path.read_text(encoding="utf-8-sig")))
-    except (FileNotFoundError, ValueError, TypeError):
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
         return None
     except OSError as exc:
-        # Too many open files fails the open of a file that is not there as well. Whether it is there takes no
-        # descriptor to ask, and a home that never named a holder keeps none: it connects by itself, as ever.
-        try:
-            path.stat()
-        except FileNotFoundError:
-            return None
-        except OSError:
-            pass
-        logger.warning("could not read the Discord holder answer kept in %s: %s", path, exc)
+        return _not_read(path, exc)
+    try:
+        kept = Holder(**json.loads(text))
+        if not all(isinstance(value, str) for value in asdict(kept).values()):
+            raise TypeError("its values must be text")
+    except (ValueError, TypeError) as exc:
+        # There, and not an answer (empty, cut short, other keys): read as "none", a start that cannot read
+        # config.yaml either connected from the token beside the holder, with no line. The next load that
+        # reads config.yaml writes the file anew.
+        logger.error("the Discord holder answer kept in %s is damaged (%s): this gateway opens no Discord "
+                     "connection until config.yaml is read", path, exc)
         return NOT_KNOWN
+    return NOT_KNOWN if kept == NOT_KNOWN else kept
+
+
+def _not_read(path: Path, exc: OSError) -> Optional[Holder]:
+    """What a kept answer that could not be opened says: nothing when it is not there, else :data:`NOT_KNOWN`."""
+    # Too many open files fails the open of a file that is not there as well. Whether it is there takes no
+    # descriptor to ask, and a home that never named a holder keeps none: it connects by itself, as ever.
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        pass
+    logger.warning("could not read the Discord holder answer kept in %s: %s", path, exc)
+    return NOT_KNOWN
 
 
 def _write_last_answer(path: Path, holder: Optional[Holder]) -> None:
@@ -255,7 +299,10 @@ def _decide(home: Any, cfg: Any, last: Optional[Holder]) -> tuple[Optional[Holde
     cfg = cfg if isinstance(cfg, dict) else {}
     config = PlatformConfig.from_dict(_block(cfg, "discord"))
     if config.extra.get("_enabled_explicit") and not config.enabled:
-        return None, []
+        # Off, with a holder still named: kept as "no connection from here" (:data:`NOT_KNOWN`), not as "none".
+        # A start that cannot read config.yaml after that would otherwise connect from the bot's token, beside
+        # a holder that may still run.
+        return (NOT_KNOWN if config.extra.get("connection") == "holder" else None), []
     if "connection" not in config.extra:
         if last is not None and not _user_settings(home):
             raise ValueError("config.yaml named a Discord holder and is empty or gone now")

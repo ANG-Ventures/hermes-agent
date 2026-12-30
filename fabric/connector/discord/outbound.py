@@ -79,6 +79,10 @@ def _failed(error: str) -> dict[str, Any]:
     return {"success": False, "error": error}
 
 
+#: Replies whose key the holder remembers, newest kept.
+_SENT_KEPT = 512
+
+
 def _answer(result: SendResult) -> dict[str, Any]:
     error = _DISCORD_DOWN if result.error == "send_path_degraded" else result.error
     return {"success": result.success, "message_id": result.message_id, "error": error}
@@ -99,6 +103,7 @@ class DiscordOutbound:
             "thread_create": self._thread_create}
         self._albums: dict[str, _Album] = {}
         self._commands: OrderedDict[str, _Command] = OrderedDict()  # by interaction id
+        self._sent: OrderedDict[str, asyncio.Future[SendResult]] = OrderedDict()  # by send_key
         self._typing_at: dict[str, float] = {}
         self._heard: Any = None
         self._uploads = Path(tempfile.mkdtemp(prefix="connector-uploads-"))
@@ -124,8 +129,26 @@ class DiscordOutbound:
             streamed = bool(metadata.get("expect_edits"))
             if command.settle(None if streamed else action["content"]) and not streamed:
                 return {"success": True}
-        return _answer(await self._adapter.send(action["chat_id"], action["content"], reply_to=reply_to,
-                                                metadata=metadata))
+        key = str(action.get("send_key") or "")
+        if not key:
+            return _answer(await self._adapter.send(action["chat_id"], action["content"], reply_to=reply_to,
+                                                    metadata=metadata))
+        # One reply, whatever try of it this is. A try this holder has posted, or is posting, answers the next
+        # one: the gateway sends again when it never heard the answer. After a restart of this holder the
+        # reply's nonce does the same at Discord, for the few minutes Discord remembers one.
+        posting = self._sent.get(key)
+        if posting is None:
+            posting = self._sent[key] = asyncio.ensure_future(self._adapter.send(
+                action["chat_id"], action["content"], reply_to=reply_to, metadata={**metadata, "send_key": key}))
+            while len(self._sent) > _SENT_KEPT:
+                self._sent.popitem(last=False)
+        try:
+            result = await asyncio.shield(posting)
+        finally:
+            done = posting.done() and not posting.cancelled() and posting.exception() is None
+            if not (done and posting.result().success) and posting.done() and self._sent.get(key) is posting:
+                del self._sent[key]  # not posted: the next try posts
+        return _answer(result)
 
     async def _edit(self, action: Frame) -> dict[str, Any]:
         # The frame does not say whether this is the last edit. The adapter would cut an oversized preview short and

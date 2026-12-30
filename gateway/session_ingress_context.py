@@ -7,8 +7,11 @@ import weakref
 import hashlib
 import hmac
 import json
+import logging
 
 from persistence.core.errors import AuthorityRefusal
+
+logger = logging.getLogger(__name__)
 
 _callback: ContextVar[tuple | None] = ContextVar('native_ingress_callback', default=None)
 _relay_callback: ContextVar[tuple | None] = ContextVar('relay_ingress_callback', default=None)
@@ -251,32 +254,51 @@ def restore_provenance(runner, source, provenance):
     return runtime_home
 
 
-#: How long a turn that is due while its relay link is down waits for the next link.
+#: How often a turn that is due while its relay link is down says that it still waits for the next link.
 RELAY_LINK_WAIT_S = 30.0
 
 
+def _relay_transport(runner, provenance):
+    from gateway.config import Platform
+    registries = {None: runner.adapters, **getattr(runner, '_profile_adapters', {})}
+    return getattr(registries.get(provenance.get('transport_profile'), {}).get(Platform.RELAY), '_transport', None)
+
+
+async def _wait_for_link(transport, platform):
+    """Until *platform* has a link on *transport*, however long that takes: the row was stored and acknowledged,
+    so the connector never gives it again, and a turn refused for the missing link is a message nobody answers.
+    Returns at once on a transport that will have no link (closing, or its credential revoked). Says every
+    ``RELAY_LINK_WAIT_S`` that it still waits."""
+    waited = 0.0
+    while not (transport._closing or transport.auth_revoked or transport.is_platform_ready(platform)):
+        await transport.wait_platform_ready(platform, RELAY_LINK_WAIT_S)
+        if transport._closing or transport.auth_revoked or transport.is_platform_ready(platform):
+            return
+        waited += RELAY_LINK_WAIT_S
+        logger.warning("relay: a %s turn has waited %.0f s for its link; it runs when the link is back",
+                       platform, waited)
+
+
 async def relay_link_ready(runner, provenance):
-    """For a row that came through the relay: wait for its link when that is down. The row
-    was stored and acknowledged, so the connector never gives it again; ``_relay_connector`` refuses
+    """For a row that came through the relay: wait for its link when that is down. ``_relay_connector`` refuses
     (``permission_denied``) with no link to ask, and a turn that was due between two links never ran."""
     if not isinstance(provenance, dict) or 'relay' not in provenance:
         return
-    from gateway.config import Platform
-    registries = {None: runner.adapters, **getattr(runner, '_profile_adapters', {})}
-    transport = getattr(registries.get(provenance.get('transport_profile'), {}).get(Platform.RELAY), '_transport', None)
-    platform = provenance.get('platform')
-    if hasattr(transport, 'wait_platform_ready') and not transport.is_platform_ready(platform):
-        await transport.wait_platform_ready(platform, RELAY_LINK_WAIT_S)
+    transport = _relay_transport(runner, provenance)
+    if hasattr(transport, 'wait_platform_ready'):
+        await _wait_for_link(transport, provenance.get('platform'))
 
 
 async def claim_when_linked(authority, ref, live):
-    """``authority._claim_next``. A queued head refused because its relay link was down is asked once more when the
-    link is back: the wait is outside the claim's locks."""
-    try:
-        return await authority._claim_next(ref, live)
-    except RelayLinkDown as down:
-        await down.transport.wait_platform_ready(down.platform, RELAY_LINK_WAIT_S)
-    return await authority._claim_next(ref, live)
+    """``authority._claim_next``. A queued head refused because its relay link was down is asked again when the
+    link is back: the wait is outside the claim's locks, and the row stays queued meanwhile."""
+    while True:
+        try:
+            return await authority._claim_next(ref, live)
+        except RelayLinkDown as down:
+            if down.transport._closing or down.transport.auth_revoked:
+                raise  # this transport will have no link: the refusal stands
+            await _wait_for_link(down.transport, down.platform)
 
 
 async def reauthorize_roles(runner, source, provenance):

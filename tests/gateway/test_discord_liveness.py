@@ -490,6 +490,7 @@ async def test_forced_reconnect_says_whether_a_blocked_site_line_exists(monkeypa
     def _probe(client):
         if blocked and discord_platform._HEARTBEAT_BLOCKED_EMITTED == start:
             discord_platform._HEARTBEAT_BLOCKED_EMITTED += 1   # the mirror wrote one line mid-streak
+        client.ws = _FakeWebSocket()                           # each sample reads another heartbeat's ACK
         return False, "latency_exceeded"
 
     start = discord_platform._HEARTBEAT_BLOCKED_EMITTED
@@ -508,3 +509,48 @@ async def test_forced_reconnect_says_whether_a_blocked_site_line_exists(monkeypa
         assert "load1=" in line and "ncpu=" in line
 
     await adapter.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_one_late_heartbeat_is_one_strike_however_often_it_is_sampled(monkeypatch):
+    """The sixth reader's extra 1: discord.py sets ``latency`` once per heartbeat ACK, about every 41 s, and the
+    probe samples every 15 s. One late heartbeat on a loaded host ("websocket is 41.3s behind") was read twice,
+    made two strikes, and ended the connection (and with it the holder process). The next ACK, late again, is
+    the second strike."""
+    adapter = _make_adapter(monkeypatch, interval=0.01, threshold=2)
+    handler = AsyncMock()
+    adapter.set_fatal_error_handler(handler)
+    await _connect(adapter, monkeypatch, _live_bot_factory())
+    bot, samples, read = adapter._client, [], adapter._read_websocket_health
+
+    def sampled(client):
+        samples.append(read(client))
+        return samples[-1]
+    monkeypatch.setattr(adapter, "_read_websocket_health", sampled)
+    _set_websocket_health(bot, latency=41.3)
+    await _wait_until(lambda: samples.count((False, "latency_exceeded")) >= 20, "the late heartbeat is sampled")
+    assert not handler.called and not adapter.has_fatal_error
+    _set_websocket_health(bot, latency=41.3)      # the next heartbeat's ACK, late as well
+    await _wait_until(lambda: handler.called, "fatal handler not called")
+    await adapter.disconnect()
+
+
+def test_a_latency_one_heartbeat_interval_long_is_discord_pys_own_race_and_no_late_ack(monkeypatch):
+    """The sixth reader's extra 1, its cause: discord.py's heartbeat thread notes its send after the send has
+    returned. An ACK handled before that is measured against the heartbeat before it, so the reading is one
+    interval too long ("websocket is 41.3s behind" at a 41.25 s interval, every time, on a loaded host): twice
+    in a row it ended the holder at load 274 on 256 CPUs (card t_17a5d7b8). A reading that long with the send
+    noted right after the ACK is that race; an ACK that was late is still unhealthy."""
+    adapter = _make_adapter(monkeypatch, max_ack_age=60.0, max_latency=30.0)
+    now = time.perf_counter()
+
+    def health(latency, *, send_after_ack):
+        keep_alive = SimpleNamespace(interval=41.25, _last_ack=now - 3.0, _last_send=now - 3.0 + send_after_ack)
+        client = SimpleNamespace(is_ready=lambda: True, is_closed=lambda: False, latency=latency,
+                                 ws=SimpleNamespace(open=True, _keep_alive=keep_alive))
+        return adapter._read_websocket_health(client)
+
+    assert health(41.3, send_after_ack=0.004) == (True, "healthy")           # the race
+    assert health(41.3, send_after_ack=-41.3) == (False, "latency_exceeded")  # the send was noted, the ACK came late
+    assert health(33.0, send_after_ack=8.25) == (False, "latency_exceeded")   # late, and the next heartbeat is out
+    assert health(33.0, send_after_ack=0.004) == (False, "latency_exceeded")  # shorter than an interval: no race

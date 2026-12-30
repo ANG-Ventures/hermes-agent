@@ -876,3 +876,64 @@ def test_a_gateway_loads_no_connector_code():
                                "print([m for m in sys.modules if m.startswith('fabric.connector')])"],
         capture_output=True, text=True, timeout=120, check=True, cwd=Path(__file__).parents[2])
     assert loaded.stdout.strip().splitlines()[-1] == "[]"
+
+
+# ---- the sixth reader's faults (reader-holder-r6.md, card t_17a5d7b8) -----------------------------------------------
+
+@pytest.mark.asyncio
+async def test_with_no_pager_a_set_down_stays_unpaged_until_there_is_one_and_the_page_quotes_no_error(
+        adapter, tmp_path, later, monkeypatch, caplog):
+    """The sixth reader's h: with no ``episode_pager.py`` on the holder's computer the line was marked as paged,
+    so a pager installed later was never asked; the page carried 200 chars of the gateway's error text; a
+    dead-letter file that came readable by all stayed so until the next line."""
+    import hermes_constants
+    from fabric.connector import holder
+    from fabric.connector.holder import dead_letter_path
+
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path / "root")
+    monkeypatch.setattr(holder, "PAGE_AGAIN_S", 0.05)
+    buffer = Buffer(path=tmp_path / "holder-999.db")
+    dead, written = dead_letter_path(buffer.path, "999"), tmp_path / "pages.jsonl"
+    dead.write_text("")
+    dead.chmod(0o644)
+    async with holder_running(adapter(), buffer, "synthetic text", "another") as url:
+        assert dead.stat().st_mode & 0o777 == 0o600              # at the start, not at the next line
+        with caplog.at_level("ERROR", logger="fabric.connector.holder"):
+            await fails_for_ten_minutes(url, later, "synthetic text", taken=["another"])
+            await async_wait_until(lambda: not buffer.chats(), what="the message set down")
+            await async_wait_until(lambda: "not paged, no " in caplog.text, what="the word that nobody was paged")
+        assert not Path(f"{dead}.paged").exists()
+        pager = tmp_path / "root" / "scripts" / "lib" / "episode_pager.py"
+        pager.parent.mkdir(parents=True)
+        pager.write_text("import json, sys\nwith open(%r, 'a') as out:\n    out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                         % str(written))
+        await async_wait_until(lambda: Path(f"{dead}.paged").exists(), timeout=30, what="the page, once a pager is there")
+    page, = map(json.loads, written.read_text().splitlines())
+    said = page[page.index("--text") + 1]
+    assert "chat 11" in said and str(dead) in said and "no room" not in said and "OperationalError" not in said
+    assert caplog.text.count("not paged, no ") == 1 and "Last error: OperationalError: no room" in caplog.text
+
+
+@pytest.mark.parametrize("content", [b"this is not a database, " * 200, b""], ids=["garbage", "empty"])
+def test_a_holder_file_that_is_damaged_or_empty_is_said_and_the_damaged_one_set_aside(tmp_path, caplog, content):
+    """The sixth reader's d: on a ``holder-<bot>.db`` full of garbage the holder exited 1 with a traceback at
+    every start, for ever; one cut to 0 bytes it took for a new file with no word, and what was held was never
+    answered. The first is set aside and the holder goes on; both are said at ERROR (and paged, ``run``)."""
+    from fabric.connector.holder import open_buffer
+
+    first = open_buffer(tmp_path, "999")
+    first.add(("discord", "key", "13"), {"text": "held"}, ["5"])
+    assert first.lost == "" and "holder:" not in caplog.text
+    path = first.path
+    del first
+    path.write_bytes(content)
+    with caplog.at_level("ERROR", logger="fabric.connector.holder"):
+        again = open_buffer(tmp_path, "999")
+    aside = [one for one in path.parent.iterdir() if ".damaged-" in one.name]
+    assert again.chats() == set() and str(path) in again.lost and again.lost in caplog.text
+    assert path.stat().st_mode & 0o777 == 0o600
+    if content:
+        assert [one.read_bytes() for one in aside] == [content] and str(aside[0]) in again.lost
+    else:
+        assert aside == [] and "was there and empty" in again.lost
+    assert open_buffer(tmp_path, "999").lost == ""               # said once: the new file is whole

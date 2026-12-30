@@ -618,6 +618,56 @@ async def test_a_turn_that_starts_while_the_link_is_down_waits_for_the_next_link
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('link_goes', ['before its claim', 'after its claim'])
+async def test_a_turn_due_while_the_link_stays_down_runs_when_it_is_back_however_long(tmp_path, monkeypatch, link_goes):
+    """The sixth reader's g: the wait above ended after ``RELAY_LINK_WAIT_S`` and the turn then failed for good
+    (7 of 120 in four outages; a holder restart alone kept the link down 18.5 s). The connector has the row's
+    ACK, so nothing gives it again: the turn waits as long as its transport may still get a link."""
+    from gateway import session_finite, session_ingress_context
+    monkeypatch.setattr(session_ingress_context, 'RELAY_LINK_WAIT_S', 0.05)
+    async with _gateway(tmp_path, 'relay-start-long-outage', reconnect=True) as (runner, authority, send, outgoing, adapter):
+        running, finish = asyncio.Event(), asyncio.Event()
+
+        async def slow(_event):
+            running.set()
+            await finish.wait()
+            execution_result.get()['result'] = {'final_response': 'reply first', 'messages': []}
+            return 'reply first'
+        executed = _stub_model(runner, monkeypatch, {'first': slow})
+        transport = adapter._transport
+        wait_platform_ready, execute, waits = transport.wait_platform_ready, session_finite.execute_finite_admission, []
+
+        async def wait_for_link(*args):
+            waits.append(args)
+            await wait_platform_ready(*args)
+        monkeypatch.setattr(transport, 'wait_platform_ready', wait_for_link)
+
+        async def link_goes_down():
+            send.described.clear()
+            transport._outbound_timeout_s = 0.05
+            old = transport._ws
+            await send.links[-1].close()
+            await async_wait_until(lambda: transport._ws not in (None, old), timeout=10, what='the next link, not ready')
+
+        async def execute_claimed(*args):
+            if executed and link_goes == 'after its claim':
+                await link_goes_down()
+            return await execute(*args)
+        monkeypatch.setattr(session_finite, 'execute_finite_admission', execute_claimed)
+        await send('1700000000.020000', 'D-long', 'first')
+        await asyncio.wait_for(running.wait(), timeout=20)
+        await send('1700000000.020100', 'D-long', 'second', thread_id='1700000000.020000')
+        await async_wait_until(lambda: 'buf-1700000000.020100' in _acked(outgoing), timeout=20, what='its ACK')
+        if link_goes != 'after its claim':
+            await link_goes_down()
+        finish.set()
+        await async_wait_until(lambda: len(waits) >= 4, timeout=20, what='four waits run out with no link')
+        assert executed == ['first']
+        send.described.set()
+        await async_wait_until(lambda: executed == ['first', 'second'], timeout=20, what='the second turn')
+
+
+@pytest.mark.asyncio
 async def test_a_buffered_frame_handled_with_no_socket_reaches_the_handler():
     """The fifth reader's D4: a transport with no socket has dropped no link, so the frame is not one of a link
     being dropped. It was dropped with no word; main calls the handler."""
