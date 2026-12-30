@@ -365,7 +365,8 @@ What they do:
   `--named-rows-only` is for a second scheduler on another computer of a fleet, beside the main
   one: it runs only the jobs whose `runs_on` names that computer and leaves every other job
   untouched. It is refused (exit 2, nothing runs) on a computer that
-  `config/fleet-hosts.json` does not list.
+  `config/fleet-hosts.json` does not list. `hermes cron run <job> --wait` is refused on a computer
+  that the job's `runs_on` does not name.
 
 **Name-based lookup.** The mutating verbs (`pause`, `resume`, `run`, `cancel`, `remove`, `edit`) plus the agent's `cronjob_manage` tool now accept a job **name** (case-insensitive) in place of the hex ID. The agent and CLI both prefer an exact ID match if one exists; ambiguous name matches (multiple jobs sharing the same name) are refused with the full list of candidate IDs so you can pick one explicitly. Names are not unique, so this guard is load-bearing — it prevents silently mutating the wrong job when two share a name.
 

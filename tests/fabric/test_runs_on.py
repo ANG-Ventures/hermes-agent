@@ -241,3 +241,15 @@ def test_named_rows_only_on_a_computer_the_registry_does_not_carry_runs_nothing(
     assert rig.ran == [] and _store_bytes(home) == before, "no run, no lock file, no write"
     err = capsys.readouterr().err
     assert err.count("\n") == 1 and "refused" in err and str(runs_on.HOSTS_REL) in err
+
+
+def test_a_manual_run_is_refused_on_a_computer_the_row_does_not_name(rig, monkeypatch):
+    """`hermes cron run <id> --wait` (t_087e291a): with the row on msa2-1, a run typed on the Studio was a second runner."""
+    monkeypatch.setattr(scheduler, "_process_one_job", lambda job, **_kw: {"success": True, "job_id": job["id"]})
+    home = rig.store("shared", [row("plain"), row("named", runs_on="msa2-1")])
+    before = rig.on("setup", home, jobs.load_jobs)
+    refused = rig.on("mac-studio", home, scheduler.run_job_now, "named")
+    assert not refused["success"] and "runs_on: msa2-1" in refused["error"]
+    assert rig.on("setup", home, jobs.load_jobs) == before
+    assert rig.on("msa2-1", home, scheduler.run_job_now, "named")["success"]
+    assert rig.on("mac-studio", home, scheduler.run_job_now, "plain")["success"]

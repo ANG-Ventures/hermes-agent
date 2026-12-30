@@ -22,7 +22,7 @@ from gateway.inbound_reply_context import CRON_DELIVERY_PREFIX, record_cron_deli
 from gateway.outbound.targets import unknown_platform_error
 from gateway.session_context import mask_session_context
 from cron import inbox as _inbox
-from cron.fork_ext import alerts_audience_gate, channel_sends_record, logs_audience_gate, logs_digest_gate
+from cron.fork_ext import channel_sends_record, delivery_gates
 
 
 # Log-record parity with the origin module.
@@ -2008,43 +2008,18 @@ def _deliver_result(
             f"{_host_down_prefix} {_unprefixed_delivery_content}"
             if _host_down_prefix else _unprefixed_delivery_content
         )
-        # #logs carries only human lines (t_2b76e2d8): an agent-audience delivery
-        # is one agent-log row (a failed run also an inbox item), as notify.py's are.
-        _logs_audience = logs_audience_gate.logs_audience(
-            job, platform=target["platform"], chat_id=target["chat_id"],
-            thread_id=target.get("thread_id"), success=success,
-            has_media=bool(requested_media), demoted=bool(_host_down_prefix),
-            text=mirror_text,  # redacted + unwrapped
-            get_home=lambda: _sched.get_hermes_home(), planned=_host_down_planned,
-        )
-        if _logs_audience == "agent":
-            if _host_down_planned:  # held planned fallout: ledgered and counted as the #logs copy it replaces
-                _sched._host_down_write_ledger(host_down_ledger)
-                host_down_ledger.clear()
-            reached += 1  # filed on the agent side: the output is not lost
-            continue
-        # #logs is a digest, not a stream (t_42a9c32b): a green no_agent run
-        # bound for #logs joins notify.py's digest spool while it is armed.
-        # A human-audience line posts now (t_b3cb7cf7): the digest rollup is agent-audience.
-        if _logs_audience != "human" and logs_digest_gate.maybe_spool(
-            job, platform=target["platform"], chat_id=target["chat_id"],
-            thread_id=target.get("thread_id"),
-            success=success, has_media=bool(requested_media),
-            demoted=bool(_host_down_prefix), text=mirror_text,  # redacted + unwrapped
-            get_home=lambda: _sched.get_hermes_home(),
-        ):
-            logger.info("Job '%s': spooled for the #logs digest", job["id"])
-            reached += 1  # filed on the agent side: the output is not lost
-            continue
-        # #alerts carries only what a human acts on (t_6a4c207a): an agent-audience
-        # delivery goes to the agent inbox, as notify.py's sends do.
-        if alerts_audience_gate.maybe_inbox(
-            job, platform=target["platform"], chat_id=target["chat_id"],
-            thread_id=target.get("thread_id"), success=success,
-            has_media=bool(requested_media), text=mirror_text,  # redacted + unwrapped
-            get_home=lambda: _sched.get_hermes_home(),
-        ):
-            reached += 1
+        # A line the fleet files off the channel, or a pool host hands to the Studio (fork_ext/delivery_gates.py).
+        _filed = delivery_gates.file_elsewhere(
+            job, target, config=config, adapters=adapters, success=success, has_media=bool(requested_media),
+            prefix=_host_down_prefix, planned=_host_down_planned,
+            text=mirror_text, posted=cleaned_delivery_content,  # both redacted; the first is unwrapped
+            get_home=lambda: _sched.get_hermes_home())
+        if _filed is not None:
+            if _filed.error:
+                _note_target_error(job, _filed.error, delivery_errors)
+            reached += not _filed.error  # filed: the output is not lost
+            if _filed.landed:
+                _note_delivered(target["platform"], target["chat_id"])
             continue
         # A failure notice for a platform that hides warning notifications is a suppressed
         # disposition, not a send; requested (non-failure) results are never gated.

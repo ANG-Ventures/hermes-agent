@@ -981,6 +981,7 @@ from cron.jobs import (
     mark_job_run,
     get_job, live_fire_claim_owner, resolve_job_ref, running_outcome, save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
 from cron import job_args as _job_args, run_outcome, store_health
+from cron.runs_on import rows_for_this_host
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
@@ -4126,6 +4127,16 @@ def run_job_now(job_id: str, *, verbose: bool = True, adapters=None, loop=None) 
             "job_id": job_id,
             "final_response": "",
             "error": f"Job not found: {job_id}",
+            "delivery_error": None,
+            "output_file": None,
+        }
+    if not rows_for_this_host([job]):  # its own computer's scheduler runs it too (t_087e291a)
+        return {
+            "processed": False,
+            "success": False,
+            "job_id": job["id"],
+            "final_response": "",
+            "error": f"not run: this job belongs to another computer (runs_on: {job.get('runs_on')}); run it there",
             "delivery_error": None,
             "output_file": None,
         }
