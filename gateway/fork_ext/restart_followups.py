@@ -30,7 +30,7 @@ import secrets
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:  # POSIX; without it rotation falls back to the unlocked recheck
     import fcntl
@@ -44,6 +44,11 @@ _SPOOL_RELATIVE = ("gateway", "restart_followups")
 # on (or re-sent it), and replaying it would answer a question nobody is
 # waiting on. Kept, not deleted, so an operator can still inspect it.
 MAX_REPLAY_AGE_S = 6 * 3600.0
+# A ``.stale`` / ``.bad`` file, and a ``.tmp`` a killed write left, is deleted after this long.
+SET_ASIDE_KEEP_S = 7 * 86400.0
+# Most messages ``gateway.drain_notice`` may keep without a word (``kept``): per chat, and in all.
+MAX_KEPT_PER_CHAT = 32
+MAX_KEPT = 500
 
 
 def spool_dir(home: Optional[Path] = None) -> Path:
@@ -316,8 +321,13 @@ def spool_followup(
     event: Optional[Dict[str, Any]] = None,
     admission: Optional[Dict[str, bool]] = None,
     transport_profile: Optional[str] = None,
+    kept: bool = False,
+    replaces: Optional[str] = None,
 ) -> Optional[Path]:
     """Durably record ONE follow-up. Returns the file path, or None on failure.
+
+    ``kept`` marks a message its sender is told nothing about: refused (None) over
+    ``MAX_KEPT_PER_CHAT`` / ``MAX_KEPT``. ``replaces`` is the file this one takes over from.
 
     ``event`` is the ``event_fields`` dict of the parked MessageEvent; without
     it the record replays as a plain user text message (version 1 shape).
@@ -358,11 +368,20 @@ def spool_followup(
     try:
         directory = spool_dir(home)
         directory.mkdir(parents=True, exist_ok=True)
+        directory.chmod(0o700)  # message text
+        chat = ""
+        if kept:
+            # The file name says which chat it is for, so that counting reads no file.
+            chat = f".kept-{hashlib.sha256(session_key.encode('utf-8')).hexdigest()[:12]}"
+            names = [p.name for p in directory.glob("*.kept-*.json") if str(p) != replaces]
+            if len(names) >= MAX_KEPT or sum(f"{chat}." in n for n in names) >= MAX_KEPT_PER_CHAT:
+                logger.warning("PHASE=restart_followup_limit session=%s kept=%d", session_key, len(names))
+                return None
         # Time-ordered name so boot replays in arrival order (FIFO per chat).
-        name = f"{int(ts * 1e6):020d}-{uuid.uuid4().hex[:8]}.json"
+        name = f"{int(ts * 1e6):020d}-{uuid.uuid4().hex[:8]}{chat}.json"
         final = directory / name
         tmp = directory / (name + ".tmp")
-        with tmp.open("w", encoding="utf-8") as fh:
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:  # windows-footgun: ok
             json.dump(record, fh, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
@@ -373,19 +392,44 @@ def spool_followup(
         return None
 
 
+def set_aside(path: Any, suffix: str) -> None:
+    """Take a record out of the replay but leave it for an operator, for ``SET_ASIDE_KEEP_S``."""
+    aside = Path(path).with_suffix(suffix)
+    os.replace(path, aside)
+    os.utime(aside)  # kept from now, not from when it was written
+
+
+def delete_old_set_aside(home: Optional[Path] = None, *, now: Optional[float] = None) -> int:
+    """Delete the files past ``SET_ASIDE_KEEP_S`` that no replay will read. Returns how many."""
+    limit = (time.time() if now is None else float(now)) - SET_ASIDE_KEEP_S
+    deleted = 0
+    for pattern in ("*.stale", "*.bad", "*.tmp"):
+        for path in spool_dir(home).glob(pattern):
+            with contextlib.suppress(OSError):
+                if path.stat().st_mtime < limit:
+                    path.unlink()
+                    deleted += 1
+    return deleted
+
+
 def take_followups(
-    home: Optional[Path] = None, *, now: Optional[float] = None
+    home: Optional[Path] = None, *, now: Optional[float] = None,
+    missed: Optional[Callable[[Dict[str, Any]], bool]] = None,
 ) -> Tuple[List[Dict[str, Any]], int]:
     """Load follow-ups (oldest first) without deleting unaccepted messages.
 
     Returns ``(records, stale_count)``. Each record carries an internal
     ``_spool_path`` for acknowledgement after adapter acceptance. Stale /
-    malformed files are left on disk (renamed ``*.stale`` / ``*.bad``).
+    malformed files are left on disk (renamed ``*.stale`` / ``*.bad``) for a week.
+
+    ``missed(record)`` True returns a stale record as well, marked ``_missed``: the
+    caller tells its sender, then sets it aside.
     """
     records: List[Dict[str, Any]] = []
     stale = 0
     try:
         directory = spool_dir(home)
+        delete_old_set_aside(home, now=now)
         files = sorted(directory.glob("*.json"))
     except Exception:
         return records, stale
@@ -393,22 +437,24 @@ def take_followups(
     key = _spool_key(home, create=False)
     for path in files:
         try:
-            record = json.loads(path.read_text(encoding="utf-8-sig"))
+            try:
+                record = json.loads(path.read_text(encoding="utf-8-sig"))
+            except ValueError:
+                record = None
             if (
                 not isinstance(record, dict)
                 or not record.get("session_key")
                 or not isinstance(record.get("text"), str)
                 or not isinstance(record.get("source"), dict)
             ):
-                path.rename(path.with_suffix(".bad"))
+                set_aside(path, ".bad")
                 continue
             age = current - float(record.get("ts", 0.0))
             # A /queue item held by /stop never auto-runs (it is restored to the held store), so
             # downtime cannot make it stale (spec 2026-10-12 D22).
             if age > MAX_REPLAY_AGE_S and record.get("reason") != "queue_held":
                 stale += 1
-                path.rename(path.with_suffix(".stale"))
-                continue
+                record["_missed"] = True
             mac = record.get("mac")
             record["_admission_verified"] = bool(
                 key is not None
@@ -416,6 +462,11 @@ def take_followups(
                 and hmac.compare_digest(mac, _record_mac(key, record))
             )
             record["_spool_path"] = str(path)
+            if "_missed" in record and (
+                missed is None or age > SET_ASIDE_KEEP_S or not missed(record)
+            ):
+                set_aside(path, ".stale")
+                continue
             records.append(record)
         except Exception:
             logger.debug("restart follow-up spool read failed for %s", path, exc_info=True)

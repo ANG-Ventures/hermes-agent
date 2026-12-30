@@ -21,6 +21,7 @@ from agent.i18n import t
 from gateway import owner_reach, owner_receipts
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
+from gateway.drain_notice import hand_over, restart_notices_off
 from gateway.obligation_resend import chat_resends
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.event import MessageEvent, MessageType
@@ -229,10 +230,10 @@ class GatewayStartupMixin:
                 source.platform.value if source and source.platform else "unknown",
                 source.chat_id if source else "unknown",
             )
-        # Acknowledge ONCE per chat so a queued message (esp. a slash command) does not look dead until
-        # the gate releases; fire-and-forget, and a feedback nicety must never break queuing.
+        # Acknowledge ONCE per chat so a queued message does not look dead; feedback must never break queuing.
         try:
-            self._maybe_ack_startup_restore_queue(source)
+            if not restart_notices_off(self, source):  # else ``park_during_start`` tells what it cannot store
+                self._maybe_ack_startup_restore_queue(source)
         except Exception as e:
             logger.debug("startup-restore ack scheduling failed: %s", e)
 
@@ -262,14 +263,13 @@ class GatewayStartupMixin:
 
         def _promote_other_session(blocked_event: MessageEvent) -> bool:
             blocked_key = _session_key(blocked_event)
-            if blocked_key is None:
+            others = [i for i in range(1, len(queue)) if _session_key(queue[i]) not in (None, blocked_key)]  # ty: ignore[not-subscriptable]  # None returned above
+            if blocked_key is None or not others:
                 return False
-            for index in range(1, len(queue)):
-                candidate_key = _session_key(queue[index])
-                if candidate_key is not None and candidate_key != blocked_key:
-                    queue.insert(0, queue.pop(index))
-                    return True
-            return False
+            # One whose platform is up first, else two chats of a platform that is down take turns at the head.
+            up = (i for i in others if self._adapter_for_source(queue[i].source) is not None)  # ty: ignore[missing-attribute, not-subscriptable]  # GatewayRunner mixin
+            queue.insert(0, queue.pop(next(up, others[0])))
+            return True
 
         def _rate_limited_log(table: dict[int, float], ev, now: float):
             last = table.get(id(ev))
@@ -314,7 +314,7 @@ class GatewayStartupMixin:
             chat = getattr(source, "chat_id", "unknown")
             phase_log("PHASE=startup_restore_replay_enter platform=%s chat=%s queue_remaining=%d", plat, chat, len(queue))
             try:
-                await adapter.handle_message(event)
+                await hand_over(self, adapter, event)
             except asyncio.CancelledError:
                 raise
             except Exception:

@@ -27,6 +27,10 @@ def home(tmp_path, monkeypatch):
     return tmp_path
 
 
+def _source(chat="701", user="u1"):
+    return SessionSource(platform=Platform.TELEGRAM, chat_id=chat, chat_type="dm", user_id=user)
+
+
 class _Life:
     """One gateway process: ``sent`` is what its chats saw."""
 
@@ -36,8 +40,20 @@ class _Life:
         self.adapter = RestartTestAdapter()
         self.adapter.gateway_runner = self.runner
         self.runner._create_adapter = lambda platform, _cfg: self.adapter
+        self.taken = []  # what the intake got, in order (the turn stand-in skips the queue's own hand-over)
+        take = self.adapter.handle_message
+
+        async def _take(event):
+            self.taken.append(event.text)
+            await take(event)
+
+        self.adapter.handle_message = _take
+        self.hold = asyncio.Event()  # a turn on "long" runs until it is set
 
         async def _turn(event, source, quick_key, run_generation):
+            if event.text == "long":
+                await self.hold.wait()
+                return None
             return f"answer to {event.text}"
 
         self.runner._handle_message_with_agent = _turn
@@ -53,11 +69,18 @@ class _Life:
     async def stop(self):
         await asyncio.wait_for(self.runner.stop(), 60)
 
+    async def busy(self):
+        await self.adapter.handle_message(MessageEvent(text="long", source=_source(), message_id="long"))
+        await async_wait_until(lambda: self.runner._running_agents, what="the running turn")
+
+    async def write_busy(self, text):
+        await self.adapter.handle_message(MessageEvent(text=text, source=_source(), message_id=text))
+
     def drain(self):
         self.runner._restart_requested = self.runner._draining = True
 
-    async def write(self, text):
-        source = SessionSource(platform=Platform.TELEGRAM, chat_id="701", chat_type="dm", user_id="u1")
+    async def write(self, text, chat="701", user="u1"):
+        source = _source(chat, user)
         await self.adapter.handle_message(MessageEvent(text=text, source=source, message_id=text))
         await async_wait_until(lambda: not self.adapter._background_tasks, what="the intake of the message")
 
@@ -74,23 +97,16 @@ def _spooled():
 async def test_message_during_the_drain_is_silent_and_answered_by_the_next_process(home, busy):
     old = _Life(home, notices=False)
     await old.start()
-    hold = asyncio.Event()
     if busy:
-        async def _long(event, source, quick_key, run_generation):
-            await hold.wait()
-
-        old.runner._handle_message_with_agent = _long
-        source = SessionSource(platform=Platform.TELEGRAM, chat_id="701", chat_type="dm", user_id="u1")
-        await old.adapter.handle_message(MessageEvent(text="long", source=source, message_id="long"))
-        await async_wait_until(lambda: old.runner._running_agents, what="the running turn")
+        await old.busy()
         old.drain()
-        await old.adapter.handle_message(MessageEvent(text="hello", source=source, message_id="hello"))
+        await old.write_busy("hello")
     else:
         old.drain()
         await old.write("hello")
     assert old.sent == []
     assert len(_spooled()) == 1
-    hold.set()
+    old.hold.set()
     await old.stop()
     assert old.sent == []
 
@@ -166,3 +182,13 @@ async def test_the_durable_queue_route_is_silent_too(home, monkeypatch):
     assert await runner._handle_message(event) is None
     assert executed == [] and admissions(runner, authority, source) == []
     assert len(_spooled()) == 1
+    # What a drain that began after the message was saved tells the chat (``pause_notice``).
+    from types import SimpleNamespace
+
+    from gateway.session_ingress import pause_notice
+    for notices, said in ((False, None), (True, "your message is saved")):
+        runner.config.platforms[Platform.DISCORD].gateway_restart_notification = notices
+        live = SimpleNamespace(pause_notified=False, pause_notified_at=0.0, source=source)
+        ref = SimpleNamespace(session_id="s")
+        notice = pause_notice(SimpleNamespace(sessions={"s": live}, runner=runner), ref, "runtime_draining")
+        assert notice is None if said is None else said in notice

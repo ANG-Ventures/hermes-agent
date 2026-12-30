@@ -28,7 +28,7 @@ from gateway.platforms.base import EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_is_private
 from gateway.platforms.event import MessageEvent, MessageType, clean_attachment_filename
 from session_rules.fork_markers import defuse_steer_origin
-from gateway.drain_notice import carry_silently, drain_notice
+from gateway.drain_notice import carry_silently, drain_notice, park_during_start, queues_in_drain
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
 from gateway import inbox_log, owner_inbox_fast_close, owner_inbox_note, session_ingress
@@ -235,8 +235,7 @@ class GatewayInboundMixin(
             and not getattr(event, "_hermes_startup_restore_replay", False)
             and not executing_admission.get()
         ):
-            self._queue_startup_restore_event(event)
-            return None
+            return park_during_start(self, event)
 
         if is_internal:
             return event, source, True
@@ -1045,13 +1044,12 @@ class GatewayInboundMixin(
         if self._draining:
             if await carry_silently(self, event, _quick_key):
                 return None
-            queue_during_drain = self._queue_during_drain_enabled(effective_busy_input_mode)
+            queue_during_drain = queues_in_drain(self, event, _quick_key, effective_busy_input_mode)
             if queue_during_drain:
                 self._queue_or_replace_pending_event(_quick_key, event)
             else:
                 inbox_log.log_disposition("refused", _quick_key, event, path="drain")
-            return drain_notice(
-                self, event, "drain_queued" if queue_during_drain else "drain_rejected")
+            return drain_notice(self, event, "drain_queued" if queue_during_drain else "drain_rejected")
         if effective_busy_input_mode == "queue":
             logger.debug("PRIORITY queue follow-up for session %s", _quick_key)
             self._queue_or_replace_pending_event(_quick_key, event)

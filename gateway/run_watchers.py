@@ -115,6 +115,11 @@ class GatewaySessionWatchersMixin(GatewayAutoResumeMixin):
                     logger.info("SessionStore prune: dropped %d stale entries", n)
             except Exception as e:
                 logger.debug("SessionStore prune failed: %s", e)
+            try:
+                from gateway.fork_ext.restart_followups import delete_old_set_aside
+                await asyncio.to_thread(delete_old_set_aside)
+            except OSError as e:
+                logger.debug("Restart follow-up cleanup failed: %s", e)
             self._last_session_store_prune_ts = time.time()
         await self._warn_expiring_nous_grants()
 

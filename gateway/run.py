@@ -5904,6 +5904,7 @@ class GatewayRunner(
         *,
         reason: Optional[str] = None,
         writers: Optional[dict[str, Any]] = None,
+        kept: bool = False,
     ) -> bool:
         """Spool a follow-up the draining gateway cannot run; next boot replays it.
 
@@ -5919,7 +5920,9 @@ class GatewayRunner(
 
         ``writers`` (``inbound_record.leftover_writers``) says who wrote an
         eventless ``pending``: ``source`` names only the turn's opener.
+        ``kept``: its sender is told nothing (``gateway.drain_notice``), so the limits apply.
         """
+        from gateway.drain_notice import spool_time
         from gateway.fork_ext.restart_followups import (
             admission_fields,
             event_fields,
@@ -5992,10 +5995,15 @@ class GatewayRunner(
                     # runtime profile does not name it, so a bot_profile route's
                     # replay would look for the runtime profile's bot (Prism efa8beb427b3).
                     transport_profile=transport_profile_of(src),
+                    now=spool_time(self, session_key, pending_event, kept),
+                    kept=kept,
+                    replaces=getattr(pending_event, "_hermes_restart_followup_path", None),
                 )
             except Exception:
                 logger.debug("restart follow-up spool failed", exc_info=True)
         if path is not None:
+            if pending_event is not None:
+                pending_event._hermes_spooled_as = str(path)
             logger.warning(
                 "PHASE=restart_followup_spooled session=%s action=%s chars=%d: "
                 "pending follow-up preserved; it replays on the next boot",
@@ -6309,17 +6317,9 @@ class GatewayRunner(
             message = format_restart_notice(verdict)
             if not message:
                 return
-            if verdict.planned:
-                # A restart we requested is not a page: keep it out of an act-now channel
-                # (t_75a91ccc). An UNPLANNED one still posts.
-                from gateway.response_filters import lifecycle_notice_muted
-                from gateway.warning_notifications import effective_user_config
-                _src = getattr(event, "source", None)
-                if _src is not None and lifecycle_notice_muted(
-                        _src.platform, _src.chat_id, effective_user_config()):
-                    logger.info("PHASE=restart_notice_muted key=%s by=%s page_channel=%s",
-                                session_key, verdict.planned_by or "-", _src.chat_id)
-                    return
+            from gateway.drain_notice import planned_notice_muted
+            if planned_notice_muted(self, getattr(event, "source", None), session_key, verdict):
+                return
             # Idempotent per (boot, session): a re-scheduled resume or a crash
             # loop must not spam the channel. The claim does an atomic rename,
             # so it goes OFF-LOOP — a blocking os.replace on the loop thread is
@@ -7525,11 +7525,11 @@ class GatewayRunner(
                 event_kwargs,
                 restored_admission,
                 restored_transport_profile,
-                take_followups,
             )
+            from gateway.drain_notice import load_kept, mark_loaded
             from gateway.session_identity import restore_identity
 
-            records, stale = await asyncio.to_thread(take_followups)
+            records, stale = await load_kept(self)
         except Exception:
             logger.debug("restart follow-up spool load failed", exc_info=True)
             return 0
@@ -7555,7 +7555,7 @@ class GatewayRunner(
                 )
                 from gateway.fork_ext.restart_followups import restore_carried_flags
                 restore_carried_flags(event, carried)
-                event._hermes_restart_followup_path = record["_spool_path"]
+                mark_loaded(event, record)
                 # In-process only: lets an intake refusal release the hold noted below.
                 source._restart_followup_message_id = getattr(event, "message_id", None)
                 # The replayed follow-up is HELD by the gateway, not yet in the transcript: tell the
@@ -8027,9 +8027,6 @@ class GatewayRunner(
         platform = getattr(source, "platform", None)
         chat_id = getattr(source, "chat_id", None)
         if platform is None or chat_id is None:
-            return
-        from gateway.drain_notice import restart_notices_off
-        if restart_notices_off(self, source):
             return
         acked = getattr(self, "_startup_restore_acked_chats", None)
         if acked is None:

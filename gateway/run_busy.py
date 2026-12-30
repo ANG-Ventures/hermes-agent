@@ -23,7 +23,7 @@ from agent.session_activity import format_iteration_progress
 from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
-from gateway.drain_notice import carry_silently, drain_notice
+from gateway.drain_notice import carry_silently, drain_notice, queues_in_drain
 from gateway.inbound_reply_context import steer_body
 from gateway.run_compression_hold import CompressionLockRead, compression_active_for_decision
 from gateway.platforms.base import EphemeralReply
@@ -2187,11 +2187,9 @@ class GatewayBusySessionMixin:
     async def _send_busy_drain_notice(self, event: MessageEvent, session_key: str, effective_mode: str) -> None:
         """Busy path while the gateway is restarting/stopping: queue (if allowed) and tell the user."""
         adapter = self._delivery_adapter_for(event.source)
-        if not adapter:
+        if not adapter or await carry_silently(self, event, session_key):
             return
-        if await carry_silently(self, event, session_key):
-            return
-        if queued := self._queue_during_drain_enabled(effective_mode):
+        if queued := queues_in_drain(self, event, session_key, effective_mode):
             self._queue_or_replace_pending_event(session_key, event)
         else:
             inbox_log.log_disposition("refused", session_key, event, path="drain")
