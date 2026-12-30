@@ -14,6 +14,10 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     # Empty = off. Read at start from the root config only.
     # Stop file, read before every send: <root>/state/owner-reach/OFF.
     "owner_reach": {"owner_ids": {}},
+    # Sign a receipt of each message the owner sends (gateway/owner_receipts.py), for gates that wait on his word. On only
+    # on a host with a key in /etc/hermes-owner-receipts. owner_ids: as above; empty = owner_reach.owner_ids. Read at start
+    # from the root config only.
+    "owner_receipts": {"owner_ids": {}},
     # When a message from an owner id (owner_reach.owner_ids) arrives in a chat with open inbox asks, add a note
     # naming them to its turn, so the session can close the one he answered. The asks come from
     # <root>/scripts/approvals/approve.py; without that script there is no note. Read per message.

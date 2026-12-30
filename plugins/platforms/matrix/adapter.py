@@ -87,7 +87,7 @@ from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitiz
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.adapter_catch_up import CatchUpRateLimited, MatrixCatchUp, resolve_catch_up_window
 from plugins.platforms.matrix.reactions.redaction import schedule_reaction_redaction
-from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin, _is_permanent_matrix_auth_error
+from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin, _is_permanent_matrix_auth_error, matrix_receipts
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 
 logger = logging.getLogger(__name__)
@@ -1996,6 +1996,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         batches whose events were all handed off."""
         # Without ``since`` the answer is a snapshot too: the loop's first one after a failed initial sync.
         self.read_intake(self.note_sync, sync_data, initial or self._needs_initial_sync or since is None)
+        self.read_receipts(matrix_receipts, sync_data)
         initial, self._needs_initial_sync = initial or self._needs_initial_sync, False
         self._last_sync_ts = time.time()
         rooms_join = sync_data.get("rooms", {}).get("join", {})
