@@ -100,7 +100,7 @@ from hermes_cli import kanban_records_schema as _krs
 from hermes_cli import kanban_db_attrs as _attrs
 from hermes_cli.kanban_db_attrs import before_edit, body_before, sync_body, sync_reopened
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
-from hermes_cli.kanban_identity import ask_once, audit_author, comments_inside as _comments_inside, harness_made, harness_of
+from hermes_cli.kanban_identity import ask_once, audit_author, comments_inside as _comments_inside, harness_made, inherited_card, harness_of
 from hermes_cli.kanban_run_activity import run_heartbeat_stale
 from hermes_cli.kanban_comment_archive import bring_back, bring_back_parents
 from hermes_cli.kanban_worker_policy import UnknownAssigneeRefused, dispatchable_assignee
@@ -6677,7 +6677,7 @@ def card_records(table, parts, *, conn=None, check=False, reason=None, on=None, 
                 return kwaits.open_waits(conn, parts[0]) if table == 'waits' else kattrs.read_attrs(conn, parts[0])
             except kanban_records.RecordsAbsent:
                 return ()  # read-only show on a pre-records board
-        if os.environ.get('HERMES_KANBAN_TASK'):
+        if inherited_card():
             raise ValueError(f'kanban {table} writes are orchestrator-only')
         if table == 'waits' and kwaits.mode() != 'on':
             raise ValueError('wait changes require records.waits: on')
