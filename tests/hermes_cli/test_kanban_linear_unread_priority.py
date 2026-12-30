@@ -1,0 +1,133 @@
+"""t_989554ba: a priority send that landed in Linear and whose read-back was lost, on a board without ``person_edits``.
+
+Prism 6e872cd593ad (hermes-agent#2282). Offline: the recorded GraphQL fake, synthetic boards and text under ``tmp_path``.
+"""
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_linear_out as lo
+from tests.hermes_cli.linear_fake import PERSON
+from tests.hermes_cli.test_kanban_linear_native_intake import NATIVE, _board, _candidate, _native
+from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS, Linear
+from tests.hermes_cli import test_kanban_linear_person_edits as cards
+from tests.hermes_cli.test_kanban_linear_person_edits import Board
+from tests.hermes_cli.test_kanban_linear_person_edits_one_rule import _deaf
+from tests.hermes_cli.test_kanban_linear_person_edits_priority import _down
+from tests.hermes_cli.test_kanban_linear_w5 import _inject, cli
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+SEND = "        send: deferred\n"   # ``Board`` writes it too
+
+
+class Answers(Linear):
+    """Each issue mutation answers with what a large board asks for: that reply is its receipt."""
+
+    def _stored(self, iid):
+        return {**super()._stored(iid), **{k: v for k, v in self._node(self.issues[iid]).items()
+                                           if k in ("title", "priority", "state", "team")}}
+
+
+class Native(Board):
+    """The same card, on an issue a person created."""
+
+    def __init__(self, tmp_path, monkeypatch, extra):
+        self.monkeypatch, self.fake, self.iid = monkeypatch, Answers(), NATIVE
+        _inject(monkeypatch, self.fake)
+        _board(tmp_path, monkeypatch, creators=[PERSON])
+        cfg = kb.kanban_home() / "config.yaml"
+        cfg.write_text(cfg.read_text(encoding="utf-8") + extra + SEND, encoding="utf-8")
+        _native(self.fake)
+        assert cli("linear-sync")["exit"] == 0
+        with kb.connect_closing() as conn:
+            self.card = _candidate(conn)
+        self.edit("--priority", "75")
+        assert self.sync()["exit"] == 0
+        self.start = len(self.fake.requests)
+
+
+@pytest.fixture(params=[(kind, name) for kind in ("ours", "native") for name in BOARDS], ids="-".join)
+def b(request, tmp_path, monkeypatch, all_assignees_spawnable):
+    """A confirmed card, priority 75 and bucket 2."""
+    kind, name = request.param
+    monkeypatch.setattr("agent.redact.known_secret_classes", lambda text: ())   # readable stores
+    monkeypatch.setattr(cards, "FakeLinear", Answers)
+    extra = BOARDS[name].replace(SEND, "")
+    board = Native(tmp_path, monkeypatch, extra) if kind == "native" else Board(tmp_path, monkeypatch, on=False, extra=extra)
+    board.large = name == "large"
+    assert (board.local[2], board.issue[2], board.state, board.held) == (75, 2, lo.CONFIRMED, [])
+    return board
+
+
+def _unread(b, lost):
+    """The board sets 10. Linear has it, and the board hears nothing, or only that Linear took it."""
+    up = _down(b, landed=True) if lost == "reply" else _deaf(b)
+    b.edit("--priority", "10")
+    b.sync()
+    up()
+    assert (b.local[2], b.issue[2], b.state, b.held) == (10, 4, lo.PENDING, [])
+
+
+LOST = pytest.mark.parametrize("lost", ["read", "reply"])
+
+
+def _settle(b):
+    return [b.sync() for _ in range(3)]
+
+
+@LOST
+def test_a_priority_the_board_takes_back_after_an_unread_send_reaches_linear(b, lost):
+    _unread(b, lost)
+    b.edit("--priority", "75")
+    for _ in range(3):
+        step = b.sync()
+        assert step["exit"] == 0 and (b.local[2], b.issue[2], b.state, b.held) == (75, 2, lo.CONFIRMED, []), step
+    assert not b.rows("SELECT 1 FROM task_events WHERE kind = 'reprioritized' AND actor_profile LIKE 'linear:%'")
+
+
+@LOST
+def test_a_priority_a_person_sets_after_the_board_took_its_own_back(b, lost):
+    """Linear had said that it took 10: both sides changed that. Else nothing says so, and only the person changed 75."""
+    _unread(b, lost)
+    b.edit("--priority", "75")
+    b.fake.person_edit(b.iid, priority=1)
+    steps = _settle(b)
+    if lost == "read":
+        assert b.held == ["person_edit priority local=75 linear=1"] and (b.local[2], b.issue[2]) == (75, 1), steps
+    else:
+        assert (b.local[2], b.issue[2], b.state, b.held) == (90, 1, lo.CONFIRMED, []), steps
+
+
+@pytest.mark.parametrize("theirs,local", [(2, 70), (1, 90)], ids=["the_old_one", "another"])
+def test_a_priority_a_person_sets_after_an_unread_send_is_never_sent_over(b, theirs, local):
+    """Linear said that it took the board's, so a person had that one before them, as after a send that was read back."""
+    _unread(b, "read")
+    b.fake.person_edit(b.iid, priority=theirs)
+    steps = _settle(b)
+    if b.large:
+        assert b.held == [f"person_edit priority local=10 linear={theirs}"] and (b.local[2], b.issue[2]) == (10, theirs), steps
+    else:
+        assert (b.local[2], b.issue[2], b.state, b.held) == (local, theirs, lo.CONFIRMED, []), steps
+
+
+def test_both_changed_the_priority_after_an_unread_send(b):
+    _unread(b, "read")
+    b.edit("--priority", "40")
+    b.fake.person_edit(b.iid, priority=2)
+    steps = _settle(b)
+    assert b.held == ["person_edit priority local=40 linear=2"] and (b.local[2], b.issue[2]) == (40, 2), steps
+
+
+def test_a_first_record_whose_read_back_is_lost_sent_no_priority(tmp_path, monkeypatch, all_assignees_spawnable):
+    """The record of a person's issue was lost and is written again: that says nothing of the priority Linear has."""
+    b = Native(tmp_path, monkeypatch, "")
+    b.fake.issues[NATIVE]["attachments"].clear()
+    up = _deaf(b)
+    b.edit("--priority", "10")
+    b.sync()
+    up()
+    assert b.state == lo.PENDING and b.fake.issues[NATIVE]["attachments"]
+    steps = _settle(b)
+    assert (b.local[2], b.issue[2], b.state, b.held) == (10, 4, lo.CONFIRMED, []), steps

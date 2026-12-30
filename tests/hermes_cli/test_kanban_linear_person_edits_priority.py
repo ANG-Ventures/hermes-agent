@@ -263,14 +263,14 @@ def test_a_priority_write_that_shows_late_is_not_a_persons(b):
 # --- and in the one that took its place (#2282) -----------------------------------------------------------------------------
 
 @OFF_AND_ON
-def test_a_priority_taken_back_after_an_unread_send_comes_back_as_on_any_other_board(tmp_path, monkeypatch,
-                                                                                     all_assignees_spawnable, on):
-    """Prism 6e872cd593ad. The board's own older send is imported. Known, and the plain path's to settle, not the switch's."""
+def test_a_priority_taken_back_after_an_unread_send_is_sent_as_on_any_other_board(tmp_path, monkeypatch,
+                                                                                  all_assignees_spawnable, on):
+    """Prism 6e872cd593ad: the board's own older send is no edit of a person's (``test_kanban_linear_unread_priority``)."""
     b = Board(tmp_path, monkeypatch, on=on)
     up = _deaf(b)
     b.edit("--priority", "10")
     assert b.sync()["exit"] == 3 and b.state == lo.PENDING and b.issue[2] == 4
     up()
     b.edit("--priority", "75")
-    for local in (75, 10, 10):
-        assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (local, 4)
+    for _ in range(3):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == (75, 2)

@@ -307,10 +307,27 @@ def _landed(conn: sqlite3.Connection, rev: lo.Revision) -> None:
             lo._set_texts(conn, rev.key, lo._text_values(texts), "hash")
 
 
-def landed_unread(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, raised: bool) -> None:
-    """``rev`` was sent and its read-back failed."""
-    if not raised and getattr(transport, "person_edits", False):
+def landed_unread(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, before: Optional[dict], raised: bool) -> None:
+    """``rev`` was sent and its read-back failed. Linear took its priority all the same, on any board: one it has from now on
+    is a person's, also the older one. ``before``, the pre-read, None: a first record, which sends no priority."""
+    if raised:
+        return
+    if getattr(transport, "person_edits", False):
         _landed(conn, rev)
+    if before is not None and rev.kind == "card" and lo.confirmed_guard(conn, rev.key, "priority") is not None:
+        with lo._txn(conn):
+            lo._set_texts(conn, rev.key, {"priority": rev.payload["state"].get("priority")}, "hash")
+
+
+def _own_priority(conn: sqlite3.Connection, rev: lo.Revision, remote: Optional[dict]) -> None:
+    """Linear has the priority of our last send, which nothing confirmed: ours and never a person's, also once the board has
+    taken it back. It becomes the confirmed one, so the board's is sent over it. A large board's receipt says so itself."""
+    if rev.kind != "card" or remote is None or not lo._guarded(remote) or remote.get("ack_issue"):
+        return
+    theirs, (conf, sent) = remote["state"].get("priority"), lo._rows(conn, rev.key).get("priority", (None, None))
+    if conf is not None and conf != sent == lo._guard("priority", theirs):
+        with lo._txn(conn):
+            lo._set_texts(conn, rev.key, {"priority": theirs}, "hash")
 
 
 def _adopt_first_send(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: dict, body: str) -> bool:
@@ -369,6 +386,7 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
                 return rev, remote, (lo.CONFLICT, f"comment {rev.key}: comment_issue_gone; it was changed on the board, and its "
                                      "issue is no longer in Linear. To have the issue made again with all its comments: "
                                      f"linear-unenrol --name {rev.payload['state']['task_id']}, then linear-sync")
+    _own_priority(conn, rev, remote)
     if rev.kind == "card" and getattr(transport, "person_edits", False):
         from hermes_cli.kanban_linear_transport import TransportRefused
         try:
