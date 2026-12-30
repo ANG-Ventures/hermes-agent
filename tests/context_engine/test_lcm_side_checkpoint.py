@@ -155,6 +155,16 @@ def test_an_interval_that_ends_during_a_checkpoint_gets_one_more(side, monkeypat
     assert len(ran) == 2
 
 
+def test_a_queued_worker_has_nothing_to_do_once_the_last_holder_left(side, monkeypatch):
+    from persistence.sqlite import _side_checkpoint
+
+    ran = []
+    monkeypatch.setattr(_side_checkpoint, "passive_checkpoint", lambda *_: ran.append(1))
+    side._holders, side._running = 0, True
+    side._checkpoint()
+    assert ran == [] and side._conn is None and not side._running
+
+
 def test_a_queued_worker_does_not_recreate_a_deleted_database(side, monkeypatch, tmp_path):
     """Red on base: the worker opened the path after a reset had deleted the file, and left an empty database."""
     from persistence.sqlite import _side_checkpoint
