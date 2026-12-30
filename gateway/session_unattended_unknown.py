@@ -205,7 +205,7 @@ _RECOVERY = 'gateway:boot-resume'
 
 
 def recovery_parent(store, row):
-    if not row or row.get('principal_id') != _RECOVERY:
+    if not row or row.get('principal_id') != _RECOVERY or row.get('intent') != 'redirect':
         return None
     from persistence.core.errors import AuthorityRefusal
     parent = store.turn_facts.get(row['request_id'])
@@ -230,6 +230,7 @@ def _handoff(authority, store, ref, row, group):
     """Commit the successor before resolving the barrier. Both writes replay by turn id."""
     from gateway.auto_resume import assess_interrupted_turn, turn_resume_limit
     from gateway.delivery_ledger import compute_obligation_id, record_crash_left_reply
+    from gateway.fork_ext.restart_policy import _auto_resume_max_attempts
     from gateway.session_envelope import restore_native_source
     from gateway.session_queue_batch import compile_claim
     from persistence.authority.admissions import AdmissionFacts
@@ -243,8 +244,7 @@ def _handoff(authority, store, ref, row, group):
     if turn.stop_cause in ('user_stop', 'user_reset'):
         return 'stopped'
     ids = {member['admission_id'] for member in group}
-    if any(h['admission_id'] in ids
-           for h in store.worker_executions.detached_holds(epoch=authority.epoch)):
+    if any(h['admission_id'] in ids for h in store.worker_executions.detached_holds(epoch=authority.epoch)):
         raise AuthorityRefusal('unknown_execution')
     if store.admissions.find(principal_id=_RECOVERY, session_id=ref.session_id, request_id=turn.turn_id):
         return 'queued'
@@ -268,7 +268,9 @@ def _handoff(authority, store, ref, row, group):
                                     platform=source.platform.value, chat_id=source.chat_id, thread_id=source.thread_id,
                                     content=text, since=turn.started_at, adapter_profile=runner._adapter_profile_for_source(source))
         return 'reply'
+    cap = _auto_resume_max_attempts()
     if (turn.reply_row is not None or turn.stop_cause not in (None, 'crash', 'restart')
+            or (cap and turn.attempt > cap)
             or turn.attempt > turn_resume_limit('always')
             or not assess_interrupted_turn(history, before_first_call=True).auto_eligible):
         return 'legacy'

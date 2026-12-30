@@ -95,23 +95,27 @@ async def _boot(home, phase):
 
 
 def _process(home, phase):
-    env = dict(os.environ, HERMES_HOME=str(home), TELEGRAM_ALLOWED_USERS='42', PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+    env = dict(os.environ, HERMES_HOME=str(home), TELEGRAM_ALLOWED_USERS='42', HERMES_DISABLE_LAZY_INSTALLS='1',
+               PYTHONPATH=str(Path(__file__).resolve().parents[2]))
+    env['HERMES_AUTO_RESUME_MAX_ATTEMPTS'] = '1' if (home / 'limit').exists() else '3'
     result = subprocess.run([sys.executable, '-m', 'tests.gateway.test_boot_recovery_turn_facts', phase],
                             env=env, stdin=subprocess.DEVNULL, timeout=90)
     assert result.returncode == (0 if phase == 'finish' else -signal.SIGKILL)
 
 
-@pytest.mark.skipif(os.name != 'posix', reason='SIGKILL')
-@pytest.mark.parametrize('case', ['cut', 'wake', 'early', 'user_stop', 'user_reset', 'unsafe', 'reply', 'flush', 'again', 'handoff'])
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize('case', ['cut', 'wake', 'early', 'user_stop', 'user_reset', 'unsafe', 'reply', 'flush', 'again', 'limit', 'handoff'])
 def test_boot(tmp_path, case):
     (tmp_path / 'config.yaml').write_text('records: {turn_facts: "on"}\n')
-    _process(tmp_path, 'cut' if case in ('again', 'handoff') else case)
-    if case in ('again', 'handoff'):
-        _process(tmp_path, case)
+    if case == 'limit':
+        (tmp_path / 'limit').touch()
+    _process(tmp_path, 'cut' if case in ('again', 'limit', 'handoff') else case)
+    if case in ('again', 'limit', 'handoff'):
+        _process(tmp_path, 'again' if case == 'limit' else case)
     _process(tmp_path, 'finish')
     events = (tmp_path / 'events').read_text()
     runs = [line.split() for line in events.splitlines() if line.startswith('run ')]
-    resumes = 2 if case == 'again' else int(case in ('cut', 'wake', 'early', 'handoff'))
+    resumes = 2 if case == 'again' else int(case in ('cut', 'wake', 'early', 'limit', 'handoff'))
     assert [row[1] for row in runs] == ['question'] * (1 + resumes) + ([] if case == 'wake' else ['next'])
     if case != 'wake':
         assert runs[-1][2::2] == ['1', 'None']
@@ -119,7 +123,7 @@ def test_boot(tmp_path, case):
         assert (runs[i][2], runs[i][4]) == (str(i + 1), runs[i-1][3])
     if case in ('reply', 'flush'):
         assert events.count('stored answer') == 1
-    if case != 'unsafe':
+    if case not in ('unsafe', 'limit'):
         assert 'not be run again' not in events
 
 
