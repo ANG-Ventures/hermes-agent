@@ -193,11 +193,13 @@ def linear_id(remote_id: str) -> str:
 
 
 SECRET_PATTERN = sr.PATTERN   # a real-text field with a secret pattern or a known secret value in it
-# The caps on a real_text board (title: Linear's own, as third parties quote it); a synthetic one keeps the egress caps
-REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT, REAL_TEXT_MAX_TITLE = 50_000, 20_000, 512
+# The caps on a real_text board (title: Linear's own, as third parties quote it); a synthetic one keeps the egress caps.
+# Comment: read back exactly at 62,616 characters, live on team KAN, 2026-12-30 (t_6a52cbd0); not Linear's own limit.
+REAL_TEXT_MAX_BODY, REAL_TEXT_MAX_COMMENT, REAL_TEXT_MAX_TITLE = 50_000, 62_616, 512
 LARGE_BODY_CHARS = 62_616
 # Measured synthetic KAN envelope, not an advertised provider limit or quota guarantee.
 LARGE_METADATA_BYTES, LARGE_REQUEST_BYTES = 261_077, 261_457
+MAX_COMMENT_BYTES = LARGE_REQUEST_BYTES - 1_000   # a comment's text as JSON, so that its create alone fits a request
 REQUEST_TOO_LARGE = "request_bytes_exceeded"
 METADATA_TOO_LARGE = "attachment_metadata_bytes_exceeded"
 COMMENT_INDEX_TOO_LARGE = "attachment_comment_index_exceeded"
@@ -215,26 +217,37 @@ def _no_secret(field: str, value: str, released: Optional[Callable[[str, str], b
         raise TransportRefused(f"egress:{code}:{field}")
 
 
+def text_cap(field: str, real_text: bool, large: bool = False) -> int:
+    """The most characters of a title, body or comment that may leave."""
+    if real_text:
+        return {"title": REAL_TEXT_MAX_TITLE, "body": LARGE_BODY_CHARS if large else REAL_TEXT_MAX_BODY,
+                "comment": REAL_TEXT_MAX_COMMENT}[field]
+    return {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}[field]
+
+
+def over_cap(field: str, value: str, real_text: bool, large: bool = False) -> bool:
+    """THE size decision: :func:`_project` refuses such a text, and such a comment holds no claim."""
+    return len(value) > text_cap(field, real_text, large) or (
+        field == "comment" and len(json.dumps(value)) > MAX_COMMENT_BYTES)
+
+
 def _project(field: str, text: Any, real_text: bool = False, *, large: bool = False,
              released: Optional[Callable[[str, str], bool]] = None) -> str:
     """The egress projection of one text field (``kanban_mirror_egress._text`` with its caps). ``real_text`` (the
     board's approval): any text within the ``REAL_TEXT_MAX_*`` caps passes unless :func:`_no_secret` refuses it (a pattern
     of the runtime's one redactor, or a known secret value; fail closed). A refusal names the field, never the value.
     ``released(field, value)``: did the operator release exactly this value (:meth:`LinearTransport._released`)."""
-    caps = {"title": eg.MAX_TITLE, "body": eg.MAX_BODY, "comment": eg.MAX_COMMENT}
     value = eg.strip_origin_stamp(text) if field == "body" else text
     if field == "body" and lo.origin_led(value):   # H1: an origin: line never reaches Linear by our hand
         raise TransportRefused(lo.ORIGIN_LINE_EGRESS)
     if real_text:
-        caps = {"title": REAL_TEXT_MAX_TITLE, "body": LARGE_BODY_CHARS if large else REAL_TEXT_MAX_BODY,
-                "comment": REAL_TEXT_MAX_COMMENT}
         value = "" if value is None and field == "body" else value
-        if not isinstance(value, str) or len(value) > caps[field] or (not value and field != "body"):
+        if not isinstance(value, str) or over_cap(field, value, real_text, large) or (not value and field != "body"):
             raise TransportRefused(f"egress:{eg.FIELD_UNAPPROVED}:{field}")
         _no_secret(field, value, released)
         return value
     try:
-        return eg._text(value, field, max_len=caps[field], allow_empty=field == "body")
+        return eg._text(value, field, max_len=text_cap(field, False), allow_empty=field == "body")
     except eg._Deny as deny:
         raise TransportRefused(f"egress:{deny.code}:{field}") from None
 
