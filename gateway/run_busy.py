@@ -2577,7 +2577,7 @@ class GatewayBusySessionMixin:
         if not (self._admit_bot_message_for_source(event.source) and self._admit_bot_chain(event)):
             return True
         event._bot_loop_admitted = True
-        inbound_record.keep_last_count(self, event.source)
+        await inbound_record.keep_last_count(self, event.source)
         if self._mute_drops(event):  # never steers, interrupts or queues; a bare yes/no still answers
             await self._route_plaintext_approval_while_busy(event, session_key)
             return True

@@ -19,9 +19,12 @@ the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row b
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
+from contextvars import copy_context
+from functools import partial
 from typing import Any, NamedTuple
 
 from agent.interrupt_control import steer_senders
@@ -294,14 +297,30 @@ def share_as_stored(runner: Any, source: Any) -> Any:
     return source
 
 
-def keep_last_count(runner: Any, source: Any) -> None:
+def _save_noted(store: Any, session_key: str) -> None:
+    try:
+        store._save_entry(session_key)
+    except Exception:  # noqa: BLE001 -- the next turn saves the route again
+        logger.warning("could not save whether a DM is shared", exc_info=True)
+
+
+async def keep_last_count(runner: Any, source: Any) -> None:
     """A message whose room members could not be counted (Matrix) goes by the last count: in a known group DM the session
     prompt and the ``[Name]`` stay as they are. In any other DM it stays unproven, shared for that message alone. A
-    counted one is noted at once: a steer opens no turn, which would note it."""
-    if getattr(source, "shared_unproven", False) is True:
-        share_as_stored(runner, source)
-    elif source.platform == Platform.MATRIX and (store := getattr(runner, "session_store", None)) is not None:
-        store.note_shared(source)
+    counted one is noted at once: a steer opens no turn, which would note it. The event loop never waits for the store:
+    a change is noted in memory and saved behind the message, which keeps its place among the chat's others."""
+    store = getattr(runner, "session_store", None)
+    uncounted = getattr(source, "shared_unproven", False) is True
+    if store is None or not (uncounted or source.platform == Platform.MATRIX):
+        return
+    note = partial(share_as_stored, runner, source) if uncounted else partial(store.note_shared, source)
+    try:
+        changed = note() if store._state.in_memory() else await asyncio.to_thread(note)
+        if not uncounted and changed:
+            asyncio.get_running_loop().run_in_executor(
+                None, copy_context().run, _save_noted, store, store._generate_session_key(source))
+    except Exception:  # noqa: BLE001 -- the message matters more
+        logger.warning("could not note whether chat %s is a group DM", getattr(source, "chat_id", None), exc_info=True)
 
 
 def turn_writers(source: Any) -> tuple:
