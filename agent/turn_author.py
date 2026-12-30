@@ -14,6 +14,15 @@ from typing import Any, Dict, Mapping, MutableMapping, Optional
 
 TURN_AUTHOR_ENV = "HERMES_TURN_AUTHOR"
 
+UNKNOWN_SENDER = "an unknown sender"
+MACHINERY_SENDER = "an automatic notice"  # text the runtime wrote, not a person
+# Senders of a text: ``(id, name)`` each, ``(id, name, True)`` for a bot. These two stand for nobody in particular.
+UNKNOWN = ((None, None),)
+NOTICE = ((None, MACHINERY_SENDER),)
+_BOT = "bot "
+# Between the messages of a joined text: steers, or corrections handed back together (``_redirect_text``).
+_PART_GAPS = ("\n\n[Additional user correction]\n", "\n")
+
 _MAX_FIELD_LEN = 200
 _MAX_CHAIN_HOPS = 1000
 
@@ -78,6 +87,10 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
         names = raw.get("names")
         if isinstance(names, list) and (names := [name for n in names if (name := _clean_text(n))]):
             author["names"] = names
+            senders = raw.get("senders")   # the same people as ``UNKNOWN`` describes, before ``names`` told them apart
+            if isinstance(senders, (list, tuple)) and all(isinstance(s, (list, tuple)) and len(s) in (2, 3) for s in senders):
+                author["senders"] = [[_clean_text(i), _clean_text(n), *([True] if any(map(_bot_flag, bot)) else [])]
+                                     for i, n, *bot in senders]   # lists: the card mask skips tuples
         # Runtime-written chain fields of a bot-to-bot delivery (agent/bot_chain.py); never model input.
         hops = raw.get("hops")
         if isinstance(hops, int) and not isinstance(hops, bool) and 0 < hops <= _MAX_CHAIN_HOPS:
@@ -88,6 +101,65 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
         return author
     except Exception:
         return None
+
+
+def sender_names(groups: Any) -> list[list[str]]:
+    """The name to show for each sender of *groups* (one group per message), a bot's behind "bot". Two accounts that
+    show the same name are told apart by their ids."""
+    shown = [[(i, " ".join((_clean_text(n) or _clean_text(i) or UNKNOWN_SENDER).split()), _BOT if any(bot) else "")
+              for i, n, *bot in g] for g in groups]
+    accounts: dict[str, set] = {}
+    for sender_id, name, _bot in (s for group in shown for s in group if s[0]):   # no id: maybe the same person
+        accounts.setdefault(name, set()).add(sender_id)
+    return [[f"{bot}{n} ({i})" if i and len(accounts[n]) > 1 else bot + n for i, n, bot in group] for group in shown]
+
+
+def joined_names(names: Any) -> str:
+    """*names* (``sender_names``) as one phrase, each once and the bots last: in "bot Relay and Lee" Lee reads as a bot."""
+    return " and ".join(sorted(dict.fromkeys(names), key=lambda name: name.startswith(_BOT)))
+
+
+def joint_senders(groups: Any) -> tuple:
+    """Everyone who wrote in a text joined from several, ``steer_senders`` each. One nobody recorded a sender for is an
+    unknown sender's: beside a known one it must not pass for his."""
+    return tuple(dict.fromkeys(s for group in groups for s in group or UNKNOWN))
+
+
+def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
+    """Remember who wrote what in a turn whose text *opener* gains *corrections*, ``(senders, text)`` each
+    (``interrupt_control.steer_senders``). ``build_turn_context`` starts every turn without any."""
+    agent._turn_words = [*(vars(agent).get("_turn_words") or [(None, opener)]), *corrections]
+
+
+def _messages(parts: Any, text: str) -> list:
+    """*parts*, ``(senders, text)`` of each message, when *text* is those messages joined and nothing else; else []."""
+    text, at = text.strip(), 0
+    for n, (_who, said) in enumerate(parts or ()):   # no message begins with a line break, so the longer gap is no guess
+        gap = next((gap for gap in _PART_GAPS if text.startswith(gap, at)), None) if n else ""
+        if gap is None or not text.startswith(said, at + len(gap)):
+            return []
+        at += len(gap) + len(said)
+    return list(parts) if at and at == len(text) else []
+
+
+def turn_speakers(author: Optional[dict[str, Any]], text: str, words: Any, *, parts: Any = (), machinery: bool = False,
+                  shared: bool = False) -> Optional[list]:
+    """``[{"names", "text", "during"}]`` of a *shared* chat's turn that several wrote in, one per message; None for any
+    other turn. *words* is what ``note_corrections`` kept (``during`` the turn), *parts* the messages its opening *text*
+    was joined from; unknown ones make one record with all their names. Words without a recorded sender (a Desktop or
+    API client) are an unknown sender's."""
+    if not shared:
+        return None
+    author = author or {}
+    (_none, opening), *corrections = words or [(None, text)]
+    batch = author.get("senders") or [(None, name) for name in author.get("names") or ()]
+    opener = NOTICE if machinery else batch or ((author.get("id"), author.get("name"), author.get("is_bot")),)
+    said = _messages(parts, opening) or [(opener, opening)]
+    groups = [who or UNKNOWN for who, _text in (*said, *corrections)]
+    if len(groups) == 1 or len({s[0] or tuple(s[:2]) for group in groups for s in group}) == 1:
+        return None
+    return [{"names": names, "text": message, "during": n >= len(said)}
+            for n, (names, (_who, message)) in enumerate(zip(sender_names(groups), (*said, *corrections)))]
 
 
 def turn_author_from_env(environ: Mapping[str, str] = os.environ) -> Optional[dict[str, Any]]:
