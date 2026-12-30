@@ -88,7 +88,8 @@ def test_a_bad_or_secret_text_never_leaves(edits, make, change):
 
 @pytest.mark.parametrize("change", [
     {"text": "see https://example.invalid/doc?X-Amz-Signature=" + "0123456789abcdef" * 4}, {"text": "the header is Bearer " + "a1B2c3D4" * 4},
-    {"text": f"the work card is {VISA} now"}, {"reason": "moved to https://bob:hunter2hunter2@example.invalid/x"}])
+    {"text": f"the work card is {VISA} now"}, {"text": VISA}, {"reason": VISA},
+    {"text": "data:text/plain,see https://example.invalid/doc?X-Amz-Signature=" + "0123456789abcdef" * 4}, {"reason": "moved to https://bob:hunter2hunter2@example.invalid/x"}])
 def test_the_manager_refuses_an_edit_it_would_mask(edits, make, change):
     """Masked, the text would replace the old one as "[redacted]"."""
     p, manager = make("hindsight", **ON), MemoryManager()

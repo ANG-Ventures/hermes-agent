@@ -830,7 +830,7 @@ class Mem0MemoryProvider(MemoryProvider):
     # nothing in hindsight_backend is imported.
     _backend = "mem0"
     _recall_backend = "mem0"
-    exact_args_tools = frozenset({"memory_update"})
+    exact_text_args = {"memory_update": ("text", "reason")}
     _recall_client = None   # writes on mem0, search on Hindsight: that search client ...
     _recall_breaker = None  # ... and its own breaker, so a mem0 outage does not pause it
     _replay_at = None       # hindsight_hold replays a held write: when the agent made it

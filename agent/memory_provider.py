@@ -12,7 +12,7 @@ import re
 import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional, Protocol
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol
 
 from hermes_scope import carry as ctx_bound
 
@@ -153,9 +153,9 @@ class MemoryProvider(ABC):
     # PRE_COMPRESS_CHECKPOINT_API_VERSION; 1 = best-effort legacy.
     pre_compress_checkpoint_api_version = 1
 
-    # Tools that replace stored text by their argument. MemoryManager masks credentials and card numbers in tool
+    # {tool: its arguments that replace stored text}. MemoryManager masks credentials and card numbers in tool
     # arguments; for these it refuses the call instead, or the mask would take the place of the old text.
-    exact_args_tools: frozenset[str] = frozenset()
+    exact_text_args: Mapping[str, tuple[str, ...]] = {}
 
     @property
     @abstractmethod
