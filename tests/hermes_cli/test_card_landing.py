@@ -574,7 +574,7 @@ def test_undo_refuses_a_pinned_board_of_another_home(board, capsys, tmp_path, mo
     switch(other, "on")   # not the switch this process reads
     board.execute("VACUUM INTO ?", (str(other / "kanban.db"),))
     switch(kb.kanban_home(), "off")
-    monkeypatch.delenv("HERMES_KANBAN_SANDBOX")   # a sandbox ignores the pin
+    monkeypatch.delenv("HERMES_KANBAN_SANDBOX")  # kanban-sandbox: off — the sandbox ignores the pin under test; both homes are under tmp_path
     monkeypatch.setenv("HERMES_KANBAN_DB", str(other / "kanban.db"))
     rc, said = undo(capsys, "records", "landing-undo", "--apply")
     assert rc != 0 and "belongs to another home" in said
