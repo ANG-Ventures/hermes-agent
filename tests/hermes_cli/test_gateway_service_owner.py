@@ -667,8 +667,10 @@ class TestChokepointLint:
             "def ok(plist_path):\n    assert_may_mutate(plist_path, 'x')\n    plist_path.write_text('a')\n"
             "def via_helper(plist_path):\n    ok(plist_path)\n    plist_path.unlink()\n"
             "def bad(unit_path):\n    unit_path.write_text('b')\n"
+            "def worse(plist_path):\n    publish_service_definition(plist_path, 'b', prepare)\n"
             "def marker(path):\n    path.write_text('not a definition')\n")
-        assert len(problems) == 1 and "bad() mutates unit_path" in problems[0]
+        assert ["bad() mutates unit_path" in problems[0], "worse() mutates plist_path" in problems[1]] == [True, True]
+        assert len(problems) == 2
 
     def test_an_unreachable_chokepoint_call_is_flagged(self, scan):
         """Apollo's mutation: `pass; if False: assert_may_mutate(...)` passed the presence check."""

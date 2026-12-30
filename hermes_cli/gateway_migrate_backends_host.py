@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from hermes_cli import gateway_migrate_backends_timeouts as _timeouts
+from hermes_cli.gateway_service_file import write_service_file
 from hermes_cli.profile_env import load_env_file
 
 _ENV_FILE_ENTRY = re.compile(r"(\S+) \(ignore_errors=(yes|no)\)")
@@ -949,8 +950,7 @@ class SystemHost:
     def restore_legacy_unit(self, rec: dict) -> None:
         """Put back a legacy unit the move replaced, from its backup: the file, then its enablement and state."""
         if not Path(rec["path"]).exists():
-            Path(rec["path"]).parent.mkdir(parents=True, exist_ok=True)
-            Path(rec["path"]).write_bytes(Path(rec["backup"]).read_bytes())
+            write_service_file(Path(rec["path"]), Path(rec["backup"]).read_bytes())
         self.daemon_reload("user")
         if rec.get("enabled") == "enabled":
             self._require(_systemctl("user", ["enable", rec["unit"]]), f"enable {rec['unit']}")
@@ -1358,9 +1358,7 @@ class SystemHost:
         return str(self.user_unit_dir() / f"{rec['unit']}.d" / self.DROPIN_NAME)
 
     def write_old_unit_dropin(self, path: str) -> None:
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(self.DROPIN_TEXT, encoding="utf-8")
+        write_service_file(Path(path), self.DROPIN_TEXT.encode("utf-8"))
         self.daemon_reload("user")
 
     def remove_old_unit_dropin(self, path: str) -> None:

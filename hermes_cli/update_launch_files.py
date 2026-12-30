@@ -81,7 +81,7 @@ def _refresh_systemd_system_unit() -> None:
         return
     launch_home = os.environ.get("HERMES_HOME")
     try:
-        refresh_systemd_unit_if_needed(system=True)
+        _require_written(refresh_systemd_unit_if_needed(system=True))
     finally:
         if launch_home is None:
             os.environ.pop("HERMES_HOME", None)
@@ -104,7 +104,13 @@ def _refreshers():
 def _refresh_systemd_user_unit() -> None:
     from hermes_cli.gateway import refresh_systemd_unit_if_needed
 
-    refresh_systemd_unit_if_needed(system=False)  # rewrites only a stale unit, then daemon-reloads
+    # rewrites only a stale unit, then daemon-reloads
+    _require_written(refresh_systemd_unit_if_needed(system=False))
+
+
+def _require_written(refreshed: bool | None) -> None:
+    if refreshed is None:  # reported by the refresh; the caller records it as owed
+        raise RuntimeError("the unit file could not be written (reason above)")
 
 
 def _refresh_unloaded_launchd_plist() -> None:
