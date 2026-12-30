@@ -107,6 +107,7 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
         # The chat's /approvals preapproved lives in this process: the child refuses as the owner would.
         **({'preapproved': True} if preapproved.is_active(live.route) else {}),
         **({'hermes_launched': True} if row['payload'].get('hermes_launched') is True or card else {}),
+        **({'turn_id': row['turn_id']} if row.get('turn_id') else {}),
         **({'surface_v1': row['payload']['surface_v1']} if row['payload'].get('surface_v1') else {}),
         **({'display_v1': row['payload']['display_v1']} if row['payload'].get('display_v1') else {})})
     from gateway.session_worker_construct import construct_inputs
@@ -166,18 +167,20 @@ def worker_turn_scope(frame):
     voice turn reaches the model as it does in process. Frames without it bind nothing."""
     from gateway.session_finite import finite_turn_scope
     from gateway.session_display import display_turn_scope, restore_display
+    from gateway.session_results import claimed_turn
     from gateway.session_surface import restore_surface, surface_turn_scope
     turn = json.loads(frame['policy'].get('request_json') or '{}').get('turn_v1')
     if turn is None:
         yield
         return
     from gateway.response_filters import MACHINERY_DISPLAY_KINDS
-    flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1', 'automation_kind')} if isinstance(turn, dict) else None
+    flags = {k: v for k, v in turn.items() if k not in ('surface_v1', 'display_v1', 'automation_kind', 'turn_id')} if isinstance(turn, dict) else None
     if (isinstance(turn, dict) and 'automation_kind' in turn
             and (not isinstance(turn['automation_kind'], str) or turn['automation_kind'] not in MACHINERY_DISPLAY_KINDS)):
         raise ValueError('invalid_managed_worker_bootstrap')
     if (flags is None
             or not {'finite', 'unattended', 'yolo'} <= set(flags) <= {'finite', 'unattended', 'yolo', 'hermes_launched', 'preapproved'}
+            or not isinstance(turn.get('turn_id', ''), str)
             or any(type(v) is not bool for v in flags.values()) or (turn['unattended'] and not turn['finite'])
             or flags.get('hermes_launched') is False or flags.get('preapproved') is False):
         raise ValueError('invalid_managed_worker_bootstrap')
@@ -196,9 +199,11 @@ def worker_turn_scope(frame):
             display_turn_scope(frame['scope']['execution_id'], display):
         from agent.reply_delivery import reply_admission
         token = reply_admission.set(frame['scope']['execution_id'].removeprefix('admission-worker:'))
+        turn_token = claimed_turn.set([turn['turn_id']] if turn.get('turn_id') else None)
         try:
             yield
         finally:
+            claimed_turn.reset(turn_token)
             reply_admission.reset(token)
 
 

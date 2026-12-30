@@ -479,6 +479,31 @@ async def test_a_slash_command_is_answered_where_the_native_adapter_answers_it(b
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [True, False], ids=["busy", "idle"])
+async def test_a_command_that_expired_before_it_was_deferred_keeps_its_id_and_is_answered_in_the_channel(
+        busy, native, held, host):
+    """The id is all a restarted gateway can know it by when the holder gives it again."""
+    shown, given = [], []
+    take = host._transport._inbound
+
+    async def note(event):
+        given.append(event.message_id)
+        return await take(event)
+    host._transport._inbound = note
+    for one, runs in ((native, native), (held, host)):
+        runs.set_message_handler(AsyncMock(return_value="42 % of the week is used"))
+        interaction = slash(one._client.channels[13])
+        interaction.response.defer.side_effect = type("NotFound", (Exception,), {"code": 10062, "status": 404})()
+        if busy:
+            runs._active_sessions["agent:main:discord:thread:13:13"] = asyncio.Event()
+        await one._run_simple_slash(interaction, "/usage")
+        await async_wait_until(lambda: one._client.shown(), what="the answer in the channel")
+        interaction.edit_original_response.assert_not_awaited()
+        shown.append(one._client.shown())
+    assert given == ["5555"] and shown[1] == shown[0]
+
+
+@pytest.mark.asyncio
 async def test_a_command_nobody_answered_in_time_is_answered_in_the_channel(held, host, monkeypatch):
     monkeypatch.setattr(outbound_module, "_COMMAND_WAIT_S", 0.01)
     host.handle_message = AsyncMock()

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 import sys
 import sysconfig
 import subprocess
@@ -57,10 +58,12 @@ def configured_update(source_launch, tmp_path, monkeypatch):
                         (root / path.name / module.name).symlink_to(module, target_is_directory=module.is_dir())
                 continue
             (root / path.name).symlink_to(path, target_is_directory=path.is_dir())
-    def build_in_child():
+    def build_in_child(prelude=""):
         script = (
             "import json, sys; from pathlib import Path\n"
-            "import hermes_logging; hermes_logging.setup_logging()\n"  # as the real child's hermes_cli.main does
+            # As the real child's hermes_cli.main does: a home whose logs cannot open still updates.
+            "try:\n    import hermes_logging; hermes_logging.setup_logging()\nexcept Exception: pass\n"
+            f"{prelude}\n"
             "from hermes_cli import source_build\n"
             "source_build.source_build_env = lambda **kwargs: {}\n"
             "source_build.prepare_source_dependencies = lambda *args, **kwargs: None\n"
@@ -127,6 +130,38 @@ def test_update_says_when_the_platform_check_cannot_run(configured_update, capfd
     assert "MCP servers" in out and "TARGET=" in out
     log = (config.parent / "logs" / "errors.log").read_text(encoding="utf-8")
     assert "configured-platform dependency check skipped: No module named 'fabric'" in log
+
+
+@pytest.mark.platforms("posix")
+def test_update_says_when_the_mcp_check_cannot_run(configured_update, capfd):
+    """The MCP check's own failure was logged at debug only, so the update said nothing about it."""
+    _, _, _, config, build = configured_update
+    skipped = "Check for missing MCP packages skipped"
+    build()
+    assert skipped not in capfd.readouterr().out
+
+    # find_spec("mcp") raises ValueError on a module without a spec; check=True: the child still exits 0.
+    build("import types; sys.modules['mcp'] = types.ModuleType('mcp')")
+    out = capfd.readouterr().out
+    assert [line for line in out.splitlines() if skipped in line] == [f"  ⚠ {skipped}: ValueError"]
+    assert "Microsoft Teams" in out and "TARGET=" in out
+    log = (config.parent / "logs" / "errors.log").read_text(encoding="utf-8")
+    assert "WARNING hermes_cli.main: configured-MCP dependency check skipped: mcp.__spec__ is" in log
+
+
+@pytest.mark.platforms("posix")
+def test_skipped_checks_print_one_line_each_when_file_logging_cannot_start(configured_update, capfd):
+    """With no log handler, logging's last resort put the error's own text on the terminal."""
+    root, _, _, config, build = configured_update
+    shutil.rmtree(config.parent / "logs", ignore_errors=True)
+    (config.parent / "logs").write_text("not a directory", encoding="utf-8")
+    (root / "fabric").unlink()
+    build()  # the unusable logs path also stops the MCP check from reading the config
+    out, err = capfd.readouterr()
+    assert [line for line in (out + err).splitlines() if "skipped: " in line] == [
+        "  ⚠ Check for missing platform packages skipped: cannot import fabric",
+        "  ⚠ Check for missing MCP packages skipped: HomeInitializationError"]
+    assert "Traceback" not in out + err and "TARGET=" in out
 
 
 @pytest.mark.platforms("posix")

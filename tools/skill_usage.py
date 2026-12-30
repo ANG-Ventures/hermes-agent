@@ -677,7 +677,8 @@ def _relocate(src: Path, dest: Path, skill_name: str, action: str, **capture_kwa
                     return False, f"failed to {action}: {e}"
     except catalog_provenance.CatalogError as exc:
         return False, str(exc)
-    skills_refresh.expire()
+    for moved in (src, dest):
+        skills_refresh.expire(moved)
     archiving = action == "archive"
     if archiving:
         # `curator purge` ages archives by mtime; a move keeps the skill's last-edit mtime, so an

@@ -500,14 +500,18 @@ def quick_session_files(home: Path) -> list[str]:
                   if path.is_file() and not path.is_symlink())
 
 
-def quick_snapshot_entries(state_files, home: Path, manifest):
+def quick_snapshot_entries(state_files, home: Path, manifest, failed_dbs: list[str]):
     """What a quick snapshot goes through: ``state_files``, then the files in the shards of ``sessions/``, but for
     those this run folded into its copy of ``state.db`` (:func:`folded_into_copy`). What is left is carried as a
     plain file: a session's file ``state.db`` does not name (one a restore or a fold left in its shard, which may
     hold the only copy of its turns), another program's database. They are left out, and that is said, when
     ``state.db`` did not reach ``manifest`` (over the size cap, a failed copy, a copy that could not be made
-    whole): the snapshot is then not a copy of the home's sessions at all."""
+    whole): the snapshot is then not a copy of the home's sessions at all. On a home with no ``state.db`` nothing
+    else says so, and each is named in ``failed_dbs``, as is a database behind a dead link."""
     yield from state_files
+    # A link to a file that is gone: there is a store, and no copy of it. The cron pair names its own.
+    failed_dbs += [rel for rel in state_files if rel.endswith(".db") and rel not in failed_dbs
+                   and (home / rel).is_symlink() and not (home / rel).exists()]
     session_files = quick_session_files(home)
     if "state.db" in manifest:
         yield from (rel for rel in session_files if not folded_into_copy(home / rel))
@@ -515,13 +519,22 @@ def quick_snapshot_entries(state_files, home: Path, manifest):
         print(f"  ⚠ Snapshot: {len(session_files)} session file(s) NOT captured: state.db was not, "
               "and they are restored only with it")
         logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
+        if not os.path.lexists(home / "state.db"):
+            failed_dbs += session_files
 
 
-def quick_walk_leaves_out(path: Path, rel: str) -> bool:
+def quick_walk_leaves_out(path: Path, rel: str, failed_dbs: list[str]) -> bool:
     """What a quick snapshot does not take of a folder it copies: scratch checkouts and attachments, another reader's
-    private database copies, and every file SQLite keeps beside a live database."""
-    return (not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/"))
-            or is_database_sidecar(path))
+    private database copies, every file SQLite keeps beside a live database, and what is no file. Of the last, a
+    ``*.db`` that is a link (its file is gone, or it leads to a folder), or that may not be looked at, is a database
+    without a copy: named in ``failed_dbs``."""
+    if not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/")) or is_database_sidecar(path):
+        return True
+    if os.path.isfile(path):  # False, on every Python, for one in a folder that may be listed but not entered
+        return False
+    if path.suffix == ".db" and (os.path.islink(path) or not os.path.isdir(path)):
+        failed_dbs.append(rel)
+    return True
 
 
 def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:

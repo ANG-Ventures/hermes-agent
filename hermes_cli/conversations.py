@@ -25,7 +25,7 @@ import time
 from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Iterator, Literal, Mapping, Optional
+from typing import TYPE_CHECKING, Iterable, Iterator, Literal, Mapping, Optional
 
 from sqlite_support import open_db, read_only_db_uri, secure_db_files
 from hermes_cli.sqlite_safe_read import connect_tracked
@@ -262,7 +262,18 @@ def by_address(profile: str, address: Address) -> Optional[Conversation]:
 
 
 def conversation_key(source: SessionSource, legacy: str, profile: Optional[str], *, shared: bool) -> str:
-    """Resolve before admission, so the adapter, single-flight and route writer use the same key."""
+    """Resolve before admission, so the adapter, single-flight and route writer use the same key. In *on*, a chat whose
+    key cannot be told raises ``ConversationStoreUnavailable``: the operator is paged here, whoever asked; what becomes
+    of the message is the caller's (``gateway/conversation_outage.py``)."""
+    try:
+        return _conversation_key(source, legacy, profile, shared=shared)
+    except ConversationStoreUnavailable as exc:
+        from gateway.turn_error_pager import page_store_outage
+        page_store_outage(exc)
+        raise
+
+
+def _conversation_key(source: SessionSource, legacy: str, profile: Optional[str], *, shared: bool) -> str:
     mode = record_switch.mode("conversation_address")
     if mode == "off" or not source.chat_id or source.platform.value == "local":
         return legacy
@@ -279,7 +290,14 @@ def conversation_key(source: SessionSource, legacy: str, profile: Optional[str],
         return legacy  # D3-08 records the new route once its save succeeds.
     key = row.session_key
     if mode == "on" and (not key or key.split(":", 3)[:3] != legacy.split(":", 3)[:3]):
-        raise ConversationStoreUnavailable("conversation_address: wrong route namespace or platform")
+        home = get_process_hermes_home().resolve()
+        if _sole_server(_homes(home), owner) != home:
+            raise ConversationStoreUnavailable(
+                f"conversation_address: wrong route namespace or platform ({row.conversation_id})")
+        # The gateway that served the profile before left this row. Once the route is saved, the writer moves the row
+        # to the key it has here (ConversationWriter._settle_conflict).
+        _log.warning("conversation_address: %s was another gateway's; this one serves %s now", row.conversation_id, owner)
+        return legacy
     if key != legacy:
         _log.warning("conversation_address %s: %s differs for %s", mode, address.platform, row.conversation_id)
     return key if mode == "on" else legacy
@@ -307,6 +325,11 @@ def _describe(source: SessionSource, session_key: Optional[str]) -> dict[str, Op
     else:
         # The saved key, not today's isolation settings, decides which member owns this route.
         row.update(asdict(address_of(source, shared=True)))
+        if f":{thread}:" not in f"{session_key}:":
+            row["thread_id"] = ""  # a DM that all its threads share (session_dm_threads); its source names the last one
+        slots = session_key.split(":")
+        if source.platform.value == "discord" and slots[5:6] == [chat]:
+            participant = ":".join(slots[6:])  # the key may name the thread's parent, and the source the thread itself
     if participant:
         row["participant_id"] = participant
         ids = (str(i) for i in (source.user_id_alt, source.user_id) if i)
@@ -327,17 +350,28 @@ def _serves(home: Path, profile: str) -> bool:
     return isinstance(roster, list) and profile in roster
 
 
+def _homes(home: Path) -> list[Path]:
+    root = fleet_home_for(home)
+    return [path for path in (root, *sorted((root / "profiles").glob("*"))) if path.is_dir()]
+
+
+def _sole_server(homes: Iterable[Path], profile: str) -> Optional[Path]:
+    """The one of *homes* whose running gateway serves *profile*; None when none or several do."""
+    owners = [home for home in homes if _serves(home, profile)]
+    return owners[0] if len(owners) == 1 else None
+
+
 def _peer_claims(home: Path, profiles: set[str]):
+    from gateway.config import gateway_sessions_dir
     from gateway.session import SessionSource
     from persistence_assembly import open_persistence_reader, profile_scope, store_exists
     from session_keys import profile_from_session_key
 
-    root = fleet_home_for(home)
-    for peer in (root, *(root / "profiles").glob("*")):
-        if not peer.is_dir() or peer.resolve() == home.resolve() or not store_exists(profile_scope(home=peer)):
+    for peer in _homes(home):
+        if peer.resolve() == home.resolve() or not store_exists(profile_scope(home=peer)):
             continue
         with open_persistence_reader(peer) as reader:
-            rows = reader.routing.load_routing_entries(routing_scope=str((peer / "sessions").resolve()))
+            rows = reader.routing.load_routing_entries(routing_scope=str(gateway_sessions_dir(peer).resolve()))
         for key, raw in rows.items():
             profile = profile_from_session_key(key)
             if not profile or profile == "default":
@@ -355,31 +389,43 @@ def _claim(profile, key, origin):
     return profile, Address(**{f.name: row[f.name] for f in fields(Address)})
 
 
-def backfill_skips(home: Path, candidates) -> set[str]:
-    """Preflight both writers before the first upsert; a missing holder in this process proves nothing."""
-    local = {}
-    for profile, key, route in candidates:
-        if route and route.origin.chat_id and route.origin.platform.value != "local":
-            local.setdefault(_claim(profile, key, route.origin), {})[key] = route.session_id
-    if not local:
-        return set()
-    peers = {}
-    for peer, profile, key, origin, sid in _peer_claims(home, {profile for profile, _ in local}):
-        claim = _claim(profile, key, origin)
-        if claim in local:
-            peers.setdefault(claim, {})[peer] = sid
-    skip = set()
-    for (profile, address), others in peers.items():
-        owners = [path for path in (home, *others) if _serves(path, profile)]
-        if owners == [home]:
-            continue
-        sessions = local[profile, address]
-        digest = hashlib.sha256(repr(address).encode()).hexdigest()[:12]
-        _log.warning("conversation_address: skipping profile=%s platform=%s address=%s sessions=%s peers=%s owner=%s",
-                     profile, address.platform, digest, list(sessions.values()), list(others.values()),
-                     owners[0].name if len(owners) == 1 else "unresolved")
-        skip.update(sessions)
-    return skip
+class BackfillPreflight:
+    """Which routes a gateway must not write, because another gateway's store claims their address too and this one is
+    not the only one that serves the profile. A missing holder in this process proves nothing.
+
+    A route that stays out comes back on every pass. The other stores are read again only for an address they were not
+    asked about; who serves the profile is asked on every pass, and a skip is logged once for each answer.
+    """
+
+    def __init__(self) -> None:
+        self._peers: dict[tuple[str, Address], dict[Path, str]] = {}  # the other claims of each address asked about
+        self._logged: dict[tuple[str, Address], str] = {}
+
+    def skips(self, home: Path, candidates) -> set[str]:
+        local: dict[tuple[str, Address], dict[str, str]] = {}
+        for profile, key, route in candidates:
+            if route and route.origin.chat_id and route.origin.platform.value != "local":
+                local.setdefault(_claim(profile, key, route.origin), {})[key] = route.session_id
+        known = self._peers
+        if local.keys() - known.keys():
+            known = {}
+            for peer, profile, key, origin, sid in _peer_claims(home, {profile for profile, _ in local}):
+                known.setdefault(_claim(profile, key, origin), {})[peer] = sid
+        self._peers = {claim: known.get(claim, {}) for claim in local}
+        skip: set[str] = set()
+        for claim, others in self._peers.items():
+            if not others or (owner := _sole_server((home, *others), claim[0])) == home:
+                continue
+            skip.update(local[claim])
+            name = owner.name if owner else "unresolved"
+            if self._logged.get(claim) != name:
+                self._logged[claim] = name
+                profile, address = claim
+                digest = hashlib.sha256(repr(address).encode()).hexdigest()[:12]
+                _log.warning(
+                    "conversation_address: skipping profile=%s platform=%s address=%s sessions=%s peers=%s owner=%s",
+                    profile, address.platform, digest, list(local[claim].values()), list(others.values()), name)
+        return skip
 
 
 def _update(conn: sqlite3.Connection, conversation_id: str, **columns: object) -> None:

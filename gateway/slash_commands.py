@@ -28,7 +28,7 @@ from gateway.platforms.base import BasePlatformAdapter, EphemeralReply
 from gateway.platforms.base_delivery_ledger import reply_still_sending
 from gateway.platforms.event import MessageEvent
 from gateway.run_runtime import note_running_stop
-from gateway.session import AsyncSessionStore, SessionSource, build_session_key, is_single_principal_session
+from gateway.session import AsyncSessionStore, SessionSource, is_single_principal_session
 from gateway.session_detached import chat_running_key
 from gateway.session_transcript import TranscriptReadError
 from gateway.session_usage import publish_compacted_context
@@ -2068,9 +2068,9 @@ class GatewaySlashCommandsMixin(
         # Evict the cached agent so the next turn rebuilds from the active-only
         # transcript and memory providers refresh their per-session caches.
         try:
-            # The cache is keyed by the profile-namespaced key; a bare build_session_key(source)
+            # The cache is keyed by the route's own key; a bare build_session_key(source)
             # yields ``agent:main:…`` and misses for every secondary profile.
-            self._evict_cached_agent(self._session_key_for_source(source))
+            self._evict_cached_agent(session_entry.session_key)
         except Exception as e:
             logger.debug("undo: cached-agent eviction skipped: %s", e)
 
@@ -4622,8 +4622,7 @@ class GatewaySlashCommandsMixin(
 
         session_entry.last_prompt_tokens = 0
         try:
-            session_key = build_session_key(source)
-            self._evict_cached_agent(session_key)
+            self._evict_cached_agent(session_entry.session_key)
         except Exception as e:
             logger.debug("redo: cached-agent eviction skipped: %s", e)
 
