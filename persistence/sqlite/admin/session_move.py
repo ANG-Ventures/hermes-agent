@@ -41,7 +41,7 @@ from persistence.core.errors import NotFound, PersistenceError, SessionFileDamag
 from storage_errors import is_sqlite_lock_error
 
 from .._last_active import _recompute_effective_last_active_for_session
-from .._schema_ddl import TURN_OWNED_COLUMNS, has_session_file_guards
+from .._schema_ddl import DELETED_ROWS_PREFIX, TURN_OWNED_COLUMNS, has_session_file_guards
 from ..conversation._store.sessions import _insert_session_row
 from . import session_blocks, session_copy, session_file
 from ._base import AdminFile
@@ -1350,6 +1350,8 @@ def purge(admin: AdminFile, *, dry_run: bool = False) -> list[dict[str, Any]]:
         return listed
 
     def judged(conn: sqlite3.Connection, path: Path, session_id: str) -> str:
+        if conn.execute("SELECT 1 FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + session_id,)).fetchone():
+            return f"session {session_id} was deleted, and the messages state.db still holds of it are on their way out"
         kept = _why_kept(lambda step: step(conn), home, path, session_id)
         if not kept and not dry_run:
             for side in ("", *_SIDES):

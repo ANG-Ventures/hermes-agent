@@ -2,8 +2,9 @@
 """Run every blocking lint check CI runs, locally, with the same pinned tools: the lint
 the workflow's guards, ruff and the code-health ratchet, plus the case-collision, lazy-deps,
 profile-archive and blob-size guards that CI runs in workflows of their own, every guard with
-its own step in lint.yml or router-core-lints.yml (``_CI_ELSEWHERE``) and the core/plugin boundary lint
-(a test). The ``lint-parity`` check fails when the blocking steps of those two and this list differ.
+its own step in lint.yml or router-core-lints.yml (``_CI_ELSEWHERE``), the core/plugin boundary lint
+(a test) and the census tests that fail on unregistered code (scripts/check_census_tests.py). The
+``lint-parity`` check fails when the blocking steps of those two workflows and this list differ.
 
     python scripts/check                # what the diff vs the merge-base with origin/main can affect
     python scripts/check --full         # every check on the whole tree
@@ -175,7 +176,8 @@ _ROUTER_CORE = ".github/router-core/"
 # the script (the fixture repos of tests/scripts/test_code_health_cli.py, an older commit) has
 # nothing for it to judge; lint-parity fails when lint.yml names a script that is gone.
 #   kanban-board-access, slots-vocabulary: graded against the base's copy of their exceptions file;
-#   boundary: no lint.yml step, the test suite runs it (tests/scripts/test_boundary_lint.py);
+#   boundary, census: no lint.yml step, the test suite runs them (tests/scripts/test_boundary_lint.py; the tests census
+#   names, which need the test environment the lint job has not);
 #   the last four: router-core-lints.yml. spawn-site and admission-decider take 100 to 190 s each on the whole tree, so
 #   --changed gives them a slice; scripts/prepush-lints.py names them too (_SLICED). A new version of either lint is
 #   judged on the slice as well: its verdict on the rest of the tree is the CI job's.
@@ -198,6 +200,7 @@ _CI_ELSEWHERE = {
     "service-writers": _CiStep(("scripts/check_service_definition_writers.py",), scope=_PY),
     "pause-hold": _CiStep(("scripts/check_pause_hold_route_entries.py",), selftest=True, scope=_PY),
     "agent-pause": _CiStep(("scripts/check_studio_agent_pause_sites.py",), selftest=True, scope=_PY),
+    "census": _CiStep(("scripts/check_census_tests.py",), scope=(*_PY, "tests/hermes_cli/", "tests/gateway/")),
     "loop-hold": _CiStep(("scripts/check_loop_hold_sites.py",), selftest=True, scope=_PY),
     "router-core-pin": _CiStep((f"{_ROUTER_CORE}check_pin.py",), scope=(_ROUTER_CORE,)),
     "queue-loops": _CiStep((f"{_ROUTER_CORE}lint-queue-loops.py", "--root", ".", "--check", "dispatcher"), selftest=True,
@@ -533,7 +536,7 @@ def _print_results(results: dict[str, tuple[int, str]]) -> None:
             if code != 0 and "::error" not in output:
                 first_line = next((line.strip() for line in output.splitlines() if line.strip()), f"{name} failed")
                 print(f"::error title=scripts/check ({name})::{first_line}")
-        elif code != 0 or name in ("health", "ty"):  # ty: always show its local scope note
+        elif code != 0 or name in ("health", "ty", "census"):  # ty: its local scope note; census: its seconds
             print(f"\n=== {name} ({label}) ===\n{output.rstrip()}")
 
 

@@ -56,6 +56,7 @@ _REPO_GUARDS = ".github/workflows/repo-guards.yml"
 # scripts/check name -> (where CI runs it instead, what that file calls it)
 ELSEWHERE = {
     "boundary": ("tests/scripts/test_boundary_lint.py", "boundary_lint"),
+    "census": ("tests/scripts/test_check_census_tests.py", "check_census_tests"),
     "agents-md": (_REPO_GUARDS, "run: python3 scripts/ci/check_agents_md_size.py"),
     "blob-size": (_REPO_GUARDS, "run: python3 scripts/ci/check_blob_size.py"),
     "case-collisions": (_REPO_GUARDS, "run: python3 scripts/check-case-collisions.py"),

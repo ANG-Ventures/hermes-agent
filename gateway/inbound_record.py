@@ -14,21 +14,28 @@ Readers (hermes-home ``scripts/shopper-codex/chat_gate.py``, Amazon chat-buy
 approvals) treat a row without the record, or with ``forwarded``/``edited``/``merged`` set, as no proof.
 Internal (self-injected) events never carry one. A message steered into a running turn keeps its record on
 the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row built from several steers is
-``merged``.
+``merged``. So does one that redirects the turn while the model writes (its correction row), and the turn a
+command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) makes of its message: ``text`` is the
+message as sent, command included (t_a93e8c07).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
+from contextvars import copy_context
+from functools import partial
 from typing import Any, NamedTuple
 
-from agent.interrupt_control import steer_senders
+from agent.interrupt_control import current_steer_senders, steer_senders
+from agent.memory_manager import group_capture_off
 from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
 from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
+from gateway.session_authorities import all_authorities
 from gateway.session_identity import counted_alone, replace_source
 
 logger = logging.getLogger(__name__)
@@ -167,10 +174,25 @@ def recounted(live: Any, source: Any) -> None:
     """A person's message whose chat's members could be counted ends the failed count *live* opened with, and one counted
     at two ends an earlier count of more: text a client sends into that session goes by *live*'s source. Only for a
     message a person sent (``_admit_native``): a wake counts nobody, nor does a relay frame without ``shared_session``."""
-    was = getattr(live, "source", None)
-    if was is not None and was.shared_session and source.members_counted_at is not None and (
-            counted_alone(source) or (was.shared_unproven and not source.shared_unproven)):
-        live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False)
+    was, counted = getattr(live, "source", None), source.members_counted_at
+    if was is None or not was.shared_session or counted is None:
+        return
+    if not source.shared_unproven if was.shared_unproven else (
+            counted_alone(source) and (was.members_counted_at is None or counted > was.members_counted_at)):
+        live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False, members_counted_at=counted)
+
+
+def steer_handed_back(runner: Any, session_key: str, meta: Any) -> None:
+    """An unread steer goes back to the client whose turn it was meant for, as text: the client sends it as a turn of its
+    own, which runs on the live session's source (``execute_admission``). When the steer's chat was shared, or its members
+    could not be counted, that source says so until the next count (``recounted``), as after a turn such a message opened.
+    With group capture on nothing reads it, so nothing changes."""
+    if not getattr(meta, "shared", False) or not group_capture_off(None):
+        return
+    for authority in all_authorities(runner):
+        for live in authority.sessions.values():
+            if live.route == session_key and live.source is not None:
+                live.source = leftover_source(meta, live.source)
 
 
 def label_sender(config: Any, event: Any, source: Any, text: str) -> str:
@@ -216,8 +238,15 @@ def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
 
 
 def steering(event: Any, internal: bool) -> Any:
-    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn: unknown without an event."""
-    return steer_senders(NOTICE if internal else _senders(event), shared=event is not None and shared_chat(event.source))
+    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn, with its record: unknown
+    without an event."""
+    return steer_senders(NOTICE if internal else _senders(event), shared=event is not None and shared_chat(event.source),
+                         record=display_metadata(event).get(KEY))
+
+
+def steered_record() -> Any:
+    """The record ``steering`` (or a redirect handed back as a steer) names for the text now being steered."""
+    return current_steer_senders()[3]
 
 
 def shared_chat(source: Any) -> bool:
@@ -277,14 +306,30 @@ def share_as_stored(runner: Any, source: Any) -> Any:
     return source
 
 
-def keep_last_count(runner: Any, source: Any) -> None:
+def _save_noted(store: Any, session_key: str) -> None:
+    try:
+        store._save_entry(session_key)
+    except Exception:  # noqa: BLE001 -- the next turn saves the route again
+        logger.warning("could not save whether a DM is shared", exc_info=True)
+
+
+async def keep_last_count(runner: Any, source: Any) -> None:
     """A message whose room members could not be counted (Matrix) goes by the last count: in a known group DM the session
     prompt and the ``[Name]`` stay as they are. In any other DM it stays unproven, shared for that message alone. A
-    counted one is noted at once: a steer opens no turn, which would note it."""
-    if getattr(source, "shared_unproven", False) is True:
-        share_as_stored(runner, source)
-    elif source.platform == Platform.MATRIX and (store := getattr(runner, "session_store", None)) is not None:
-        store.note_shared(source)
+    counted one is noted at once: a steer opens no turn, which would note it. The event loop never waits for the store:
+    a change is noted in memory and saved behind the message, which keeps its place among the chat's others."""
+    store = getattr(runner, "session_store", None)
+    uncounted = getattr(source, "shared_unproven", False) is True
+    if store is None or not (uncounted or source.platform == Platform.MATRIX):
+        return
+    note = partial(share_as_stored, runner, source) if uncounted else partial(store.note_shared, source)
+    try:
+        changed = note() if store._state.in_memory() else await asyncio.to_thread(note)
+        if not uncounted and changed:
+            asyncio.get_running_loop().run_in_executor(
+                None, copy_context().run, _save_noted, store, store._generate_session_key(source))
+    except Exception:  # noqa: BLE001 -- the message matters more
+        logger.warning("could not note whether chat %s is a group DM", getattr(source, "chat_id", None), exc_info=True)
 
 
 def turn_writers(source: Any) -> tuple:
@@ -456,6 +501,11 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
         rec["merged"] = True
     out[KEY] = rec
     return out
+
+
+def redirect_display_metadata(text: Any, parts: Any) -> dict:
+    """``steer_display_metadata`` of the row an applied redirect becomes, from the ``SteerPart`` s it joins."""
+    return steer_display_metadata(text, [(part.text, False, part.record) for part in parts])
 
 
 def display_metadata(event: Any) -> dict:
