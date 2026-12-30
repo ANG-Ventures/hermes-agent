@@ -849,11 +849,11 @@ class TestSlashOwnerScope:
             state.turn.event = opening
             await adapter.send("C1", "opening ack", metadata={"slack_team_id": "T1"})
             if row == "goal-overflow":
-                state.conversation.queued_events.append(runner._synthetic_prompt_event(opening.source, text))
+                state.conversation.queued_events.append(runner._synthetic_prompt_event(opening.source, text, wake_kind="goal"))
             else:
                 queued = MessageEvent(text=text, source=opening.source)
                 runner._enqueue_fifo(turn_ctx.session_key, runner._synthetic_prompt_event(
-                    opening.source, "[Continuing toward your standing goal]\nGoal: prior"), adapter)
+                    opening.source, "[Continuing toward your standing goal]\nGoal: prior", wake_kind="goal"), adapter)
                 runner._enqueue_fifo(turn_ctx.session_key, queued, adapter)
                 # Goal cleanup empties the slot and leaves the queued text in the overflow.
                 assert runner._clear_goal_pending_continuations(turn_ctx.session_key, adapter) == 1

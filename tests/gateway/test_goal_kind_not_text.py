@@ -1,4 +1,5 @@
 """Gateway queue provenance survives wording changes and restart."""
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -10,7 +11,8 @@ from gateway.run_busy import _wake_notice_kind
 from gateway.session import SessionSource, build_session_key
 from gateway.wake_kind import DEADMAN_WAKE_NAME, control_wake_identity
 from hermes_cli.goals import GOAL_REPORT_PREFIX, is_goal_synthetic_event
-from hermes_cli.goals.manager import GOAL_GATE_FAILED_PREFIX
+from hermes_cli.goals.manager import GOAL_GATE_FAILED_PREFIX, GoalManager
+from session_rules.automation import goal_round_key
 from tests.gateway.test_goal_continuation_drain import _DrainProbeAdapter, _slack_thread_source
 from tests.gateway.test_goal_resume_restart import (
     _GW_KEY, _GW_SID, _exhaust_budget, _make_runner, _resume_event, hermes_home,
@@ -58,6 +60,25 @@ async def test_resume_round_trips_without_prompt_identity(hermes_home):
     assert is_goal_synthetic_event(restored)
     restored.wake_kind = None
     assert is_goal_synthetic_event(restored)
+
+
+@pytest.mark.asyncio
+async def test_continuation_producers_and_kickoff(hermes_home):
+    runner, adapter = _make_runner()
+    command = _resume_event()
+    runner._enqueue_goal_turn(command, 'start', label='test', kickoff=True)
+    assert not is_goal_synthetic_event(adapter._pending_messages.pop(_GW_KEY))
+    mgr = GoalManager(_GW_SID)
+    mgr.set('ship it')
+    await runner._queue_goal_continuation(command.source, 'new wording', mgr.state, None)
+    queued = adapter._pending_messages.pop(_GW_KEY)
+    assert (queued.wake_kind, queued._goal_round) == ('goal', goal_round_key(mgr.state))
+
+    # Durable automation reconstructs its identity from the committed request id at execution.
+    queued.message_id = f'["goal-continuation", "route", "{queued._goal_round}:nonce"]'
+    queued.wake_kind = queued._goal_round = None
+    assert await runner._goal_continuation_is_current(queued, SimpleNamespace(session_id=_GW_SID))
+    assert (queued.wake_kind, queued._goal_round) == ('goal', goal_round_key(mgr.state))
 
 
 @pytest.mark.asyncio
