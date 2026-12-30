@@ -79,7 +79,7 @@ class TestSystemdWriters:
         monkeypatch.setenv("HERMES_HOME", str(homes.real))
         # This install's launcher, so the foreign-definition guard (#1742) admits the rewrite.
         monkeypatch.setattr(gw, "PROJECT_ROOT", Path("/opt/v"))
-        systemd_unit.path.write_text("ExecStart=/opt/v/.hermes/bin/hermes gateway run --old\n"
+        systemd_unit.path.write_text("ExecStart=/opt/v/.hermes/bin/hermes gateway run --replace\n"
                                      + f'Environment="HERMES_HOME={homes.real}"\n')
         # refresh's own test belt refuses a generated unit naming a pytest tmpdir; any marker-free body works.
         monkeypatch.setattr(gw, "generate_systemd_unit", lambda system=False, run_as_user=None: "ExecStart=new\n")

@@ -13,7 +13,6 @@ import os
 import plistlib
 import re
 import shlex
-import subprocess
 from pathlib import Path
 
 from hermes_cli.bundled_app import PAYLOAD_DIR_NAME, same_appimage
@@ -32,7 +31,8 @@ def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
     ``<python> -I -c "...import hermes_bootstrap..."``. A definition whose launcher is anything else
     (``venv/bin/python -m hermes_cli.main``, a checkout venv, an operator-hardened form) was written by
     someone other than this CLI. ``osascript`` runs any script, so a plist counts only when its script is a
-    wrapper the generator has written and every command in it is a Hermes launcher, the last one a gateway.
+    wrapper the generator has written and every command in it is a Hermes launcher. In both kinds the command
+    must be the generated gateway run (``_is_generated_gateway_run``): a launcher also starts other things.
     """
     text = installed.lstrip("\ufeff")
     if kind == "launchd plist":
@@ -48,11 +48,10 @@ def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
         program = data.get("Program", args[0] if isinstance(args, list) and args else None)
         if program != "/usr/bin/osascript" or not isinstance(args, list) or args[:1] != ["/usr/bin/osascript"]:
             return False
-        from gateway.status import looks_like_gateway_command_line
         try:
             commands = _service_commands(text, kind)
             return (all(_launcher_of(argv)[1] is not None for argv in commands)
-                    and looks_like_gateway_command_line(subprocess.list2cmdline(commands[-1])))
+                    and _is_generated_gateway_run(commands[0]))
         except _UNREADABLE:
             return False
     # systemd allows leading whitespace and whitespace around `=`.
@@ -74,11 +73,18 @@ def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
         if args[1:3] == ["-I", "-c"] and "import hermes_bootstrap" in " ".join(args[3:4]):
             continue
         return False
-    return True
+    try:
+        return all(_is_generated_gateway_run(argv) for argv in _service_commands(text, kind))
+    except _UNREADABLE:
+        return False
 
 
 # ``runtime_command``'s inline bootstrap names its checkout as a Python string literal.
 _INLINE_ROOT = re.compile(r"""sys\.path\.insert\(0, ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\)""")
+# ... and ends by running its module.
+_INLINE_MODULE = re.compile(r"""runpy\.run_module\(['"]([\w.]+)['"], run_name='__main__', alter_sys=True\)\Z""")
+# The options the generator has written after ``gateway run``, in its order.
+_GATEWAY_RUN_OPTIONS = ("--replace", "--external-supervisor")
 # Every osascript wrapper ``launchd_program_arguments`` has written, as (osascript options, script before the
 # shell command, script after it): JXA today, AppleScript before #123595. Both quote the command as JSON does.
 _OSASCRIPT_WRAPPERS = (
@@ -119,8 +125,33 @@ def _service_commands(installed: str, kind: str) -> list[list[str]]:
     commands = []
     for line in re.findall(r"^[ \t]*ExecStart[ \t]*=[ \t]*(.*)$", installed, flags=re.MULTILINE):
         argv = [part.replace("%%", "%").replace("$$", "$") for part in shlex.split(line)]  # undo _systemd_command
-        commands.append([argv[0].lstrip("-@:+!"), *argv[1:]])
+        program = argv[0].lstrip("-@:+!")
+        # After an ``@`` prefix the next word is the process name, not an argument.
+        commands.append([program, *argv[2 if "@" in argv[0][:-len(program)] else 1:]])
     return commands
+
+
+def _entry_point(argv: list[str]) -> tuple[str, list[str]]:
+    """``(the module a launcher's argv runs, that module's arguments)``."""
+    if argv[1:3] == ["-I", "-c"]:
+        module = _INLINE_MODULE.search(argv[3])
+        if module is None:
+            raise ValueError("not the generated inline bootstrap")
+        return module[1], argv[4:]
+    if argv[1:2] == ["--run-module" if Path(argv[0]).stem == "hermes" else "-m"]:
+        return argv[2], argv[3:]
+    return "hermes_cli.main", argv[1:]
+
+
+def _is_generated_gateway_run(argv: list[str]) -> bool:
+    """Whether *argv* runs exactly what the generator writes: ``[--profile NAME] gateway run [its options]``,
+    on launchd behind the stderr-timestamp module. Any other entry point or argument is an operator's job."""
+    module, args = _entry_point(argv)
+    if module == "hermes_cli.stderr_timestamp" and args[:1] == ["--error-log"] and args[2:3] == ["--"]:
+        module, args = _entry_point(args[3:])
+    profile = args[:2] if args[:1] == ["--profile"] else []
+    options = [option for option in _GATEWAY_RUN_OPTIONS if option in args]
+    return module == "hermes_cli.main" and args == [*profile, "gateway", "run", *options]
 
 
 def _launcher_of(argv: list[str]) -> tuple[str, Path | None]:

@@ -450,6 +450,58 @@ def test_refresh_leaves_an_edited_wrapper_alone(launchd, edit):
     assert launchd.plist.read_text(encoding="utf-8") == plist
 
 
+_LAUNCHER = f"{MAC_ROOT}/.hermes/bin/hermes"
+_STAMP = [_LAUNCHER, "--run-module", "hermes_cli.stderr_timestamp", "--error-log", "/l/e", "--"]
+_SERVER = ["--run-module", "http.server", "8081", "--directory", "gateway"]
+
+
+@pytest.mark.parametrize("command", [
+    [_LAUNCHER, *_SERVER],
+    [*_STAMP, _LAUNCHER, *_SERVER],
+    [_LAUNCHER, "--run-module", "company.job", "gateway", "run"],
+    [_LAUNCHER, "gateway", "run", "--listen", "0.0.0.0:80"],
+    [_LAUNCHER, "gateway"],
+    [_LAUNCHER, "chat", "gateway", "run"],
+    runtime_command(MAC_ROOT, ["gateway", "run"], module="company.job", python="/usr/bin/python3"),
+], ids=["run-module", "run-module, stamped", "run-module gateway run", "own option", "no run", "other verb", "inline module"])
+@pytest.mark.parametrize("kind", ["launchd plist", "systemd unit"])
+def test_refresh_leaves_another_job_of_this_launcher_alone(request, monkeypatch, kind, command):
+    """Prism P1 d12e5a24fd3b: only the gateway run the generator writes is generated, not any job of our launcher."""
+    if kind == "launchd plist":
+        path, installed, refresh = request.getfixturevalue("launchd").plist, _wrapped(command), "refresh_launchd_plist_if_needed"
+    else:
+        path, refresh = request.getfixturevalue("systemd").unit, "refresh_systemd_unit_if_needed"
+        installed = f"[Service]\nExecStart={gateway_cli._systemd_command(command)}\n"
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", MAC_ROOT)
+    path.write_text(installed, encoding="utf-8")
+    assert gateway_cli._service_definition_is_hermes_generated(installed, kind) is False
+    assert getattr(gateway_cli, refresh)() is False
+    assert path.read_text(encoding="utf-8") == installed
+
+
+@pytest.mark.parametrize("profile", ["", "--profile work"])
+@pytest.mark.parametrize("store_python", [False, True], ids=["nix-or-developer", "store"])
+def test_refresh_owns_the_real_plist_and_the_previous_releases(tmp_path, monkeypatch, launchd, profile, store_python):
+    import hermes_cli._launchers as launchers
+    from hermes_cli.gateway_launchd import generate_launchd_plist
+
+    monkeypatch.setattr(launchers, "resolve_store_python",
+                        lambda root, **k: (tmp_path / "bin" / "python3") if store_python else None)
+    # Bootability is test_gateway_launcher_viability.py's subject.
+    monkeypatch.setattr("hermes_cli.gateway_launcher_viability.launcher_activation_failure", lambda root: None)
+    monkeypatch.setattr(gateway_cli, "_profile_arg", lambda *a, **k: profile)
+    monkeypatch.setattr(gateway_cli, "generate_launchd_plist", generate_launchd_plist)
+    current = generate_launchd_plist()
+    # The release before #123595 wrapped `venv/bin/python -m` in AppleScript.
+    python = f"{MAC_ROOT}/venv/bin/python"
+    previous = _wrapped([python, "-m", "hermes_cli.stderr_timestamp", "--error-log", "/l/e", "--", python, "-m",
+                         "hermes_cli.main", *profile.split(), "gateway", "run", "--external-supervisor"], applescript=True)
+    for installed in (current.replace("<string>Aqua</string>", ""), previous):
+        launchd.plist.write_text(installed, encoding="utf-8")
+        assert gateway_cli.refresh_launchd_plist_if_needed() is True
+        assert launchd.plist.read_text(encoding="utf-8") == current
+
+
 @pytest.mark.platforms("posix")
 def test_this_install_through_a_symlink_is_not_foreign(tmp_path, monkeypatch):
     (tmp_path / "real").mkdir()
