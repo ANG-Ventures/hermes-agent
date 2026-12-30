@@ -20,6 +20,7 @@ from agent import execution
 from agent.auxiliary_client import call_llm
 from agent.context_compressor import LEGACY_SUMMARY_PREFIX
 from agent.delegation_context import is_dispatcher_owned_worker_context
+from session_rules.origin import reader
 from session_rules.turns import flatten_message_text
 
 logger = logging.getLogger(__name__)
@@ -379,9 +380,9 @@ def build_title_input(user_message: str, title_preview: str | None = None) -> st
     return message[:message_budget] + _PASTE_PREVIEW_LABEL + preview[:preview_budget]
 
 
-def is_titleable_user_message(user_message: str, title_preview: str | None = None) -> bool:
+def is_titleable_user_message(user_message: str, title_preview: str | None = None, *, authored=False) -> bool:
     """False for machine-authored openers and turns that reduce to nothing once scaffolding is stripped."""
-    return (isinstance(user_message, str) and bool(user_message.strip()) and not user_message.lstrip().startswith(_MACHINE_PREFIXES)
+    return (isinstance(user_message, str) and bool(user_message.strip()) and (authored or not user_message.lstrip().startswith(_MACHINE_PREFIXES))
             and bool(_summarize_user_message(user_message).strip())
             # An attachment-only opener (manual attach, no paste preview) is a
             # file drop, not a request: deriving its "title" from the message
@@ -801,7 +802,7 @@ def apply_subagent_title(session_db, session_id: str, goal: str, *, persistence=
 
 def apply_instant_title(
     session_db, session_id: str, user_message: str, title_callback: Optional[TitleCallback] = None,
-    title_preview: str | None = None, *, persistence=None,
+    title_preview: str | None = None, *, persistence=None, authored=False,
 ) -> Optional[str]:
     """Write the derived title inline. Returns it, or None (no usable text, or a ``derived``+ title exists). Never raises.
 
@@ -810,7 +811,7 @@ def apply_instant_title(
     if not session_db or not session_id:
         return None
     try:
-        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message, title_preview) else None
+        title = derive_title(user_message, title_preview) if is_titleable_user_message(user_message, title_preview, authored=authored) else None
         persisted = _persist_session_title(
             session_db, session_id, title, source="derived", dedupe=False, persistence=persistence,
         ) if title else None
@@ -893,7 +894,12 @@ def _is_real_user_turn(message: Any) -> bool:
     content = message.get("content")
     metadata = message.get("display_metadata")
     preview = metadata.get("title_preview") if isinstance(metadata, dict) else None
-    return is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content), preview)
+    old = is_titleable_user_message(content if isinstance(content, str) else flatten_message_text(content), preview)
+    facts = reader(message)
+    if not facts:
+        return old
+    new = facts.human and is_titleable_user_message(flatten_message_text(facts.content), preview, authored=True)
+    return facts.choose(message, "title", old, new)
 
 
 def _session_is_untitled(session_db, session_id: str, *, persistence=None) -> bool:
@@ -974,13 +980,20 @@ def maybe_auto_title(
             if persisted:
                 _notify_title(title_callback, persisted, "llm", "Kanban task title")
         return None
-    if not is_titleable_user_message(user_message, title_preview):
+    latest = next((m for m in reversed(conversation_history or []) if isinstance(m, dict) and m.get("role") == "user"), None)
+    facts = reader(latest)
+    authored = bool(facts and facts.mode == "on" and flatten_message_text(latest.get("content")).strip() == user_message.strip())
+    if authored:
+        if not facts.human:
+            return None
+        user_message = flatten_message_text(facts.content).strip()
+    if not is_titleable_user_message(user_message, title_preview, authored=authored):
         return None
     if not _auto_title_enabled():  # config read after the cheap guards so the file isn't touched every turn
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")
         return None
     apply_instant_title(session_db, session_id, user_message, title_callback, title_preview=title_preview,
-                        persistence=persistence)
+                        persistence=persistence, **({"authored": True} if authored else {}))
     if not model_upgrade:
         logger.debug("Instant title persisted; model upgrade skipped for a persistent reasoning session")
         return None

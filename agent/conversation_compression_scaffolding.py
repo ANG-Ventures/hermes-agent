@@ -13,9 +13,14 @@ import re
 from typing import Any
 
 from agent.message_metadata import MERGED_TURN_PREFIX
+from hermes_cli.record_switch import active_mode
+from session_rules import origin
+
 from gateway.message_timestamps import strip_leading_message_timestamps
 from session_rules.turns import HOOK_WAKE_PREFIX
 from tools.todo_tool import TODO_INJECTION_FOOTER, TODO_INJECTION_HEADER
+
+origin.bind_reader(active_mode)
 
 _SYNTHETIC_USER_PREFIXES = (
     "[System: Your previous response was truncated", "[System: The previous response was cut off",
@@ -49,6 +54,10 @@ def has_scaffolding_flag(message: dict) -> bool:
 
 def is_user_role_scaffolding(message: dict) -> bool:
     """A runtime row in the user role, by flag or opening text (nudges, task-list snapshots, single background-process completion and watch-match notices)."""
+    return not origin.human_answer(message, "scaffolding", not _legacy_scaffolding(message))
+
+
+def _legacy_scaffolding(message):
     if has_scaffolding_flag(message):
         return True
     text = _message_text(message).strip()

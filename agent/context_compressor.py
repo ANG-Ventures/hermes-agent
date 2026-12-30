@@ -65,7 +65,7 @@ from agent.custom_entry_pool import live_entry_name
 from agent.redact import redact_derived_text, redact_sensitive_text, redact_signing_material
 from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
-from session_rules.origin import stamp as stamp_origin
+from session_rules.origin import human_answer, reader, stamp as stamp_origin
 from session_rules.turns import carry_summary_into_replay_sidecars, drop_stale_api_content
 from persistence.core.errors import PersistenceError
 from persistence.workers.vocabulary import PROACTIVE_PRUNE_COLD_CREDIT_MODEL_CONFIG_KEY, PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY
@@ -1009,10 +1009,16 @@ def _build_verbatim_user_section(turns: list[dict[str, Any]]) -> str:
     """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none."""
     collected, quoted, used = [], set(), 0
     for msg in reversed(turns):
-        if msg.get("role") != "user" or is_compression_continuation_marker(msg):
+        if msg.get("role") != "user":
             continue
         content = _typed_user_text(_content_text_for_contains(msg.get("content")))
-        if _synthetic_user_row(content):
+        keep = not is_compression_continuation_marker(msg) and not _synthetic_user_row(content)
+        if facts := reader(msg):
+            typed = _typed_user_text(_content_text_for_contains(facts.content))
+            keep = facts.choose(msg, "verbatim", keep, facts.human and bool(typed.strip()))
+            if facts.mode == "on":
+                content = typed
+        if not keep:
             continue
         remaining = _LEAN_USER_MESSAGES_BUDGET_CHARS - used
         if remaining <= 0:
@@ -4320,7 +4326,11 @@ Write only the summary body. Do not include any preamble or prefix."""
         """Recognize internal user-role rows by content marker (SessionDB drops metadata)."""
         if not isinstance(message, dict) or message.get("role") != "user":
             return False
-        if cls._is_context_summary_message(message):
+        return not human_answer(message, "compressor", not cls._legacy_synthetic(message))
+
+    @classmethod
+    def _legacy_synthetic(cls, message):
+        if _turns._legacy_summary(message):
             return True
         text = _content_text_for_contains(message.get("content")).strip()
         # Recovery nudges are scaffolding, not human turns; lazy import avoids an import cycle.

@@ -19,6 +19,10 @@ from agent.delegation_context import is_delegated_child_context
 from session_rules.checkpoints import has_compaction_checkpoint, is_compaction_item as _is_compaction_item, is_usable_checkpoint
 from session_rules.turns import is_compaction_summary_message, flatten_message_text
 from utils import is_truthy_value
+from hermes_cli.record_switch import active_mode
+from session_rules import origin
+
+origin.bind_reader(active_mode)
 
 logger = logging.getLogger(__name__)
 
@@ -373,7 +377,18 @@ def prune_pre_checkpoint_items(
         # Canonical source-based summary detection: reads the ORIGINAL chat message's own content, so it
         # sees past a lossy conversion (a typed `function_call_output` wrapper, or a stale exact-replay
         # message) that erased the summary from `item` itself (#90976).
-        if enable_summary_retention and isinstance(source, dict) and _is_summary_item(source):
+        author = source if isinstance(source, dict) and source.get("role") == "user" else item
+        facts = origin.reader(author)
+        if facts:
+            keep = facts.choose(author, "native", item.get("role") == "user", facts.human)
+            if facts.mode == "on" and item is not brief:
+                if enable_summary_retention and isinstance(facts.summary, str):
+                    _retain_summary(facts.summary, {"type": "message", "role": "user", "content": facts.summary})
+                if not keep:
+                    continue
+                if facts.content != author.get("content"):
+                    item = {**item, "content": facts.content}  # sidecar-exempt: native Responses item
+        if not (facts and facts.mode == "on") and enable_summary_retention and isinstance(source, dict) and _is_summary_item(source):
             text = flatten_message_text(source.get("content"))
             _src_role = source.get("role")
             _retain_summary(text if text.strip() else None,
@@ -383,7 +398,7 @@ def prune_pre_checkpoint_items(
         # Typed non-message items never carry role=user or a summary flag.
         if "type" in item and item.get("type") != "message":
             continue
-        is_summary = enable_summary_retention and _is_summary_item(item)
+        is_summary = enable_summary_retention and not (facts and facts.mode == "on") and _is_summary_item(item)
         is_user = item.get("role") == "user"
         if not is_user and not is_summary:
             continue

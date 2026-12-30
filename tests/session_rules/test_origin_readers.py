@@ -27,7 +27,7 @@ def switch(tmp_path, monkeypatch):
 
 
 def row(text, origin, **extra):
-    return dict(role="user", content=text, origin=origin, id=91, **extra)
+    return dict(role="user", content=text, origin=origin, id=91) | extra
 
 
 @pytest.mark.parametrize("human", [False, True])

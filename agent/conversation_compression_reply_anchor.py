@@ -335,8 +335,11 @@ def _is_todo_snapshot_row(message: Any) -> bool:
     if not isinstance(message, dict) or message.get("role") != "user":
         return False
     content = message.get("content")
+    from session_rules.origin import reader
+    facts = reader(message)
     stripped = _strip_stale_todo_snapshot(content)
-    return stripped != content and _todo_snapshot_is_only_content(content, stripped)
+    old = stripped != content and _todo_snapshot_is_only_content(content, stripped)
+    return facts.choose(message, "todo", old, old and not facts.human) if facts else old
 
 
 def _continuation_marker_outcome(

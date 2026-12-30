@@ -945,7 +945,10 @@ def _is_untyped_scaffold_notice(message) -> bool:
     if not isinstance(message, dict) or message.get("role") != "user" or message.get("display_kind"):
         return False
     content = message.get("content")
-    return isinstance(content, str) and content.lstrip().startswith("[System:")
+    from session_rules import origin
+    old = isinstance(content, str) and content.lstrip().startswith("[System:")
+    facts = origin.reader(message)
+    return facts.choose(message, "web", old, not facts.human and facts.summary is None) if facts else old
 
 
 def _project_for_display(messages: list, *, home=None, inline_images: bool = True) -> list:

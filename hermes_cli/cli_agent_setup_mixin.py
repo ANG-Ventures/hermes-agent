@@ -15,6 +15,10 @@ from agent.delegation_context import closed_worker
 from agent.i18n import t
 from hermes_cli.kanban_identity import resolve_kanban_worker_chat_identity
 from utils import base_url_host_matches
+from hermes_cli.record_switch import active_mode
+from session_rules import origin
+
+origin.bind_reader(active_mode)
 
 
 def _single_query_clarify_callback(questions: list) -> dict:
@@ -801,7 +805,7 @@ class CLIAgentSetupMixin:
         if restored:
             restored = [m for m in restored if m.get("role") != "session_meta"]
             self.conversation_history = restored
-            msg_count = len([m for m in restored if m.get("role") == "user"])
+            msg_count = sum(origin.human_answer(m, "resume", m.get("role") == "user") for m in restored)
             title_part = f" \"{session_meta['title']}\"" if session_meta.get("title") else ""
             counts = _resume_counts(msg_count, len(restored))
             _say(

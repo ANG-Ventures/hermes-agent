@@ -845,7 +845,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             _retire_agent(self)  # the next turn rebuilds off the persistent App Server route
             _cp(_dim_line("  Persistent reasoning stays with the original session; the branch uses the config "
                           "effort (`/reasoning persistent` to opt in here)."))
-        msg_count = len([m for m in self.conversation_history if m.get("role") == "user"])
+        from session_rules.origin import human_answer
+        msg_count = sum(human_answer(m, "branch", m.get("role") == "user") for m in self.conversation_history)
         _cp("  " + _tn("branch.branched", msg_count, title=branch_title),
             f"  {_t('branch.original_session', session_id=parent_session_id)}",
             f"  {_t('branch.branch_session', session_id=new_session_id)}")

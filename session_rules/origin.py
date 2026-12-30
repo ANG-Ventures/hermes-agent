@@ -21,7 +21,10 @@ Standard library and ``session_rules.turns`` only: every layer may import this.
 
 from __future__ import annotations
 
-from typing import Any, Mapping, MutableMapping, Optional
+import logging
+import threading
+from dataclasses import dataclass
+from typing import Any, Callable, Mapping, MutableMapping, Optional
 
 from session_rules import turns
 from session_rules.turns import ORIGIN
@@ -106,8 +109,8 @@ def legacy_origin(msg: Any) -> Optional[str]:
     merged others into (its opening proves only its first part)."""
     if not isinstance(msg, Mapping) or msg.get("role") != "user":
         return None
-    if turns._is_context_summary_message(msg):
-        return None if turns.user_originated_turn_view(msg) is not None else "summary"
+    if turns._legacy_summary(msg):
+        return None if turns._legacy_split(msg)[1] is not None else "summary"
     if turns.uid_list(msg.get(turns.ABSORBED_MESSAGE_UIDS)) or turns.MERGED_TURN_PREFIX in msg:
         return None
     text = turns._content_text_for_contains(msg.get("content")).strip()
@@ -149,3 +152,74 @@ def is_human(msg: Any) -> bool:
     broken = isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata  # joined, layout lost: read the words
     origin = legacy_origin(msg) if broken else origin_of(msg)
     return origin is None or origin in HUMAN
+
+# Application entry points supply a resolver, never a mode captured from the first profile.
+_mode: Callable[[str], str] | None = None
+_seen: set[tuple] = set()
+_lock = threading.Lock()
+
+
+def bind_reader(mode: Callable[[str], str]) -> None:
+    global _mode
+    _mode = mode
+
+
+@dataclass(frozen=True)
+class Authorship:
+    mode: str
+    human: bool
+    content: Any
+    summary: str | None
+    kinds: frozenset
+
+    def choose(self, msg, reader, old, new):
+        if self.mode == "on":
+            return new
+        if old != new:
+            uid = msg.get("message_uid") or msg.get("id") or msg.get("_row_id") or id(msg)
+            key = (reader, str(msg.get("session_id", "")), str(uid))
+            with _lock:
+                if key not in _seen:
+                    _seen.add(key)
+                    logging.getLogger(__name__).warning(
+                        "record_mismatch name=message_origin reader=%s session=%s id=%s old=%s new=%s",
+                        *key, old, new)
+        return old
+
+
+def reader(msg: Any) -> Authorship | None:
+    """None delegates to that reader's historical vocabulary (they differ for unstamped rows)."""
+    if not isinstance(msg, dict) or msg.get("role") != "user" or _mode is None:
+        return None
+    metadata = msg.get("display_metadata")
+    layout = isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata
+    if not layout and known_origin(msg.get(ORIGIN)) is None:
+        return None
+    mode = _mode("message_origin")
+    if mode not in ("on", "shadow"):
+        return None
+    content = msg.get("content")
+    if spans := spans_of(msg):
+        live, summary, start = [], [], 0
+        for kind, _, length in spans:
+            part = content[start:start + length]
+            if kind is None or kind in HUMAN:
+                live.append(part)
+            elif kind == "summary":
+                summary.append(part)
+            start += length + 2
+        return Authorship(mode, is_human(msg), "\n\n".join(live), "\n\n".join(summary) if summary else None,
+                          frozenset(kind for kind, _, _ in spans))
+    if layout or turns.MERGED_TURN_PREFIX in msg or turns.uid_list(msg.get(turns.ABSORBED_MESSAGE_UIDS)):
+        # A stale stamp can describe only the first part. Recover a framed request by wording.
+        handoff, live = turns._legacy_split(msg)
+        if handoff is None or live is None:
+            return None
+        return Authorship(mode, True, live["content"], handoff["content"], frozenset({"summary", None}))
+    kind = origin_of(msg)
+    return Authorship(mode, is_human(msg), content, content if kind == "summary" else None, frozenset({kind}))
+
+
+def human_answer(msg, name, old):
+    facts = reader(msg)
+    return facts.choose(msg, name, old, facts.human) if facts else old

@@ -10,6 +10,10 @@ from typing import Any
 from persistence.sqlite.conversation._store.sql_common import escape_like as _escape_like, _placeholders
 from persistence.sqlite._holder import StoreHolder
 from utils.urls import is_unrouted_base_url
+from hermes_cli.record_switch import active_mode
+from session_rules import origin
+
+origin.bind_reader(active_mode)
 
 
 logger = logging.getLogger("hermes_state")
@@ -64,7 +68,9 @@ def _is_background_review_harness_message(msg: dict[str, Any]) -> bool:
     if not isinstance(msg, dict) or msg.get("role") not in {"user", "system"}:
         return False
     content = msg.get("content")
-    return isinstance(content, str) and content.lstrip().startswith(_REVIEW_HARNESS_PREFIXES)
+    old = isinstance(content, str) and content.lstrip().startswith(_REVIEW_HARNESS_PREFIXES)
+    facts = origin.reader(msg)
+    return facts.choose(msg, "review", old, facts.kinds == {"review"}) if facts else old
 
 
 def _strip_background_review_harness(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
