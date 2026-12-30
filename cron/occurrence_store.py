@@ -281,9 +281,10 @@ def newest_done(conn: sqlite3.Connection, jid: Optional[str]) -> dict[str, str]:
 
 def slot_kept(conn: sqlite3.Connection, jid: str, at: str) -> bool:
     """Some row, open or over, stands for the slot *at*. False: none was made, all were lost, or every run booked on
-    it ended before it."""
+    it ended before it. Only the slot's own row says that it was given up: a cancelled repeat of it says nothing."""
     with _store_errors():
-        return conn.execute(f"SELECT 1 FROM occurrences WHERE job_id=? AND due_at=? AND (state<>'done' OR {_PROVES_SLOT})",
+        return conn.execute(f"SELECT 1 FROM occurrences WHERE job_id=? AND due_at=? AND ({_IS_OPEN} OR state='done' AND "
+                            f"{_PROVES_SLOT} OR state IN ('missed','cancelled') AND cause='schedule')",
                             (jid, at)).fetchone() is not None
 
 
@@ -419,6 +420,7 @@ def reconcile(conn, local, *, enabled, named=None):
     """Per-job authority survives process restarts and partial (runs_on) scans.
     Publish the direction together with all repairs, never before them.
     """
+    from cron import extra_fire
     from cron import runtime_state as rs
     out = Reconciled({}, {}, {}, [], [])
     changed, done = out.changed, out.decisions
@@ -441,7 +443,8 @@ def reconcile(conn, local, *, enabled, named=None):
             conn.execute('INSERT INTO mirror_state(k,v) VALUES (?,1)', (marker,))
             rows = open_for(conn, jid)
         elif enabled and (_lost(conn, jid, _dispatched(job), latest)
-                          or not rows and _lost(conn, jid, job.get('next_run_at'), latest)):
+                          # a queued run-now has a second row, of the slot under it
+                          or (not rows or extra_fire.queued(job)) and _lost(conn, jid, job.get('next_run_at'), latest)):
             _adopt(conn, job, jid)
             out.lost.append(jid)
             rows = open_for(conn, jid)

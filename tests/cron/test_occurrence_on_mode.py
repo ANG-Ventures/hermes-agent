@@ -118,9 +118,9 @@ def test_a_run_ahead_of_its_slot_does_not_use_the_slot_up(home, clock, monkeypat
     assert _dispatch() == [jid]
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-@pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_a_slot_whose_only_run_came_early_still_fires(home, clock, monkeypatch, mode, legacy):
+@pytest.mark.parametrize("mode, then", [("shadow", None), ("on", None), ("shadow", "row lost"), ("on", "row lost"),
+                                        ("shadow", "on"), ("shadow", "cancelled")])
+def test_a_slot_whose_only_run_came_early_still_fires(home, clock, monkeypatch, mode, then):
     """As above, but the early run succeeds and the job waits for the very slot it was booked on."""
     monkeypatch.setattr(occurrence_store, "_now", lambda: clock["now"].isoformat())
     monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
@@ -137,9 +137,15 @@ def test_a_slot_whose_only_run_came_early_still_fires(home, clock, monkeypatch, 
         for due in _dispatch():
             assert jobs.mark_job_run(due, True, expected_fire_owner=_claim(due))
             fires.append(clock["now"].strftime("%H:%M"))
-        if legacy and len(fires) == 1:  # a store left so by a build that made no second row
+        if then == "row lost" and len(fires) == 1:  # a store left so by a build that made no second row
             with rs.transaction(home / "cron") as conn:
                 conn.execute("DELETE FROM occurrences WHERE state='due'")
+        elif then and len(fires) == 1:
+            _switch(home, "on")  # the slot waits in a second row, a retry of its own early run
+            if then == "cancelled":  # a store stuck so by a build that cancelled that row at the switch
+                with rs.transaction(home / "cron") as conn:
+                    assert conn.execute("UPDATE occurrences SET state='cancelled' WHERE state='due'").rowcount == 1
+                    conn.execute("INSERT OR IGNORE INTO mirror_state(k,v) VALUES (?,1)", (f"occ:{jid}",))
         clock["now"] += timedelta(minutes=30)
     assert fires == ["11:00", "11:30", "12:00", "12:30"]
 
@@ -360,6 +366,28 @@ def test_a_dispatched_slot_survives_the_loss_of_one_row(home, clock, caplog, gon
     clock["now"] += timedelta(hours=1)
     assert _dispatch() == [jid]
     assert len(_said(caplog, "had no row")) == (gone == "dispatched")
+
+
+@pytest.mark.parametrize("by", ["scan", "claim"])
+@pytest.mark.parametrize("gone", ["run-now", "slot"])
+def test_a_queued_run_now_survives_the_loss_of_one_row(home, clock, caplog, gone, by):
+    _switch(home, "on")
+    jid = _job(schedule="every 1h")
+    assert jobs.get_due_jobs() == []
+    clock["now"] += timedelta(minutes=30)
+    jobs.trigger_job(jid, extra_prompt="only today")
+    with rs.transaction(home / "cron") as conn:
+        assert conn.execute(f"DELETE FROM occurrences WHERE cause{'=' if gone == 'run-now' else '<>'}'manual'").rowcount == 1
+    if by == "scan":
+        assert _dispatch() == [jid]
+    assert jobs.get_job(jid)["manual_run_prompt"] == "only today"
+    owner = _claim(jid)
+    assert _sql(home, "SELECT cause FROM occurrences WHERE state='claimed'") == [("manual",)]
+    assert jobs.mark_job_run(jid, True, expected_fire_owner=owner)
+    assert _dispatch() == []
+    clock["now"] += timedelta(minutes=30)
+    assert _dispatch() == [jid]  # and the slot under it
+    assert len(_said(caplog, "had no row")) == (gone == "run-now")
 
 
 @pytest.mark.parametrize("mode", ["on", "off"])
