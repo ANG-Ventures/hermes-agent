@@ -19,6 +19,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_studio_allowlist as ksa
 from hermes_cli import kanban_studio_gap as ksg
+from hermes_cli.kanban_operator_read import NOT_NEEDED_RE, REQUIRED_RE
 
 from tests.hermes_cli.test_kanban_worker_pool import kanban_home  # noqa: F401
 
@@ -534,7 +535,10 @@ def test_create_command_is_shell_quoted_and_writes_both_markers():
     argv = shlex.split(cmd)
     assert argv[:5] == ["hermes", "kanban", "--board", "media", "create"]
     assert argv[argv.index("--idempotency-key") + 1] == "studio-capgap:ssh-root:x;rm -rf ~"
-    assert argv[argv.index("--body") + 1].startswith("capability-gap: ssh-root:x;rm")
+    body = argv[argv.index("--body") + 1]
+    assert body.startswith("capability-gap: ssh-root:x;rm")
+    # `required` would hold nothing on this card (t_0522fb07); the guard needs exactly one of the two lines
+    assert NOT_NEEDED_RE.search(body) and not REQUIRED_RE.search(body)
 
 
 def test_reopen_after_closure_prints_a_dated_key_that_is_accepted_end_to_end(operator):
