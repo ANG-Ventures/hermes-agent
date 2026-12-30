@@ -679,7 +679,7 @@ def test_a_restore_carries_a_session_file_the_snapshots_state_db_does_not_name(h
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     manifest["files"][rel] = (folder / rel).stat().st_size
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    # A snapshot state.db that names no file is read where it lies, as on main: SQLite's -wal/-shm may stay there.
+    # A snapshot state.db that names no file is restored from where it lies, and that read leaves -wal/-shm there.
     held = {name: data for name, data in _tree(folder).items() if not name.startswith("state.db-")}
     _written(home, "after the snapshot")
 
