@@ -226,20 +226,25 @@ def test_without_hermes_the_environment_names_the_home(tmp_path, monkeypatch):
 
 
 def test_a_worker_thread_opens_its_stores_with_the_settings_of_the_turn_that_started_it(tmp_path, monkeypatch):
-    """A new thread starts with an empty context, so the rollup worker opened another profile's lcm.db by the launch
-    profile's ``lcm.side_checkpoint``."""
-    from plugins.context_engine.lcm.engine import _RollupMaintenanceScheduler
+    """A new thread has no profile bound, so the rollup worker, which serves every profile of the process, opened
+    another profile's lcm.db by the launch profile's ``lcm.side_checkpoint``."""
+    from plugins.context_engine.lcm import engine as lcm_engine
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     _home(tmp_path, monkeypatch, "lcm:\n  side_checkpoint: false\n")
-    scheduler, seen = _RollupMaintenanceScheduler(), []
-    for name, value in (("one", "true"), ("two", "false"), ("three", "true")):  # one worker serves them all
-        (tmp_path / name).mkdir()
-        (tmp_path / name / "config.yaml").write_text(f"lcm:\n  side_checkpoint: {value}\n")
-        token = set_hermes_home_override(tmp_path / name)
+    seen = []
+    monkeypatch.setattr(lcm_engine, "run_rollup_maintenance",
+                        lambda *_args, **_kwargs: seen.append(lcm_config.side_checkpoint_enabled()))
+    for name, value in (("one", "true"), ("two", "false"), ("three", "true")):
+        home = tmp_path / name
+        home.mkdir()
+        (home / "config.yaml").write_text(f"lcm:\n  side_checkpoint: {value}\n")
+        token = set_hermes_home_override(home)
         try:
-            assert scheduler.schedule((name, "s"), lambda: seen.append(lcm_config.side_checkpoint_enabled()))
+            engine = lcm_engine.LCMEngine(config=LCMConfig(), hermes_home=str(home))
+            engine._schedule_rollup_maintenance("s")
         finally:
             reset_hermes_home_override(token)
-        assert scheduler.drain({(name, "s")}, timeout=10)
+        assert engine.drain_rollup_maintenance(timeout=10)
+        engine.shutdown()
     assert seen == [True, False, True]

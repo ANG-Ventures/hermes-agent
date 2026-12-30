@@ -5,9 +5,7 @@ with a DAG-based summarization system that preserves every message.
 """
 
 import asyncio
-import contextvars
 import copy
-import functools
 import hashlib
 import json
 import logging
@@ -148,11 +146,7 @@ from .message_content import (
     stored_text_content_for_pattern_matching,
     text_content_for_pattern_matching,
 )
-from .sqlite_util import (
-    _is_sqlite_locked_error,
-    _temporary_sqlite_busy_timeout,
-    connect_read,
-)
+from .sqlite_util import _is_sqlite_locked_error, _temporary_sqlite_busy_timeout, as_this_turn, connect_read
 from .store import MessageStore
 from .storage_security import plaintext_path_policy, retention_status
 from .tokens import (
@@ -270,8 +264,6 @@ class _RollupMaintenanceScheduler:
         *,
         owner: object | None = None,
     ) -> bool:
-        # The worker serves every profile and has none bound: the job runs as the turn that asked for it.
-        job = functools.partial(contextvars.copy_context().run, job)
         with self._condition:
             if key in self._exclusive_keys:
                 logger.info(
@@ -3098,7 +3090,7 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
 
             _ROLLUP_MAINTENANCE_SCHEDULER.schedule(
                 key,
-                maintain,
+                as_this_turn(maintain),
                 owner=self._rollup_maintenance_owner,
             )
         except Exception:
@@ -6834,8 +6826,8 @@ class LCMEngine(CompactionMixin, ResetStateMixin, ReconcileMixin, AuxiliarySessi
             self._assertion_extraction_sources_scheduled += len(snapshots)
         self._assertion_extraction_idle.clear()
         worker = threading.Thread(
-            target=contextvars.copy_context().run,
-            args=(self._run_assertion_extraction_batch, str(self._store.db_path), tuple(snapshots), model, timeout_seconds),
+            target=as_this_turn(self._run_assertion_extraction_batch),
+            args=(str(self._store.db_path), tuple(snapshots), model, timeout_seconds),
             name="lcm-assertion-extraction",
             daemon=True,
         )
