@@ -181,6 +181,7 @@ def _run_edit(at):
         _check(time.monotonic() < until, "the new text is still being extracted")
         time.sleep(1)
     _check(_found(p, label) == {AFTER}, "the extraction changed what is found")
+    fact = min(_live(client, new))
     at("undo the edit")
     back = json.loads(p.handle_tool_call("memory_forget", {"memory_id": old, "restore": True}))
     _check(back.get("result") == "restored" and back.get("hidden_id") == new and not back.get("warning"), "undo not confirmed; check ledger")
@@ -192,7 +193,11 @@ def _run_edit(at):
         left = _inspect(client, mid)
         _check(gone.get("deleted") == 1 and not any(left[k] for k in ("stored", "facts", "live", "queued")), "cleanup incomplete")
     _check(not _found(p, label), "cleanup incomplete")
-    print("PASS edit=1 old_hidden=1 history=2 undo=1 cleanup=2")
+    at("read the history by an erased fact's id")
+    past = client.history(fact)
+    _check([e["event"] for e in past["events"]] == ["EDIT", "UNDO", "DELETE", "DELETE"] and label not in json.dumps(past),
+           "both texts are erased, but the history by an erased fact's id lacks a change or still has text")
+    print("PASS edit=1 old_hidden=1 history=2 undo=1 cleanup=2 history_after_erase=1")
 
 
 def main(argv=None):
