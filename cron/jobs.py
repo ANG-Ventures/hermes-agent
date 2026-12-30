@@ -1858,7 +1858,7 @@ def load_jobs() -> list[dict[str, Any]]:
         if not _destructive_ok():
             _warn_degraded_fold_once()
         elif not missing:  # else only the records define a job here: shown below first, as in sqlite mode
-            with contextlib.suppress(RuntimeRecordsUnshown):  # likewise, or recorded
+            with contextlib.suppress(RuntimeRecordsUnshown, OpenOccurrencesRefused):  # keep sqlite while slots remain
                 export_runtime_to_json(keep_orphans=True)
                 # A database still there has only rows with no definition and retirements left (never
                 # dropped silently): remember its identity so later loads do not re-fold it, say so once.
@@ -3209,6 +3209,10 @@ class RuntimeExportNotWritten(CronLockDegraded):
             f"and {_rs.DB_NAME} are unchanged")
 
 
+class OpenOccurrencesRefused(RuntimeRetireRefused):
+    """The database is the only portable copy of an open slot."""
+
+
 class RuntimeOrphansRefused(RuntimeRetireRefused):
     """``runtime-export --retire`` refused: rows with no definition in jobs.json would be lost."""
 
@@ -3346,7 +3350,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         _recover_pending_now()  # a generation the file names is part of the rows to export
         with _rs.connect(cron_dir) as conn:
             if retire and _rs.has_open_occurrences(conn):
-                raise RuntimeRetireRefused("cannot retire runtime database with open occurrences")
+                raise OpenOccurrencesRefused("cannot retire runtime database with open occurrences")
             records, stored, rows, unreadable, texts = _export_snapshot(conn)
         gone = _refuse_export_over_records(jobs, records, stored, retire=retire, drop_orphans=drop_orphans,
                                            keep_orphans=keep_orphans)
@@ -3635,9 +3639,9 @@ _MISSING_FAST = object()
 #
 # ``records.cron_occurrences``: ``off`` (shipped) writes nothing; ``shadow`` keeps the ``occurrences`` table of
 # runtime_state.db in step with the slot fields and logs ``record_mismatch`` where it is not. The fields decide what
-# fires in shadow. In on, hold and interruption readers consult the rows; C4 owns the due scan.
+# fires in shadow. In on, scans and claims read the rows; runtime writes commit both together.
 #
-# A row follows the fields once they are committed, in a transaction of its own: a full disk makes SQLite drop the
+# In shadow a row follows the committed fields, in a transaction of its own: a full disk makes SQLite drop the
 # whole transaction, savepoints too, so a shared one could lose a claim or a completion. A crash between the two
 # commits leaves the rows one step behind; the first scan of the next process brings them up.
 #
@@ -3793,8 +3797,12 @@ def _commit_occurrences(conn, records):
     """In on mode a lost row claim must roll back the fire_claim too."""
     from cron.runs_on import rows_for_this_host
     if _occurrence_mode() != "on":
+        # A legacy writer can run before the first off/shadow scan. Its committed
+        # fields now decide for this id, even if the shadow mirror later fails.
+        if conn.execute("SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone():
+            conn.executemany("DELETE FROM mirror_state WHERE k=?", [('occ:' + jid,) for jid in records])
         return False
-    if _jobs_lock_state.occ_unavailable:
+    if getattr(_jobs_lock_state, "occ_unavailable", False):
         return True
     local = {str(j['id']) for j in rows_for_this_host([j for j in records.values() if j])}
     for jid, job in records.items():
@@ -3988,17 +3996,20 @@ def _occurrence_mismatches(conn, jid: str, slots: _Slots) -> list[tuple[str, Any
 
 
 def _read_slots(local, enabled):
-    if not local or not _split_store() or not _runtime_db_path().exists():
+    if not local or not _split_store() or (not enabled and not _runtime_db_path().exists()):
         return {}
     try:
-        with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
-            if not enabled and not conn.execute("SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone():
-                return {}
+        if not enabled:
+            with _rs.connect(_current_cron_store().cron_dir, create=False) as conn:
+                if not conn or not conn.execute("SELECT 1 FROM mirror_state WHERE k GLOB 'occ:*' LIMIT 1").fetchone():
+                    return {}
         with _runtime_txn() as conn:
             changed, done = occurrence_store.reconcile(conn, local, enabled=enabled)
         for job in local:
             if str(job['id']) in changed:
-                _rs.apply_runtime(job, changed[str(job['id'])])
+                merged = _rs.overlay_row(job, changed[str(job['id'])])
+                job.clear()
+                job.update(merged)
         return done
     except (sqlite3.Error, occurrence_store.LedgerUnavailable) as exc:
         if not enabled:
@@ -4665,8 +4676,7 @@ def _save_split_two_phase(gen, defs, merged_changes, *, jobs, removed_ids, repla
                           saved_baseline, records) -> None:
     """Stage -> rename -> apply for ``_save_split_unlocked`` (caller holds the generation's owner
     lock). Each staged row records the row it was computed from, so ``apply_pending`` merges a
-    sibling's intervening write instead of replacing it (Prism 682ece27eb8b). Returns the changed
-    rows and the deleted ids."""
+    sibling's intervening write instead of replacing it (Prism 682ece27eb8b)."""
     with _runtime_txn(lands=False) as conn:
         rows, deletes, disk_rows = merged_changes(conn)
         rows = {jid: r for jid, r in rows.items()
@@ -6944,11 +6954,18 @@ def claim_job_for_fire(
         # ``manual`` (an off-tick run-now) must NOT stamp an occurrence identity: outside a
         # scheduler tick ``next_run_at`` is the NEXT occurrence, not the one being run, so
         # stamping it would make completed_occurrence() skip that slot when it arrives.
-        if _occurrence_mode() == "on":
-            from cron.runs_on import rows_for_this_host
+        from cron.runs_on import rows_for_this_host
+        if _occurrence_mode() != "on":
+            _read_slots(rows_for_this_host([job]), False)
+        else:
             if not rows_for_this_host([job]):
                 return False
-            latest = _read_slots([job], True).get(str(job_id))
+            decision = _read_slots([job], True).get(str(job_id))
+            if decision and decision.blocked and not (force or manual):
+                return False
+            latest = decision.latest if decision else None
+            if latest and (named := scheduled_instant(occurrence)) and named <= latest:
+                return False
             if _jobs_lock_state.occ_unavailable and job.get("schedule", {}).get("kind") == "once":
                 return False
             slot, cause = extra_fire.slot_used(job, now, force or manual)
@@ -7830,13 +7847,14 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
 
     raw_jobs = load_jobs()
     enabled = _occurrence_mode() == "on"
-    local = rows_for_this_host([j for j in raw_jobs if j.get("id")], named_rows_only=named_rows_only)
-    done = _read_slots(local, enabled)
+    local = rows_for_this_host(raw_jobs, named_rows_only=named_rows_only)
+    normalized = _normalize_due_scan_records(local) if enabled else False
+    done = _read_slots([j for j in local if j.get("id")], enabled)
     if not enabled:
         _bring_up_occurrences(raw_jobs, named_rows_only)
     scan = _DueScan(raw_jobs, _hermes_now(), skip_slots=skip_slots)
-    scan.needs_save = _normalize_due_scan_records(raw_jobs)
-    jobs = [_apply_skill_fields(j) for j in copy.deepcopy(raw_jobs)]
+    scan.needs_save = normalized if enabled else _normalize_due_scan_records(raw_jobs)
+    jobs = [_apply_skill_fields(j) for j in copy.deepcopy(local if enabled else raw_jobs)]
     # One-shot run-claim TTL, resolved once per scan (see _oneshot_run_claim_ttl_seconds).
     run_claim_ttl = _oneshot_run_claim_ttl_seconds()
 
@@ -7844,7 +7862,7 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
     # The same GC pass reaps abandoned per-job fire-fence pathnames; a live holder makes the
     # non-blocking lock probe fail closed (#830).
     _reap_stale_fire_locks({job_id for job in raw_jobs if (job_id := job.get("id"))})
-    if not _jobs_lock_state.occ_unavailable and _sweep_completed_oneshots(
+    if not getattr(_jobs_lock_state, "occ_unavailable", False) and _sweep_completed_oneshots(
             local if enabled else raw_jobs, scan.now, removed_ids=scan.removed):
         if enabled:
             raw_jobs[:] = [j for j in raw_jobs if str(j.get('id')) not in scan.removed]
@@ -7854,7 +7872,8 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
     # claim, a requeue or a re-anchored next_run_at on them. Store-wide hygiene above runs in both.
     if lane != "all":
         jobs = [j for j in jobs if job_lane(j) == lane]
-    jobs = rows_for_this_host(jobs, named_rows_only=named_rows_only)
+    if not enabled:
+        jobs = rows_for_this_host(jobs, named_rows_only=named_rows_only)
     if hold_recurring_agents:
         jobs = drop_held(jobs, hold_recurring_agents, hold_exempt, scan.now)
 
@@ -7873,12 +7892,15 @@ def _get_due_jobs_locked(lane: str = "all", hold_recurring_agents: Optional[str]
                 _self_disable_half_paused(job, scan)
                 continue
             # A run killed by the gateway restart drain re-fires once, staggered (#1301/#1548).
-            if _jobs_lock_state.occ_unavailable and job.get("schedule", {}).get("kind") == "once":
+            if getattr(_jobs_lock_state, "occ_unavailable", False) and job.get("schedule", {}).get("kind") == "once":
                 _warn_oneshot_ledger_unavailable(job)
                 continue
             if _apply_restart_requeue(job, raw_jobs, scan.now, requeue_fired):
                 scan.needs_save = True
-            if _evaluate_due_job(job, scan, run_claim_ttl, done.get(str(job["id"]))):
+            decision = done.get(str(job["id"]))
+            if decision and decision.blocked:
+                continue
+            if _evaluate_due_job(job, scan, run_claim_ttl, decision.latest if decision else None):
                 due.append(job)
         except Exception:
             logger.exception(

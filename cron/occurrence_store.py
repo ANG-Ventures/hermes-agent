@@ -255,6 +255,28 @@ def newest_done(conn: sqlite3.Connection, jid: str) -> Optional[str]:
                             "AND cause IN ('schedule','catch_up')", (jid,)).fetchone()[0]
 
 
+@dataclass(frozen=True)
+class Decision:
+    latest: Optional[str]
+    blocked: bool
+
+
+def _blocked(job, rows, latest):
+    from cron.jobs import _claim_owner_is_dead, _hermes_now, _occ_instant
+    now = _hermes_now().astimezone(UTC).isoformat()
+    for row in rows:
+        if row.state in ('claimed', 'running') and row.owner != (job.get('fire_claim') or {}).get('by'):
+            if row.lease_until and row.lease_until > now and not _claim_owner_is_dead({'by': row.owner}):
+                return True
+    waiting = [r for r in rows if r.state in ('due', 'held')]
+    if waiting:
+        return all(r.state == 'held' and (r.not_before or r.due_at) > now for r in waiting)
+    at = _occ_instant(job.get('next_run_at'))
+    # A closed slot is not a provider run-now. Let the scan settle a proven completion,
+    # repair an absent schedule, or consume an interruption marker.
+    return bool(at and (not latest or latest < at) and not rows)
+
+
 def _project(job, rows):
     """Project the waiting slots, preserving the wall-zone spelling of an equal instant.
     A tick's pending slot precedes the already advanced next slot. Keep the pending
@@ -263,6 +285,8 @@ def _project(job, rows):
     from cron import extra_fire
     waiting = [r for r in rows if r.state in ('due', 'held')]
     pending = job.get('pending_slot') or {}
+    if not isinstance(pending, dict):
+        pending = {}
     stamp = scheduled_instant(pending.get('scheduled_at'))
     if stamp and not any(r.due_at == stamp for r in waiting):
         job.pop('pending_slot', None)
@@ -292,7 +316,11 @@ def _adopt(conn, job, jid):
     slots = _slots_of(job)
     # A failed shadow release can leave a hold on the right instant.
     for row in open_for(conn, jid):
-        if row.state == 'held' and row.due_at == slots.next_at and not job.get('quota_hold_until') and not job.get('unreachable_retry'):
+        if row.state in ('due', 'held') and row.due_at == slots.next_at:
+            if row.cause != slots.cause and row.cause not in ('requeue', 'replay'):
+                move(conn, row.id, expect=row.state, to='cancelled')
+                continue
+        if row.state == 'held' and not job.get('quota_hold_until') and not job.get('unreachable_retry'):
             move(conn, row.id, expect='held', to='due')
     _follow_slots(conn, jid, slots, {}, job)
 
@@ -304,11 +332,13 @@ def reconcile(conn, local, *, enabled):
     from cron import runtime_state as rs
     changed = {}
     done = {}
-    active = {k for k, in conn.execute("SELECT k FROM mirror_state WHERE k GLOB 'occ:*'")}
+    active = {k for k, in conn.execute("SELECT k FROM mirror_state WHERE k GLOB 'occ:*'")} if len(local) > 1 else None
     for job in local:
         jid = str(job['id'])
         marker = 'occ:' + jid
-        if marker not in active:
+        known = marker in active if active is not None else conn.execute(
+            "SELECT 1 FROM mirror_state WHERE k=?", (marker,)).fetchone()
+        if not known:
             if not enabled:
                 continue
             _adopt(conn, job, jid)
@@ -319,7 +349,8 @@ def reconcile(conn, local, *, enabled):
         if copy != job:
             changed[jid] = rs.split_job(copy)[1]
         if enabled:
-            done[jid] = newest_done(conn, jid)
+            latest = newest_done(conn, jid)
+            done[jid] = Decision(latest, _blocked(copy, rows, latest))
         else:
             conn.execute('DELETE FROM mirror_state WHERE k=?', (marker,))
     if changed:

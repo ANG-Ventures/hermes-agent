@@ -112,3 +112,44 @@ def test_unavailable_neither_dispatches_nor_retires_once(store, monkeypatch):
         assert once not in [j["id"] for j in jobs.get_due_jobs()]
         assert not jobs.claim_job_for_fire(once)
         assert jobs.get_job(once)["enabled"]
+
+
+@pytest.mark.parametrize("state", ["cancelled", "claimed", "held"])
+def test_non_dispatchable_row_beats_due_copy(store, monkeypatch, state):
+    directory, jid, now = store
+    switch(directory, "on")
+    jobs.get_due_jobs()
+    with runtime_state.transaction(directory) as conn:
+        row, = occurrence_store.open_for(conn, jid)
+        later = (now + timedelta(hours=2)).isoformat()
+        if state == "claimed":
+            assert occurrence_store.claim(conn, row.id, owner="other:10:x", lease_until=later)
+        elif state == "held":
+            occurrence_store.set_hold(conn, row.id, "dispatch", later)
+        else:
+            assert occurrence_store.move(conn, row.id, expect="due", to=state)
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: now + timedelta(hours=1))
+    assert not jobs.get_due_jobs()
+    assert not jobs.claim_job_for_fire(jid)
+    with runtime_state.transaction(directory) as conn:
+        assert conn.execute("SELECT state FROM occurrences WHERE id=?", (row.id,)).fetchone() == (state,)
+
+
+def test_foreign_slot_untouched(store, monkeypatch):
+    from cron import runs_on
+    directory, jid, now = store
+    path = directory / "jobs.json"
+    import json
+    data = json.loads(path.read_text())
+    data["jobs"][0]["runs_on"] = "remote"
+    path.write_text(json.dumps(data))
+    monkeypatch.setattr(runs_on, "this_host", lambda hosts: "local")
+    with runtime_state.transaction(directory) as conn:
+        conn.execute("UPDATE occurrences SET due_at=?", (now.isoformat(),))
+        before = occurrence_store.open_for(conn, jid)
+    switch(directory, "on")
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: now + timedelta(hours=1))
+    assert not jobs.get_due_jobs()
+    assert not jobs.claim_job_for_fire(jid)
+    with runtime_state.transaction(directory) as conn:
+        assert occurrence_store.open_for(conn, jid) == before
