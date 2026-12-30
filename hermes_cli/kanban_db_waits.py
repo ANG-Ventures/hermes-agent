@@ -394,7 +394,18 @@ def _review_spec(conn, task_id, reviewer, prs):
     return 'verdict', target, reviewer
 
 
-def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None, prs=None):
+def _holds_turn(current, spec):
+    # During handoff both waits must survive until the caller closes checks by id.
+    # Approval, evidence and a change of PR still advance the projection.
+    kind, target, _ = spec
+    if kind != 'verdict' or mode() != 'on':
+        return False
+    return any(w.target and (not target or w.target == target) and
+               (w.kind == 'checks' or (w.kind == 'verdict' and w.source == 'declared'))
+               for w in current)
+
+
+def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None, prs=None, reroute=False):
     from hermes_cli import kanban_db as kb
 
     current = open_waits(conn, task_id, scope='review')
@@ -416,6 +427,8 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
     if prs is None:
         prs = _review_prs(conn, (json.dumps([task_id]),))
     spec = _review_spec(conn, task_id, reviewer, prs)
+    if not reroute and _holds_turn(current, spec):
+        return False
     if len(current) == 1 and (current[0].kind, current[0].target, current[0].on_actor) == spec:
         return False
     if apply:
@@ -583,6 +596,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if automatic:
             close_waits(conn, task_id, ids=automatic, state='released', closed_by='assigned')
     _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
+            reroute=kind in ('assigned', 'review_requested', 'completion_routed_to_review'),
             event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status != 'ready':
         close_waits(conn, task_id, scope='spawn', state='released')
@@ -605,7 +619,14 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             close_waits(conn, task_id, scope='park', state='withdrawn',
                         ids=[wait.id for wait in park(conn, task_id) if wait.id != wid])
             return
-        close_waits(conn, task_id, scope='park', state='withdrawn')
+        carried = set(data.get('carried_wait_ids', ())) if kind == 'schedule_wake_set' else set()
+        if carried:
+            parked = open_waits(conn, task_id, scope='park')
+            retained = {(w.kind, w.target, w.due_at) for w in parked if w.id in carried}
+            specs = [spec for spec in specs if spec not in retained]
+            close_waits(conn, task_id, state='withdrawn', ids=[w.id for w in parked if w.id not in carried])
+        else:
+            close_waits(conn, task_id, scope='park', state='withdrawn')
         _open(conn, task_id, specs, data, event_id, run_id, 'declared' if data.get('waits') else 'event')
 
 
@@ -661,9 +682,13 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     settled = set()
     for wid, name, origin, opened, state, target, due, writer, closer, release_by, opener in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
+        # A reschedule changes the deadline, not the origin of retained predicates.
+        carried = kind == 'schedule_wake_set' and wid in data.get('carried_wait_ids', ())
+        if carried:
+            stale = False
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
-            if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
+            if closer != 'wait_reconcile' and not stale and (carried or origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
                 if closer == 'pr_gate' and state == 'satisfied':
                     settled.add((name, target, due))

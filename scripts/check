@@ -182,6 +182,7 @@ _CI_ELSEWHERE = {
     "mem0-literals": _CiStep(("scripts/mem0_host_literal_lint.py",)),
     "worktree-reasons": _CiStep(("scripts/check_worktree_local_reasons.py",), scope=_PY),
     "lineage-readers": _CiStep(("scripts/check_kanban_lineage_readers.py",), scope=_PY),
+    "holder-pid": _CiStep(("scripts/check_holder_pid_callers.py",), scope=_PY),
     "test-identity": _CiStep(("scripts/check_kanban_test_identity.py",), scope=_PY),
     "liveness-patches": _CiStep(("scripts/check_liveness_patches.py",), scope=_PY),
     "identifier-key": _CiStep(("scripts/check_identifier_key_compare.py",), scope=_PY),

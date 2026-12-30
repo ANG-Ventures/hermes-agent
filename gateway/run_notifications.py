@@ -23,7 +23,9 @@ from agent.completion_notices.rendering import OPT_IN_WAKE_TYPES, WAKE_NOTICE_KI
 from agent.i18n import t
 from agent.retry_utils import jittered_backoff
 from gateway.config import Platform, _BUILTIN_PLATFORM_VALUES
+from gateway.inbound_record import share_as_stored
 from gateway.platforms.base import BasePlatformAdapter, _mark_notify_metadata
+from gateway.platforms.base_attachment_ledger import save_owed_attachments, sending_attachments, sending_image_batch
 from gateway.platforms.event import MessageEvent, MessageType
 from gateway.queue_mgmt import _refusal_log_reset, _refusal_log_suffix
 from gateway.session import SessionSource, SessionStore
@@ -33,6 +35,7 @@ from gateway.session_identity import warn_missing_scope
 from gateway.session_local_recovery import restore_completion_route
 from gateway.run_profile_home import completion_event_scope_or_refuse
 from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
+from gateway.run_notifications_media import explicit_media, owing_its_media
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card
 from gateway.run_notifications_restart import GatewayRestartNoticeMixin
@@ -290,9 +293,10 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
 
     async def _deliver_media_from_response(
         self, response: str, event: MessageEvent, adapter, thread_metadata: Optional[dict[str, Any]] = None,
-        footer_line: str = "",
+        footer_line: str = "", extracted: Any = None,
     ) -> bool:
         """Deliver explicit attachments from an already-streamed response (text already delivered).
+        ``extracted``: they were read before the text went out (``owing_its_media``).
         Returns True when ``footer_line`` rode the last photo's caption (``runtime_footer``, #74547).
         EXPLICIT-ONLY, unlike the non-streaming path in ``gateway/platforms/base.py``: a bare local
         path in a streamed reply is shown text or stale inspected content, and promoting it sent
@@ -306,26 +310,12 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         from gateway.runtime_footer import caption_landed, caption_with_footer
         captioned = False
         with _log_suppressed(logging.WARNING, "Post-stream media extraction failed: %s"), contextlib.ExitStack() as cleanup:
-            # Capture [[as_document]] before extract_media strips it: images then go via send_document.
-            force_document_attachments = "[[as_document]]" in response
-            from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
-            media_files, cleaned = await asyncio.to_thread(adapter.extract_media, response)
-            media_files = await asyncio.to_thread(BasePlatformAdapter.filter_media_delivery_paths, media_files)
-            from gateway.platforms.docker_media_paths import stage_docker_media
-            media_files, _ = await stage_docker_media(media_files, [], cleanup)
-            # Strip image URLs (parity with the non-streaming chain); no extract_local_files here.
-            # Do NOT deduplicate explicit MEDIA tags against prior turns here (#73771). This rescan is
-            # already EXPLICIT-ONLY (see docstring): a MEDIA: directive in the final streamed reply is the
-            # model deliberately attaching a file — including a user-requested resend. Stale auto-appended
-            # tags are deduped upstream in _collect_auto_append_media_tags with history_media_paths. Mirrors
-            # the same filter removal on the non-streaming path in gateway/platforms/base.py. Bare local
-            # paths in an already-streamed reply are text the user has seen (or stale inspected content),
-            # not an attachment request.
-            # A markdown/HTML image tag IS an attachment request, though — the non-streaming chain turns it
-            # into a native attachment, so post-stream it has to be delivered here too. Discarding the
-            # extraction left a streamed reply that showed the tag as text and never sent the image
-            # (#141806).
-            url_images, _ = adapter.extract_images(cleaned)
+            from gateway.platforms.base import should_send_media_as_audio
+            if extracted is None:
+                extracted = await explicit_media(response, adapter, cleanup)
+            media_files, url_images = extracted.media_files, extracted.images
+            force_document_attachments = extracted.force_document_attachments
+            await save_owed_attachments()  # here when no text was sent before them
             _thread_meta = (
                 dict(thread_metadata)
                 if thread_metadata is not None
@@ -346,31 +336,33 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 try:
                     images = [(f"file://{_quote(p)}", "") for p in image_paths]
                     images, _ = caption_with_footer(adapter, [*images, *url_images], footer_line)
-                    result = await adapter.send_multiple_images(chat_id=chat_id, images=images, metadata=_thread_meta)
+                    async with sending_image_batch(adapter, images):
+                        result = await adapter.send_multiple_images(chat_id=chat_id, images=images, metadata=_thread_meta)
                     captioned = caption_landed(result, images)  # only once the send confirmed it
                 except Exception as e:
                     logger.warning("[%s] Post-stream image batch delivery failed: %s", adapter.name, e)
             for media_path, is_voice in non_image_media:
                 try:
                     ext = Path(media_path).suffix.lower()
-                    if should_send_media_as_audio(event.source.platform, ext, is_voice=is_voice):
-                        await adapter.send_voice(
-                            chat_id=chat_id, audio_path=media_path, metadata=_thread_meta, is_voice=is_voice,
-                        )
-                    elif ext in _VIDEO_EXTS:
-                        await adapter.send_video(chat_id=chat_id, video_path=media_path, metadata=_thread_meta)
-                    else:
-                        await adapter.send_document(chat_id=chat_id, file_path=media_path, metadata=_thread_meta)
+                    async with sending_attachments(media_path):
+                        if should_send_media_as_audio(event.source.platform, ext, is_voice=is_voice):
+                            await adapter.send_voice(
+                                chat_id=chat_id, audio_path=media_path, metadata=_thread_meta, is_voice=is_voice)
+                        elif ext in _VIDEO_EXTS:
+                            await adapter.send_video(chat_id=chat_id, video_path=media_path, metadata=_thread_meta)
+                        else:
+                            await adapter.send_document(chat_id=chat_id, file_path=media_path, metadata=_thread_meta)
                 except Exception as e:
                     logger.warning("[%s] Post-stream media delivery failed: %s", adapter.name, e)
         return captioned
 
 
+    @owing_its_media
     async def _deliver_queued_first_response(
         self, response: str, source: SessionSource, adapter,
         metadata: Optional[dict[str, Any]] = None, event_message_id: Optional[str] = None,
         text_already_delivered: bool = False, deliver_media: bool = True, stream_consumer=None,
-        session_key: Optional[str] = None, inbound_message_id: Optional[str] = None,
+        session_key: Optional[str] = None, inbound_message_id: Optional[str] = None, extracted: Any = None,
     ) -> bool:
         """Deliver a queued response using the normal text+attachment split.
 
@@ -455,7 +447,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             return True
         await self._deliver_media_from_response(
             response, MessageEvent(text="", source=source, message_id=event_message_id), adapter,
-            thread_metadata=metadata,
+            thread_metadata=metadata, extracted=extracted,
         )
         return True
 
@@ -772,7 +764,7 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
         )
         if not evt.get("caller_reports_scope"):
             warn_missing_scope(source)
-        return source
+        return share_as_stored(self, source)
 
     async def _drain_watch_notifications(self, completion_queue) -> None:
         """Consume queued watch events and inject them when notifications are enabled.

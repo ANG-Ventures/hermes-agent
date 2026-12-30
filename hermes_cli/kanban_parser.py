@@ -198,6 +198,9 @@ def _obligation_setup(p: argparse.ArgumentParser) -> None:
 
 
 _TASK_ID = _arg("task_id")
+_ATTR_FLAGS = [_arg("--host"), *(_arg("--" + name, action="append")
+                               for name in ("requires", "reach", "repo", "kind", "scope"))]
+_WAIT = _arg("--wait", action="append", metavar="KIND:TARGET", help="Additional park condition (repeatable)")
 # Operator-Surface S2 (t_cd1bcea4): ONE convention on every lifecycle verb that takes prose /
 # structured input / can refuse. Mapping to each verb's historic field is in the handler.
 _BODY = _arg("--body", metavar="TEXT", help="The verb's text (comment / summary / reason).")
@@ -482,6 +485,7 @@ _SPECS = [
              "'default' and always exists."
          )),
     _cmd("create", [
+        *_ATTR_FLAGS,
         _arg("title", help="Task title"),
         _arg("--body", help="Optional opening post"),
         _arg("--body-file", metavar="PATH",
@@ -945,7 +949,7 @@ _SPECS = [
     ], help="Set a task's dispatch priority (higher dispatches first among ready cards; ties go "
             "oldest-first). Records a priority_set event with actor + old/new. Same as edit --priority."),
     _cmd("edit", [
-        _TASK_ID,
+        _TASK_ID, *_ATTR_FLAGS,
         _arg("--title", help="Replace the task title"),
         _arg("--body", help="Replace the task body"),
         _arg("--body-file", metavar="PATH",
@@ -1005,7 +1009,7 @@ _SPECS = [
     ], aliases=["update"],
        help="Edit task fields or recovery fields on an already-completed task, or (re)stamp its home session with --session"),
     _cmd("block", [
-        _TASK_ID,
+        _TASK_ID, _WAIT,
         _arg("reason", nargs="*", help="Reason (also appended as a comment; or --body / --body-file)"),
         _BODY, _BODY_FILE, _WHY,
         _bulk_ids("block"),
@@ -1026,8 +1030,12 @@ _SPECS = [
         _arg("--board", dest="budget_board", help="Report a single board instead of every board."),
         _json_flag(help="Emit machine-readable JSON"),
     ], help="Report per-board 24h worker spend against kanban.budget.usd_per_24h"),
+    _cmd("waits", [
+        _arg("parts", nargs="*"), _arg("--check", action="store_true"), _arg("--on"), _arg("--reason"),
+    ], help="CARD | open CARD KIND:TARGET [--on ACTOR] | close ID --reason TEXT | --check"),
+    _cmd("attr", [_arg("parts", nargs="+")], help="CARD | set/rm CARD NAME VALUE"),
     _cmd("schedule", [
-        _TASK_ID,
+        _TASK_ID, _WAIT,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
         _bulk_ids("schedule"),
         _group(

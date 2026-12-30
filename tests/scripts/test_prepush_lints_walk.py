@@ -64,6 +64,7 @@ PLANTS: dict[str, dict[str, str]] = {
     "mem0-literals": {"docs/{0}-store.md": "mem0 at http://127.0.0.1:8888\n"},
     "worktree-reasons": {"hermes_cli/kanban_worktree_port.py": "WHY_{0} = '{0}'\n"},
     "lineage-readers": {"hermes_cli/{0}_lineage.py": "import os\n\nX = os.environ.get('HERMES_KANBAN_LINEAGE')\n"},
+    "holder-pid": {"hermes_cli/{0}_holder.py": "def f(holders, pid):\n    return holders.describe_holder_pid(pid)\n"},
     "test-identity": {"tests/test_{0}_card.py": "import subprocess\n\n\ndef test_x():\n"
                                                 "    subprocess.run(['hermes', 'kanban', 'create', 'x'])\n"},
     "liveness-patches": {"tests/test_{0}_kill.py": "import os\n\n\ndef test_x(monkeypatch):\n"
@@ -97,7 +98,13 @@ class _Clone:
         self.git("init", "-q", str(path), cwd=REPO)
         (path / ".git/objects/info/alternates").write_text(objects + "\n", encoding="utf-8")
         self.git("read-tree", head)
-        self.git(f"--work-tree={REPO}", "add", "-u", cwd=REPO, GIT_DIR=str(path / ".git"))  # the edits not committed yet
+        # The edits not committed yet. The checkout's own index knows which files those are; this one knows no file's
+        # stat, so a bare `add -u` would read and hash the whole tree.
+        edited = self.git("diff", "--name-only", "--no-renames", "--diff-filter=a", "-z", "HEAD", cwd=REPO,
+                          GIT_OPTIONAL_LOCKS="0")
+        if edited:
+            self.git(f"--work-tree={REPO}", "add", "-u", "--pathspec-from-file=-", "--pathspec-file-nul", cwd=REPO,
+                     stdin=edited.encode(), GIT_DIR=str(path / ".git"), GIT_LITERAL_PATHSPECS="1")
         self.tree = self.git("write-tree")
 
     def git(self, *args, cwd=None, stdin=None, **env):
@@ -108,9 +115,8 @@ class _Clone:
 
     def commit(self, tree, files):
         self.git("read-tree", tree)
-        for rel, data in files.items():
-            blob = self.git("hash-object", "-w", "--stdin", stdin=data)
-            self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}")
+        rows = [f"100644 {self.git('hash-object', '-w', '--stdin', stdin=data)}\t{rel}\n" for rel, data in files.items()]
+        self.git("update-index", "--index-info", stdin="".join(rows).encode())  # one rewrite of the index, not one a file
         return self.git("commit-tree", self.git("write-tree"), "-m", "x")
 
     def text(self, rel):
@@ -154,7 +160,10 @@ def reports(tmp_path_factory):
         assert "scripts/check: " in report, report[-3000:]
         return hook.failures(report)
 
-    with ThreadPoolExecutor(max_workers=len(runs)) as pool:
+    # The four runs are some 1,300 CPU seconds, and a slice shares four cores: at normal priority the test files beside
+    # this one ran past their 60 s. On Linux nice() is the calling thread's, and what it starts inherits it.
+    nice = os.nice if sys.platform == "linux" else None
+    with ThreadPoolExecutor(max_workers=len(runs), initializer=nice, initargs=(19,)) as pool:
         return dict(zip(runs, pool.map(run, runs), strict=True))
 
 

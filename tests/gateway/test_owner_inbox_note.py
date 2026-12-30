@@ -38,6 +38,16 @@ async def test_the_owner_s_message_names_every_open_ask_of_the_chat(inbox):
 
 
 @pytest.mark.asyncio
+async def test_a_telegram_message_is_named_by_the_bot_s_profile(inbox, tmp_path, monkeypatch):
+    """Each bot numbers his messages apart: ``approve.py close`` refuses a chat id there for an approval."""
+    inbox.holds(TWO_ASKS)
+    assert "--via chat --source-msg telegram:default:m1 " in await _note(message(platform=Platform.TELEGRAM))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "profiles" / "plutus"))
+    note = await _note(message(platform=Platform.TELEGRAM))
+    assert "--via chat --source-msg telegram:plutus:m1 --reading <" in note
+
+
+@pytest.mark.asyncio
 async def test_an_ask_s_own_forum_post_says_so(inbox):
     inbox.holds([{**TWO_ASKS[0], "surfaces": {"forum": {"post_id": CHAT}}}])
     note = await _note(message())

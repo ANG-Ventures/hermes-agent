@@ -84,6 +84,27 @@ def test_review_lookup_skips_unrelated_merged_history(c):
     assert len(callbacks) < 20
 
 
+def test_checks_handoff_survives_comments_and_repair(c):
+    target = "ang-ventures/hermes-home#21"
+    tid = review(c, pr_url=target)
+    waits.close_waits(c, tid, scope="review", state="released")
+    checks = waits.open_wait(c, tid, scope="review", kind="checks", target=target, source="event")
+    kb.add_comment(c, tid, "worker", "[review-hold] checks settled")
+    assert turn(c, tid, "checks") == checks
+    assert waits.reconcile(c, [tid]) == []
+    assert turn(c, tid, "checks") == checks
+    verdict = waits.open_wait(c, tid, scope="review", kind="verdict", target=target, on_actor="human:two")
+    kb.add_comment(c, tid, "worker", "retrying close")
+    assert not waits.pending_repairs(c)
+    assert [w.id for w in waits.open_waits(c, tid)] == [checks, verdict]
+    assert waits.close_waits(c, tid, ids=[checks], state="released") == 1
+    kb.add_comment(c, tid, "worker", "handed over")
+    assert waits.reconcile(c, [tid]) == []
+    assert turn(c, tid, "verdict", "human:two") == verdict
+    approve(c, tid, target)
+    turn(c, tid, "land")
+
+
 def test_hold_assignment_and_review_claim_return(c, monkeypatch):
     monkeypatch.setattr(kb, "configured_review_hold_assignee", lambda: "_review-hold")
     tid = review(c, "_review-hold")

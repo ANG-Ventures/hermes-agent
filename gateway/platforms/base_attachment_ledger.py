@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, unquote
 
+from gateway.obligation_resend import TEARDOWN
 from gateway.platforms.base_delivery_ledger import USER_STOP, run_to_end
 from gateway.platforms.docker_media_paths import send_pinned_media
 
@@ -177,10 +178,31 @@ async def owing_attachments(adapter: Any, event: Any, session_key: str, extracte
         _owed.reset(token)
 
 
+class ReplySend(asyncio.Task):
+    """The send of a reply whose turn goes on after a cut and counts the reply as delivered. An adapter teardown
+    therefore cuts it only once its rows are saved: before that, nothing would tell the next boot what it owes."""
+    _rows_saved = False
+    _teardown_waits = False
+
+    def cancel(self, msg: Optional[Any] = None) -> bool:
+        if msg == TEARDOWN and not self._rows_saved and not self.done():
+            self._teardown_waits = True
+            return True
+        return super().cancel(msg)
+
+    async def rows_saved(self) -> None:
+        self._rows_saved = True
+        if self._teardown_waits:
+            self.cancel(TEARDOWN)
+            await asyncio.sleep(0)  # the cut lands here, before anything is sent
+
+
 async def save_owed_attachments() -> None:
     """Once per reply: after its text's own row is saved (a boot resends in that order), before anything is sent."""
     if (owed := _owed.get()) is not None:
         await owed.save()
+    if isinstance(send := asyncio.current_task(), ReplySend):
+        await send.rows_saved()
 
 
 @contextlib.asynccontextmanager
@@ -193,6 +215,15 @@ async def sending_attachments(*keys: str):
     await owed.begin(keys)
     yield
     await owed.settle(keys)
+
+
+def sending_image_batch(adapter: Any, images: list):
+    """Around ``send_multiple_images``: the base loop marks each image as it goes, an adapter that bundles them sends
+    all at once."""
+    from gateway.platforms.base import BasePlatformAdapter
+    send = getattr(type(adapter), "send_multiple_images", None)
+    bundled = send is not BasePlatformAdapter.send_multiple_images
+    return sending_attachments(*(url for url, _alt in images if bundled))
 
 
 def _file_send(adapter: Any, path: str, is_voice: bool, media_tag: bool) -> tuple[Callable, str, dict]:

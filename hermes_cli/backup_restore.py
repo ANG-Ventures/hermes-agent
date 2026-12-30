@@ -964,11 +964,6 @@ class ExternalPlan:
         lines = {self.refusal(m, self.refused[m]): self.refusal(m, reason) for m in self.undeclared}
         return replace(self, rerun=self.undeclared, arrived=arrived), [lines.get(line, line) for line in errors]
 
-    def unless_rerun(self, step: Callable[..., None], *args: Any) -> None:
-        """Run ``step`` unless the import has to run again; that run does it."""
-        if not self.rerun:
-            step(*args)
-
     def incomplete(self, skipped: int, args: Any, archive: Path) -> str:
         """The closing lines of an import that did not restore ``skipped`` members: how to run it again
         when this import added memory provider plugins, ending with :data:`RERUN_LINE` when nothing
