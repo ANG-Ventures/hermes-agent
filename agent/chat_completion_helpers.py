@@ -629,9 +629,8 @@ def _emit_aux_api_call_record(
     lane but excluded from the turn's main-lane cache statistics. ``sub_key``
     follows the main-lane rules (t_f2fc31f6): the relay's ``x-pool-served-by``
     on the served response, else the pinned key of a single-account provider,
-    else NULL. A Codex / xAI account is ``wire_sub_key``, read from the request
-    that was sent, never off the agent: the aux client does not run on the
-    agent's credential. Fail-open.
+    else NULL. A Codex / xAI account is ``wire_sub_key``, read from the sent
+    request: the aux client does not run on the agent's credential. Fail-open.
     """
     try:
         if not turn_id:
