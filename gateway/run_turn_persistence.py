@@ -729,7 +729,10 @@ class GatewayTurnPersistenceMixin:
             _user_row["content"] = OVERSIZED_USER_PROMPT  # sidecar-exempt: a user row, written here for the first time
 
         if is_context_overflow_failure:
-            pass  # Skip all transcript writes — don't grow a broken session
+            # Skip all transcript writes — don't grow a broken session. A turn on a pool computer wrote its
+            # message when it was sent (fabric_turn): that row is taken back.
+            if agent_result.get("input_owners"):
+                await store.take_back_inputs(sid, agent_result["input_owners"])
         elif agent_result.get("failure_reason") == "content_policy_blocked":
             # A safety refusal is deterministic for the unchanged conversation (the filter judges the
             # whole thread), so a persisted refused turn re-trips the filter on every later message and
@@ -742,6 +745,13 @@ class GatewayTurnPersistenceMixin:
             if agent_persisted:
                 await self._hmwa_retain_content_policy_refused_turn(
                     sid, session_key, agent_result.get("refused_turn_boundary_row_id"), source=source, event=event)
+            elif agent_result.get("input_owners"):
+                # A turn on a pool computer: the row is the one written here when the turn was sent, and it
+                # locks the chat the same way once the chat runs in the gateway again.
+                located = await store.live_input_row(sid, agent_result["input_owners"][0])
+                if located is not None:
+                    await self._hmwa_retain_content_policy_refused_turn(
+                        located[0], session_key, located[1], source=source, event=event)
         else:
             if not history and source.platform != Platform.LOCAL:
                 # Fresh session: the tool definitions (as sent in the API request) make the transcript
@@ -1096,9 +1106,11 @@ class GatewayTurnPersistenceMixin:
         # Replay can coalesce inputs; only this input's durable marker establishes ownership.
         try:
             if prepared.message_text is not None and session_entry is not None:
+                # A turn on a pool computer wrote this input when it was sent, under the mark its event names.
+                _placed = getattr(event, "placed_input_owner", None)
                 _owned = await self.async_session_store.has_input_owner(
-                    prepared.persistence_session_id, prepared.persistence_owner,
-                )
+                    *((session_entry.session_id, _placed) if _placed
+                      else (prepared.persistence_session_id, prepared.persistence_owner)))
                 if not _owned:
                     await self.async_session_store.append_to_transcript(
                         session_entry.session_id, self._hmwa_user_transcript_entry(event, prepared, time.time()),

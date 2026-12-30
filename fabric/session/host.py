@@ -456,7 +456,8 @@ class SessionHost:
             if ran.get("failure_reason") == "content_policy_blocked":
                 self._retain_refused(session_id, ran.get("refused_turn_boundary_row_id"))
             result = {name: ran.get(name) for name in ("api_calls", "completed", "interrupted", "failed", "error",
-                                                       "failure_reason")}
+                                                       "failure_reason", "compression_exhausted",
+                                                       "context_overflow")}
             result.update(pulled=pulled, stopped=self.fence.stopped.pop(session_id, None))
             reply = ran.get("final_response") or ""
             if reply and not ran.get("interrupted") and self.lease.may_work(session_id):

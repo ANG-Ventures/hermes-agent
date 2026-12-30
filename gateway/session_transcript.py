@@ -787,6 +787,21 @@ class SessionTranscriptMixin(SessionStoreHost):
         row_id = store.messages.gateway_input_owner_row(current, owner)
         return None if row_id is None else (current, row_id)
 
+    def take_back_inputs(self, session_id: str, owners: list[str]) -> int:
+        """Take the active rows of these accepted inputs out of the conversation (kept, inactive): a turn on a
+        pool computer wrote them when it was sent, and the turn ended as one that must leave no message
+        (``gateway.fabric_turn``). The number taken back."""
+        taken = 0
+        with self._get_transcript_drain_lock():
+            for owner in owners:
+                located = self.live_input_row(session_id, owner)
+                if located is not None:
+                    live, row_id = located
+                    taken += int(bool(self._persistence_for_session_id(live).messages.deactivate_message(live, row_id)))
+            if taken:
+                self._clear_dirty_transcript(session_id)
+        return taken
+
     def load_transcript(self, session_id: str, *, repair_alternation: bool = True) -> list[dict[str, Any]]:
         """Load all messages from a session's transcript (state.db is canonical). Reads follow the
         same routing writes use — the in-memory reroute map, then the durable compression tip —
