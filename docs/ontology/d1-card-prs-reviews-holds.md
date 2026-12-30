@@ -495,7 +495,8 @@ same thing separately: approval (`carry_to`), fold (`fold_carry`), send-back rou
 
 **Writer.** A new `lib/pr_change.py` in VH, run on the webhook's `synchronize` event, and by the lander when a head has no row. It runs the existing
 proofs in order (`approve_carry.carry`, `retarget_carry`, `same_change_carry`, `generated_identity_on`) against earlier heads. Equal: the same `change_id`.
-Not proven: a new one. It stores the result through `hermes kanban records change-set`.
+Not proven: a new one. It stores the result through `hermes kanban records change-set`, which takes a row only with the operator's proof
+(the first row of a head is final).
 
 **What readers then ask.** "Is there an approval whose head has the same `change_id` as this head?" Exact-head rules (derived, verifier and owner stamps) still compare the sha.
 

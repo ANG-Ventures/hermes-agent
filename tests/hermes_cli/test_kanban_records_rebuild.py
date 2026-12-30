@@ -520,3 +520,33 @@ def test_since_takes_open_cards_and_cards_closed_from_that_date(board, monkeypat
 def test_since_refuses(board, args):
     with pytest.raises(SystemExit):
         rebuild(*args)
+
+
+def test_rebuild_keeps_an_operator_release_beside_a_grant_release(board):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+
+    c, tid = board
+    (kb.kanban_home() / 'config.yaml').write_text("kanban: {sign_grants: 'on'}\n")
+    post(c, tid, stamp(hold=True))
+    gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+    grants._child_comment(tid, stamp(release=True), gid)
+    assert rebuild('--apply') == 0
+    assert not held()
+    post(c, tid, stamp(B, release=True))
+    assert rebuild('--apply') == 0
+    assert grants.ksg.revoke(c, gid) == 1
+    assert held(A) and not held(B, carried=A)
+
+
+def test_rebuild_writes_no_link_for_a_review_run(board):
+    c, tid = board
+    for number, status in ((21, 'ready'), (22, 'review')):
+        run = c.execute("INSERT INTO task_runs(task_id,status,started_at,ended_at) VALUES(?,'done',5,6)", (tid,)).lastrowid
+        c.execute("INSERT INTO task_events(task_id,run_id,kind,payload,created_at) VALUES(?,?,'claimed',?,5)",
+                  (tid, run, json.dumps({'source_status': status})))
+        c.execute('INSERT INTO task_comments(task_id,body,author,created_at,run_id) VALUES(?,?,?,10,?)',
+                  (tid, f'lands-after: ANG-Ventures/hermes-agent#{number}', 'worker', run))
+    c.execute("INSERT INTO card_prs(task_id,repo,number,role,source,created_at) VALUES(?,'ang-ventures/hermes-agent',11,"
+              "'implements','opened',5)", (tid,))
+    assert rebuild('--apply') == 0
+    assert [r[0] for r in c.execute('SELECT to_number FROM pr_links')] == [21]

@@ -31,6 +31,7 @@ class Hold:
     lifted_head: Optional[str]
     lift_reason: Optional[str]
     held_head: Optional[str]
+    operator_heads: Optional[str]
     board: str
 
 
@@ -95,6 +96,8 @@ def active_holds(repo, number, head, *, carried_from=None, approval_kind):
                     heads = (head, carried_from) if h.held_head else (head,)
                     if h.held_head and not any(_matches(h.held_head, x) for x in heads):
                         continue
+                    if any(_matches(r, x) for r in (h.operator_heads or '').split() for x in heads):
+                        continue
                     if h.lifted_at is not None and (h.lifted_head is None or any(_matches(h.lifted_head, x) for x in heads)):
                         # A grant release ceases to permit when the grant is revoked or expires.
                         grant = grants.parse_granted_author(h.lifted_by)
@@ -136,9 +139,10 @@ _DERIVED = ('main-red-fastlane/', 'pipeline/', 'derived/', 'themis/', 'verifier/
 def _can_release(record):
     """The identity in a stamp can only *reduce* the signer's authority (land_on_approve.operator_hold)."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_records_reviews import _machine
 
     who = str(record.get('by') or record.get('reviewer') or '').strip().lower()
-    if who.startswith(_DERIVED) or who.endswith('/owner') or record.get('operator_kind') == 'machine':
+    if who.startswith(_DERIVED) or who.endswith('/owner') or _machine(record):
         return False
     if who in ('aegis/operator', 'agora/operator'):
         try:
@@ -164,11 +168,11 @@ def _missing_owner(tid):
 
 def _holds(c, tid, body, by, proof, grant_id):
     from hermes_cli import kanban_sign_grants as grants
-    from hermes_cli.kanban_records_reviews import _pr, _verdict
+    from hermes_cli.kanban_records_reviews import _machine, _pr, _verdict
 
     now = int(time.time())
     posted, _ = rec.coverage_lines(body)
-    if proof == 'operator' and not any(p.record.get('operator_kind') == 'machine' for p in posted):
+    if proof == 'operator' and not any(_machine(p.record) for p in posted):
         for value in _markers(body, 'merge-hold'):
             c.execute('''UPDATE pr_holds SET lifted_at=?, lifted_by=?, lift_reason=? WHERE task_id=?
                          AND repo IS NULL AND blocks='derived' AND lifted_at IS NULL''', (now, by, value, tid))
@@ -197,17 +201,23 @@ def _holds(c, tid, body, by, proof, grant_id):
                 if not grant or 'release' not in json.loads(grant['verbs']):
                     continue
             lifted_by = grants.granted_author(by, grant_id) if grant_id else by
-            rows = c.execute('''SELECT id, held_head, lifted_head, lifted_by FROM pr_holds
+            rows = c.execute('''SELECT id, held_head, lifted_head, lifted_by, operator_heads FROM pr_holds
                                 WHERE repo=? AND number=? AND task_id=? AND held_head IS NOT NULL''',
                              (repo, n, tid)).fetchall()
-            for row_id, held, prior, actor in rows:
+            for row_id, held, prior, actor, released in rows:
+                # lifted_* holds one release. An operator's must outlive a grant's, whichever came first.
+                if not grant_id and head not in (released or '').split():
+                    c.execute('UPDATE pr_holds SET operator_heads=? WHERE id=?',
+                              (f'{released} {head}' if released else head, row_id))
+                granted = grants.parse_granted_author(actor)
+                live = granted and any(
+                    r['stored_author'] == actor for r in grants.operator_rows_with_live_grants(c, tid))
                 # A direct release covers every carry from this stamp. Don't
                 # replace it with a narrower lift for a different head.
-                if _matches(prior, held) and not _matches(head, held):
-                    if not grants.parse_granted_author(actor) or any(
-                        r['stored_author'] == actor for r in grants.operator_rows_with_live_grants(c, tid)
-                    ):
-                        continue
+                if _matches(prior, held) and not _matches(head, held) and (live or not granted):
+                    continue
+                if live and not grant_id and not _matches(prior, head):
+                    continue   # recorded above; the grant's release of another head stands while it lives
                 # A revocable repeat must not replace an enduring operator release.
                 if grant_id and _matches(prior, head) and not grants.parse_granted_author(actor):
                     continue
@@ -286,6 +296,14 @@ def _comment_links(c, tid, body, by, proof, *, local=False):
             _link(c, source, target, by, rec._link_proof.get() or proof, local=local)
 
 
+def _implementing_run(c, tid):
+    """This process is the card's current run, and that run was not claimed from review."""
+    from hermes_cli import kanban_db as kb
+
+    run = rec.own_run(c, tid)
+    return run is not None and kb._retry_status_for_run(c, tid, run) != 'review'
+
+
 def record_comment(c, tid, author, body, *, run_id, grant_id=None):
     # Capture authority while the run and validated grant still belong to this write, not
     # after commit when a shadow callback may see another run.
@@ -308,7 +326,7 @@ def record_comment(c, tid, author, body, *, run_id, grant_id=None):
         from hermes_cli import kanban_db as kb
         if not actor or kb._is_delegated_child():
             return None
-        if actor == 'operator' or (actor == 'worker_run' and rec.own_run(c, tid) is not None):
+        if actor == 'operator' or (actor == 'worker_run' and _implementing_run(c, tid)):
             return actor
         return None
 
@@ -406,6 +424,10 @@ def _lift(c, args, who, proof):
 
 
 def _change(c, args, who, proof):
+    """hermes-home's lib/pr_change.py proves the change and is the only writer: as the webhook consumer's child or in the
+    lander, with the operator's proof. The first row of a head is final, so a claim without that proof is refused."""
+    if proof != 'operator':
+        raise ValueError(f'only the lander or the webhook records a change, with the operator token (you are {who}, {proof})')
     repo, n = _pr_key(args.pr)
     head, base = _sha(args.head), _sha(args.merge_base)
     prefix, _, first = args.change_id.partition(':')
@@ -437,7 +459,7 @@ def _lands_after(c, args, who, proof):
         if not card or proof != 'worker_run':
             raise ValueError('expected the implementing run or an operator')
         with kb.connect_closing(board=card.board, readonly=True) as board:
-            if rec.own_run(board, card.task_id) is None:
+            if not _implementing_run(board, card.task_id):
                 raise ValueError('not the implementing run')
     return _link(c, source, _pr_key(args.target), who, proof)
 

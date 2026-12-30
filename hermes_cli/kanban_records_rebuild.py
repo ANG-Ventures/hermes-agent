@@ -302,6 +302,8 @@ def _verdicts(c, row, said, copy, opened):
 
 
 def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
+    from hermes_cli import kanban_db as kb
+
     tid, cid, body, at = (row[k] for k in ('task_id','id','body','created_at'))
     by, proof, grant = _author(c, row)
     run = row.get('run_id')
@@ -325,7 +327,8 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
         if (journal and 'pr_holds' in tables and 'card_prs' in tables
                 and ('review_coverage:' in body or 'merge-hold:' in body.lower())):
             _hold(c, row, by, proof, grant, copy)
-        if ('pr_links' in tables and 'card_prs' in tables and proof in ('operator','worker_run')
+        if ('pr_links' in tables and 'card_prs' in tables
+                and (proof == 'operator' or proof == 'worker_run' and kb._retry_status_for_run(c, tid, run) != 'review')
                 and ('lands-after:' in body.lower() or 'stacked-on:' in body.lower())):
             state._comment_links(c, tid, body, by, proof, local=local)
 
@@ -333,10 +336,10 @@ def _comment(c, row, *, copy, opened, local, journal=False, tables=_TABLES):
 def _hold(c, row, by, proof, grant, copy):
     last = _last(c, 'pr_holds')
     # A journal overlap may restore an old release after a newer live hold.
-    newer = c.execute('SELECT lifted_at,lifted_by,lifted_head,lift_reason,id FROM pr_holds '
+    newer = c.execute('SELECT lifted_at,lifted_by,lifted_head,lift_reason,operator_heads,id FROM pr_holds '
                       'WHERE task_id=? AND set_at>?', (row['task_id'], row['created_at'])).fetchall()
     state._holds(c, row['task_id'], row['body'], by, proof, grant)
-    c.executemany('UPDATE pr_holds SET lifted_at=?,lifted_by=?,lifted_head=?,lift_reason=? WHERE id=?', newer)
+    c.executemany('UPDATE pr_holds SET lifted_at=?,lifted_by=?,lifted_head=?,lift_reason=?,operator_heads=? WHERE id=?', newer)
     c.execute('UPDATE pr_holds SET set_proof=?,set_at=? WHERE id>?',
               (proof if copy else 'rebuilt', row['created_at'], last))
 
@@ -353,16 +356,17 @@ def _project_holds(c, tid, comments, copy):
     c.execute('RELEASE project_holds')
     seen = set()
     for row in rows:
-        matches = c.execute('SELECT id,set_proof,lifted_head,lifted_at FROM pr_holds WHERE task_id=? AND repo IS ? '
+        matches = c.execute('SELECT id,set_proof,lifted_head,lifted_at,operator_heads FROM pr_holds WHERE task_id=? AND repo IS ? '
                             'AND number IS ? AND held_head IS ? AND blocks=? AND cause=? AND reason=? AND set_by=? AND set_at=? '
                             'ORDER BY id', tuple(row[k] for k in ('task_id','repo','number','held_head','blocks',
                                                                'cause','reason','set_by','set_at')))
         old = next((x for x in matches if x[0] not in seen), None)
         if old:
             seen.add(old[0])
-            if (old[1] == 'rebuilt' or copy) and row['lifted_at'] and (not old[3] or old[2] != row['lifted_head']):
-                c.execute('UPDATE pr_holds SET lifted_at=?,lifted_by=?,lifted_head=?,lift_reason=? WHERE id=?',
-                          (row['lifted_at'], row['lifted_by'], row['lifted_head'], row['lift_reason'], old[0]))
+            if (old[1] == 'rebuilt' or copy) and row['lifted_at'] and (
+                    not old[3] or old[2] != row['lifted_head'] or old[4] != row['operator_heads']):
+                c.execute('UPDATE pr_holds SET lifted_at=?,lifted_by=?,lifted_head=?,lift_reason=?,operator_heads=? WHERE id=?',
+                          (*(row[k] for k in ('lifted_at','lifted_by','lifted_head','lift_reason','operator_heads')), old[0]))
         else:
             columns = row.keys()[1:]
             seen.add(c.execute(f"INSERT INTO pr_holds({','.join(columns)}) VALUES({','.join('?' * len(columns))})",

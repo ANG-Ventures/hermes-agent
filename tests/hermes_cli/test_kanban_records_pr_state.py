@@ -1,5 +1,6 @@
 """D1 A4: the actual records verbs, comment writes and multi-board reads."""
 import json
+import os
 import sqlite3
 
 import pytest
@@ -298,3 +299,115 @@ def test_operator_files_with_a_bom_are_read(home):
                                      set_by='reader')]), encoding='utf-8-sig')
     assert cli('hold', 'set', '--batch', str(path)) == 0
     assert [h.reason for h in held(B)] == ['why']
+
+
+@pytest.mark.parametrize('first', ['grant', 'operator'])
+def test_operator_release_outlives_a_grant_release(home, first):
+    """83dc926c3101: the row kept one release, so revoking the grant also undid the operator's for the other head."""
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        steps = [lambda: grants._child_comment(tid, stamp(release=True), gid),
+                 lambda: kb.add_comment(c, tid, 'apollo', stamp(B, release=True))]
+        for step in steps if first == 'grant' else reversed(steps):
+            step()
+        assert not held(A) and not held(B, carried=A)   # the grant's release stands while it lives
+        assert grants.ksg.revoke(c, gid) == 1
+        assert not held(B, carried=A)
+        assert held(A) and held('c' * 40, carried=A)
+
+
+def test_operator_release_keeps_a_live_grant_release_of_another_head(home):
+    from tests.hermes_cli import test_kanban_sign_grants as grants
+    with (home / 'config.yaml').open('a') as f:
+        f.write("kanban: {sign_grants: 'on'}\n")
+    other = 'c' * 40
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='signed')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        gid = grants._mint(tid, verbs=['approve', 'release'])['grant_id']
+        grants._child_comment(tid, stamp(other, release=True), gid)
+        kb.add_comment(c, tid, 'apollo', stamp(B, release=True))
+        assert not held(other, carried=A) and not held(B, carried=A) and held(A)
+        assert grants.ksg.revoke(c, gid) == 1
+        assert held(other, carried=A) and not held(B, carried=A)
+
+
+@pytest.mark.parametrize('kind', ['machine', ' Machine ', 'MACHINE', 'machine '])
+def test_machine_is_read_as_the_review_writer_reads_it(home, kind):
+    """fbb8c4d42fb2: another spelling of machine released an approval hold and a card hold."""
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='machine')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', stamp(operator_kind=kind, release=True))
+        assert [h.blocks for h in held()] == ['all']
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: wait')
+        kb.add_comment(c, tid, 'apollo', 'merge-hold: release\n' + stamp(operator_kind=kind))
+        assert [h.blocks for h in held()] == ['all', 'derived']
+
+
+@pytest.mark.parametrize('proof', ['worker_run', 'machine', 'unverified'])
+def test_only_the_operator_proof_records_a_change(home, monkeypatch, capsys, proof):
+    """f454833207aa: any caller's claim became the first row of a head, and the first row is final."""
+    from hermes_cli import kanban_records_pr_state as state
+    args = ('change-set', PR, '--head', A, '--merge-base', B, '--base-ref', 'main')
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('someone', proof))
+    assert cli(*args, '--change-id', PR + ':' + B, '--proof', 'same_change', '--from-head', B) != 0
+    assert proof in capsys.readouterr().err and state.change_of(REPO, 11, A) is None
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('default', 'operator'))
+    assert cli(*args, '--change-id', PR + ':' + A, '--proof', 'first') == 0
+    assert state.change_of(REPO, 11, A).proof == 'first'
+
+
+def _run_here(c, tid):
+    """Make this process the worker of the card's current run, as the dispatcher stamps it."""
+    from hermes_cli.kanban_db_dispatch import _process_fingerprint
+    run = kb.get_task(c, tid).current_run_id
+    c.execute('UPDATE task_runs SET worker_pid=?, worker_started_at=? WHERE id=?',
+              (os.getpid(), _process_fingerprint(os.getpid()), run))
+    assert rec.own_run(c, tid) == run
+    return run
+
+
+@pytest.mark.parametrize('reviews', ['off', 'on'])
+def test_review_run_cannot_order_the_pr_it_reviews(home, monkeypatch, reviews):
+    """cd1668082997: a dispatched review run is the card's current run too."""
+    from hermes_cli import kanban_records_pr_state as state
+    boards.switch(home, holds='on', links='on', prs='on', reviews=reviews)
+    monkeypatch.setattr(rec, 'caller_proof', lambda: ('worker', 'worker_run'))
+    with kb.connect_closing() as c:
+        tid = kb.create_task(c, title='ordered', assignee='builder')
+        prs.krp._link(c, tid, prs.krp._one_ref(PR), role='implements', source='opened')
+        assert kb.claim_task(c, tid)
+        run = _run_here(c, tid)
+        kb.add_comment(c, tid, 'builder', 'lands-after: x/y#7', run_id=run)
+        assert cli('lands-after', PR, 'x/y#8') == 0
+        assert kb.request_review(c, tid, summary='ready', reviewer='critic', expected_run_id=run)
+        c.execute('UPDATE task_runs SET worker_pid=NULL')   # the builder's process is gone
+        assert kb.claim_review_task(c, tid)
+        run = _run_here(c, tid)
+        kb.add_comment(c, tid, 'critic', 'lands-after: x/y#9', run_id=run)
+        assert cli('lands-after', PR, 'x/y#10') != 0
+        assert [link.to_number for link in state.links(REPO, 11)] == [7, 8]
+
+
+def test_import_keeps_the_earlier_release_in_the_cards_comments(home, tmp_path):
+    """45072728cc4c: the import reopens the hold. Who released it, at which head and when comes with the card."""
+    from hermes_cli.kanban_transfer import export_board, import_board
+    kb.create_board('src')
+    release = stamp(B, release=True)
+    with kb.connect_closing(board='src') as c:
+        tid = kb.create_task(c, title='import', board='src')
+        kb.add_comment(c, tid, 'apollo', stamp(hold=True))
+        kb.add_comment(c, tid, 'apollo', release)
+        (h,) = c.execute('SELECT lifted_by, lifted_at, lifted_head FROM pr_holds').fetchall()
+        assert (h[0], h[2]) == ('apollo', B) and not held(B, carried=A)
+    board = import_board(export_board('src', str(tmp_path / 'x.tar.gz'))['archive'])['board']
+    with kb.connect_closing(board=board) as c:
+        assert [h.board for h in held(B, carried=A)] == [board]
+        assert (h[0], release, h[1]) in [(x.author, x.body, x.created_at) for x in kb.list_comments(c, tid)]

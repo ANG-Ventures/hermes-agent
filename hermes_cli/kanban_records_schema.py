@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS pr_holds (
     lifted_head  TEXT,              -- a lift is for this head only; NULL = every head
     lift_reason  TEXT,
     held_head    TEXT,              -- approval stamp; NULL = every head
+    operator_heads TEXT,            -- heads an operator released, space separated: these outlive a grant's lift
     CHECK ((repo IS NOT NULL AND number IS NOT NULL) OR task_id IS NOT NULL)
 );
 CREATE INDEX IF NOT EXISTS idx_pr_holds_pr ON pr_holds(repo, number, id);
@@ -327,6 +328,7 @@ TABLES_SQL = D1_SQL + D2_SQL + D3_SQL
 # SCHEMA_SQL's CREATE TABLE, as are the others in theirs; the DDL must match.
 COLUMNS = (
     ("pr_holds", "held_head", "held_head TEXT"),
+    ("pr_holds", "operator_heads", "operator_heads TEXT"),
     ("close_conditions", "seq", "seq INTEGER"),
     ("tasks", "close_kind", "close_kind TEXT"),
     ("tasks", "assignee_actor", "assignee_actor TEXT"),
@@ -514,9 +516,10 @@ def mark_imported(conn: sqlite3.Connection, slug: str, source_board_id: Optional
                  "WHERE card_kind IS NULL")
     for table in ("pr_verdicts", "decisions", "close_conditions"):
         conn.execute(f"UPDATE {table} SET proof = 'imported'")
-    # Keep the hold, but only a fresh, locally authorized release can lift it.
+    # Keep the hold, but only a fresh, locally authorized release can lift it. The earlier release stays readable:
+    # a card's hold is lifted by a comment only, and the card's comments come with it.
     conn.execute("UPDATE pr_holds SET set_proof = 'imported', lifted_at = NULL, lifted_by = NULL, "
-                 "lifted_head = NULL, lift_reason = NULL")
+                 "lifted_head = NULL, lift_reason = NULL, operator_heads = NULL")
     conn.execute("UPDATE card_prs SET source = 'imported'")
     conn.execute("UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL")
     conn.execute("DELETE FROM board_identity")
