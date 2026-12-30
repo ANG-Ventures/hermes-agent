@@ -107,10 +107,14 @@ def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S) -> bo
     died before it did or was stopped by a reader or a lock; then their words out of the search index, which no delete
     does itself -> whether the index is done. A read each when nothing is due."""
     _finish_due(store)
-    if done := store.maintenance.scrub_index(budget_s=index_budget_s):
+    done = False
+    try:
+        done = store.maintenance.scrub_index(budget_s=index_budget_s)
+    finally:
+        if not done:  # also when the disk filled up: what the pass wrote to the log is given back
+            store.maintenance.scrub_wal(settle=False)
+    if done:
         _finish_due(store)
-    else:
-        store.maintenance.scrub_wal(settle=False)  # a pass writes its index twice over: the log must not keep it all
     return done
 
 
@@ -127,12 +131,17 @@ def spawn_tree_folder(session_id: str) -> str:
 def _remove_spawn_trees(store_home: str | Path, session_ids: Sequence[str]) -> None:
     """The snapshots hold what the chat's subagents were asked and answered. Two ids can share a folder (``a.b`` and
     ``a_b``), so each snapshot says itself whose it is, and only the deleted chat's own go: one that cannot be read
-    stays, and so does the folder while anything is in it."""
+    stays, and so does the folder while anything is in it. A symlink on the way may lead to another profile's snapshots,
+    of a chat with the same id: nothing behind one is touched."""
     for session_id in session_ids:
         folder = Path(store_home) / "spawn-trees" / spawn_tree_folder(session_id)
-        if folder.is_symlink() or not folder.is_dir():
+        if not folder.is_dir():
             continue
         try:
+            if folder.resolve() != Path(store_home).resolve() / "spawn-trees" / folder.name:
+                logger.warning("the delegation snapshots of the deleted session %s stay: %s is behind a symbolic link",
+                               session_id, folder)
+                continue
             for snapshot in folder.glob("*.json"):
                 try:
                     if json.loads(snapshot.read_text(encoding="utf-8"))["session_id"] == session_id:
@@ -140,7 +149,7 @@ def _remove_spawn_trees(store_home: str | Path, session_ids: Sequence[str]) -> N
                 except (OSError, ValueError, KeyError, TypeError) as exc:
                     logger.warning("%s stays: it could not be read or removed, and may be of the deleted session %s: %s",
                                    snapshot, session_id, exc)
-            (folder / "_index.jsonl").unlink(missing_ok=True)  # it quotes the goals; the list then reads the snapshots
+            (folder / "_index.jsonl").unlink(missing_ok=True)  # it quotes the goals; the list reads what it no longer names
             if not any(folder.iterdir()):
                 folder.rmdir()
         except OSError as exc:

@@ -1,4 +1,4 @@
-"""The deletion fence: retired-id checks, retirement of sessions with their receipts and routes."""
+"""The deletion fence: retired-id checks, retirement of sessions with their receipts and routes; clearing a transcript."""
 
 
 import json
@@ -8,9 +8,11 @@ import uuid
 import weakref
 from persistence.core.errors import AuthorityRefusal
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TEXT_PREFIXES
+from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
 from persistence.core.canonical import canonical_json as _json
 from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
+from persistence.sqlite.conversation._store.messages_sql import _RESET_COUNTERS_SQL
 
 
 RETIRED_PREFIX = 'gateway.retired_session.v1.'
@@ -168,16 +170,31 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
         # Not for an empty chat: a pass over the indexes rewrites them whole.
         if conn.execute('SELECT 1 FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) LIMIT 1',
                         (json.dumps(list(session_ids)),)).fetchone():
-            _mark_due(conn, INDEX_SCRUB_DUE)
+            mark_index_scrub_due(conn)
 
 
 def mark_wal_scrub_due(conn):
     _mark_due(conn, WAL_SCRUB_DUE)
 
 
+def mark_index_scrub_due(conn):
+    _mark_due(conn, INDEX_SCRUB_DUE)
+
+
 def _mark_due(conn, key):
     conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                  (key, uuid.uuid4().hex))
+
+
+def clear_messages(holder, session_id):
+    """Delete every row of a session and zero its message and tool-call counters; no write guard applies. The words
+    leave the search indexes as after a delete: a later one finds no row left to ask that for."""
+    def _do(conn):
+        if conn.execute('DELETE FROM messages WHERE session_id = ?', (session_id,)).rowcount:
+            mark_index_scrub_due(conn)
+        conn.execute(_RESET_COUNTERS_SQL, (session_id,))
+        _recompute_effective_last_active_for_session(conn, session_id)
+    holder._execute_write(_do)
 
 
 def _in_files(conn, session_ids):

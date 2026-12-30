@@ -41,7 +41,7 @@ from ..conversation._store.sessions import _cwd_prefix_clause, _end_and_bump, _s
 from ..conversation._store.sql_common import _CONTINUATION_EDGE_SQL, _not_pinned_sql
 from ..conversation._store.write_guards import _guarded_ids, _write_guards_reject
 from ..gateway._routes import _sql_session_last_active
-from ._index_scrub import scrub_index_step
+from ._index_scrub import CHECKPOINT_STEPS, room_for_steps, scrub_index_step
 from ._portability import SessionPortability
 from ._retirement import prune_retired_tombstones
 from ._settled_results import compact_settled_results, settled_results_due
@@ -638,7 +638,11 @@ class SQLiteSessionMaintenance(SessionPortability):
             if holder._fts_stale:  # set aside as damaged: its rebuild drops the words, and no merge may touch it
                 return False
             deadline = time.monotonic() + budget_s
+            step = 0
             while True:
+                if step % CHECKPOINT_STEPS == 0 and not room_for_steps(holder):
+                    return False
+                step += 1
                 began = time.monotonic()
                 try:
                     if holder._execute_write(scrub_index_step, patience_s=_INDEX_SCRUB_PATIENCE_S):

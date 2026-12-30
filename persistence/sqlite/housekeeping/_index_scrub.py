@@ -14,21 +14,52 @@ before 3.42 cannot read an index it touched.
 from __future__ import annotations
 
 import json
+import logging
+import shutil
+from functools import partial
+from pathlib import Path
 
 from .._schema import _FTS_TABLES
+from .._side_checkpoint import truncating_checkpoint
 from ..conversation._store.retirement import INDEX_SCRUB_DUE, mark_wal_scrub_due
 
-__all__ = ["scrub_index_step"]
+__all__ = ["CHECKPOINT_STEPS", "room_for_steps", "scrub_index_step"]
+
+logger = logging.getLogger("hermes_state")
 
 #: How far the pass is: ``{"mark": the due mark it answers, "left": [table, ...], "begun": whether the first one is}``.
 PASS_KEY = "fts.scrub.pass.v1"
 #: Index pages one step writes: 12 ms of write lock at the median, 26 ms at most, on a 330 MB pair of indexes.
 STEP_PAGES = 100
+#: Steps between two looks at the disk and the ``-wal`` (``room_for_steps``); they add some 40 MB to it.
+CHECKPOINT_STEPS = 20
+#: The size of a ``-wal`` that could not be emptied, because a reader holds it, at which the pass waits.
+WAL_BYTES_MAX = 64 << 20
+#: Free disk below which the pass waits.
+FREE_BYTES_MIN = 256 << 20
+#: How long emptying the ``-wal`` may hold other writers up while it waits for a reader.
+_CHECKPOINT_WAIT_MS = 20
 
 
 def _present(conn) -> list[str]:
     names = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     return [table for table in _FTS_TABLES if table in names]
+
+
+def room_for_steps(holder) -> bool:
+    """Whether the next ``CHECKPOINT_STEPS`` steps may run. A pass writes its indexes several times over, all of it
+    through the ``-wal``, and a full disk stops every write to the store: so the log is emptied here, and a disk without
+    room or a reader that holds the log ends the tick. A PASSIVE checkpoint alone does not do: SQLite starts the log over
+    only at a write that finds all of it copied, and beside other writers none does."""
+    emptied = holder._try_wal_checkpoint(partial(truncating_checkpoint, wait_ms=_CHECKPOINT_WAIT_MS))
+    free = shutil.disk_usage(holder.db_path.parent).free
+    if free < FREE_BYTES_MIN:
+        logger.warning("The words of deleted sessions stay in the search index of %s for now: clearing them needs %d MB "
+                       "of free disk and %d MB are free. It goes on by itself when there is room",
+                       holder.db_path, FREE_BYTES_MIN >> 20, free >> 20)
+        return False
+    wal = Path(f"{holder.db_path}-wal")
+    return bool(emptied) or not wal.exists() or wal.stat().st_size <= WAL_BYTES_MAX
 
 
 def scrub_index_step(conn) -> bool:

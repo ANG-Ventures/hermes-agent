@@ -23,6 +23,7 @@ from gateway.platforms.api_server_run_idempotency import RunIdempotencyStore, fo
 from gateway.platforms.api_server_runs import _scrub_stores
 from gateway.run_housekeeping_disk import housekeeping_settled_results
 from persistence import AuthorityRefusal, StoreContention
+from persistence.authority.runtime import SessionGone
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite.authority.runtime import SQLiteSessionRuntimeRepository
 from persistence_assembly import close_stores_under, open_persistence, profile_scope
@@ -405,15 +406,23 @@ def test_a_profile_with_a_gateway_of_its_own_loses_the_run_from_its_own_store(tm
     runs.close()
 
 
+def _delete_through_session_mutate(store, session_id):
+    removed = store.sessions.delete(session_id, media_root=str(store.scope.profile_dir / 'media'))
+    session_retention.session_gone(store, SessionGone(removed, 'delete'))
+    return removed
+
+
 @pytest.mark.asyncio
-async def test_a_locked_answer_store_is_tried_again_by_every_tick(served, owner, tmp_path):
+@pytest.mark.parametrize('delete', [sessions_cmd._delete, _delete_through_session_mutate], ids=['a verb', 'session.mutate'])
+async def test_a_locked_answer_store_is_tried_again_by_every_tick(served, owner, tmp_path, delete):
     """Nobody may ask for the answer again, so the delete stays due until the store could be opened."""
     app, _calls = served
     async with TestClient(TestServer(app)) as client:
         first, _ = await _ask(client, 'heron')
         with closing(sqlite3.connect(tmp_path / 'response_store.db', isolation_level=None)) as locker:
             locker.execute('BEGIN IMMEDIATE')
-            assert sessions_cmd._delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
+            assert delete(owner.persistence, first.headers['X-Hermes-Session-Id'])
+            assert owner.persistence.maintenance.scrub_due()
             for _tick in range(3):
                 housekeeping_settled_results()
                 assert owner.persistence.maintenance.scrub_due() and _held(tmp_path, 'answer heron')

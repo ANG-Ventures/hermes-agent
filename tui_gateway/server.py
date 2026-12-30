@@ -1875,8 +1875,8 @@ def _spawn_tree_session_dir(session_id: str):
     return d
 
 
-# Per-session append-only JSONL index so `spawn_tree.list` needn't read every snapshot; a cache — a lost
-# line just means list() falls back to a directory scan.
+# Per-session append-only JSONL index so `spawn_tree.list` needn't read every snapshot; a cache — list()
+# reads the snapshot of a lost line itself.
 # Read by `spawn_tree.list` so scanning doesn't require reading every full snapshot file (Copilot review on
 # #14045). One JSON object per line.
 _SPAWN_TREE_INDEX = "_index.jsonl"

@@ -446,7 +446,7 @@ class SessionMaintenance(Protocol):
         ...
 
     def scrub_index(self, *, budget_s: float) -> bool:
-        """Take the words of chats a user deleted, in any process, out of the store's search index -> whether none is left there. It works in short writes, off the write lock for as long as it was on it, and stops after about ``budget_s`` seconds; the next call, of any process, carries on. One that finishes makes ``scrub_due`` true again: the index's old pages are still in the write-ahead log. True at once when no delete is waiting, and on a store whose index keeps nothing of a deleted row."""
+        """Take the words of chats a user deleted or cleared, in any process, out of the store's search index -> whether none is left there. It works in short writes, off the write lock for as long as it was on it, and stops after about ``budget_s`` seconds; the next call, of any process, carries on. It does nothing while the disk is short of room. One that finishes makes ``scrub_due`` true again: the index's old pages are still in the write-ahead log. True at once when no delete is waiting, and on a store whose index keeps nothing of a deleted row."""
         ...
 
     def compact_settled_results(self) -> int:

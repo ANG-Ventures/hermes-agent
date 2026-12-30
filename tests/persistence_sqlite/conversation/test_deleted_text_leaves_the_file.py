@@ -199,6 +199,34 @@ def test_a_chat_that_shares_the_folder_of_a_deleted_one_keeps_its_snapshots(stor
     assert not any(SAID in path.read_text() for path in (tmp_path / "spawn-trees" / "chat_one").iterdir())
 
 
+def test_a_snapshot_folder_that_leads_to_another_profile_is_left_alone(store, tmp_path, caplog):
+    """The same chat id can be in both profiles."""
+    theirs = tmp_path / "profiles" / "b" / "spawn-trees"
+    (theirs / "one").mkdir(parents=True)
+    (theirs / "one" / "1.json").write_text(json.dumps({"session_id": "one", "subagents": [{"goal": KEPT}]}))
+    (tmp_path / "spawn-trees").symlink_to(theirs)
+    store.sessions.create(NewSession(session_id="one", source="tui"))
+    after_sessions_removed(store, tmp_path, store.sessions.delete("one", media_root=str(tmp_path / "media")), reason="delete")
+    assert [path.name for path in (theirs / "one").iterdir()] == ["1.json"]
+    assert "behind a symbolic link" in caplog.text
+
+
+def test_the_list_names_every_snapshot_left_after_a_delete_in_a_shared_folder(store, tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    save, listing = server._methods["spawn_tree.save"], server._methods["spawn_tree.list"]
+
+    def saved(session_id, finished_at):
+        assert "error" not in save(1, {"session_id": session_id, "finished_at": finished_at, "subagents": [{"goal": "x"}]})
+    store.sessions.create(NewSession(session_id="a_b", source="tui"))
+    for finished_at, session_id in enumerate(("a.b", "a_b", "a.b"), start=1):
+        saved(session_id, finished_at)
+    after_sessions_removed(store, tmp_path, store.sessions.delete("a_b", media_root=str(tmp_path / "media")), reason="delete")
+    saved("a.b", 4)
+    entries = listing(1, {"session_id": "a.b"})["result"]["entries"]
+    assert [(entry["session_id"], entry["finished_at"], entry["count"]) for entry in entries] == [
+        ("a.b", 4, 1), ("a.b", 3, 1), ("a.b", 1, 1)]
+
+
 @pytest.mark.parametrize("other", ["half written", "saved during the cleanup", "behind a symlink"])
 def test_only_a_snapshot_that_names_the_deleted_chat_goes(store, tmp_path, monkeypatch, other):
     store.sessions.create(NewSession(session_id="chat_one", source="tui"))

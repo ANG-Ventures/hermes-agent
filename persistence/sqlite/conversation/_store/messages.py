@@ -46,7 +46,7 @@ from persistence.sqlite.conversation._store.identity import (
 from persistence.sqlite.conversation._store.messages_sql import (
     ACTIVE_CLONES_SQL, ACTIVE_USER_ROW_BY_UID_SQL, DISPLAY_VISIBLE_SQL, _ACTIVE_IDS_SQL, _ARCHIVE_ACTIVE_SQL, _BUMP_GENERATION_SQL, _DELETE_COMPRESSION_LOCK_SQL,
     _DISPLAY_ACTIVE_CLAUSE, _DISPLAY_INDEX_MISSING_SQL, _DISPLAY_META_ROW_SQL, _INSERT_MESSAGE_SQL, _INVALID,
-    _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _PRESCAN_COLUMNS, _RECONCILE_KEY_COLUMNS, _RESET_COUNTERS_SQL, _SET_CODEX_REASONING_SQL,
+    _LIVE_IDENTITY_SQL, _MESSAGE_SCHEMA_KEYS, _MESSAGE_WRITE_COLUMNS, _PRESCAN_COLUMNS, _RECONCILE_KEY_COLUMNS, _SET_CODEX_REASONING_SQL,
     _SET_COUNTERS_SQL, _SET_DISPLAY_META_SQL, _SHADOWED_CHECKPOINT_ROWS_SQL, _TIMESTAMP_EPS, _TURN_LEASE_ROW_SQL,
     _coerce_timestamp, _lineage_rows_sql, _max_active_timestamp, _min_timestamp, _parse_tool_calls, _scrub_surrogates, _stale_holder,
     _stamp_compaction_summary_timestamps, _tool_calls_count, _tool_calls_len, logger,
@@ -739,15 +739,6 @@ def replace_messages(holder: StoreHolder, session_id: str, messages: list[dict[s
             conn, session_id, messages, active_only=active_only, archive_dropped=archive_dropped,
             reject_active_turn_lease=reject_active_turn_lease)
     _execute_transcript_write(holder, _do, messages)
-
-
-def clear_messages(holder: StoreHolder, session_id: str) -> None:
-    """Delete every row of a session and zero its message and tool-call counters; no write guard applies."""
-    def _do(conn):
-        conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
-        conn.execute(_RESET_COUNTERS_SQL, (session_id,))
-        _recompute_effective_last_active_for_session(conn, session_id)
-    holder._execute_write(_do)
 
 
 def replace_messages_in_transaction(holder: StoreHolder, conn, session_id: str, messages: list[dict[str, Any]], *,

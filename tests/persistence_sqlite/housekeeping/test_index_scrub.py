@@ -1,16 +1,22 @@
 """The words of a deleted chat leave the full-text indexes of ``state.db``: FTS5 keeps a deleted row's words, their
 positions and its own delete marker in the segments of the index until those are merged."""
+import random
+import shutil
 import sqlite3
 from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
 from gateway.run_housekeeping_disk import housekeeping_settled_results
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
+from persistence.sqlite import _side_checkpoint
+from persistence.sqlite.conversation._store import retirement
 from persistence.sqlite.housekeeping import _index_scrub, maintenance
 from persistence_assembly import open_persistence, profile_scope
 from session_retention import after_sessions_removed, finish_deletes
+from sqlite_support import is_sqlite_wal_reset_vulnerable
 from tests.fixtures.storage_holder import raw_holder
 
 INDEXES = ("messages_fts", "messages_fts_trigram")
@@ -172,3 +178,179 @@ def test_what_leaves_no_words_or_is_not_the_users_delete_starts_no_pass(store, t
         store.sessions.end(session_id, "done")
         assert store.maintenance.prune_sessions(older_than_days=0, media_root=str(tmp_path / "media")).deleted_ids
     assert store.maintenance.scrub_index(budget_s=0)
+
+
+def _fill(store, messages=40):
+    """Indexes of a few MB, each in one segment that every pass has to rewrite."""
+    text = random.Random(1)
+    for _ in range(messages):
+        store.messages.append("kept", NewMessage(role="user", content=" ".join(f"{text.getrandbits(40):x}" for _ in range(5000))))
+
+
+def _wal(home):
+    return (home / "state.db-wal").stat().st_size
+
+
+def _index_due(store):
+    return raw_holder(store).get_meta_committed("fts.scrub.due.v1") is not None
+
+
+def _wal_peak(store, home, monkeypatch, passes):
+    """The largest ``-wal`` beside a pass; the store's own checkpoint, every 50 writes, is off. A message is written
+    during each checkpoint of the pass and is not copied by it (the read holds it back, as a commit in the middle of the
+    copy does): the next step then finds a log that is not all copied."""
+    holder, step, peak = raw_holder(store), maintenance.scrub_index_step, [0]
+    passive = _side_checkpoint.passive_checkpoint
+    monkeypatch.setattr(holder, "_kick_wal_checkpoint", lambda: None)
+
+    def beside_a_message(*args):
+        with closing(sqlite3.connect(home / "state.db", isolation_level=None)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT COUNT(*) FROM state_meta").fetchone()
+            store.messages.append("kept", NewMessage(role="user", content="a later line"))
+            passive(*args)
+    monkeypatch.setattr(_side_checkpoint, "passive_checkpoint", beside_a_message)
+
+    def measured(conn):
+        peak[0] = max(peak[0], _wal(home))
+        return step(conn)
+    monkeypatch.setattr(maintenance, "scrub_index_step", measured)
+    done = [store.maintenance.scrub_index(budget_s=600) for _ in range(passes)]
+    return max(peak[0], _wal(home)), done
+
+
+needs_wal = pytest.mark.skipif(is_sqlite_wal_reset_vulnerable(), reason="the store keeps no -wal on this SQLite")
+
+
+def test_a_step_stops_long_before_the_index_is_merged(store, tmp_path):
+    """A step holds the write lock for as long as it writes."""
+    _fill(store)
+    _delete(store, tmp_path, "gone")
+    steps = 1
+    while not raw_holder(store)._execute_write(_index_scrub.scrub_index_step):
+        steps += 1
+    assert steps > 10
+
+
+def test_a_pass_is_off_the_write_lock_for_as_long_as_it_was_on_it(store, monkeypatch):
+    now, slept, held = [0.0], [], iter([0.01, 0.2, 0.03])
+
+    def step(conn):
+        took = next(held, None)
+        now[0] += took or 0
+        return took is None
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+    raw_holder(store)._execute_write(retirement.mark_index_scrub_due)
+    monkeypatch.setattr(raw_holder(store), "_execute_write", lambda fn, **_: fn(None))
+    monkeypatch.setattr(maintenance, "scrub_index_step", step)
+    monkeypatch.setattr(maintenance, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    assert store.maintenance.scrub_index(budget_s=60)
+    assert slept == pytest.approx([0.01, 0.2, 0.03])
+
+
+def test_no_merge_touches_an_index_set_aside_as_damaged(store, tmp_path, monkeypatch):
+    _delete(store, tmp_path, "gone")
+    monkeypatch.setattr(raw_holder(store), "_fts_stale", True)
+    monkeypatch.setattr(maintenance, "scrub_index_step", lambda conn: pytest.fail("a merge on a damaged index"))
+    assert not store.maintenance.scrub_index(budget_s=60) and _index_due(store)
+
+
+def test_a_pass_does_not_answer_for_a_chat_deleted_after_its_index_was_done(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(_index_scrub, "STEP_PAGES", 1)
+    _chat(store, "gone too", "plover")
+    gone = _rows_of(store, "gone") | _rows_of(store, "gone too")
+    _delete(store, tmp_path, "gone")
+    holder = raw_holder(store)
+    while '"left": ["messages_fts_trigram"], "begun": true' not in (holder.get_meta_committed(_index_scrub.PASS_KEY) or ""):
+        assert not store.maintenance.scrub_index(budget_s=0)
+    _delete(store, tmp_path, "gone too")
+    while not store.maintenance.scrub_index(budget_s=0):
+        pass
+    assert not _index_due(store)
+    for index in INDEXES:
+        assert not gone & _rows_in_index(tmp_path, index)
+
+
+def test_a_cleared_chat_that_is_then_deleted_leaves_no_words(store, tmp_path):
+    kept = _rows_of(store, "kept")
+    store.messages.clear_transcript("gone")
+    _delete(store, tmp_path, "gone")
+    housekeeping_settled_results()
+    for index in INDEXES:
+        assert _rows_in_index(tmp_path, index) == kept
+    assert _held(tmp_path, "heron") == []
+
+
+@needs_wal
+def test_a_pass_keeps_the_write_ahead_log_small(store, tmp_path, monkeypatch):
+    monkeypatch.setattr(maintenance, "CHECKPOINT_STEPS", 2, raising=False)
+    _fill(store)
+    _delete(store, tmp_path, "gone")
+    size = (tmp_path / "state.db").stat().st_size
+    peak, done = _wal_peak(store, tmp_path, monkeypatch, passes=1)
+    assert done == [True] and peak < size / 3
+
+
+@needs_wal
+def test_a_pass_waits_for_a_reader_that_holds_the_log(store, tmp_path, monkeypatch):
+    """No checkpoint gets past what an open read may still need, so every further step would only add to the log."""
+    monkeypatch.setattr(maintenance, "CHECKPOINT_STEPS", 2, raising=False)
+    monkeypatch.setattr(_index_scrub, "WAL_BYTES_MAX", 400_000, raising=False)
+    _fill(store)
+    _delete(store, tmp_path, "gone")
+    with closing(sqlite3.connect(tmp_path / "state.db", isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        reader.execute("SELECT COUNT(*) FROM messages").fetchone()
+        peak, done = _wal_peak(store, tmp_path, monkeypatch, passes=5)
+        assert done == [False] * 5 and peak < (tmp_path / "state.db").stat().st_size / 3
+    assert finish_deletes(store, index_budget_s=600) and _held(tmp_path, "heron") == []
+
+
+@needs_wal
+def test_an_unfinished_pass_leaves_an_empty_log(store, tmp_path):
+    _fill(store)
+    _delete(store, tmp_path, "gone")
+    assert not finish_deletes(store, index_budget_s=0)
+    assert _index_due(store) and _wal(tmp_path) == 0
+
+
+def test_a_disk_short_of_room_puts_the_pass_off(store, tmp_path, monkeypatch, caplog):
+    _delete(store, tmp_path, "gone")
+    before = _rows_in_index(tmp_path, "messages_fts")
+    with monkeypatch.context() as short:
+        short.setattr(shutil, "disk_usage", lambda _path: SimpleNamespace(total=1 << 40, used=0, free=200 << 20))
+        housekeeping_settled_results()
+    assert _index_due(store) and _rows_in_index(tmp_path, "messages_fts") == before
+    line, = [record.getMessage() for record in caplog.records if "free disk" in record.getMessage()]
+    assert "200 MB are free" in line and "heron" not in line
+    housekeeping_settled_results()
+    assert not _index_due(store) and _held(tmp_path, "heron") == []
+
+
+@needs_wal
+def test_a_disk_that_fills_during_a_pass_takes_messages_again_after_it(store, tmp_path, monkeypatch):
+    """A disk with room for a ``-wal`` of 1 MB: past that every write fails, a pass's and a message's alike."""
+    monkeypatch.setattr(_index_scrub, "STEP_PAGES", 20)
+    _fill(store)
+    _delete(store, tmp_path, "gone")
+    holder = raw_holder(store)
+    write, full = holder._execute_write, []
+
+    def on_a_small_disk(fn, *args, **kwargs):
+        if _wal(tmp_path) > 1 << 20:
+            full.append(fn)
+            raise sqlite3.OperationalError("database or disk is full")
+        return write(fn, *args, **kwargs)
+    monkeypatch.setattr(holder, "_execute_write", on_a_small_disk)
+    monkeypatch.setattr(holder, "_kick_wal_checkpoint", lambda: None)
+    housekeeping_settled_results()
+    assert full and _index_due(store)
+    store.messages.append("kept", NewMessage(role="user", content="a line after the disk was full"))
+    for _tick in range(100):
+        if not _index_due(store):
+            break
+        housekeeping_settled_results()
+    assert not _index_due(store) and _held(tmp_path, "heron") == []
