@@ -571,9 +571,24 @@ def _store_stops(authority, turns, cause, restart_id=lambda: None):
         except Exception:  # health: allow BLE001 -- a turn stops with or without its record
             logger.warning('Stop cause %s of %d turn(s) not stored', cause, len(turns), exc_info=True)
     try:
-        spawn_context_thread(write, name='turn-stop-cause').start()
+        writer = spawn_context_thread(write, name='turn-stop-cause')
+        writer.start()
     except RuntimeError:  # no thread to be had: the Stop still goes out
         logger.warning('Stop cause %s of %d turn(s) not stored', cause, len(turns), exc_info=True)
+        return
+    for session_id, _generation in turns:
+        authority.sessions[session_id].stop_write = writer
+
+
+# How long a turn's settlement waits for a stuck store to take the cause of its stop.
+_STOP_WRITE_PATIENCE_S = 2.0
+
+
+def await_stop_write(live):
+    """Settlement (worker thread): an ended turn takes no cause, so its end is written after the cause of its stop."""
+    writer = getattr(live, 'stop_write', None)
+    if writer is not None:
+        writer.join(_STOP_WRITE_PATIENCE_S)
 
 
 def stop_managed_turns(runner, reason=None):

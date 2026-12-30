@@ -198,6 +198,23 @@ async def test_a_store_that_does_not_take_the_write_does_not_delay_the_exit(tmp_
 
 
 @pytest.mark.asyncio
+async def test_a_turn_that_ends_at_once_still_keeps_its_cause(tmp_path, monkeypatch):
+    """The idle cut's turn ends right after its note: the cause is written before the end, however slow its thread is."""
+    turn = Running(tmp_path, monkeypatch)
+    facts = type(turn.authority.persistence.turn_facts)
+    write = facts.stop_running
+
+    def slow(self, **kwargs):
+        time.sleep(0.5)
+        return write(self, **kwargs)
+    monkeypatch.setattr(facts, 'stop_running', slow)
+    with turn.db:
+        await turn.authority.interrupt(ACTOR, REF, await turn.start())
+        await turn.end()
+    assert turn.stopped() == [('user_stop', None)]
+
+
+@pytest.mark.asyncio
 async def test_a_stop_goes_out_when_no_thread_can_start(tmp_path, monkeypatch):
     turn = Running(tmp_path, monkeypatch)
     with turn.db:
@@ -333,8 +350,6 @@ async def test_a_oneshot_whose_client_died_is_not_a_persons_stop(tmp_path, monke
         authority.adopt_agent(ref.session_id, row['generation'], agent)
         claimed.set()
         assert await asyncio.to_thread(stopped.wait, 30)
-        # The write of the cause is not under test here: the turn ends once it is stored.
-        await async_wait_until(lambda: _rows(tmp_path, 'turn_facts')[0]['stop_cause'], what='the stop cause')
         return 'done'
     monkeypatch.setattr(session_finite, 'execute_finite_admission', execute)
     authority.persistence.admissions.admit(
