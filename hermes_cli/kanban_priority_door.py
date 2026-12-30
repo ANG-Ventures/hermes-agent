@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from contextlib import contextmanager
 
 _log = logging.getLogger(__name__)
@@ -113,6 +114,9 @@ def mark_asap_if_set(client, conn, hid, uid, task_id):
 # Durable (round 5, Prism 39f15c5b2c09): a restarted dispatcher still knows the old host of a card that moved, so it
 # withdraws there before enqueueing on the new one. A record lost anyway is recovered by lookup (enqueue_here).
 
+_published_lock = threading.Lock()
+
+
 def _published_path(conn):
     import hashlib
     from hermes_cli import kanban_priority_faults as faults
@@ -184,8 +188,8 @@ def enqueue_here(client, conn, hid, uid):
     invalid (owner record lost), the unit is found by lookup on the other hosts, withdrawn and enqueued again: our
     own placement disagreement is reconciled, never latched (round 5, Prism a51c53f3bd02 / 23ed3fd0945c)."""
     from hermes_cli import kanban_priority_faults as faults
-    units = load_published(conn)
-    for h, u in sorted(units):
+    withdrawn = set()
+    for h, u in sorted(load_published(conn)):
         if u == uid and h != hid:
             try:
                 client.withdraw("kanban", h, uid)
@@ -194,7 +198,7 @@ def enqueue_here(client, conn, hid, uid):
                 if hold:
                     raise UnitHeld(f"unit {uid} still waits on held host {h}: {hold}") from exc
                 raise
-            units.discard((h, u))
+            withdrawn.add((h, u))
     try:
         receipt = client.enqueue("kanban", hid, uid, *need())
     except client.AuthorizeRefused as exc:
@@ -206,10 +210,13 @@ def enqueue_here(client, conn, hid, uid):
                 raise UnitHeld(f"unit {uid} still waits on held host {stuck[0]}: {stuck[1]}") from exc
             raise
         receipt = client.enqueue("kanban", hid, uid, *need())
-    units.add((hid, uid))
-    # This pair is wanted again; an old auth-refused withdrawal must not remove the renewed unit next tick.
-    pending = [p for p in load_pending_withdrawals(conn) if (p["host"], p["unit_id"]) != (hid, uid)]
-    save_published(conn, units, pending_withdrawals=pending)
+    # A tick's starts run on one thread per host (kanban_dispatch_start): the record is read again, changed and
+    # written under one lock, or two starts each write back the record without the other's unit.
+    with _published_lock:
+        units = (load_published(conn) - withdrawn) | {(hid, uid)}
+        # This pair is wanted again; an old auth-refused withdrawal must not remove the renewed unit next tick.
+        pending = [p for p in load_pending_withdrawals(conn) if (p["host"], p["unit_id"]) != (hid, uid)]
+        save_published(conn, units, pending_withdrawals=pending)
     return receipt
 
 
