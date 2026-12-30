@@ -7,7 +7,8 @@ without the first only :func:`edits`, the collision check, runs.
   Linear (:func:`take_corrected`). Both changed it: held, until both have the same or a release (:func:`release`).
 * **Priority is not part of this.** It goes as on a board without the switch: the poll imports it, :func:`edits`' test holds a
   collision, and such a hold (:func:`_plain`) ends by a release alone. It waits while a text is held, whose hold names it only
-  when both changed it. A release decides what its hold names: the rest is judged, or imported, as with no hold.
+  when both changed it. A release decides what its hold names: the rest is judged, or imported, as with no hold. Only here
+  a release also decides a priority that was sent and never confirmed, whatever Linear shows of it.
 * **A hold is said in Linear**, in one comment on the issue (:func:`announce`), and its end in another one (:func:`_end_hold`).
   Its id is stored before the send, so a lost reply is sent again under the same id and there is never a second one.
 * **Comments** (``person_comments``). A person's edit or deletion of their own comment becomes a note on the card (:func:`note_changes`). Our
@@ -580,14 +581,13 @@ def _judge_again(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, rem
                 lo.status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
 
 
-def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, first: dict, stands: str,
-            held_priority: bool) -> dict:
+def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, first: dict, stands: str) -> dict:
     """``linear-release`` on a ``person_edits`` board: it settles the fields its hold names and nothing else; the next flush
     judges the rest, and a poll imports a priority that only the person changed. ``person``: Linear's go into the card,
     refused when the board cannot take one of them. ``agent``: Linear's become the baseline, so the board's go over them,
-    refused when one of those may not leave the board. A refusal changes nothing. ``first``: what Linear holds.
-    ``held_priority``: of ``lo.clear_conflict``, which does the same with one the hold names. A :data:`MISMATCH` names none,
-    but only it says that a priority of an unconfirmed send may be the board's own."""
+    refused when one of those may not leave the board. A refusal changes nothing. ``first``: what Linear holds. A
+    :data:`MISMATCH` names no field, but it settles the priority of an unconfirmed send as well, as its comment says, also
+    when Linear's never moved: else the next flush sends the board's over it."""
     from hermes_cli.kanban_linear_transport import TransportRefused
 
     def refuse(why: str) -> lo.LinearOutRefused:
@@ -598,7 +598,7 @@ def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, fi
     state, found = cap._state(conn, "card", card) or {}, lo._texts(first) or {}
     names = {f: _NAMES[f] for f in lo.TEXT_FIELDS if f in held and found[f] != state.get(f)}   # else both have the same
     take, theirs = {f: found[f] for f in names}, first["state"]["priority"]
-    held_priority &= "priority" in _named(reason) or reason == MISMATCH and _priority_sent(conn, card)
+    held_priority = "priority" in _named(reason) or reason == MISMATCH and _priority_sent(conn, card)
     if held_priority and theirs != state.get("priority"):
         take["priority"] = theirs
     try:

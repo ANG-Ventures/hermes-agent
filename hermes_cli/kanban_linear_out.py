@@ -1579,7 +1579,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         if getattr(transport, "person_edits", False):
             from hermes_cli import kanban_linear_person as person
-            return person.release(conn, transport, card, reason, first, stands, held_priority)
+            return person.release(conn, transport, card, reason, first, stands)
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
         before = (cap._state(conn, "card", card) or {}).get("body")

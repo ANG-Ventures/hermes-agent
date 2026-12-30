@@ -164,9 +164,24 @@ def test_a_send_with_a_priority_that_is_not_confirmed_is_held_until_a_release(b,
         assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and b.local[:2] == b.issue[:2]
         assert (b.local[2], b.issue[2]) == (theirs if stands == "person" else (75, 2))
     assert [c["body"].rpartition(" keeps ")[2] for c in b.fake.comments.values() if c["body"].startswith("Hold ended")] == [
-        f"{'this issue' if stands == 'person' else 'the board'}'s text{' and priority' if during else ''}."]   # dropped: Linear's never moved
+        f"{'this issue' if stands == 'person' else 'the board'}'s text and priority."]
     assert b.local[0] == (OLD if stands == "person" and not during else AGENT)
     assert b.local[1] == during.get("description", "alpha note")
+
+
+@pytest.mark.parametrize("stands,both", [("person", (70, 2)), ("agent", (10, 4))])
+def test_a_release_decides_a_priority_that_was_sent_and_never_showed(b, stands, both):
+    """Prism a85760f81c73: Linear's never moved, and the flush after a person release sent the board's over it."""
+    update, record = b.fake._IssueUpdate, b.fake._AttachmentCreate
+    _drop(b, "_IssueUpdate", "_AttachmentCreate")
+    b.edit("--priority", "10")
+    assert b.sync()["exit"] == 3 and b.held == [person.MISMATCH] and (b.local[2], b.issue[2]) == (10, 2)
+    assert "A release decides its priority too." in b.said()[0]
+    b.monkeypatch.setattr(b.fake, "_IssueUpdate", update)
+    b.monkeypatch.setattr(b.fake, "_AttachmentCreate", record)
+    _release(b, stands)
+    for _ in range(2):
+        assert b.sync()["exit"] == 0 and b.held == [] and b.state == lo.CONFIRMED and (b.local[2], b.issue[2]) == both
 
 
 def test_a_priority_the_board_refuses_is_reported_as_on_any_other_board(b):
