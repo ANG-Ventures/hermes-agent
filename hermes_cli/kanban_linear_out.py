@@ -1029,8 +1029,8 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
     if remote and remote.get("ack_changes"):
         _hold(conn, rev, remote, _hold_reason(rev, remote, remote["ack_changes"]), comments)
         return CONFLICT, "person_edit"
-    if remote is None or (raised and (remote == before or remote.get("ack_issue") or _incomplete_record(remote, rev.payload))):
-        return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
+    if remote is None or remote.get("ack_issue") or (raised and (remote == before or _incomplete_record(remote, rev.payload))):
+        return PENDING, reason  # nothing (of our accepted write) visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card" or li.later_save(conn, transport, rev, remote):   # t_608c7a7b: a person did, during a send without a text
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
     alone = before is None and _matches(remote, rev.payload, ("priority",))   # a first record: named, for a release to decide on

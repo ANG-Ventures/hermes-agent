@@ -38,6 +38,7 @@ from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
 MOVED = "newer_write"                     # the card, or its issue, changed while a person's edit was being taken
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
+BEHIND = "linear_read_behind"             # the read is from before our own last write of the issue
 REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
 # The last word of a hold's reason: only the person changed the text, and the board cannot take it (judge).
 UNTAKEN = "untaken"
@@ -397,6 +398,8 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
                 return rev, remote, (lo.CONFLICT, f"comment {rev.key}: comment_issue_gone; it was changed on the board, and its "
                                      "issue is no longer in Linear. To have the issue made again with all its comments: "
                                      f"linear-unenrol --name {rev.payload['state']['task_id']}, then linear-sync")
+    if remote and remote.get("ack_behind"):   # t_c1caab00: nothing in it is a person's, and nothing is sent on it
+        return rev, remote, (lo.PENDING, BEHIND)
     _own_priority(conn, rev, remote)
     if rev.kind == "card" and getattr(transport, "person_edits", False):
         from hermes_cli.kanban_linear_transport import TransportRefused

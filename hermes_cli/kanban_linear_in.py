@@ -65,6 +65,7 @@ _DDL = (
 )
 RELATIONS = "relations"   # a field of linear_in_watermarks: the revision kanban_linear_relations read an issue's relations at
 CONFIRMED = "confirmed"   # likewise: the revision at which outbound last read the card's own texts back
+WRITTEN = "written"       # likewise: the revision Linear gave our last accepted write of the issue (:func:`mark_written`)
 UNDATED = "undated"       # likewise, no revision: "<when first seen> <hash>" of the text :func:`waits_for_date` lets a card wait for
 WAITS = "linear_text_undated"   # why it is pending then
 DATED_WITHIN = 30         # seconds. Linear took up to 1.1 s; one linear-sync may flush a card twice within less (after_verb)
@@ -264,6 +265,22 @@ def mark_confirmed(conn, iid: str, at: str) -> None:
     conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
     _mark(conn, iid, [CONFIRMED], max(at, _watermark(conn, iid, CONFIRMED)))
     conn.execute("DELETE FROM linear_in_watermarks WHERE issue_id = ? AND field = ?", (iid, UNDATED))
+
+
+def mark_written(conn, iid: str, at: Optional[str]) -> None:
+    """t_c1caab00: ``at``, the ``updatedAt`` in Linear's answer to our write: an older read is from before it. In the
+    transaction that keeps the receipt of that write."""
+    if at:
+        conn.execute(next(s for s in _DDL if "linear_in_watermarks" in s))
+        _mark(conn, iid, [WRITTEN], at)
+
+
+def written_at(conn, iid: str) -> str:
+    """'' for a receipt from before :func:`mark_written`."""
+    try:
+        return _watermark(conn, iid, WRITTEN)
+    except sqlite3.OperationalError:   # no poll and no dated write yet
+        return ""
 
 
 def _advance(conn, task_id: str, iid: str, fields, at: str) -> bool:
