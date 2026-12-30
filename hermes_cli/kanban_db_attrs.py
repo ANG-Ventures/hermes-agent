@@ -272,16 +272,17 @@ def _placement_pairs(body):
 
 
 def _apply_edit(conn, task_id, old, body, studio):
-    """What an edit changed outranks an older row, except one an operator set; what it left alone keeps its row, or
-    keeps having none. Returns the declarations of the second kind: their row was removed by hand."""
+    """What an edit changed outranks an older row, except one an operator or a flag set (a soft flag word it
+    declares does turn hard); what it left alone keeps its row, or keeps having none. Returns the declarations of
+    the second kind: their row was removed by hand."""
     before, after = _placement_pairs(old), _placement_pairs(body)
     pins = {value for name, value in after - before if name == "host"}
     for row in read_attrs(conn, task_id, *PLACEMENT):
         pair = (row.name, row.value)
         generated = row.source == "reroute" and (row.reason or "").startswith(STUDIO_NOTE)
-        if row.source not in ("body", "operator") and (
-                pair in before - after or row.name == "host" and pins and row.value not in pins
-                or pair in after - before and row.strength == "soft"
+        hardened = pair in after - before and row.strength == "soft"
+        if row.source == "flag" and hardened or row.source not in ("body", "operator", "flag") and (
+                hardened or pair in before - after or row.name == "host" and pins and row.value not in pins
                 or generated and pair not in after and (studio == "" or ("host", "studio") not in after)):
             remove_attr(conn, task_id, *pair)
     if studio and ("requires", "studio-state") not in after and not any(

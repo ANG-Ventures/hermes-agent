@@ -108,7 +108,7 @@ def _answer(req):
 def _only_rows_hold(req, hosts, aliases):
     """An explicit pin no registry knows waits as a row; with no registry the same words in a body are prose."""
     return bool(req.host and not req.host_from_body and not hosts
-                and not pool.resolve_pin(f"host: {req.host}", hosts, aliases)[0])
+                and not pool.effective_pin(None, hosts, aliases, requirements=req)[0])
 
 
 def _differences(conn):
@@ -128,7 +128,7 @@ def _keep_unrecorded(ever, body, wanted):
     reach = tuple(h for h in said.reach if ("reach", h) not in ever)
     none = said.none_declared and ("requires", "none") not in ever
     host = said.host if said.host and all(name != "host" for name, _ in ever) else None
-    kept = [f"host: {host}"] * bool(host) + [f"requires: {w}" for w in hard + ("none",) * none] \
+    kept = [f"pin {host}"] * bool(host) + [f"requires: {w}" for w in hard + ("none",) * none] \
         + [f"reach: {h}" for h in reach]
     return replace(wanted, hard=wanted.hard + hard, reach=wanted.reach + reach, host=host or wanted.host,
                    host_from_body=bool(host) or wanted.host_from_body,

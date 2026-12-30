@@ -2271,7 +2271,7 @@ def _consume_ephemeral_reasoning_off(agent) -> bool:
     on config-sensitive providers (Anthropic, OpenAI) — far cheaper than four futile
     full-budget continuations.
     """
-    consumed = bool(getattr(agent, "_ephemeral_reasoning_off", False))
+    agent._wire_one_shot_off = consumed = bool(getattr(agent, "_ephemeral_reasoning_off", False))  # read by dispatch_route
     if consumed:
         agent._ephemeral_reasoning_off = False
     return consumed

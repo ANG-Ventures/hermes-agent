@@ -31,7 +31,7 @@ from session_rules.fork_markers import defuse_steer_origin
 from gateway.drain_notice import drain_notice
 from gateway.run_busy import chat_queue_in_process
 from gateway import inbound_record
-from gateway import inbox_log, owner_inbox_note, session_ingress
+from gateway import inbox_log, owner_inbox_fast_close, owner_inbox_note, session_ingress
 from gateway.run_inbound_media import record_vision_note, rehome_inbound_media
 from gateway.run_inbound_reaped import evict_if_reaped, evict_reaped_agent_off_loop, reaped_session_id
 from gateway.run_inbound_hooks import GatewayInboundHooksMixin
@@ -733,12 +733,12 @@ class GatewayInboundMixin(
         if (adapter := self._intake_adapter_for(event.source)) is not None:
             adapter._discard_text_debounce(adapter._event_session_key(event))
 
-    async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> None:
+    async def _hm_stop_owner_turn(self, _quick_key: str, *, arrival: Optional[int] = None, cause: str = 'user_stop') -> bool:
         """Messaging /stop and /new (busy, idle or confirmed) act on the authority's turn, as main
         cancelled the adapter task that ran it and dropped its pending slot. First cancels the still-queued
         ``messaging:*`` rows and their goal reminders (other automation, LOCAL/API input and ``unknown`` rows are
         untouched; settled silently, no pause notice), then interrupts the claimed generation (one still building
-        its agent latches the Stop for adopt_agent), last cancels the sender of a reply still on its way out."""
+        its agent latches the Stop for adopt_agent), last cancels the sender of a reply on its way out (True: there was one)."""
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         sid = authority.logical_owner(self.session_store.peek_session_id(_quick_key)) if authority else None
@@ -746,8 +746,8 @@ class GatewayInboundMixin(
             if authority is not None:
                 # The chat's first input, and a command's turn, not committed yet never commit.
                 authority.fence_route(_quick_key, arrival)
-                session_ingress.cancel_owed_reply(authority, _quick_key)
-            return
+                return session_ingress.cancel_owed_reply(authority, _quick_key)
+            return False
         from gateway.session_contract import SessionActor, SessionRef
         from gateway.session_persistence import authority_persistence
         from persistence.core.errors import AuthorityRefusal, StoreUnavailable
@@ -783,7 +783,7 @@ class GatewayInboundMixin(
             # Settled meanwhile (stale_generation): there is no claimed turn left to stop.
             with suppress(AuthorityRefusal):
                 await authority.interrupt(actor, ref, handle.execution_generation, cause=cause)
-        session_ingress.cancel_owed_reply(authority, _quick_key)
+        return session_ingress.cancel_owed_reply(authority, _quick_key)
 
     def _hm_in_telegram_grace(self, event: MessageEvent, source: SessionSource, _quick_key: str) -> bool:
         """A Telegram text or voice follow-up inside the post-start grace window (it waits, never interrupts).
@@ -1463,18 +1463,18 @@ class GatewayInboundMixin(
     async def _hm_pre_turn_intercepts(
         self, event: MessageEvent, source: SessionSource, _quick_key: str, is_internal: bool
     ) -> tuple[bool, Optional[str]]:
-        """``(True, reply)`` when a person's message ends here, before every turn path (authority
-        FIFO, busy steer/interrupt, idle): a pending-reply intercept answered it, or ``/mute``
-        drops it (``reply`` None). Answers to a prompt Hermes is waiting on (clarify, confirm, a
-        bare yes/no to a blocking approval) pierce the mute, so the running turn never hangs on
-        them; commands pierce it too. Internal events skip both, so completions are never lost."""
+        """``(True, reply)`` when a person's message ends here, before every turn path: a pending-reply
+        intercept or ``owner_inbox_fast_close`` took it, or ``/mute`` drops it (``reply`` None). Answers to
+        a prompt Hermes is waiting on (clarify, confirm, a bare yes/no to a blocking approval) and commands
+        pierce the mute, so the running turn never hangs. Internal events skip all: completions are never lost."""
         if is_internal:
             return False, None
         _reply = await self._hm_pending_reply_intercepts(event, source, _quick_key)
         if _reply is not None:
             return True, _reply
         if not self._mute_drops(event):
-            return False, None
+            _reply = await owner_inbox_fast_close.reply(self, event, _quick_key)
+            return _reply is not None, _reply
         if self._is_session_running(_quick_key):
             await self._route_plaintext_approval_while_busy(event, _quick_key)
         return True, None
@@ -1691,8 +1691,8 @@ class GatewayInboundMixin(
                 return None
             # External-drain new-turn gate: when NAS engaged an external drain (.drain_request.json,
             # seen by _drain_control_watcher), refuse to START new turns so the in-flight set can
-            # only fall to zero. Reversible.
-            if self._external_drain_active:
+            # only fall to zero. Reversible. The durable queue keeps a person's message queued instead.
+            if self._external_drain_active and getattr(event, "_claimed_before_external_drain", False) is not True:
                 logger.info("Refusing new turn for session %s — external drain active.", _quick_key)
                 return t("gateway.busy.draining_maintenance")
 

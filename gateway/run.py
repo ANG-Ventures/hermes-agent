@@ -3435,7 +3435,7 @@ def _build_resume_pending_message(
     _closeout_nudge = (
         " A task was in flight and interrupted by the restart — before "
         "reporting it done, run the prd-closeout gate (e2e-or-reason, "
-        "acceptance-criteria, docs, git, mem0, loose-ends) and prove any "
+        "acceptance-criteria, docs, git, memory, loose-ends) and prove any "
         "user-visible/acoustic/visual claim with real captured evidence."
     )
     if resume_kind == "self" and not message:

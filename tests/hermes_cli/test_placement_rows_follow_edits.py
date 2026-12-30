@@ -41,7 +41,7 @@ def test_edit_keeps_a_row_removed_by_hand(board):
     assert need(conn, tid).host == "ci-b"
 
 
-@pytest.mark.parametrize("source", ["reroute", "flag", "inherited"])
+@pytest.mark.parametrize("source", ["reroute", "inherited"])
 def test_edit_outranks_an_older_row(board, source):
     conn, _ = board
     tid = card(conn, "host: ci-b\nrequires: docker\nwork")
@@ -68,14 +68,26 @@ def test_removing_a_generated_line_in_shadow_retires_its_row(board, source):
     assert need(conn, tid).host is None and need(conn, tid).hard == ("screen",)
 
 
-def test_edit_never_retires_an_operator_row(board):
+@pytest.mark.parametrize("source", ["operator", "flag"])
+@pytest.mark.parametrize("declared", ["host: ci-a\nrequires: docker\nwork", "work"])
+def test_edit_never_retires_an_operator_or_flag_row(board, source, declared):
     conn, _ = board
-    tid = card(conn, "host: ci-a\nrequires: docker\nwork")
-    attrs.set_attr(conn, tid, "host", "ci-a", source="operator")
-    attrs.set_attr(conn, tid, "requires", "docker", source="operator")
+    tid = card(conn, declared)
+    attrs.set_attr(conn, tid, "host", "ci-a", source=source)
+    attrs.set_attr(conn, tid, "requires", "docker", source=source)
     for body in ("work", "host: ci-b\nwork"):
         kb.edit_task(conn, tid, body=body)
         assert need(conn, tid).host == "ci-a" and need(conn, tid).hard == ("docker",)
+
+
+def test_a_declared_word_hardens_a_soft_flag(board):
+    conn, _ = board
+    tid = card(conn, "work")
+    attrs.set_attr(conn, tid, "requires", "docker", source="flag", strength="soft")
+    kb.edit_task(conn, tid, body="other work")
+    assert need(conn, tid).soft == ("docker",)
+    kb.edit_task(conn, tid, body="requires: docker\nwork")
+    assert need(conn, tid).hard == ("docker",) and need(conn, tid).soft == ()
 
 
 def test_prose_edit_keeps_a_reroute(board):

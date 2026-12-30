@@ -480,6 +480,21 @@ class TestBuildContextFilesPrompt:
         assert result.count("Same rules everywhere.") == 1
 
 
+    def test_the_git_root_is_looked_up_once_a_build(self, tmp_path, monkeypatch):
+        """Every kind of context file asks for it; each look walks all parents (t_65ab534b)."""
+        (tmp_path / ".git").mkdir()
+        project = tmp_path / "a" / "b"
+        project.mkdir(parents=True)
+        (project / "CLAUDE.md").write_text("Use pelicans.")
+        looked_at, real = [], Path.exists
+        monkeypatch.setattr(Path, "exists", lambda path, **kwargs: looked_at.append(path) or real(path, **kwargs))
+        assert "Use pelicans." in build_context_files_prompt(cwd=str(project), skip_soul=True)
+        assert [path.parent for path in looked_at if path.name == ".git"] == [project, tmp_path / "a", tmp_path]
+        (project / ".git").mkdir()  # the next build looks again
+        looked_at.clear()
+        build_context_files_prompt(cwd=str(project), skip_soul=True)
+        assert [path.parent for path in looked_at if path.name == ".git"] == [project]
+
     def test_agents_md_no_git_root_stays_cwd_only(self, tmp_path):
         # Without a git root, parents are never consulted (no picking up an
         # AGENTS.md planted in /tmp or $HOME).

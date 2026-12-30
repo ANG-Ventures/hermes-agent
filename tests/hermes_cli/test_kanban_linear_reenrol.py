@@ -243,6 +243,47 @@ def test_a_card_deleted_while_out_is_named_when_its_comments_were_deleted_before
     assert f"cards deleted from the board since: {KEEP}\n" in step["stderr"] and "WriteBatch" not in fake.http[requests:], step
 
 
+def _delete_the_row(card):
+    """A raw maintenance delete: the card's row goes, its comments stay in the live table."""
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("DELETE FROM tasks WHERE id = ?", (card,))
+
+
+def test_a_comment_that_outlived_its_card_in_the_live_table_is_refused_by_name(tmp_path, monkeypatch, all_assignees_spawnable):
+    """t_c59cf230: capture reads such a row as gone, so it is as missing as one that left the board."""
+    fake = _board(tmp_path, monkeypatch, [3, 2], extra=SWITCHES + CONTINUES)
+    assert "checkpoint: confirmed" in cli("linear-sync")["stdout"] and _unenrol() == []
+    _delete_the_row(KEEP)
+    (first, count), = _rows(f"SELECT MIN(id), COUNT(*) FROM task_comments WHERE task_id = '{KEEP}'")
+    assert count == 3
+    requests, step = len(fake.http), cli("linear-sync")
+    assert step["exit"] == 2 and "refused (linear_enrol_comment_missing): 3 comment(s) " in step["stderr"], step
+    assert f"\n{ca.ENROL_MISSING}:{KEEP}/{first} and 2 more\n" in step["stderr"], step
+    assert f"cards deleted from the board since: {KEEP}\n" in step["stderr"] and "WriteBatch" not in fake.http[requests:], step
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_a_new_checkpoint_takes_no_comment_over_whose_card_is_gone(tmp_path, monkeypatch, all_assignees_spawnable, raw):
+    """t_c59cf230: without reenrol_continues nothing is refused. The deleted card is named, and none of its comments waits
+    for a read-back that cannot come: the next roll-back has none to name."""
+    _board(tmp_path, monkeypatch, [3, 2], extra=SWITCHES)
+    cfg = kb.kanban_home() / "config.yaml"
+    config = cfg.read_text()
+    cfg.write_text(config.replace(CHECKPOINT + SWITCHES, ""))
+    assert cli("linear-sync")["exit"] == 0
+    if not raw:
+        _take_out(KEEP, archive=False)
+        assert cli("linear-sync")["exit"] == 0
+    assert _unenrol() == []
+    _delete_the_row(KEEP)
+    cfg.write_text(config)
+    step = cli("linear-sync")
+    assert f"out of scope here: {KEEP} (deleted)" in step["stdout"], step
+    assert f"a mapped card is missing or excluded: {KEEP}\n" in step["stdout"], step
+    assert _rows("SELECT * FROM kanban_capture_retained") == []
+    assert _unenrol() == []
+
+
 def test_over_the_cap_with_the_kept_cards_is_refused_by_name_before_anything_is_sent(rolled_back, monkeypatch):
     fake, requests, tables = rolled_back, len(rolled_back.http), _rows("SELECT name FROM sqlite_master ORDER BY name")
     _status(CLOSED, "done")

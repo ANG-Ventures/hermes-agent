@@ -1724,6 +1724,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
         "index_desc_limit": 60,  # skill-index description chars (60..1024); wider routes better, costs tokens
+        "prompt_wording": "default",  # when to load a skill: "default" = any partial match, "calm" = a real match
         # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills land here
         # AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to HERMES_HOME.
         "create_dir": "",
@@ -1736,8 +1737,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Resolved once when the agent's prompt is first built; missing/disabled names warn and
         # skip; HERMES_IGNORE_RULES suppresses the list like the other auto-injected context.
         "auto_load": [],
-        # Leave folded stubs (frontmatter metadata.hermes.redirect_to) out of the prompt's skills index; they
-        # still load by name and skill_search still finds them. false = list them.
+        # Leave folded stubs (metadata.hermes.redirect_to) out of the index; they still load by name. false = list.
         "index_hide_redirects": True,
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
@@ -2291,7 +2291,32 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # Typed records (hermes_cli/record_switch.py): off | shadow | on, quoted (YAML reads a bare on as true: off here).
     # prs, reviews, run_workers, workspaces: the board owner's (root) config.yaml. off writes nothing; shadow writes rows, a failed row never fails the board write; on: it does.
     # delegation_units, executions, turn_facts, cron_occurrences: each profile's own; executions is read once per process (a change waits for a restart).
-    "records": {"actors": "off", "attrs": "off", "placement": "off", "waits": "off", "prs": "off", "reviews": "off", "decisions": "off", "holds": "off", "changes": "off", "links": "off", "run_workers": "off", "workspaces": "off", "conversations": "off", "card_homes": "off", "owed_wakes": "off", "board_refs": "off", "delegation_units": "off", "executions": "off", "turn_facts": "off", "cron_occurrences": "off"},  # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
+    # conversations: the root config.yaml too, rows in gateway/conversations.db; card_homes: the root config.yaml too, needs conversations, never fails the board write
+    # One key per line, A to Z, so two PRs that each add a key merge without a conflict.
+    "records": {
+        "actors": "off",
+        "attrs": "off",
+        "board_refs": "off",
+        "card_homes": "off",
+        "changes": "off",
+        "close": "off",
+        "conversations": "off",
+        "cron_occurrences": "off",
+        "decisions": "off",
+        "delegation_units": "off",
+        "executions": "off",
+        "holds": "off",
+        "landing": "off",
+        "links": "off",
+        "owed_wakes": "off",
+        "placement": "off",
+        "prs": "off",
+        "reviews": "off",
+        "run_workers": "off",
+        "turn_facts": "off",
+        "waits": "off",
+        "workspaces": "off",
+    },
     # Kanban multi-agent coordination. The dispatcher ticks every N seconds, reclaims stale claims,
     # promotes dependency-satisfied todos to ready, and fires `hermes -p <assignee> chat -q ...` per
     # claimable task. Run ONE dispatcher per profile; two on the same kanban.db race for claims.
