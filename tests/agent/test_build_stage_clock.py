@@ -1,7 +1,7 @@
 """PHASE=agent_build_stages / prompt_build_stages: one line for slow builds, none for fast, fail-open."""
 
 import logging
-import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -40,21 +40,37 @@ def prompt_env():
         yield
 
 
-def _busy(seconds):
-    end = time.perf_counter() + seconds
-    while time.perf_counter() < end:
-        pass
+class _SteppedTime:
+    """The clock module's ``time``, moved only by the test: a loaded host cannot stretch a stage."""
+
+    def __init__(self):
+        self.wall = self.cpu = 100.0
+
+    def wait(self, seconds):  # another thread runs, or a sleep: wall without CPU
+        self.wall += seconds
+
+    def work(self, seconds):  # this thread computes: wall with CPU
+        self.wall += seconds
+        self.cpu += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    stepped = _SteppedTime()
+    monkeypatch.setattr(bsc, "time", SimpleNamespace(
+        perf_counter=lambda: stepped.wall, thread_time=lambda: stepped.cpu))
+    return stepped
 
 
 class TestClock:
-    def test_slow_stage_logs_one_line_with_wall_and_cpu(self, caplog, monkeypatch):
+    def test_slow_stage_logs_one_line_with_wall_and_cpu(self, caplog, monkeypatch, clock):
         monkeypatch.setattr(bsc, "SLOW_BUILD_S", 0.05)
         caplog.set_level(logging.INFO, logger=_LOGGER)
         clk = BuildStageClock("agent_build_stages").activate()
         clk.lap("fast")
-        time.sleep(0.08)  # waiting: wall without CPU
+        clock.wait(0.08)
         clk.lap("waiting")
-        _busy(0.08)  # working: wall with CPU
+        clock.work(0.08)
         clk.lap("working")
         clk.finish("sess1", platform="api_server")
         lines = _phase_lines(caplog, "agent_build_stages")
@@ -66,7 +82,7 @@ class TestClock:
         assert working["wall"] >= 70 and working["cpu"] >= working["wall"] / 2
         assert bsc.active_clock() is None
 
-    def test_fast_build_logs_nothing(self, caplog):
+    def test_fast_build_logs_nothing(self, caplog, clock):
         caplog.set_level(logging.INFO, logger=_LOGGER)
         clk = BuildStageClock("agent_build_stages").activate()
         clk.lap("a")
@@ -74,13 +90,13 @@ class TestClock:
         clk.finish("sess2")
         assert _phase_lines(caplog, "agent_build_stages") == []
 
-    def test_substage_sums_named_spans_and_drops_tiny_ones(self, caplog, monkeypatch):
+    def test_substage_sums_named_spans_and_drops_tiny_ones(self, caplog, monkeypatch, clock):
         monkeypatch.setattr(bsc, "SLOW_BUILD_S", 0.0)
         caplog.set_level(logging.INFO, logger=_LOGGER)
         clk = BuildStageClock("agent_build_stages").activate()
         for _ in range(2):
             with substage("tools.probe:slow"):
-                time.sleep(0.02)
+                clock.wait(0.02)
         with substage("tools.probe:tiny"):
             pass
         clk.lap("tools")
@@ -104,12 +120,12 @@ class TestClock:
 
 
 class TestPromptBuild:
-    def test_slow_skills_index_logs_one_line_naming_it(self, caplog, monkeypatch, prompt_env):
+    def test_slow_skills_index_logs_one_line_naming_it(self, caplog, monkeypatch, prompt_env, clock):
         monkeypatch.setattr(bsc, "SLOW_BUILD_S", 0.05)
         caplog.set_level(logging.INFO, logger=_LOGGER)
 
         def slow_skills(_agent):
-            time.sleep(0.1)
+            clock.wait(0.1)
             return ""
 
         with patch("agent.system_prompt._skills_prompt", side_effect=slow_skills):
@@ -122,7 +138,7 @@ class TestPromptBuild:
         for stage in ("identity", "guidance", "env_probe", "coding", "context_files", "memory", "plugins", "tail"):
             _stage_field(lines[0], stage)
 
-    def test_fast_prompt_build_logs_nothing(self, caplog, prompt_env):
+    def test_fast_prompt_build_logs_nothing(self, caplog, prompt_env, clock):
         caplog.set_level(logging.INFO, logger=_LOGGER)
         build_system_prompt_parts(_make_agent(session_id="fast"))
         assert _phase_lines(caplog, "prompt_build_stages") == []
@@ -146,14 +162,14 @@ class TestPromptBuild:
         assert bsc.active_clock() is None
 
 
-def test_registry_probe_records_into_active_clock(caplog, monkeypatch):
+def test_registry_probe_records_into_active_clock(caplog, monkeypatch, clock):
     from tools import registry as reg
 
     monkeypatch.setattr(bsc, "SLOW_BUILD_S", 0.0)
     caplog.set_level(logging.INFO, logger=_LOGGER)
 
     def _slow_probe_for_stage_clock():
-        time.sleep(0.03)
+        clock.wait(0.03)
         return True
 
     clk = BuildStageClock("agent_build_stages").activate()
