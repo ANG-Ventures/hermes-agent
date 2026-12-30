@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sqlite3
+import textwrap
 import time
 from dataclasses import dataclass
 from typing import Iterable, Optional
@@ -104,6 +105,13 @@ class Wait:
     closed_at: Optional[int]
     closed_by: Optional[str]
     evidence: Optional[str]
+
+    def __str__(self):
+        what = f"{self.kind}:{self.target}" if self.target else self.kind
+        on = f" on {self.on_actor}" if self.on_actor else ""
+        due = time.strftime(" until %Y-%m-%d %H:%M:%S %Z", time.localtime(self.due_at)) if self.due_at else ""
+        why = f": {textwrap.shorten(self.reason, 160)}" if self.reason else ""
+        return f"#{self.id} {what}{on}{due}  [{self.scope}, {self.source}]{why}"
 
 
 class WaitRefused(ValueError):
