@@ -238,9 +238,13 @@ def test_an_index_that_already_has_many_levels_comes_down(store, tmp_path, monke
     """As an earlier release leaves it; a connection that has read the index before goes on finding the same messages."""
     with monkeypatch.context() as earlier:
         earlier.setattr(_index_scrub, "_drop_empty_levels", lambda *_: None)
-        while len(_levels(store, INDEXES[1])) < 65:
+        for _merge in range(100):  # an SQLite that adds levels more slowly must not keep the suite here
+            if len(_levels(store, INDEXES[1])) >= 60:
+                break
             for index in INDEXES:
                 raw_holder(store)._execute_write(lambda conn, index=index: _index_scrub.spread_segments(conn, index))
+        else:
+            pytest.fail(f"SQLite {sqlite3.sqlite_version} stays at {len(_levels(store, INDEXES[1]))} levels")
     find = "SELECT COUNT(*) FROM messages_fts WHERE messages_fts MATCH 'bittern'"
     with closing(sqlite3.connect(tmp_path / "state.db")) as other:
         assert other.execute(find).fetchone()[0] == 12
@@ -279,6 +283,92 @@ def test_dropping_levels_keeps_segments_their_order_and_an_open_merge(store):
             assert dropped(unchanged) == unchanged
     finally:
         conn.rollback()
+
+
+def _record(levels, total=None):
+    """A structure record of *levels*, each the count of its segments; *total* is what it says of all of them."""
+    def varint(value):
+        return bytes([value]) if value < 128 else bytes([0x80 | value >> 7, value & 127])
+    body = b"".join(bytes([0, segments]) + b"\1\1\1" * segments for segments in levels)
+    return b"\0\0\0\7" + varint(len(levels)) + varint(sum(levels) if total is None else total) + b"\5" + body
+
+
+@pytest.mark.parametrize("block, reason", [
+    pytest.param(_record([1] * 128 + [0] * 2), "ValueError: 128 levels", id="128 levels in use"),
+    pytest.param(_record([1] + [0] * 40) + b"\0", "ValueError: 1 bytes after", id="a byte too many"),
+    pytest.param(_record([1] + [0] * 40, total=2), "1 segments for 2", id="another total of segments"),
+    pytest.param(_record([1] + [0] * 40)[:-1], "IndexError", id="cut short"),
+])
+def test_a_structure_record_that_reads_oddly_is_left_alone_and_named_once(store, monkeypatch, caplog, block, reason):
+    monkeypatch.setattr(_index_scrub, "_trim_failure_logged", False)
+    conn = raw_holder(store)._conn
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for index in INDEXES:
+            conn.execute(f"UPDATE {index}_data SET block=? WHERE id=10", (block,))
+            _index_scrub._trim_levels(conn, index)
+            assert conn.execute(f"SELECT block FROM {index}_data WHERE id=10").fetchone()[0] == block
+    finally:
+        conn.rollback()
+    line, = [record.getMessage() for record in caplog.records if "empty levels" in record.getMessage()]
+    assert INDEXES[0] in line and reason in line
+
+
+@pytest.mark.skipif(not hasattr(sqlite3.Connection, "setconfig"), reason="Python 3.12 can put SQLite in defensive mode")
+@pytest.mark.parametrize("clean", ["pass", "optimize"])
+def test_an_sqlite_that_refuses_the_trim_still_clears_a_deleted_chat(store, tmp_path, monkeypatch, caplog, clean):
+    """Defensive mode refuses a write to an index's own tables, except FTS5's."""
+    monkeypatch.setattr(_index_scrub, "_trim_failure_logged", False)
+    for n in range(8):  # well past LEVELS_KEPT, so that there is something to trim
+        with monkeypatch.context() as earlier:
+            earlier.setattr(_index_scrub, "_drop_empty_levels", lambda *_: None)
+            _chat(store, f"gone {n}", f"plover{n}")
+            _delete(store, tmp_path, f"gone {n}")
+            assert finish_deletes(store)
+    raw_holder(store)._conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
+    _delete(store, tmp_path, "gone")
+    if clean == "pass":
+        housekeeping_settled_results()
+        assert not _index_due(store) and _held(tmp_path, "heron") == []
+    else:
+        assert optimize_fts(store) == len(INDEXES)
+    for index in INDEXES:
+        assert len(_levels(store, index)) > _index_scrub.LEVELS_KEPT + 2  # the trim was refused
+        _healthy(store, index)
+        assert _rows_in_index(tmp_path, index) == _rows_of(store, "kept")
+    line, = [record.getMessage() for record in caplog.records if "empty levels" in record.getMessage()]
+    assert INDEXES[0] in line and "OperationalError" in line
+
+
+def test_a_trim_that_ends_the_transaction_ends_the_step(store, tmp_path, monkeypatch):
+    """SQLite rolls all of it back at a full disk; what the step did after that would commit statement by statement."""
+    def full(conn, _table):
+        conn.rollback()
+        raise sqlite3.OperationalError("database or disk is full")
+    _delete(store, tmp_path, "gone")
+    before = {index: _index_file(store, index) for index in INDEXES}
+    with monkeypatch.context() as failing:
+        failing.setattr(_index_scrub, "_drop_empty_levels", full)
+        with pytest.raises(sqlite3.OperationalError, match="disk is full"):
+            raw_holder(store)._execute_write(_index_scrub.scrub_index_step)
+    assert {index: _index_file(store, index) for index in INDEXES} == before
+    assert finish_deletes(store) and not _index_due(store)
+
+
+@pytest.mark.parametrize("layout", ["content", "content, content=''"], ids=["inline", "contentless"])
+def test_the_next_merge_does_not_write_the_dropped_levels_back(layout):
+    """A connection keeps the structure record it last read. The filler's delete reads it in the inline layout."""
+    with closing(sqlite3.connect(":memory:", isolation_level=None)) as conn:
+        conn.execute(f"CREATE VIRTUAL TABLE t USING fts5({layout})")
+        conn.execute("INSERT INTO t(t, rank) VALUES('usermerge', 2)")
+        conn.executemany("INSERT INTO t(rowid, content) VALUES(?, ?)", [(n, f"bittern {n}") for n in range(1, 30)])
+        for _pass in range(12):
+            conn.execute("BEGIN IMMEDIATE")
+            _index_scrub.spread_segments(conn, "t")
+            conn.execute("INSERT INTO t(t, rank) VALUES('merge', -100)")
+            conn.execute("COMMIT")
+            block = conn.execute("SELECT block FROM t_data WHERE id=10").fetchone()[0]
+            assert _varint(block, 4)[0] <= _index_scrub.LEVELS_KEPT + 2
 
 
 def test_a_pass_clears_markers_an_earlier_merge_kept(store, tmp_path):
