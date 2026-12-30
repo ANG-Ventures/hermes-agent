@@ -38,7 +38,7 @@ SPAWN SITE (one per (file, enclosing function, kind); a function with three ssh 
   runner-mint     a CI runner registration (generate-jitconfig / actions/runners/registration-token)
   kanban-dispatch `hermes|hermes kanban dispatch`
   named           a call to a known spawn entrypoint in another repo's tree (NAMED_SPAWNS: the dispatcher's
-                  _default_spawn, Prism's start_arm, browserd's open_session)
+                  _default_spawn, Prism's start_arm)
 
 GATED (AST/scope based, never line distance): the spawn carries a reservation bound in the SAME function.
   python  the function binds a name from an admit call (`d, rid = placement.admit(...)`,
@@ -173,14 +173,14 @@ EXCLUDE = re.compile(r"(^|/)(tests?|fixtures|\.venv|venv|node_modules|retired|_a
                      r"|^plans/|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$")
 # cheap pre-filter: a file with none of these cannot hold a spawn
 PREFILTER = re.compile(r"ssh|docker|systemd-run|kickstart|workflow|jitconfig|registration-token|kanban|"
-                       r"_default_spawn|start_arm|open_session")
+                       r"_default_spawn|start_arm")
 # Extensionless shebang scripts are scanned only under these top-level dirs. The CI trigger (.github/ci/suites.json
 # lf_spawn_site_lint) and the autocommit gate (scripts/lib/main-gate-set.json spawn-site-lint#2) must list
 # `<dir>/**` for each, plus **/*.py **/*.sh **/*.bash; lint() checks that parity, so scan surface == trigger surface.
 EXTLESS_DIRS = ("scripts", "fleet", "bin", "profiles", "skills-shared", "var", "cron", "hooks")
 TRIGGER_GLOBS = ("**/*.py", "**/*.sh", "**/*.bash") + tuple(f"{d}/**" for d in EXTLESS_DIRS)
 ARGV_CAP = 32   # tokens kept per bound argv (cmd.append in a loop)
-NAMED_SPAWNS = frozenset(("_default_spawn", "start_arm", "open_session"))
+NAMED_SPAWNS = frozenset(("_default_spawn", "start_arm"))
 # 100.84.24.94 is a client's own Mac (skill ganymede-operations): the router has no row for it and places nothing there.
 NON_FLEET = re.compile(r"^(?:[\w.-]+@)?(?:github\.com|gitlab\.com|localhost|127\.0\.0\.1|::1|100\.84\.24\.94)$")
 
@@ -1706,19 +1706,23 @@ def _sh_ends_in_comment(s: str) -> bool:
     return False
 
 
-def _sh_logical_lines(text: str):
+def _sh_logical_lines(text: str, bodies: dict | None = None):
     """(first physical line number, logical line, breaks): a trailing unquoted backslash continues the command onto
     the next physical line (`docker \\` + `run img` is one `docker run img`), so classification sees the joined
     command; ``breaks`` are the offsets in the logical line where each following physical line starts (a spawn is
     reported on the physical line it sits on, the same line the per-line lint reported).
     Bash semantics for heredoc bodies: a QUOTED heredoc (<<'EOF') body is literal, never folded, so a body line
-    ending in `\\` cannot swallow the terminator; an unquoted body folds `\\`-newline like bash does."""
+    ending in `\\` cannot swallow the terminator; an unquoted body folds `\\`-newline like bash does.
+    ``bodies`` is filled with {the command that opens a heredoc, its line: [(line, body line)]}."""
     buf, start, heredoc, quoted = [], 0, None, False
+    body_of: list = []
     for i, raw in enumerate(text.splitlines(), 1):
         line = raw.rstrip()
         if heredoc and quoted:
             if line.strip() == heredoc:
                 heredoc = None
+            else:
+                body_of.append((i, line))
             yield i, line, []
             continue
         if not buf:
@@ -1738,13 +1742,38 @@ def _sh_logical_lines(text: str):
         if heredoc:   # unquoted body: the terminator is a whole logical line
             if logical.strip() == heredoc:
                 heredoc = None
+            else:
+                body_of.append((start, logical))
         elif not logical.lstrip().startswith("#"):
             hd = re.search(r"(?<![<\d])<<(?!<)-?\s*(['\"]?)([A-Za-z_]\w*)\1", logical)
             if hd:   # the body starts on the NEXT physical line
                 heredoc, quoted = hd.group(2), bool(hd.group(1))
+                body_of = []
+                if bodies is not None:
+                    bodies[(logical, start)] = body_of
         yield start, logical, breaks
     if buf:
         yield start, "".join(buf), list(itertools.accumulate(len(b) for b in buf[:-1]))
+
+
+# t_7d8de899: `cat >&2 <<EOF` and nothing else on the line: the body goes to stderr, where nothing reads it as a script.
+# A `cat <<EOF` to stdout, a file or a pipe is not in here: its text can be run.
+SH_PRINT_HEREDOC = re.compile(r"\s*cat\s+(?:1?>&2\s*<<-?\s*(['\"]?)[A-Za-z_]\w*\1|<<-?\s*(['\"]?)[A-Za-z_]\w*\2\s*1?>&2)\s*")
+
+
+def _sh_printed_lines(text: str) -> set:
+    """The first line numbers of the heredoc body lines that are only printed: the opener is SH_PRINT_HEREDOC and the
+    body runs nothing (quoted, or no `$(` / backtick in it that is not escaped)."""
+    bodies: dict = {}
+    for _ in _sh_logical_lines(text, bodies):
+        pass
+    out: set = set()
+    for (opener, _), body in bodies.items():
+        m = SH_PRINT_HEREDOC.fullmatch(opener)
+        if m and (m.group(1) or m.group(2)
+                  or not any(re.search(r"\$\(|`", re.sub(r"\\.", "", ln)) for _, ln in body)):
+            out |= {i for i, _ in body}
+    return out
 
 
 def _sh_spawn_offsets(text: str, kind: str, cmd_vars: tuple | None = None, drops: list | None = None) -> list[int]:
@@ -2203,6 +2232,7 @@ def sh_sites(text: str, drops: dict | None = None) -> list[tuple[str, str, int, 
     stack: list[tuple[str, str]] = []           # (function name, indent)
     gated_in: dict[str, bool] = defaultdict(bool)
     cmd_vars = _sh_ctx(text) if CMDPOS else None
+    printed = _sh_printed_lines(text) if CMDPOS else set()
 
     def substs(t):
         return list(_sh_unquoted_subst(t)) if CMDPOS else list(re.finditer(r"\$\(([^()]*)\)|`([^`]*)`", t))
@@ -2214,7 +2244,8 @@ def sh_sites(text: str, drops: dict | None = None) -> list[tuple[str, str, int, 
         for m in substs(t):
             b[m.start():m.end()] = _sh_blank(m)
         return "".join(b)
-    for i, line, breaks in _sh_logical_lines(text):   # heredoc bodies are still classified (fed to bash/ssh, they run)
+    for i, line, breaks in _sh_logical_lines(text):   # heredoc bodies are still classified (fed to bash/ssh, they run),
+        # except one that is only printed (_sh_printed_lines)
         m = SH_FUNC.match(line)
         if m:
             stack.append((m.group(2) or m.group(4), m.group(1) or m.group(3) or ""))
@@ -2225,7 +2256,7 @@ def sh_sites(text: str, drops: dict | None = None) -> list[tuple[str, str, int, 
         scope = stack[-1][0] if stack else "<top>"
         s = line.lstrip()
         lead = len(line) - len(s)
-        if not s or s.startswith("#"):
+        if not s or s.startswith("#") or i in printed:
             continue
         cmds = _sh_commands(s)
         # each command's offset in s, by a cursor: two identical commands on one line get their own positions
@@ -2868,7 +2899,7 @@ def load_allowlist(path: Path) -> list[dict]:
 #                  whose command or bound the lint cannot read. What runs and why there is the reviewed claim of the
 #                  reason; a template reason is a claim nobody made, so a repeated one is red.
 ROW_CLASSES = ("readprobe", "control", "own-allocator", "safety-drill", "fixed-host")
-FIXED_HOST_KINDS = frozenset(("systemd-run", "ssh"))
+FIXED_HOST_KINDS = frozenset(("ssh", "systemd-run"))
 FIXED_HOST_REASON_MIN = 40
 DRILL_REGISTRY = "config/backup-lanes.json"
 SAFETY_DRILL_KINDS = frozenset(("ssh", "docker-run", "systemd-run"))
@@ -5055,6 +5086,8 @@ CP_WRAP_SH = ("#!/bin/bash\nretry() { local n=0; until \"$@\"; do n=$((n+1)); [ 
               "chrt -i 0 ssh -o BatchMode=yes h3 job\n"
               "/usr/bin/flock -w 5 /tmp/l nice -n 10 ssh -o BatchMode=yes h4 job\n"
               "retry ssh -o BatchMode=yes h5 job\n")
+PH_HELP = ("#!/bin/sh\nif [ \"$u\" != 0 ]; then\n    cat >&2 <<EOF\nDon't use --user $u. Start as root:\n\n"
+           "    docker run -e PUID=\\$(id -u) -e PGID=\\$(id -g) ...\nEOF\n    exit 1\nfi\n")
 FH_SSH = "import subprocess\n\n\ndef ask(cmd):\n    subprocess.run(['ssh', 'nas', cmd])\n"
 FH_PICK = "import subprocess\n\n\ndef ask(cmd):\n    subprocess.run(['ssh', choose_host(), cmd])\n"
 FH_UNIT = "#!/bin/bash\nsystemd-run --unit=census /bin/bash ./census.sh loop\n"
@@ -5773,6 +5806,18 @@ def _selftest(scratch: Path) -> int:
         ("t_667c1690: safety-drill row whose function picks its host is RED",
          {"scripts/x-restore-drill.py": RC_SD_PICK, "config/backup-lanes.json": RC_SD_REG},
          [crow("scripts/x-restore-drill.py", "ssh", "ssh", "safety-drill")], 1),
+        ("t_7d8de899: docker run in a help text printed to stderr is no spawn -> GREEN", {"h.sh": PH_HELP}, [], 0),
+        ("t_7d8de899: the same with a quoted delimiter and the redirect last -> GREEN",
+         {"h.sh": PH_HELP.replace(">&2 <<EOF", "<<'EOF' >&2").replace("\\$(", "$(")}, [], 0),
+        *((f"t_7d8de899: the same text is RED when it can run: {opener}", {"h.sh": PH_HELP.replace("cat >&2 <<EOF", opener)}, [], 1)
+          for opener in ("cat <<EOF", "cat > /tmp/x.sh <<EOF", "cat <<EOF | sh", "sh >&2 <<EOF", "ssh nas cat >&2 <<EOF")),
+        ("t_7d8de899: an unescaped $( .. ) in the printed text runs -> RED",
+         {"h.sh": PH_HELP.replace("Start as root:", "Up: $(\nssh ci-box job\n)")}, [], 1),
+        ("t_7d8de899: a spawn after the printed text is RED", {"h.sh": PH_HELP + "docker run img\n"}, [], 1),
+        ("t_7d8de899: a printed-text opener inside another heredoc's body hides nothing after it -> RED",
+         {"h.sh": "#!/bin/sh\npython3 - <<'PY'\ncat >&2 <<EOF\nPY\ndocker run img\n"}, [], 1),
+        ("t_7d8de899: a method named open_session is no spawn -> GREEN",
+         {"s.py": "def go(store, launch):\n    return store.open_session(launch)\n"}, [], 0),
         ("t_915772da: fixed-host rows with their own reasons are GREEN (command not visible, no bound; systemd-run)",
          {"f.py": FH_SSH, "u.sh": FH_UNIT},
          [frow("f.py", "ask", "ssh", FH_WHY), frow("u.sh", "<top>", "systemd-run", FH_WHY + " (unit)")], 0),

@@ -3,35 +3,11 @@
   "schema": 1,
   "sites": [
     {
-      "path": "docker/main-wrapper.sh",
-      "scope": "<top>",
-      "kind": "docker-run",
-      "count": 2,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
-    },
-    {
       "path": "docker/sandbox-desktop-smoke.sh",
       "scope": "<top>",
       "kind": "docker-run",
       "count": 1,
       "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
-    },
-    {
-      "path": "docker/stage2-hook.sh",
-      "scope": "<top>",
-      "kind": "docker-run",
-      "count": 2,
-      "reason": "grandfathered when the spawn-site lint landed (t_3ca3dbc6); Card B cutover inventory: route it through alloc_client.admit / placement.admit (or ALLOC_RESERVATION from alloc-admit), then delete",
-      "expires": "2027-05-31"
-    },
-    {
-      "path": "hermes_cli/cli_init_mixin.py",
-      "scope": "CLIInitMixin._ensure_gateway_session.<lambda>",
-      "kind": "named",
-      "count": 1,
-      "reason": "arrived with the upstream sync at 8868ca718caa (t_01f4b9e4), not fleet placement: GatewaySessionStore.open_session creates a chat session row over RPC; the lint matches browserd's open_session by name",
       "expires": "2027-05-31"
     },
     {
