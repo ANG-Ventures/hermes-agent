@@ -191,12 +191,13 @@ def test_a_removed_key_gets_no_grace_from_a_success_before_the_edit(two_turns, m
     assert two_turns.read(two_turns.start()) is False
 
 
-def test_a_new_session_does_not_reuse_the_tool_list_built_before_an_edit(two_turns):
-    """Prism 3982923c8e6c: the list has a cache of its own, which did not look at the secrets."""
+@pytest.fixture
+def names(two_turns):
+    """``names(secrets)``: the tool list a session with those secrets gets, of one tool behind the turns' check."""
     from agent.secret_scope import reset_secret_scope, set_secret_scope
     from tools.schemas import get_tool_definitions
 
-    def names(secrets):
+    def listed(secrets):
         token = set_secret_scope(secrets)
         try:
             return [d["function"]["name"] for d in get_tool_definitions(
@@ -207,14 +208,29 @@ def test_a_new_session_does_not_reuse_the_tool_list_built_before_an_edit(two_tur
     schema = {"name": "refresh_probe_tool", "description": "x", "parameters": {"type": "object", "properties": {}}}
     registry_module.registry.register(name="refresh_probe_tool", toolset="mcp-refresh-probe", schema=schema,
                                       handler=lambda args, **kw: "ok", check_fn=two_turns.check)
-    try:
-        old = two_turns.start()
-        assert names(old) == []
-        two_turns.edit("REFRESH_PROBE_KEY=k\n")
-        assert names(two_turns.start()) == ["refresh_probe_tool"]
-        assert names(old) == []
-    finally:
-        registry_module.registry.deregister("refresh_probe_tool")
+    yield listed
+    registry_module.registry.deregister("refresh_probe_tool")
+
+
+def test_a_new_session_does_not_reuse_the_tool_list_built_before_an_edit(two_turns, names):
+    """Prism 3982923c8e6c: the list has a cache of its own, which did not look at the secrets."""
+    old = two_turns.start()
+    assert names(old) == []
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert names(two_turns.start()) == ["refresh_probe_tool"]
+    assert names(old) == []
+
+
+def test_a_removed_key_gets_no_grace_from_secrets_that_do_not_say_where_they_are_from(two_turns, names, monkeypatch):
+    """Prism 83047da7da0c / ad147f92a9b0: a copy's grace answer was stored as that of the edited file."""
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert two_turns.read(dict(two_turns.start())) is True
+    two_turns.edit("")
+    assert two_turns.read(dict(two_turns.start())) is True, "a copy keeps its grace over the edit"
+    assert two_turns.read(two_turns.start()) is False
+    assert names(dict(two_turns.start())) == ["refresh_probe_tool"]
+    assert names(two_turns.start()) == [], "nor is the copy's tool list reused"
 
 
 def test_a_scope_refreshed_in_place_is_asked_with_its_new_secrets(two_turns):

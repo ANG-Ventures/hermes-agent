@@ -265,7 +265,7 @@ class _Verdict:
     ctx: Context  # the last reader's: profile home and secrets
 
 
-_check_fn_cache: dict[tuple[Callable, Optional[str], Optional[tuple]], _Verdict] = {}
+_check_fn_cache: dict[tuple[Callable, Optional[str], tuple], _Verdict] = {}
 _check_fn_refresher: Optional[threading.Thread] = None
 _check_fn_last_good: dict[tuple[Callable, Optional[str], Optional[tuple]], float] = {}
 _check_fn_ever_good: set[tuple[Callable, Optional[str]]] = set()  # probes that admitted tools this process
@@ -480,13 +480,14 @@ def _loaded_from() -> Optional[tuple]:
     return loaded if loaded is not None and loaded[0] == hermes_home_key() else None
 
 
-def _secrets_stamp() -> Optional[tuple]:
-    """The ``.env`` this context's secrets were loaded from; where they do not say, the file as it is now."""
+def _secrets_stamp() -> tuple[bool, Optional[tuple]]:
+    """Whether this context's secrets say which ``.env`` they were loaded from, and that one, else the file as it is
+    now. The two kinds share no verdict: grace outlives an edit only for secrets that do not say."""
     loaded = _loaded_from()
-    return loaded[1] if loaded is not None else _dotenv_stamp()
+    return (True, loaded[1]) if loaded is not None else (False, _dotenv_stamp())
 
 
-def check_fn_secrets_stamp() -> Optional[tuple]:
+def check_fn_secrets_stamp() -> tuple:
     """Changes with the secrets a verdict is given for: part of the key of anything derived from verdicts."""
     return _secrets_stamp()
 
@@ -538,7 +539,7 @@ def _refresh_check_fns() -> None:
         due = [(key, entry) for key, entry in _check_fn_cache.items() if now >= entry.due]
     for key, entry in due:
         ctx = entry.ctx.copy()
-        if now - entry.read_at < _CHECK_FN_IDLE_SECONDS and ctx.run(_dotenv_stamp) == key[2]:
+        if now - entry.read_at < _CHECK_FN_IDLE_SECONDS and ctx.run(_dotenv_stamp) == key[2][1]:
             ctx.run(_probe_and_record, key[0], key, entry)
             continue
         with _check_fn_cache_lock:
