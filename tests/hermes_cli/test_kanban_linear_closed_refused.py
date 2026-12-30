@@ -12,7 +12,7 @@ from hermes_cli import kanban_db as kb, kanban_linear_out as lo
 from tests.hermes_cli.test_kanban_linear_checkpoint_withheld_texts import (  # noqa: F401  (unswitched: the fixture)
     KEYED, _link, _switch, _witness, unswitched)
 from tests.hermes_cli.test_kanban_linear_secret_release import (  # noqa: F401  (board: the fixture)
-    BODY, _card, _comment, _edit, _refused, _state, board)
+    BODY, OPAQUE, _card, _comment, _edit, _refused, _release, _state, _vault, board)
 from tests.hermes_cli.test_kanban_linear_w5 import cli
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
@@ -110,6 +110,34 @@ def test_a_card_whose_link_waits_for_one_still_in_scope_is_named():
         out = _sync(3)
         assert _line(closed, "it has no issue in Linear") in out and f"pending {closed}" not in out
         assert f"pending {waits}: link {waits}>{closed}: " in out and _state(waits) == lo.PENDING
+
+
+@pytest.mark.parametrize("known", [False, True])
+@pytest.mark.parametrize("sent", [False, True])
+def test_a_released_card_is_kept_while_the_secret_stores_cannot_be_read(board, sent, known):
+    """The flush repeats the remembered refusal then: only a verdict on the text as it is now lets the card go."""
+    body = f"{BODY} and {OPAQUE}"
+    card = _card("released", "plain" if sent else body)
+    if sent:
+        _sync(0)
+        _edit(card, body=body)
+    assert _refused(card) in _sync(3)
+    assert cli("archive", card)["exit"] == 0 and _release(card)["exit"] == 0   # an archive after it would send the card
+    bad = kb.kanban_home() / "secrets" / "op-cache" / ("f" * 64 + ".json")
+    bad.write_text("not json", encoding="utf-8")
+    out = _sync(3)
+    assert _refused(card) in out and "closed: " not in out
+    with contextlib.closing(kb.connect()) as conn:
+        assert lo.included(conn, card)
+
+    bad.unlink()
+    if known:   # the release does not cover a value a store knows by now
+        _vault(OPAQUE)
+        assert _line(card, "its issue in Linear stays as last sent" if sent else GONE) in _sync(0)
+        assert OPAQUE not in board.sent_text()
+    else:
+        assert card not in _sync(0) and _state(card) == lo.CONFIRMED
+        assert [i["description"] for i in board.issues.values()] == [body]
 
 
 @pytest.mark.usefixtures("board")

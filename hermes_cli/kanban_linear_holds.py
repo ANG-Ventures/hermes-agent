@@ -286,19 +286,32 @@ class _Reader:
 
 # --- closed cards ---------------------------------------------------------------------------------------------------
 
+def _refused_now(conn: sqlite3.Connection, transport: Any, card: str, field: str) -> bool:
+    """Egress refuses ``field`` of ``card`` as of now. False while the secret stores cannot be read: the flush repeats a
+    remembered refusal then, also of a text the operator released since."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_transport as lt
+    try:
+        return field in {f for f, *_ in transport.refused_texts("card", card, cap._state(conn, "card", card), True)}
+    except lt.TransportRefused:
+        return False
+
+
 def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, str]:
     """t_49153e95: ``{card: the line linear-sync prints}`` of the flushed cards (``outs``) whose title or body is refused
     while nobody waits for them: closed, and no open card's prerequisite. They are not pending work. One that has no issue
     in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does; another card that
     only waited to send links to such a one has no line (''): those links are out of scope too. A card that waits for one
-    still in scope keeps its pending line, which names the link."""
-    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
+    still in scope keeps its pending line, which names the link. So does a card whose refusal does not stand now
+    (:func:`_refused_now`): the next sync tries it again."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo, kanban_linear_secret_release as sr
     lines, gone = {}, set()
     for card, out in outs.items():
         refused = _TEXT_REFUSED.fullmatch(out.reason) if out.status == lo.PENDING else None
         if not refused or claim_waits(conn, card):
             continue
-        with lo.board_sync_lock(conn):
+        with lo.board_sync_lock(conn), sr.one_store_reading():
+            if not _refused_now(conn, transport, card, refused[1].rpartition(":")[2]):
+                continue
             no_issue = bool(lo._unsent_refusal(conn, transport, card))
             with lo._txn(conn):
                 left_out = no_issue and not claim_waits(conn, card) and cap.linear_leave_out(conn, card)
