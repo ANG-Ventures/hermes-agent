@@ -3801,7 +3801,8 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
             continue
         if slots.refire_owed:
             to: occurrence_store.State = "interrupted"
-        elif finished and "unclaimed" not in said:
+        elif (finished and "unclaimed" not in said) or (not slots.owner and slots.cause == "retry"):
+            # Crash after committing the failed outcome, before mirroring its retry.
             to, over = "done", row.id
         else:  # released before it started, or its owner died
             to = "due" if row.due_at in slots.waiting([]) else "cancelled"
@@ -3834,7 +3835,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
             # A slot still ahead was not missed, and no run used it up: it was only moved.
             passed = row.due_at <= now.isoformat() or said.get("ended") == "done"
             if row.due_at == alone:
-                to, alone = "done", None
+                to, over, alone = "done", row.id, None
             else:
                 to = ended if passed else "cancelled"
             move(conn, row.id, expect=row.state, to=to)
@@ -3842,6 +3843,7 @@ def _follow_slots(conn, jid: str, slots: _Slots, said: dict[str, Any], job: dict
         extra = _occ_ensure(conn, jid, alone, cause if slot else "manual", slots.key, rerun=True)
         assert extra is not None  # rerun=True
         move(conn, extra, expect="due", to="done")
+        over = extra
     for at in waiting:
         cause, retry_of = "schedule", None
         if at == slots.next_at and slots.cause != "schedule":
@@ -3897,10 +3899,15 @@ def _occ_ensure(conn, jid: str, at: str, cause: occurrence_store.Cause, key: str
     here = [row for row in occurrence_store.open_for(conn, jid) if row.due_at == at]
     for row in here:
         if row.state in _OCC_WAITING:
+            if retry_of and row.retry_of != retry_of:
+                # Stagger can land exactly on the natural slot. It is one fire,
+                # but its row must name the interrupted attempt it repeats.
+                occurrence_store.move(conn, row.id, expect=row.state, to="cancelled")
+                continue
             if rekey and row.schedule_key != key and row.cause == "schedule":
                 conn.execute("UPDATE occurrences SET schedule_key=? WHERE id=?", (key, row.id))
             return row.id
-    if here and not rerun:  # a one-shot's next_run_at stays on the slot, or the run-now, that is running
+    if here and not rerun and not retry_of:  # a one-shot's next_run_at stays on the slot, or the run-now, that is running
         return None
     if cause == "manual" and rerun:  # a restart re-fire: the tick's advance gave its slot up before this claim
         left = conn.execute("SELECT id FROM occurrences WHERE job_id=? AND due_at=? AND cause<>'schedule'"
@@ -6157,7 +6164,9 @@ def _apply_restart_requeue(
     if raw is not None:
         raw.pop(RESTART_REQUEUE_KEY, None)
     try:
-        at = interrupted.updated_at if interrupted else marker.get("at")
+        at = marker.get("at")
+        if interrupted and interrupted.updated_at == _occ_instant(at):
+            at = interrupted.updated_at
         stamped = _ensure_aware(datetime.fromisoformat(str(at)))
         age = (now - stamped).total_seconds()
     except (AttributeError, TypeError, ValueError):
@@ -7413,6 +7422,12 @@ def _reanchor_changed_cron_expr(d: _DueJob) -> bool:
         "Job '%s' cron expression changed (%r -> %r); next_run_at %s belongs to the old "
         "schedule; re-anchoring to %s without firing.",
         d.label, stamped, expr, d.next_run, new_next)
+    from cron.quota_hold import preserve_on_edit
+
+    replacement = dict(d.job, next_run_at=new_next)
+    if preserve_on_edit(d.job, replacement):
+        new_next = replacement["next_run_at"]
+        d.scan.persist(d.job["id"], quota_hold_until=new_next, quota_hold_cron_expr=None)
     d.job.update({"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     d.scan.persist(d.job["id"], **{"next_run_at": new_next, NEXT_RUN_EXPR_KEY: expr})
     return True

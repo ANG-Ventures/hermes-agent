@@ -1,8 +1,8 @@
 """One row per run a cron job owes: the ``occurrences`` table of ``cron/runtime_state.db``
 (docs/ontology/a1-providers-messages-cron.md, section 9; the table is in ``runtime_state._SCHEMA``).
 
-Every function takes the connection of an open ``cron.jobs._runtime_txn()``, under the jobs lock, so an
-occurrence and the job's run row change together or not at all. Nothing here commits.
+Writers take the open occurrence transaction under the jobs lock. The slot mirror follows the
+committed job fields; active_row reads that mirror for the on-mode planners. Nothing here commits.
 
 ``owner`` names one acquisition, not one scheduler: ``claim_owner()``, taken new for each claim, in the form of
 ``fire_claim["by"]`` (``cron.jobs._machine_id()``, then a random token). The first part says which scheduler has the
@@ -193,6 +193,7 @@ def prune(conn: sqlite3.Connection, *, keep_per_job: int = 50) -> int:
             " UNION SELECT o.id, o.retry_of FROM kept JOIN occurrences o ON o.id=kept.parent)"
             " SELECT id FROM kept)", (keep_per_job,)).rowcount
 
+
 def record_comparison(conn: sqlite3.Connection, mismatches: int) -> None:
     """Count every committed comparison, not just the first warning per process."""
     conn.execute("CREATE TABLE IF NOT EXISTS occurrence_stats (id INTEGER PRIMARY KEY, "
@@ -224,6 +225,7 @@ def active_row(job: dict, *, state: State, at: Optional[str] = None) -> Optional
         return next((r for r in open_for(conn, str(job["id"])) if r.state == state
                      and (at is None or r.due_at == scheduled_instant(at))), None)
 
+
 def stamp_interruption(conn: sqlite3.Connection, jid: str, job: dict, key: str) -> None:
     """Use the original interruption time, never the boot time, for the age limit."""
     replay = job.get("replay_pending")
@@ -238,5 +240,5 @@ def stamp_interruption(conn: sqlite3.Connection, jid: str, job: dict, key: str) 
         # The watchdog may have spooled this request before shadow was enabled.
         cut = plan(conn, jid, at, "manual", schedule_key=key)
         move(conn, cut.id, expect="due", to="interrupted")
-    conn.execute("UPDATE occurrences SET execution_id=?, updated_at=? WHERE id=?",
+    conn.execute("UPDATE occurrences SET execution_id=coalesce(?, execution_id), updated_at=? WHERE id=?",
                  (marker.get("run_id"), at, cut.id))

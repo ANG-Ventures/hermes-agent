@@ -291,6 +291,10 @@ def consume_replay_markers() -> Dict[str, List[str]]:
             marker = job.get(REPLAY_PENDING_KEY)
             if not marker:
                 continue
+            # Boot precedes the first due scan. Repair a crash between the marker
+            # commit and its mirror before consuming the evidence of interruption.
+            if job.get("id"):
+                J._write_occurrences({str(job["id"]): job})
             changed = True
             job.pop(REPLAY_PENDING_KEY, None)
             job_id = str(job.get("id") or "")

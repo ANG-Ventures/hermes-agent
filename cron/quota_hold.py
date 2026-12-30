@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, Optional
 
 from cron import extra_fire
@@ -63,10 +63,8 @@ def hold_active(job: dict[str, Any], now: Optional[datetime] = None) -> bool:
 
     from cron.occurrence_store import active_row
 
-    if not job.get(STATE_KEY):
-        return False
-    row = active_row(job, state="held", at=job[STATE_KEY])
-    until = _parse_aware(row.not_before if row and row.hold_reason == "quota" else job[STATE_KEY])
+    row = active_row(job, state="held", at=job.get(STATE_KEY) or job.get("next_run_at"))
+    until = _parse_aware(row.not_before if row and row.hold_reason == "quota" else job.get(STATE_KEY))
     return until is not None and _instant_after(until, now or _hermes_now())
 
 
@@ -171,6 +169,7 @@ def hold_notice(job: dict[str, Any], hold_seconds: Optional[float]) -> str:
         "opportunity afterwards; no further alerts are sent while the provider is unavailable."
     )
 
+
 def preserve_on_edit(old: dict, updated: dict) -> bool:
     """An expression edit may move the slot, not reopen the provider window."""
     from cron.jobs import _parse_aware, compute_next_run
@@ -180,12 +179,11 @@ def preserve_on_edit(old: dict, updated: dict) -> bool:
     if schedule.get("kind") != "cron" or not updated.get("next_run_at"):
         return False
     row = active_row(old, state="held", at=old.get("next_run_at"))
-    if not row or row.hold_reason != "quota" or not row.not_before or _parse_aware(row.not_before) <= _hermes_now():
+    until = _parse_aware(row.not_before) if row and row.hold_reason == "quota" else None
+    if not until or until <= _hermes_now():
         return False
-    if _parse_aware(updated["next_run_at"]) < _parse_aware(row.not_before):
-        from datetime import timedelta
-
-        base = (_parse_aware(row.not_before) - timedelta(seconds=1)).isoformat()
+    if _parse_aware(updated["next_run_at"]) < until:
+        base = (until - timedelta(seconds=1)).isoformat()
         updated["next_run_at"] = compute_next_run(schedule, base, timezone=updated.get("timezone")) or row.not_before
     updated.pop(SCHEDULE_EXPR_KEY, None)
     updated[STATE_KEY] = updated["next_run_at"]
