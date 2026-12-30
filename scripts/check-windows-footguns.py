@@ -156,11 +156,14 @@ class Footgun:
     # Literal substrings of which at least one must appear for `pattern` to match.
     needles: tuple[str, ...] = ()
     needles_lower: bool = False
+    # The rule reads a file-opening call's mode or encoding: a nested os.open() is cut to `fd` first.
+    reads_open_args: bool = False
 
 
 FOOTGUNS: list[Footgun] = [
     Footgun(
         name="open() without encoding= on text mode",
+        reads_open_args=True,
         # Match builtins.open() specifically — NOT os.open(), .open()
         # method calls (Path.open, tarfile.open, zf.open, webbrowser.open,
         # Image.open, wave.open, etc), or `async def open()` method
@@ -201,6 +204,7 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="os.fdopen() without encoding= on text mode",
+        reads_open_args=True,
         # ruff PLW1514 covers builtins.open/Path.read_text/write_text/
         # Path.open but NOT os.fdopen — a bare text-mode fdopen still
         # decodes/encodes with the locale default (cp1252 on Windows).
@@ -459,6 +463,7 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')",
+        reads_open_args=True,
         # Fires when a READ-shaped call passes plain utf-8. Windows tooling
         # (PowerShell Set-Content/Out-File, some editors) BOM-prefixes files
         # it touches; a plain-utf-8 read then hands '\ufeff{...' to
@@ -490,6 +495,7 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="write with encoding='utf-8-sig' (emits a BOM)",
+        reads_open_args=True,
         # The inverse direction: utf-8-sig on a WRITE emits the BOM — the
         # exact bytes the read-side rule exists to tolerate. Never produce
         # them ourselves.
@@ -771,6 +777,35 @@ def _extract_mode(line: str) -> str | None:
     return None
 
 
+_NESTED_OS_OPEN = re.compile(r"(?:(?<![.\w])open|\bfdopen)\s*\(\s*(os\.open\s*\()")
+
+
+def _cut_nested_os_open(line: str) -> str:
+    """``open(os.open(path, flags, 0o600), "wb")`` -> ``open(fd, "wb")``.
+
+    The regexes stop at the first ``,`` or ``)``, which is inside the nested call, so they never
+    saw the outer call's mode. A nested call that does not close on this line is left as it is.
+    """
+    m = _NESTED_OS_OPEN.search(line)
+    while m:
+        end = _call_end(line, m.end())
+        if end is None:
+            return line
+        line = f"{line[:m.start(1)]}fd{line[end:]}"
+        m = _NESTED_OS_OPEN.search(line)
+    return line
+
+
+def _call_end(line: str, args_start: int) -> int | None:
+    """Index just past the ``)`` closing the call whose arguments start at ``args_start``."""
+    depth = 1
+    for token in re.finditer(r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|[()]""", line[args_start:]):
+        depth += {"(": 1, ")": -1}.get(token.group(), 0)
+        if not depth:
+            return args_start + token.end()
+    return None
+
+
 # A string literal (plain or f-string) that starts with /proc/ or /sys/.
 _KERNEL_PSEUDO_FILE = re.compile(r"""['"]/(?:proc|sys)/""")
 
@@ -865,12 +900,12 @@ def scan_file(path: Path, footguns: list[Footgun], *, text: str | None = None) -
         for fg in active_footguns:
             if not _has_needle(fg, code, code_lower):
                 continue
-            match = fg.pattern.search(code)
+            match = fg.pattern.search(_cut_nested_os_open(code) if fg.reads_open_args else code)
             if not match:
                 continue
             if fg.post_filter is not None:
                 try:
-                    if not fg.post_filter(match, line):
+                    if not fg.post_filter(match, _cut_nested_os_open(line) if fg.reads_open_args else line):
                         continue
                 except (IndexError, AttributeError):
                     # Post-filter assumed a named group that isn't there — skip.
