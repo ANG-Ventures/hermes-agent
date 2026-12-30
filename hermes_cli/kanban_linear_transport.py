@@ -1395,20 +1395,16 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if live in (baseline, str(local).capitalize()):
             return None
         ack = self._issue_ack(issue["id"]) if self.large else None
-        if ack and live == ack[2] and ("stateId" in ack[4].split() or not meta):
-            return None  # our own prior split write, before attachment publication; with no record, as that write found it
+        if ack and "stateId" in ack[4].split() and live == ack[2]:
+            return None  # our own prior split write, before attachment publication
         return live
 
     def _first_kept(self: Any, rev: lo.Revision, status: str, priority: int) -> dict:
         """What a new record on a person's issue keeps of its values. Not the priority where the board has moved its own since
-        both were last confirmed (the earlier record was lost): a kept one says that Linear's may stay. The board's is sent
-        if Linear has the confirmed one; if not, nothing tells whose Linear's is, and the read-back holds the card."""
+        both were last confirmed: a kept one says that Linear's may stay. Only the lost record said whether Linear ever had
+        the confirmed one, so nothing tells whose Linear's is: it is not written over, and the read-back holds the card."""
         base, mine = lo.confirmed_guard(self.conn, rev.key, "priority"), lo.priority_bucket(rev.payload["state"]["priority"])
-        if base in (None, str(mine)):
-            return {"status": status, "priority": priority}
-        if str(priority) == base:
-            self._mutate("IssueUpdate", {"id": self._card_iid(rev.key), "input": {"priority": mine}})
-        return {"status": status}
+        return {"status": status, "priority": priority} if base in (None, str(mine)) else {"status": status}
 
     def _still_kept(self: Any, rev: lo.Revision, record: dict, kept: dict, live: Any, acked: bool) -> dict:
         """``kept`` of ``record``, without a priority that says nothing any more: the board imported a later one whose record
@@ -1448,8 +1444,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if native and previous is not None and (previous.get("native") != iid or previous.get("task_id") != rev.key):
             raise TransportRefused("native_record_changed")
         if native and previous is None:
-            # Bind by writing only the record. Even if the person edited status/priority after poll, neither field is in a
-            # mutation input, but for a priority ``_first_kept`` sends. The record keeps Linear's values beside the local ones.
+            # Bind by writing only the record. Even if the person edited status/priority after poll, neither field
+            # is in a mutation input. The record keeps the observed Linear values alongside the local baseline.
             if issue is None:
                 raise TransportRefused("native_issue_unreadable")
             if not self._complete_attachments(issue) or self._foreign_record(issue):

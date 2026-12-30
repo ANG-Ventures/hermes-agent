@@ -150,47 +150,27 @@ def _lose_the_record(fake):
     fake.issues[NATIVE]["attachments"].clear()
 
 
-def test_a_boards_priority_is_sent_when_the_record_was_lost(bound):
+@pytest.mark.parametrize("agreed,moved,stands", [(None, None, "agent"), (None, None, "person"), (1, None, "agent"),
+                                                 (None, 0, "agent")])
+def test_a_boards_priority_is_held_when_the_record_was_lost(bound, agreed, moved, stands):
+    """Only the lost record said whether the confirmed bucket was ever Linear's: that of an untouched card is the board's
+    alone, and Linear may have it by a person's later move (``moved``, Prism 558e2ac5ca1f). So nothing is sent over it."""
     fake, card = bound
-    fake.person_edit(NATIVE, priority=1)
-    assert cli("linear-sync")["exit"] == 0
-    assert _state(card) == (90, lo.CONFIRMED, None)
+    if agreed is not None:
+        fake.person_edit(NATIVE, priority=agreed)
+        assert cli("linear-sync")["exit"] == 0
+        assert _state(card) == (90, lo.CONFIRMED, None)
     _lose_the_record(fake)
+    if moved is not None:
+        fake.person_edit(NATIVE, priority=moved)
+    theirs = fake.issues[NATIVE]["priority"]
     _edit(card, priority=10)
     steps = _settle()
-    assert fake.issues[NATIVE]["priority"] == 4, steps
-    assert _state(card) == (10, lo.CONFIRMED, None)
-    assert _record(fake)["card"]["priority"] == 10
-
-
-def test_a_priority_sent_before_its_new_record_was_refused_is_sent_once(bound):
-    """The board's priority goes out ahead of the new record. Without that one, the next sync writes the record alone."""
-    fake, card = bound
-    fake.person_edit(NATIVE, priority=1)
-    assert cli("linear-sync")["exit"] == 0
-    _lose_the_record(fake)
-    _edit(card, priority=10)
-    fake.refuse_record = 1
-    cli("linear-sync")
-    assert _state(card) == (10, lo.PENDING, None) and not fake.issues[NATIVE]["attachments"]
-    assert fake.issues[NATIVE]["priority"] == 4 and fake.ops().count("IssueUpdate") == 1
-    step = cli("linear-sync")
-    assert step["exit"] == 0 and _state(card) == (10, lo.CONFIRMED, None), step
-    assert _record(fake)["card"]["priority"] == 10 and _record(fake)["native_kept"] == {"status": "Todo"}
-    _settle()
-    assert fake.issues[NATIVE]["priority"] == 4 and fake.ops().count("IssueUpdate") == 1
-
-
-@pytest.mark.parametrize("stands,local,bucket", [("agent", 10, 4), ("person", 70, 2)])
-def test_without_the_record_a_priority_never_agreed_on_is_held(bound, stands, local, bucket):
-    """Only the lost record said that bucket 2 came with the issue: it may as well be a person's later move."""
-    fake, card = bound
-    _lose_the_record(fake)
-    _edit(card, priority=10)
-    _settle()
-    assert _state(card) == (10, lo.CONFLICT, "readback_mismatch") and fake.issues[NATIVE]["priority"] == 2
+    assert _state(card) == (10, lo.CONFLICT, "readback_mismatch"), steps
+    assert fake.issues[NATIVE]["priority"] == theirs and "IssueUpdate" not in fake.ops()
     assert cli("linear-release", card, "--stands", stands)["exit"] == 0
     steps = _settle()
+    local, bucket = (10, 4) if stands == "agent" else (70, 2)
     assert _state(card) == (local, lo.CONFIRMED, None), steps
     assert fake.issues[NATIVE]["priority"] == bucket
 
