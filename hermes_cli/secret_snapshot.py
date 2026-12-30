@@ -21,13 +21,12 @@ process loaded from them is already in the launch env a caller passes.
 from __future__ import annotations
 
 import enum
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Collection, Mapping, Optional
 
 from hermes_cli import profile_env, profiles_run_elsewhere
-from hermes_constants import hermes_home_key
 
 
 class Layer(str, enum.Enum):
@@ -61,13 +60,6 @@ class Layer(str, enum.Enum):
 PROFILE_SECRET_PRECEDENCE: tuple[Layer, ...] = tuple(Layer)
 
 
-class LoadedSecrets(dict[str, str]):
-    """A profile's secret mapping that knows which ``.env`` it came from: ``loaded_from`` is the home's key and
-    ``profile_env.dotenv_stamp`` from just before the read. A copy made with ``dict()`` or ``{**...}`` does not say."""
-
-    loaded_from: Optional[tuple[str, Optional[tuple[int, int]]]] = None
-
-
 @dataclass(frozen=True)
 class ProfileSecretSnapshot:
     """A profile's resolved secrets and, per name, the layer that put it in the snapshot. A templated value
@@ -78,16 +70,13 @@ class ProfileSecretSnapshot:
     home: Path
     values: Mapping[str, str] = field(repr=False)  # secrets: a traceback or log line showing a snapshot names none
     provenance: Mapping[str, Layer]
-    loaded_from: Optional[tuple[str, Optional[tuple[int, int]]]] = None  # see ``LoadedSecrets``
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "values", MappingProxyType(dict(self.values)))
         object.__setattr__(self, "provenance", MappingProxyType(dict(self.provenance)))
 
     def as_env(self) -> dict[str, str]:
-        env = LoadedSecrets(self.values)
-        env.loaded_from = self.loaded_from
-        return env
+        return dict(self.values)
 
 
 def build_profile_secret_snapshot(hermes_home: Path, *, process_home: Optional[bool] = None,
@@ -102,9 +91,8 @@ def build_profile_secret_snapshot(hermes_home: Path, *, process_home: Optional[b
     keeps the live env's value. *launch_env* is ``Layer.LAUNCH_ENV`` as given (process-global names already
     dropped); only ``launch_secret_scope`` passes it."""
     home = Path(hermes_home)
-    loaded_from = hermes_home_key(home), profile_env.dotenv_stamp(home)
     layers = _layers(home, process_home=process_home, launch_env=launch_env)
-    return replace(_walk(home, layers, process_home=process_home, template_env=template_env), loaded_from=loaded_from)
+    return _walk(home, layers, process_home=process_home, template_env=template_env)
 
 
 def _walk(home: Path, layers: Mapping[Layer, Mapping[str, str]], *, process_home: Optional[bool],

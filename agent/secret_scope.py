@@ -15,7 +15,7 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Callable, Dict, Mapping, Optional, Tuple
+from typing import Callable, Dict, Iterator, Mapping, Optional, Tuple
 
 from hermes_cli import profile_env
 # Kept importable from here: old updaters load load_env_file and _is_global_env after the checkout swap
@@ -250,7 +250,60 @@ def _environ_or(name: str, default: Optional[str]) -> Optional[str]:
     return val if val is not None else default
 
 
+# Which secrets the work in this context asked for: name -> ``_read_mark`` of what it got.
+_SECRET_READS: ContextVar[Optional[dict[str, object]]] = ContextVar("_SECRET_READS", default=None)
+
+
+@contextmanager
+def trace_secret_reads(reads: Optional[dict[str, object]] = None) -> Iterator[dict[str, object]]:
+    """Yield a dict (*reads* if given) that fills with every profile secret ``get_secret`` is asked for inside the
+    block, so an answer derived there can be kept for any context where ``secret_reads_hold``. Values are kept as
+    hashes. Not seen: a raw read of the scope mapping or ``os.environ`` without ``note_secret_read``, and a
+    ``${VAR}`` in config.yaml, which only the probe that happens to load the config would show."""
+    reads = {} if reads is None else reads
+    token = _SECRET_READS.set(reads)
+    try:
+        yield reads
+    finally:
+        _SECRET_READS.reset(token)
+        note_secret_reads(reads)
+
+
+def note_secret_reads(reads: Mapping[str, object]) -> None:
+    """Add what an answer was derived from to the enclosing trace, if there is one."""
+    outer = _SECRET_READS.get()
+    if outer is not None:
+        for name, mark in dict(reads).items():
+            outer.setdefault(name, mark)
+
+
+def note_secret_read(name: str) -> None:
+    """Trace a read of *name* that does not go through ``get_secret``. Process-global names are the same for all."""
+    reads = _SECRET_READS.get()
+    if reads is not None and name not in reads and not profile_env.is_global_env(name):
+        reads[name] = _read_mark(name)
+
+
+def _read_mark(name: str) -> object:
+    try:
+        value = resolve_secret(name)
+    except UnscopedSecretError:
+        return "unscoped"
+    return None if value is None else hash(value)
+
+
+def secret_reads_hold(reads: Mapping[str, object]) -> bool:
+    """Whether this context's secrets give the same answer to every read in *reads*."""
+    return all(_read_mark(name) == mark for name, mark in dict(reads).items())
+
+
 def get_secret(name: str, default: Optional[str] = None) -> Optional[str]:
+    """``resolve_secret``, seen by ``trace_secret_reads``."""
+    note_secret_read(name)
+    return resolve_secret(name, default)
+
+
+def resolve_secret(name: str, default: Optional[str] = None) -> Optional[str]:
     """Resolve a credential by env-var name, honoring the active profile scope.
 
     Global vars always read ``os.environ``. With a scope installed, a miss returns
@@ -360,6 +413,4 @@ def refresh_installed_secret_scope(hermes_home: Path) -> bool:
     scope.update(rebuilt)
     for name in [n for n in scope if n not in rebuilt]:
         scope.pop(name, None)
-    if hasattr(scope, "loaded_from"):  # ``hermes_cli.secret_snapshot.LoadedSecrets``: which .env it holds now
-        scope.loaded_from = getattr(rebuilt, "loaded_from", None)
     return True

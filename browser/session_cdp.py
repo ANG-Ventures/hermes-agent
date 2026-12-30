@@ -99,8 +99,9 @@ def live_cdp_generation(home_key: Optional[str] = None) -> int:
 def env_cdp_url() -> str:
     """``BROWSER_CDP_URL`` from this profile's secret scope. A routed profile reads only its own ``.env``
     (``os.environ`` holds the launch profile's value)."""
-    from agent.secret_scope import current_secret_scope, get_secret, serves_routed_profile
+    from agent.secret_scope import current_secret_scope, get_secret, note_secret_read, serves_routed_profile
     if serves_routed_profile():
+        note_secret_read("BROWSER_CDP_URL")
         value = (current_secret_scope() or {}).get("BROWSER_CDP_URL")
     else:
         value = get_secret("BROWSER_CDP_URL")

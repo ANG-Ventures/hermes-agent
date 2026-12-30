@@ -140,9 +140,12 @@ def test_a_turn_from_before_an_edit_does_not_answer_for_a_new_session(two_turns)
     # Prism ad147f92a9b0: read by the old turn again, it still gets the answer for the key it does not have.
     assert two_turns.read(old) is False
     assert two_turns.probes == [False, True]
-    # The refresher asks for the new session only; nobody starts a turn with the old secrets any more.
-    for entry in registry_module._check_fn_cache.values():
-        entry.due = 0.0
+    assert two_turns.read(new) is True
+    # The refresher asks for the new session only, once the old turn has stopped asking.
+    for entries in registry_module._check_fn_cache.values():
+        entries[-1].read_at -= 3600.0
+        for entry in entries:
+            entry.due = 0.0
     registry_module._refresh_check_fns()
     assert two_turns.probes == [False, True, True]
     assert two_turns.read(new) is True
@@ -221,16 +224,118 @@ def test_a_new_session_does_not_reuse_the_tool_list_built_before_an_edit(two_tur
     assert names(old) == []
 
 
-def test_a_removed_key_gets_no_grace_from_secrets_that_do_not_say_where_they_are_from(two_turns, names, monkeypatch):
+def test_a_copy_of_the_secrets_shares_the_verdict_and_loses_a_removed_key_at_once(two_turns, names, monkeypatch):
     """Prism 83047da7da0c / ad147f92a9b0: a copy's grace answer was stored as that of the edited file."""
     monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
     two_turns.edit("REFRESH_PROBE_KEY=k\n")
     assert two_turns.read(dict(two_turns.start())) is True
+    assert two_turns.read(two_turns.start()) is True
+    assert two_turns.probes == [True]
     two_turns.edit("")
-    assert two_turns.read(dict(two_turns.start())) is True, "a copy keeps its grace over the edit"
+    assert two_turns.read(dict(two_turns.start())) is False
+    assert names(dict(two_turns.start())) == names(two_turns.start()) == []
+
+
+@pytest.fixture
+def flaky(two_turns, monkeypatch):
+    """``flaky(secrets)`` asks a check that passed just now and fails from here on, whatever it reads."""
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    two_turns.edit("REFRESH_PROBE_KEY=k\nOTHER=1\n")
+    up, keyed = [True], two_turns.keyed
+    two_turns.check = lambda: keyed() and up[0]
+
+    def ask(secrets):
+        up[0] = False
+        return two_turns.read(secrets)
+
+    return ask
+
+
+@pytest.mark.parametrize("text", ["REFRESH_PROBE_KEY=k\nOTHER=1\n", "REFRESH_PROBE_KEY=k\nOTHER=2\n",
+                                  "REFRESH_PROBE_KEY=k\nADDED=1\n"])
+def test_a_flake_after_an_edit_of_something_else_keeps_the_tool(two_turns, flaky, text):
+    """The reader's blocker: any write to ``.env`` (/sethome, a same-bytes save) dropped the grace of every check, so
+    one failed probe took read_file and terminal from each new session."""
+    assert two_turns.read(two_turns.start()) is True
+    two_turns.edit(text)
+    assert flaky(two_turns.start()) is True
+    assert two_turns.probes == [True, True], "asked again, as after any edit"
+
+
+def test_a_flake_in_the_first_scoped_session_keeps_the_tool(two_turns, flaky, monkeypatch):
+    monkeypatch.setenv("REFRESH_PROBE_KEY", "k")
+    assert _check_fn_cached(two_turns.check) is True  # the boot warm-up has no secret scope
+    assert two_turns.read(two_turns.start()) is True
+    assert two_turns.probes == [True], "and they share the verdict"
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert flaky(two_turns.start()) is True
+
+
+def test_an_env_replaced_while_it_is_read_does_not_cost_the_session_its_tool(two_turns):
+    """Prism 8dfe6569b106: what the session holds decides, not the state of the file around the read."""
     assert two_turns.read(two_turns.start()) is False
-    assert names(dict(two_turns.start())) == ["refresh_probe_tool"]
-    assert names(two_turns.start()) == [], "nor is the copy's tool list reused"
+    assert two_turns.read({**two_turns.start(), "REFRESH_PROBE_KEY": "k"}) is True
+
+
+def test_a_check_that_never_answers_keeps_one_worker_however_often_the_secrets_change(two_turns, monkeypatch):
+    """Prism 681feca707f8: each version of the file added a stuck thread and a full wait."""
+    monkeypatch.setattr(registry_module, "_CHECK_FN_PROBE_TIMEOUT_SECONDS", 0.05)
+    release, keyed = threading.Event(), two_turns.keyed
+    two_turns.check = lambda: keyed() or release.wait(30)
+    try:
+        for n in range(6):
+            two_turns.edit(f"OTHER={n}\n")
+            assert two_turns.read(two_turns.start()) is False
+        two_turns.edit("REFRESH_PROBE_KEY=k\n")
+        assert two_turns.read(two_turns.start()) is False
+        assert two_turns.probes == [False]
+    finally:
+        release.set()
+
+
+def test_workers_running_for_different_secrets_are_capped(two_turns):
+    from agent.secret_scope import get_secret
+
+    release, held, running, answers = threading.Event(), threading.Semaphore(0), [], []
+
+    def slow():
+        running.append(get_secret("REFRESH_PROBE_KEY"))
+        held.release()
+        assert release.wait(30)
+        return True
+
+    two_turns.check = slow
+    cap = registry_module._CHECK_FN_VERSIONS_MAX
+    turns = [threading.Thread(target=lambda n=n: answers.append(two_turns.read({"REFRESH_PROBE_KEY": str(n)})), daemon=True)
+             for n in range(cap + 2)]
+    for turn in turns[:cap]:
+        turn.start()
+        assert held.acquire(timeout=10)
+    for turn in turns[cap:]:
+        turn.start()
+    try:
+        assert not held.acquire(timeout=0.2)
+        assert len(running) == cap
+    finally:
+        release.set()
+    for turn in turns:
+        turn.join(10)
+    assert answers == [True] * (cap + 2)
+    assert sorted(running) == [str(n) for n in range(cap + 2)], "each was asked under its own secrets"
+
+
+def test_the_plugins_hub_sees_what_its_own_warm_up_found(two_turns, monkeypatch):
+    """Prism ad147f92a9b0: the warm-up thread ran without the request's secrets, so its answer was never the hub's."""
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+    from hermes_cli import web_server_dashboard
+
+    monkeypatch.setenv("REFRESH_PROBE_KEY", "")  # what a thread without the request's secrets reads
+    token = set_secret_scope({"REFRESH_PROBE_KEY": "k"})
+    try:
+        web_server_dashboard._schedule_check_fn_probe(two_turns.check).join(10)
+        assert registry_module.get_cached_check_fn_result(two_turns.check) is True
+    finally:
+        reset_secret_scope(token)
 
 
 def test_a_scope_refreshed_in_place_is_asked_with_its_new_secrets(two_turns):
@@ -287,8 +392,8 @@ def test_a_failing_check_after_an_edit_is_asked_once_not_by_every_reader(tmp_pat
 
     # Where no refresher can start, the reader after the retry time asks.
     monkeypatch.setattr(registry_module, "_ensure_check_fn_refresher", lambda: False)
-    for entry in registry_module._check_fn_cache.values():
-        entry.at -= 3600.0
+    for entries in registry_module._check_fn_cache.values():
+        entries[0].at -= 3600.0
     assert _check_fn_cached(check) is True
     assert len(probes) == 3
 

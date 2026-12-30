@@ -19,10 +19,11 @@ from typing import Any, Optional
 
 from agent import execution
 from agent.build_stage_clock import substage
+from agent.secret_scope import secret_reads_hold, trace_secret_reads
 from tools import context as tool_context, schema_sanitizer
 from tools.registry import (
-    CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_secrets_stamp, check_fn_verdict_window,
-    discover_builtin_tools, registry)
+    CHECK_FN_CACHE_BYPASS, check_fn_cache_epoch, check_fn_cache_scope, check_fn_verdict_window, discover_builtin_tools,
+    registry)
 from tools.toolsets import _is_delegated_child_context, _is_dispatcher_owned_worker, _select_tool_names
 
 logger = logging.getLogger(__name__)
@@ -79,7 +80,8 @@ def _record_resolved_names(tool_defs: list[dict[str, Any]]) -> None:
 _tool_defs_cache: dict[tuple, list[dict[str, Any]]] = {}
 
 
-_tool_defs_expiry: dict[tuple, float] = {}  # cache key -> time.monotonic() deadline
+# cache key -> time.monotonic() deadline, and the secrets the list was built with (``trace_secret_reads``)
+_tool_defs_expiry: dict[tuple, tuple[float, dict[str, object]]] = {}
 
 
 _tool_defs_cache_lock = threading.Lock()
@@ -102,9 +104,11 @@ def _clear_tool_defs_cache() -> None:
 
 
 def _live_tool_defs_entry(cache_key: tuple) -> Optional[list[dict[str, Any]]]:
-    """The memoized list for *cache_key* unless missing or past its verdict expiry. Caller holds the lock."""
+    """The memoized list for *cache_key* unless missing, past its verdict expiry or built with other secrets.
+    Caller holds the lock."""
     cached = _tool_defs_cache.get(cache_key)
-    if cached is None or time.monotonic() >= _tool_defs_expiry.get(cache_key, float("inf")):
+    deadline, reads = _tool_defs_expiry.get(cache_key, (float("inf"), {}))
+    if cached is None or time.monotonic() >= deadline or not secret_reads_hold(reads):
         return None
     return cached
 
@@ -134,7 +138,7 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
     with _tool_defs_cache_lock:
         cached = _live_tool_defs_entry(cache_key) if cache_key is not None else None
     if cached is None:
-        with check_fn_verdict_window() as verdict_expiry:
+        with check_fn_verdict_window() as verdict_expiry, trace_secret_reads() as reads:
             result = compute()
         if cache_key is None:
             return list(result)
@@ -146,7 +150,7 @@ def get_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disabled_
                     _tool_defs_cache.pop(evicted)
                     _tool_defs_expiry.pop(evicted, None)
                 _tool_defs_cache[cache_key] = cached = result
-                _tool_defs_expiry[cache_key] = verdict_expiry[0]
+                _tool_defs_expiry[cache_key] = verdict_expiry[0], reads
     else:
         _record_resolved_names(cached)
     # Always a shallow copy: run_agent appends memory/LCM schemas to its list; a
@@ -161,7 +165,7 @@ def _tool_defs_cache_key(
 
     Covers every argument plus everything that changes the result without one:
     registry generation, check_fn cache epoch, config.yaml stat signature (dynamic
-    schemas), kanban context, profile scope, the ``.env`` the secrets came from. check_fn verdicts expire the entry
+    schemas), kanban context, profile scope. check_fn verdicts expire the entry
     itself (see get_tool_definitions).
     """
     profile_scope = check_fn_cache_scope()
@@ -181,7 +185,6 @@ def _tool_defs_cache_key(
         _timeout_param_description(),  # the terminal cap text: its limits also come from env
         bool(execution.current().task_id), bool(skip_tool_search_assembly),
         _is_delegated_child_context(), _is_dispatcher_owned_worker(), profile_scope, check_fn_cache_epoch(),
-        check_fn_secrets_stamp(),
         hosted_scope() is not None,
     )
 
