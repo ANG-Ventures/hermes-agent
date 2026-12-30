@@ -126,11 +126,12 @@ async def test_on_timeout_disables_and_greys_embed(name):
 
 
 @pytest.mark.asyncio
-async def test_clarify_timeout_disables_and_says_so_in_the_text():
-    """The clarify card has no embed to stamp."""
+async def test_a_retired_clarify_card_is_disabled_and_says_so_in_the_text():
+    """The clarify card has no embed to stamp, and no timer: the gateway ends it."""
     view = _views()["clarify"]
     view._message = SimpleNamespace(edit=AsyncMock())
-    await view.on_timeout()
+    assert view.timeout is None
+    await view.retire("expired")
     assert view.resolved is True
     assert all(child.disabled for child in view.children)
     edit = view._message.edit.await_args.kwargs
