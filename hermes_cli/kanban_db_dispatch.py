@@ -3953,7 +3953,8 @@ def dispatch_profile_allowlist_summary() -> str:
 def _has_spawnable(conn: sqlite3.Connection, status: str) -> bool:
     rows = conn.execute(
         "SELECT DISTINCT assignee FROM tasks "
-        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL",
+        "WHERE status = ? AND assignee IS NOT NULL AND claim_lock IS NULL"
+        + (_kb.review_spawn_filter() if status == 'review' else ''),
         (status,),
     ).fetchall()
     if not rows:
@@ -7562,7 +7563,7 @@ def _dispatch_once_locked(
             "SELECT id, assignee, no_worker, body, skills, workspace_path, workspace_kind, origin_host, "
             "priority, asap, card_kind FROM tasks "
             "WHERE status = 'review' AND claim_lock IS NULL "
-            "ORDER BY priority DESC, created_at ASC"
+            + _kb.review_spawn_filter() + "ORDER BY priority DESC, created_at ASC"
         ).fetchall()
         review_rows = _kb._drop_no_worker_rows(
             conn, review_rows, result, dry_run=_review_dry,
