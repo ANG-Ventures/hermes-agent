@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from scripts.run_tests import slots
-from scripts.run_tests_launch import why_unproven
+from scripts.run_tests_launch import keep_owed, read_outcomes, refuse_recorded_failure, why_unproven
 
 # Strictly ratcheted quarantine: tests that send process-group signals, spawn
 # interactive TTY loops, or intentionally wedge the interpreter in a pooled run.
@@ -296,7 +296,7 @@ def _run_one_batch(
                 runner_mod._kill_tree(proc, pgid=pgid)
         finally:
             report = _load_batch_report(report_file)
-            recorded = record.is_file()
+            recorded = read_outcomes(record)
             runner_mod._kill_detached_leftovers(temproot)
             runner_mod._rmtree_force(temproot)
 
@@ -305,6 +305,7 @@ def _run_one_batch(
         # a test ended the process: which files ran is unknown, so every one is checked alone
         rc = 1
         output = f"(exited as passed, but pytest died before it recorded any outcome: this is no pass)\n{output}"
+    rc, output, _ = refuse_recorded_failure(rc, output, recorded)
     if rc == 5:
         rc = 0
     return batch, rc, output, report, wall
@@ -423,16 +424,19 @@ def _handle_failed_batch_files(
         ft = runner_mod._effective_file_timeout(fpath, repo_root, args.file_timeout, timeout_durations)
         solo = FileOutcome(*runner_mod._run_one_file(
             fpath, pytest_passthrough, repo_root, ft, remaining_retries, report_flaky=False))
+        ent = entry(fpath)
+        failed_ids = ent.get("failed_nodeids", ())
+        if ent.get("collect_error"):
+            # a collection error is no test: its id, the file's, never comes back as a passed one
+            failed_ids = [i for i in failed_ids if "::" in i] if ent.get("failed") or ent.get("errors") else []
+        earlier = {"failed_ids": failed_ids}
+        if solo.rc != 0:
+            # a stopped solo run is run once more, alone: that run still owes the batch's failures
+            output, summary = keep_owed(earlier, solo.output, solo.summary, None)
+            solo = FileOutcome(solo.file, solo.rc, output, summary, solo.wall_s)
+        elif why := why_unproven(earlier, solo.summary):
+            unproven[fpath] = why
         results.append(solo)
-        if solo.rc == 0:
-            ent = entry(fpath)
-            failed_ids = ent.get("failed_nodeids", ())
-            if ent.get("collect_error"):
-                # a collection error is no test: its id, the file's, never comes back as a passed one
-                failed_ids = [i for i in failed_ids if "::" in i] if ent.get("failed") or ent.get("errors") else []
-            why = why_unproven({"failed_ids": failed_ids}, solo.summary)
-            if why:
-                unproven[fpath] = why
 
     # A file the report does not blame may be here for another file's failure, and may rightly have
     # no test to pass. When the report blames none, one of them broke the batch: some file must pass.
@@ -442,7 +446,7 @@ def _handle_failed_batch_files(
         if solo.file in unproven and solo.file in blamed:
             results[i] = failure(
                 solo.file, f"\n(solo retry: exit 0 but {unproven[solo.file]}, so this failure stands)\n")
-        elif solo.rc == 0:
+        elif solo.rc == 0 and solo.file not in unproven:
             # only now: a pass inside the solo run is no recovery while the batch's failure stands
             runner_mod._record_flaky(
                 solo.file,

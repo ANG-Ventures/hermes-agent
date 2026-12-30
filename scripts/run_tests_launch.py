@@ -364,6 +364,13 @@ def _owed(earlier: dict, retry: dict) -> list[str]:
     return sorted({*earlier.get("failed_ids", ())} - {*retry.get("passed_ids", ())} | {*retry.get("failed_ids", ())})
 
 
+def refuse_recorded_failure(rc: int, output: str, summary: dict) -> tuple[int, str, dict]:
+    """*rc*, *output* and *summary* of any run, turned into a failure when a hook hid one behind an exit 0."""
+    if rc == 0 and not summary.get("unrecorded") and (summary.get("failed") or summary.get("errors")):
+        return 1, f"(exit 0, but pytest recorded failures: this is no pass)\n{output}", summary
+    return rc, output, summary
+
+
 def refuse_unproven_exit_0(rc: int, output: str, summary: dict) -> tuple[int, str, dict]:
     """*rc*, *output* and *summary* of a first run, turned into a failure when its exit 0 is no pass.
 
@@ -372,9 +379,7 @@ def refuse_unproven_exit_0(rc: int, output: str, summary: dict) -> tuple[int, st
     """
     if rc == 0 and summary.get("unrecorded"):
         return 1, f"(exited as passed, but pytest died before it recorded any outcome: this is no pass)\n{output}", {"crashed": 1}
-    if rc == 0 and (summary.get("failed") or summary.get("errors")):
-        return 1, f"(exit 0, but pytest recorded failures: this is no pass)\n{output}", summary
-    return rc, output, summary
+    return refuse_recorded_failure(rc, output, summary)
 
 
 def why_unproven(earlier: dict, retry: dict) -> str:
@@ -390,7 +395,7 @@ def why_unproven(earlier: dict, retry: dict) -> str:
     return f"{owed[0]}{f' and {len(owed) - 1} more' if owed[1:] else ''} did not pass" if owed else ""
 
 
-def _keep_owed(earlier: dict, output: str, summary: dict, junit: Path | None) -> tuple[str, dict]:
+def keep_owed(earlier: dict, output: str, summary: dict, junit: Path | None) -> tuple[str, dict]:
     """*output* and *summary* of a retry that failed too, with the tests of *earlier* it did not pass.
 
     Its junit does not name them as failed. Without a junit, no quarantine entry for the tests it
@@ -416,9 +421,12 @@ def retry_failed(
     failure there. The summary's ``failed_ids`` are the tests a later retry must still pass.
     """
     evidence = junit.read_bytes() if junit is not None and junit.is_file() else None
-    _file, rc, output, summary, wall = run()
+    _file, exit_code, output, summary, wall = run()
+    rc, output, summary = refuse_recorded_failure(exit_code, output, summary)
+    if rc != exit_code:
+        output = f"{failed[1].rstrip()}\n--- retry output ---\n{output}"
     if rc != 0:
-        return rc, *_keep_owed(failed[2], output, summary, junit), wall
+        return rc, *keep_owed(failed[2], output, summary, junit), wall
     why = why_unproven(failed[2], summary)
     if not why:
         return rc, output, summary, wall
@@ -447,8 +455,9 @@ def retry_alone(
     and *stop* itself.
     """
     _file, rc, output, summary, wall = run_once(file, stop["pytest_args"], repo_root, file_timeout, idle_timeout)
+    rc, output, summary = refuse_recorded_failure(rc, output, summary)
     if rc != 0:
-        return rc, *_keep_owed(stop, output, summary, junit), wall
+        return rc, *keep_owed(stop, output, summary, junit), wall
     why = why_unproven(stop, summary)
     if why:
         return 124, f"({why}, so the stop stands)\n{output}", stop, wall

@@ -13,6 +13,7 @@ import json
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -223,6 +224,50 @@ def test_an_exit_0_that_pytest_does_not_back_is_no_pass(tmp_path, body, why, cou
     assert not slice_verdict(result, root / "out", {"entries": []}, dt.date(2026, 12, 30))[0], result
 
 
+# n counts the runs before this one
+_RUNS = """
+import atexit, os, pathlib, time, pytest
+runs = pathlib.Path(__file__ + '.runs')
+n = len(runs.read_text()) if runs.exists() else 0
+runs.write_text('x' * (n + 1))
+"""
+_HIDES = "if n: atexit.register(os._exit, 0)\n"  # the retry exits 0 whatever pytest found
+_BAD_CLASS = "@pytest.mark.parametrize('missing', [1])\nclass TestC:\n    def test_c(self): pass\n"
+
+
+@pytest.mark.parametrize("body, extra, quarantined, verdict", [
+    # the first run's junit, naming test_a alone, was put back over the one that names test_b
+    pytest.param("def test_a(): assert n\ndef test_b(): assert not n\n", (), "test_a", False, id="new-failure"),
+    pytest.param("def test_a(): assert n\ndef test_b(): assert not n\n", (), "test_b", True, id="its-own-entry"),
+    # a collection error has no test id, and test_a does pass
+    pytest.param("def test_a(): assert n\nif n:\n" + textwrap.indent(_BAD_CLASS, "    "),
+                 ("--", "--continue-on-collection-errors"), "test_a", False, id="collection-error"),
+    pytest.param("def test_a(): n or time.sleep(60)\nif n:\n" + textwrap.indent(_BAD_CLASS, "    "),
+                 ("--", "--continue-on-collection-errors"), "test_a", False, id="collection-error-after-a-stop"),
+])
+def test_a_retry_that_hides_its_failure_behind_exit_0_is_a_failed_retry(tmp_path, body, extra, quarantined, verdict):
+    root, junit = _probe_root(tmp_path), tmp_path / "junit"
+    (root / "tests").mkdir()
+    (root / "tests" / "test_probe.py").write_text(_RUNS + _HIDES + body, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts" / "run_tests_parallel.py"), "--file-retries", "1", "--file-timeout", "6",
+         "--junit-dir", str(junit), "--result-file", str(junit / "result.json"), "tests/test_probe.py", *extra],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=120, check=False)
+    assert proc.returncode == 1 and "exit 0, but pytest recorded failures" in proc.stdout, proc.stdout
+    # the first run's output is still there, above this line
+    assert ("--- isolated retry ---" if "sleep" in body else "--- retry output ---") in proc.stdout, proc.stdout
+    result = json.loads((junit / "result.json").read_text(encoding="utf-8"))
+    entry = {"node_id": f"tests/test_probe.py::{quarantined}", "owner": "o", "card": "t_00000000", "until": "2026-12-30"}
+    assert slice_verdict(result, junit, {"entries": [entry]}, dt.date(2026, 12, 30))[0] is verdict, result
+
+
+_POOLED_CONFTEST = """
+from tests._fixtures import pooled_hooks as h
+def pytest_collection_modifyitems(items): h.record_collected_items(items)
+def pytest_runtest_logreport(report): h.record_logreport(report)
+def pytest_collectreport(report): h.record_collectreport(report)
+def pytest_sessionfinish(): h.flush_pooled_report()
+"""
 _FILTERED = "import pytest\n@pytest.mark.skip\ndef test_c(): pass\n"
 
 
@@ -243,18 +288,16 @@ _FILTERED = "import pytest\n@pytest.mark.skip\ndef test_c(): pass\n"
     pytest.param(_DIES, _FILTERED, 1, "FAILED: 2 of 2 files", id="batch-dies-then-nothing-passes"),
     # a file with nothing to run is not blamed for its neighbour's failure
     pytest.param(_FAILS, _FILTERED, 0, "1 tests passed, 0 failed, 1 skipped (", id="skipped-neighbour"),
+    # nor, when the batch reports nothing, listed as passed alone
+    pytest.param("def test_a():\n    if not again: mark.touch(); os._exit(3)\n", _FILTERED, 0,
+                 "1 tests passed, 0 failed, 1 skipped (", id="batch-dies-then-one-passes"),
 ])
 def test_a_pooled_failure_needs_its_tests_to_pass_alone(tmp_path, body, other, rc, counts):
     root = _probe_root(tmp_path)
     tests = root / "tests"
     (tests / "_fixtures").mkdir(parents=True)
     shutil.copy2(Path(__file__).parents[1] / "_fixtures" / "pooled_hooks.py", tests / "_fixtures")
-    (tests / "conftest.py").write_text(
-        "from tests._fixtures import pooled_hooks as h\n"
-        "def pytest_collection_modifyitems(items): h.record_collected_items(items)\n"
-        "def pytest_runtest_logreport(report): h.record_logreport(report)\n"
-        "def pytest_collectreport(report): h.record_collectreport(report)\n"
-        "def pytest_sessionfinish(): h.flush_pooled_report()\n", encoding="utf-8")
+    (tests / "conftest.py").write_text(_POOLED_CONFTEST, encoding="utf-8")
     (tests / "test_probe.py").write_text(_HEAD + body, encoding="utf-8")
     (tests / "test_other.py").write_text(other, encoding="utf-8")
     proc = subprocess.run(
@@ -267,6 +310,7 @@ def test_a_pooled_failure_needs_its_tests_to_pass_alone(tmp_path, body, other, r
     died = "died before it recorded" in out
     assert ("so this failure stands" in out) == bool(rc and not died), out
     assert ("FLAKY file" in out) == (not rc or died), out  # test_other passed alone after the batch died
+    assert rc or other == _OTHER or "1 FLAKY file" in out, out  # a file that passed no test is not listed
 
 
 @pytest.mark.parametrize("last_run, rc", [("pytest.skip('no')", 1), ("pass", 0)], ids=["still-owed", "cleared"])
@@ -287,6 +331,37 @@ def test_a_pass_inside_the_solo_run_is_flaky_only_if_it_clears_the_batch(tmp_pat
         SimpleNamespace(file_retries=2, file_timeout=60.0), {}, False)
     assert (row.rc, len(runner._FLAKY_RESULTS)) == (rc, 1 - rc), row.output
     assert capsys.readouterr().out.count("title=FLAKY") == 1 - rc
+
+
+@pytest.mark.parametrize("last_run, rc", [("pytest.skip('no')", 1), ("pass", 0)], ids=["still-owed", "cleared"])
+def test_a_stopped_solo_run_still_owes_the_batchs_failure(tmp_path, last_run, rc):
+    """test_a fails in the batch, hangs in the solo run and is skipped in the isolated one, where test_b passes."""
+    root = _probe_root(tmp_path)
+    (root / "tests").mkdir()
+    (root / "tests" / "_fixtures").mkdir()
+    shutil.copy2(Path(__file__).parents[1] / "_fixtures" / "pooled_hooks.py", root / "tests" / "_fixtures")
+    (root / "tests" / "conftest.py").write_text(_POOLED_CONFTEST, encoding="utf-8")
+    (root / "tests" / "test_probe.py").write_text(
+        _RUNS + f"def test_a():\n    assert n\n    if n == 1: time.sleep(60)\n    {last_run}\ndef test_b(): pass\n",
+        encoding="utf-8")
+    (root / "tests" / "test_other.py").write_text(_OTHER, encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts" / "run_tests_parallel.py"), "--pooled", "--file-retries", "1",
+         "--file-timeout", "6", "tests/test_probe.py", "tests/test_other.py"],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=120, check=False)
+    assert "Pooled mode: 1 batches (2 files" in proc.stdout and "retried in isolation" in proc.stdout, proc.stdout
+    assert proc.returncode == rc, proc.stdout
+    assert ("test_probe.py::test_a did not pass, so the stop stands" in proc.stdout) == bool(rc), proc.stdout
+
+
+def test_a_batch_that_hides_its_failure_behind_exit_0_is_a_failed_batch(tmp_path):
+    """No tests/conftest.py, so no per-file report says which file failed either."""
+    root = _probe_root(tmp_path)
+    (root / "tests").mkdir()
+    probe = root / "tests" / "test_probe.py"
+    probe.write_text("import atexit, os\natexit.register(os._exit, 0)\ndef test_a(): assert 0\n", encoding="utf-8")
+    _batch, rc, output, report, _wall = run_tests_pooled._run_one_batch(runner, [probe], [], root, 60.0, None)
+    assert (rc, report) == (1, {}) and "pytest recorded failures" in output, output
 
 
 _FAIL, _EMPTY = (1, {"failed": 1}), (0, {"noop_exit5": 1})
