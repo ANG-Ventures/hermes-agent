@@ -44,6 +44,8 @@ DISCORD_OPS = ("send", "edit", "delete", "typing", "follow_up", "send_media", "p
 # The adapter's "send_path_degraded" makes a session host's ledger wait for the *relay* to reconnect, but here the
 # relay is up and Discord is not. The word "network" makes the host retry, then its ledger redeliver on a timer.
 _DISCORD_DOWN = "the connector's network connection to Discord is down"
+#: A reply's last edit whose continuation Discord refused: the adapter calls that a success.
+_PART_NOT_POSTED = "a continuation of the reply was not posted"
 _MEDIA_PATH = "/relay/media/"
 _UPLOAD_KEEP_S = 3600.0
 _TYPING_EVERY_S = 5.0  # the adapter's own refresh; a host sends a frame every 2 s
@@ -167,17 +169,31 @@ class DiscordOutbound:
         if not last and len(self._adapter.format_message(action["content"])) > self._adapter.MAX_MESSAGE_LENGTH:
             return _failed("the edit does not fit one Discord message")
 
-        def edit() -> Awaitable[SendResult]:
-            return self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
-                                              finalize=last, metadata=action.get("metadata"))
+        async def edit() -> SendResult:
+            result = await self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
+                                                      finalize=last, metadata=action.get("metadata"))
+            raw = result.raw_response
+            if last and result.success and isinstance(raw, dict) and raw.get("partial_overflow"):
+                # Not all of the reply is shown: the host must not count it delivered. It sends the reply whole.
+                return SendResult(success=False, message_id=result.message_id, error=_PART_NOT_POSTED)
+            return result
         key = str(action.get("send_key") or "")
-        return await self._once(key, edit) if last and key else _answer(await edit())
+        answer = await self._once(key, edit) if last and key else _answer(await edit())
+        return {**answer, "partial_overflow": True} if answer.get("error") == _PART_NOT_POSTED else answer
 
     async def _delete(self, action: Frame) -> dict[str, Any]:
-        """Delete a message of the bot's, as the adapter does for a local connection (a host removes the cut
-        beginning of a streamed reply it then posts whole)."""
-        deleted = await self._adapter.delete_message(action["chat_id"], action["message_id"])
-        return {"success": True} if deleted else _failed("Discord did not delete the message")
+        """Delete a message of the bot's (a host removes the cut beginning of a streamed reply it then posts
+        whole). Discord lets a bot that may manage messages delete anyone's: one the bot did not write is
+        refused here."""
+        try:
+            channel = await self._adapter._resolve_channel(_target(action))
+            message = await channel.fetch_message(int(action["message_id"]))
+            if message.author.id != self._adapter._client.user.id:
+                return _failed("delete: not a message of the bot's")
+            await message.delete()
+        except Exception as exc:  # health: allow BLE001 -- best-effort, as the adapter's own delete: a failure is said
+            return _failed(f"delete: {exc}")
+        return {"success": True}
 
     async def _typing(self, action: Frame) -> dict[str, Any]:
         """One POST. The adapter's ``send_typing`` starts a loop that only ``stop_typing`` ends, and no frame says

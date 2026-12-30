@@ -55,8 +55,8 @@ QUESTION = "90"
 class Posted:
     """A message on the fake Discord."""
 
-    def __init__(self, channel, id, content=None, files=(), embed=None, view=None, reference=None):
-        self.channel, self.id, self.content, self.reference = channel, id, content, reference
+    def __init__(self, channel, id, content=None, files=(), embed=None, view=None, reference=None, author=BOT):
+        self.channel, self.id, self.content, self.reference, self.author = channel, id, content, reference, author
         self.attachments, self.embed, self.view = list(files), embed, view
         self.reactions = []
 
@@ -798,6 +798,57 @@ async def test_a_cut_beginning_is_removed_only_by_the_reply_sent_in_its_place(se
     transport.release_redial()
     assert (await host._send_with_retry(CHAT, "another turn's reply")).success
     assert [m["text"] for m in held._client.shown()[1:]] == ["the beginning", "another turn's reply"]
+
+
+@pytest.mark.asyncio
+async def test_another_reply_sent_first_does_not_remove_a_cut_beginning(server, held, host, monkeypatch):
+    """The last edit of a streamed reply is given up. Another reply reaches that chat before the whole reply is
+    sent in the beginning's place: it removed the beginning. The whole reply, sent after it, does."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    transport = host._transport
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    seed(held)
+    begun = await host.send(CHAT, "the beginning", reply_to=QUESTION)
+    transport.hold_redial()
+    await server.link_for(HOST).ws.close()
+    await async_wait_until(lambda: not transport.is_platform_ready("discord"), what="the link gone")
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
+    assert not (await _finishing_edit(host, begun.message_id, "the beginning and the rest")).success
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 240.0)
+    transport.release_redial()
+    assert (await host._send_with_retry(CHAT, "another turn's reply")).success
+    assert [m["text"] for m in held._client.shown()[1:]] == ["the beginning", "another turn's reply"]
+    assert (await host._send_with_retry(CHAT, "the beginning and the rest", reply_to=QUESTION)).success
+    assert [m["text"] for m in held._client.shown()[1:]] == ["another turn's reply", "the beginning and the rest"]
+
+
+@pytest.mark.asyncio
+async def test_a_last_edit_that_shows_only_a_part_is_not_a_delivered_reply(server, held, host, monkeypatch):
+    """Discord takes the last edit and refuses the continuation for what does not fit the message. The holder
+    answered success and the rest of the reply was never shown. Answered as not delivered, the reply is sent
+    whole and the part is removed."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    seed(held)
+    begun = await host.send(CHAT, "the beginning", reply_to=QUESTION)
+    lines = [f"{n:03} streamed text for row 4 streamed text for row 4 \n" for n in range(1, 60)]
+    channel = held._client.channels[int(CHAT)]
+    real, channel.send = channel.send, AsyncMock(side_effect=ConnectionResetError("reset by peer"))
+    assert not (await _finishing_edit(host, begun.message_id, "".join(lines))).success
+    channel.send = real
+    assert (await host._send_with_retry(CHAT, "".join(lines), reply_to=QUESTION)).success
+    shown = [m["text"] for m in held._client.shown()[1:]]
+    assert [sum(part.count(line.strip()) for part in shown) for line in lines] == [1] * len(lines), [len(p) for p in shown]
+
+
+@pytest.mark.asyncio
+async def test_the_holder_deletes_only_what_the_bot_wrote(held, host):
+    seed(held)
+    channel = held._client.channels[int(CHAT)]
+    channel.posted[7000] = Posted(channel, 7000, "a member's line", author=SimpleNamespace(id=BOT.id + 1))
+    own = await host.send(CHAT, "the bot's line")
+    assert not await host.delete_message(CHAT, "7000")
+    assert await host.delete_message(CHAT, own.message_id)
+    assert [m["text"] for m in held._client.shown()[1:]] == ["a member's line"]
 
 
 # ---- history, and the switch ----------------------------------------------------------------------------------------

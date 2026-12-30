@@ -53,3 +53,18 @@ def test_a_stop_left_on_the_agent_is_kept():
     _next_turn(agent)
 
     assert agent._interrupt_requested is True and agent._hard_interrupt_requested.is_set()
+
+
+def test_on_codex_the_next_turn_is_started():
+    """Codex keeps the interrupt in an event of its session: left set, ``run_turn`` sent no ``turn/start``."""
+    from tests.agent.transports.test_codex_app_server_session import FakeClient, make_session
+
+    agent, client = _Agent(), FakeClient()
+    agent.api_mode, agent._codex_session = "codex_app_server", make_session(client)
+    client.queue_notification("turn/completed", threadId="t", turn={"id": "tu1", "status": "completed", "error": None})
+    agent.interrupt("caseB-2 caseB-3")
+
+    _next_turn(agent)
+
+    turn = agent._codex_session.run_turn("caseB-2 caseB-3", turn_timeout=2.0)
+    assert not turn.interrupted and "turn/start" in [method for method, _ in client.requests]

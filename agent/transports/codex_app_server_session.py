@@ -365,6 +365,10 @@ class CodexAppServerSession:
         """Idempotent: signal the active turn loop to issue turn/interrupt and unwind."""
         self._interrupt_event.set()
 
+    def drop_interrupt(self) -> None:
+        """Forget an interrupt that reached no turn: the next ``run_turn`` is not the one it was for."""
+        self._interrupt_event.clear()
+
     def request_steer(self, text: str) -> bool:
         """Append user guidance to the active Codex turn via ``turn/steer``."""
         cleaned = str(text or "").strip()

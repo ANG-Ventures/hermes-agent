@@ -1095,11 +1095,15 @@ class InterruptControlMixin:
         it after its last loop had ended (a message that came while the reply was still being delivered) is
         dropped. True when one was. Nothing could name this turn before now, so that interrupt is the ended
         turn's: left set, the session turn lease read it as "stop before this turn starts" and the message
-        that raised it never ran. A hard stop (a person's Stop) is kept."""
+        that raised it never ran (on Codex, whose session keeps the interrupt in an event of its own, the
+        next turn was never started). A hard stop (a person's Stop) is kept."""
         self._open_steer()
         if self._interrupt_requested is not True or self._hard_interrupt_requested.is_set():
             return False
         self.clear_interrupt()
+        _drop_interrupt = _ic_codex_method(self, "drop_interrupt")
+        if _drop_interrupt is not None:
+            _drop_interrupt()
         return True
 
     def _drain_leftover_steer(self) -> Optional[str]:
