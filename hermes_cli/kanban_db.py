@@ -11376,12 +11376,12 @@ def _snapshot_claimed_card_pin(task: Optional[Task]) -> Optional[Task]:
 
 def linear_backend_boards() -> list[str]:
     """Slugs the board owner's EFFECTIVE config (managed overlay applied, as ``kanban_backend_setting`` reads it) writes
-    as ``linear``; string keys only (a YAML int key is no board slug). No DB read; never raises."""
+    as ``linear`` and ``linear-off`` has not switched off; string keys only (a YAML int key is no board slug). No DB read; never raises."""
     try:
         cfg = _board_home_config_raw(kanban_home() / "config.yaml")
-        from hermes_cli import managed_scope
+        from hermes_cli import kanban_linear_switch as lsw, managed_scope
         boards = managed_scope.apply_managed_overlay(cfg if isinstance(cfg, dict) else {})["kanban"]["backend"]["boards"]
-        return sorted(b for b, v in boards.items() if isinstance(b, str) and v == "linear")
+        return lsw.still_on(sorted(b for b, v in boards.items() if isinstance(b, str) and v == "linear"))
     except Exception:
         return []
 
@@ -11407,7 +11407,7 @@ def gated_claim(conn: sqlite3.Connection, task_id: str, claim: Callable[..., Opt
     file in a process whose config does not name it)."""
     if not linear_backend_configured() and not linear_board_file(conn):
         return claim(conn, task_id, **kw)
-    from hermes_cli.kanban_linear_out import gated_claim as door
+    from hermes_cli.kanban_linear_switch import claim as door   # the same door; the switch may be thrown behind it
     return door(conn, task_id, claim, **kw)
 
 

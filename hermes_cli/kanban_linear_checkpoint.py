@@ -672,13 +672,21 @@ def retire(conn, enrollment):
         # Retire before SQLite commits. If that commit fails, recovery
         # continues to refuse and the operator can retry unenrol.
         _changed(path, obj, "retired")
-        # Archive the exact proofs with the outbound tables so a same-scope
-        # re-enrollment can revalidate proven typed removals; cold recovery
-        # never reads these archives.
-        _drop_guard(conn)
-        conn.execute(f"ALTER TABLE {PROOF} RENAME TO {PROOF}_{enrollment.enrollment_id}")
-        if _has_table(conn, REMOVALS):
-            conn.execute(f"ALTER TABLE {REMOVALS} RENAME TO {REMOVALS}_{enrollment.enrollment_id}")
+        archive_local(conn, enrollment.enrollment_id)
+
+
+def archive_local(conn, incarnation):
+    """The board's own side of :func:`retire`: from here on no write asks the witness. ``linear-off`` takes this step also
+    when the witness is lost or not the board's: until then every write to such a board is refused."""
+    if not _present(conn):
+        return
+    # Archive the exact proofs with the outbound tables so a same-scope
+    # re-enrollment can revalidate proven typed removals; cold recovery
+    # never reads these archives.
+    _drop_guard(conn)
+    conn.execute(f"ALTER TABLE {PROOF} RENAME TO {PROOF}_{incarnation}")
+    if _has_table(conn, REMOVALS):
+        conn.execute(f"ALTER TABLE {REMOVALS} RENAME TO {REMOVALS}_{incarnation}")
 
 
 def invalidate(conn):

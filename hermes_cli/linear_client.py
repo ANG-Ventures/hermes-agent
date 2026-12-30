@@ -33,6 +33,16 @@ class TokenPaced(Exception):
         self.wait = wait
 
 
+class LinearOff(OSError):
+    """The operator's kill file is there (``kanban_linear_switch``): nothing was sent. To a caller it is an outage."""
+
+
+def _refuse_when_off() -> None:
+    from hermes_cli import kanban_linear_switch as lsw
+    if lsw.killed():
+        raise LinearOff(lsw.reason(""))
+
+
 def retry_after(headers: dict, default: float) -> float:
     """A numeric Retry-After in seconds, else ``default``."""
     value = headers.get("retry-after", "")
@@ -69,6 +79,7 @@ def mint_token(token_url: str, client_id: str, client_secret: str) -> str:
 
 def mint_token_expiring(token_url: str, client_id: str, client_secret: str) -> tuple[str, Optional[float]]:
     """:func:`mint_token` plus the reply's ``expires_in`` in seconds (None when absent or not a positive number)."""
+    _refuse_when_off()
     form = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": client_id,
                                    "client_secret": client_secret, "scope": "read,write"}).encode()
     status, headers, raw = http_post(token_url, form, {"Content-Type": "application/x-www-form-urlencoded"})
@@ -148,7 +159,8 @@ def _refuses(e: Any) -> bool:
 
 def graphql(post: Callable, url: str, token: str, op: str, query: str, variables: dict,
             timeout: float) -> Reply:
-    """One GraphQL request. A transport failure (timeout, dropped connection) raises."""
+    """One GraphQL request. A transport failure (timeout, dropped connection) raises, and so does the kill file."""
+    _refuse_when_off()
     body = json.dumps({"query": query, "variables": variables, "operationName": op}).encode()
     status, headers, raw = post(url, body, {"Content-Type": "application/json",
                                             "Authorization": f"Bearer {token}"}, timeout)

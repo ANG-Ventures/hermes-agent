@@ -62,7 +62,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional, Protocol
 
 from hermes_cli import kanban_db as kb, kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_parts as pt
-from hermes_cli import kanban_comment_archive as ca, kanban_linear_secret_release as sr
+from hermes_cli import kanban_comment_archive as ca, kanban_linear_secret_release as sr, kanban_linear_switch as lsw
 from hermes_cli.kanban_linear_identity import recoverable_task_id
 from hermes_cli.kanban_linear_quota import PACED
 
@@ -1746,14 +1746,14 @@ def _same_file(conn: sqlite3.Connection, path: Optional[str]) -> bool:
 
 def linear_settings(conn: sqlite3.Connection) -> Optional[tuple[str, dict, cap.Enrollment]]:
     """THE check whether the file ``conn`` has open is a Linear board, decided by the file itself. No outbound owner
-    row (``kanban_linear_out_meta``, written at enrol): not a Linear board, None. A row: ``(board, settings,
+    row (``kanban_linear_out_meta``, written at enrol), or one of a board ``linear-off`` switched off: not one, None. A row: ``(board, settings,
     enrollment)`` with the settings of the STORED board from the board owner's effective config, else refused as
     :data:`REFUSE_REPAIR`, never treated as unset: OUT tables of no live enrollment, no complete linear config for
     the stored board, a namespace other than the capture's, or a file that is not the stored board's own file (an
     imported copy, a moved board)."""
     from hermes_cli.kanban_backend_setting import linear_enrollment
     owner = _owner_row(conn)
-    if owner is None:
+    if owner is None or lsw.off(owner[1]):
         return None
     enrollment_id, board = owner
 

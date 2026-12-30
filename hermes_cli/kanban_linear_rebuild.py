@@ -37,7 +37,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Opt
 
 from hermes_cli import kanban_db_capture as cap, kanban_linear_parts as pt
 
-LOCK_SUFFIX, CLAIMS_SUFFIX = ".linear-sync.lock", ".claims"
+LOCK_SUFFIX, CLAIMS_SUFFIX, RUN_SUFFIX = ".linear-sync.lock", ".claims", ".run"
 _CAPTURE_TABLES = ("kanban_capture_meta", "kanban_capture_dirty", "kanban_capture_retained")
 # live across unenrol (see the module doc); W7: with the text baseline, the stored form Linear returned for it;
 # E1 (t_d94d416c Prism 8e33090d6004): the remembered secret refusals, so a re-enrol of this file still holds them
@@ -71,8 +71,14 @@ def board_sync_lock(path: str, *, yields: bool = False) -> Iterator[None]:
         yield
 
 
+def run_lock(conn: sqlite3.Connection, *, shared: bool = False) -> contextlib.AbstractContextManager:
+    """A ``linear-sync`` holds it (``shared``) from its first request to its last write, over all its batches;
+    ``linear-off`` takes it alone, so no sync goes on over tables that are gone. Taken before the sync lock."""
+    return _flock(board_path(conn) + LOCK_SUFFIX + RUN_SUFFIX, shared)
+
+
 @contextlib.contextmanager
-def _flock(lock: str) -> Iterator[None]:
+def _flock(lock: str, shared: bool = False) -> Iterator[None]:
     try:
         import fcntl
         nofollow = os.O_NOFOLLOW
@@ -87,7 +93,7 @@ def _flock(lock: str) -> Iterator[None]:
             raise
         raise SyncLockRefused(f"linear sync: the board sync lock {lock} is a symlink; refused") from exc
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield
     finally:
         os.close(fd)   # releases the flock
@@ -127,11 +133,11 @@ def unconfirmed(conn: sqlite3.Connection, *, since: int = 0,
         conn.execute("RELEASE linear_pending_scope")
 
 
-def _require_enrolled(conn: sqlite3.Connection) -> cap.Enrollment:
+def _require_enrolled(conn: sqlite3.Connection, intact: bool = True) -> cap.Enrollment:
     meta = cap.enrollment(conn)
     if meta is None:
         raise SyncError("linear unenrol: board is not enrolled (no capture enrollment); refused")
-    broken = cap._triggers_intact(conn)
+    broken = intact and cap._triggers_intact(conn)
     if broken:
         raise SyncError(f"linear unenrol: capture triggers missing or altered ({', '.join(broken)}); refused")
     return meta
@@ -144,18 +150,20 @@ def enrol(conn: sqlite3.Connection, namespace: str) -> cap.Enrollment:
 
 
 def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (),
-            poll: Optional[Callable[[], Any]] = None) -> List[str]:
-    """Roll the board back to never-enrolled behaviour; see the module docstring. Returns the archived table names."""
+            poll: Optional[Callable[[], Any]] = None, let_go: bool = False) -> List[str]:
+    """Roll the board back to never-enrolled behaviour; see the module docstring. Returns the archived table names.
+    ``let_go`` (``linear-off``): whatever is unconfirmed or in conflict is let go without a name, and neither a damaged
+    capture trigger nor a checkpoint that cannot be retired keeps the board enrolled."""
     named = frozenset(named)
     if conn.in_transaction:
         raise SyncError("linear unenrol: connection is already inside a transaction; refused")
     with board_sync_lock(board_path(conn)):   # waits for every send or poll in flight
-        _require_enrolled(conn)   # before the poll, so a refused unenrol never runs it (rechecked below)
+        _require_enrolled(conn, not let_go)   # before the poll, so a refused unenrol never runs it (rechecked below)
         if poll is not None:
             poll()
         conn.execute("BEGIN IMMEDIATE")
         try:
-            meta = _require_enrolled(conn)
+            meta = _require_enrolled(conn, not let_go)
             from hermes_cli.kanban_linear_out import OUT_TABLES
             out_tables = [t for t in OUT_TABLES if conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (t,)).fetchone()]
@@ -164,18 +172,20 @@ def unenrol(conn: sqlite3.Connection, *, named: Iterable[str] = (),
                 "SELECT 1 FROM kanban_linear_out_meta WHERE enrollment_id = ?", (meta.enrollment_id,)).fetchone()
             open_conflicts = frozenset(r[0] for r in conn.execute(
                 "SELECT key FROM kanban_linear_out_conflict WHERE kind = 'card'")) if mine else frozenset()
-            held = sorted([raw for raw, cards in unconfirmed(conn, draining=True).items()
-                           if raw not in named and not cards & named]
-                          + [f"conflict:{c}" for c in open_conflicts - named])
+            held = [] if let_go else sorted([raw for raw, cards in unconfirmed(conn, draining=True).items()
+                                             if raw not in named and not cards & named]
+                                            + [f"conflict:{c}" for c in open_conflicts - named])
             if held:
                 raise SyncError(f"linear unenrol: unconfirmed or in conflict and not named: {held}; refused")
-            from hermes_cli.kanban_linear_checkpoint import CheckpointError, retire
+            from hermes_cli.kanban_linear_checkpoint import CheckpointError, archive_local, retire
             try:
                 retire(conn, meta)
             except (CheckpointError, OSError) as exc:
-                raise SyncError(f"linear unenrol: checkpoint refused: {exc}") from exc
+                if not let_go:
+                    raise SyncError(f"linear unenrol: checkpoint refused: {exc}") from exc
+                archive_local(conn, meta.enrollment_id)
             for name in cap.CAPTURE_TRIGGERS:
-                conn.execute(f'DROP TRIGGER "{name}"')
+                conn.execute(f'DROP TRIGGER {"IF EXISTS " if let_go else ""}"{name}"')
             archived = []
             for table in _CAPTURE_TABLES:
                 new = f"kanban_capture_unenrolled_{meta.enrollment_id}_{table[len('kanban_capture_'):]}"

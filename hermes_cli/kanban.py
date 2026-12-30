@@ -321,6 +321,7 @@ def _check_dispatcher_presence(hermes_home: Optional[Path] = None) -> tuple[bool
 # `boards` sub-verbs that report the call's board and so go through kbsel.resolve. argparse sets
 # `boards_action` to the literal typed, so the `ls`/`current` aliases are listed too (Prism ccd467f64b6a).
 _BOARDS_RESOLVED = frozenset({"list", "ls", "show", "current"})
+_LINEAR_SWITCH = ("linear-off", "linear-on", "linear-status")   # kanban_linear_switch: they name their boards themselves
 
 
 def _boards_sub(args: argparse.Namespace) -> str:
@@ -382,7 +383,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
         return _dispatch_boards(args)
 
     # `locate` reads every board read-only; it must not initialise (or depend on) any one board.
-    if action in ("locate", "linear-watch"):   # linear-watch: the same, for every Linear board
+    if action in ("locate", "linear-watch", *_LINEAR_SWITCH):   # the linear ones: the same, for every Linear board
         return _dispatch_verb(action, args)
 
     # A records verb with nothing to write (its switch is off, or the branch names no card) needs no board.
@@ -462,9 +463,10 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
             return _base_check(args)
         if action == "linear-sync":
-            from hermes_cli import kanban_backend_setting as kbs
-
+            from hermes_cli import kanban_backend_setting as kbs, kanban_linear_switch as lsw
             board = resolved or kb.get_current_board()
+            if (rc := lsw.sync_refused(board, args)) is not None:
+                return rc
             try:
                 kbs.check_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
             except ValueError as exc:
@@ -579,7 +581,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
 def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
     """THE one place a ``_HANDLERS`` verb runs: all but those with nothing for Linear through :func:`_run_linear_verb`."""
-    return _HANDLERS[action](args) if action in ("linear-watch", "comment-archive") else _run_linear_verb(action, args, _HANDLERS[action])
+    plain = action in ("linear-watch", "comment-archive", *_LINEAR_SWITCH)
+    return _HANDLERS[action](args) if plain else _run_linear_verb(action, args, _HANDLERS[action])
 
 
 def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
@@ -726,6 +729,7 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review", "sendback",
     "gc", "reclaim-workspaces", "dispatch-pause", "dispatch-resume", "linear-release-secret", "records", "comment-archive",
+    "linear-off", "linear-on",
 })
 
 _DELEGATED_CHILD_DENIED_BOARD_ACTIONS: frozenset[str] = frozenset({
@@ -5902,38 +5906,6 @@ def _cmd_obligation(args: argparse.Namespace) -> int:
     return cmd_obligation(args)
 
 
-def _linear_recover(board: str, *, post=None, token_source=None) -> int:
-    import sqlite3
-
-    from agent.delegation_context import kanban_path_is_fenced
-    from hermes_cli import kanban_linear_recovery as recovery, kanban_linear_say as say, kanban_linear_stage as stage
-    from hermes_cli import kanban_linear_transport as lt, linear_client as lc
-
-    try:
-        target = recovery.location(board)
-        if target is None:
-            return _err("kanban: recovery refused: this board is not configured for Linear", 2)
-        path, enrollment, settings = target
-        if kanban_path_is_fenced(kb.kanban_db_path(board)) or kanban_path_is_fenced(path):
-            return _err("kanban: delegate_task child contexts cannot rebuild this board", 2)
-        kb._assert_live_board_tree_write_allowed(path.parent)
-        def bind():
-            return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
-
-        result, comments, removals, unscoped, completeness, excluded, withheld, texts, past, as_of = recovery.rebuild(
-            path, enrollment, bind=bind, board=board, settings=settings)
-    except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
-            kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
-        return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
-    print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
-          f"removed_pairs={removals} unscoped_issues={unscoped} "
-          f"withheld_texts={texts if texts == 'unknown' else len((texts or {}).get('texts', ()))} "
-          f"excluded={excluded} withheld={withheld} "
-          f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
-    sys.stdout.write(say.not_recovered(as_of, past, texts))
-    return 0
-
-
 def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, recovery_board=None) -> int:
     """One inbound poll, then flush sendable cards. Explicit --rebuild instead stages a read-only
     remote inventory, never opens an execution database and never sends to Linear."""
@@ -5954,10 +5926,11 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
         if getattr(args, "dry_run", False):
             return _err("kanban: --rebuild and --dry-run are separate operations", 2)
         try:   # a symlinked sync lock is refused, never followed and never retried unlocked
-            return _linear_recover(recovery_board or kb.get_current_board(), post=post, token_source=token_source)
+            from hermes_cli.kanban_linear_recovery import recover_verb
+            return recover_verb(recovery_board or kb.get_current_board(), post=post, token_source=token_source)
         except klr.SyncLockRefused as exc:
             return _err(f"kanban: {exc}", 3)
-    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_out as lo
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_out as lo, kanban_linear_switch as lsw
     dry_run = bool(getattr(args, "dry_run", False))
     if dry_run and not kb.kanban_db_path().exists():   # a dry run never creates the board it would read
         return _err("kanban: dry run: no board database to read; nothing changed", 2)
@@ -6018,7 +5991,8 @@ def _cmd_linear_sync(args: argparse.Namespace, *, post=None, token_source=None, 
         try:   # every poll, enrol and flush below takes the board sync lock
             if dry_run:
                 return _linear_dry_run(conn, board, enr, args, post=post, token_source=token_source)
-            return _linear_sync_run(conn, board, enr, args, post=post, token_source=token_source)[0]
+            return lsw.sync_run(conn, board, args, lambda: _linear_sync_run(
+                conn, board, enr, args, post=post, token_source=token_source)[0])
         except klr.SyncLockRefused as exc:
             return _err(f"kanban: {exc}", 3)
 
@@ -6101,10 +6075,9 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     from hermes_cli import kanban_backend_setting as kbs, kanban_linear_drift as drift
     from hermes_cli import kanban_linear_history as history, kanban_linear_moves as moves
     from hermes_cli import kanban_linear_panel as panel, kanban_linear_person as person, kanban_linear_quota as lq
-    from hermes_cli import kanban_linear_relations as relations, kanban_linear_say as say
+    from hermes_cli import kanban_linear_relations as relations, kanban_linear_say as say, kanban_linear_switch as lsw
     from hermes_cli import kanban_linear_checkpoint as checkpoint, kanban_mirror_sender as kms, linear_client as lc
     from hermes_cli.kanban_linear_request import QuotaPaced
-
     def _fail(msg: str, rc: int = 1):
         return _err(msg, rc), None
 
@@ -6124,12 +6097,13 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     try:
         lo.enroll(conn, enr["namespace"], board=board, large=tr.large,   # idempotent for the same namespace and board
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
-                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY)))
+                  split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY) or lsw.continues(board)))
         person.keep_proof(conn, tr)
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:
-            _board, _settings, capture = lo.linear_settings(conn)   # the same check, now on the enrolled file
+            # the same check, now on the enrolled file; None: switched off since, and nothing below is sent
+            capture = (lo.linear_settings(conn) or (None, None, cap.enrollment(conn)))[2]
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
     checkpoint_on = False
@@ -6222,7 +6196,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     if checkpoint_on and (refused or polled is not None and (
             enr.get(checkpoint.AS_OF) or held == (unsent if enr.get(checkpoint.TEXTS) else 0))):
         try:
-            print(say.published(checkpoint.publish(conn, board, enr, capture, tr, polled)))
+            print(say.published(lsw.confirmed(board, checkpoint.publish(conn, board, enr, capture, tr, polled))))
         except (checkpoint.CheckpointError, OSError) as exc:
             print(f"checkpoint: unavailable: {exc}")
     sys.stdout.write(history.report(conn, tr, enr, capture, dry_run=dry_run) + quota_lines)   # last: display only
@@ -6258,14 +6232,15 @@ def _linear_dry_run(conn, board: str, settings: dict, args: argparse.Namespace, 
 def _linear_bound(conn, verb: str):
     """An ENROLLED board's stored settings and its transport, built the gate's way (``build(...).bind(conn)``).
     ``(rc, None)`` on a refusal already printed, else ``(None, (board, settings, capture, transport))``."""
-    from hermes_cli import kanban_linear_out as lo, kanban_linear_transport as klt
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_switch as lsw, kanban_linear_transport as klt
     from hermes_cli import kanban_mirror_sender as kms, linear_client as lc
     try:
         found = lo.linear_settings(conn)
     except lo.LinearOutRefused as exc:
         return _err(f"kanban: {exc}", 2), None
     if found is None:
-        return _err(f"kanban: {verb}: refused: this board file is not enrolled for Linear; nothing changed", 2), None
+        why = lsw.reason(kb.get_current_board()) or "this board file is not enrolled for Linear"
+        return _err(f"kanban: {verb}: refused: {why}; nothing changed", 2), None
     board, settings, capture = found
     try:
         unbound = klt.build(settings, post=lc.http_post)
@@ -6422,6 +6397,7 @@ _HANDLERS = {
     "linear-unenrol": _cmd_linear_unenrol, "linear-release": _cmd_linear_release,
     "linear-watch": _lazy_handler("hermes_cli.kanban_linear_watch", "verb"),
     "linear-secrets": _cmd_linear_secrets, "linear-release-secret": _cmd_linear_release_secret,
+    **{verb: _lazy_handler("hermes_cli.kanban_linear_switch", f"verb_{verb[7:]}") for verb in _LINEAR_SWITCH},
     "records": _cmd_records, "comment-archive": _lazy_handler("hermes_cli.kanban_comment_archive", "verb"),
 }
 
@@ -6456,7 +6432,8 @@ Read-only commands are safe while an agent is running.\
 # Verbs a chat surface may not run (Apollo ruling, t_af2197c9): the board-wide dispatch pause and the board-wide
 # Linear operator verbs (t_87c7b92b) run from a shell, or from chat only by a sender on the gateway's admin list.
 _CHAT_ADMIN_ONLY_ACTIONS = frozenset({"dispatch-pause", "dispatch-resume", "linear-sync", "linear-watch", "records",
-                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret", "comment-archive"})
+                                      "linear-unenrol", "linear-release", "linear-secrets", "linear-release-secret", "comment-archive",
+                                      "linear-off", "linear-on"})
 
 
 def chat_admin_refusal(action: str, admin_key: Optional[str] = "allow_admin_from") -> str:

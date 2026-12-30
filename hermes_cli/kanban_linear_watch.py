@@ -19,7 +19,8 @@ sync lock. It sends one read to Linear itself (:data:`CHANGED`) and writes to no
   retries, does the periodic full check and owns every page. This process never pages.
 * **Files**, in ``kanban_home()/state``: ``kanban-linear-watch.lock`` (one instance), ``kanban-linear-watch.json`` (what
   the tick reads; ids, times and exit codes only) and two off switches, either one present: exit 0.
-  ``kanban-linear-watch.off`` stops this process alone, ``kanban-linear-sync.off`` the tick's syncs too.
+  ``kanban-linear-watch.off`` stops this process alone, ``kanban-linear-sync.off`` the tick's syncs too. So does the
+  kill file of the whole backend (:mod:`hermes_cli.kanban_linear_switch`); a board switched off alone is let go of.
 """
 from __future__ import annotations
 
@@ -43,6 +44,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_quota as lq
 from hermes_cli import kanban_linear_rebuild as klr
+from hermes_cli import kanban_linear_switch as lsw
 from hermes_cli import kanban_linear_transport as lt
 from hermes_cli import linear_client as lc
 from hermes_cli import process_identity as pi
@@ -106,7 +108,7 @@ def state_path(suffix: str) -> Path:
 
 def switched_off() -> bool:
     off = state_path("off")
-    return off.exists() or off.with_name("kanban-linear-sync.off").exists()
+    return off.exists() or off.with_name("kanban-linear-sync.off").exists() or lsw.killed()
 
 
 class Sync:
@@ -154,7 +156,7 @@ class Watch:
         self.spawn, self.clock, self.wall = spawn, clock, wall
         self.home, self.state = kb.kanban_home(), state_path("json")
         self.boards: dict[str, Board] = {}
-        self.config: Any = ""                 # the config file's version at the last read; None: no such file
+        self.config: Any = ""                 # the version of the config file and of the switch at the last read
         self.post: Callable = lc.http_post
         self.token_source: Any = None
         self.ask_at = float("-inf")
@@ -165,8 +167,8 @@ class Watch:
 
     # --- config -----------------------------------------------------------------------------------------------
     def load(self) -> None:
-        """The boards of the config file, read again when the file changed. Raises when it cannot be read."""
-        version = config_cache_version_or_none(self.home / "config.yaml")
+        """The boards of the config file that are on, read again when that changed. Raises when it cannot be read."""
+        version = config_cache_version_or_none(self.home / "config.yaml"), lsw.version()
         if version == self.config:
             return
         self.config = version
@@ -245,7 +247,7 @@ class Watch:
 
     # --- Linear changed? --------------------------------------------------------------------------------------
     def ask(self) -> None:
-        teams = sorted({b.team for b in self.boards.values() if b.team})
+        teams = sorted({b.team for b in self.boards.values() if b.team and not lsw.off(b.slug)})
         if not teams:
             return
         try:

@@ -72,6 +72,11 @@ def _json_flag(**kw):
     return _arg("--json", action="store_true", **kw)
 
 
+def _switch_boards():
+    return _arg("--board", dest="switch_boards", action="extend", nargs="+", default=[], metavar="<slug>",
+                help="Only this board (repeatable); default: every Linear board")
+
+
 def _reason(help: str):
     return _arg("--reason", help=help)
 
@@ -1246,6 +1251,16 @@ _SPECS = [
          help="Linear backend: one inbound poll, then flush every card with unconfirmed revisions (exit 3: pending)"),
     _cmd("linear-watch", [], help="Linear backend: long-running owner-side doorbell; starts a board's linear-sync "
          "seconds after a local write or a change in Linear (one instance; exit 0: no Linear board; exit 2: no login)"),
+    _cmd("linear-off", [_switch_boards()],
+         help="Operator-only: switch Linear off, for every board (a kill file, at once) or for the ones named, and put them "
+              "back on SQLite only. The board's own state stands, nothing is deleted in Linear, config.yaml is not written. "
+              "Needs KANBAN_OPERATOR_TOKEN (exit 3: off, but a board's Linear tables are still in place; run it again)"),
+    _cmd("linear-on", [_switch_boards()],
+         help="Operator-only: the way back of linear-off; the next linear-sync enrols each board over the issues it has "
+              "(exit 2: a board stays off, said why)"),
+    _cmd("linear-status", [_json_flag()],
+         help="Linear backend: per board on or off, cards pending and held, the last confirmed checkpoint; whether the kill "
+              "file is there. Local and read-only"),
     _cmd("linear-unenrol", [
         _arg("--name", action="append", default=[], metavar="KIND:KEY|CARD",
              help="Let this unconfirmed revision or conflict go (a card id, or a raw <kind>:<key>); repeatable"),
@@ -1565,7 +1580,7 @@ _BOARD_HELP = ("Board slug to operate on. When omitted, a dispatched worker's HE
 # Verbs that take no verb-position ``--board``: ``clone`` is a git operation with no board state,
 # ``budget`` owns ``--board`` as a report filter. ``boards …`` accepts it for parity and its
 # dispatch ignores it, exactly like the top-level position.
-VERB_BOARD_EXCLUDED = frozenset({"clone", "budget"})
+VERB_BOARD_EXCLUDED = frozenset({"clone", "budget", "linear-off", "linear-on"})   # the last two take several boards
 
 
 def _add_verb_board_flag(sub: argparse._SubParsersAction) -> None:

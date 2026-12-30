@@ -77,7 +77,7 @@ def promised(board: str) -> tuple:
 
 def rebuild(board: str, scratch: Path) -> tuple[bool, str]:
     """``(passed, why)`` of one cold rebuild of ``board`` in ``scratch``, a directory that does not exist yet."""
-    from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp
+    from hermes_cli import kanban_db as kb, kanban_linear_checkpoint as cp, kanban_linear_switch as lsw
     allowed = promised(board)
     home = kb.kanban_home()
     witness = cp._path(cp.operational_path(kb.kanban_db_path(board)))
@@ -88,6 +88,9 @@ def rebuild(board: str, scratch: Path) -> tuple[bool, str]:
         (home / "cache" / kind).mkdir(parents=True, exist_ok=True, mode=0o700)
         (scratch / "cache" / kind).symlink_to(home / "cache" / kind, target_is_directory=True)
     shutil.copyfile(home / "config.yaml", scratch / "config.yaml")
+    (scratch / "state").mkdir()
+    for switch in (lsw.kill_path(), lsw.record_path()):   # linear-off stops this rebuild too; mostly there is no such file
+        (scratch / switch.relative_to(home)).symlink_to(switch)
     with at_home(scratch):
         dest = cp._path(kb.kanban_db_path(board))
         dest.parent.mkdir(parents=True, exist_ok=True)

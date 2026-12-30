@@ -10,6 +10,8 @@ from __future__ import annotations
 import functools
 import os
 import re
+import sqlite3
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -460,3 +462,34 @@ def rebuild(path, enrollment, transport=None, *, bind=None, board=None, settings
             witness.get(cp.TEXTS) if witness is not None else "unknown",
             (witness or {}).get(cp.PAST_CAP, {}).get("cards", {}),
             as_of and {**as_of, "absent": set(as_of["cards"]) - {b.task_id for b in bindings}})
+
+
+def recover_verb(board: str, *, post=None, token_source=None) -> int:
+    """``linear-sync --rebuild``: stage what Linear holds of ``board``, say what that is; exit 3: refused."""
+    from agent.delegation_context import kanban_path_is_fenced
+    from hermes_cli import kanban_db as kb, kanban_linear_say as say, linear_client as lc
+    from hermes_cli.kanban import _err
+
+    try:
+        target = location(board)
+        if target is None:
+            return _err("kanban: recovery refused: this board is not configured for Linear", 2)
+        path, enrollment, settings = target
+        if kanban_path_is_fenced(kb.kanban_db_path(board)) or kanban_path_is_fenced(path):
+            return _err("kanban: delegate_task child contexts cannot rebuild this board", 2)
+        kb._assert_live_board_tree_write_allowed(path.parent)
+        def bind():
+            return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
+
+        result, comments, removals, unscoped, completeness, excluded, withheld, texts, past, as_of = rebuild(
+            path, enrollment, bind=bind, board=board, settings=settings)
+    except (lt.LinearError, lt.TransportRefused, lc.TokenRefused, lc.TokenPaced, ValueError, OSError,
+            kb.LiveBoardWriteRefused, stage.StageStateError, sqlite3.Error) as exc:
+        return _err(f"kanban: recovery refused; completeness=unknown: {exc}", 3)
+    print(f"recovery: staged={result.cards} comments={comments} active_links={result.active_edges} "
+          f"removed_pairs={removals} unscoped_issues={unscoped} "
+          f"withheld_texts={texts if texts == 'unknown' else len((texts or {}).get('texts', ()))} "
+          f"excluded={excluded} withheld={withheld} "
+          f"completeness={completeness}; freshness=unknown; visible records only, not dispatchable")
+    sys.stdout.write(say.not_recovered(as_of, past, texts))
+    return 0
