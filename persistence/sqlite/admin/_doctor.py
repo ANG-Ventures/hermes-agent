@@ -17,9 +17,9 @@ from persistence.sqlite._state.repair import (
     repair_state_db_schema, state_db_has_structural_damage,
 )
 from persistence import PermanentStoreError, StoreContention
-from persistence.core.admin import WRITE_PROBE_SKIPPED, RepairGuard
+from persistence.core.admin import WRITE_PROBE_SKIPPED, HealthCheckUnavailable, RepairGuard
 from sqlite_support import (
-    _on_disk_journal_mode, _set_journal_mode_no_wait, is_sqlite_wal_reset_vulnerable, path_on_cross_vm_fs,
+    _on_disk_journal_mode, _set_journal_mode_no_wait, is_sqlite_wal_reset_vulnerable, path_on_cross_vm_fs, zero_freed_pages,
 )
 
 from .._backend import translated
@@ -140,13 +140,15 @@ class DoctorAdmin(AdminFile):
         """FTS/write-health probe (a rolled-back BEGIN IMMEDIATE). Against a store a live writer holds,
         that probe is the second-writer class, so probe a read-only snapshot instead; a quiet
         store is probed in place. Returns the failure reason, None when healthy, or :data:`WRITE_PROBE_SKIPPED` when
-        the held store is over 1 GB and ``should_fix`` is False. A failed snapshot copy raises the store error."""
+        the held store is over 1 GB and ``should_fix`` is False. A store that stays locked while it is copied is a
+        ``HealthCheckUnavailable`` naming the holder; any other failed snapshot copy raises the store error."""
         state_db_path = self.db_path
         if not _live_writer_holds_db(state_db_path):
             return _db_opens_cleanly(state_db_path)
         if not should_fix and state_db_path.stat().st_size > _WRITE_PROBE_SNAPSHOT_MAX_BYTES:
             return WRITE_PROBE_SKIPPED
         import tempfile
+        from hermes_cli.backup_sqlite import LOCK_WAIT_SECONDS, _lock_wait_guard, _SQLiteBackupTimeout
         with tempfile.TemporaryDirectory() as tmp, translated():
             snapshot = Path(tmp) / "state.db"
             from hermes_cli.sqlite_safe_read import connect_tracked
@@ -154,7 +156,10 @@ class DoctorAdmin(AdminFile):
             try:
                 dest = sqlite3.connect(str(snapshot))  # health: allow HX015 -- temp snapshot this function owns
                 try:
-                    src.backup(dest)
+                    src.backup(dest, progress=_lock_wait_guard())
+                except _SQLiteBackupTimeout:
+                    from hermes_cli.backup_restore import held_db_message
+                    return HealthCheckUnavailable(held_db_message(state_db_path, LOCK_WAIT_SECONDS, action="check"))
                 finally:
                     dest.close()
             finally:
@@ -262,6 +267,7 @@ class DoctorAdmin(AdminFile):
         except (OSError, sqlite3.Error) as exc:
             raise PermanentStoreError(f"Cannot open {db_path}: {exc}") from exc
         try:
+            zero_freed_pages(conn)  # as every writer of state.db (``dbfile._connect_tracked_db``)
             try:
                 reported = _set_journal_mode_no_wait(conn, target.upper())
             except sqlite3.OperationalError as exc:

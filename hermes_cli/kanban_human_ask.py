@@ -75,10 +75,18 @@ def enabled() -> bool:
     return str(value).strip().lower() not in {"off", "false", "0", "no"}
 
 
-def is_human_wait(kind: Optional[str], reason: Optional[str]) -> bool:
+def is_human_wait(kind: Optional[str], reason: Optional[str], wait=None) -> bool:
     if kind != HUMAN_WAIT_KIND:
         return False
     preds = _UNBLOCK_WHEN.findall(reason or "")
+    if wait:
+        machine = NON_HUMAN_PREDICATES | {'pr_deployed', 'host_up', 'episode_closed', 'router_health',
+                                         'event', 'obligation_resolved', 'placement_rule_cleared', 'job', 'host_load'}
+        specs = [wait] if isinstance(wait, str) else wait
+        if any(str(spec).partition(':')[0] not in machine for spec in specs):
+            return True
+        if not preds:
+            return False
     return not (preds and all(_NON_HUMAN_PRED.match(p) for p in preds))
 
 
@@ -98,9 +106,9 @@ def shaped_for_machine(reason: str) -> str:
     return reason.rstrip() + "\n" + "\n".join(missing)
 
 
-def refusal(kind: Optional[str], reason: Optional[str]) -> Optional[str]:
+def refusal(kind: Optional[str], reason: Optional[str], wait=None) -> Optional[str]:
     """The house refusal text for a malformed human-wait block, else ``None``."""
-    if not is_human_wait(kind, reason) or not enabled():
+    if not is_human_wait(kind, reason, wait) or not enabled():
         return None
     missing = _missing(reason or "")
     if not missing:

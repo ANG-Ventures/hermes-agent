@@ -432,7 +432,11 @@ def _break(conn, how):
     """Every write of a record row fails, as seen by the open connection ``conn``."""
     if how == "no table":
         other = sqlite3.connect(kb.kanban_db_path())
-        other.executescript("DROP TABLE review_cycles; DROP TABLE pr_verdicts")
+        # Shadow now also reads cycles when unblocking and sending back. Keep
+        # those reads healthy while failing every record write (missing verdict
+        # table, unwritable cycles). Missing reads are tested separately.
+        other.executescript("DROP TABLE pr_verdicts; CREATE TRIGGER no_cycle BEFORE INSERT ON review_cycles "
+                            "BEGIN SELECT RAISE(ABORT, 'no'); END")
         other.close()
     elif how == "refused":
         for table in ("review_cycles", "pr_verdicts"):

@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional
 from agent.i18n import t
 
 from gateway import kanban_operator_home as _oph
+from gateway.inbound_record import share_as_stored
 from gateway.kanban_home_link import unit_key
 from gateway.kanban_notify_failures import format_timed_out_notice, is_capped_error
 from gateway.kanban_watchers_common import _to_thread_process_service, logger
@@ -1746,6 +1747,7 @@ class _KanbanNotification:
             parent_chat_id=_delivery_meta.get("parent_chat_id"),
         )
         _source._transport_adapter_ref = weakref.ref(self.adapter)
+        share_as_stored(self.runner, _source)
         from gateway.run import _async_profile_runtime_scope
         if self.sub_profile and getattr(getattr(self.runner, "config", None), "multiplex_profiles", False):
             from hermes_cli.profiles import profile_exists

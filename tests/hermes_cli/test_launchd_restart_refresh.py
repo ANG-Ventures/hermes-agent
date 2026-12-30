@@ -19,18 +19,17 @@ kickstart.
 from __future__ import annotations
 
 import plistlib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import hermes_cli.gateway as gateway_cli
+from hermes_cli.gateway_launchd import launchd_program_arguments
 
-GENERATED_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>Label</key><string>ai.hermes.gateway</string>
-  <key>ProgramArguments</key><array><string>/usr/bin/osascript</string><string>-e</string><string>x</string></array>
-</dict></plist>
-"""
+GENERATED_PLIST = plistlib.dumps({"Label": "ai.hermes.gateway", "ProgramArguments": launchd_program_arguments(
+    ["/opt/this/.hermes/bin/hermes", "gateway", "run"], Path("/l/gateway.log"), Path("/l/gateway.error.log"),
+)}).decode()
 
 
 @pytest.fixture
@@ -40,6 +39,7 @@ def launchd_seam(monkeypatch, tmp_path):
     plist_path = tmp_path / "ai.hermes.gateway.plist"
     # Generated (osascript) shape: a foreign plist is preserved on purpose and takes another path.
     plist_path.write_text(GENERATED_PLIST, encoding="utf-8")
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path("/opt/this"))
 
     monkeypatch.setattr(gateway_cli, "get_launchd_label", lambda: "ai.hermes.gateway")
     monkeypatch.setattr(gateway_cli, "_launchd_domain", lambda: "gui/501")

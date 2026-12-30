@@ -849,7 +849,7 @@ from gateway.platforms.base_post_delivery import run_post_delivery_callback, tur
 from gateway.platforms.base_delivery_ledger import (
     USER_STOP, clear_turn_marker, finalize_final_obligation, ledger_attempted, record_final_obligation, send_ledgered_final)
 from gateway.platforms.base_attachment_ledger import (
-    deliver_media_attachments, owing_attachments, save_owed_attachments, sending_attachments)
+    deliver_media_attachments, owing_attachments, save_owed_attachments, sending_attachments, sending_image_batch)
 from gateway.platforms.base_exec_approval import (
     approval_timeout_seconds, ea_action_labels, ea_default_reason_text, ea_header_text,
     ea_reason_label_text, ea_smart_deny_line_text, exec_approval_cmd_budget, format_approval_deadline_line,
@@ -5185,9 +5185,7 @@ class BasePlatformAdapter(AsksMixin, OwnerIntakeMixin, _SessionModelSettingsMixi
         record_delivery: Callable) -> None:
         """Batch-send images; a failure is logged (never raised), recorded, and noticed unless a link/notice went out."""
         try:
-            # The base loop marks each image as it goes; an adapter that bundles them sends all at once.
-            bundled = type(self).send_multiple_images is not BasePlatformAdapter.send_multiple_images
-            async with sending_attachments(*(url for url, _alt in images if bundled)):
+            async with sending_image_batch(self, images):
                 result = await self.send_multiple_images(chat_id=event.source.chat_id, images=images, metadata=metadata, human_delay=human_delay)
         except Exception as batch_err:
             logger.warning("[%s] Error batching images: %s", self.name, batch_err, exc_info=True)

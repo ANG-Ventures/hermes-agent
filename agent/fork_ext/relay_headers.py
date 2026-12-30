@@ -48,6 +48,8 @@ POOL_HEADER_NAMES = (
     # t_c706fd1e / t_a782a840: upstream request id of each billed empty
     # attempt; feeds fallback_events.request_ids. Optional.
     "x-pool-empty-content-request-ids",
+    # t_eaf51086: the conversation's seat binding, sent back as x-hermes-seat-hint (seat_hint.py).
+    "x-pool-binding",
     CPA_TRACE_HEADER,
 )
 

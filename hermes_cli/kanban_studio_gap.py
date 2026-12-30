@@ -50,6 +50,9 @@ import re
 from pathlib import Path
 from typing import Iterable, Optional
 
+from hermes_cli.kanban_studio_capability import placement_requirements
+from hermes_cli.kanban_records import RecordsUnreadable
+
 KILL_FILE = ("state", "studio-capability-gap", "gap-gate.off")
 STAND_INS = frozenset({"operator_admit", "pool_unavailable", "review_lane", "browser_join"})
 STRUCTURAL = frozenset({"workspace_kind"})
@@ -209,6 +212,13 @@ def _after_closure(reg: tuple, done_reg: tuple, completed: Optional[int], done_e
 
 def _body_needs(conn, task_id: str) -> str:
     from hermes_cli import kanban_host_capabilities as khc
+    try:
+        req = placement_requirements(conn, task_id)
+    except RecordsUnreadable:
+        return "attrs_unreadable"
+    if req is not None:
+        words = req.hard + (("none",) if req.none_declared else ())
+        return "requires: " + ", ".join(words) if words else "no requires: line"
     row = conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()
     lines = [m.group(0).strip() for m in khc.REQUIRES_RE.finditer((row[0] if row else "") or "")]
     return "; ".join(lines) or "no requires: line"
@@ -226,7 +236,8 @@ def create_command(capability: str, board: Optional[str] = None, *, dated: Optio
     # no shell shapes (``>``, ``|``...) in the text: an agent pasting this into its terminal is refused them
     body = (f"capability-gap: {capability}\nInstall the tools, models or checkout this work needs on a pool host; "
             f"prove one card of this kind runs there. Skill: fleet-host-gap-handling.\n"
-            f"operator-read: required")  # an operator-token create of a worker card needs the line (t_c2f03490)
+            # an operator-token create of a worker card needs the line (t_c2f03490); `required` would hold nothing here
+            f"operator-read: not-needed -- host setup lands on its own proof")
     return (f"hermes kanban {b}create {shlex.quote(title)} --assignee daedalus --idempotency-key {shlex.quote(idem)} "
             f"--body {shlex.quote(body)}")
 

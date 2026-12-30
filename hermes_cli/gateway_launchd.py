@@ -20,6 +20,7 @@ from datetime import UTC
 
 from hermes_cli import gateway_service_owner
 from hermes_cli.gateway_launcher_viability import definition_launcher_failure
+from hermes_cli.gateway_service_launcher import _protected_plist_report
 
 from agent.deadline import poll_until
 
@@ -839,7 +840,8 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
     new_plist = _gw().generate_launchd_plist()
     if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
         sys.exit(1)
-    if plist_path.exists() and _gw()._refuse_foreign_service_overwrite(plist_path, "launchd plist", force=force):
+    if plist_path.exists() and _gw()._refuse_foreign_service_overwrite(
+            plist_path, "launchd plist", force=force, force_unit_path=force_unit_path):
         sys.exit(1)
     print(f"Installing launchd service to: {plist_path}")
     _gw()._prepare_service_launcher()
@@ -1176,7 +1178,7 @@ def wait_for_launchd_gateway_supervision(
     return poll_until(_supervised, max(timeout, 0.0), max(poll_interval, 0.01))
 
 
-_FLEET_MANAGED_HINT = "fleet-managed: use the fleet restart path (skill safe-gateway-restart)"
+_LEFT_ALONE_START_HINT = "Start it with the install or tool that wrote its service definition"
 
 
 def launchd_status(deep: bool = False):
@@ -1202,16 +1204,16 @@ def launchd_status(deep: bool = False):
     # Marker from a 5/125 bootstrap/kickstart failure explains *why* launchd can't supervise.
     launchd_unsupported = _gw()._launchd_unsupported_marker_exists()
 
-    # A plist this CLI did not write (the fleet's hardened LaunchAgents) never matches the generated one, and
-    # `hermes gateway start` must not be offered for it: it would replace the definition (t_50b186c7).
-    fleet_managed = _gw()._service_definition_is_protected(plist_path, "launchd plist")
-    start_hint = f"  {_FLEET_MANAGED_HINT}" if fleet_managed else "  Run: hermes gateway start"
+    # Another install's plist, or one this CLI did not write, never matches the generated one, and
+    # `hermes gateway start` is not offered for it: that would start someone else's definition (t_50b186c7).
+    left_alone = _gw()._service_definition_is_protected(plist_path, "launchd plist")
+    start_hint = f"  {_LEFT_ALONE_START_HINT}" if left_alone else "  Run: hermes gateway start"
 
     # Named from the label this report is about, so the line and the report cannot disagree (t_50b186c7).
     print(f"Profile: {label.removeprefix('ai.hermes.gateway-') if label != 'ai.hermes.gateway' else 'default'}")
     print(f"Launchd plist: {plist_path}")
-    if fleet_managed:
-        print("ℹ Service definition is fleet-managed (not written by this CLI); not compared with the generated plist")
+    if left_alone:
+        print(_protected_plist_report(plist_path))
     elif _gw().launchd_plist_is_current():
         print("✓ Service definition matches the current Hermes install")
     else:

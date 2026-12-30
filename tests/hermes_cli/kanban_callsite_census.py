@@ -114,7 +114,7 @@ _cls("claim_liveness", "tools.kanban_tools.", "<dynamic:fn>")
 
 _cls("local_only", _KB,
      "apply_batch_route_writes", "arm_review_stale_alerts", "backfill_notify_sub_user_ids",
-     "backfill_unhomed", "card_home_fields", "clear_all_lane_model_overrides", "clear_lane_model_override",
+     "backfill_unhomed", "card_home_fields", "card_records", "clear_all_lane_model_overrides", "clear_lane_model_override",
      "clear_pin_flagship_reason", "created_skills_auto_added", "find_homeless_open_tasks",
      "find_stranded_by_triage", "get_lane_model_override", "list_lane_model_overrides",
      "pin_flagship_reason", "reset_stranded_workspace", "review_awaiting_human",
@@ -127,6 +127,7 @@ _cls("local_only", "hermes_cli.kanban_db.", "dedupe_notify_subs")  # facade re-e
 _cls("local_only", "hermes_cli.kanban_db_notify.",
      "add_notify_sub", "list_notify_subs", "remove_notify_sub", "card_waker")
 _cls("local_only", "hermes_cli.kanban_boomerang_default.", "wake_route")
+_cls("local_policy", "hermes_cli.kanban_records.", "placement_attrs_for_edit")  # the Studio-pin check of `kanban edit`
 _cls("local_only", "hermes_cli.kanban_records_schema.", "card_origin", "card_origins", "edit_card_origin")  # measurement (t_959718ee)
 _cls("local_only", "hermes_cli.kanban_notify_thread.", "resolve_subscribe_thread", "resolve_unsubscribe_thread")
 _cls("local_only", "hermes_cli.kanban_home_move.", "finish_move")  # notify subs follow the home (t_5b6e3fc2)

@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Dict, Optional, Tuple
 
+from hermes_cli import kanban_records, record_switch
 from hermes_cli import kanban_load_gate as klg
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import placement_ledger as pledger
@@ -175,10 +176,18 @@ def any_origin(boards, connect) -> bool:
 def any_remote_pin(boards, connect, known_hosts=(), aliases=None) -> bool:
     """A ready card on any board pins a KNOWN pool host (``host:<id>`` or a
     registry alias of one, t_cb2b888d)."""
-    return _any_board(boards, connect, lambda conn: any(
-        (pin := kwp.resolve_pin(body, known_hosts, aliases)[0]) is not None
-        and pin not in (kwp.PIN_ANY, kwp.PIN_STUDIO)
-        for (body,) in conn.execute(_REMOTE_PIN_SQL).fetchall()))
+    if record_switch.mode("placement") != "on":
+        return _any_board(boards, connect, lambda conn: any(
+            (pin := kwp.resolve_pin(body, known_hosts, aliases)[0]) is not None
+            and pin not in (kwp.PIN_ANY, kwp.PIN_STUDIO)
+            for (body,) in conn.execute(_REMOTE_PIN_SQL).fetchall()))
+
+    def pinned(conn):
+        pins = (kwp.effective_pin(None, known_hosts, aliases, requirements=req)[0]
+                for req in kanban_records.ready_requirements(conn).values())
+        return any(pin not in (None, kwp.PIN_ANY, kwp.PIN_STUDIO) for pin in pins)
+
+    return _any_board(boards, connect, pinned)
 
 
 def origin_workspaces(boards, connect) -> Dict[str, list]:

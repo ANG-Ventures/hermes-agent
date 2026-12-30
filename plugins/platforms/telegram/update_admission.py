@@ -21,6 +21,7 @@ from telegram.ext import Application, ApplicationHandlerStop, ConversationHandle
 
 from gateway.platforms._shared import coerce_port
 from gateway.platforms.helpers import bounded_put
+from plugins.platforms.telegram.telegram_intake import telegram_receipts
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -362,6 +363,7 @@ class TelegramApplication(Application):
         if not isinstance(update, Update):
             return await super().process_update(update)
         self.adapter.read_intake(self.adapter.note_update, update)
+        self.adapter.read_receipts(telegram_receipts, update)
         bot_id = self.bot.id
         key = f"{bot_id}:{update.update_id}"
         _load_receipts(self.adapter, bot_id)

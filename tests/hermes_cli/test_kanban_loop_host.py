@@ -791,6 +791,20 @@ def test_derived_config_has_no_cron_gateway_or_platform_block_and_no_mac_path():
     assert cfg["terminal"]["backend"] == "ssh"          # the live config is not edited
 
 
+def test_a_run_home_never_gets_session_files_whatever_the_profile_asks(tmp_path):
+    """Only a run home's ``state.db`` comes home, so its sessions stay in it."""
+    import hermes_yaml as yaml
+    from persistence_assembly import persistence_provider, profile_scope
+    asks = {"persistence": {"provider": "sqlite-sessions", "sessions": {"open_files_cap": 8}}, "model": {"default": "m"}}
+    providers = []
+    for name, cfg in (("profile", asks), ("run", stub_mod.derive_config(asks))):
+        home = tmp_path / name
+        home.mkdir()
+        (home / "config.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        providers.append(persistence_provider(profile_scope(home=home)))
+    assert providers == ["sqlite-sessions", "sqlite"]
+
+
 @pytest.mark.parametrize("hooks", [None, {}, {"pre_tool_call": [{"command": "g", "matcher": "^kanban_"}]},
                                    {"pre_tool_call": [{"command": "g", "matcher": "terminal"}, {"command": "h"}]}])
 def test_the_host_gate_judges_every_call_but_the_boards_whatever_the_profile_matches(hooks):
@@ -1477,7 +1491,7 @@ def test_a_refused_card_waits_for_no_host_it_may_not_use(root, monkeypatch):
 
         def asked(only, row=row, force_host=None):
             return loop_host.candidate_hosts(only, plan, lambda *a: True, row, "alpha", None, route="portable", force_host=force_host,
-                                             studio_loop=False, cache={}, conn=conn, board="default", left_out=str)
+                                             studio_loop=False, cache={}, conn=conn, board="default", left_out=str, first=[])
 
         assert asked(None) is None
         kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": COMMIT, "rc": 96})
@@ -1561,7 +1575,7 @@ def test_a_card_no_host_takes_after_a_refusal_is_a_studio_loop_after_the_set_tim
         tick(conn)
         why = "no host took it within 10 min after a refusal by ace-ai"
         wake, = _events(tid, "mechanical_wake")
-        assert why in wake["text"] and "--host" not in wake["text"]
+        assert "studio_load " in wake["text"] and "--host any" in wake["text"]
         load1[0] = 10.0
         res, spawned = tick(conn)
         assert spawned == [(tid, False)] and res.placed == [(tid, "ace-ai")]

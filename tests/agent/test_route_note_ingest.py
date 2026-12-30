@@ -1029,11 +1029,14 @@ async def test_server_restored_history_is_not_relabelled_at_client_ingestion():
     # client-supplied rows; the restored row replays through the provenance-aware path, prefix raw and stable.
     from unittest.mock import AsyncMock, patch
     from aiohttp.test_utils import TestClient, TestServer
+    from persistence_assembly import open_persistence, profile_scope
     from tests.gateway.test_api_server import _create_app, _make_adapter
+    from hermes_constants import get_hermes_home
     note = "[Route note: fell back to sonnet-5 (provider overloaded).]"
     restored = {"role": "user", "content": [{"type": "text", "text": f"{note}\n\n{QUOTED} look"},
                                             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}],
                 **_noted(f"{note}\n\n")}
+    open_persistence(profile_scope(home=get_hermes_home()), eager=True).close()  # who says "s-restored" is not deleted
     adapter = _make_adapter()
     adapter._current_response_store().put("resp_prev", {
         "response": {}, "conversation_history": [restored, {"role": "assistant", "content": "ok"}],

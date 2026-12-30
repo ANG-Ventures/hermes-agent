@@ -96,3 +96,27 @@ def test_a_reason_never_quotes_a_password_in_the_provider_url(root, load1, monke
     assert "fixture-password" not in res.placement_waits[tid] + stayed
     # Only the plugin's own address means "no address": a configured port 1 is a port.
     assert ("unreadable" in stayed) == (path == "unrouted-rig")
+
+
+def test_the_wake_judges_the_card_on_the_fallback_the_tick_chose(root, load1, monkeypatch):
+    """Prism 2e4c7551f083: the card's own provider is capped and its fallback has a door on no pool host. The wake
+    judged the card on its own route and named ``kanban admit --host any``, which admit then refused."""
+    from hermes_cli import kanban_provider_health as health
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    _profile(root, config={"model": {"default": "y", "provider": "rig"},
+                           "providers": {"rig": {"key_env": "RIG_KEY", "base_url": "http://127.0.0.1:7001/v1"},
+                                         "spare": {"key_env": "RIG_KEY", "base_url": "http://127.0.0.1:7002/v1"}},
+                           "fallback_providers": [{"provider": "spare", "model": "z"}]})
+    monkeypatch.setattr(health, "configured_probes", lambda: {"rig": "http://probe.test/health"})
+    monkeypatch.setattr(health, "_fetch", lambda url, cache, provider: {"eligible_count": 0} if "probe.test" in url else None)
+    load1[0] = 90.0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        res, spawned = _held_dispatch(conn)
+        assert spawned == [] and res.placement_waits[tid].startswith("no_loop_host (its provider spare has no door ")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_events SET created_at = created_at - 2400 WHERE task_id = ?", (tid,))
+        _held_dispatch(conn)
+        wake, = [e.payload["text"] for e in kb.list_events(conn, tid) if e.kind == "mechanical_wake"]
+    assert "--host" not in wake and "so `kanban admit` does not help" in wake
+    assert "its provider spare has no door on any pool host" in wake

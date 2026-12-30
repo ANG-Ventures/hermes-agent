@@ -19,6 +19,7 @@ import sys
 from typing import Any
 
 from gateway import owner_reach
+from gateway.config import Platform
 
 logger = logging.getLogger(__name__)
 
@@ -46,8 +47,8 @@ async def lookup(runner: Any, event: Any) -> str:
     try:
         async with asyncio.timeout(LOOKUP_CAP_S):
             async with runner._async_profile_scope_for_source(event.source):
-                enabled, redact_pii = await asyncio.to_thread(_settings, event.source.platform)
-            return _render(await open_asks(str(event.source.chat_id)), event, redact_pii) if enabled else ""
+                enabled, redact_pii, profile = await asyncio.to_thread(_settings, event.source.platform)
+            return _render(await open_asks(str(event.source.chat_id)), event, redact_pii, profile) if enabled else ""
     except Exception as exc:  # health: allow BLE001 -- the note is optional; the owner's turn must run without it
         logger.debug("owner inbox: no note, the open asks could not be read: %r", exc)
         return ""
@@ -72,14 +73,16 @@ def with_staged_note(text: str, event: Any) -> str:
     return f"{text}\n\n{note}" if note else text
 
 
-def _settings(platform: Any) -> tuple[bool, bool]:
+def _settings(platform: Any) -> tuple[bool, bool, str]:
     from gateway.run import _load_gateway_config
     from gateway.session import _should_redact_pii
     from utils import is_truthy_value
+    from hermes_cli.profiles import get_active_profile_name
     config = _load_gateway_config()
     inbox = (config.get("gateway") or {}).get("owner_inbox") or {}
     redact = is_truthy_value((config.get("privacy") or {}).get("redact_pii"))
-    return is_truthy_value(inbox.get("note"), default=True), _should_redact_pii(platform, redact)
+    return (is_truthy_value(inbox.get("note"), default=True), _should_redact_pii(platform, redact),
+            get_active_profile_name())
 
 
 async def start_approve(*args: str) -> asyncio.subprocess.Process:
@@ -105,7 +108,7 @@ async def open_asks(chat_id: str) -> list[dict]:
     return answer["asks"] if isinstance(answer, dict) else answer
 
 
-def _render(asks: list[dict], event: Any, redact_pii: bool) -> str:
+def _render(asks: list[dict], event: Any, redact_pii: bool, profile: str) -> str:
     if not asks:
         return ""
     source = event.source
@@ -114,9 +117,12 @@ def _render(asks: list[dict], event: Any, redact_pii: bool) -> str:
     here = [ask["id"] for ask in asks if forum_post(ask) == chat_id]
     via = "forum" if len(here) == len(asks) else "<forum|chat>" if here else "chat"
     known = event.message_id and not redact_pii
-    message = f"{source.platform.value}:{chat_id}:{event.message_id}" if known else "<platform:chat:message id>"
+    # Each Telegram bot numbers his messages apart, so approve.py wants the bot's profile there, not the chat.
+    place, kind = (profile, "profile") if source.platform is Platform.TELEGRAM else (chat_id, "chat")
+    message = f"{source.platform.value}:{place}:{event.message_id}" if known else f"<platform:{kind}:message id>"
     note = (f"Open inbox asks for this chat: {', '.join(names)}. If this message answers one, run approve.py close "
-            f"--id <id> --via {via} --source-msg {message} with his exact words; if he asks for more, approve.py "
+            f"--id <id> --via {via} --source-msg {message} --reading <the option key you read in his words, yes or no "
+            "for an approval>, once for each ask it answers; if he asks for more, approve.py "
             "needs-info. If it answers none, do nothing.")
     for ask_id in here:
         note += f" This thread IS ask {ask_id}: his message here is about that ask."

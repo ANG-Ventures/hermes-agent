@@ -1228,8 +1228,6 @@ platform:
       resolved_cancel: "キャンセルしました"
     prompt:
       truncated_marker: "... [省略]"
-      clarify_title: "Hermes が入力を求めています"
-      clarify_hint_buttons: "下から選ぶか、✏️ その他 をクリックして自由に入力してください。"
       clarify_hint_text: "このチャンネルで回答を返信してください。"
       default_hint: " (デフォルト: {default})"
       update_title: "アップデートに入力が必要です"
@@ -1238,6 +1236,8 @@ platform:
       affirm: "はい"
       negate: "いいえ"
       other: "✏️ その他 (自由入力)"
+      clarify_skip: "スキップ"
+      clarify_skipped: "{user} がスキップしました"
       clarify_already_answered: "このプロンプトはすでに回答済みです~"
       clarify_not_delivered: "回答は届きませんでした。少し待ってからもう一度タップしてください。"
       answered_by: "{user} の回答: {choice}"

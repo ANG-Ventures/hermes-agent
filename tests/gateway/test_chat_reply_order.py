@@ -417,6 +417,28 @@ async def test_an_external_drain_keeps_messages_queued_and_answers_them_when_it_
 
 
 @pytest.mark.asyncio
+async def test_an_external_drain_holds_a_persons_message_but_not_an_internal_turn(monkeypatch, durable_chat_queue):
+    """A background completion, a delegation result, a wake or a goal round runs, as on the in-process queue."""
+    chat = await _chat(monkeypatch)
+    await chat.say('one')
+    await _answered(chat, 'one')
+    monkeypatch.setattr(chat.runner, '_running', True)
+    chat.runner._enter_external_drain()
+    [(key, entry)] = chat.runner.session_store._entries.items()
+    source = chat.adapter.build_source(chat_id='chat-a', chat_type='dm', user_id='fixture-user')
+    await chat.authority.admit_automation(chat.adapter, MessageEvent(
+        text='background work ended', source=source, internal=True,
+        metadata={'gateway_session_key': key, 'gateway_session_id': entry.session_id}), 'completion')
+    await _answered(chat, 'one', 'background work ended')
+    await chat.say('two')
+    await async_wait_until(lambda: any('saved' in text for text in chat.adapter.sent), what='the notice')
+    await _drain_exited(chat)
+    assert _statuses(chat.authority) == {'one': 'terminal', 'background work ended': 'terminal', 'two': 'queued'}
+    chat.runner._exit_external_drain()
+    await _answered(chat, 'one', 'background work ended', 'two')
+
+
+@pytest.mark.asyncio
 async def test_an_external_drain_that_begins_during_the_claims_checks_keeps_the_message(monkeypatch, durable_chat_queue):
     import gateway.session_queue_batch as batching
     chat = await _chat(monkeypatch)

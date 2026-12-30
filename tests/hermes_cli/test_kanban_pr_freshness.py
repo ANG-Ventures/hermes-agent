@@ -38,7 +38,7 @@ class FakeGh:
             return {"behind_by": self.behind, "ahead_by": 1}
         if path.endswith("check-runs?per_page=100"):
             return {"check_runs": [{"status": "completed", "conclusion": c} for c in self.checks]}
-        if path.endswith("/status"):
+        if path.split("?")[0].endswith("/status"):
             return {"state": self.status, "total_count": 1}
         return None
 

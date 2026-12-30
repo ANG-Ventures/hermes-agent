@@ -311,7 +311,7 @@ class SessionFileDamaged(CorruptStoreError):
 
 
 class CopyNotWhole(PermanentStoreError):
-    """A copy of a store names a session in a file of its own and could not be brought to hold that session (``StoreAdmin.make_whole``): the copy is not to be kept, published or put into a home. ``session_id`` is the session (None when the copy's registry itself could not be read), ``reason`` one word (``registry``; ``missing``: the file is not at its place; ``damaged``; ``staging``; ``in_use``; ``left``; ``store``; or the reason of the ``SessionFileRefused`` the fold raised), and ``retry`` whether the home went on between the copy of the store and the copy of the file, so that a fresh copy of the store may be made whole."""
+    """A copy of a store names a session in a file of its own and could not be brought to hold that session (``StoreAdmin.make_whole``): the copy is not to be kept, published or put into a home. ``session_id`` is the session (None when the copy's registry itself could not be read), ``reason`` one word (``registry``; ``unread``: the copy could not be read as far as its registry column; ``missing``: the file is not at its place; ``damaged``; ``staging``; ``in_use``; ``left``; ``store``; or the reason of the ``SessionFileRefused`` the fold raised), and ``retry`` whether the home went on between the copy of the store and the copy of the file, so that a fresh copy of the store may be made whole."""
 
     def __init__(self, session_id: Optional[str], reason: str, message: str, *, retry: bool = False) -> None:
         self.session_id, self.reason, self.retry = session_id, reason, retry

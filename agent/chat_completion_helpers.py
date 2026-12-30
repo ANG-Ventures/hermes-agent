@@ -59,14 +59,13 @@ from agent.model_metadata import is_local_endpoint, _ceil_chars_to_tokens
 from agent.usage_pricing import has_chat_usage_counts
 from agent.audio_eviction_policy import prepare_audio_for_route
 from agent.process_transport import waits_like_local
-from session_rules.turns import flatten_message_text
+from session_rules.turns import _IMAGE_PART_TYPES, flatten_message_text
 from agent.message_metadata import (
     PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, data_use_requirement, stamp_message_timestamp, stamp_reply_call_id,
     take_answered_call_id,
 )
 from agent.message_sanitization import (
-    _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates,
-    _repair_tool_call_arguments,
+    _sanitize_messages_surrogates, _sanitize_surrogates, _SurrogateSplicer, _splice_surrogates, _repair_tool_call_arguments,
     normalize_finish_reason as _normalize_finish_reason, strip_images_for_rejecting_model,
 )
 from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_reasoning_fields,
@@ -89,8 +88,7 @@ from agent.fork_ext.relay_headers import (
     note_relay_streaming,
     ELR_ROUTE_ID_RE,
     OPAQUE_SERVED_BY_RE,
-    RECEIPT_CREDIT,
-    RECEIPT_OPAQUE,
+    RECEIPT_CREDIT, RECEIPT_OPAQUE,
     RECEIPT_SEAT,
     ROUTE_ID_RE,
     POOL_HEADER_NAMES,
@@ -105,13 +103,13 @@ from agent.fork_ext.relay_headers import (
     wire_cache_scope,
     wire_session_id,
 )
+from agent.fork_ext.seat_hint import merge_seat_hint, note_seat_binding
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current, stream_writer_superseded
 from agent.codex_persistent_turn import apply_codex_persistent_turn
 from agent.codex_responses_adapter import classify_responses_route, downgrade_persistent_reasoning_for_toolless_request
 from agent.stream_diag import api_timed_open, api_timing_mark, note_first_output, note_refusal, note_replayed_tool
 from terminal_backends.lifecycle import is_persistent_env
 from utils import base_url_host_matches, base_url_hostname, env_float, env_int, is_unrouted_base_url
-from session_rules.turns import _IMAGE_PART_TYPES
 
 logger = logging.getLogger(__name__)
 # Pre-delivery stream failures with these statuses are recoverable capacity
@@ -743,6 +741,7 @@ def _record_successful_api_call(
 
     _fw.note_success(agent, headers if isinstance(headers, dict) else None)
     note_main_turn_served_by(agent, provider, headers)
+    note_seat_binding(agent, provider, headers)
     note_main_turn_cache_split(agent, getattr(response, "usage", None))
     note_fork_first_response(agent, headers, getattr(response, "usage", None))
     if not isinstance(headers, dict):
@@ -2404,6 +2403,7 @@ def _build_anthropic_kwargs(agent, api_messages, tools_for_api, reasoning_config
         anthropic_kwargs["extra_headers"] = _eh
     # error-class-v2 negotiation (apr and bpr; fallback spec Phase 1b).
     merge_pool_capability_headers(agent, anthropic_kwargs)
+    merge_seat_hint(agent, anthropic_kwargs)
     _merge_profile_anthropic_extras(agent, anthropic_kwargs)
     # Portal reads ``tags`` / ``session_id`` on its Messages route too, but the profile hook
     # is only consulted by the OpenAI-wire transport — merge here to keep sticky routing.
@@ -2544,7 +2544,7 @@ def _merge_pool_affinity_headers(agent, api_kwargs):
     aff.update(consume_first_request_headers(agent))  # fork seat pin, every attempt of the first call (t_855481e7)
     if aff and isinstance(api_kwargs, dict):
         api_kwargs["extra_headers"] = {**aff, **dict(api_kwargs.get("extra_headers") or {})}
-    return api_kwargs
+    return merge_seat_hint(agent, api_kwargs)
 
 
 def _legacy_effort_route(agent):
@@ -3657,23 +3657,6 @@ def _log_fallback_activated(agent, reason, old_model, old_provider, fb_model, fb
     )
 
 
-def _candidate_pool_exhausted(agent, fb_provider: str, fb_model: str) -> bool:
-    """True when every credential the candidate would use sits in an exhaustion cooldown longer
-    than the retry loop's longest wait (the 600s Retry-After cap): switching to it only fails the
-    turn the same way the primary just did (#89401). A short throttle still gets its chance."""
-    pool = getattr(agent, "_credential_pool", None)
-    if pool is None or (getattr(pool, "provider", "") or "").strip().lower() != fb_provider:
-        try:
-            from agent.credential_pool import load_pool
-            pool = load_pool(fb_provider)
-        except Exception:
-            return False
-    if pool is None or not pool.has_credentials() or pool.has_available(model=fb_model):
-        return False
-    until = pool.next_available_at(model=fb_model)
-    return until is None or until - time.time() > 600
-
-
 def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider: str, fb_model: str, unavailable: set) -> bool:
     """True when the entry is already unavailable, malformed, locally unusable, or resolves
     to the backend that just failed (falling back to it would loop the failure)."""
@@ -3682,7 +3665,7 @@ def _should_skip_fallback_candidate(agent, fb: dict, fb_key: tuple, fb_provider:
         return True
     if not fb_provider or not fb_model:
         return True
-    from agent.fallback_cooldown import _is_entitlement_rejected, answered_402_this_turn
+    from agent.fallback_cooldown import _candidate_pool_exhausted, _is_entitlement_rejected, answered_402_this_turn
     if answered_402_this_turn(agent, fb, fb_provider, fb_model):
         return True
     if _is_entitlement_rejected(agent, fb_provider, fb_model):
@@ -6063,7 +6046,7 @@ class _StreamingCall(StreamingWaitMonitor):
         if base_final_message is not None:
             # Preserved thinking: what the API dropped from the replayed blocks, per turn.
             from agent.preserved_thinking import log_input_transformations
-            log_input_transformations(base_final_message, self.api_kwargs, log_prefix=getattr(self.agent, "log_prefix", ""))
+            log_input_transformations(base_final_message, self.api_kwargs, self.agent)
             self._check_anthropic_message(base_final_message, tool_drop=False)
             if not stream.output_modified:
                 return self._finish_anthropic_message(self._check_anthropic_message(base_final_message))

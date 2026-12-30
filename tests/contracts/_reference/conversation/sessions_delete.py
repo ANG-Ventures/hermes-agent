@@ -98,7 +98,7 @@ class SessionDeleteMixin:
         return not self._live_ledger_states(authority, session_id)
 
     @staticmethod
-    def _retire_staged(staged_scope: dict[str, Any], staged_authority: dict[str, Any], doomed: Sequence[str], media_root: Optional[str]) -> None:
+    def _retire_staged(staged_scope: dict[str, Any], staged_authority: dict[str, Any], doomed: Sequence[str], media_root: Optional[str], *, swept: bool = False) -> None:
         """Record the spillover archives their rows name, remove the rows, drop their routing entries, retire their admissions' media under ``media_root``, clear their queue holds and publish their permanent retirement markers on one staged view (published as one atomic swap)."""
         from ..authority.admissions import _identity_key, _result_key, _terminal_key
         from ..authority.admissions_rows import QUEUE_HOLD_PREFIX
@@ -148,6 +148,7 @@ class SessionDeleteMixin:
         # The chat's provider-outage records (one per route) leave with it, as SQLite's ``retire_routes`` drops them.
         state_meta = staged_scope.get("state_meta", {})
         for sid in doomed:
+            staged_scope.get("after_turn_rows", {}).pop(sid, None)
             for text_prefix in SESSION_TEXT_PREFIXES:
                 state_meta.pop(text_prefix + sid, None)
             prefix = f"{PROVIDER_OUTAGE_PREFIX}{sid}:"
@@ -159,7 +160,7 @@ class SessionDeleteMixin:
                 del entries[key]
         for sid in doomed:
             meta.pop(QUEUE_HOLD_PREFIX + sid, None)
-            record_retirement(staged_authority, SessionId(sid))
+            record_retirement(staged_authority, SessionId(sid), deleted=not swept)
 
     def _delete_cascade(self, scope: ProfileScope, doomed: Sequence[str], media_root: str) -> None:
         """Retire ``doomed`` in one transition (refusals raise before anything changes) and orphan surviving children."""
@@ -309,7 +310,7 @@ class SessionDeleteMixin:
         state = authority_state(self._backend, scope)
         with state.transaction() as staged:
             self._require_ledger_idle(staged.authority, [str(session_id)])
-            self._retire_staged(staged.scope, staged.authority, [str(session_id)], media_root)
+            self._retire_staged(staged.scope, staged.authority, [str(session_id)], media_root, swept=True)
         return (session_id,)
 
     def _is_empty_ended(self, scope: ProfileScope, row: Mapping[str, Any]) -> bool:
@@ -335,7 +336,7 @@ class SessionDeleteMixin:
                 for sid in self._sweepable(scope, staged.scope.get("sessions", {}))
                 if self._ledger_idle(staged.authority, sid)
             )
-            self._retire_staged(staged.scope, staged.authority, doomed, media_root)
+            self._retire_staged(staged.scope, staged.authority, doomed, media_root, swept=True)
             for row in staged.scope.get("sessions", {}).values():
                 if row["parent_session_id"] in doomed:
                     row["parent_session_id"] = None

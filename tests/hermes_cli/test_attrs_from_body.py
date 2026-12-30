@@ -59,10 +59,10 @@ def test_create_edit_specify_dashboard(board):
     assert pairs(conn, tid) == []
     assert kb.edit_task(conn, tid, body="host: ci-b")
     assert pairs(conn, tid) == [("host", "ci-b")]
-    assert attrs.requirements(conn, tid).host == "ci-a"
+    assert attrs.requirements(conn, tid).host == "ci-b"   # the edit took out the pin the re-route had set
     api._patch_title_body(conn, tid, api.UpdateTaskBody(body="scope: any"), None)
     assert pairs(conn, tid) == [("scope_path", "any")]
-    assert attrs.read_attrs(conn, tid, "host")[0].source == "reroute"
+    assert attrs.requirements(conn, tid).host is None
 
 
 def test_conflict(held):
@@ -123,7 +123,9 @@ def test_failfast(board, monkeypatch):
     monkeypatch.setattr(hosts, "is_pool_host", lambda host: True)
     assert ff.reroute_or_park(conn, tid, kb.latest_run(conn, tid).id,
                               "BROWSER_RAIL_ABSENT cap=browser-session host=ace-ai", placed_host="ace-ai") == "rerouted"
-    assert pairs(conn, tid) == [("requires", "browser-session")]
+    assert [(r.value, r.source) for r in attrs.read_attrs(conn, tid, "requires")] == [
+        ("browser-session", "reroute")]
+    assert any(line.startswith("requires: browser-session ") for line in kb.get_task(conn, tid).body.splitlines())
 
 
 def test_failure_modes(board, monkeypatch, caplog):

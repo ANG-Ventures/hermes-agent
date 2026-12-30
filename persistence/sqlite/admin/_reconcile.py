@@ -207,7 +207,8 @@ def _lockless_gateway_holder(path: Path) -> str | None:
     multiplexer serves named profiles without reserving their per-profile lock, so the lock alone
     misses it. Only holders whose command line is a Hermes ``gateway`` run count; plain readers
     (Desktop, sibling browses, CLI reads) are not owners. Returns a description, else None."""
-    from persistence.sqlite._state.holders import _looks_like_hermes, _read_proc_argv, describe_holder_pid, foreign_state_db_holders
+    from persistence.sqlite._state.holders import _looks_like_hermes, _read_proc_argv, foreign_state_db_holders
+    from sqlite_support import name_holder_pid
     for pid, _target in foreign_state_db_holders(path):
         if pid <= 0:
             continue
@@ -219,7 +220,7 @@ def _lockless_gateway_holder(path: Path) -> str | None:
             except (ImportError, OSError, psutil.Error):  # gone, denied, or no psutil: not provably ours
                 argv = None
         if argv and _looks_like_hermes(argv) and 'gateway' in argv[1:]:
-            return describe_holder_pid(pid)
+            return name_holder_pid(pid)
     return None
 
 
