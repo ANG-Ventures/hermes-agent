@@ -89,3 +89,13 @@ def test_merged_and_admitted_are_unknown():
         event = MessageEvent(text=claim["payload"]["text"], source=person.source)
         event._goal_reply = claimed_goal_reply(claim)
         assert "origin" not in _gateway(event)
+
+
+def test_retry_of_pre_origin_chat_history(api, owner):
+    from gateway.session_api_turn import admit_api_turn
+    from agent.route_note_ingest import relabel_client_history
+    prior = [{"role": "user", "content": "prior"}]
+    args = dict(session_id="retry", request_id="chat:scope:once", user_message="next")
+    original = admit_api_turn(api, conversation_history=prior, **args)[2]
+    retry = admit_api_turn(api, conversation_history=relabel_client_history(prior), **args)[2]
+    assert retry["admission_id"] == original["admission_id"]
