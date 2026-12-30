@@ -345,6 +345,8 @@ class BoomerangWakeState:
         2. the hot file is replaced (skipped when the bytes equal what ``_read`` just saw);
         3. only then, if a record left the archive (pruned, reopened, pinned by a handback), the archive
            is rewritten without it (Prism f25db40874e9)."""
+        if not _row_mode(self):
+            data.pop(ROWS_MARK, None)
         hot_data, cold = self._partition(data)
         if cold is not None:
             new = [r for k, r in cold.items() if self._archived.get(k) != r]
@@ -664,6 +666,11 @@ class BoomerangWakeState:
 # and the owner-wake for a board, so the claim file + ``_LOCK`` decide who owns an event.
 # ==========================================================================================
 
+#: In the hot file while the rows own the claims. A write with the switch off or in shadow takes it out: switched on
+#: again, the rows take over what the files say by then.
+ROWS_MARK = 'rows'
+
+
 def _row_mode(state):
     return isinstance(state, _RowState) and state.mode == 'on'
 
@@ -721,7 +728,7 @@ class _RowState(BoomerangWakeState):
         from hermes_cli.kanban_wakes import gateway_op
         return gateway_op(action, board, profile=self.profile, **kwargs)
 
-    def _commit(self, events, *, importing=False):
+    def _commit(self, events, *, importing=False, again=False):
         from gateway.kanban_watchers_notifier import claimant_id
         batches = {}
         for key, detail in events.items():
@@ -736,7 +743,7 @@ class _RowState(BoomerangWakeState):
         # Publish a new board before its first non-import claim. A crash can leave
         # an empty board in the manifest, never a committed but invisible claim.
         for board in sorted(batches, key=lambda slug: (slug == 'default') == importing):
-            self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing,
+            self._op('boom_write', board, changes=batches[board], boot=claimant_id(), importing=importing, again=again,
                      shadow=self.mode == 'shadow', boards=sorted(self.boards) if board == 'default' else None)
 
     def _open_events(self, data):
@@ -784,9 +791,11 @@ class _RowState(BoomerangWakeState):
         if not process_ownership.owns(self.home):
             process_ownership.reserve([self.home])
         first = self._op('boom_read', 'default')
-        if first is None:
+        hot, _ = wake_queue.read_state(self.path)
+        again = first is not None and bool(hot) and not hot.get(ROWS_MARK)
+        if first is None or again:
             data = super()._read()
-            self._commit(_by_event(data), importing=True)
+            self._commit(_by_event(data), importing=True, again=again)
             self._archived = {}
             first = self._op('boom_read', 'default')
         self.boards = set(first[0])
@@ -802,7 +811,7 @@ class _RowState(BoomerangWakeState):
                 rows.extend(found[1])
         data, self._disk_sha = wake_queue.read_state(self.path)
         mirror = _by_event(data)
-        data.update(claims={}, handbacks={}, dead_letters={})
+        data.update({'claims': {}, 'handbacks': {}, 'dead_letters': {}, ROWS_MARK: True})
         self.refs, self.before = {}, {}
         self.retired = set()
         for wid, gen, attempts, detail in rows:

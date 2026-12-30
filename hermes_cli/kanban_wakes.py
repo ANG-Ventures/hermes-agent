@@ -357,7 +357,7 @@ def _boom_recipient(conn, task, entry):
     return sub and sub[0]
 
 
-def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, shadow=False):
+def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, boards=None, shadow=False):
     if shadow:
         # A comparison must never acquire a lease or fence a notifier/owner claim.
         conn.execute('CREATE TABLE IF NOT EXISTS boomerang_shadow (profile TEXT, task TEXT, event INTEGER, '
@@ -368,7 +368,7 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, boards=None, s
     # Per board, the marker and the last imported delegation commit together. A partially
     # completed multi-board import resumes at the first unmarked board, before dispatch.
     conn.execute("CREATE TABLE IF NOT EXISTS boomerang_imports (profile TEXT PRIMARY KEY, boards TEXT, counts TEXT)")
-    if importing and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
+    if importing and not again and conn.execute("SELECT 1 FROM boomerang_imports WHERE profile=?", (profile,)).fetchone():
         return
     counts = dict(open=0, handbacks=0, dead_letters=0)
     for task, event, ref, detail in changes:

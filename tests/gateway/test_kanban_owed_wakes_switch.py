@@ -144,6 +144,32 @@ def test_helpers_survive_a_switch(rig, monkeypatch, helpers, first, then, operat
         assert turns(rig)[before:] == ["chat-1"]
 
 
+@pytest.mark.parametrize("between", ["off", "shadow"])
+def test_helpers_survive_on_taken_back_and_set_again(rig, between):
+    helper_card(rig, rig.tid, operator=False)
+
+    def entry(event):
+        return dict(key=bw.claim_key(None, rig.tid, event), board="default", task_id=rig.tid, event_id=event,
+                    kind="completed", row="completed", state="running", claimed_at=time.time(), status="done",
+                    delegation_id=f"del-{event}", home_sid=rig.entry.session_key,
+                    route={"platform": "telegram", "chat_id": "chat-1"})
+
+    ends, starts, reports = entry(1), entry(2), entry(3)
+    state = bw.BoomerangWakeState()
+    assert state.claim(ends["key"], ends)
+    rec.switch(rig.home, owed_wakes=between)
+    state = bw.BoomerangWakeState()
+    state.update_claim(ends["key"], state="terminal", outcome="surfaced")
+    assert state.claim(starts["key"], starts) and state.claim(reports["key"], reports)
+    report(state, reports)
+    rec.switch(rig.home, owed_wakes="on")
+    for _ in range(2):
+        state = bw.BoomerangWakeState()
+        assert [k for k, c in state.claims().items() if c["state"] == "running"] == [starts["key"]]
+        assert set(state.handbacks()) == {"del-3"} and not state.dead_letters()
+    assert state.get_claim(ends["key"])["outcome"] == "surfaced"
+
+
 @MODES
 def test_closed_claims_are_seen(rig, mode):
     rec.switch(rig.home, owed_wakes=mode)
