@@ -19,6 +19,7 @@ kickstart.
 from __future__ import annotations
 
 import plistlib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,7 +29,8 @@ import hermes_cli.gateway as gateway_cli
 GENERATED_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
   <key>Label</key><string>ai.hermes.gateway</string>
-  <key>ProgramArguments</key><array><string>/usr/bin/osascript</string><string>-e</string><string>x</string></array>
+  <key>ProgramArguments</key><array><string>/usr/bin/osascript</string><string>-e</string>
+    <string>$.system("exec /opt/this/.hermes/bin/hermes gateway run")</string></array>
 </dict></plist>
 """
 
@@ -40,6 +42,7 @@ def launchd_seam(monkeypatch, tmp_path):
     plist_path = tmp_path / "ai.hermes.gateway.plist"
     # Generated (osascript) shape: a foreign plist is preserved on purpose and takes another path.
     plist_path.write_text(GENERATED_PLIST, encoding="utf-8")
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path("/opt/this"))
 
     monkeypatch.setattr(gateway_cli, "get_launchd_label", lambda: "ai.hermes.gateway")
     monkeypatch.setattr(gateway_cli, "_launchd_domain", lambda: "gui/501")

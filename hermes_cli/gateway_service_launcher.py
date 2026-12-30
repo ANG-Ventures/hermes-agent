@@ -1,0 +1,204 @@
+"""Whether the installed gateway service definition is this install's to rewrite.
+
+Two questions, both answered from the installed file: did this CLI's generator write its shape at all
+(``_service_definition_is_hermes_generated``), and does it start THIS install's launcher
+(``_foreign_launcher``). A definition that fails either is foreign: the refresh and install paths leave it alone
+unless the operator overrides (``_refuse_foreign_service_overwrite``).
+"""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import plistlib
+import re
+import shlex
+from pathlib import Path
+
+from hermes_cli.gateway_launcher_viability import STORE_LAUNCHER_SUFFIX, service_launcher_scope
+
+_FOREIGN_SERVICE_OVERWRITE_ENV = "HERMES_ALLOW_FOREIGN_SERVICE_OVERWRITE"
+
+
+def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
+    """True when ``installed`` has the shape this CLI's generator writes.
+
+    The generated launchd plist always runs ``/usr/bin/osascript`` as ``ProgramArguments[0]``
+    (``launchd_program_arguments``); the generated systemd unit's ``ExecStart=`` is
+    ``installation_command``: the ``.hermes/bin/hermes`` launcher that ``_prepare_service_launcher``
+    publishes, or, on Nix/developer installs with no store Python, ``runtime_command``'s
+    ``<python> -I -c "...import hermes_bootstrap..."``. A definition whose launcher is anything else
+    (``venv/bin/python -m hermes_cli.main``, a checkout venv, an operator-hardened form) was written by
+    someone other than this CLI.
+    """
+    text = installed.lstrip("\ufeff")
+    if kind == "launchd plist":
+        # Parse, never regex: a commented-out <ProgramArguments> must not count, and launchd runs
+        # `Program` (when present) instead of ProgramArguments[0]. Unparseable means not ours.
+        try:
+            data = plistlib.loads(text.encode("utf-8"))
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        args = data.get("ProgramArguments")
+        program = data.get("Program", args[0] if isinstance(args, list) and args else None)
+        return program == "/usr/bin/osascript" and isinstance(args, list) and args[:1] == ["/usr/bin/osascript"]
+    # systemd allows leading whitespace and whitespace around `=`.
+    lines = re.findall(r"^[ \t]*ExecStart[ \t]*=[ \t]*(.*)$", text, flags=re.MULTILINE)
+    if not lines:
+        return False
+    # Every ExecStart= must be ours: systemd runs them all (oneshot) or the last one wins (simple), and a
+    # foreign line in either position means someone other than this CLI shaped the unit.
+    for line in lines:
+        # A quoted executable may contain spaces (a checkout under "/home/ace/Hermes Project/").
+        argv = re.findall(r'"([^"]*)"|(\S+)', line)
+        args = [quoted or bare for quoted, bare in argv]
+        if not args:
+            return False
+        # systemd executable prefixes (`-`, `@`, `:`, `+`, `!`, `!!`) are not part of the path.
+        args[0] = args[0].lstrip("-@:+!")
+        if args[0].endswith(("/.hermes/bin/hermes", "/.hermes/bin/hermes.cmd")):
+            continue
+        if args[1:3] == ["-I", "-c"] and "import hermes_bootstrap" in " ".join(args[3:4]):
+            continue
+        return False
+    return True
+
+
+# ``runtime_command``'s inline bootstrap names its checkout as a Python string literal.
+_INLINE_ROOT = re.compile(r"""sys\.path\.insert\(0, ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\)""")
+# The osascript wrapper's shell command: JXA today, AppleScript before #123595. Both quote it as JSON does.
+_OSASCRIPT_SHELL = re.compile(r'(?:\$\.system\(|do shell script )(?=")')
+
+
+def _service_commands(installed: str, kind: str) -> list[list[str]]:
+    """The argv of every command a generated-shape definition starts; ValueError when one cannot be read."""
+    text = installed.lstrip("\ufeff")
+    if kind == "launchd plist":
+        script = str(plistlib.loads(text.encode("utf-8"))["ProgramArguments"][-1])
+        opener = _OSASCRIPT_SHELL.search(script)
+        if opener is None:
+            raise ValueError("not the generated osascript wrapper")
+        argv = shlex.split(json.JSONDecoder().raw_decode(script, opener.end())[0])
+        return [argv[1:] if argv[:1] == ["exec"] else argv]
+    commands = []
+    for line in re.findall(r"^[ \t]*ExecStart[ \t]*=[ \t]*(.*)$", text, flags=re.MULTILINE):
+        argv = [part.replace("%%", "%").replace("$$", "$") for part in shlex.split(line)]  # undo _systemd_command
+        commands.append([argv[0].lstrip("-@:+!"), *argv[1:]] if argv else [])
+    return commands
+
+
+def _launcher_of(argv: list[str]) -> tuple[str, Path | None]:
+    """``(the path naming the install argv starts, its code root)``; the root is None when argv names none."""
+    if not argv:
+        return "(none)", None
+    program = Path(argv[0])
+    if argv[0].endswith((STORE_LAUNCHER_SUFFIX, f"{STORE_LAUNCHER_SUFFIX}.cmd")):
+        return argv[0], program.parents[2]
+    if argv[1:3] == ["-I", "-c"] and (inline := _INLINE_ROOT.search("".join(argv[3:4]))):
+        root = ast.literal_eval(inline[1])
+        return root, Path(root)
+    if argv[1:2] == ["-m"] and program.parent.parent.name in ("venv", ".venv"):  # the pre-launcher generator
+        return argv[0], program.parents[2]
+    return argv[0], None
+
+
+def _build_store(root: Path) -> Path | None:
+    """The package store *root* is one build of, where an update of the SAME install gets a new path:
+    /nix/store, or the Linux AppImage payload copies (``bundled_app``). None for every other install."""
+    return next((parent for parent in root.parents
+                 if parent == Path("/nix/store") or parent.parts[-2:] == ("hermes", "bundles")), None)
+
+
+def _foreign_launcher(installed: str, kind: str, *, system: bool = False,
+                      run_as_user: str | None = None) -> tuple[str, str] | None:
+    """``(its launcher, this install's launcher)`` when a generated-shape definition starts another install,
+    else None. Two installs can share one HERMES_HOME, so the home the definition pins does not tell them
+    apart. The code root is compared, not the command: one install's command changes form across releases."""
+    from hermes_cli._launchers import installation_command, sealed_service_launcher
+
+    root = service_launcher_scope(system=system, run_as_user=run_as_user)[0]
+    sealed = sealed_service_launcher(root)
+    ours = root.resolve()
+    try:
+        launchers = [_launcher_of(argv) for argv in _service_commands(installed, kind)]
+    except (ValueError, SyntaxError, TypeError):
+        launchers = [("(unreadable launcher)", None)]
+    for shown, theirs in launchers:
+        if theirs is None:
+            if sealed is not None and Path(shown).resolve() == sealed.resolve():
+                continue
+        elif theirs.resolve() == ours or (_build_store(ours) and _build_store(theirs.resolve()) == _build_store(ours)):
+            continue
+        return shown, _launcher_of(installation_command(root))[0]
+    return None
+
+
+def _foreign_service_overwrite_allowed(force: bool = False) -> bool:
+    return force or os.environ.get(_FOREIGN_SERVICE_OVERWRITE_ENV, "").strip().lower() in ("1", "true", "yes")
+
+
+def _service_definition_is_protected(existing_path: Path, kind: str) -> bool:
+    """Silent twin of ``_refuse_foreign_service_overwrite``: True when a refresh of ``existing_path``
+    is skipped on purpose (foreign or unreadable definition, no override), so callers can tell a
+    deliberately preserved definition apart from a refresh that failed to reload."""
+    if _foreign_service_overwrite_allowed():
+        return False
+    try:
+        installed = existing_path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return not _service_definition_is_hermes_generated(installed, kind) or _foreign_launcher(installed, kind) is not None
+
+
+def _refuse_foreign_service_overwrite(existing_path: Path, kind: str, *, force: bool = False, system: bool = False,
+                                      run_as_user: str | None = None) -> bool:
+    """Refuse to regenerate a gateway service definition this CLI did not write.
+
+    Incident 2026-10-04 (two hosts, one morning): on a Linux box a kanban worker ran ``hermes gateway
+    install`` with a scratch ``HERMES_HOME`` and rewrote the real user's hand-managed
+    ``hermes-gateway.service``; on a Mac a backtick inside a double-quoted ``--handoff`` string made
+    zsh run ``hermes gateway install``, which replaced an operator-hardened LaunchAgent (``venv/bin/python
+    -m hermes_cli.main gateway run --replace``) with the generated ``osascript`` form. That form could
+    not boot on that install, launchd crash-looped it ~40 times and the gateway was dead for 28 minutes.
+
+    The generator cannot know it is overwriting a deliberately different definition, so the rule is:
+    a definition whose launcher is not the one this CLI publishes is FOREIGN and is left alone unless the
+    operator says otherwise (``--force`` or ``HERMES_ALLOW_FOREIGN_SERVICE_OVERWRITE=1``). Returns True
+    when the write must be skipped.
+
+    So is a generated definition that starts another install (2026-12-29: a desktop app's bundled agent,
+    sharing ``~/.hermes`` with the installed runtime, moved the gateway onto itself). *system* and
+    *run_as_user* say whose unit this is: a system unit's launcher lives under its account's home.
+    """
+    if _foreign_service_overwrite_allowed(force):
+        return False
+    try:
+        installed = existing_path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        # Ownership cannot be established, so the definition is not ours to replace.
+        print(f"✗ Refusing to overwrite the gateway {kind} at {existing_path}: cannot read it ({exc}).")
+        print(f"  To replace it deliberately, re-run with --force or set {_FOREIGN_SERVICE_OVERWRITE_ENV}=1.")
+        return True
+    if _service_definition_is_hermes_generated(installed, kind):
+        foreign = _foreign_launcher(installed, kind, system=system, run_as_user=run_as_user)
+        if foreign is None:
+            return False
+        print(f"✗ Refusing to overwrite the gateway {kind} at {existing_path}: it starts another Hermes install.")
+        print(f"  It starts:    {foreign[0]}")
+        print(f"  This install: {foreign[1]}")
+        print("  It stays as it is. To move the gateway to this install, run `hermes gateway install` "
+              f"with --force or set {_FOREIGN_SERVICE_OVERWRITE_ENV}=1.")
+        return True
+    print(f"✗ Refusing to overwrite the gateway {kind} at {existing_path}: it was not generated by this CLI")
+    print(
+        "  (its launcher is not the one 'hermes gateway install' writes). A hand-managed or fleet-managed "
+        "service definition stays as it is. To replace it deliberately, re-run with --force or set "
+        f"{_FOREIGN_SERVICE_OVERWRITE_ENV}=1."
+    )
+    return True

@@ -12,13 +12,22 @@ Incident 2026-10-04, two hosts in one morning:
 Rule under test: a definition whose launcher is not the one the generator writes is FOREIGN and is
 left untouched by `refresh_*_if_needed` and by `install` without `--force` /
 HERMES_ALLOW_FOREIGN_SERVICE_OVERWRITE=1. A generated definition is refreshed/reinstalled as before.
+
+A generated definition that starts ANOTHER install is foreign too. Incident 2026-12-29: a desktop app's
+bundled agent shared ``~/.hermes`` with the installed runtime, saw a "stale" gateway, and its restart
+rewrote the LaunchAgent to start itself.
 """
+import plistlib
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 import hermes_cli.gateway as gateway_cli
+from hermes_cli import gateway_service_launcher
+from hermes_cli._launchers import runtime_command
+from hermes_cli.gateway_launchd import launchd_program_arguments
 
 LABEL = "ai.hermes.gateway"
 DOMAIN = "gui/501"
@@ -48,23 +57,26 @@ GENERATED_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
 CHECKOUT_UNIT = """[Unit]
 Description=Hermes Gateway
 [Service]
-Environment="HERMES_HOME=/home/ace/.hermes"
-ExecStart="/home/ace/.hermes/hermes-agent/venv/bin/python" "-m" "hermes_cli.main" "gateway" "run"
+Environment="HERMES_HOME=/home/someone/.hermes"
+ExecStart="/home/someone/.hermes/hermes-agent/venv/bin/python" "-m" "hermes_cli.main" "gateway" "run"
 """
 
 GENERATED_UNIT = """[Unit]
 Description=Hermes Gateway
 [Service]
-Environment="HERMES_HOME=/home/ace/.hermes"
-ExecStart="/home/ace/.hermes/.hermes/bin/hermes" "gateway" "run"
+Environment="HERMES_HOME=/home/someone/.hermes"
+ExecStart="/home/someone/.hermes/.hermes/bin/hermes" "gateway" "run"
 """
 
 # Nix/developer installs (no store Python): installation_command falls back to runtime_command.
 DEV_GENERATED_UNIT = """[Unit]
 Description=Hermes Gateway
 [Service]
-ExecStart="/home/ace/src/hermes-agent/venv/bin/python" "-I" "-c" "import os, sys, runpy; import hermes_bootstrap; runpy.run_module('hermes_cli.main', run_name='__main__', alter_sys=True)" "gateway" "run"
+ExecStart="/home/someone/src/hermes-agent/venv/bin/python" "-I" "-c" "import os, sys, runpy; sys.path.insert(0, '/home/someone/src/hermes-agent'); import hermes_bootstrap; runpy.run_module('hermes_cli.main', run_name='__main__', alter_sys=True)" "gateway" "run"
 """
+
+# The install each generated fixture above starts.
+MAC_ROOT, LINUX_ROOT, DEV_ROOT = Path("/Users/x/.hermes"), Path("/home/someone/.hermes"), Path("/home/someone/src/hermes-agent")
 
 
 # ---------------------------------------------------------------- predicate
@@ -78,17 +90,17 @@ ExecStart="/home/ace/src/hermes-agent/venv/bin/python" "-I" "-c" "import os, sys
         (GENERATED_UNIT, "systemd unit", True),
         (DEV_GENERATED_UNIT, "systemd unit", True),
         # A quoted interpreter path with a space is still the generator's runtime_command shape.
-        (DEV_GENERATED_UNIT.replace("/home/ace/src/", "/home/ace/Hermes Project/"), "systemd unit", True),
-        (GENERATED_UNIT.replace("/home/ace/", "/home/a ce/"), "systemd unit", True),
+        (DEV_GENERATED_UNIT.replace("/home/someone/src/", "/home/someone/Hermes Project/"), "systemd unit", True),
+        (GENERATED_UNIT.replace("/home/someone/", "/home/some one/"), "systemd unit", True),
         (CHECKOUT_UNIT.replace('"-m"', '"-I" "-c" "import os"'), "systemd unit", False),
-        ("[Service]\nExecStart=/home/ace/.hermes/.hermes/bin/hermes gateway run\n", "systemd unit", True),
+        ("[Service]\nExecStart=/home/someone/.hermes/.hermes/bin/hermes gateway run\n", "systemd unit", True),
         ("not a service definition at all", "systemd unit", False),
         # systemd executable prefixes are not part of the path
-        ("[Service]\nExecStart=-/home/ace/.hermes/bin/hermes gateway run\n", "systemd unit", True),
-        ("[Service]\nExecStart=@/home/ace/.hermes/bin/hermes hermes gateway run\n", "systemd unit", True),
+        ("[Service]\nExecStart=-/home/someone/.hermes/bin/hermes gateway run\n", "systemd unit", True),
+        ("[Service]\nExecStart=@/home/someone/.hermes/bin/hermes hermes gateway run\n", "systemd unit", True),
         # several ExecStart= lines: every one must be ours
-        ("[Service]\nExecStart=/home/ace/.hermes/bin/hermes gateway run\nExecStart=/usr/bin/true\n", "systemd unit", False),
-        ("[Service]\nExecStart=/usr/bin/true\nExecStart=/home/ace/.hermes/bin/hermes gateway run\n", "systemd unit", False),
+        ("[Service]\nExecStart=/home/someone/.hermes/bin/hermes gateway run\nExecStart=/usr/bin/true\n", "systemd unit", False),
+        ("[Service]\nExecStart=/usr/bin/true\nExecStart=/home/someone/.hermes/bin/hermes gateway run\n", "systemd unit", False),
         ("not a service definition at all", "launchd plist", False),
         # launchd runs `Program` instead of ProgramArguments[0]: a wrapper there is foreign
         (GENERATED_PLIST.replace("<key>ProgramArguments</key>", "<key>Program</key><string>/usr/local/bin/wrap</string><key>ProgramArguments</key>"), "launchd plist", False),
@@ -96,8 +108,8 @@ ExecStart="/home/ace/src/hermes-agent/venv/bin/python" "-I" "-c" "import os, sys
         # a commented-out generated block does not make the active (foreign) ProgramArguments ours
         (FLEET_PLIST.replace("<key>ProgramArguments</key>", "<!-- <key>ProgramArguments</key><array><string>/usr/bin/osascript</string></array> --><key>ProgramArguments</key>", 1), "launchd plist", False),
         # systemd accepts whitespace before the key and around `=`
-        ("[Service]\nExecStart=/home/ace/.hermes/bin/hermes gateway run\n  ExecStart =\n ExecStart = /srv/venv/bin/python -m hermes_cli.main\n", "systemd unit", False),
-        ("[Service]\n  ExecStart = /home/ace/.hermes/bin/hermes gateway run\n", "systemd unit", True),
+        ("[Service]\nExecStart=/home/someone/.hermes/bin/hermes gateway run\n  ExecStart =\n ExecStart = /srv/venv/bin/python -m hermes_cli.main\n", "systemd unit", False),
+        ("[Service]\n  ExecStart = /home/someone/.hermes/bin/hermes gateway run\n", "systemd unit", True),
     ],
 )
 def test_generated_shape_predicate(text, kind, generated):
@@ -106,6 +118,7 @@ def test_generated_shape_predicate(text, kind, generated):
 
 def test_refuse_reads_the_installed_file_not_the_generated_one(tmp_path, capsys, monkeypatch):
     monkeypatch.delenv(gateway_cli._FOREIGN_SERVICE_OVERWRITE_ENV, raising=False)
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", MAC_ROOT)
     p = tmp_path / f"{LABEL}.plist"
     p.write_text(FLEET_PLIST, encoding="utf-8")
     assert gateway_cli._refuse_foreign_service_overwrite(p, "launchd plist") is True
@@ -153,6 +166,7 @@ def test_operator_overrides_unlock_the_overwrite(tmp_path, monkeypatch, how):
 def launchd(tmp_path, monkeypatch):
     state = SimpleNamespace(plist=tmp_path / "LaunchAgents" / f"{LABEL}.plist", launchctl=[], launchers=[])
     state.plist.parent.mkdir(parents=True)
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", MAC_ROOT)
     monkeypatch.delenv(gateway_cli._FOREIGN_SERVICE_OVERWRITE_ENV, raising=False)
     monkeypatch.setattr(gateway_cli, "_service_backend", lambda *a, **k: "launchd")
     monkeypatch.setattr(gateway_cli, "is_managed", lambda: False)
@@ -219,6 +233,7 @@ def test_install_refuses_a_fleet_managed_plist_unless_forced(launchd, monkeypatc
 @pytest.fixture
 def systemd(tmp_path, monkeypatch):
     state = SimpleNamespace(unit=tmp_path / "hermes-gateway.service", systemctl=[], launchers=[])
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", LINUX_ROOT)
     monkeypatch.delenv(gateway_cli._FOREIGN_SERVICE_OVERWRITE_ENV, raising=False)
     monkeypatch.setattr(gateway_cli, "get_systemd_unit_path", lambda system=False: state.unit)
     monkeypatch.setattr(gateway_cli, "_sync_hermes_home_from_systemd_unit", lambda system=False: None)
@@ -229,7 +244,7 @@ def systemd(tmp_path, monkeypatch):
     monkeypatch.setattr(gateway_cli, "_prepare_service_launcher", lambda *a, **k: state.launchers.append(1))
     monkeypatch.setattr(gateway_cli, "_run_systemctl", lambda args, **k: state.systemctl.append(tuple(args)))
     monkeypatch.delenv("HERMES_DISABLE_SERVICE_UNIT_REFRESH", raising=False)
-    # The units pin /home/ace/.hermes, not the test home; ownership (t_8749a807) is covered in
+    # The units pin /home/someone/.hermes, not the test home; ownership (t_8749a807) is covered in
     # test_gateway_service_owner.py, the launcher shape is what these tests pin.
     monkeypatch.setattr("hermes_cli.gateway_service_owner.definition_belongs_to_home", lambda *a: True)
     return state
@@ -261,9 +276,13 @@ def test_the_real_generator_output_is_classified_as_generated(tmp_path, monkeypa
                         lambda root: (tmp_path / "bin" / "python3") if store_python else None)
     unit = gateway_cli.generate_systemd_unit(system=False)
     assert gateway_cli._service_definition_is_hermes_generated(unit, "systemd unit") is True
+    assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is None
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", tmp_path / "second install")
+    assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is not None
 
 
-def test_refresh_updates_an_outdated_developer_install_unit(systemd):
+def test_refresh_updates_an_outdated_developer_install_unit(systemd, monkeypatch):
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", DEV_ROOT)
     systemd.unit.write_text(DEV_GENERATED_UNIT.replace("Hermes Gateway", "Old"), encoding="utf-8")
     assert gateway_cli.refresh_systemd_unit_if_needed(system=False) is True
     assert systemd.unit.read_text(encoding="utf-8") == GENERATED_UNIT
@@ -301,3 +320,121 @@ def test_systemd_install_refusing_a_foreign_unit_exits_nonzero(systemd, monkeypa
     assert exc.value.code == 1
     assert systemd.unit.read_text(encoding="utf-8") == CHECKOUT_UNIT
     assert systemd.launchers == []
+
+
+# ---------------------------------------------------------------- another install, same HERMES_HOME
+OTHER_PLIST = GENERATED_PLIST.replace("/Users/x/.hermes/.hermes/", "/Applications/Other/repo/.hermes/")
+OTHER_UNIT = GENERATED_UNIT.replace("/home/someone/.hermes/.hermes/", "/opt/other/.hermes/")
+
+
+@pytest.mark.parametrize("verb", ["refresh_launchd_plist_if_needed", "launchd_restart", "launchd_install"])
+def test_a_plist_that_starts_another_install_is_left_alone(launchd, monkeypatch, capsys, verb):
+    monkeypatch.setattr(gateway_cli, "_wait_for_api_server_port_free", lambda *a, **k: None)
+    monkeypatch.setattr("hermes_cli.gateway_service_owner.definition_belongs_to_home", lambda *a: True)
+    launchd.plist.write_text(OTHER_PLIST, encoding="utf-8")
+    if verb == "launchd_install":
+        with pytest.raises(SystemExit) as exc:
+            gateway_cli.launchd_install()
+        assert exc.value.code == 1
+    else:
+        getattr(gateway_cli, verb)()
+    assert launchd.plist.read_text(encoding="utf-8") == OTHER_PLIST and launchd.launchers == []
+    # The restart itself still happens, from the file as it is.
+    kick = [("launchctl", "kickstart", "-k", f"{DOMAIN}/{LABEL}")] if verb == "launchd_restart" else []
+    assert launchd.launchctl == kick
+    out = capsys.readouterr().out
+    assert "/Applications/Other/repo/.hermes/bin/hermes" in out and str(MAC_ROOT) in out
+    assert "--force" in out and gateway_cli._FOREIGN_SERVICE_OVERWRITE_ENV in out
+
+
+@pytest.mark.parametrize("how", ["force", "env"])
+def test_overrides_move_the_plist_to_this_install(launchd, monkeypatch, how):
+    launchd.plist.write_text(OTHER_PLIST, encoding="utf-8")
+    if how == "env":
+        monkeypatch.setenv(gateway_cli._FOREIGN_SERVICE_OVERWRITE_ENV, "1")
+    gateway_cli.launchd_install(force=how == "force")
+    assert launchd.plist.read_text(encoding="utf-8") == GENERATED_PLIST
+
+
+@pytest.mark.parametrize("verb", ["refresh", "install-repair", "install-fresh"])
+def test_a_unit_that_starts_another_install_is_left_alone(systemd, monkeypatch, capsys, verb):
+    monkeypatch.setattr("hermes_cli.gateway_service_owner.assert_may_mutate", lambda *a, **k: None)
+    monkeypatch.setattr(gateway_cli, "has_legacy_hermes_units", lambda: False)
+    systemd.unit.write_text(OTHER_UNIT, encoding="utf-8")
+    if verb == "refresh":
+        assert gateway_cli.refresh_systemd_unit_if_needed(system=False) is False
+    else:
+        with pytest.raises(SystemExit) as exc:
+            gateway_cli.systemd_install(force_unit_path=verb == "install-fresh", non_interactive=True)
+        assert exc.value.code == 1
+    assert systemd.unit.read_text(encoding="utf-8") == OTHER_UNIT
+    assert systemd.launchers == [] and systemd.systemctl == []
+    out = capsys.readouterr().out
+    assert "/opt/other/.hermes/bin/hermes" in out and str(LINUX_ROOT) in out and "--force" in out
+
+
+def _wrapped(command, *, applescript=False):
+    args = launchd_program_arguments(command, Path("/l/gateway.log"), Path("/l/gateway.error.log"))
+    if applescript:  # the wrapper releases before #123595 wrote
+        import shlex
+        shell = f"exec {shlex.join(command)} >> /l/gateway.log 2>> /l/gateway.error.log"
+        quoted = shell.replace("\\", "\\\\").replace('"', '\\"')
+        args = ["/usr/bin/osascript", "-e", f'do shell script "{quoted}"']
+    return plistlib.dumps({"Label": LABEL, "ProgramArguments": args}).decode()
+
+
+def _plist_forms(root):
+    module = ["--run-module", "hermes_cli.stderr_timestamp", "--error-log", "/l/e", "--"]
+    python = str(root / "venv" / "bin" / "python")
+    return {
+        "store launcher": _wrapped([str(root / ".hermes/bin/hermes"), *module, "hermes", "gateway", "run"]),
+        "inline bootstrap": _wrapped(runtime_command(root, ["gateway", "run"], python="/usr/bin/python3")),
+        "applescript, python -m": _wrapped([python, "-m", "hermes_cli.stderr_timestamp"], applescript=True),
+    }
+
+
+@pytest.mark.parametrize("form", ["store launcher", "inline bootstrap", "applescript, python -m"])
+def test_every_form_the_generator_has_written_names_its_install(tmp_path, monkeypatch, form):
+    """One install's command changes form across releases; its own older plist must still be refreshed."""
+    mine, other = tmp_path / "it's mine", tmp_path / "other"
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", mine)
+    assert gateway_service_launcher._foreign_launcher(_plist_forms(mine)[form], "launchd plist") is None
+    foreign = gateway_service_launcher._foreign_launcher(_plist_forms(other)[form], "launchd plist")
+    assert foreign is not None and foreign[0].startswith(str(other)) and foreign[1].startswith(str(mine))
+
+
+def test_an_osascript_job_whose_launcher_cannot_be_read_is_foreign(monkeypatch):
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", MAC_ROOT)
+    plist = GENERATED_PLIST.replace("$.system(", "$.other(")
+    assert gateway_service_launcher._foreign_launcher(plist, "launchd plist") is not None
+
+
+@pytest.mark.platforms("posix")
+def test_this_install_through_a_symlink_is_not_foreign(tmp_path, monkeypatch):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", tmp_path / "real")
+    unit = f"[Service]\nExecStart={tmp_path}/link/.hermes/bin/hermes gateway run\n"
+    assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is None
+
+
+@pytest.mark.parametrize("old, new", [
+    ("/nix/store/aaa-hermes-1/lib", "/nix/store/bbb-hermes-2/lib"),
+    ("/home/a/.local/share/hermes/bundles/1/agent-payload/repo", "/home/a/.local/share/hermes/bundles/2/agent-payload/repo"),
+])
+def test_an_updated_package_build_still_refreshes_its_unit(monkeypatch, old, new):
+    """A Nix or AppImage update installs the same package at a new path; its old unit must follow."""
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path(new))
+    unit = f"[Service]\nExecStart={old}/.hermes/bin/hermes gateway run\n"
+    assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is None
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", LINUX_ROOT)
+    assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is not None
+
+
+def test_a_system_unit_is_compared_with_the_service_accounts_checkout(monkeypatch):
+    """``sudo`` runs /root's checkout path; the unit carries it remapped to the service account's home."""
+    monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path.home() / "hermes-agent")
+    monkeypatch.setattr(gateway_cli, "_system_service_identity", lambda user=None: (user, user, f"/srv/{user}", 1234))
+    unit = "[Service]\nExecStart=/srv/alice/hermes-agent/.hermes/bin/hermes gateway run\n"
+    assert gateway_service_launcher._foreign_launcher(unit, "systemd unit", system=True, run_as_user="alice") is None
+    assert gateway_service_launcher._foreign_launcher(unit, "systemd unit", system=True, run_as_user="bob") is not None
