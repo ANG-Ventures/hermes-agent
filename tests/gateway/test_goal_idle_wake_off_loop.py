@@ -168,3 +168,27 @@ async def test_durable_claim_settle_runs_off_the_loop_thread(monkeypatch):
         ("release", "deleg-1", "claim-1"), ("release", "deleg-2", "claim-2"), ("release", "deleg-3", "claim-3")])
     assert [(d, c) for d, c, _ in calls] == [("deleg-1", "claim-1"), ("deleg-2", "claim-2"), ("deleg-3", "claim-3")]
     assert all(tid != loop_thread for _, _, tid in calls)
+
+
+@pytest.mark.asyncio
+async def test_idle_wake_scan_reads_no_profile_secrets_on_the_loop(rig, monkeypatch):
+    """Every idle session of a multiplexing gateway entered its profile's scope on the loop, each 15 s (t_2e9c4444)."""
+    from hermes_cli import secret_snapshot
+    from hermes_constants import get_hermes_home
+    runner, adapter, received = rig
+    await asyncio.to_thread(_due_goal)
+
+    class _Config(dict):
+        multiplex_profiles = True
+
+    runner.config = _Config(runner.config)
+    home = get_hermes_home()
+    runner._resolve_profile_home_for_source = lambda _source: home
+    builds, real = [], secret_snapshot.build_profile_secret_snapshot
+    monkeypatch.setattr(secret_snapshot, "build_profile_secret_snapshot",
+                        lambda *a, **kw: builds.append(threading.get_ident()) or real(*a, **kw))
+    await runner._goal_idle_wake_one(runner.session_store.list_sessions()[0], 30, 3)
+    for task in list(getattr(adapter, "_session_tasks", {}).values()):
+        await asyncio.wait_for(task, 2)
+    assert builds and threading.get_ident() not in builds
+    assert len(received) == 1  # and the wake still fires

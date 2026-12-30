@@ -232,7 +232,7 @@ def test_claim_next_lists_and_claims_on_the_store_pool_while_default_is_saturate
     authority = types.SimpleNamespace(
         persistence=store, epoch=1, _mutation_tasks=set(), _retired=False,
         _classic_turn_holds=no_classic_hold, _require_admission_open=lambda: None,
-        gate_refusal=lambda: None,
+        gate_refusal=lambda: None, claimed={},
         _stamp_claim=lambda ref, live, row: stamped.append(row) or row,
     )
     ref = types.SimpleNamespace(session_id="s1")

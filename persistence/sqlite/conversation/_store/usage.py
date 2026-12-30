@@ -107,8 +107,8 @@ _MODEL_USAGE_UPSERT_SQL = """INSERT INTO session_model_usage (
                    cache_read_tokens_unknown, cache_write_tokens_unknown,
                    usage_unknown,
                    estimated_cost_usd, actual_cost_usd, cost_status, cost_source,
-                   first_seen, last_seen
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   first_seen, last_seen, billing_name
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(session_id, model, billing_provider, billing_base_url, billing_mode, task)
                DO UPDATE SET
                    api_call_count = api_call_count + excluded.api_call_count,
@@ -138,13 +138,14 @@ _MODEL_USAGE_UPSERT_SQL = """INSERT INTO session_model_usage (
                        ELSE excluded.cost_status
                    END,
                    cost_source = COALESCE(excluded.cost_source, cost_source),
-                   last_seen = excluded.last_seen"""
+                   last_seen = excluded.last_seen,
+                   billing_name = COALESCE(excluded.billing_name, billing_name)"""
 
 
 _MODEL_USAGE_FIELDS = frozenset((
     "model", "billing_provider", "billing_base_url", "billing_mode", "input_tokens", "output_tokens",
     "cache_read_tokens", "cache_write_tokens", "reasoning_tokens", "estimated_cost_usd",
-    "actual_cost_usd", "cost_status", "cost_source", "api_call_count", *_USAGE_UNKNOWN_FLAGS))
+    "actual_cost_usd", "cost_status", "cost_source", "api_call_count", "billing_name", *_USAGE_UNKNOWN_FLAGS))
 
 
 def _flag(value) -> Optional[int]:
@@ -189,6 +190,7 @@ def update_token_counts(
     last_turn_cache_read_tokens_unknown: Optional[bool]=None,
     last_turn_cache_write_tokens_unknown: Optional[bool]=None, last_turn_usage_unknown: Optional[bool]=None,
     source: Optional[str]=None, task: str = "", prompt_cache_clock: Optional[str]=None,
+    billing_name: Optional[str]=None,
 ) -> None:
     """Update totals and route attribution, ensuring the legacy missing-row backfill.
     *absolute*=False increments (per-API-call deltas, CLI path); *absolute*=True sets directly
@@ -199,7 +201,8 @@ def update_token_counts(
     row and the per-model row, snapshot-valued on the ``last_turn_*_unknown`` columns.
     ``task`` names a per-turn route (``voice_chat``): its calls count in the session totals and
     land in ``session_model_usage`` under that task, but never become the session's recorded route.
-    ``prompt_cache_clock`` (JSON of the latest prompt-cache event) replaces the stored one when given."""
+    ``prompt_cache_clock`` (JSON of the latest prompt-cache event) replaces the stored one when given.
+    ``billing_name`` labels the ``session_model_usage`` row only; the session row keeps the route."""
     values = dict(locals())
     values.pop('holder')
     values.pop('session_id')
@@ -245,7 +248,7 @@ def _update_token_counts_in_transaction(
     last_turn_cache_read_tokens_unknown: Optional[bool]=None,
     last_turn_cache_write_tokens_unknown: Optional[bool]=None, last_turn_usage_unknown: Optional[bool]=None,
     task: str="",
-    prompt_cache_clock: Optional[str]=None,
+    prompt_cache_clock: Optional[str]=None, billing_name: Optional[str]=None,
 ) -> None:
     usage = {k: v for k, v in locals().items() if k in _MODEL_USAGE_FIELDS}
     for f in _USAGE_UNKNOWN_FLAGS:
@@ -375,7 +378,7 @@ def _record_model_usage(
     estimated_cost_usd: Optional[float]=None, actual_cost_usd: Optional[float]=None,
     cost_status: Optional[str]=None, cost_source: Optional[str]=None, api_call_count: int=0, task: str="",
     input_tokens_unknown: bool=False, output_tokens_unknown: bool=False, cache_read_tokens_unknown: bool=False,
-    cache_write_tokens_unknown: bool=False, usage_unknown: bool=False,
+    cache_write_tokens_unknown: bool=False, usage_unknown: bool=False, billing_name: Optional[str]=None,
 ) -> None:
     """Accumulate a per-API-call usage delta into session_model_usage, inside the caller's
     write txn after the ``sessions`` UPDATE. A missing model/provider falls back to
@@ -408,7 +411,7 @@ def _record_model_usage(
         billing_provider or sess.get("billing_provider") or "",
         billing_base_url or sess.get("billing_base_url") or "",
         billing_mode or sess.get("billing_mode") or "", task or "", api_call_count or 0, *counts, *flags,
-        estimated, actual, cost_status, cost_source, now, now))
+        estimated, actual, cost_status, cost_source, now, now, billing_name or None))
 
 
 def record_auxiliary_usage(

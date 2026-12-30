@@ -3637,12 +3637,12 @@ def _db_parent(runner: Any, home: Any) -> Any:
 def _busy_fork_parent(live_parent: Any) -> Any:
     """A fork parent cut from a MID-TURN agent (t_8e5ac5a5): a route snapshot whose transcript is
     the live history frozen at ``fork_cut``, a prefix of a request the parent already cached. None when
-    there is none now (or the history moved under the copy); the caller then queues.
+    there is none now (the history moved, no answer named the seat yet: t_86917191); the caller then queues.
 
     Probe 2026-12-08 (ace-media, claude-apr relay): a child cut this way while the parent sat in a
     40 s tool call read 16,022 of 16,166 prompt tokens on its first call, same seat as the parent."""
     from agent.route_snapshot import snapshot_parent
-    from tools.delegate_tool_fork import _parent_history, cut_is_cached, fork_cut
+    from tools.delegate_tool_fork import _parent_history, cut_is_cached, fork_cut, fork_seat_unrecorded
 
     try:
         turns = getattr(live_parent, "_fork_turn_prefix", None)   # t_e2e44436: read once (finalizer clears it)
@@ -3661,7 +3661,7 @@ def _busy_fork_parent(live_parent: Any) -> Any:
     view._fork_compacted_prefix = frozen if compacted else None   # t_cba09fbc
     # t_b32a173f: the frame says a turn is hidden only when rows were cut (in the turn tail none are).
     view._fork_turn_in_flight = isinstance(turns, list) or len(prefix) < len(captured)
-    return view if cut_is_cached(view, turns) else None
+    return view if cut_is_cached(view, turns) and not fork_seat_unrecorded(view) else None
 
 
 class ParentWaitStopped(RuntimeError):
@@ -4563,8 +4563,8 @@ def _owner_candidates(board: str, task_id: str, items: list) -> dict:
             if i.get("kind") == "review_requested":
                 # queued only when its fleet PR is red/dirty, or (no pr_state: surface) on an operator-homed card
                 payload.update(own_repo=True, pr_state=_disposition_pr_state(i.get("pr_state")),
-                               human_reviewer=human_reviewer(i.get("payload"), task),
-                               operator_read=operator_read(task))
+                               human_reviewer=human_reviewer(i.get("payload"), task), operator_read=operator_read(task),
+                               merge_hold=wake_queue.merge_hold(task_id, lambda: kb.list_comments(conn, task_id)))
                 if row_enabled(ROW_REVIEW_ALL_ANSWERED):
                     payload["prism_all_answered"] = _owner_all_answered(kb, conn, task, i, memo)
             disp = classify_event(str(i.get("kind") or ""), payload, task, retries)
@@ -4650,7 +4650,7 @@ async def _lost(runner: Any, entry: dict, reason: str, state: BoomerangWakeState
     # reconcile drain instead of being dropped (t_525de3f0).
     # action "resurface" keeps the stale guard off this row, as before the queue (Prism f0e927560d38).
     did, row = handback_row(entry, {"action": "resurface"}, turn_text=str(entry.get("wake_text") or ""))
-    row["line"] = f"⚠️ boomerang-wake lost {entry['task_id']} (reason: {reason})"
+    row.update(wake_queue.lost_lines(entry["task_id"], reason))
     await asyncio.to_thread(state.update_claim, entry["key"], state=STATE_TERMINAL, outcome="lost",
                             reason=reason, resurfaced=True, resurface_delivered=False, handback=(did, row))
     await deliver_handbacks(runner, state, delegation_id=did)

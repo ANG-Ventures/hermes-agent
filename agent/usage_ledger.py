@@ -61,18 +61,30 @@ class UsageRollup:
     by_task: list[dict[str, Any]]
 
 
+def _provider(row: Mapping[str, Any]) -> str:
+    """The provider a per-call row is shown under: its billing name (a named custom endpoint), else its route's."""
+    return row.get("billing_name") or row["billing_provider"] or ""
+
+
+def _session_provider(session: Mapping[str, Any]) -> str:
+    """The session row keeps only its route: shown under the name its own calls on that route carry."""
+    route = (session["model"], session["billing_provider"] or "")
+    return next((_provider(row) for row in session["usage"]
+                 if row.get("billing_name") and (row["model"], row["billing_provider"] or "") == route), route[1])
+
+
 def _cells(session: Mapping[str, Any]) -> Iterator[_Cell]:
-    def cell(row: Mapping[str, Any], counters: Mapping[str, Any], last_used_at: Optional[float]) -> _Cell:
-        return _Cell(session["session_id"], session["day"], row["model"] or "unknown", row["billing_provider"] or "",
+    def cell(row: Mapping[str, Any], provider: str, counters: Mapping[str, Any], last_used_at: Optional[float]) -> _Cell:
+        return _Cell(session["session_id"], session["day"], row["model"] or "unknown", provider,
                      row.get("task") or "", {name: counters[key] or 0 for name, key in _FIGURES.items()}, last_used_at)
 
     attributed: dict[str, Any] = defaultdict(int)
     for row in session["usage"]:
         for key in _FIGURES.values():
             attributed[key] += row[key] or 0
-        yield cell(row, row, row["last_seen"])
+        yield cell(row, _provider(row), row, row["last_seen"])
     if rest := unattributed(session, attributed, _FIGURES.values()):
-        yield cell(session, rest, session["started_at"])
+        yield cell(session, _session_provider(session), rest, session["started_at"])
 
 
 def _sums(cells: Iterable[_Cell], names: Iterable[str] = tuple(_FIGURES)) -> dict[str, Any]:
@@ -138,7 +150,7 @@ def _attribute_tool_calls(routes: list[dict[str, Any]], sessions: list[dict[str,
         by_model.setdefault(row["model"], row)
     for session in sessions:
         model = session["model"] or ""
-        row = by_route.get((model, session["billing_provider"] or "")) or by_model.get(model)
+        row = by_route.get((model, _session_provider(session))) or by_model.get(model)
         if row is None and len(served := {(cell.model, cell.provider) for cell in _cells(session)}) == 1:
             row = by_route[served.pop()]
         if row is not None:

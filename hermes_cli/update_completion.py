@@ -551,6 +551,9 @@ def _finish(request: dict, result_path: Path) -> int:
     try:
         if not _complete_selected(request):
             code, reason = 1, "local changes left in the stash; re-apply them by hand"
+        from hermes_cli.update_launch_files import report_not_updated
+        if report_not_updated():
+            code, reason = 1, "a gateway whose service definition could not be written is not confirmed running"
     except KeyboardInterrupt:
         # An operator interrupt is not a step failure, and the code already moved: the run is
         # ``interrupted`` (never "failed"), and the armed obligations finish the tail.

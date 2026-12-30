@@ -2,7 +2,8 @@
 did before the retry existed, apart from the error text, which now names the refused write and its holder.
 
 ``storage_retry_off_trace.json`` is that failed turn as main recorded it (ca2edbd256e, before this switch): what the
-model was sent, the turn's result, the stored rows, the completion entry and the durable record. This file imports
+model was sent, the turn's result, the stored rows, the completion entry and the durable record (its ``unit_store``: null
+came later, with t_4bb8bba2). This file imports
 nothing the switch added, so the recording can be repeated on any commit: ``RECORD_STORAGE_TRACE=<path>``.
 """
 

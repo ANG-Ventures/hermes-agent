@@ -44,6 +44,8 @@ class Entry:
     tries: tuple[Mapping[str, Any], ...] = ()
     #: The link whose offer of this entry was said to have failed: one offer is one failure, however often said.
     failed_on: Optional[object] = None
+    #: Failed offers this process counted, for the wait before the next one on the same link.
+    failed: int = 0
 
 
 class Buffer:
@@ -51,6 +53,10 @@ class Buffer:
         self._max = max_entries
         self.path = path
         self._entries: dict[str, Entry] = {}  # in arrival order
+        #: Entries the bound dropped, for whoever tells their chats; the teller empties it.
+        self.dropped: list[Entry] = []
+        #: What whoever opened the file says was lost with the file before it; "" for nothing.
+        self.lost = ""
         if path is not None:  # the file holds messages of the chats: its owner reads it, nobody else
             os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
             os.chmod(path, 0o600)  # one that was there already, from a backup say, has the mode it came with
@@ -90,9 +96,16 @@ class Buffer:
         if len(self._entries) > self._max:
             dropped = next(iter(self._entries.values()))
             self.ack(dropped.buffer_id)
-            logger.error("connector: buffer full (%d); the oldest unacknowledged event, %s, is dropped",
-                         self._max, dropped.buffer_id)
+            logger.error("connector: buffer full (%d); the oldest unacknowledged event, %s of chat %s, is dropped",
+                         self._max, dropped.buffer_id, dropped.chat)
+            self.dropped.append(dropped)
         return entry
+
+    def note_taken(self, message_ids: Iterable[str]) -> None:
+        """Remember platform messages that were taken and are kept as no entry (one no link can carry)."""
+        with self._db:
+            self._db.executemany("INSERT OR REPLACE INTO taken VALUES (?, ?)",
+                                 [(message_id, time.time()) for message_id in message_ids])
 
     def _forget_old(self) -> None:
         """Drop what is past ``KEEP_S``, but not a file that an unacknowledged event names."""

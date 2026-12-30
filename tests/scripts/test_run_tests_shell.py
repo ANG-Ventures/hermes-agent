@@ -7,6 +7,27 @@ import sys
 
 import pytest
 
+from scripts.run_tests_parallel import _load_durations
+from tests.scripts.test_run_tests_parallel import _probe_root
+
+
+def _run_shell(tmp_path: Path, case: Path, env: dict[str, str]) -> subprocess.CompletedProcess:
+    """run_tests.sh on *case*, from a copy: the runner keeps its duration cache in its own checkout."""
+    checkout, root = Path(__file__).resolve().parents[2], _probe_root(tmp_path)
+    for name in ("run_tests.sh", "_activation.sh", "persist_git_alternates.sh"):
+        shutil.copy2(checkout / "scripts" / name, root / "scripts")
+    # An activated shell belongs to this checkout, so the copy would try to set itself up instead.
+    env = {k: v for k, v in env.items() if k != "__HERMES_ACTIVATED"}
+    # An older run may have left an entry for this very path (pytest reuses its temp names): compare, not absence.
+    cached = _load_durations(checkout).get(str(case))
+    result = subprocess.run(
+        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
+        cwd=tmp_path, capture_output=True, text=True, timeout=180, check=False,
+        env={**env, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0"},
+    )
+    assert _load_durations(checkout).get(str(case)) == cached
+    return result
+
 
 @pytest.mark.platforms("posix")
 def test_shell_runner_executes_tests_and_propagates_failure(tmp_path):
@@ -23,16 +44,12 @@ def test_shell_runner_executes_tests_and_propagates_failure(tmp_path):
         "    assert False, 'runner failure propagation canary'\n",
         encoding="utf-8",
     )
-    root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
-        cwd=tmp_path, capture_output=True, text=True, timeout=180,
-        env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0",
-             # Git for Windows' bash uppercases these names; vswhere discovery and cmd.exe need them.
-             "PATHEXT": ".COM;.EXE;.BAT;.CMD", "PROGRAMFILES(X86)": "Program Files (x86)",
-             "COMSPEC": "cmd.exe", "SYSTEMDRIVE": "C:"},
-             check=False,
-    )
+    result = _run_shell(tmp_path, case, {
+        **os.environ,
+        # Git for Windows' bash uppercases these names; vswhere discovery and cmd.exe need them.
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD", "PROGRAMFILES(X86)": "Program Files (x86)",
+        "COMSPEC": "cmd.exe", "SYSTEMDRIVE": "C:",
+    })
     assert marker.read_text(encoding="utf-8") == "executed", result.stdout + result.stderr
     assert result.returncode != 0, result.stdout + result.stderr
     assert "runner failure propagation canary" in result.stdout + result.stderr
@@ -50,13 +67,7 @@ def test_shell_runner_keeps_the_uv_link_mode_setup_pm_chose(tmp_path):
         "    assert os.environ.get('UV_LINK_MODE') == 'hardlink', os.environ.get('UV_LINK_MODE')\n",
         encoding="utf-8",
     )
-    root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
-        cwd=tmp_path, capture_output=True, text=True, timeout=180,
-        env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0",
-             "UV_LINK_MODE": "hardlink"},
-    )
+    result = _run_shell(tmp_path, case, {**os.environ, "UV_LINK_MODE": "hardlink"})
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -73,13 +84,7 @@ def test_shell_runner_keeps_only_the_no_fsync_preload(tmp_path, name, kept):
         f"    assert os.environ.get('LD_PRELOAD') == {preload if kept else None!r}\n",
         encoding="utf-8",
     )
-    root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
-        cwd=tmp_path, capture_output=True, text=True, timeout=180,
-        env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0",
-             "LD_PRELOAD": preload},
-    )
+    result = _run_shell(tmp_path, case, {**os.environ, "LD_PRELOAD": preload})
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -98,12 +103,8 @@ def test_shell_runner_turns_fsync_off_outside_ci_when_the_library_is_installed(t
         encoding="utf-8",
     )
     env = {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
-    env.update({"HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0", **({"LD_PRELOAD": ""} if empty else {})})
-    root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
-        cwd=tmp_path, capture_output=True, text=True, timeout=180, env=env,
-    )
+    env.update({"LD_PRELOAD": ""} if empty else {})
+    result = _run_shell(tmp_path, case, env)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
@@ -122,13 +123,7 @@ def test_shell_runner_forwards_the_upgrade_suite_ref_knobs(tmp_path):
         "    assert {k: os.environ.get(k) for k in expected} == expected\n",
         encoding="utf-8",
     )
-    root = Path(__file__).resolve().parents[2]
-    result = subprocess.run(
-        ["bash", str(root / "scripts/run_tests.sh"), "-j", "1", str(case)],
-        cwd=tmp_path, capture_output=True, text=True, timeout=180,
-        env={**os.environ, "HERMES_PYTHON": sys.executable, "HERMES_TEST_FILE_RETRIES": "0", **knobs},
-        check=False,
-    )
+    result = _run_shell(tmp_path, case, {**os.environ, **knobs})
     assert result.returncode == 0, result.stdout + result.stderr
 
 

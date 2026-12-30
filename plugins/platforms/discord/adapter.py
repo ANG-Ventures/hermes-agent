@@ -2100,7 +2100,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         latency = getattr(client, "latency", None)
         if not isinstance(latency, (int, float)) or not math.isfinite(latency):
             return False, "latency_non_finite"
-        if latency > self._max_latency_seconds:
+        if latency > self._max_latency_seconds and not (
+                self.heartbeat_race_rules and self._latency_reading_raced(keep_alive, latency)):
             return False, "latency_exceeded"
         # Dispatch-side dimension (#109521 incident 2): transport-green + event-starved is the
         # connected-but-deaf fingerprint. Gated HERE only — never in _start_liveness_probe — so an
@@ -2118,11 +2119,40 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                     return False, "event_silence"
         return True, "healthy"
 
+    # The two heartbeat rules below (a raced reading is no late ACK; one strike per ACK) are the connection
+    # holder's, which sets this on its adapter. A gateway that holds its own connection keeps the old rules:
+    # there a reconnect on a raced reading is also what sends a reply that found Discord's API unreachable.
+    heartbeat_race_rules = False
+    # How long after an ACK discord.py's heartbeat thread may take to note its own send (below).
+    _LATENCY_RACE_SECONDS = 5.0
+    # How much shorter than one interval a raced reading can be (the two clock reads are a thread hop apart).
+    _LATENCY_RACE_SHORT_SECONDS = 0.25
+
+    @classmethod
+    def _latency_reading_raced(cls, keep_alive: Any, latency: float) -> bool:
+        """Whether *latency* is discord.py's heartbeat race and not a late ACK.
+
+        discord.py reads latency as the ACK's time minus ``_last_send``, and its heartbeat thread sets
+        ``_last_send`` only AFTER the send has returned. An ACK the loop handles before that thread runs again
+        (a loaded host, a Gateway that answers at once) is measured against the heartbeat BEFORE it: one
+        whole interval too much, the "websocket is 41.3s behind" of a 41.25 s interval. Such a reading is at
+        one interval long, and the thread noted the send right after the ACK. A real ACK that late is
+        measured against the next heartbeat, so no real reading is that long; an ACK that is 36 to 41 s late
+        is shorter than an interval and stays a late ACK.
+        """
+        try:
+            interval, noted_after = float(keep_alive.interval), float(keep_alive._last_send - keep_alive._last_ack)
+        except (AttributeError, TypeError, ValueError):
+            return False
+        return (latency >= interval - cls._LATENCY_RACE_SHORT_SECONDS
+                and 0 <= noted_after <= cls._LATENCY_RACE_SECONDS)
+
     async def _liveness_loop(self) -> None:
         """Force a reconnect after repeated unhealthy Discord Gateway samples."""
         interval = self._liveness_interval_seconds
         threshold = self._liveness_failure_threshold
         failures = 0
+        late_ack: Any = None  # the ACK whose latency the last ``latency_exceeded`` strike was read from
         blocked_at_streak_start = _HEARTBEAT_BLOCKED_EMITTED
         while self._running:
             try:
@@ -2167,6 +2197,13 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         "[%s] Periodic command drift check failed", self.name, exc_info=True
                     )
                 continue
+            if reason == "latency_exceeded" and self.heartbeat_race_rules:
+                # discord.py measures latency once per heartbeat ACK (every ~41 s), so two samples 15 s apart
+                # read the SAME late heartbeat: one, on a loaded host, ended the connection. A strike per ACK.
+                ack = getattr(getattr(getattr(client, "ws", None), "_keep_alive", None), "_last_ack", None)
+                if failures and ack is not None and ack == late_ack:
+                    continue
+                late_ack = ack
             failures += 1
             logger.warning(
                 "[%s] Discord Gateway WebSocket unhealthy (%s, %d/%d)", self.name, reason, failures,

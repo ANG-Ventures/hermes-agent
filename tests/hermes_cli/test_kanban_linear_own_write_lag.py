@@ -1,0 +1,282 @@
+"""t_c1caab00: reads of Linear that are older than our own accepted write.
+
+2026-12-30 09:00:26Z one batch moved five cards' status and each was held ``person_edit status`` until an operator released
+it. Each receipt had the status that Linear showed afterwards, and Linear's history has no other writer, so the read that was
+compared with it was from before the write. One sender is enough for that: a flush reads, sends and reads back under the
+board's one sync lock. Real SQLite, real verbs, the recorded GraphQL fake with a replica that is behind; made-up text, no
+network.
+"""
+from __future__ import annotations
+
+import contextlib
+import copy
+import json
+import sys
+from datetime import datetime, timezone
+
+import pytest
+
+from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_quota as lq, kanban_linear_transport as lt
+from tests.hermes_cli.linear_fake import PERSON
+from tests.hermes_cli.test_kanban_linear_b2 import _id
+from tests.hermes_cli.test_kanban_linear_person_edits import AGENT, HUMAN, Board
+
+pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
+READS = ("ReadBatch", "Issue", "Issues", "Comment", "StatusMoves", "IssueNativeObservation")
+LARGE = "        enrollment_profile: large\n"
+
+
+class Lagging:
+    """``fake`` behind a read replica. From the next write request on, ``behind`` reads answer from before that write."""
+
+    def __init__(self, fake, monkeypatch):
+        self.fake, self.behind, self.old, self.answer = fake, 0, None, fake._answer
+        keys = ("id", "title", "description", "priority", "state", "team", "updatedAt")
+        monkeypatch.setattr(fake, "_stored", lambda iid: {k: fake._node(fake.issues[iid])[k] for k in keys})
+        monkeypatch.setattr(fake, "_answer", self._answer)
+
+    def _answer(self, url, body, headers, timeout):
+        op = json.loads(body)["operationName"]
+        if self.behind and self.old is None and op == "WriteBatch":
+            self.old = copy.deepcopy(self.fake.issues)
+        if op not in READS or self.old is None:
+            return self.answer(url, body, headers, timeout)
+        now, self.fake.issues = self.fake.issues, self.old
+        try:
+            return self.answer(url, body, headers, timeout)
+        finally:
+            self.fake.issues = now
+            self.behind -= 1
+            if not self.behind:
+                self.old = None
+
+
+@pytest.fixture(params=["split", "large"])
+def b(request, tmp_path, monkeypatch, all_assignees_spawnable):
+    """A confirmed card, blocked on both sides, on a board with the default board's profile (``split``)."""
+    split = request.param == "split"
+    board = Board(tmp_path, monkeypatch, split=split, real=True, on=False, extra="" if split else LARGE)
+    monkeypatch.setattr(lt, "READ_DELAYS", (0.0,) * 4)   # as many read-backs as live
+    board.lag, board.late = Lagging(board.fake, monkeypatch), 1   # seconds between Linear's last change and now
+    monkeypatch.setattr(lq, "now", lambda: datetime(2026, 12, 16, 10, tzinfo=timezone.utc).timestamp() + board.fake._tick + board.late)
+    _set(board, "blocked")
+    assert board.sync()["exit"] == 0 and _state(board) == ("blocked", "state-blocked", lo.CONFIRMED, [])
+    return board
+
+
+def _state(b):
+    (local,), = b.rows("SELECT status FROM tasks WHERE id = ?", b.card)
+    return local, b.fake.issues[b.iid]["state"], b.state, b.held
+
+
+def _set(b, status):
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = ? WHERE id = ?", (status, b.card))
+
+
+def _no_record(b):
+    """The next issue write lands and its record, in a request of its own as for a long text, does not: the receipt stays."""
+    split = lt.LinearTransport._write_requests
+    b.monkeypatch.setattr(lt.LinearTransport, "_write_requests", lambda self, queued, order: [
+        request for n in order for request in split(self, queued, [n])])
+    b.fake.fail_alias["AttachmentCreate"] = "synthetic failure"
+
+
+def test_a_status_we_sent_is_not_a_persons_edit_while_reads_are_behind(b):
+    """The live fault: nobody but this app wrote, and only one sender did."""
+    _set(b, "ready")
+    b.lag.behind = 4   # every read-back of the batch
+    step = b.sync()
+    assert b.lag.behind == 0 and _state(b) == ("ready", "state-ready", lo.PENDING, []), step
+    assert b.sync()["exit"] == 0 and _state(b) == ("ready", "state-ready", lo.CONFIRMED, [])
+    assert b.rows("SELECT * FROM kanban_linear_out_issue_ack") == []
+    assert b.run("claim", b.card)["exit"] == 0
+
+
+def test_a_claim_that_reads_behind_the_syncs_write_waits_and_sends_nothing(b):
+    """The second sender, a claim door seconds after the sync: refused as pending, never as a conflict."""
+    _set(b, "ready")
+    b.lag.behind = 5   # the read-backs and the claim's own read
+    b.sync()
+    n = len(b.sent("IssueUpdate"))
+    assert b.run("claim", b.card)["exit"] != 0 and b.lag.behind == 0
+    assert _state(b) == ("ready", "state-ready", lo.PENDING, []) and len(b.sent("IssueUpdate")) == n
+    assert b.run("claim", b.card)["exit"] == 0
+
+
+def test_a_title_we_sent_is_not_a_persons_edit_while_reads_are_behind(b):
+    b.edit("--title", AGENT)
+    b.lag.behind = 4
+    assert b.sync()["exit"] == 3 and b.lag.behind == 0 and (b.state, b.held) == (lo.PENDING, [])
+    assert b.sync()["exit"] == 0 and b.local[0] == b.issue[0] == AGENT
+
+
+def test_a_read_that_shows_our_status_and_not_yet_our_record_is_no_conflict(b):
+    _set(b, "ready")
+    attach = b.fake._AttachmentCreate
+
+    def then_behind(v):
+        b.lag.old, b.lag.behind = copy.deepcopy(b.fake.issues), 4
+        return attach(v)
+    with b.monkeypatch.context() as m:
+        m.setattr(b.fake, "_AttachmentCreate", then_behind)
+        step = b.sync()
+    assert b.lag.behind == 0 and _state(b) == ("ready", "state-ready", lo.PENDING, []), step
+    assert b.sync()["exit"] == 0 and b.state == lo.CONFIRMED
+
+
+@pytest.mark.parametrize("theirs", ["blocked", "done"])
+def test_a_persons_move_after_our_write_is_asked_about_and_not_written_over(b, theirs):
+    """Also back to the status before our write, which the record that did not land still has."""
+    _set(b, "ready")
+    _no_record(b)
+    assert b.sync()["exit"] == 3 and _state(b) == ("ready", "state-ready", lo.PENDING, [])
+    b.fake.person_edit(b.iid, state=f"state-{theirs}")
+    n = len(b.sent("IssueUpdate"))
+    assert b.sync()["exit"] == 3 and b.held == [f"status_request local=ready linear={theirs.capitalize()}"]
+    assert b.fake.issues[b.iid]["state"] == f"state-{theirs}" and len(b.sent("IssueUpdate")) == n
+    b.fake.person_edit(b.iid, state="state-ready")
+    assert b.sync()["exit"] == 0 and _state(b) == ("ready", "state-ready", lo.CONFIRMED, [])
+
+
+def test_the_board_can_follow_a_persons_move_after_our_write(b):
+    """The receipt names a status that neither side has any more: it must not keep the card pending for good."""
+    _set(b, "ready")
+    _no_record(b)
+    assert b.sync()["exit"] == 3
+    b.fake.person_edit(b.iid, state="state-blocked")
+    _set(b, "blocked")
+    b.edit("--title", AGENT)
+    step = b.sync()
+    assert step["exit"] == 0 and _state(b) == ("blocked", "state-blocked", lo.CONFIRMED, []) and b.issue[0] == AGENT, step
+
+
+def test_a_persons_title_after_our_write_is_still_held(b):
+    _set(b, "ready")
+    _no_record(b)
+    assert b.sync()["exit"] == 3
+    b.fake.person_edit(b.iid, title=HUMAN)
+    assert b.sync()["exit"] == 3 and b.held == ["person_edit title"] and b.issue[0] == HUMAN
+
+
+@pytest.mark.parametrize("late,edit,held", [
+    (299, "status", []), (301, "status", ["status_request local=ready linear=Blocked"]),
+    (299, "title", []), (301, "title", ["person_edit title"])])
+def test_the_wait_for_a_late_read_ends(b, late, edit, held):
+    """From 300 seconds after our write on, what Linear shows is taken as what it holds."""
+    _set(b, "ready") if edit == "status" else b.edit("--title", AGENT)
+    b.lag.behind = 5   # the read-backs, and the next run's own read
+    b.sync()
+    assert b.lag.behind == 1 and (b.state, b.held) == (lo.PENDING, [])
+    (at,), = b.rows("SELECT updated_at FROM linear_in_watermarks WHERE field = 'written'")
+    b.monkeypatch.setattr(lq, "now", lambda: datetime.fromisoformat(at).timestamp() + late)
+    n = len(b.sent("IssueUpdate"))
+    assert b.run("claim", b.card)["exit"] != 0 and b.lag.behind == 0
+    assert b.held == held and len(b.sent("IssueUpdate")) == n
+
+
+def test_a_board_edit_between_the_issue_write_and_its_record_is_no_conflict(b):
+    """2026-12-30 02:39 PST: a new card's body was edited while its create went out. The card was held ``readback_mismatch``
+    with its receipt left, and could not be claimed until an operator released it."""
+    card = _id(b.run("create", "new card", "--body", "first note", "--assignee", "lane-a", "--json"))
+    attach = b.fake._AttachmentCreate
+
+    def after_an_edit(v):
+        with contextlib.closing(kb.connect()) as conn:
+            assert kb.edit_task(conn, card, body="second note")
+        return attach(v)
+
+    def look():
+        with contextlib.closing(kb.connect()) as conn:
+            return lo.card_state(conn, card), b.held, len(b.rows("SELECT * FROM kanban_linear_out_issue_ack"))
+    with b.monkeypatch.context() as m:
+        m.setattr(b.fake, "_AttachmentCreate", after_an_edit)
+        step = b.sync()
+    assert look() == (lo.PENDING, [], 1), step
+    step = b.sync()
+    issue, = (i for i in b.fake.issues.values() if i["title"] == "new card")
+    record, = (a["metadata"] for u, a in issue["attachments"].items() if u.endswith(card))
+    assert step["exit"] == 0 and look() == (lo.CONFIRMED, [], 0), step
+    assert issue["description"] == record["card"][lt._WIRE_BODY] == "second note"
+    assert b.run("claim", card)["exit"] == 0
+
+
+def test_a_persons_move_after_a_write_of_the_title_alone_is_not_written_over(b):
+    """Prism 09c91419ea2b: the record still has the status they moved it back to, the receipt of the title has the later one."""
+    _set(b, "ready")
+    b.fake.person_edit(b.iid, state="state-ready")
+    b.edit("--title", AGENT)
+    _no_record(b)
+    assert b.sync()["exit"] == 3 and b.rows("SELECT written, status FROM kanban_linear_out_issue_ack") == [("title", "Ready")]
+    b.fake.person_edit(b.iid, state="state-blocked")
+    n = len(b.sent("IssueUpdate"))
+    assert b.sync()["exit"] == 3 and b.held == ["status_request local=ready linear=Blocked"]
+    assert b.fake.issues[b.iid]["state"] == "state-blocked" and len(b.sent("IssueUpdate")) == n
+    # Prism 574a453aa3ca: a listed person's move is judged against the receipt too, so it is taken and not undone
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + f"        person_moves: [{PERSON}]\n")
+    step = b.sync()
+    assert f"applied as linear:{PERSON}" in step["stdout"] and _state(b)[:2] == ("blocked", "state-blocked"), step
+    assert b.sync()["exit"] == 0 and _state(b) == ("blocked", "state-blocked", lo.CONFIRMED, [])
+
+
+@pytest.mark.parametrize("record", [True, False], ids=["with_record", "first_record_lost"])
+@pytest.mark.parametrize("theirs,held", [("done", ["status_request local=blocked linear=Done"]), ("blocked", [])])
+def test_a_move_between_the_judged_read_and_the_sends_own_is_not_written_over(b, record, theirs, held):
+    """Prism cb7fcbd96e4c: a flush of one card reads again before it sends. That read is judged by the same rule."""
+    card, iid = b.card, b.iid
+    if record:
+        _set(b, "ready")
+    else:
+        card = _id(b.run("create", "new card", "--body", "first note", "--assignee", "lane-a", "--json"))
+    _no_record(b)
+    assert b.sync()["exit"] == 3
+    (iid, status), = b.rows("SELECT linear_id, status FROM kanban_linear_out_issue_ack")
+    assert status == "Ready"
+    answer, reads = b.fake._Issue, []
+
+    def moved_after_the_first(v):
+        got = copy.deepcopy(answer(v))
+        reads.append(v)
+        if len(reads) == 1:
+            b.fake.person_edit(iid, state=f"state-{theirs}")
+        return got
+    with contextlib.closing(kb.connect()) as conn:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (card,))
+        lt._MEMO.clear()
+        tr = lo.linear_gate(conn).transport.bind(conn)
+        n = len(b.sent("IssueUpdate"))
+        with b.monkeypatch.context() as m:
+            m.setattr(b.fake, "_Issue", moved_after_the_first)
+            out = lo.flush(conn, card, tr)
+    assert len(reads) > 1 and len(b.sent("IssueUpdate")) == n, out
+    assert b.fake.issues[iid]["state"] == f"state-{theirs}" and b.held == held, out
+
+
+def test_a_late_look_at_who_moved_a_card_settles_nothing(b):
+    """Prism 3e98b0893ca1: it shows the status from before our write, with its history entry, and a person has just moved the
+    card back to that one."""
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text() + f"        person_moves: [{PERSON}]\n")
+    old, answer = (copy.deepcopy(b.fake.issues), copy.deepcopy(b.fake.moves)), b.fake._StatusMoves
+    _set(b, "ready")
+    _no_record(b)
+    assert b.sync()["exit"] == 3
+    b.fake.person_edit(b.iid, state="state-blocked")
+
+    def late(v):
+        now = b.fake.issues, b.fake.moves
+        b.fake.issues, b.fake.moves = old
+        try:
+            return answer(v)
+        finally:
+            b.fake.issues, b.fake.moves = now
+    n = len(b.sent("IssueUpdate"))
+    with b.monkeypatch.context() as m:
+        m.setattr(b.fake, "_StatusMoves", late)
+        step = b.sync()
+    assert len(b.sent("IssueUpdate")) == n and b.fake.issues[b.iid]["state"] == "state-blocked", step
+    assert b.held == ["status_request local=ready linear=Blocked"], step
+    step = b.sync()
+    assert f"applied as linear:{PERSON}" in step["stdout"] and _state(b)[:2] == ("blocked", "state-blocked"), step

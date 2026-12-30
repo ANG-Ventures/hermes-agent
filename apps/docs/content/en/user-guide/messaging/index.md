@@ -1007,6 +1007,8 @@ Avoid keeping both the user and system gateway units installed at once unless yo
 
 An installed unit (or launchd plist) belongs to the `HERMES_HOME` it pins. A gateway started from a different home, such as a test or scratch home that happens to resolve to the same service name, never rewrites it: `gateway run`, `start`, `restart` and `install --force` refuse with a message naming both homes and leave the file alone. To deliberately point an existing service at the current home, run `hermes gateway install --force-unit-path`. A service that starts another Hermes install is left alone too, even when both installs share one `HERMES_HOME`; the message names both launchers, and `hermes gateway install --force` moves the service to the install you run it from.
 
+Hermes updates the file by writing a new one and renaming it into place. The owner and mode are kept; an access control list (ACL) you set on the file is not, so set it again after an update. `hermes gateway uninstall` refuses, and leaves the gateway running, when the file is locked, or its folder is locked or read-only.
+
 Moving an install to another folder counts as another install: run `hermes gateway install --force` once from the new folder.
 
 :::note[Inside a container, only the system scope is offered]
