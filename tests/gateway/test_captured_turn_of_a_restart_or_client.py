@@ -469,6 +469,18 @@ def test_the_model_is_not_told_the_opener_wrote_a_clients_text(client):
     assert (shown, event._sender_labelled) == (("x", False) if client else ("[Dana | Slack user <@U1>] x", True))
 
 
+@pytest.mark.parametrize("others, label", [
+    ([("U2", "Lee")], "Dana | Slack user <@U1> and Lee | Slack user <@U2>"),
+    ([("U1", "Dana")], "Dana | Slack user <@U1>"),
+    ([("U2", "Lee] [x"), ("U1", "Dana R")], "Dana R | Slack user <@U1> and Lee x | Slack user <@U2>")])
+def test_the_model_is_shown_everyone_who_wrote_in_a_merged_turn(others, label):
+    batch = merge_user_events([_message(dataclasses.replace(SLACK_GROUP_DM, user_id=i, user_name=n))
+                               for i, n in [("U1", "Dana"), *others]])
+    shown = inbound_record.label_sender(GatewayConfig(), batch, batch.source, batch.text)
+    assert shown == f"[{label}] {batch.text}"
+    assert MemoryManager._strip_harness_metadata(shown) == batch.text
+
+
 @pytest.mark.asyncio
 async def test_a_failed_lookup_does_not_cost_the_turn(store, monkeypatch, tmp_path):
     monkeypatch.setattr(store, "lookup_by_session_key", lambda key: 1 / 0)

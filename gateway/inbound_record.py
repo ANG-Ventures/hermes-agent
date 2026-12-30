@@ -25,7 +25,7 @@ import re
 from typing import Any, NamedTuple
 
 from agent.interrupt_control import steer_senders
-from agent.turn_author import NOTICE, UNKNOWN, joined_names, joint_senders, sender_names
+from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
 from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
@@ -169,18 +169,22 @@ def label_sender(config: Any, event: Any, source: Any, text: str) -> str:
     the message opens a turn or lands mid-turn (steer / redirect). A client's text (``client_writers``) gets none: it
     runs on the source of the chat's opener, who did not write it. Display names are attacker-influenceable: newlines
     and control characters are neutralized, or a hostile name masquerades as a markdown section. On Slack the speaker's
-    verifiable ``<@U…>`` id rides along, a trusted target for "mention me" (#17916)."""
+    verifiable ``<@U…>`` id rides along, a trusted target for "mention me" (#17916). A batch names each of its senders."""
     from gateway.platforms.helpers import tag_safe_display_name
     group_per_user, thread_per_user = session_isolation_flags(config, source.platform)
     if not source.user_name or _senders(event) == UNKNOWN or not is_shared_multi_user_session(
             source, group_sessions_per_user=group_per_user, thread_sessions_per_user=thread_per_user):
         return text
-    # The tag's own delimiters are dropped too, so a name can neither end the [Name] prefix early,
-    # forge bracketed structure, nor a second "| Slack user <@id>" span (#127053).
-    name = tag_safe_display_name(source.user_name)
-    if source.platform == Platform.SLACK and source.user_id:
-        name = f"{name} | Slack user <@{source.user_id}>"
-    return f"[{name}] {text}"
+    senders = _senders(event)
+    people = {i or n: (i, n or i or UNKNOWN_SENDER) for i, n, *_bot in senders} if len(senders) > 1 else {
+        None: (source.user_id, source.user_name)}
+
+    def tag(sender_id: Any, name: str) -> str:
+        # The tag's own delimiters are dropped too, so a name can neither end the [Name] prefix early,
+        # forge bracketed structure, nor a second "| Slack user <@id>" span (#127053).
+        name = tag_safe_display_name(name)
+        return f"{name} | Slack user <@{sender_id}>" if source.platform == Platform.SLACK and sender_id else name
+    return f"[{' and '.join(tag(*who) for who in people.values())}] {text}"
 
 
 def _senders(event: Any) -> tuple:
