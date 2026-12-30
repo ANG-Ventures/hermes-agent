@@ -23,7 +23,6 @@ from typing import Any, Callable, Dict, Optional
 
 from agent.i18n import t
 from agent.interrupt_control import deliver_for_gateway_stop
-from gateway import host_pin
 from gateway.config import PLATFORMS_WITHOUT_MESSAGING_INGRESS, Platform
 from gateway.obligation_resend import close_resends
 from gateway.restart import (
@@ -2058,8 +2057,6 @@ class GatewayShutdownMixin(GatewayAgentCleanupMixin, GatewaySessionEndMixin, Gat
         for _key in list(self.__dict__.get("_sessions") or {}):   # pending mid-turn settings: dropped, never replayed
             if (_st := self._peek_session_state(_key)) is not None and _st.conversation.deferred_settings:
                 logger.info("Shutdown: dropping %d pending setting(s) for %s", len(_st.conversation.deferred_settings), _key)
-        with suppress(Exception):   # at once while no chat can be placed
-            await host_pin.late_notes_done()    # what a placed chat is owed of a message an adapter only observed
         self.adapters.clear()
         for _session_key in list(self._running_agents):
             self._release_running_agent_state(_session_key)

@@ -25,15 +25,16 @@ import json
 import logging
 import os
 import stat
-import threading
 import time
 import uuid
 from collections.abc import Collection, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple, Optional
 
 from gateway.chat_host_pins import ChatHostPins, clean_host
+from gateway.run_exit_backstop import exit_after_transcripts
 from hermes_cli.config_effective import load_user_config_effective
 from persistence import ProfileScope
 from hermes_constants import get_hermes_home
@@ -258,38 +259,25 @@ def append_outside_a_turn(persistence: Any, session_id: str, message: Any) -> Ou
     return found
 
 
-_late_notes: set = set()    # the threads of ``note_when_free``, until each is done
+_late_notes: Optional[ThreadPoolExecutor] = None    # one thread, made at the first late note
 
 
 def note_when_free(home: Path, session_id: str) -> None:
     """A message that is no turn's was written into the gateway's transcript of *session_id* on a thread that may
-    not wait for ``mirror_lock`` (the event loop), and the lock was held: what the chat is owed of it is noted by
-    a thread that waits. That thread writes no message and starts no other; ``late_notes_done`` waits for it."""
+    not wait for ``mirror_lock`` (the event loop), and the lock was held: what the chat is owed of it is noted on
+    a thread that waits. That thread writes no message and starts nothing; a gateway that stops waits for it as
+    for its transcript writes (``run_exit_backstop.exit_after_transcripts``)."""
+    global _late_notes
+
     def note() -> None:
         try:
             with mirror_lock(home):
                 _note_outside(home, session_id, Outside())
         except Exception:   # health: allow BLE001 -- a thread of its own: nobody else hears of it
             logger.exception("fabric: what session %s is owed of an observed message was not noted", session_id)
-        finally:
-            _late_notes.discard(threading.current_thread())
-    # health: allow HX012 -- the home is the caller's, resolved from the session's store, not from a bound scope
-    thread = threading.Thread(target=note, name="fabric-observed", daemon=True)
-    _late_notes.add(thread)
-    thread.start()
-
-
-async def late_notes_done(wait_s: float = 3.0) -> None:
-    """A gateway that stops waits here, at most *wait_s*, for the notes ``note_when_free`` still owes. Nothing
-    to wait for (always, while no chat can be placed) returns at once."""
-    if not _late_notes:
-        return
-
-    def join() -> None:
-        deadline = time.monotonic() + wait_s
-        for thread in list(_late_notes):
-            thread.join(max(0.0, deadline - time.monotonic()))
-    await asyncio.to_thread(join)
+    if _late_notes is None:
+        _late_notes = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fabric-observed")
+    exit_after_transcripts([_late_notes.submit(note)])
 
 
 def _note_outside(home: Path, session_id: str, found: Outside) -> None:

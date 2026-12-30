@@ -148,6 +148,7 @@ def test_an_observed_message_that_finds_the_lock_busy_on_the_event_loop_is_writt
     """Prism e744921b1977: an adapter observes on the event loop, where the lock is taken at once or not at all. A
     delivery held it, the append raised, and the update, which the adapter had accepted, was lost with its line."""
     import threading
+    from gateway.run_exit_backstop import wait_for_shutdown_writes
     session_id = store.get_or_create_session(
         SessionSource(platform=Platform.TELEGRAM, chat_id="-100", chat_type="group", user_id="4242")).session_id
     home = _on_a_pool_computer(store, session_id)
@@ -171,8 +172,8 @@ def test_an_observed_message_that_finds_the_lock_busy_on_the_event_loop_is_writt
     assert host_pin.was_mirrored(home, session_id) and _owed(home, session_id) == []
     free.set()
     thread.join()
-    asyncio.run(host_pin.late_notes_done())             # what a gateway that stops waits for
-    assert _owed(home, session_id) == [HOST] and not host_pin._late_notes
+    wait_for_shutdown_writes()                          # what a gateway that stops waits for before it exits
+    assert _owed(home, session_id) == [HOST]
     assert len([row for row in transcript_rows(store.persistence, session_id) if row.get("observed")]) == 1
 
 
@@ -247,7 +248,7 @@ def test_off_an_observed_message_is_written_as_before(store, off, config):
 
     assert [(r["content"], r.get("observed")) for r in transcript_rows(store.persistence, session_id)] == [
         ("moved to 15:00", True)]
-    assert _nothing_of_the_hand_over(off) and not host_pin._late_notes
+    assert _nothing_of_the_hand_over(off)
 
 
 def test_off_a_message_a_restart_recovers_is_written_as_before(store, off, monkeypatch):
