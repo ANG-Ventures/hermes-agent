@@ -93,15 +93,19 @@ def preferences(body: Optional[str], skills: Sequence[str], targets: dict, plan:
     return [hosts for hosts in (reach, needs) if hosts]
 
 
-def preferred(only: Optional[Sequence[str]], prefer: Sequence[Sequence[str]]) -> Optional[tuple[str, ...]]:
-    """``only`` narrowed by each preference that leaves a host; None when none does."""
-    left, narrowed = only, False
+def preferred(only: Optional[Sequence[str]], prefer: Sequence[Sequence[str]]) -> list[tuple[str, ...]]:
+    """``only`` narrowed by each preference that leaves a host: every set on the way, the narrowest first; none when
+    no preference does. The pick tries them in that order before ``only``, so that a full host with the resource the
+    text names does not send the card past the hosts its ssh words can reach (Prism 9e7960a1b6e6)."""
+    left, steps = only, []
     for hosts in prefer:
         want = {h.lower() for h in hosts}
         kept = tuple(hosts) if left is None else tuple(h for h in left if h.lower() in want)
         if kept:
-            left, narrowed = kept, True
-    return tuple(left) if narrowed and left is not None else None
+            left = kept
+            if kept not in steps:
+                steps.insert(0, kept)
+    return steps
 
 
 def left_out(limits: Sequence[Limit], excluded: Optional[tuple[str, int, str]], host: str) -> str:

@@ -2650,7 +2650,8 @@ class SpilloverPlan:
              only: Optional[Collection[str]] = None,
              board: Optional[str] = None, job: Any = None,
              job_id: Optional[str] = None, skip_admission: bool = False,
-             prefer: Optional[Collection[str]] = None) -> Optional[PoolHost]:
+             prefer: Optional[Collection[str]] = None,
+             prefer_wider: Collection[Collection[str]] = ()) -> Optional[PoolHost]:
         """Reserve one slot: on ``pin`` only, else (signal + placement table)
         ``placement.choose()`` over the hosts that serve ``assignee`` with
         ``job`` overrides (t_d6ce856e); without a table the band pick. ``only``
@@ -2660,10 +2661,12 @@ class SpilloverPlan:
         the pick: the card spills to another host or waits ``board_unhostable``.
         ``prefer`` (unpinned only; the prose reach preference, t_efd1497a /
         Prism 77c519869eff) is tried first, within ``only``; when those hosts
-        cannot take the card the pick falls back to all of ``only``.
+        cannot take the card each set of ``prefer_wider`` is tried in turn
+        (the hosts its ssh words reach, when ``prefer`` are those of them with
+        a resource it names), and then the pick falls back to all of ``only``.
         None sets ``refusal``."""
-        if prefer is not None and pin is None:
-            want = {n.lower() for n in prefer}
+        for tier in ((prefer, *prefer_wider) if prefer is not None and pin is None else ()):
+            want = {n.lower() for n in tier}
             pref = [n for n in (self.hosts if only is None else only) if n.lower() in want]
             if pref:
                 host = self.take(assignee, only=pref, board=board, job=job, job_id=job_id,

@@ -5311,18 +5311,19 @@ def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         _narrowed = _khl.preferred(_only, _khl.preferences(row["body"], _skills, _targets, plan, caps,
                                                            prose=_prose_on(plan, caps)))
         if _narrowed:
-            _only = _ProsePreferred(_narrowed, _only)
+            _only = _ProsePreferred(_narrowed[0], _only, _narrowed[1:])
     return _only, _job
 
 
 class _ProsePreferred(tuple):
     """The prose-preferred hosts (t_efd1497a, t_f1b1a9c8) that remember the hard set they narrowed: ``fallback`` (None =
-    any pool host). take() tries the preferred hosts first and falls back; ``kanban admit --host`` judges
-    eligibility on ``fallback`` (Prism 77c519869eff)."""
+    any pool host). take() tries the preferred hosts first, then each wider preferred set in ``wider``, and falls
+    back; ``kanban admit --host`` judges eligibility on ``fallback`` (Prism 77c519869eff)."""
 
-    def __new__(cls, hosts, fallback):
+    def __new__(cls, hosts, fallback, wider=()):
         self = super().__new__(cls, hosts)
         self.fallback = None if fallback is None else tuple(fallback)
+        self.wider = tuple(tuple(w) for w in wider)
         return self
 
 
@@ -8514,8 +8515,9 @@ def _dispatch_once_locked(
                     # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
             # A prose preference is soft (Prism 77c519869eff): ``_prefer`` first, ``_only`` the hard set (all admit any asks).
-            _only, _prefer = (_only.fallback, tuple(_only)) if isinstance(_only, _ProsePreferred) else (_only, None)
-            _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
+            _only, _prefer, _wider = ((_only.fallback, tuple(_only), _only.wider) if isinstance(_only, _ProsePreferred)
+                                      else (_only, None, ()))
+            _pref_kw = {"prefer": _prefer, "prefer_wider": _wider} if _prefer and not _any_host else {}
             _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection, conn=conn,
                                          route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board,
                                          left_out=lambda n: _khl.left_out(_host_limits(
