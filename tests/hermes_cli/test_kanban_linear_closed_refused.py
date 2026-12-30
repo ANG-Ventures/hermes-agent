@@ -37,7 +37,7 @@ def _line(card, what, field="body"):
 @pytest.mark.parametrize("withheld", [None, "true"])
 @pytest.mark.parametrize("field", ["title", "body"])
 @pytest.mark.usefixtures("unswitched")
-def test_an_archived_card_that_was_never_sent_leaves_the_scope(withheld, field):
+def test_an_archived_card_that_was_never_sent_leaves_the_scope(request, withheld, field):
     _switch(withheld)
     good, card = _card("good", "plain"), _card(**{"title": "refused", "body": "plain", field: KEYED})
     _comment(card, "waits for its card")
@@ -51,10 +51,12 @@ def test_an_archived_card_that_was_never_sent_leaves_the_scope(withheld, field):
     second = _sync(0)
     assert card not in second and "secret texts" not in second and "excluded=1 (archived=1)" in second
 
+    fake = request.getfixturevalue("unswitched")
+    assert len(fake.issues) == 1 and KEYED not in fake.sent_text()   # no issue was made for it
     _set_status(card, "todo")   # reopened: pending work again, by name
     assert _refused(card, field) in _sync(3)
     _edit(card, title="refused", body="plain")
-    assert "checkpoint: confirmed" in _sync(0) and _state(card) == lo.CONFIRMED
+    assert "checkpoint: confirmed" in _sync(0) and _state(card) == lo.CONFIRMED and len(fake.issues) == 2
 
 
 @pytest.mark.usefixtures("unswitched")
