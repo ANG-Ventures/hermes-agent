@@ -175,8 +175,13 @@ def _hash_row(digest: Any, row: tuple) -> None:
 
 def _stamp(conn, session_id: str) -> tuple:
     """What changes whenever the session's messages here do, without reading them: every rewrite of a text moves
-    ``transcript_revision``, every other one a count (``finish_reason`` alone does not, and :func:`missing` compares
-    it). Empty: no such session."""
+    ``transcript_revision``, every other one a count. Empty: no such session.
+
+    The named limit: a write that changes only ``finish_reason``, ``platform_message_id``, ``effect_disposition`` or
+    ``observed`` of a message moves neither, and nor does one that undoes one message while it redoes another (the
+    counts stay). :func:`missing` compares all of these in its snapshot, so only such a write between that snapshot
+    and the check under the write lock goes unseen: this store keeps its newer value and the source's older one is
+    deleted with the source. No message is lost."""
     row = conn.execute("SELECT transcript_revision FROM sessions WHERE id = ?", (session_id,)).fetchone()
     if row is None:
         return ()
