@@ -33,6 +33,7 @@ def pool(tmp_path, monkeypatch):
     (scripts / "lib" / "agent_inbox.py").write_text("raise RuntimeError('the local gate was asked')", encoding="utf-8")
     (scripts / "pool-notify.py").write_text(SENDER, encoding="utf-8")
     monkeypatch.setattr(scheduler, "get_hermes_home", lambda: tmp_path)
+    monkeypatch.setenv("HERMES_CRON_DELIVERY_COMMAND", str(scripts / "pool-notify.py"))
     return scripts
 
 
@@ -73,15 +74,23 @@ def test_an_attachment_is_an_error_not_a_dropped_file(pool, tmp_path):
     assert "attachments" in error and asked(pool) == []
 
 
-def test_a_computer_with_the_platform_keeps_its_own_route(pool):
+def test_an_enabled_platform_block_without_a_token_does_not_keep_the_line_here(pool):
+    error, send, _job = deliver("disk is full", configured=True)
+    assert error is None and len(asked(pool)) == 1
+    send.assert_not_called()
+
+
+def test_a_scheduler_not_told_so_never_looks_for_the_sender(pool, monkeypatch):
+    """The Studio's own fleet root holds the same script."""
+    monkeypatch.delenv("HERMES_CRON_DELIVERY_COMMAND")
     (pool / "lib" / "agent_inbox.py").unlink()
     error, send, _job = deliver("disk is full", configured=True)
-    assert error is None and asked(pool) == []
-    send.assert_called_once()
-
-
-def test_an_install_without_the_fleet_script_says_not_configured_as_before(pool):
-    (pool / "pool-notify.py").unlink()
-    (pool / "lib" / "agent_inbox.py").unlink()
+    assert error is None and send.call_count == 1
     error, _send, _job = deliver("disk is full")
-    assert "not configured" in error
+    assert "not configured" in error and asked(pool) == []
+
+
+@pytest.mark.parametrize("sender, says", [("pool-notify.py", "not an absolute path"), ("/nonexistent/x.py", "did not take the line")])
+def test_a_wrong_setting_is_an_error(pool, monkeypatch, sender, says):
+    monkeypatch.setenv("HERMES_CRON_DELIVERY_COMMAND", sender)
+    assert says in deliver("disk is full")[0]

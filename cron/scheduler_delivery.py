@@ -2010,7 +2010,7 @@ def _deliver_result(
         )
         # A line the fleet files off the channel, or a pool host hands to the Studio (fork_ext/delivery_gates.py).
         _filed = delivery_gates.file_elsewhere(
-            job, target, config=config, adapters=adapters, success=success, has_media=bool(requested_media),
+            job, target, success=success, has_media=bool(requested_media),
             prefix=_host_down_prefix, planned=_host_down_planned,
             text=mirror_text, posted=cleaned_delivery_content,  # both redacted; the first is unwrapped
             get_home=lambda: _sched.get_hermes_home())

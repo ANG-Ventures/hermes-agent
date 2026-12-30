@@ -366,7 +366,9 @@ What they do:
   one: it runs only the jobs whose `runs_on` names that computer and leaves every other job
   untouched. It is refused (exit 2, nothing runs) on a computer that
   `config/fleet-hosts.json` does not list. `hermes cron run <job> --wait` is refused on a computer
-  that the job's `runs_on` does not name.
+  that the job's `runs_on` does not name. When that computer has no chat platform, set
+  `HERMES_CRON_DELIVERY_COMMAND` to the absolute path of a Python program that makes its Discord and
+  Telegram deliveries (one JSON request on stdin, exit 0 = delivered).
 
 **Name-based lookup.** The mutating verbs (`pause`, `resume`, `run`, `cancel`, `remove`, `edit`) plus the agent's `cronjob_manage` tool now accept a job **name** (case-insensitive) in place of the hex ID. The agent and CLI both prefer an exact ID match if one exists; ambiguous name matches (multiple jobs sharing the same name) are refused with the full list of candidate IDs so you can pick one explicitly. Names are not unique, so this guard is load-bearing — it prevents silently mutating the wrong job when two share a name.
 
