@@ -523,11 +523,18 @@ def quick_snapshot_entries(state_files, home: Path, manifest, failed_dbs: list[s
             failed_dbs += session_files
 
 
-def quick_walk_leaves_out(path: Path, rel: str) -> bool:
+def quick_walk_leaves_out(path: Path, rel: str, failed_dbs: list[str]) -> bool:
     """What a quick snapshot does not take of a folder it copies: scratch checkouts and attachments, another reader's
-    private database copies, and every file SQLite keeps beside a live database."""
-    return (not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/"))
-            or is_database_sidecar(path))
+    private database copies, every file SQLite keeps beside a live database, and what is no file. Of the last, a
+    ``*.db`` that is a link (its file is gone, or it leads to a folder), or that may not be looked at, is a database
+    without a copy: named in ``failed_dbs``."""
+    if not {"workspaces", "attachments", ".sqlite-snapshots"}.isdisjoint(rel.split("/")) or is_database_sidecar(path):
+        return True
+    if os.path.isfile(path):  # False, on every Python, for one in a folder that may be listed but not entered
+        return False
+    if path.suffix == ".db" and (os.path.islink(path) or not os.path.isdir(path)):
+        failed_dbs.append(rel)
+    return True
 
 
 def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:

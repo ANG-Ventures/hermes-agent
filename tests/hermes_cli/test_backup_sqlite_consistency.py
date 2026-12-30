@@ -5,6 +5,7 @@
 """
 import contextlib
 import json
+import os
 import shutil
 import sqlite3
 import zipfile
@@ -223,3 +224,30 @@ def test_session_files_without_a_state_db_are_named_too(home, capsys):
     with pytest.raises(SystemExit) as exc:
         backup.cmd_backup(Namespace(quick=True, label=None))
     assert exc.value.code == 1 and "database(s): sessions/ab/ab123.db" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("folder", [False, True], ids=["a file that is gone", "a folder"])
+def test_a_board_that_is_a_link_to_no_file_is_named_too(home, capsys, folder):
+    target = home.parent / "unmounted"
+    if folder:
+        target.mkdir()
+    left_out = home / "kanban/workspaces/t_1/scratch.db"  # what the walk leaves out stays unnamed
+    for link in (home / BOARD, left_out):
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+    with pytest.raises(SystemExit) as exc:
+        backup.cmd_backup(Namespace(quick=True, label=None))
+    assert exc.value.code == 1 and capsys.readouterr().err.endswith(f"database(s): {BOARD}\n")
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root enters any folder")
+def test_a_board_in_a_folder_that_may_not_be_entered_is_named_too(home, capsys):
+    _live(home / BOARD).close()
+    (home / BOARD).parent.chmod(0o400)  # its names can be listed, its files not looked at
+    try:
+        with pytest.raises(SystemExit) as exc:
+            backup.cmd_backup(Namespace(quick=True, label=None))
+    finally:
+        (home / BOARD).parent.chmod(0o700)
+    assert exc.value.code == 1 and capsys.readouterr().err.endswith(f"database(s): {BOARD}\n")

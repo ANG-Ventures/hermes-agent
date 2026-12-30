@@ -2100,11 +2100,9 @@ def _create_quick_snapshot_locked(
             # manifest so restore can treat them uniformly.  Empty dirs are
             # skipped (nothing to snapshot).
             for sub in src.rglob("*"):
-                if not sub.is_file():
-                    continue
                 sub_rel = sub.relative_to(home).as_posix()
                 # Only the board databases + their metadata are needed to restore a board.
-                if quick_walk_leaves_out(sub, sub_rel):
+                if quick_walk_leaves_out(sub, sub_rel, failed_dbs):
                     continue
                 if _too_large(sub, sub_rel):
                     if sub.suffix == ".db":
