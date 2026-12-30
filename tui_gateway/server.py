@@ -921,10 +921,12 @@ def _load_cfg() -> dict:
     canon) minus the DEFAULT_CONFIG merge — callers treat a missing key as "unset", so merging would break
     ``_load_cfg() == {}`` sentinels. Fail-open to ``{}``. Never pass the result to ``_save_cfg`` (use
     ``_load_cfg_raw()``)."""
-    with contextlib.suppress(Exception):
+    from hermes_cli.config_read_errors import FailedConfigRead
+    try:
         from hermes_cli.config_effective import load_user_config_effective
         return load_user_config_effective(_active_config_path())
-    return {}
+    except Exception as exc:  # health: allow BLE001 -- fail-open, marked for a caller that keeps what it read
+        return FailedConfigRead(error=exc)
 
 
 def _save_cfg(cfg: dict):

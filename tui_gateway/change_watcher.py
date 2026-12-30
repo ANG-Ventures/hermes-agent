@@ -19,6 +19,7 @@ from .change_notice_log import ChangeNoticeLog
 from .method_ctx import HandlerRegistry, bind_module
 
 if TYPE_CHECKING:
+    from hermes_cli.config_backend import ConfigBackendUnavailable
     from utils import is_truthy_value
 
     _served_profile_homes: set[Path]
@@ -168,15 +169,18 @@ def _files_sig(paths) -> tuple:
 
 # config.yaml path -> (signature of it and the managed config, the skin name they configure). An effective
 # config read copies the whole document and, for a served profile, resolves its secrets to check every
-# ``${VAR}``: too much for each home on every 0.5 s tick.
+# ``${VAR}``: too much for each home on every 0.5 s tick. The watcher drops homes it no longer serves.
 _skin_name_by_config: dict[str, tuple[tuple, str]] = {}
 
 
 def _skin_stat_first() -> bool:
     """``gateway.skin_watch_stat_first`` in the root profile's ``config.yaml``."""
+    from hermes_cli.config_backend import user_config_ignored
     from hermes_cli.config_effective import load_user_config_raw_last_good
     from hermes_constants import profile_layout_root
 
+    if user_config_ignored():  # no file is read, so nothing is kept
+        return False
     gateway = load_user_config_raw_last_good(profile_layout_root(Path(_hermes_home)) / "config.yaml").get("gateway")
     return is_truthy_value(gateway.get("skin_watch_stat_first") if isinstance(gateway, dict) else None, default=True)
 
@@ -185,10 +189,12 @@ def _configured_skin() -> str:
     """The active home's configured skin name, read again only when a config file's stat signature moved."""
     from agent.safe_worker_policy import worker_config_snapshot
     from hermes_cli.config import _load_config_cache_sig
+    from hermes_cli.config_backend import user_config_ignored
     from hermes_cli.config_effective import value_moves_only_with_files
+    from hermes_cli.config_read_errors import FailedConfigRead
     from hermes_cli.skin_engine import configured_skin_name
 
-    if worker_config_snapshot() is not None:  # its config is that snapshot, not the file
+    if worker_config_snapshot() is not None or user_config_ignored():  # its config is not the file
         return configured_skin_name(_load_cfg())
     path = _active_config_path()
     try:
@@ -198,8 +204,10 @@ def _configured_skin() -> str:
     known = _skin_name_by_config.get(str(path))
     if known is not None and known[0] == sig:
         return known[1]
-    name = configured_skin_name(_load_cfg())
-    if sig is not None and value_moves_only_with_files(path, sig, "display", "skin"):
+    config = _load_cfg()
+    name = configured_skin_name(config)
+    # Another reader can have read this version of the file well while this read failed.
+    if sig is not None and not isinstance(config, FailedConfigRead) and value_moves_only_with_files(path, sig, "display", "skin"):
         _skin_name_by_config[str(path)] = (sig, name)
     return name
 
@@ -399,14 +407,16 @@ def _broadcast_skin_if_changed() -> None:
     served sibling profile home.
     """
     global _last_skin_sig
-    with contextlib.suppress(Exception):  # an unreadable root config must not cost the other homes this pass
+    # An unreadable config costs its own home this pass, not the others; an outage of the config backend is a
+    # SystemExit, which would end the one watcher thread.
+    with contextlib.suppress(Exception, ConfigBackendUnavailable):
         if not _skin_stat_first():
             _skin_name_by_config.clear()  # every home's config is read on this pass
     transports = by_home, host_scoped = _skin_transports()
     launch = _watcher_home()
     launch_resolved = _resolve_path_cached(launch)
 
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(Exception, ConfigBackendUnavailable):
         sig = _skin_sig()
         if sig != _last_skin_sig:
             _last_skin_sig = sig
@@ -421,7 +431,7 @@ def _broadcast_skin_if_changed() -> None:
             secondary.setdefault(resolved, str(home))
 
     for resolved, home_str in secondary.items():
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception, ConfigBackendUnavailable):
             sig = _under_home(home_str, _skin_sig)
             key = str(resolved)
             with _skin_seed_lock:
@@ -442,6 +452,9 @@ def _broadcast_skin_if_changed() -> None:
     live_secondary_keys = {str(r) for r in secondary} | {str(_resolve_path_cached(h)) for h in roots}
     for stale in [h for h in list(_skin_sig_by_home) if h not in live_secondary_keys]:
         _skin_sig_by_home.pop(stale, None)
+    for path in list(_skin_name_by_config):
+        if str(_resolve_path_cached(Path(path).parent)) not in live_secondary_keys | {str(launch_resolved)}:
+            _skin_name_by_config.pop(path, None)
 
 
 def _active_pet():
