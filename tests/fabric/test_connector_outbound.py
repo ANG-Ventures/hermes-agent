@@ -490,6 +490,31 @@ async def test_a_command_nobody_answered_in_time_is_answered_in_the_channel(held
 
 
 @pytest.mark.asyncio
+async def test_a_private_command_answer_sent_again_under_its_key_is_not_posted_in_the_channel(held, host, server):
+    """Prism 0169d7a59e41: the first try of a keyed reply to a slash command settled the command, privately,
+    before its key was looked at. The gateway never heard that and sent again; the command was settled by then,
+    and the same text went into the channel for everyone."""
+    answers, done = [], asyncio.Event()
+
+    async def answer(_event):
+        for _try in range(2):
+            answers.append(await server.out.handle(None, {"action": {
+                "op": "send", "chat_id": CHAT, "content": "42 % of the week is used", "reply_to": "5555",
+                "send_key": "reply-1"}}))
+        done.set()
+    tasks = []
+
+    async def off_the_reader(event):
+        tasks.append(asyncio.create_task(answer(event)))
+    host.handle_message = off_the_reader
+    interaction = slash(held._client.channels[13])
+    await held._run_simple_slash(interaction, "/usage")
+    await asyncio.wait_for(done.wait(), 10)
+    interaction.edit_original_response.assert_awaited_once_with(content="42 % of the week is used")
+    assert [one["success"] for one in answers] == [True, True] and held._client.shown() == []
+
+
+@pytest.mark.asyncio
 async def test_follow_up_answers_the_sessions_command_privately(held, host):
     async def answer(event):
         for text in ("first", "second"):

@@ -124,12 +124,15 @@ class DiscordOutbound:
     async def _send(self, action: Frame) -> dict[str, Any]:
         metadata, reply_to = action.get("metadata") or {}, action.get("reply_to")
         self._albums.pop(_target(action), None)
-        if (command := self._commands.get(str(reply_to))) is not None:
+        key = str(action.get("send_key") or "")
+        if (command := self._commands.get(str(reply_to))) is not None and key not in self._sent:
             reply_to = None  # an interaction id, not a message Discord could quote
             streamed = bool(metadata.get("expect_edits"))
             if command.settle(None if streamed else action["content"]) and not streamed:
+                if key:  # the next try of this reply is answered from here, not posted in the channel
+                    self._sent[key] = asyncio.get_running_loop().create_future()
+                    self._sent[key].set_result(SendResult(success=True))
                 return {"success": True}
-        key = str(action.get("send_key") or "")
         if not key:
             return _answer(await self._adapter.send(action["chat_id"], action["content"], reply_to=reply_to,
                                                     metadata=metadata))
