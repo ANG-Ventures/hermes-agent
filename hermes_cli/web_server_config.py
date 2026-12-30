@@ -592,14 +592,20 @@ def _dashboard_code_skew_guard(profile: Optional[str] = None) -> Optional[str]:
     ``/api/model/options`` 500 after the update added ``agent.model_metadata.is_grok_46_family`` while the
     running process kept serving the pre-update module (#86207).
     """
+    from agent.secret_scope import reset_multiplex_context, serves_routed_profile, set_multiplex_context
     from gateway.code_skew import refusable_code_skew
     from hermes_cli.web_server_profiles import _hermes_home_scope, _is_current_profile, _resolve_profile_dir
 
-    # Home only, not ``_config_profile_scope``: the read needs no secrets, and that scope's first-time imports
-    # are the stale import this guard exists to refuse.
+    # Home only, not ``_config_profile_scope``: that scope's first-time imports are the stale import this guard
+    # exists to refuse. Multiplex semantics, so a Remote Config read that has to refresh the profile's token
+    # binds that profile's own secrets and Portal instead of reading the launch profile's env.
     home = nullcontext() if _is_current_profile(profile) else _hermes_home_scope(_resolve_profile_dir(str(profile).strip()))
     with home:
-        skew = refusable_code_skew()
+        multiplexed = set_multiplex_context(serves_routed_profile())
+        try:
+            skew = refusable_code_skew()
+        finally:
+            reset_multiplex_context(multiplexed)
     if not skew:
         return None
     boot_rev, disk_rev = skew
