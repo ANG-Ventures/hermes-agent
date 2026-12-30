@@ -37,7 +37,7 @@ REMOTE_CMD = f"{sys.executable} -m hermes_cli.main"
 FAKE_SSH = """#!/bin/sh
 while [ $# -gt 0 ]; do case "$1" in -o|-i) shift 2;; -*) shift;; *) break;; esac; done
 home=$(cat "$FAKE_SSH_HOSTS/$1"); shift
-HERMES_HOME="$home" HERMES_KANBAN_HOME="$home" exec /bin/sh -c "$*"
+cd "$home" && HERMES_HOME="$home" HERMES_KANBAN_HOME="$home" exec /bin/sh -c "$*"
 """
 
 

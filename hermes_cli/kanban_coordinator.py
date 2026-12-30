@@ -888,6 +888,7 @@ def _as_caller(payload: dict) -> None:
     kb.HAND_TYPED_SLASH.set(bool(payload.get("hand")))
     vouched_sessions = frozenset(payload.get("sessions") or ())
     kanban_identity.external_server = bool(payload.get("external_server"))
+    kvi.caller_typed = bool(payload.get("typed"))
     for name in (*FORWARDED_ENV, *CHAT_ENV, "HERMES_PROFILE_NAME", "HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID"):
         os.environ.pop(name, None)
     os.environ.update({k: env[k] for k in (*FORWARDED_ENV, *CHAT_ENV) if env.get(k)})
@@ -923,13 +924,16 @@ def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool,
 
 def _named_files(args: argparse.Namespace) -> dict:
     """``{option: token}`` for the files of this computer a verb names: ``--body-file``, ``--json @PATH``,
-    ``request-changes --coverage @PATH`` and ``attach``'s path (option ``""``)."""
+    ``request-changes --coverage @PATH``, ``allocation --fleet --gate`` and ``attach``'s path (option ``""``)."""
     at_path = {flag: value if (value := str(getattr(args, dest, None) or "")).startswith("@")
                and value not in kvi.STDIN_TOKENS else None
                for flag, dest in AT_PATH_FLAGS.items()}
     named = {"--body-file": getattr(args, "body_file", None), **at_path,
              "": getattr(args, "path", None) if args.kanban_action == "attach" else None}
-    return {option: token for option, token in named.items() if token and token != "-"}
+    named = {option: token for option, token in named.items() if token != "-"}
+    if getattr(args, "fleet", False) and not getattr(args, "task_id", None):    # one card's block reads no gate file
+        named["--gate"] = getattr(args, "gate", None)       # here `-` is a file's name
+    return {option: token for option, token in named.items() if token}
 
 
 def _carried(args: argparse.Namespace) -> list[dict]:
@@ -948,6 +952,9 @@ def _carried(args: argparse.Namespace) -> list[dict]:
         except OSError as exc:
             if not option:
                 raise           # `attach` words a missing file itself
+            if option == "--gate":      # the verb takes a gate file it cannot read as one that holds no state
+                files.append({**sent, "name": "gate", "b64": ""})
+                continue
             files.append({**sent, "path": named, "error": [exc.errno, exc.strerror, exc.filename]})
     return files
 
@@ -981,20 +988,26 @@ def _callers_stdin(wire: BinaryIO, ask: str) -> str:
 
 def _send_piped(pointer: Pointer, payload: dict) -> int:
     """:func:`_send` of one ``hermes kanban`` call that gets this process's stdin if it asks. The time limit does not
-    run while that stdin is read."""
+    run while that stdin is read; it does while the request or the stdin is sent, for a home may stop taking them."""
     ask = uuid.uuid4().hex
     proc = subprocess.Popen([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator serve-piped"],
                             stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     to_home, said = proc.stdin, proc.stderr
     assert to_home is not None and said is not None      # PIPE
 
+    def give_up() -> None:
+        with contextlib.suppress(OSError):
+            print(f"kanban: {pointer.home} did not answer within {CALL_S} s; it may have run the call", file=sys.stderr,
+                  flush=True)
+        proc.kill()
+
     def tell(message: dict) -> threading.Timer:
+        limit = threading.Timer(CALL_S, give_up)
+        limit.daemon = True
+        limit.start()
         with contextlib.suppress(BrokenPipeError):      # the home is gone: its exit code says so
             to_home.write(json.dumps(message).encode() + b"\n")
             to_home.flush()
-        limit = threading.Timer(CALL_S, proc.kill)
-        limit.daemon = True
-        limit.start()
         return limit
 
     limit = tell({**payload, "ask": ask})
@@ -1035,7 +1048,7 @@ def kanban_entry(args: argparse.Namespace) -> int:
         print(f"kanban: {refusal}", file=sys.stderr)
         return MOVING_EXIT if pointer.state == MOVING else 1
     argv = sys.argv[sys.argv.index("kanban") + 1:] if "kanban" in sys.argv else []
-    payload = {"argv": argv, **_caller(), "files": files}
+    payload = {"argv": argv, **_caller(), "files": files, "typed": kvi._typed_in_agent_shell()}
     if kvi.names_stdin(args):
         return _send_piped(pointer, payload)
     return _send(pointer, "serve", payload, capture=False).returncode
@@ -1105,7 +1118,8 @@ def _serve(payload: dict) -> int:
             landed.write_bytes(base64.b64decode(sent["b64"]))
             here = ("@" if sent["token"].startswith("@") else "") + str(landed)
             argv = _with_file(argv, sent["option"], sent["token"], here)
-        return _serve_argv(argv)
+        # A caller of a version before `serve-piped` has read its stdin already and sent it with the request.
+        return _serve_argv(argv, base64.b64decode(payload.get("stdin") or ""))
 
 
 def _serve_piped() -> int:
@@ -1124,8 +1138,8 @@ def _stdin_holds(data: bytes) -> None:
         os.dup2(piped.fileno(), 0)
 
 
-def _serve_argv(argv: list) -> int:
-    _stdin_holds(b"")       # no child of the verb gets the connection as its stdin
+def _serve_argv(argv: list, stdin: bytes) -> int:
+    _stdin_holds(stdin)     # no child of the verb gets the connection as its stdin
     sys.argv = ["hermes", "kanban", *argv]
     from hermes_cli import main as cli
     return int(cli.main() or 0)
@@ -1160,8 +1174,9 @@ def at_home(reader: str, pointer: Optional[Pointer] = None, /, **kwargs: Any) ->
         raise ValueError(f"at_home({reader}): the board is on this computer")
     if pointer.state == MOVING or not pointer.ssh:
         raise KanbanBoardAway(pointer.line())
+    typed = reader.startswith("slash") and kvi._typed_in_agent_shell()
     try:
-        done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env()},
+        done = _send(pointer, "serve-reader", {"reader": reader, "kwargs": kwargs, "env": _forwarded_env(), "typed": typed},
                      capture=True, timeout=NOTIFY_S if reader.startswith("notify-") else CALL_S)
     except subprocess.TimeoutExpired as exc:    # the home may have run it: for the caller, an answer that was lost
         raise HomeUnanswered(f"{pointer.line()}; it did not answer {reader} within {exc.timeout:.0f} s") from None
@@ -1346,7 +1361,7 @@ def _serve_reader(payload: dict) -> int:
     if pointer is not None:     # the board moved on from here: what this computer holds is an old copy
         print(f"kanban: {pointer.line()}; a forwarded call is not forwarded again", file=sys.stderr)
         return 1
-    _as_caller({"env": payload.get("env")})
+    _as_caller({"env": payload.get("env"), "typed": payload.get("typed")})
     module, _, name = READERS[str(payload["reader"])].partition(":")
     route = contextlib.nullcontext()
     if payload["reader"] in ("slash", "slash-created"):
