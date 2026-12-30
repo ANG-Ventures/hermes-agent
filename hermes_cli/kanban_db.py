@@ -2889,7 +2889,9 @@ CREATE INDEX IF NOT EXISTS idx_runs_task             ON task_runs(task_id, start
 CREATE INDEX IF NOT EXISTS idx_runs_status           ON task_runs(status);
 CREATE INDEX IF NOT EXISTS idx_attachments_task      ON task_attachments(task_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_notify_task           ON kanban_notify_subs(task_id);
-""" + _krs.TABLES_SQL
+""" + _krs.TABLES_SQL + """
+CREATE INDEX IF NOT EXISTS idx_review_cycles_task ON review_cycles(task_id, id);
+"""
 
 
 def _read_dispatch_lock_holder(db_path: Path) -> dict:
@@ -10568,7 +10570,47 @@ def find_stranded_by_triage(
 RESUME_PHASE_KEYS: tuple[str, ...] = ("resume_status", "retry_status", "source_status")
 
 
+def _review_answer(key, field, legacy, recorded):
+    mode = record_switch.mode("reviews")
+    if mode == "off":
+        return legacy()
+    answer = recorded()
+    if mode == "on":
+        return answer
+    old = legacy()
+    if old != answer:
+        _log.warning("record_mismatch name=reviews key=%s field=%s old=%r new=%r", key, field, old, answer)
+    return old
+
+
+def _last_cycle(conn, task_id):
+    # Board-local equivalent of last_cycle: see uncommitted writes in this verb,
+    # never a same-id card on a different board (or the live board during replay).
+    return conn.execute("SELECT * FROM review_cycles WHERE task_id=? ORDER BY id DESC LIMIT 1",
+                        (task_id,)).fetchone()
+
+
+def _cycle_resume(conn, task_id):
+    cycle = _last_cycle(conn, task_id)
+    if cycle is not None:
+        if cycle["closed_at"] is None:
+            return "review"
+        # A block withdraws the cycle. A later implementation block must not revive it.
+        if (cycle["outcome"] == _krv.WITHDRAWN and conn.execute(
+                "SELECT 1 FROM tasks WHERE id=? AND status IN ('blocked','scheduled','todo','triage')",
+                (task_id,)).fetchone() and _krv._was_review(
+                conn, task_id, "old_status NOT IN ('blocked','scheduled','todo','triage') AND id <= ?",
+                sys.maxsize)):
+            return "review"
+    return "ready"
+
+
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
+    return _review_answer(task_id, "resume", lambda: _event_resume(conn, task_id),
+                          lambda: _cycle_resume(conn, task_id))
+
+
+def _event_resume(conn, task_id):
     """``review`` when the newest lifecycle event carries a review
     ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy).
 
@@ -10777,12 +10819,13 @@ def _claim_and_open_run(
         INSERT INTO task_runs (
             task_id, profile, step_key, status,
             claim_lock, claim_expires, max_runtime_seconds,
-            started_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            started_at, role
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
         """,
         (
             task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
             lock, expires, trow["max_runtime_seconds"] if trow else None, now,
+            "review" if source_status == "review" else "implement",
         ),
     )
     run_id = run_cur.lastrowid
@@ -11480,8 +11523,8 @@ def _open_review_run(
         INSERT INTO task_runs (
             task_id, profile, step_key, status,
             claim_lock, claim_expires, max_runtime_seconds,
-            started_at
-        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?)
+            started_at, role
+        ) VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
         """,
         (
             task_id,
@@ -11490,7 +11533,7 @@ def _open_review_run(
             lock,
             expires,
             trow["max_runtime_seconds"] if trow else None,
-            now,
+            now, "review",
         ),
     )
     run_id = run_cur.lastrowid
@@ -11704,16 +11747,43 @@ def release_unbound_review_claim(
 def _retry_status_for_run(
     conn: sqlite3.Connection, task_id: str, run_id: Optional[int] = None,
 ) -> str:
-    """``review`` when the run's ``claimed`` event says ``source_status=review``,
-    else ``ready`` — one place, so crash/timeout/reclaim can't silently turn a
-    reviewer run into an implementation run."""
+    """Route crash, timeout and reclaim alike. Legacy runs have no role."""
     if run_id is None:
         run_id = _current_run_id(conn, task_id)
     if run_id is None:
         return "ready"
-    event = _latest_event(conn, task_id, "claimed", run_id)
-    payload = _json_dict(_row_get(event, "payload"))
-    return "review" if payload.get("source_status") == "review" else "ready"
+    def legacy():
+        event = _latest_event(conn, task_id, "claimed", run_id)
+        payload = _json_dict(_row_get(event, "payload"))
+        return "review" if payload.get("source_status") == "review" else "ready"
+
+    def recorded():
+        row = conn.execute("SELECT role FROM task_runs WHERE task_id=? AND id=?", (task_id, run_id)).fetchone()
+        if row is None or row[0] is None:
+            return legacy()
+        return {"review": "review", "implement": "ready"}[row[0]]
+
+    return _review_answer(f"{task_id}:{run_id}", "retry", legacy, recorded)
+
+
+def fill_open_run_roles(conn: sqlite3.Connection, *, apply: bool = False) -> list[int]:
+    """Print the rollback list after commit. No claim means no evidence to fill."""
+    ids = []
+    with write_txn(conn) if apply else contextlib.nullcontext():
+        for run, tid in conn.execute("SELECT id,task_id FROM task_runs WHERE ended_at IS NULL AND role IS NULL ORDER BY id"):
+            event = _latest_event(conn, tid, "claimed", run)
+            if event is None:
+                continue
+            payload = _json_or(event["payload"], None)
+            if not isinstance(payload, dict):
+                _log.warning("Skipping unreadable claim run=%s", run)
+                continue
+            role = "review" if payload.get("source_status") == "review" else "implement"
+            if not apply or conn.execute("UPDATE task_runs SET role=? WHERE id=? AND ended_at IS NULL AND role IS NULL",
+                                         (role, run)).rowcount:
+                ids.append(run)
+    print("set" if apply else "would set", len(ids), "run ids:", ids)
+    return ids
 
 # Run outcome -> lifecycle status a goal loop should report for a handed-off run.
 _RUN_OUTCOME_TERMINAL_STATUS = {
@@ -12486,9 +12556,15 @@ def _review_cycle_scan(conn: sqlite3.Connection, task_id: str):
 
 
 def _review_swaps(conn: sqlite3.Connection, task_id: str) -> list:
-    """Assignees of the ``assigned`` events made while the latest review cycle was open, oldest first
-    (:func:`_review_cycle_scan`)."""
-    return _review_cycle_scan(conn, task_id)[0] or []
+    """Legacy swap history, or the one reviewer still recorded by the cycle."""
+    return _review_answer(task_id, "swaps", lambda: _review_cycle_scan(conn, task_id)[0] or [],
+                          lambda: _cycle_reviewers(conn, task_id))
+
+
+def _cycle_reviewers(conn, task_id):
+    # Handovers replace the reviewer in place. Only the current name is actionable.
+    reviewer = _nonblank_str(_row_get(_last_cycle(conn, task_id), "reviewer"))
+    return [reviewer] if reviewer else []
 
 
 def landing_policy_knob(name: str) -> Optional[str]:
@@ -16616,6 +16692,11 @@ def _request_review_txn(
 
 
 def _latest_review_provenance(conn: sqlite3.Connection, task_id: str):
+    return _review_answer(task_id, "reviewer", lambda: _event_reviewer(conn, task_id),
+                          lambda: _row_get(_last_cycle(conn, task_id), "reviewer"))
+
+
+def _event_reviewer(conn, task_id):
     """Reviewer of the newest ``review_requested`` event: the ONE source of
     "who reviews this card" (every review cycle records the resolved reviewer,
     explicit or inherited). ``None`` = never reviewed, or that cycle resolved
@@ -16628,7 +16709,7 @@ def _latest_review_provenance(conn: sqlite3.Connection, task_id: str):
     event = _latest_event(conn, task_id, "review_requested")
     if event is None:
         return None
-    swaps = _review_swaps(conn, task_id)
+    swaps = _review_cycle_scan(conn, task_id)[0]
     if swaps:
         return swaps[-1]
     payload = _json_dict(_row_get(event, "payload"))
@@ -17079,16 +17160,8 @@ def request_changes(
         # Read before the claim below (which adds no review_requested): a
         # refused handoff is judged before _open_review_run journals its
         # ``claimed`` (Prism ce26bdc8d833).
-        requested_event = _latest_event(conn, task_id, "review_requested")
-        implementer = (
-            None if requested_event is None
-            else _nonblank_str(_json_dict(requested_event["payload"]).get("implementer"))
-        )
-        handoff_error = (
-            "no prior review_requested event" if requested_event is None
-            else "review handoff has no valid implementer provenance" if implementer is None
-            else None
-        )
+        implementer = _review_handoff_implementer(conn, task_id)
+        handoff_error = None if implementer else _missing_implementer(conn, task_id)
         if claimer and expected_run_id is None and task_row["status"] == "review":
             if coverage_body is None and operator_reason is None:
                 # Same message the gate gives; refused before any claim churn.
@@ -17116,9 +17189,7 @@ def request_changes(
         if expected_run_id is not None and int(current_run_id) != int(expected_run_id):
             return False, "run_id mismatch"
 
-        claimed_event = _latest_event(conn, task_id, "claimed", current_run_id)
-        claimed_payload = _json_dict(_row_get(claimed_event, "payload"))
-        if claimed_payload.get("source_status") != "review":
+        if _retry_status_for_run(conn, task_id, current_run_id) != "review":
             return False, "active run was not claimed from review"
         if claimer and expected_run_id is None and not opened:
             # C5 #70 (PR #1081): a send-back with no run id carries no proof
@@ -17321,10 +17392,12 @@ def _review_cycle_reviewers(conn: sqlite3.Connection, task_id: str) -> set:
     """Every reviewer of the latest review cycle: the newest ``review_requested`` reviewer plus each reviewer swap
     made while that cycle was open (:func:`_review_swaps`). A reassignment after the card left review is an
     operator's explicit choice and is not in the set (d3eaed71c036)."""
+    out = set(_review_swaps(conn, task_id))
+    if record_switch.mode("reviews") == "on":
+        return out
     rr = _latest_event(conn, task_id, "review_requested")
     if rr is None:
         return set()
-    out = set(_review_swaps(conn, task_id))
     rv = _json_dict(_row_get(rr, "payload")).get("reviewer")
     if _nonblank_str(rv):
         out.add(rv)
@@ -17332,9 +17405,35 @@ def _review_cycle_reviewers(conn: sqlite3.Connection, task_id: str) -> set:
 
 
 def _review_handoff_implementer(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    """The implementer recorded by the latest ``review_requested``, or ``None``."""
-    requested = _latest_event(conn, task_id, "review_requested")
-    return _nonblank_str(_json_dict(_row_get(requested, "payload")).get("implementer"))
+    """Who built the latest review handoff, or None if unknown."""
+    def legacy():
+        requested = _latest_event(conn, task_id, "review_requested")
+        return _nonblank_str(_json_dict(_row_get(requested, "payload")).get("implementer"))
+
+    return _review_answer(task_id, "implementer", legacy,
+                          lambda: _nonblank_str(_row_get(_last_cycle(conn, task_id), "implementer")))
+
+
+def _missing_implementer(conn, task_id):
+    if record_switch.mode("reviews") == "on":
+        return "review handoff has no valid implementer provenance; name the implementer before sending back"
+    if _latest_event(conn, task_id, "review_requested") is None:
+        return "no prior review_requested event"
+    return "review handoff has no valid implementer provenance"
+
+
+def _assignment_in_review(conn, task_id):
+    def recorded():
+        # A legacy cycle without a stamp cannot authorize replacing an
+        # operator's choice. A later cycle must not inherit an older stamp.
+        row = conn.execute(
+            "SELECT a.in_review FROM review_cycles c LEFT JOIN review_assignments a "
+            "ON a.task_id=c.task_id AND a.cycle_id=c.id WHERE c.task_id=? ORDER BY c.id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        return row is not None and row[0] == 1
+
+    return _review_answer(task_id, "assignment", lambda: _review_cycle_scan(conn, task_id)[1], recorded)
 
 
 @_home_session_guarded("request-changes")
@@ -17410,10 +17509,18 @@ def request_sendback(
             # the demoted card -- even to a former reviewer -- made an explicit choice, and a sendback never
             # overwrites an assignment it did not set.
             implementer = _review_handoff_implementer(conn, task_id)
+            if implementer is None and record_switch.mode("reviews") == "on" and _last_cycle(conn, task_id):
+                return False, _missing_implementer(conn, task_id)
+            # A block withdrew the review before unblock landed behind a
+            # parent. Reopen it before restoring the worker so record_end
+            # records changes_requested against the original reviewer.
+            if (status == "todo" and record_switch.mode("reviews") != "off"
+                    and _cycle_resume(conn, task_id) == "review"):
+                _krv.record_resume(conn, task_id)
             extra: dict = {}
             if implementer is not None:
                 extra["implementer"] = implementer
-                if (row["assignee"] != implementer and _review_cycle_scan(conn, task_id)[1]
+                if (row["assignee"] != implementer and _assignment_in_review(conn, task_id)
                         and row["assignee"] in _review_cycle_reviewers(conn, task_id)):
                     cur = conn.execute(
                         "UPDATE tasks SET assignee = ? WHERE id = ? AND status = ?",
@@ -17435,6 +17542,8 @@ def request_sendback(
         if status == "review":
             implementer = _review_handoff_implementer(conn, task_id)
             if implementer is None:
+                if record_switch.mode("reviews") == "on":
+                    return False, _missing_implementer(conn, task_id)
                 return False, "review handoff has no valid implementer provenance"
             new_status = _landing_status_after_parents(conn, task_id)
             cur = conn.execute(
@@ -25020,12 +25129,15 @@ def gc_status_audit(
     conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600,
 ) -> int:
     """Delete ``task_status_audit`` rows older than ``older_than_seconds``
-    (any task status: the audit is read by a run's post-run reconciliation,
-    which never looks back further than its own run). Returns rows deleted."""
+    except the last phase boundary of a parked card, needed by both
+    _cycle_resume and record_resume. Returns rows deleted."""
     cutoff = int(time.time()) - int(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM task_status_audit WHERE changed_at < ?", (cutoff,),
+            "DELETE FROM task_status_audit WHERE changed_at < ? AND id NOT IN ("
+            "SELECT max(a.id) FROM task_status_audit a JOIN tasks t ON t.id=a.task_id "
+            "WHERE t.status IN ('blocked','scheduled','todo','triage') AND a.old_status IS NOT a.new_status "
+            "AND a.old_status NOT IN ('blocked','scheduled','todo','triage') GROUP BY a.task_id)", (cutoff,),
         )
     return int(cur.rowcount or 0)
 

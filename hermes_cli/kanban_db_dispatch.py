@@ -3408,7 +3408,7 @@ def _record_task_failure(
     if failure_limit is None:
         failure_limit = DEFAULT_FAILURE_LIMIT
     blocked = False
-    with _kbc.write_txn(conn):
+    with _krec.journal_at_commit(conn), _kbc.write_txn(conn):
         row = conn.execute(
             "SELECT consecutive_failures, status, max_retries, current_run_id, card_kind, "
             "block_kind, block_recurrences "
@@ -3574,6 +3574,7 @@ def _record_task_failure(
                     },
                     run_id=run_id,
                 )
+            _kb._krv.record_end(conn, task_id, _kb._krv.WITHDRAWN, "gave_up", *_kb._krv.BLOCKS)
             blocked = True
         else:
             # Below threshold.

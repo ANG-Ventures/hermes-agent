@@ -98,11 +98,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--open-run-roles", action="store_true",
+                        help="only fill missing roles from open runs' claims (dry run unless --apply)")
     args = parser.parse_args()
     # mode=rw never creates a decoy empty board on a mistyped path.
     conn = sqlite3.connect(args.db.resolve().as_uri() + "?mode=rw", uri=True, timeout=30)
     try:
-        print(json.dumps(repair(conn, apply=args.apply), indent=2))
+        if args.open_run_roles:
+            from hermes_cli.kanban_db import fill_open_run_roles
+            conn.row_factory = sqlite3.Row
+            fill_open_run_roles(conn, apply=args.apply)
+        else:
+            print(json.dumps(repair(conn, apply=args.apply), indent=2))
     finally:
         conn.close()
 
