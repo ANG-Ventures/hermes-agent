@@ -356,8 +356,12 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str,
     attachments_dir = kb.attachments_root(slug)
 
     with kb.write_txn(conn):
+        # Off until the scrub has ended the running runs: the copy replaces a conflicting row, so of two open runs of
+        # one card (a damaged or hand-made archive) it would drop one.
+        conn.execute("DROP INDEX main.idx_runs_one_open")
         _copy_archive_rows(conn)
         _scrub_local_state(conn)
+        krs.enforce_one_open_run(conn, kb._stamp_no_worker_class)   # puts the index back
         krs.mark_imported(conn, slug, source_board_id)
 
         dropped = rehomed = 0
