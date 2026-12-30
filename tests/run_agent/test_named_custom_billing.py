@@ -690,11 +690,15 @@ def test_a_turn_that_ends_on_the_one_shot_keeps_the_effort_of_the_call_before(ho
     assert _turn_effort(home) == want
 
 
-def test_a_one_shot_that_is_refused_too_leaves_the_effort_of_the_call_before(home):
-    """Prism 38ef9125bff9: neither call is accepted, so the row names the live route, not a level nobody sent."""
+@pytest.mark.parametrize("wire", [MODEL, "wire/" + MODEL])
+def test_a_one_shot_that_is_refused_too_leaves_the_effort_of_the_call_before(home, monkeypatch, wire):
+    """Prism 38ef9125bff9: neither call is accepted, so the row names the live route, not a level nobody sent.
+    The failed calls are recorded under the name the request carried, which an adapter may have rewritten."""
     _configure(home, {"spark-ds41f": {**SPARK["spark-ds41f"], "reasoning_efforts": ["low", "medium"]}})
     agent = _agent("spark-ds41f")
     agent.reasoning_config = {"enabled": True, "effort": "xhigh"}
+    build = agent._build_api_kwargs
+    monkeypatch.setattr(agent, "_build_api_kwargs", lambda *a, **k: {**build(*a, **k), "model": wire})
     refused = _response()
     refused.choices[0].message = SimpleNamespace(content="", tool_calls=None, refusal="no")
     refused.choices[0].finish_reason = "content_filter"
@@ -705,8 +709,45 @@ def test_a_one_shot_that_is_refused_too_leaves_the_effort_of_the_call_before(hom
     assert _turn_effort(home) == "medium"
 
 
+def test_a_failed_call_on_a_model_middleware_put_in_does_not_name_the_live_routes_effort(home, monkeypatch):
+    """Only the agent's own wire form of the live model is the live route; another model is not."""
+    _configure(home, SPARK)
+    agent = _agent("spark-ds41f")
+    agent.reasoning_config = {"enabled": True, "effort": "high"}
+    monkeypatch.setattr("hermes_cli.middleware.run_llm_execution_middleware",
+                        lambda kwargs, dispatch, **_k: dispatch({**kwargs, "model": "other", "reasoning_effort": "low"}))
+    refused = _response()
+    refused.choices[0].message = SimpleNamespace(content="", tool_calls=None, refusal="no")
+    refused.choices[0].finish_reason = "content_filter"
+    agent.client.chat.completions.create.side_effect = [refused]
+    agent.run_conversation("hello")
+    assert (_turn_row(home)[1], _turn_effort(home)) == (MODEL, "high")
+
+
+def test_a_nova_turn_on_bedrock_records_the_level_the_converse_request_carried(home, monkeypatch):
+    """Prism 97e6717dd99f: Nova tops out at ``high``, in a field nested in ``additionalModelRequestFields``."""
+    from run_agent import AIAgent
+
+    _configure(home)
+    bedrock = MagicMock()
+    bedrock.converse_stream.side_effect = lambda **_k: {"stream": [
+        {"contentBlockDelta": {"contentBlockIndex": 0, "delta": {"text": "done"}}},
+        {"messageStop": {"stopReason": "end_turn"}},
+        {"metadata": {"usage": {"inputTokens": 10, "outputTokens": 5}}}]}
+    monkeypatch.setattr("agent.bedrock_adapter._get_bedrock_runtime_client", lambda *_a, **_k: bedrock)
+    with patch("tools.schemas.get_tool_definitions", return_value=[]):
+        agent = AIAgent(model="us.amazon.nova-2-lite-v1:0", provider="bedrock", api_mode="bedrock_converse", api_key="aws-sdk",
+                        base_url="https://bedrock-runtime.us-east-1.amazonaws.com", quiet_mode=True,
+                        skip_context_files=True, skip_memory=True, session_id="s", platform="cli")
+    agent.reasoning_config = {"enabled": True, "effort": "xhigh"}
+    agent.run_conversation("hello")
+    (call,) = bedrock.converse_stream.call_args_list
+    assert call.kwargs["additionalModelRequestFields"]["reasoningConfig"]["maxReasoningEffort"] == "high"
+    assert _turn_effort(home) == "high"
+
+
 def test_a_one_shot_whose_request_names_no_effort_does_not_name_the_turn():
-    """A wire whose effort is not read (Gemini, Bedrock) is still a one-shot; with no call before it, the
+    """A wire whose effort is not read (Gemini), or that names no off (Nova), is still a one-shot; with no call before it, the
     live effort is all there is."""
     from agent.dispatch_route import built_request, sent_route, turn_route
     from agent.turn_finalizer import turn_reasoning_effort
@@ -737,6 +778,10 @@ def test_a_one_shot_whose_request_names_no_effort_does_not_name_the_turn():
     ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}, "max"),
     ({"thinking": {"type": "disabled"}}, "none"),
     ({"thinking": {"type": "enabled", "budget_tokens": 8000}}, ""),
+    ({"additionalModelRequestFields": {"reasoningConfig": {"type": "enabled", "maxReasoningEffort": "high"}}}, "high"),
+    ({"additionalModelRequestFields": {"reasoningConfig": {"type": "disabled"}}}, "none"),
+    ({"additionalModelRequestFields": {"thinking": {"type": "adaptive"}, "output_config": {"effort": "max"}}}, "max"),
+    ({"additionalModelRequestFields": {"thinking": {"type": "enabled", "budget_tokens": 8000}}}, ""),
     ({"reasoning_effort": "default"}, ""),  # Groq's word for "on": not a level
     ({"output_config": {"format": {}}, "extra_body": None}, ""),
     (None, ""),
