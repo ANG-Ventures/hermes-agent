@@ -165,7 +165,7 @@ class ChatOwnership:
         self._draining: dict[str, asyncio.Lock] = {}
         self._sent: OrderedDict[str, asyncio.Future[dict[str, Any]]] = OrderedDict()
         self._offer_again_s = tuple(offer_again_s)
-        self._again: dict[str, asyncio.Future[Any]] = {}  # buffer id -> the wait before its next offer
+        self._again: dict[str, tuple[Link, asyncio.Future[Any]]] = {}  # buffer id -> the wait, on its link, before its next offer
         for session_id, held_host, epoch, chat, lost_chat, grant in self.buffer.held():  # what the holder before knew
             if lost_chat:
                 self._lost.add(session_id)
@@ -449,13 +449,27 @@ class ChatOwnership:
                        "again", link.gateway_id, entry.buffer_id, entry.chat, entry.failed)
         if (len(tries) >= MAX_OFFERS and now - tries[0]["at"] >= SET_DOWN_SPAN_S
                 and self._took.get(link.gateway_id, float("-inf")) >= tries[0]["at"]):
-            # The line first: a write that fails raises, and the entry is still here for its next failed offer.
-            dead_letter(entry)
+            # The line first: a write that fails raises, and the entry is still here for its next failed offer,
+            # which it gets on this link too (it got none: held without end on a link that stayed up).
+            try:
+                dead_letter(entry)
+            except BaseException:
+                self._again_later(entry, link)
+                raise
             self.buffer.ack(entry.buffer_id)
             return
-        if self._offer_again_s and entry.buffer_id not in self._again:
-            wait = self._offer_again_s[min(entry.failed, len(self._offer_again_s)) - 1]
-            self._again[entry.buffer_id] = self._server.spawn(self._offer_again(entry, link, wait))
+        self._again_later(entry, link)
+
+    def _again_later(self, entry: Entry, link: Link) -> None:
+        """One next offer of *entry* on *link*. A wait still pending for a link that went is replaced: it would
+        end without an offer, and with it in the way this link's failed offer got none."""
+        pending = self._again.get(entry.buffer_id)
+        if not self._offer_again_s or (pending is not None and pending[0] is link):
+            return
+        if pending is not None:
+            pending[1].cancel()
+        wait = self._offer_again_s[min(entry.failed, len(self._offer_again_s)) - 1]
+        self._again[entry.buffer_id] = link, self._server.spawn(self._offer_again(entry, link, wait))
 
     async def _offer_again(self, entry: Entry, link: Link, wait: float) -> None:
         """Offer *entry* once more on *link*, *wait* seconds after its offer there failed. A link that went
@@ -463,7 +477,8 @@ class ChatOwnership:
         try:
             await asyncio.sleep(wait)
         finally:
-            self._again.pop(entry.buffer_id, None)
+            if self._again.get(entry.buffer_id, (None,))[0] is link:  # not the wait that replaced this one
+                del self._again[entry.buffer_id]
         if self.buffer.get(entry.buffer_id) is entry and entry.sent_on is link \
                 and self._server.link_for(link.gateway_id) is link:
             entry.sent_on = entry.failed_on = None

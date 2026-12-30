@@ -104,6 +104,9 @@ class SendOnce:
     the link is there: a reply written into a link that had gone dark was never posted and never sent again
     until the gateway's next start. After that time the unknown outcome is returned as before.
 
+    A try that found no link wrote nothing, and is made again the same way, whole: the base sender's plain-text
+    fallback cut such a reply at 3,500 characters for good when the link came back while the fallback waited.
+
     Not covered: a reply the delivery ledger sends again later ("Recovered reply") is another send with a key
     of its own."""
 
@@ -113,27 +116,34 @@ class SendOnce:
             return await send(*args, **kwargs)
         token, until = _send_key.set(secrets.token_hex(16)), time.monotonic() + SEND_AGAIN_S
         try:
-            result = unknown = await send(*args, **kwargs)
-            if not _outcome_unknown(result):
+            result = await send(*args, **kwargs)
+            unknown = result if _outcome_unknown(result) else None
+            if unknown is None and not _no_link(result):
                 return result
             while time.monotonic() < until and await self._link_again(until - time.monotonic()):
-                logger.warning("relay: a reply to %s got no answer from the holder; sent again under its key",
-                               args[0] if args else kwargs.get("chat_id"))
+                logger.warning("relay: a reply to %s %s; sent again under its key",
+                               args[0] if args else kwargs.get("chat_id"),
+                               "found no link to the holder" if _no_link(result) else "got no answer from the holder")
                 result = await send(*args, **kwargs)
                 if result.success:
                     return result
+                if unknown is None and _outcome_unknown(result):
+                    unknown = result
                 await asyncio.sleep(1.0)  # a refusal at once, with the link said to be there: no spin
-            return unknown  # still not known whether the first try arrived: not a plain failure to the ledger
+            # Not known whether a try arrived: not a plain failure to the ledger. No try written: the last refusal.
+            return unknown or result
         finally:
             _send_key.reset(token)
 
     @staticmethod
     def _is_timeout_error(error: Optional[str]) -> bool:
-        """Inside a keyed send, a link that went with the frame written counts as a timeout does: the base
-        sender then makes no plain-text fallback of its own, and the reply is tried again above, under its key."""
+        """Inside a keyed send, a link that went with the frame written, and one that was not there, count as a
+        timeout does: the base sender then makes no plain-text fallback of its own, and the reply is tried again
+        above, under its key."""
         from gateway.platforms.base import BasePlatformAdapter
 
-        return (_send_key.get() is not None and _no_answer(error)) or BasePlatformAdapter._is_timeout_error(error)
+        return (_send_key.get() is not None and (_no_answer(error) or _not_connected(error))
+                ) or BasePlatformAdapter._is_timeout_error(error)
 
     async def _link_again(self, wait_s: float) -> bool:
         """Whether Discord has a link on this adapter's transport, waiting at most *wait_s* for one."""
@@ -149,6 +159,15 @@ def _no_answer(error: Optional[str]) -> bool:
     them: then nothing was written."""
     said = str(error or "").lower()
     return any(words in said for words in ("timed out", "connection lost", "transport closed"))
+
+
+def _not_connected(error: Optional[str]) -> bool:
+    """The transport's words for a send with no link: nothing was written."""
+    return "relay transport not connected" in str(error or "").lower()
+
+
+def _no_link(result: Any) -> bool:
+    return not result.success and _not_connected(result.error)
 
 
 def _outcome_unknown(result: Any) -> bool:

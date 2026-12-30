@@ -806,3 +806,43 @@ def test_while_the_holder_is_away_the_kanban_notifier_has_no_discord(load):
     assert found() == (False, None, None)
     up[0] = True
     assert found() == (True, Runner.through, Runner.through)
+
+
+@pytest.mark.asyncio
+async def test_a_long_reply_that_finds_no_link_is_sent_whole_when_the_link_is_back(load):
+    """The reader of PR 2381, B1: a reply of 5,500 characters came due with the holder away. "not connected" was
+    no error the keyed send knew, so the base sender made its plain-text fallback, the link came back while that
+    waited, and the chat got "(Response formatting failed, plain text:)" and the first 3,500 characters, for
+    good (3 of 4). Nothing was written by a try that found no link: it is made again, whole."""
+    from gateway.config import PlatformConfig
+    from gateway.platforms.base import BasePlatformAdapter, SendResult
+    from gateway.relay.holder_link import SendOnce
+
+    load({"connection": "holder", "holder": HOLDER})
+    assert discord_holder() is not None
+    sent, link = [], asyncio.Event()
+
+    class Adapter(SendOnce, BasePlatformAdapter):
+        async def connect(self, *, is_reconnect=False):
+            return True
+
+        async def disconnect(self):
+            pass
+
+        async def get_chat_info(self, chat_id):
+            return {}
+
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            if not link.is_set():
+                link.set()  # back while the gateway still works on this reply, as in the reader's case
+                return SendResult(success=False, error="relay transport not connected")
+            sent.append(content)
+            return SendResult(success=True, message_id="1")
+
+    async def wait_platform_ready(_platform, _wait_s):
+        await link.wait()
+    adapter = Adapter(PlatformConfig(enabled=True, typing_indicator=False), Platform.RELAY)
+    adapter._transport = SimpleNamespace(wait_platform_ready=wait_platform_ready, is_platform_ready=lambda _p: link.is_set())
+    reply = "word " * 1100
+    result = await adapter._send_with_retry("13", reply)
+    assert result.success and sent == [reply]

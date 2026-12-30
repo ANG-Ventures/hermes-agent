@@ -1189,6 +1189,57 @@ async def test_a_failed_offer_is_made_again_on_a_link_that_stays_up_and_then_set
 
 
 @pytest.mark.asyncio
+async def test_a_set_down_whose_line_cannot_be_written_is_offered_again_on_the_same_link(tmp_path):
+    """The reader of PR 2381, B4: at the fifth failed offer the dead-letter line could not be written (disk full,
+    or the file at its bound). The error left before the next offer was set, so on a link that stayed up the
+    message was never offered again. It is, and the next failed offer sets it down."""
+    written, refusals = [], [OSError("disk full")]
+
+    def dead_letter(entry):
+        if refusals:
+            raise refusals.pop()
+        written.append(entry)
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=dead_letter, offer_again_s=(0.01,))
+    await rig.server.start("127.0.0.1", 0)
+    host = await Host.dial(rig, A)
+    await rig.message(1)
+    await rig.message(2)
+    await async_wait_until(lambda: host.messages() == ["1", "2"], what="both, on the one link")
+    await host.ack(host.inbound[1][1])
+    for offer in range(1, MAX_OFFERS + 2):
+        await async_wait_until(lambda: host.messages().count("1") == offer, what=f"offer {offer} on the same link")
+        rig.wall_ms += int(SET_DOWN_SPAN_S * 1000) // (MAX_OFFERS - 1)
+        await host.failed("1", f"RuntimeError: try {offer}")
+        if offer == 1:                                           # the host takes another message meanwhile
+            await rig.message(3)
+            await async_wait_until(lambda: "3" in host.messages(), what="a later message")
+            await host.ack(next(buffer_id for number, buffer_id in host.inbound if number == "3"))
+    assert len(written) == 1 and refusals == []
+    await host.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_offer_on_the_next_link_is_made_again_though_the_last_links_wait_still_runs(tmp_path):
+    """Prism 1c7ec5be9281: the wait before the next offer was kept by message alone. A link that replaced the
+    failed one within that wait, and failed the message too, got no wait of its own; the old one then ended
+    without an offer (its link was gone), and the message was held without end on a link that stayed up."""
+    rig = Rig(home=A, buffer=Buffer(path=tmp_path / "holder.db"), dead_letter=lambda _entry: None, offer_again_s=(0.5,))
+    await rig.server.start("127.0.0.1", 0)
+    first = await Host.dial(rig, A)
+    await rig.message(1)
+    await async_wait_until(lambda: first.messages() == ["1"], what="the offer on the first link")
+    await first.failed("1", "RuntimeError: on the first link")
+    await first.close()
+    second = await Host.dial(rig, A)
+    await async_wait_until(lambda: second.messages() == ["1"], what="the offer on the second link")
+    await second.failed("1", "RuntimeError: on the second link")   # inside the first link's wait
+    await async_wait_until(lambda: second.messages() == ["1", "1"], timeout=5, what="the next offer on the second link")
+    await second.close()
+    await rig.server.stop()
+
+
+@pytest.mark.asyncio
 async def test_a_message_no_link_can_carry_is_answered_at_once_also_with_its_host_away(dial_home, caplog):
     """The sixth reader's i: the size was looked at only when a link was there to write to, so with the gateway
     away the sender got the notice when it was back. And the message is not read again from the history."""
