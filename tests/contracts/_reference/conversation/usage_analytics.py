@@ -88,6 +88,7 @@ class InMemoryUsageAnalytics:
                 **{name: getattr(tokens, name) for name in _TOKENS},
                 "estimated_cost_usd": estimated,
                 **dict(zip(("actual_cost_usd", "cost_status", "cost_source"), tables.get("route_costs", {}).get((session_id, key), (0.0, None, None)))),
+                "billing_name": tables.get("route_names", {}).get((session_id, key)),
                 "last_seen": tables["route_last_write"].get((session_id, key)),
             })
         return rows
@@ -98,7 +99,7 @@ class InMemoryUsageAnalytics:
         sessions = self._started_after(started_after)
         calls: dict[str, list[_Row]] = {}
         for row in self._calls(sessions):
-            calls.setdefault(row["session_id"], []).append({name: row[name] for name in ("model", "billing_provider", "task", *_LEDGER_COUNTERS, "last_seen")})
+            calls.setdefault(row["session_id"], []).append({name: row[name] for name in ("model", "billing_provider", "billing_name", "task", *_LEDGER_COUNTERS, "last_seen")})
         return [
             {
                 "session_id": row["id"],
@@ -151,7 +152,7 @@ class InMemoryUsageAnalytics:
     def insight_model_usage(self, *, started_since: float, source: Optional[str] = None) -> list[dict[str, Any]]:
         columns = (
             "session_id", "model", "billing_provider", "billing_base_url", "api_call_count", *_TOKENS,
-            "estimated_cost_usd", "actual_cost_usd", "cost_status", "cost_source", "billing_mode",
+            "estimated_cost_usd", "actual_cost_usd", "cost_status", "cost_source", "billing_mode", "billing_name",
         )
         return [{name: row[name] for name in columns} for row in self._calls(self._started_since(started_since, source))]
 

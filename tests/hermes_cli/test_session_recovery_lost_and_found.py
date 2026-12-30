@@ -426,7 +426,7 @@ def _make_synthetic_lost_and_found(
     # The floor guards against accidentally reading an empty/old schema.
     current_width = len(sessions_columns)
     assert current_width >= 55
-    assert len(usage_columns) == 23  # 18 legacy + 5 *_unknown provenance columns
+    assert len(usage_columns) == 24  # 18 legacy + 5 *_unknown provenance columns + billing_name
 
     max_fields = current_width
     conn = sqlite3.connect(str(path), isolation_level=None)
@@ -490,7 +490,7 @@ def _make_synthetic_lost_and_found(
                 [row.get(column) for column in messages_columns[:23]],
             )
 
-        # session_model_usage: current 23-column record, orphaned session id on purpose.
+        # session_model_usage: current 24-column record, orphaned session id on purpose.
         usage = {
             "session_id": "20261212_121212_eee005",
             "model": "test/model",
@@ -561,6 +561,12 @@ def test_classify_lost_and_found_row_sentinels() -> None:
     assert (
         classify_lost_and_found_row(
             23, ("20260101_010101_aaa001", "gpt-x") + (None,) * 21
+        )
+        == "session_model_usage"
+    )
+    assert (
+        classify_lost_and_found_row(
+            24, ("20260101_010101_aaa001", "gpt-x") + (None,) * 21 + ("my-box",)
         )
         == "session_model_usage"
     )

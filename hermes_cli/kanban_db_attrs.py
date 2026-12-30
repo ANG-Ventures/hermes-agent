@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import textwrap
 import time
 from dataclasses import dataclass, field
 from typing import Iterable, Optional
@@ -30,6 +31,11 @@ class Attr:
     reason: Optional[str]
     set_by: Optional[str]
     set_at: int
+
+    def __str__(self):
+        soft = " (soft)" if self.strength == "soft" else ""
+        why = f": {textwrap.shorten(self.reason, 160)}" if self.reason else ""
+        return f"{self.name}={self.value}{soft}  [{self.source}]{why}"
 
 
 @dataclass(frozen=True)
@@ -147,6 +153,26 @@ def pin_registry():
     return cfg, hosts, aliases
 
 
+def check_place(name, value, body):
+    """Refuse a host or reach flag the same words in the body would not place. Returns the clash of a host flag with
+    the body's own host line, or None. A home with no pool files knows no name, so there is nothing to check."""
+    from hermes_cli import kanban_worker_pool as pool
+
+    cfg, hosts, aliases = pin_registry()
+    if name == "reach":
+        words = (*cfg.reach_aliases, *cfg.hosts)
+        if words and not pool.declared_reach(f"reach: {value}", words):
+            raise AttrRefused(f"reach {value!r} is no pool host or alias in fleet/{pool.REACH_FILE}")
+        return None
+    pin, unknown = pool.resolve_pin(f"host: {value}", hosts, aliases)
+    if hosts and not pin:
+        raise AttrRefused(f"host {value!r} is no host the pool knows; one of any, studio, {', '.join(sorted(hosts))}")
+    said = next(filter(None, pool.resolve_pin(body, hosts, aliases)), None)
+    if said in (None, pin or unknown):
+        return None
+    return f"host {value} (flag) decides where the card runs, but its body says host: {said}"
+
+
 def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Attr, ...]:
     names = names or NAMES
     if not set(names) <= set(NAMES):
@@ -158,6 +184,12 @@ def read_attrs(conn: sqlite3.Connection, task_id: str, *names: str) -> tuple[Att
                             f"WHERE task_id=? AND removed_at IS NULL AND name IN ({','.join('?' * len(names))}) "
                             "ORDER BY id", (task_id, *names))
         return tuple(Attr(*row) for row in rows)
+
+
+def handback_scope(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    """The paths a handback may touch; empty is unrestricted."""
+    paths = {a.value for a in read_attrs(conn, task_id, "scope_path")}
+    return [] if paths == {"any"} else sorted(paths)
 
 
 def requirements(conn: sqlite3.Connection, task_id: str) -> Requirements:

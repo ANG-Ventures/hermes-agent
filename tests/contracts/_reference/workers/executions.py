@@ -38,10 +38,10 @@ _KINDS = tuple(kind.value for kind in WorkerKind)
 #: The model-usage fields and the two usage operations' allowed keys.
 _MODEL_USAGE_FIELDS = frozenset({
     "model", "billing_provider", "billing_base_url", "billing_mode", *TOKEN_COUNTERS, "estimated_cost_usd",
-    "actual_cost_usd", "cost_status", "cost_source", "api_call_count",
+    "actual_cost_usd", "cost_status", "cost_source", "api_call_count", "billing_name",
 })
 _MAIN_USAGE_KEYS = _MODEL_USAGE_FIELDS | {"pricing_version", "absolute", "task", "prompt_cache_clock"}
-_AUX_USAGE_KEYS = (_MODEL_USAGE_FIELDS - {"billing_mode", "actual_cost_usd", "cost_status", "cost_source"}) | {"task"}
+_AUX_USAGE_KEYS = (_MODEL_USAGE_FIELDS - {"billing_mode", "actual_cost_usd", "cost_status", "cost_source", "billing_name"}) | {"task"}
 
 
 def record(row: Mapping[str, Any]) -> WorkerExecutionRecord:

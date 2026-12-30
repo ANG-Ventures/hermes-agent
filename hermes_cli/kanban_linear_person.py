@@ -38,6 +38,7 @@ from hermes_cli.kanban_linear_unarchive import ISSUE_ID_OPS
 
 MOVED = "newer_write"                     # the card, or its issue, changed while a person's edit was being taken
 DURING_SEND = "person_edit_during_send"   # the next flush merges it
+BEHIND = "linear_read_behind"             # the read is from before our own last write of the issue
 REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
 # The last word of a hold's reason: only the person changed the text, and the board cannot take it (judge).
 UNTAKEN = "untaken"
@@ -200,7 +201,7 @@ def _priority_moved(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) ->
     """``(Linear's priority is off the confirmed one and the board's, and it is a collision)``, as :func:`edits` says."""
     conf, sent = lo._rows(conn, rev.key).get("priority", (None, None))
     live, mine = (lo._guard("priority", p["state"].get("priority")) for p in (remote, rev.payload))
-    moved = conf is not None and live not in (_priority_base(conf, remote), mine)
+    moved = conf is not None and live not in (remote.get("initial_priority", conf), mine)
     return moved, moved and mine != conf and live != sent
 
 
@@ -223,11 +224,35 @@ def _plain(conn: sqlite3.Connection, card: str, reason: str) -> bool:
     return reason.startswith("person_edit priority ") or reason == MISMATCH and _priority_sent(conn, card)
 
 
-def _priority_base(conf: Optional[str], remote: dict) -> Optional[str]:
-    """The bucket Linear held before a person moved it: a native record's own first one until the board sent another."""
-    if "initial_priority" in remote and conf == lo._guard("priority", remote["record_priority"]):
-        return remote["initial_priority"]
-    return conf
+def texts_of_new_record(transport: Any, rev: lo.Revision, issue: dict, title: str, body: str) -> tuple[str, str]:
+    """The ``(title, body)`` of the first record on a person's ``issue``: the card's own, which Linear has. Where that is not so
+    our record was lost, or the card was never bound (refused). A text the board changed since goes in as Linear has it: by it
+    the read-back (:func:`off_new_record`) and the next flush tell who changed what."""
+    from hermes_cli.kanban_linear_transport import TransportRefused
+    live, ours = issue.get("description") or "", transport._ours("card", issue["id"], issue.get("description") or "", body)
+    if issue.get("title") == title and ours:
+        return title, body
+    if lo.confirmed_guard(transport.conn, rev.key, "title") is None:
+        raise TransportRefused("native_text_differs")
+    unsent = lo.unsent_fields(transport.conn, rev.key, rev.payload["state"])
+    if not ours and transport._stored_is("card", issue["id"], lo.confirmed_guard(transport.conn, rev.key, "body") or "", live):
+        with lo._txn(transport.conn):   # Linear's own form of the confirmed one, whose source went with the record: no edit
+            lo._set_texts(transport.conn, rev.key, {"body": live}, "hash")
+    return title if "title" in unsent else issue["title"], body if ours or "body" in unsent else live
+
+
+def off_new_record(conn: sqlite3.Connection, rev: lo.Revision, before: Optional[dict], remote: dict) -> Optional[list]:
+    """The read-back ``remote`` of a sent card is not ``rev``. Of a first record (``before``: none) the fields the card is held
+    for, named for a release to decide on; none named: a mismatch. None: the record replaces a lost one and only the board
+    changed a text since, so the next flush sends that. A priority the board changed is held too: whose Linear's is went with
+    the lost record."""
+    if before is not None:
+        return []
+    replaces, held = lo.confirmed_guard(conn, rev.key, "title") is not None, edits(conn, rev, remote)
+    if "priority" not in (*held, *lo._loose(conn, rev)) and (replaces or lo._matches(remote, rev.payload, ("priority",))) \
+            and lo._guard("priority", remote["state"]["priority"]) != lo._guard("priority", rev.payload["state"]["priority"]):
+        held = [*held, "priority"]
+    return held if held or not replaces else None
 
 
 def _held_words(reason: str) -> list:
@@ -397,6 +422,8 @@ def decide(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, remote: O
                 return rev, remote, (lo.CONFLICT, f"comment {rev.key}: comment_issue_gone; it was changed on the board, and its "
                                      "issue is no longer in Linear. To have the issue made again with all its comments: "
                                      f"linear-unenrol --name {rev.payload['state']['task_id']}, then linear-sync")
+    if remote and remote.get("ack_behind"):   # t_c1caab00: nothing in it is a person's, and nothing is sent on it
+        return rev, remote, (lo.PENDING, BEHIND)
     _own_priority(conn, rev, remote)
     if rev.kind == "card" and getattr(transport, "person_edits", False):
         from hermes_cli.kanban_linear_transport import TransportRefused
@@ -594,7 +621,8 @@ def _judge_again(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, rem
             _end_hold(conn, rev.key, f"the {' and the '.join(texts)} here in Linear and on the kanban board are the same now"
                       if texts else "nothing is left to release")
             if moved:   # the poll could not record it over the hold that ends here
-                lo.status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+                lo.status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"],
+                                  remote.get("record_lost"))
 
 
 def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, first: dict, stands: str) -> dict:
@@ -659,6 +687,12 @@ def _command(conn: sqlite3.Connection, card: str, stands: str) -> str:
 
 
 def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, reason: str) -> str:
+    if reason.endswith(lo.LOST):
+        return ("On hold: The kanban board's record on this issue was lost, and the status here in Linear is not the one on the "
+                "board, so nothing says which side changed it. Nothing was overwritten: this issue keeps its status and the board "
+                f"keeps its own. Until the hold ends, changes on the board to {card} do not reach this issue.\n\n"
+                "It ends when both sides have the same status. To use the board's status, run this on the board's host: "
+                f"{_command(conn, card, 'agent')}")
     fields, untaken = [f for f in lo.TEXT_FIELDS if f in _held_words(reason)], UNTAKEN in _held_words(reason)
     named, texts = _named(reason), [_NAMES[f] for f in fields]
     unsure = reason == MISMATCH and _priority_sent(conn, card)   # a release decides the priority too
@@ -753,8 +787,9 @@ def _say_holds(conn: sqlite3.Connection, transport: Any) -> None:
         "SELECT c.key, c.reason, c.comment_handle, s.remote_id FROM kanban_linear_out_conflict c JOIN "
         "kanban_linear_out_sent s ON s.kind = c.kind AND s.key = c.key WHERE c.kind = 'card' ORDER BY c.key").fetchall()
     for card, reason, handle, rid in rows:
-        if card in later or reason != MISMATCH and not _named(reason) or handle and not handle.startswith(_UNSAID):
-            continue   # its turn is later, no field is held, or it is said
+        named = reason == MISMATCH or _named(reason) or reason.endswith(lo.LOST)
+        if card in later or not named or handle and not handle.startswith(_UNSAID):
+            continue   # its turn is later, there is nothing to release, or it is said
         cid, _, refused = handle.removeprefix(_UNSAID).partition(":") if handle else (str(uuid.uuid4()), "", "")
         text = _hold_text(conn, transport, card, rid, reason)
         if refused == _digest(text):

@@ -232,7 +232,10 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
         identity.append(read_from)
     if fold and DB_NAME in written:
         try:
-            folded = _rs.fold_staged_copy(dest)
+            folded = _rs.fold_staged_copy(dest, source_home=home)
+        except _rs.OpenOccurrencesNotPortable as exc:
+            _discard(dest)
+            raise PairRefused(f"{db_src}: {exc}") from exc
         except _rs.RetiredJobsNotPortable as exc:
             _discard(dest)
             raise PairRefused(f"{db_src}: {exc}; nothing captured: {_KEPT_HINT}") from exc
@@ -759,6 +762,8 @@ def scrub(staged_root: Path, *, what: str = "export") -> None:
         if here.name == CRON_DIR and DB_NAME in filenames and not (here / DB_NAME).is_symlink():
             try:
                 folded = _rs.fold_staged_copy(here)
+            except _rs.OpenOccurrencesNotPortable as exc:
+                raise PairRefused(f"refusing {what}: {where}: {exc}") from exc
             except _rs.RetiredJobsNotPortable as exc:
                 raise PairRefused(f"refusing {what}: {where}: {exc}; {_KEPT_HINT}") from exc
             if not folded:

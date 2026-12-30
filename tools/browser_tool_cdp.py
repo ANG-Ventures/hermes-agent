@@ -7,6 +7,7 @@ from typing import Optional, Tuple
 
 from agent.proxy_bypass import loopback_request_kwargs
 from browser import named
+from terminal_backends.local import served_profile_child_env
 from tools.browser_tool_origin import origin_module as _origin
 
 
@@ -86,6 +87,13 @@ def _get_cdp_override() -> str:
     """
     _bt = _origin()
     return _resolve_cdp_override(raw) if (raw := _get_cdp_override_raw()) else ""
+
+
+def ordinary_exec_endpoint() -> str:
+    """Resolved endpoint ``browser_exec`` opens in a chat on no named browser: the operator's ``BU_CDP_*`` of the
+    served profile, which it takes first, then the override. May perform discovery, as :func:`_get_cdp_override`."""
+    env = served_profile_child_env(inherit_credentials=False)
+    return _resolve_cdp_override(env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or "") or _get_cdp_override()
 
 
 def _get_dialog_policy_config() -> Tuple[str, float]:

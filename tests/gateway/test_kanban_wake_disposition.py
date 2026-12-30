@@ -210,6 +210,20 @@ def test_operator_read_surfaces_a_human_handoff_only(extra, row):
     assert d.row == row and (d.verdict == SURFACE) == (row == "own_repo_review_operator_read")
 
 
+@pytest.mark.parametrize("extra, row", [
+    ({}, "own_repo_review_merge_hold"),
+    ({"prism_all_answered": True}, "own_repo_review_merge_hold"),
+    ({"pr_state": "dirty"}, "own_repo_review_red"),
+    ({"human_reviewer": False}, "own_repo_review_green_or_pending"),
+    ({"merge_hold": False}, "own_repo_review_human"),
+])
+def test_merge_hold_surfaces_a_human_handoff_only(extra, row):
+    """t_4759f1ab"""
+    payload = {"own_repo": True, "pr_state": "green", "human_reviewer": True, "merge_hold": True, **extra}
+    d = classify("review_requested", payload, PLAIN)
+    assert d.row == row and (d.verdict == SURFACE) == (row == "own_repo_review_merge_hold")
+
+
 def test_human_reviewer_keeps_the_dirty_and_all_answered_rows_and_surfaces_on_spend():
     dirty = {"own_repo": True, "pr_state": "dirty", "human_reviewer": True}
     assert classify("review_requested", dirty, PLAIN).row == "own_repo_review_red"

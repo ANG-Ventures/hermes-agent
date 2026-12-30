@@ -38,6 +38,7 @@ from urllib.parse import urlsplit
 
 from agent import retry_utils
 from agent.error_classifier import TRANSIENT_REASONS
+from agent.refused_routes import every_rung_refused
 from agent.turn_interrupt_exit import is_interrupt_requested
 from utils import is_unrouted_base_url
 
@@ -340,7 +341,7 @@ def auto_recover_after_exhaustion(
     )
     if offline is not None:
         return offline
-    if not ladder_eligible(agent, classified):
+    if not ladder_eligible(agent, classified) or every_rung_refused(agent, api_error):
         return None
     total = auto_recovery_cycles(agent)
     # With a store the chat's durable outage budget caps the cycles too, and the notice counts its

@@ -25,10 +25,16 @@ What the caller must keep (the lease wiring):
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import secrets
+import time
+from contextvars import ContextVar
 from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
 
 from fabric.contracts import wire
 from fabric.lease import HolderWord, sleep_counting_clock
+from gateway.relay.holder_switch import discord_holder
 
 HOLD_OP = "fabric_hold"
 #: Spec 4.3: a session host that loses the holder link for this long stops and releases its lease.
@@ -76,8 +82,106 @@ class HolderLink:
         return self._word if session_id in self._in_chat else HolderWord.NOTHING
 
 
+logger = logging.getLogger(__name__)
+
+#: The key of the reply being sent (:class:`SendOnce`); None outside one.
+_send_key: ContextVar[Optional[str]] = ContextVar("relay_send_key", default=None)
+
+
+#: For how long a reply whose outcome is not known is tried again under its key. Discord remembers a nonce
+#: for "a few minutes"; the holder remembers the key for as long as it runs.
+SEND_AGAIN_S = 240.0
+
+
+class SendOnce:
+    """For the relay adapter, behind a Discord holder (``platforms.discord.connection: holder``): one reply
+    carries one ``send_key`` through its first try, its retries and its plain-text fallback. The holder posts a
+    key once, and gives it to Discord as the message's nonce, which Discord posts once: a try that reached
+    Discord before the holder went down, and whose answer never came, is not posted a second time by the next
+    try (it was: the reply, then the same reply under "Response formatting failed").
+
+    That makes a try whose outcome is not known safe to make again, so it is, for ``SEND_AGAIN_S``, each time
+    the link is there: a reply written into a link that had gone dark was never posted and never sent again
+    until the gateway's next start. After that time the unknown outcome is returned as before.
+
+    A try that found no link wrote nothing, and is made again the same way, whole: the base sender's plain-text
+    fallback cut such a reply at 3,500 characters for good when the link came back while the fallback waited.
+
+    Not covered: a reply the delivery ledger sends again later ("Recovered reply") is another send with a key
+    of its own."""
+
+    async def _send_with_retry(self, *args: Any, **kwargs: Any) -> Any:
+        send = super()._send_with_retry  # ty: ignore[missing-attribute]  # the adapter's, after this mixin
+        if _send_key.get() is not None or discord_holder() is None:
+            return await send(*args, **kwargs)
+        token, until = _send_key.set(secrets.token_hex(16)), time.monotonic() + SEND_AGAIN_S
+        try:
+            result = await send(*args, **kwargs)
+            unknown = result if _outcome_unknown(result) else None
+            if unknown is None and not _no_link(result):
+                return result
+            while time.monotonic() < until and await self._link_again(until - time.monotonic()):
+                logger.warning("relay: a reply to %s %s; sent again under its key",
+                               args[0] if args else kwargs.get("chat_id"),
+                               "found no link to the holder" if _no_link(result) else "got no answer from the holder")
+                result = await send(*args, **kwargs)
+                if result.success:
+                    return result
+                if unknown is None and _outcome_unknown(result):
+                    unknown = result
+                await asyncio.sleep(1.0)  # a refusal at once, with the link said to be there: no spin
+            # Not known whether a try arrived: not a plain failure to the ledger. No try written: the last refusal.
+            return unknown or result
+        finally:
+            _send_key.reset(token)
+
+    @staticmethod
+    def _is_timeout_error(error: Optional[str]) -> bool:
+        """Inside a keyed send, a link that went with the frame written, and one that was not there, count as a
+        timeout does: the base sender then makes no plain-text fallback of its own, and the reply is tried again
+        above, under its key."""
+        from gateway.platforms.base import BasePlatformAdapter
+
+        return (_send_key.get() is not None and (_no_answer(error) or _not_connected(error))
+                ) or BasePlatformAdapter._is_timeout_error(error)
+
+    async def _link_again(self, wait_s: float) -> bool:
+        """Whether Discord has a link on this adapter's transport, waiting at most *wait_s* for one."""
+        transport = getattr(self, "_transport", None)
+        if not hasattr(transport, "wait_platform_ready"):
+            return False
+        await transport.wait_platform_ready("discord", wait_s)
+        return bool(transport.is_platform_ready("discord"))
+
+
+def _no_answer(error: Optional[str]) -> bool:
+    """The transport's words for a frame that was written and never answered. "not connected" is not among
+    them: then nothing was written."""
+    said = str(error or "").lower()
+    return any(words in said for words in ("timed out", "connection lost", "transport closed"))
+
+
+def _not_connected(error: Optional[str]) -> bool:
+    """The transport's words for a send with no link: nothing was written."""
+    return "relay transport not connected" in str(error or "").lower()
+
+
+def _no_link(result: Any) -> bool:
+    return not result.success and _not_connected(result.error)
+
+
+def _outcome_unknown(result: Any) -> bool:
+    """A send that failed with its frame written and no answer heard: it may have been posted."""
+    raw = getattr(result, "raw_response", None)
+    return not result.success and ((isinstance(raw, Mapping) and bool(raw.get("ambiguous"))) or _no_answer(result.error))
+
+
 def framed(adapter: Any, action: dict) -> dict:
-    """*action* as *adapter* sends it: itself, or with the frame header when the adapter has a holder link."""
+    """*action* as *adapter* sends it: itself, with the reply's ``send_key`` on a ``send`` of one
+    (:class:`SendOnce`), and with the frame header when the adapter has a holder link."""
+    key = _send_key.get()
+    if key is not None and action.get("op") == "send":
+        action = {**action, "send_key": key}
     link = getattr(adapter, "holder_link", None)
     header = link.header(action) if link is not None else None
     return action if header is None else {**action, "frame_header": header}

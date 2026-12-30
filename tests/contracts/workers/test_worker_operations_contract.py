@@ -239,6 +239,16 @@ def test_persist_operation_fences_before_the_payload_shape(backend, scope_a):
     assert last_sequence(backend, scope_a, epoch) == 0
 
 
+def test_a_billing_name_rides_the_main_report_only(backend, scope_a):
+    store, epoch = worker(backend, scope_a)
+    usage = {"model": "m", "billing_provider": "custom", "input_tokens": 1, "api_call_count": 1, "billing_name": "my-box"}
+    with refused("invalid_params"):
+        _persist(store, epoch, "usage.auxiliary", usage | {"task": "vision"})
+    _persist(store, epoch, "usage.main", usage)
+    (session,) = store.usage_analytics.usage_ledger(started_after=0)
+    assert [(row["task"], row["billing_name"]) for row in session["usage"]] == [("", "my-box")]
+
+
 def test_persist_operation_refuses_operations_outside_its_table_before_the_store(backend, scope_a):
     store, epoch = worker(backend, scope_a)
     stale = AuthorityEpoch(int(epoch) + 7)

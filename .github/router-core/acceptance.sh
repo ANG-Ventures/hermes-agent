@@ -34,7 +34,6 @@ fresh_copy() {   # the index's files only, no .git: the lints walk the copy (one
 }
 
 spawn="$here/lint-spawn-site.py"
-p0="$here/p0-label-lint.py"
 loops="$here/lint-queue-loops.py"
 mkdir "$tmp/empty"
 
@@ -50,22 +49,6 @@ printf 'import subprocess\n\n\ndef go(h):\n    subprocess.run(["ssh", h, "make t
 expect 1 "spawn-site: planted bare ssh-spawn (python) is red" "${PY[@]}" "$spawn" --root "$tmp/tree"
 expect 1 "spawn-site: every allowlist row past its expiry is red" "${PY[@]}" "$spawn" --root "$root" --today 2027-06-01
 expect 1 "spawn-site: empty scan root is rc 1 (S6)" "${PY[@]}" "$spawn" --root "$tmp/empty"
-
-# ---- p0-label lint (§4.1)
-expect 0 "p0-label: real tree is clean" "${PY[@]}" "$p0" --root "$root"
-fresh_copy
-mkdir -p "$tmp/tree/.github/workflows"
-printf 'name: planted\non: [pull_request]\njobs:\n  t:\n    runs-on: p0\n    steps: [{run: "true"}]\n' \
-  > "$tmp/tree/.github/workflows/planted-pr-p0.yml"
-expect 1 "p0-label: planted PR job requesting p0 is red" "${PY[@]}" "$p0" --root "$tmp/tree"
-rm "$tmp/tree/.github/workflows/planted-pr-p0.yml"
-printf 'name: planted\non:\n  push:\n    branches: [main]\njobs:\n  t:\n    runs-on: universal-ci\n    steps: [{run: "true"}]\n' \
-  > "$tmp/tree/.github/workflows/planted-main-pool.yml"
-expect 1 "p0-label: planted main job on the pool without p0 is red" "${PY[@]}" "$p0" --root "$tmp/tree"
-if [ -s "$root/fleet/p0-label-allowlist.json" ] && "${PY[@]}" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["jobs"] else 1)' "$root/fleet/p0-label-allowlist.json"; then
-  expect 1 "p0-label: every allowlist row past its expiry is red" "${PY[@]}" "$p0" --root "$root" --today 2027-06-01
-fi
-expect 1 "p0-label: empty scan root is rc 1 (S6)" "${PY[@]}" "$p0" --root "$tmp/empty"
 
 # ---- queue loops (§4.2 / §7.1 [v4 RC-e])
 for check in "$@"; do

@@ -1754,7 +1754,7 @@ def _dashboard_switch(monkeypatch, url):
     from hermes_cli.web_routers import models
     result = ModelSwitchResult(success=True, new_model="new", target_provider="custom", provider_changed=True,
                                base_url=url, api_mode="chat_completions", is_global=True)
-    monkeypatch.setattr(models, "_dashboard_code_skew_guard", lambda: None)
+    monkeypatch.setattr(models, "_dashboard_code_skew_guard", lambda profile=None: None)
     monkeypatch.setattr(models, "_prepare_main_assignment", lambda *a, **kw: (url, result))
     return asyncio.run(models.set_model_assignment(ModelAssignment(
         scope="main", provider="custom", model="new", base_url=url, confirm_expensive_model=True)))

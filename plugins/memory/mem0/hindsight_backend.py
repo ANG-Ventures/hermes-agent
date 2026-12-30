@@ -141,7 +141,7 @@ class LookupFailed(RuntimeError):
 class NotApplied(RuntimeError):
     """A delete that changed nothing; the message says why."""
 
-    not_applied = True   # for _write_failure_text
+    not_applied = True   # for save_text.write_failure_text
 
 
 class RecallBreaker:
@@ -548,6 +548,13 @@ class HindsightClient(_DirectRestMem0Client):
         facts, _ = self._facts(document_id=doc)
         return {"results": [{"id": doc, "event": "ADD"} for _ in facts]}
 
+    def _reads(self, path, body) -> bool:
+        return path == "/ext/fleet/memory-change" and (body or {}).get("action") == "history"
+
+    def history(self, memory_id) -> dict:
+        """Every edit, forget and delete by key of this memory and of what it was edited from and into, with their texts."""
+        return self._request("POST", "/ext/fleet/memory-change", body={"bank_id": self.bank, "id": str(memory_id), "action": "history"})
+
     def update(self, memory_id, text=None, metadata=None, timestamp=None, **kwargs):
         """Forget, restore, or erase a scrubbed secret: the only updates the plugin makes."""
         meta = metadata or {}
@@ -617,11 +624,17 @@ class HindsightClient(_DirectRestMem0Client):
     def _retire_route(self, doc: str, facts: List[dict], answer: str, **body) -> Optional[List[str]]:
         """``POST /ext/fleet/retire`` (hindsight/ext/fleet_ops.py): the ids it moved. None when it moved nothing and the facts are
         to be changed one by one: the store has no such route now, or one that takes no ``note`` (either can change at any
-        time, so every call asks), or the document or one of the facts is gone. An error has ``facts``, as ``_split`` gives them."""
+        time, so every call asks), or the document or one of the facts is gone. An error has ``facts``, as ``_split`` gives them.
+        A 200 without a list of ids, for a forget of ids that were asked, is no clear answer."""
         try:
             done = self._request("POST", "/ext/fleet/retire", body={"bank_id": self.bank, "document_id": doc, **body},
                                  missing_ok=True, timeout=_RETIRE_TIMEOUT_S)
-            return None if done is None else list(done[answer])
+            if done is None:
+                return None
+            moved = done[answer]
+            if not isinstance(moved, list) or not all(isinstance(i, str) for i in moved) or facts and not {f["id"] for f in facts}.issuperset(moved):
+                raise ValueError(f"a 200 whose {answer!r} is not a list of the ids")
+            return moved
         except Exception as e:
             if getattr(e, "no_route", False):
                 return None

@@ -24,7 +24,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Callable, Optional
-from gateway.relay.holder_switch import discord_holder, platform_blocks
+from gateway.relay.holder_switch import (
+    HOLDER_REDIAL_FIRST_S,
+    HOLDER_REDIAL_MAX_S,
+    discord_holder,
+    platform_blocks,
+)
 from hermes_cli.urllib_security import open_tls_or_loopback_url
 
 logger = logging.getLogger("gateway.relay")
@@ -890,6 +895,9 @@ def register_relay_adapter(force: bool = False, url: Optional[str] = None) -> bo
                 # went idle re-establishes its socket, which triggers the connector's
                 # buffered-flip drain on the new handshake.
                 reconnect=True,
+                # One gateway dials a holder, and its turns wait for the link: short windows, no fleet to spread.
+                **({"reconnect_backoff_s": HOLDER_REDIAL_FIRST_S, "reconnect_max_backoff_s": HOLDER_REDIAL_MAX_S}
+                   if discord_holder() else {}),
             )
         return RelayAdapter(config, placeholder, transport=transport)
 

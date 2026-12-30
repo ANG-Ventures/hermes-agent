@@ -201,7 +201,7 @@ present (may be `null`); the rest are included only when set.
 | `guild_id` | string | no | **Legacy alias, no longer read by the connector.** As of D-Q2.5c the connector reads and writes only `scope_id`; the gateway's agent-wide `SessionSource.to_dict()` still emits `guild_id` (mirrored to `scope_id`) for non-relay session persistence, so it may still appear on the wire but the connector ignores it. Do not depend on it. |
 | `parent_chat_id` | string | no | Parent channel when `chat_id` refers to a thread. |
 | `message_id` | string | no | Id of the triggering message (for pin/reply/react). |
-| `shared_session` | boolean | no | `true` when several people write in a chat typed `dm` (a Slack group DM). Without it the gateway takes that chat for one person's. Ignored for any other `chat_type`. |
+| `shared_session` | boolean | no | `true` when several people write in a chat typed `dm` (a Slack group DM). Without it the gateway takes that chat for one person's: the agent is not shown who writes, and stored turns carry the opener's name. Ignored for any other `chat_type`. |
 
 > `is_bot` (author-is-a-bot/webhook classification) exists on the gateway-side
 > dataclass but is **intentionally NOT on the wire** in v1 — it is not part of
