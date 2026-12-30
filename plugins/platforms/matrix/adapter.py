@@ -742,6 +742,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         self._room_identity_cached_at: dict[str, float] = {}
         self._room_identity_ttl_seconds = _env_number("MATRIX_ROOM_IDENTITY_TTL_SECONDS", 60.0, float)
         self._room_identity_cache_max = 256
+        self._group_dm_rooms: set[str] = set()   # rooms last counted at more than two members
         self._joined_rooms: set[str] = set()
         from collections import deque
         self._processed_events: deque = deque(maxlen=1000)  # event dedup, newest kept
@@ -2333,7 +2334,8 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         # bypass on) fails closed when the count is unknown.
         members = getattr(identity, "joined_member_count", None)
         source.shared_session = bool(is_dm and (members is None or members > 2))
-        source.shared_unproven = bool(is_dm and members is None)
+        # A failed count proves nothing about a room not known as a group DM; a known one is taken as last counted.
+        source.shared_unproven = bool(is_dm and members is None and room_id not in self._group_dm_rooms)
         source.members_counted_at = None if members is None else getattr(identity, "counted_at", None)
         if thread_id:
             await self._threads.mark_async(thread_id)  # covers real roots and synthetic ones alike
@@ -3081,6 +3083,16 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
             is_direct_account_data=is_direct, display_name=room_name or canonical_alias or room_id,
             has_explicit_name=has_explicit_name, chat_type="dm" if is_likely_dm else "room",
             conflict=bool(is_direct and has_explicit_name and (member_count is None or member_count > 2)), counted_at=counted_at)
+        # A request that started later may have answered first: the room goes by its count, not by the last answer to
+        # arrive, also when that newest count failed. Counted at the same moment, more members win. This message alone
+        # keeps its own answer when that says more people read along than the newest count does, or nothing.
+        newest = self._room_identities.get(room_id)
+        newest_count = newest.joined_member_count if newest is not None else None
+        late = newest is not None and (newest.counted_at or 0.0, newest_count or 0) > (counted_at, member_count or 0)
+        if is_likely_dm and member_count is not None and not (late and newest_count is not None):   # the last known count
+            (self._group_dm_rooms.add if member_count > 2 else self._group_dm_rooms.discard)(room_id)
+        if late:
+            return newest if member_count is not None and member_count <= (newest_count or 0) else identity
         if len(self._room_identities) >= self._room_identity_cache_max:
             oldest = min(self._room_identity_cached_at, key=self._room_identity_cached_at.get, default=None)
             if oldest:

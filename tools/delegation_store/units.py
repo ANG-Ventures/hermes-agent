@@ -705,14 +705,17 @@ def _left_marker(path: Path) -> Path:
     return db_path(path).with_name(f"{db_path(path).name}.off")
 
 
+def left_behind_unasked(path: Path) -> bool:
+    """Whether :func:`left_behind` is still to be asked. Reads neither the database nor the JSON file."""
+    return db_path(path).exists() and not _left_marker(path).exists()
+
+
 def left_behind(path: Path, registry: dict[str, Any], ended: Collection[str],
                 rules: Rules) -> dict[str, dict[str, Any]] | None:
-    """The first time the switch is ``off`` after ``shadow`` or ``on``: the records of the units that only the rows know
-    and that are not in an ``ended`` state. None when that was asked before, by any process, or there is no database.
+    """The first time the switch is ``off`` after ``shadow`` or ``on`` (:func:`left_behind_unasked`): the records of the
+    units that only the rows know and that are not in an ``ended`` state. None when another process answers meanwhile.
     The one read of the database in ``off``, of a copy. Raises when it cannot tell: ``TimeoutError`` while that can
     pass, else once. A record that no reader may use is left out: its unit takes no result in any mode."""
-    if not db_path(path).exists() or _left_marker(path).exists():
-        return None
     try:
         with _copy(path, SHORT_WAIT_MS) as conn:
             meta, rows = _meta(conn), conn.execute("SELECT delegation_id, body, sha256, in_file FROM delegation_units").fetchall()

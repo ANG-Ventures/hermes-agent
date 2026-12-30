@@ -371,7 +371,8 @@ What they do:
   Telegram deliveries (one JSON request on stdin: the job's id, how the run ended and its text, never a
   chat; exit 0 = delivered). The main computer answers it with `hermes cron deliver-run --from HOST`, which delivers
   to the chats of its own copy of the job; every message ends in `-# from HOST`, and no mention in it notifies anyone.
-  One delivery posts at most 10 messages; a longer output goes out as one file. It covers the script jobs
+  One delivery posts at most 10 messages over all chats of the job; a longer output goes out as one file per
+  chat, and a chat after the tenth is a delivery error. It covers the script jobs
   (`--lane script`) of a tick started with it: an agent job's result is queued for the gateway, which
   does not hand it over. The main computer's `suppress_warning_notifications` applies to those
   deliveries, this computer's does not. A `--named-rows-only` tick lets the next one start while its jobs
@@ -1497,7 +1498,10 @@ cron:
 cron:
   script_runner:
     enabled: false   # only a YAML boolean true hands the script lane to the runner
+    skew_drain_max_s: 7200   # after an update, wait this long for running scripts to finish; 0 = 120 s
 ```
+
+When an update changes code the runner has loaded, the runner starts no new script, waits for the running ones to finish and then restarts on the new code. The gateway ticks the script jobs in the meantime. Scripts still running after `skew_drain_max_s` seconds are terminated and re-run once. Keep it at or above `cron.script_timeout_seconds`, so that no script is cut before its own timeout. Stopping or restarting the runner itself does not wait: it terminates running scripts at once.
 
 ## Schedule formats
 

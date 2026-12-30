@@ -208,6 +208,7 @@ class GatewayInboundMixin(
             return None
 
         is_internal = bool(getattr(event, "internal", False))  # e.g. background-process notifications
+        await inbound_record.keep_last_count(self, source)
 
         # Ignored-channel guard runs FIRST — before startup-restore queueing, plugin hooks, auth,
         # and session setup — so an ignored channel can never reach pairing/auth/session state.

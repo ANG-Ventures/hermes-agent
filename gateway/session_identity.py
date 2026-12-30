@@ -179,12 +179,14 @@ def refresh_shared(entry: SessionEntry, source: Optional[SessionSource], alone: 
     """Turns the gateway or a client opens in a DM read from the stored origin whether several people write there.
     Set when the DM became a group DM, or a wake opened its session; cleared only by a message that proves one person
     is left (*alone*, ``counted_alone``): other sources that say "not shared" did not look. That count must be newer
-    than the last one applied: a message is resolved again after its turn, when somebody may have joined."""
+    than the last one applied: a message is resolved again after its turn, when somebody may have joined. Of two counts
+    made at the same moment the one that says "shared" wins, in either order."""
     if source is None or source.chat_type != "dm" or entry.origin is None:
         return False
     was, counted, last = entry.origin.shared_session, source.members_counted_at, entry.origin.members_counted_at
     newer = counted is not None and (last is None or counted > last)
-    flips = (alone and newer) if was else source.shared_session
+    # Nobody counted (Slack, a restored row) and nobody has: the flag may only be raised.
+    flips = (alone and newer) if was else source.shared_session and (newer or last is None or counted == last)
     if flips or newer:
         entry.origin = replace_source(entry.origin, shared_session=was != flips, members_counted_at=counted if newer else last)
     return flips

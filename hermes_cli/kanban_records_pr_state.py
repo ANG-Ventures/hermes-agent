@@ -406,6 +406,10 @@ def _lift(c, args, who, proof):
 
 
 def _change(c, args, who, proof):
+    # The landing reader trusts these rows. The webhook child and the lander present the operator token.
+    if proof != 'operator':
+        raise ValueError(f'records change-set: only the webhook child and the lander write a change, with the operator '
+                         f'token (you are {who}, {proof}); nothing written')
     repo, n = _pr_key(args.pr)
     head, base = _sha(args.head), _sha(args.merge_base)
     prefix, _, first = args.change_id.partition(':')

@@ -33,6 +33,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Optional
 
 from gateway.config import Platform, session_isolation_flags
+from hermes_cli.conversations import ConversationStoreUnavailable
 
 if TYPE_CHECKING:
     from gateway.session import SessionEntry, SessionSource
@@ -97,7 +98,10 @@ class SessionRoomShapeMixin:
         parts = str(key or "").split(":", 4)
         if len(parts) < 5:
             return None
-        canonical = self._matrix_route_key_as(key, entry, parts[3])
+        try:
+            canonical = self._matrix_route_key_as(key, entry, parts[3])
+        except ConversationStoreUnavailable:  # at load: this route stays as it is, the others load
+            return None
         return canonical if canonical and canonical != key else None
 
     def _adopt_room_shape_aliases(self, source: "SessionSource", session_key: str) -> int:

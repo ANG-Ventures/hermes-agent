@@ -98,10 +98,10 @@ CardAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
 
 ### CardAdapter.read_receipts [#card-adapter-read-receipts]
 
-Sign a receipt of each message of the owner in `raw`, the platform's own event. Call it only where the transport hands the event over, never with text or an event built here. Never raises.
+Sign a receipt of each message of the owner in `raw`, the platform's own event. Call it only where the transport hands the event over, never with text or an event built here. `read_back`: ask the platform's API for a message by chat and message id; a message it does not confirm gets no receipt. Never raises.
 
 ```python
-CardAdapter.read_receipts(reader: Callable[..., Iterable[dict]], raw: Any) -> None
+CardAdapter.read_receipts(reader: Callable[..., Iterable[dict]], raw: Any, read_back: Optional[owner_receipts.ReadBack] = None) -> None
 ```
 
 ### CardAdapter.note_inbound [#card-adapter-note-inbound]
@@ -476,10 +476,10 @@ PluginAdapter.read_intake(read: Callable[..., None], *args: Any) -> None
 
 ### PluginAdapter.read_receipts [#plugin-adapter-read-receipts]
 
-Sign a receipt of each message of the owner in `raw`, the platform's own event. Call it only where the transport hands the event over, never with text or an event built here. Never raises.
+Sign a receipt of each message of the owner in `raw`, the platform's own event. Call it only where the transport hands the event over, never with text or an event built here. `read_back`: ask the platform's API for a message by chat and message id; a message it does not confirm gets no receipt. Never raises.
 
 ```python
-PluginAdapter.read_receipts(reader: Callable[..., Iterable[dict]], raw: Any) -> None
+PluginAdapter.read_receipts(reader: Callable[..., Iterable[dict]], raw: Any, read_back: Optional[owner_receipts.ReadBack] = None) -> None
 ```
 
 ### PluginAdapter.note_inbound [#plugin-adapter-note-inbound]

@@ -835,6 +835,10 @@ import re as _re
 # Writers of tasks.status/assignee/priority/session_id or dispatch-intent
 # events that are NOT guarded, each with the reason it is execution lane.
 EXECUTION_LANE = {
+    "_release_pidless_claim": (
+        "callers: kanban_dispatcher_gone.recover ONLY (the dispatcher tick's reclaim phase). Hands back a "
+        "claim whose dispatcher process is gone and whose run has no worker on this host; no chat surface "
+        "reaches it"),
     "record_foreign_action": (
         "callers: _home_session_guarded's wrapper ONLY, after check_home_session "
         "returned an explicit --takeover/foreign_ok override for this card and "

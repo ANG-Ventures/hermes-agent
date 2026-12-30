@@ -323,14 +323,18 @@ def sync_after_commit(conn: sqlite3.Connection) -> int:
 
 
 # ── full resync / drift report (backfill + daily cron) ──────────────────────
-def _board_rows(path: Path) -> tuple[list, int]:
+def _board_rows(path: Path) -> tuple[list, int, bool]:
+    """``(its stamped cards, its last event, whether it has the home columns)``. A board that nothing has opened for
+    writing since those columns came has none, and so no recorded home: its cards go by their session."""
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
-        top = conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0]
-        rows = conn.execute(_ROW_SQL + " WHERE t.session_id IS NOT NULL "
+        top, migrated = conn.execute("SELECT COALESCE(MAX(id), 0), EXISTS (SELECT 1 FROM pragma_table_info('tasks') "
+                                     "WHERE name = 'home_conversation_id') FROM task_events").fetchone()
+        sql = _ROW_SQL if migrated else _ROW_SQL.replace("t.home_kind, t.home_conversation_id", "NULL, NULL")
+        rows = conn.execute(sql + " WHERE t.session_id IS NOT NULL "
                             "AND t.session_id != ''").fetchall()
-        return rows, int(top)
+        return rows, int(top), bool(migrated)
     finally:
         conn.close()
 
@@ -342,10 +346,11 @@ def resync(*, check_only: bool = False) -> dict:
     ``(board, task_id) -> (session_id, status, title)``.  ``missing`` = on a
     board but not indexed, ``extra`` = indexed but gone/unstamped on the
     board, ``stale`` = both but different.  Display-only fields
-    (last_comment / last_activity) are refreshed but not counted.
+    (last_comment / last_activity) are refreshed but not counted.  ``unmigrated``
+    names the boards without the home columns; they are indexed all the same.
     """
     report: dict = {"boards": 0, "rows": 0, "missing": 0, "extra": 0,
-                    "stale": 0, "errors": [], "samples": []}
+                    "stale": 0, "errors": [], "unmigrated": [], "samples": []}
     path = index_path()
     exists = path.is_file()
     if check_only and not exists:
@@ -358,11 +363,13 @@ def resync(*, check_only: bool = False) -> dict:
         seen_boards = set()
         for slug, bpath in dbs:
             try:
-                rows, top = _board_rows(bpath)
+                rows, top, migrated = _board_rows(bpath)
             except sqlite3.Error as exc:
                 report["errors"].append(f"{slug}: {exc}")
                 continue
             seen_boards.add(slug)
+            if not migrated:
+                report["unmigrated"].append(slug)
             report["boards"] += 1
             report["rows"] += len(rows)
             want = {r[0]: tuple(r[1:6]) for r in rows}

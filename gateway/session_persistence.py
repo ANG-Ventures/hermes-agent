@@ -259,6 +259,7 @@ class ConversationWriter:
         self._written: dict[str, tuple] = {}
         self._file: Optional[tuple[int, int]] = None
         self._renames_read: Optional[tuple] = None
+        self._preflight = conversations.BackfillPreflight()
         self._tell(lambda: None)  # the first switch read imports the board's config reader: here, not in a save
 
     def _tell(self, change: Callable[..., None], *args: Any) -> None:
@@ -417,9 +418,10 @@ class ConversationWriter:
             self._renames_read = None
             conversations.ensure()
         self._follow_recorded_renames()
-        self._write_list(waiting, routes)
+        skip = self._backfill_skips(routes, waiting, saved)
+        self._write_list(waiting, routes, skip)
         due = [(key, route) for key, route in routes.items()
-               if key in saved and route is not None and self._written.get(key) != route.row()]
+               if key in saved and key not in skip and route is not None and self._written.get(key) != route.row()]
         for key, route in sorted(due, key=lambda item: item[1].used_at, reverse=True):  # as in _list_sessions
             self._attempt(self._record, key, route, routes)
         for key in self._written.keys() - routes.keys():
@@ -432,16 +434,30 @@ class ConversationWriter:
             logger.warning("gateway.session: %d changes that were waiting for the conversation store were lost: their "
                            "sessions lead to no conversation, or a chat got a second id", lost)
 
-    def _write_list(self, waiting: list[_Transition], routes: dict[str, Optional[_Route]]) -> None:
+    def _backfill_skips(self, routes, waiting, saved) -> set[str]:
+        home = getattr(self._store, "_routing_home", None)
+        if not home or record_switch.mode("conversation_address") == "off":
+            return set()
+        candidates = [(k, r) for k, r in routes.items() if k in saved and r and self._written.get(k) != r.row()]
+        for item in waiting:
+            if isinstance(item, _Installed):
+                candidates.append((item.key, item.route))
+            elif isinstance(item, _Moved):
+                candidates.extend((item.new_key, r) for _, r in item.old)
+        return self._preflight.skips(home, ((self._profile_of(k), k, r) for k, r in candidates))
+
+    def _write_list(self, waiting: list[_Transition], routes: dict[str, Optional[_Route]], skip: set[str]) -> None:
         for item in waiting:
             with self._cv:
                 if item not in self._waiting:
                     continue  # dropped from a full list, or told anew under a new name: the next pass has that one
             if isinstance(item, _Moved):
+                if item.new_key in skip:
+                    continue  # it waits: no later pass can tell from the routes which rows are one conversation
                 self._attempt(self._fold, item, routes)
             elif isinstance(item, _Renamed):
                 self._attempt(self._rename, item.rename, True)
-            elif self._written.get(item.key) != item.route.row():
+            elif isinstance(item, _Installed) and item.key not in skip and self._written.get(item.key) != item.route.row():
                 self._attempt(self._record, item.key, item.route, routes)
             with self._cv, contextlib.suppress(ValueError):  # gone meanwhile, as above
                 self._waiting.remove(item)
@@ -519,12 +535,11 @@ class ConversationWriter:
             self._settle_conflict(key, exc, upsert, routes)
         self._written[key] = route.row()
 
-    @staticmethod
-    def _settle_conflict(key: str, exc: conversations.ConversationConflict, upsert: Callable[..., str],
+    def _settle_conflict(self, key: str, exc: conversations.ConversationConflict, upsert: Callable[..., str],
                          routes: dict[str, Optional[_Route]]) -> None:
         own, holder = exc.conversation_id, exc.holder_id
-        row = conversations.get(holder)
-        if row is not None and row.session_key in routes:
+        # A route of this store holds it only in the same profile: every gateway calls its own profile ``agent:main``.
+        if (row := conversations.get(holder)) and row.session_key in routes and self._profile_of(row.session_key) == row.profile:
             # Two live routes name one chat. The holder keeps the address; nothing is merged, they may split again.
             second = upsert(addressed=False)
             logger.warning("gateway.session: routes %s and %s name one chat: conversation %s has its address, %s "
@@ -1309,13 +1324,12 @@ class SessionPersistenceMixin(SessionStoreHost):
         store = self._persistence_for_key(entry.session_key)
         try:
             row = store.sessions.get(entry.session_id) if store is not None else None
-        except (sqlite3.Error, *STORE_FAILURES):
+            platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
+            source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
+            same = source is not None and source.platform == platform
+            return source if same and self._generate_session_key(source) == entry.session_key else None
+        except (sqlite3.Error, conversations.ConversationStoreUnavailable, *STORE_FAILURES):
             return None
-        platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
-        source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
-        if source is None or source.platform != platform:
-            return None
-        return source if self._generate_session_key(source) == entry.session_key else None
 
     def _import_legacy_sessions_json_into(
         self, entries: dict[str, Any], held: dict[str, Any], db_had_entries: bool, *, db_loaded: bool = True,

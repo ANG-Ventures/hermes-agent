@@ -49,7 +49,7 @@ HERMES_DESKTOP_MANAGED=1 pnpm run dist:mac
 The stamp then records `adminManagedUpdates: true` and `updateMechanism: external`,
 and both are baked into the app. The app never checks for an update (its own or a
 connected machine's), shows no update notice, button or menu entry, and refuses
-an update request in Electron. Settings ▸ About says who installs updates. Because
+an update request in Electron. `/update` in a chat says who installs updates. Settings ▸ About says who installs updates. Because
 the mechanism is `external`, `hermes update` does not replace the app and the app
 does not uninstall itself. A Windows release package carries no App Installer
 auto-update registration. No setting, runtime variable or file turns updates back

@@ -16,7 +16,8 @@ Known limits, accepted rather than handled:
 - This covers pruning only: a screen or log that fails while the snapshot is still being copied can still fail it.
 - Only an ``Exception`` is contained: Ctrl-C or a kill during the prune still ends the update.
 - The prunes a person asks for (``/backup snapshot prune``, and the newest-20 rule after a manual snapshot) go by age
-  and by the manifest's own record of soundness; they judge no manifest that lacks the record.
+  and by the manifest's own record of soundness; they judge no manifest that lacks the record. A folder without a
+  manifest.json is not a snapshot to them: it is never deleted and takes no snapshot's place.
 
 Soundness. A snapshot is counted toward retention only when it is a recovery point (:func:`is_sound`). One that is
 not (a database copy failed or was left out for its size, or it holds a file a restore refuses) is kept for
@@ -28,11 +29,12 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from hermes_cli.backup_restore import snapshot_faults
 
@@ -53,6 +55,22 @@ def contained(root: Path) -> Iterator[None]:
     except Exception:
         with suppress(Exception):  # a logging handler can raise too, e.g. on a closed stderr
             logger.warning("Snapshot prune stopped in %s", root, exc_info=True)
+
+
+def _newest_mtime(path: Path) -> Optional[float]:
+    """Newest lstat mtime over path and everything under it; None when any entry is unreadable."""
+    try:
+        newest = path.lstat().st_mtime
+        for dirpath, dirnames, filenames in os.walk(path, onerror=_raise_walk_error):
+            for name in dirnames + filenames:
+                newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
+    except OSError:
+        return None
+    return newest
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
 
 
 def _say(line: str) -> None:

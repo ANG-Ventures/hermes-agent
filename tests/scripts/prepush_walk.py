@@ -27,7 +27,8 @@ from scripts.check_no_tmp_literals import _BASELINE as _TMP_BASELINE
 from tests.scripts.test_code_health_cli import REPO, _load_checker
 
 _CHECK = _load_checker()
-BLOCKING = [name for name in _CHECK._CHECKS if name not in _CHECK._ADVISORY_IN_CI]
+# census: 140 CPU seconds a run, and its lines are compared in tests/scripts/test_check_census_tests.py.
+BLOCKING = [name for name in _CHECK._CHECKS if name not in _CHECK._ADVISORY_IN_CI and name != "census"]
 PARTS = 6
 # CPU seconds of a check over the four runs, where it is more than some 30 (2026-12-30): what deals the checks out evenly.
 _COST = {"kanban-board-access": 226, "boundary": 200, "loop-hold": 108, "agent-pause": 96, "backend-imports": 84,

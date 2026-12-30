@@ -83,7 +83,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts.run_tests import slots
 from scripts.run_tests.split import plan_chunks
-from scripts.run_tests_launch import retry_alone, retry_failed, runner_scratch_root as _runner_scratch_root, start_pytest
+from scripts.run_tests_launch import (
+    outcomes_of, parse_pytest_summary as _parse_pytest_summary, read_outcomes, refuse_unproven_exit_0, retry_alone,
+    retry_failed, runner_scratch_root as _runner_scratch_root, start_pytest,
+)
 
 
 def _sweep_killed_run_roots(root: str) -> None:
@@ -103,7 +106,10 @@ def _rmtree_force(path: str) -> None:
         try:
             os.chmod(os.path.dirname(p) if fn is os.rmdir or fn is os.listdir else p, 0o700)
             os.chmod(p, 0o700)
-            fn(p)
+            if fn is os.open:  # an unreadable directory: os.open(p) needs flags, and the walk skips it
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                fn(p)
         except OSError:
             pass
     shutil.rmtree(path, onerror=_chmod_retry)
@@ -1250,6 +1256,7 @@ def _run_one_file(
     file_timeout: float,
     retries: int = 0,
     idle_timeout: float | None = None,
+    report_flaky: bool = True,
 ) -> tuple[Path, int, str, dict[str, int], float]:
     """Run ``python -m pytest <file> <pytest_args>`` in a fresh subprocess.
 
@@ -1258,11 +1265,14 @@ def _run_one_file(
     ``retries`` > 0 enables the one-shot flake retry: a non-zero exit is
     re-run in a fresh subprocess; if the re-run passes, the file counts as
     passed but the output is prefixed with a FLAKY banner and the file/output
-    are recorded in ``_FLAKY_RESULTS`` so the summary can call it out. A
-    deterministic failure fails every attempt, and a re-run in which no test
-    passed leaves the failure standing (retry_failed).
+    are recorded in ``_FLAKY_RESULTS`` so the summary can call it out (not with
+    ``report_flaky=False``: a pooled batch's failure may still stand). A
+    deterministic failure fails every attempt, and a re-run in which the failed
+    tests did not pass leaves the failure standing (retry_failed).
 
-    ``summary_counts`` is the result of ``_parse_pytest_summary(output)`` —
+    ``summary_counts`` holds the outcomes pytest recorded (run_tests_launch), or
+    those in its output when it died before it could. An exit 0 or 5 without that
+    record is a failure, whatever the output says.
 
     pytest exit codes (https://docs.pytest.org/en/stable/reference/exit-codes.html):
         0 = all tests passed
@@ -1291,6 +1301,7 @@ def _run_one_file(
         file, rc, output, summary, subproc_wall = _run_one_file_once(
             file, pytest_args, repo_root, file_timeout, *_extra
         )
+    rc, output, summary = refuse_unproven_exit_0(rc, output, summary)
     attempt = 0
     # A worker killed by signal (OOM, SIGKILL) is a runaway, not a flake:
     # relaunching it doubles the damage while the first tree is still being reaped.
@@ -1304,8 +1315,8 @@ def _run_one_file(
         first_output = output
         with slots.worker_slot(os.getcwd()):
             rc, output, summary, subproc_wall2 = retry_failed(
-                lambda args: _run_one_file_once(file, args, repo_root, file_timeout, *_extra),
-                pytest_args, (rc, output, summary), _junit_path(file, repo_root))
+                lambda: _run_one_file_once(file, pytest_args, repo_root, file_timeout, *_extra),
+                (rc, output, summary), _junit_path(file, repo_root))
         subproc_wall += subproc_wall2
         if rc == 0:
             output = (
@@ -1314,13 +1325,18 @@ def _run_one_file(
                 f"--- first-attempt output ---\n{first_output}\n"
                 f"--- retry output ---\n{output}"
             )
-            with _flaky_lock:
-                _FLAKY_RESULTS.append((file, output))
-            if os.environ.get("GITHUB_ACTIONS") == "true":
-                # The run stays green; the annotation keeps the flake on the run page.
-                print(f"::warning title=FLAKY test file::{_format_file(file, repo_root)} failed once and "
-                      "passed on its in-job retry; the first attempt's output is in the job log", flush=True)
+            if report_flaky:
+                _record_flaky(file, output, repo_root)
     return file, rc, output, summary, subproc_wall
+
+
+def _record_flaky(file: Path, output: str, repo_root: Path) -> None:
+    with _flaky_lock:
+        _FLAKY_RESULTS.append((file, output))
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        # The run stays green; the annotation keeps the flake on the run page.
+        print(f"::warning title=FLAKY test file::{_format_file(file, repo_root)} failed once and "
+              "passed on its in-job retry; the first attempt's output is in the job log", flush=True)
 
 
 # Per-file junit (CI efficiency spec I4): when set, every file's FINAL attempt
@@ -1519,6 +1535,9 @@ def _run_one_file_once(
         env["PYTEST_DEBUG_TEMPROOT"] = temproot
         own_args.append(f"--basetemp={private_basetemp}")
     env[slots.WORKER_SLOT_ENV] = "1"
+    record = Path(temproot, "outcomes.json")
+    # "-p" alone in sys.argv reads as a profile flag to hermes code under test (hermes_cli.relaunch copies it)
+    own_args += ["-pscripts.run_tests_launch", f"--record-outcomes={record}"]
     # Options go before a literal "--": pytest reads everything after it as a path.
     cut = pytest_args.index("--") if "--" in pytest_args else len(pytest_args)
     args = [*pytest_args[:cut], *own_args, *pytest_args[cut:]]
@@ -1577,6 +1596,7 @@ def _run_one_file_once(
         output +=  "\n"
     finally:
         _kill_detached_leftovers(temproot)
+        recorded = read_outcomes(record)
         # Delete the temp root for this attempt. Nothing reads it after the
         # subprocess exits. More than 3000 of them fill the disk of the
         # runner over one suite. Permission fixtures leave read-only dirs
@@ -1590,7 +1610,7 @@ def _run_one_file_once(
         # status the failure dump shows only a green pytest summary.
         output += f"(pytest child exit status {rc})\n"
 
-    summary: dict = _parse_pytest_summary(output)
+    summary = outcomes_of(rc, recorded, output)
     if timed_out:
         # The per-file wall ceiling fired and we SIGKILL'd pytest. A killed
         # pytest never prints its `=== N passed ... ===` summary, so the
@@ -1764,39 +1784,6 @@ def _last_test_reached(output: str) -> str | None:
     for m in re.finditer(r"^(\S+::\S+)\s", output, re.MULTILINE):
         last = m.group(1)
     return last
-
-
-def _parse_pytest_summary(output: str) -> dict[str, int]:
-    """Extract per-file test pass/fail/skip counts from pytest output.
-
-    pytest prints a summary line like ``12 passed, 3 skipped, 1 failed in 2.1s``
-    as the last non-empty line before the short test summary.  We scrape that
-    line for the individual counts so the progress display can show test-level
-    granularity instead of just file-level pass/fail.
-
-    Returns a dict with keys ``passed``, ``failed``, ``skipped``, ``errors``,
-    ``xfailed``, ``xpassed`` (only keys found in the output are present).
-    """
-    result: dict[str, int] = {}
-    # Walk backwards from the end — the summary line is always near the tail.
-    for line in reversed(output.splitlines()):
-        line = line.strip()
-        if not line:
-            continue
-        # Match "N passed", "N failed", "N skipped", "N errors", "N xfailed", "N xpassed"
-        for m in re.finditer(r"(\d+)\s+(passed|failed|skipped|errors|xfailed|xpassed)", line):
-            result[m.group(2)] = int(m.group(1))
-        # Also match "N error" (singular — pytest uses this sometimes).
-        for m in re.finditer(r"(\d+)\s+error\b", line):
-            result.setdefault("errors", result.get("errors", 0) + int(m.group(1)))
-        if result:
-            # Found the counts line — done.
-            break
-        # Stop at the short test summary header (if any) — everything above
-        # that is individual failure details, not the counts line.
-        if line.startswith("FAILED") or line.startswith("SHORT TEST SUMMARY"):
-            break
-    return result
 
 
 def _describe_interpreter_crash(rc: int, output: str) -> Optional[str]:
@@ -2370,8 +2357,8 @@ _FAILURE_BUCKETS: dict[str, tuple[str, Callable[[str, dict[str, int]], str]]] = 
         lambda out, s: _format_timeout_verdict(out, s),
     ),
     "crashed": (
-        "where the interpreter CRASHED mid-run (native fault — a real bug, not a "
-        "collection error; the tests that did run are not counted)",
+        "where the interpreter CRASHED mid-run (a native fault, or a test that ended "
+        "the process — a real bug, not a collection error; the tests that did run are not counted)",
         lambda out, _s: out.splitlines()[0],
     ),
     "collect": (
@@ -3213,7 +3200,7 @@ def main() -> int:
             )
             with slots.worker_slot(os.getcwd()):
                 rc2, out2, summ2, wall2 = retry_alone(
-                    _run_one_file_once, fpath, old_summary, repo_root, args.file_timeout, args.idle_timeout)
+                    _run_one_file_once, fpath, old_summary, repo_root, args.file_timeout, args.idle_timeout, _junit_path(fpath, repo_root))
             idx = next(i for i, (f, s) in enumerate(all_summaries)
                        if f == fpath and s is old_summary)
             all_summaries[idx] = (fpath, summ2)

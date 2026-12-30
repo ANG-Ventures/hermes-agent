@@ -43,6 +43,10 @@ Hardening invariants — each guards a real failure; don't weaken without answer
   skips past-grace misses with a logged reason. Never drop a slot silently (#107485).
 - Per-home tick lock `<home>/cron/.tick.lock` prevents duplicate ticks across processes for
   that profile's store; never a `~/.hermes/...` literal.
+- **One owner of the script lane at a time** (`cron/lanes.py`). While the script runner drains for a
+  deploy the gateway leaves the lane to the next runner (`runner_handing_over`), and takes it itself
+  at `RUNNER_HANDOVER_MAX_S`, or sooner when the draining heartbeat goes stale. A slot that came due
+  in that wait still runs once, also for a job that never catches up (`late_from_handover`).
 - **Headless ticks refuse, never spawn.** `hermes cron tick` (system crontab / external scheduler)
   calls `tick(headless=True)`; `cron/scheduler_gateway_gate.py` skips agent jobs when discovery
   says no gateway owns the home (`last_fire_error` stamped, one warning per tick, due instant

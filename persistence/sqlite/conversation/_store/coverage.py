@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Collection
 from typing import Any, Optional
+from session_rules.shared_turns import SHARED_TURN, shared_mark
 from session_rules.turns import MESSAGE_UID, message_uid_or_none
 from persistence.sqlite.conversation._store.sql_common import _id_chunks, _placeholders
 from persistence.sqlite._holder import StoreHolder
@@ -290,10 +291,13 @@ def _same_version(holder: StoreHolder, row, held: dict[str, Any]) -> bool:
     """Check both directions: an absent sidecar must not erase one written in the meantime."""
     from persistence.sqlite.conversation._store.transcript_repair import REPLAY_SIDECARS
     serialized = _serialized_message_row(holder, row["session_id"], held, float(row["timestamp"] or 0))
+    stored = _decode_display_metadata(row["display_metadata"])
+    if (mark := shared_mark(held)) is not None:   # a compaction moves this mark between rows: not another version
+        stored = {**(stored or {}), SHARED_TURN: mark}
     return (message_uid_or_none(held) == row[MESSAGE_UID]
             and (row["tool_name"] or None) == (held.get("tool_name") or None)
             and (row["display_kind"] or None) == (held.get("display_kind") or None)
-            and _decode_display_metadata(serialized["display_metadata"]) == _decode_display_metadata(row["display_metadata"])
+            and _decode_display_metadata(serialized["display_metadata"]) == stored
             and all(serialized[col] == row[col] for col in ("api_content", *REPLAY_SIDECARS)))
 
 

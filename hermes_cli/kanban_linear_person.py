@@ -43,6 +43,8 @@ REFUSED = "linear_comment_put_back_refused"   # the event of :func:`give_up`
 # The last word of a hold's reason: only the person changed the text, and the board cannot take it (judge).
 UNTAKEN = "untaken"
 RELEASE_REFUSED = "linear_release_refused_text"
+LOST_RECORD = "linear_release_record_lost"   # only the board's side may be released: :func:`release_unrecorded`
+LOST_PERSON_EDITS = "linear_release_record_lost_person_edits"
 MISMATCH = "readback_mismatch"            # a hold: Linear took the send and does not show it, and no text says why
 # The capture generation at which :func:`put_back` made a comment unsent. While that is its newest one, nothing else did.
 PUT_BACK = "kanban_linear_out_put_back"
@@ -621,7 +623,25 @@ def _judge_again(conn: sqlite3.Connection, transport: Any, rev: lo.Revision, rem
             _end_hold(conn, rev.key, f"the {' and the '.join(texts)} here in Linear and on the kanban board are the same now"
                       if texts else "nothing is left to release")
             if moved:   # the poll could not record it over the hold that ends here
-                lo.status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"])
+                lo.status_request(conn, rev.key, rev.payload["state"]["status"], remote["status_request"],
+                                  remote.get("record_lost"))
+
+
+def release_unrecorded(transport: Any, card: str, rid: Optional[str], reason: str, stands: str) -> Optional[dict]:
+    """The part of ``linear-release`` for a held ``card`` whose issue has no record of ours, which no flush writes for a held
+    card. None: it has one, and the release goes on as ever. Else what Linear holds, once our record is there again: only
+    ``agent`` may stand, for nothing says any more which of Linear's values a person set. A refusal sends nothing."""
+    held = getattr(transport, "unrecorded", lambda *_: None)(rid, reason) if rid else None
+    if held is None:
+        return None
+    if transport.person_edits:
+        raise lo.LinearOutRefused(LOST_PERSON_EDITS, f"refused: {card}'s Linear issue lost our record, and a board with "
+                                  f"{settings.PERSON_EDITS_KEY} has no release for that. Nothing changed")
+    if stands != "agent":
+        raise lo.LinearOutRefused(LOST_RECORD, f"refused: {card}'s Linear issue lost our record, so nothing says any more which "
+                                  "of its values a person set. Edit the card to what should stand, then release it with "
+                                  "--stands agent. Nothing changed")
+    return transport.record_again(card, rid, held, reason)
 
 
 def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, first: dict, stands: str) -> dict:
@@ -673,7 +693,16 @@ def release(conn: sqlite3.Connection, transport: Any, card: str, reason: str, fi
         whose = "the board's" if stands == "agent" else "this issue's"
         kept = " and ".join(_named(reason)) or ("text and priority" if held_priority else "text")
         _end_hold(conn, card, f"it was released with `--stands {stands}`, which keeps {whose} {kept}")
-    return found
+    return {**found, "over": " and ".join(_NAMES[f] for f in take)}
+
+
+def going_over(conn: sqlite3.Connection, card: str, lost: bool) -> str:
+    """What the flush after an agent release of ``card`` sends over Linear's, for the release to say. ``lost``: beside a lost
+    record, where the priority is named always. On a ``person_edits`` board :func:`release` says what it decided."""
+    mine = _guards(conn, card, lo._text_values(lo._guarded(lo._payload("card", card, cap._state(conn, "card", card))) or {}))
+    conf = _stored(conn, card)[0]
+    over = " and ".join(_NAMES[f] for f in lo.GUARDED if mine[f] != conf[f])
+    return f"{over or 'nothing'}; the priority is the same on both sides" if lost and "priority" not in over else over
 
 
 # --- a hold is said in Linear -----------------------------------------------------------------------------------------
@@ -686,6 +715,12 @@ def _command(conn: sqlite3.Connection, card: str, stands: str) -> str:
 
 
 def _hold_text(conn: sqlite3.Connection, transport: Any, card: str, rid: str, reason: str) -> str:
+    if reason.endswith(lo.LOST):
+        return ("On hold: The kanban board's record on this issue was lost, and the status here in Linear is not the one on the "
+                "board, so nothing says which side changed it. Nothing was overwritten: this issue keeps its status and the board "
+                f"keeps its own. Until the hold ends, changes on the board to {card} do not reach this issue.\n\n"
+                "It ends when both sides have the same status. To use the board's status, run this on the board's host: "
+                f"{_command(conn, card, 'agent')}")
     fields, untaken = [f for f in lo.TEXT_FIELDS if f in _held_words(reason)], UNTAKEN in _held_words(reason)
     named, texts = _named(reason), [_NAMES[f] for f in fields]
     unsure = reason == MISMATCH and _priority_sent(conn, card)   # a release decides the priority too
@@ -780,8 +815,9 @@ def _say_holds(conn: sqlite3.Connection, transport: Any) -> None:
         "SELECT c.key, c.reason, c.comment_handle, s.remote_id FROM kanban_linear_out_conflict c JOIN "
         "kanban_linear_out_sent s ON s.kind = c.kind AND s.key = c.key WHERE c.kind = 'card' ORDER BY c.key").fetchall()
     for card, reason, handle, rid in rows:
-        if card in later or reason != MISMATCH and not _named(reason) or handle and not handle.startswith(_UNSAID):
-            continue   # its turn is later, no field is held, or it is said
+        named = reason == MISMATCH or _named(reason) or reason.endswith(lo.LOST)
+        if card in later or not named or handle and not handle.startswith(_UNSAID):
+            continue   # its turn is later, there is nothing to release, or it is said
         cid, _, refused = handle.removeprefix(_UNSAID).partition(":") if handle else (str(uuid.uuid4()), "", "")
         text = _hold_text(conn, transport, card, rid, reason)
         if refused == _digest(text):
@@ -1046,6 +1082,56 @@ class PersonEdits:
         """Linear's description under the card's own ``header``. One with no line end (a card created without a body) gets a
         blank line, or the first words of ``text`` would be part of it; ``lo._linear_text`` takes that off again."""
         return header + (lo.HEADER_GAP if header and text and not header.endswith("\n") else "") + text
+
+    def unrecorded(self: Any, rid: str, reason: str) -> Optional[dict]:
+        """The issue ``rid`` of a held card when it has no record of ours, or only the empty one of :meth:`record_again`. That
+        one is enough to release a hold for a status by."""
+        from hermes_cli.kanban_linear_transport import TransportRefused, linear_id
+        try:
+            issue = self._issue(linear_id(rid))
+        except TransportRefused:   # in another team: no text to release either
+            return None
+        record = (self._meta(issue) or {}).get("card")
+        return None if record and (record.get("title") or reason.startswith("status_request ")) else issue
+
+    def record_again(self: Any, card: str, rid: str, issue: dict, reason: str) -> dict:
+        """Write a record on ``issue``, which lost ours, and return what :meth:`read` says of the issue with it. It names no text:
+        the next flush sends the card and makes it whole, and until then only an agent release may follow
+        (:meth:`unrecorded`). Everything that refuses comes before the write."""
+        from hermes_cli.kanban_linear_transport import SCHEMA, LinearError, TransportRefused
+        iid, state = issue["id"], cap._state(self.conn, "card", card) or {}
+        ours, theirs = str(state.get("status")).capitalize(), self._native_values(issue)[0]
+        if ours != theirs or reason.startswith("status_request "):
+            raise lo.LinearOutRefused("linear_status_request", f"refused: {card}'s Linear issue lost our record, so nothing says "
+                                      f"which side moved the status (Linear: {theirs}, board: {ours}). Give both the same status "
+                                      "and run linear-sync; if the card is still held, release it again. Nothing changed")
+        try:
+            if not lo.included(self.conn, card):
+                raise TransportRefused("card_not_included")
+            bare, record, rest = self._recorded(issue)
+            if not self._complete_attachments(bare) or record is None and self._foreign_record(bare):
+                raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never a new one over it
+            own = {"native": iid, "native_kept": {}} if self._native_issue(card) == iid else {}
+            entry = {"id": card, "title": "", "body": ""}
+            if self.large:   # there no comment is written beside a record without them, and older ones would stop the card
+                entry.update(status=state["status"], priority=state["priority"])
+            meta = {"schema": SCHEMA, "task_id": card, **rest, **own, "card": entry}
+            with_it = {"url": self._url(card), "creator": {"id": self.me}, "metadata": meta}
+            self._pre = {"comment": {}, "issue": {iid: issue if record else {
+                **bare, "attachments": {**bare["attachments"], "nodes": [*bare["attachments"]["nodes"], with_it]}}}}
+            try:
+                found = self.read("card", rid)
+            finally:
+                self.end_batch()
+            if found is None or found.get("ack_behind") or "ack_issue" in found and not found["ack_observed"] \
+                    or self._issue(iid) != issue:
+                raise TransportRefused("issue_not_stable")
+            if record is None:
+                self._put_meta(iid, card, meta)
+        except (TransportRefused, LinearError) as exc:
+            raise lo.LinearOutRefused("linear_conflict_unstable", f"refused: {card} is still held. Its Linear issue lost our "
+                                      f"record, and it could not be written again ({exc}); release again later") from None
+        return found
 
     def recorded_body(self: Any, rev: lo.Revision) -> Optional[str]:
         """The description our record on the issue of card ``rev`` says we sent."""

@@ -86,9 +86,12 @@ def late_window_seconds(job: dict[str, Any]) -> int:
 
 def skipped_on_to(job: dict[str, Any], due_at: datetime, now: datetime, grace: int) -> Optional[str]:
     """The next slot when a scan at *now* skips the recurring slot *due_at* instead of running it; None when it runs."""
-    from cron.jobs import _elapsed_seconds, _ensure_aware, _instant_after, compute_next_run
+    from cron.jobs import (
+        _current_cron_store, _elapsed_seconds, _ensure_aware, _instant_after, compute_next_run)
+    from cron.lanes import late_from_handover
 
-    if _elapsed_seconds(now, due_at) <= grace or job_catches_up(job):
+    if (_elapsed_seconds(now, due_at) <= grace or job_catches_up(job)
+            or late_from_handover(job, _current_cron_store().cron_dir.parent, due_at, now)):
         return None
     new_next = compute_next_run(job.get("schedule", {}), now.isoformat(), timezone=job.get("timezone"))
     return new_next if new_next and _instant_after(_ensure_aware(datetime.fromisoformat(new_next)), now) else None

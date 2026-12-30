@@ -20,7 +20,7 @@ async def test_tool_output_before_synthetic_user_nudge_survives_settlement(api, 
         generation = owner.sessions[sid].event_stream.execution['execution_generation']
         publish_api_tool_event(owner, sid, generation, 'tool.start', 'read-1', 'read_file', {'path': 'a'})
         publish_api_tool_event(owner, sid, generation, 'tool.complete', 'read-1', 'read_file', {'path': 'a'}, 'read')
-        transcript.extend([*prior,
+        transcript.extend([{**prior[0], 'origin': 'client'}, prior[1],  # the caller's own row is stamped
             {'role': 'user', 'content': event.text},
             {'role': 'assistant', 'content': '', 'tool_calls': [
                 {'id': 'read-1', 'type': 'function',

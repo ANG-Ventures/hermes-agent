@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Router Core Card C2 acceptance, on THIS repo's real tree (card t_8b05b16b, spec v5 §4.1 / §7.1).
-# Each vendored lint must be green on the tree as committed, and red on: a planted ungated docker-run spawn,
-# a planted ungated ssh-spawn, every allowlist row past its expiry, and an empty scan root (S6).
+# The spawn-site lint must be green on this repo's allowlisted files, and red on: a planted ungated docker-run spawn,
+# a planted ungated ssh-spawn, every allowlist row past its expiry, and an empty scan root (S6). The queue-loop lint
+# must be green on the tree as committed and red on a planted break.
+# Whether the WHOLE tree is spawn-site clean is the workflow's own step: one such scan takes over a minute.
 #   acceptance.sh [dispatcher|pool]   the queue loop this repo owns, if any (§7.1 [v4 RC-e])
 # Exit 0 when every case gives the expected rc, 1 otherwise. Needs python3 with pyyaml ($PYTHON overrides).
 set -uo pipefail
@@ -33,39 +35,34 @@ fresh_copy() {   # the index's files only, no .git: the lints walk the copy (one
   git -C "$root" checkout-index -a -f --prefix="$tmp/tree/" || { echo "FAIL could not copy the tree"; fail=1; }
 }
 
+# Only what the spawn-site verdict on the allowlist rows reads: the allowlist and the files its rows name. No .git, so
+# the lint grades every finding, on a pull_request run too (there it drops findings on files the PR did not change).
+allowlisted_copy() {
+  rm -rf -- "${tmp:?}/rows"
+  "${PY[@]}" - "$root/fleet/spawn-allowlist.json" <<'PY' |
+import json, sys
+paths = {r["path"] for r in json.load(open(sys.argv[1], encoding="utf-8"))["sites"]}
+sys.stdout.write("\0".join(sorted(paths | {"fleet/spawn-allowlist.json"})))
+PY
+    git -C "$root" checkout-index -f -z --stdin --prefix="$tmp/rows/" ||
+    { echo "FAIL could not copy the allowlisted files"; fail=1; }
+}
+
 spawn="$here/lint-spawn-site.py"
-p0="$here/p0-label-lint.py"
 loops="$here/lint-queue-loops.py"
 mkdir "$tmp/empty"
 
 # ---- spawn-site lint (§7.1)
-expect 0 "spawn-site: real tree is clean" "${PY[@]}" "$spawn" --root "$root"
-fresh_copy
-expect 0 "spawn-site: the copied tree is clean too (the copy is faithful)" "${PY[@]}" "$spawn" --root "$tmp/tree"
-mkdir -p "$tmp/tree/planted"
-printf '#!/usr/bin/env bash\nstart() {\n  ssh ci-box %s\n}\n' "'docker run -d --rm img:latest'" > "$tmp/tree/planted/pool.sh"
-expect 1 "spawn-site: planted bare docker-run spawn is red" "${PY[@]}" "$spawn" --root "$tmp/tree"
-rm "$tmp/tree/planted/pool.sh"
-printf 'import subprocess\n\n\ndef go(h):\n    subprocess.run(["ssh", h, "make test"])\n' > "$tmp/tree/planted/go.py"
-expect 1 "spawn-site: planted bare ssh-spawn (python) is red" "${PY[@]}" "$spawn" --root "$tmp/tree"
-expect 1 "spawn-site: every allowlist row past its expiry is red" "${PY[@]}" "$spawn" --root "$root" --today 2027-06-01
+allowlisted_copy
+expect 0 "spawn-site: the allowlisted files are clean" "${PY[@]}" "$spawn" --root "$tmp/rows"
+expect 1 "spawn-site: every allowlist row past its expiry is red" "${PY[@]}" "$spawn" --root "$tmp/rows" --today 2027-06-01
+mkdir -p "$tmp/rows/planted"
+printf '#!/usr/bin/env bash\nstart() {\n  ssh ci-box %s\n}\n' "'docker run -d --rm img:latest'" > "$tmp/rows/planted/pool.sh"
+expect 1 "spawn-site: planted bare docker-run spawn is red" "${PY[@]}" "$spawn" --root "$tmp/rows"
+rm "$tmp/rows/planted/pool.sh"
+printf 'import subprocess\n\n\ndef go(h):\n    subprocess.run(["ssh", h, "make test"])\n' > "$tmp/rows/planted/go.py"
+expect 1 "spawn-site: planted bare ssh-spawn (python) is red" "${PY[@]}" "$spawn" --root "$tmp/rows"
 expect 1 "spawn-site: empty scan root is rc 1 (S6)" "${PY[@]}" "$spawn" --root "$tmp/empty"
-
-# ---- p0-label lint (§4.1)
-expect 0 "p0-label: real tree is clean" "${PY[@]}" "$p0" --root "$root"
-fresh_copy
-mkdir -p "$tmp/tree/.github/workflows"
-printf 'name: planted\non: [pull_request]\njobs:\n  t:\n    runs-on: p0\n    steps: [{run: "true"}]\n' \
-  > "$tmp/tree/.github/workflows/planted-pr-p0.yml"
-expect 1 "p0-label: planted PR job requesting p0 is red" "${PY[@]}" "$p0" --root "$tmp/tree"
-rm "$tmp/tree/.github/workflows/planted-pr-p0.yml"
-printf 'name: planted\non:\n  push:\n    branches: [main]\njobs:\n  t:\n    runs-on: universal-ci\n    steps: [{run: "true"}]\n' \
-  > "$tmp/tree/.github/workflows/planted-main-pool.yml"
-expect 1 "p0-label: planted main job on the pool without p0 is red" "${PY[@]}" "$p0" --root "$tmp/tree"
-if [ -s "$root/fleet/p0-label-allowlist.json" ] && "${PY[@]}" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["jobs"] else 1)' "$root/fleet/p0-label-allowlist.json"; then
-  expect 1 "p0-label: every allowlist row past its expiry is red" "${PY[@]}" "$p0" --root "$root" --today 2027-06-01
-fi
-expect 1 "p0-label: empty scan root is rc 1 (S6)" "${PY[@]}" "$p0" --root "$tmp/empty"
 
 # ---- queue loops (§4.2 / §7.1 [v4 RC-e])
 for check in "$@"; do

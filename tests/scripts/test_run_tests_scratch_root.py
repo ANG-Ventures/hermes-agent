@@ -59,7 +59,8 @@ def test_a_test_files_temp_files_land_in_the_workers_ram_area(
         f"    Path({str(seen)!r}).write_text(f'{{tmp_path}}\\n{{tempfile.mkdtemp()}}')\n",
         encoding="utf-8",
     )
-    _file, rc, output, _summary, _wall = runner._run_one_file(probe, ["-q"], tmp_path, file_timeout=60)
+    _file, rc, output, _summary, _wall = runner._run_one_file(
+        probe, ["-q", "-p", "no:cacheprovider"], Path(runner.__file__).parents[1], file_timeout=60)
 
     assert rc == 0, output
     paths = [Path(line) for line in seen.read_text(encoding="utf-8").splitlines()]
@@ -118,3 +119,13 @@ def test_the_sweep_takes_a_killed_runs_root_and_nothing_else_of_the_workers(work
 
     assert not killed.exists()
     assert live.is_dir() and foreign.is_dir()
+
+
+def test_a_temp_root_with_an_unreadable_directory_is_removed(tmp_path: Path) -> None:
+    """A test run under umask 0o777 leaves one; its cleanup raised, and the whole file read as crashed."""
+    locked = tmp_path / "root" / "pytest" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "file").write_text("x")
+    locked.chmod(0)
+    runner._rmtree_force(str(tmp_path / "root"))
+    assert not (tmp_path / "root").exists()

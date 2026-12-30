@@ -63,7 +63,7 @@ from hermes_cli import kanban_linear_in as li
 from hermes_cli import kanban_linear_intake as intake
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_mask as km, kanban_linear_person as person, kanban_linear_secret_release as sr
-from hermes_cli import kanban_linear_split_index as si
+from hermes_cli import kanban_linear_moves as moves, kanban_linear_split_index as si
 from hermes_cli import kanban_mirror_egress as eg
 from hermes_cli import linear_client as lc
 from hermes_cli.kanban_linear_attribution import AttributionUpgrade
@@ -315,8 +315,8 @@ class Unbound:
 
     waits = True   # ``LinearTransport.waits`` from its first request on, the viewer query
 
-    def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
-        self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
+    def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable, board: Optional[str] = None) -> None:
+        self.enrollment, self.token_source, self.post, self.board = dict(enrollment), token_source, post, board
 
     def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False, proves: bool = False) -> "LinearTransport":
         """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent). ``proves``: as
@@ -335,7 +335,7 @@ class Unbound:
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
             as_of=bool(e.get(settings.AS_OF_KEY)), relations=settings.PERSON_RELATIONS_KEY in e,
-            person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits,
+            person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits, board=self.board,
             live_panel=li.goes_by_text(conn, e), person_comments=bool(e.get(settings.PERSON_COMMENTS_KEY)),
             masking=bool(e.get(settings.MASKED_TEXTS_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY))))
 
@@ -360,12 +360,12 @@ class Unbound:
         e = self.enrollment
         large = self._large()
         return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-                               real_text=large, large=large, compact_index=self._compact(), split_index=self._split())
+                               board=self.board, real_text=large, large=large, compact_index=self._compact(), split_index=self._split())
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
-          token_source: Optional[Callable[[], str]] = None) -> Unbound:
-    """``kanban_linear_out.linear_gate``'s transport for one board (``enrollment``: team_id, workspace_id,
+          token_source: Optional[Callable[[], str]] = None, board: Optional[str] = None) -> Unbound:
+    """``kanban_linear_out.linear_gate``'s transport for ``board`` (``enrollment``: team_id, workspace_id,
     namespace). No network here. The two credentials are read through the caller's profile secret scope
     (``agent.secret_scope.get_secret_str``: a bound profile's own ``.env``, never another profile's environment);
     ``linear-sync`` reads them the same way. Missing ones raise, which the gate turns into its unavailable transport
@@ -377,7 +377,7 @@ def build(enrollment: dict, *, post: Callable = lc.http_post,
         if not (cid and secret):
             raise TransportRefused("credentials_missing")
         token_source = CachedToken(cid, secret, lambda: lc.mint_token_expiring(kms.LINEAR_TOKEN_URL, cid, secret))
-    return Unbound(enrollment, token_source, post)
+    return Unbound(enrollment, token_source, post, board)
 
 
 out_priority = lo.priority_bucket
@@ -505,11 +505,11 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
                  split_index: bool = False, as_of: bool = False, relations: bool = False, person_edits: bool = False,
                  waits: bool = True, live_panel: bool = False, masking: bool = False,
-                 comment_parts: bool = False, person_comments: bool = False) -> None:
+                 comment_parts: bool = False, person_comments: bool = False, board: Optional[str] = None) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
-        self.post, self.sleep, self.waits = post, sleep, waits
+        self.post, self.sleep, self.waits, self.board = post, sleep, waits, board
         if large and not real_text:
             raise TransportRefused("large_enrollment_requires_real_text")
         if (compact_index or split_index) and not large:
@@ -1250,15 +1250,17 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         event = intake.IssueCreated(self.workspace, self.team_id, iid, *original)
         return (intake._title(event), intake._body(enr, event, iid)), original
 
-    def _card_record(self, issue: dict, task: Optional[str]) -> Optional[dict]:
-        """A scoped binding needs the card entry, not just an index with a matching schema/URL."""
+    def _card_record(self, issue: dict, task: Optional[str], *, bare: bool = False) -> Optional[dict]:
+        """A scoped binding needs the card entry, not just an index with a matching schema/URL. ``bare``: also one that
+        names neither status nor priority (:meth:`_lost_record`)."""
         meta = self._meta(issue)
         card = (meta or {}).get("card")
         if (task is None or issue.get("id") != self._card_iid(task) or not isinstance(card, dict)
                 or meta.get("task_id") != task or card.get("id") != task
                 or ("native" in meta and meta["native"] != issue["id"])
                 or not isinstance(card.get("title"), str) or not isinstance(card.get("body"), str)
-                or card.get("status") not in eg.STATUSES or type(card.get("priority")) is not int
+                or not (bare and moves.bare(card)) and (
+                    card.get("status") not in eg.STATUSES or type(card.get("priority")) is not int)
                 or any(not isinstance(meta.get(k), dict) for k in ("comments", "links"))):
             return None
         return meta
@@ -1421,6 +1423,33 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         dead = last not in (None, str(kept.get("priority"))) or last is not None and last == base != mine
         return {f: v for f, v in kept.items() if f != "priority" or not dead}
 
+    def _lost_record(self: Any, rev: lo.Revision, issue: dict, fields: dict) -> bool:
+        """Our issue has no record of ours: only the record goes back, or it is refused. True: Linear's state is off the card's.
+        That is not sent, for only the lost record said whose move it is, and the new one names neither status nor priority, so
+        no person's move is judged by it: the read-back holds the card (``status_request``) until both sides agree or a release."""
+        live = issue.get("priority")
+        if (self.large and issue.get("title") != fields["title"]) or not (
+                _same(issue.get("title"), fields["title"])
+                and self._ours("card", issue["id"], issue.get("description"), fields["description"])) or (
+                live != fields["priority"] and lo.confirmed_guard(self.conn, rev.key, "priority") is None):
+            # our create landed without its record and the text has changed since: never update over it. Nor over a
+            # priority (B3) when none was ever confirmed: after a lost read-back nothing would hold a person's
+            raise TransportRefused("unconfirmed_create_differs")
+        if not self._complete_attachments(issue) or self._foreign_record(issue):
+            raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never an empty one over it
+        return self._native_values(issue)[0] != str(rev.payload["state"]["status"]).capitalize()
+
+    def _recorded(self: Any, issue: Optional[dict]) -> tuple:
+        """``(issue, record, rest)``: our record on ``issue``, None if it has none there. An attachment that names no card is
+        none, of an earlier sync or queued in this batch: only a link made it, and it says nothing of whose move anything is.
+        ``issue`` is then the one without it, and ``rest`` what the new record keeps of it."""
+        meta, rest = self._writable_meta(issue), {"comments": {}, "links": {}}
+        if meta is None or meta.get("card"):
+            return issue, meta, rest
+        own, listed = self._url(str(meta.get("task_id"))), issue["attachments"]
+        return ({**issue, "attachments": {**listed, "nodes": [n for n in listed["nodes"] if n.get("url") != own]}}, None,
+                {k: meta.get(k) or {} for k in rest})
+
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
         wt, wb = self._wire(rev.key, st["title"], st["body"])
@@ -1435,8 +1464,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if self.large and issue is not None:
             self._before_update[iid] = self._issue_tuple(issue)
         native = self._native_issue(rev.key) == iid
-        previous = self._writable_meta(issue)
-        if self.large and previous is not None and self._card_record(issue, rev.key) is None:
+        issue, previous, rest = self._recorded(issue)
+        if self.large and previous is not None and self._card_record(issue, rev.key, bare=True) is None:
             raise TransportRefused("card_record_unverified")
         ack = self._issue_ack(iid)
         if ack is not None and (ack := self._receipt_now(issue, ack, previous, rev)) is None:
@@ -1459,7 +1488,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             live_status, live_priority = self._native_values(issue)
             if not isinstance(live_status, str) or type(live_priority) is not int or live_priority not in _PRIORITY_IN:
                 raise TransportRefused("native_workflow_unreadable")
-            self._put_meta(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {},
+            self._put_meta(iid, rev.key, {"schema": SCHEMA, "task_id": rev.key, **rest,
                                          "native": iid, "native_kept": self._first_kept(rev, live_status, live_priority),
                                          "card": {"id": st["id"], "title": title, "body": body,
                                                   "status": st["status"], "priority": st["priority"]}})
@@ -1476,9 +1505,11 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 issue = self._read_retry(lambda: self._issue(iid))
                 if issue is None:
                     raise LinearError("IssueCreate: id exists but is not readable yet")
-                previous = self._writable_meta(issue)
-                if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
-                        and issue.get("priority") == fields["priority"]):
+                issue, previous, rest = self._recorded(issue)
+                if previous is None:
+                    unsent_status = self._lost_record(rev, issue, fields)
+                elif not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
+                          and issue.get("priority") == fields["priority"]):
                     raise TransportRefused("unconfirmed_create_differs")
         elif ack is not None and previous is None:
             if not self._complete_attachments(issue) or self._foreign_record(issue):
@@ -1495,21 +1526,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
         elif previous is None:
-            live, moved = issue.get("priority"), self._native_values(issue)[0] != str(st["status"]).capitalize()
-            if (self.large and (issue.get("title") != title or moved)) or not (
-                    _same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)) or (
-                    live != fields["priority"] and lo.confirmed_guard(self.conn, rev.key, "priority") is None):
-                # our create landed without its record and the text has changed since: never update over it. Nor over a
-                # priority (B3) when none was ever confirmed: after a lost read-back nothing would hold a person's
-                raise TransportRefused("unconfirmed_create_differs")
-            if not self._complete_attachments(issue) or self._foreign_record(issue):
-                raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never an empty one over it
-            # A priority that differs is of a lost record: nothing else is sent, for nothing tells whose move a status is.
-            # The read-back of the new record then holds the card for either.
-            unsent_status = moved and live != fields["priority"]
-            if moved and not unsent_status:
-                self._mutate("IssueUpdate", {"id": iid, "input": fields})
-            # else: the create landed whole (a process lost before its record went): only the record is sent
+            unsent_status = self._lost_record(rev, issue, fields)
         else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
             unsent = lo.unsent_fields(self.conn, rev.key, st) | (
                 {"priority"} if issue.get("priority") == fields["priority"] else set())
@@ -1563,7 +1580,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
         self.owned.add(iid)
-        meta = previous or {"schema": SCHEMA, "task_id": rev.key, "comments": {}, "links": {}}
+        meta = previous or {"schema": SCHEMA, "task_id": rev.key, **rest}
         if "native_kept" in meta:
             meta["native_kept"] = kept
         meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],
@@ -1736,7 +1753,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         local = cap._state(self.conn, kind, key) or {}
         if self.large and issue is not None:
             target = key if kind == "card" else key.rpartition(">")[2]
-            meta = self._card_record(issue, target)
+            meta = self._card_record(issue, target, bare=kind == "card")
         else:
             meta = self._meta(issue)
         ack = self._issue_ack(issue["id"]) if issue is not None and kind == "card" else None
@@ -1764,7 +1781,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         facts = {}
         request = self._status_request(issue, meta, local.get("status"))
         if request:
-            facts["status_request"] = request
+            facts.update(status_request=request, record_lost=moves.bare(card))
         from hermes_cli import kanban_linear_checkpoint as cp
         checkpoint = self.conn is not None and cp._present(self.conn)
         if self.large or native or checkpoint:
@@ -2184,7 +2201,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                               updated_at=(revision or "") if native else (revision or EPOCH),
                               actor=str(actor or "unknown"), task_id=task, title=title, description=description,
                               priority=priority, comments=comments, native_record=native, creator=creator, hold=hold,
-                              comment_changes=changes,
+                              comment_changes=changes, record_lost=moves.bare(card),
                               verified_human=intake._provider_human(creator, n.get("id"), app, active) if native else None,
                               status_request=request, observed_status=(state.get("name") or "unknown") if rid else None,
                               state_type=state.get("type") if isinstance(state.get("type"), str) else None)

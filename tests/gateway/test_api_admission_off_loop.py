@@ -41,8 +41,11 @@ async def test_admission_waits_for_the_writer_off_the_owner_loop(api, owner, mon
     app.router.add_post(path, getattr(api, {'chat': '_handle_chat_completions', 'responses': '_handle_responses',
                                             'runs': '_handle_runs'}[name]))
     async with TestClient(TestServer(app)) as client:
+        # One request first: what only a process's first request loads is not what this test times.
+        warm = await client.post(path, json=body, headers={**AUTH, **{k: 'warm-up' for k in headers}})
+        assert warm.status == expected, await warm.text()
         # Another process holds the profile's state.db writer for HOLD_S (a long transaction).
-        holder = sqlite3.connect(store_location(owner.persistence.scope), timeout=0, isolation_level=None, check_same_thread=False)
+        holder = sqlite3.connect(store_location(owner.persistence.scope), timeout=10, isolation_level=None, check_same_thread=False)
         holder.execute('BEGIN IMMEDIATE')
         threading.Timer(HOLD_S, lambda: holder.execute('COMMIT')).start()
         request = asyncio.create_task(client.post(path, json=body, headers={**AUTH, **headers}))

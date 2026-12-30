@@ -4,7 +4,7 @@ The refusals live under the store verbs themselves (``kanban_db.delete_task`` / 
 ``remove_board``), so the CLI, the dashboard and any later route get the same answer without asking for it.
 
 :func:`holds` is what ``show`` and ``list`` print. It reads the board file only: no request to Linear, no write, and no
-judgement of a text of its own but for a comment's length (it repeats what the last sync recorded). It never carries any
+judgement of a text of its own but for its length (it repeats what the last sync recorded). It never carries any
 part of a refused text.
 """
 from __future__ import annotations
@@ -18,7 +18,7 @@ from hermes_cli import kanban_db as kb
 
 CLOSED = frozenset({"done", "archived", "cancelled"})   # nobody claims these: only their own unsent changes matter
 CLAIMABLE = frozenset({"ready", "review"})
-OVER_CAP = "linear_comment_over_cap"
+OVER_CAP, BODY_OVER_CAP = "linear_comment_over_cap", "linear_body_over_cap"
 
 
 @dataclass(frozen=True)
@@ -60,11 +60,53 @@ def refuse_board_removal(slug: str, db_path: Path) -> None:
 
 # --- what does not hold a claim -------------------------------------------------------------------------------------
 
+def _masks(conn: sqlite3.Connection, card: str, settings: dict) -> bool:
+    """The next send of a refused text of ``card`` makes a masked form of it, as ``MaskWire._make_masks`` decides."""
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_secret_release as sr
+    return bool(settings.get(kbs.MASKED_TEXTS_KEY) and settings.get("real_text")) and not sr.native_bound(conn, card)
+
+
+def _longest(text: str) -> str:
+    """No masked form of ``text`` is longer: one is a start of it and the mark, which can be longer than what it hides."""
+    from hermes_cli.kanban_linear_mask import MARK
+    return f"{text}\n\n{MARK}"
+
+
 def over_cap(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
-    """Comment ``key`` is too long for the send filter in the form a send carries, so it stays on this board only."""
-    from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_transport as lt
-    body = km.outgoing(conn, "comment", key, "comment", (cap._state(conn, "comment", key) or {}).get("body"))
-    return isinstance(body, str) and lt.over_cap("comment", body, real_text)
+    """Comment ``key`` is too long for the send filter in the form a send carries, so it stays on this board only. A
+    mask not made yet counts, whichever side of the cap it brings the text to: the next send makes it."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_mask as km, kanban_linear_out as lo
+    from hermes_cli import kanban_linear_transport as lt
+    state = cap._state(conn, "comment", key) or {}
+    body = km.outgoing(conn, "comment", key, "comment", state.get("body"))
+    if not isinstance(body, str) or not lt.over_cap("comment", _longest(body), real_text):
+        return False
+    found = lo.linear_settings(conn)   # only for a text near the cap: no other claim reads the config here
+    if found and _masks(conn, state["task_id"], found[1]):
+        body = km.coming(conn, "comment", key, "comment", state["body"])
+    return lt.over_cap("comment", body, real_text)
+
+
+def body_over_cap(conn: sqlite3.Connection, card: str, settings: dict) -> Optional[tuple[int, int]]:
+    """``(characters, cap)`` of the body of ``card`` in the form a send carries, when the send filter refuses it for its
+    length; else None. ``settings``: the board's. A mask not made yet counts, as in :func:`over_cap`."""
+    from hermes_cli import kanban_backend_setting as kbs, kanban_db_capture as cap, kanban_linear_mask as km
+    from hermes_cli import kanban_linear_out as lo, kanban_linear_secret_release as sr, kanban_linear_transport as lt
+    state = cap._state(conn, "card", card) or {}
+    text = lo.split_body(sr._as_sent(conn, card, state.get("title"), state.get("body"))[1])[1]
+    size = bool(settings.get("real_text")), kbs.ENROLLMENT_PROFILE_KEY in settings
+    form = km.outgoing(conn, "card", card, "body", text)
+    if lt.over_cap("body", _longest(form), *size) and _masks(conn, card, settings):
+        form = km.coming(conn, "card", card, "body", text)
+    return (len(form), lt.text_cap("body", *size)) if lt.over_cap("body", form, *size) else None
+
+
+def body_holds_claim(conn: sqlite3.Connection, card: str, settings: dict) -> bool:
+    """The unsent body of ``card`` is over the cap, and a claim waits for it: the card's own or that of an open child."""
+    if body_over_cap(conn, card, settings) is None:
+        return False
+    waiting = [card, *(child for child in kb.child_ids(conn, card) if card in kb.gating_parents(conn, child))]
+    return any((task := kb.get_task(conn, tid)) and task.status not in CLOSED for tid in waiting)
 
 
 def comment_withheld(conn: sqlite3.Connection, key: str, real_text: bool) -> bool:
@@ -112,7 +154,7 @@ def holds(conn: sqlite3.Connection, tasks: Iterable[Any]) -> dict[str, Hold]:
         if found is None:
             return {}
         if not (why := person.refusal(conn, found[1])):
-            reader = _Reader(conn, bool(found[1].get("real_text")))
+            reader = _Reader(conn, found[1])
             return {t.id: held for t in tasks if (held := reader.hold(t.id, t.status))}
         whole = Hold(person.CLAIM_UNPROVEN, "It is not proven that this board never had masked texts in Linear, so no card "
                                             "on it can be claimed; linear-sync proves it or says why not.")
@@ -136,9 +178,9 @@ def field(held: Optional[Hold]) -> dict[str, Any]:
 class _Reader:
     """One listing's reads: the conflicts and the unsent cards of the board once, the rest per card."""
 
-    def __init__(self, conn: sqlite3.Connection, real_text: bool) -> None:
+    def __init__(self, conn: sqlite3.Connection, settings: dict) -> None:
         from hermes_cli import kanban_db_capture as cap
-        self.conn, self.real_text = conn, real_text
+        self.conn, self.settings, self.real_text = conn, settings, bool(settings.get("real_text"))
         self.conflicts = dict(conn.execute("SELECT key, reason FROM kanban_linear_out_conflict WHERE kind = 'card'")
                               .fetchall())
         self.dirty: set[str] = set()
@@ -170,7 +212,12 @@ class _Reader:
 
     def _held(self, card: str, status: str) -> Optional[Hold]:
         from hermes_cli import kanban_linear_drift as drift, kanban_linear_out as lo
-        if (reason := self.conflicts.get(card)) is not None:
+        if (reason := self.conflicts.get(card)) is not None and reason.endswith(lo.LOST):
+            from hermes_cli.kanban_linear_person import _command
+            return Hold(lo.REFUSE_CONFLICT, "The card's record in Linear was lost, so nothing says which side moved the status, "
+                        "and the card cannot be claimed or sent until both sides show the same status or "
+                        f"{_command(self.conn, card, 'agent')} lets the board's stand.", reason)
+        if reason is not None:
             return Hold(lo.REFUSE_CONFLICT, _CONFLICT_TEXT.get(reason.split(" ")[0], _CONFLICT_OTHER), reason)
         if (drifted := drift.hold(self.conn, card)) is not None:   # t_45676716: what the last sync found done in Linear
             return Hold(*drifted)
@@ -210,6 +257,11 @@ class _Reader:
                                                and not self._released(kind, key, name, digest)):
                 return Hold(f"{lo.SECRET_PATTERN_EGRESS}{label}", "This text looks like it holds a secret, so it is kept "
                             "out of Linear until it is edited or the operator releases a false match.")
+            if name == "body" and any(k == "card" for k, _, _ in unsent) and (
+                    long := body_over_cap(self.conn, card, self.settings)):
+                return Hold(BODY_OVER_CAP, "The card's text is too long for Linear, so the card is not sent and cannot be "
+                            "claimed until the text is shorter.",
+                            f"body of {long[0]:,} characters, over the limit of {long[1]:,}")
         return None
 
     def _released(self, kind: str, key: str, name: str, digest: str) -> bool:

@@ -2360,6 +2360,14 @@ def _is_restart_killed(job_id: Any) -> bool:
         return _inflight_key(str(job_id)) in _restart_killed_job_ids
 
 
+def _is_owed_skew_cut(job: dict, error: str) -> bool:
+    """Whether this run was cut by a deploy and the due scan settles it: re-fired, or filed as lost
+    (``cron/skew_cuts.py``). False for a job no scan will visit again, which then pages here."""
+    outcome = running_outcome(job, error)
+    return (outcome is not None and outcome.cut_by == "code_skew"
+            and _refire_allowed(str(job["id"]), skew_cut=True))
+
+
 def _consume_restart_killed(job_id: Any) -> bool:
     """Pop and return whether ``job_id``'s script was killed by shutdown (active profile scope)."""
     key = _inflight_key(str(job_id))
@@ -3144,8 +3152,9 @@ def _run_agent_with_watchdog(
     _cron_context = contextvars.copy_context()
     with _live_cron_agents_lock:
         _live_cron_agents[id(agent)] = agent
+    from gateway.session_results import run_claimed_turn
     _cron_future = _cron_pool.submit(
-        _cron_context.run, agent.run_conversation, prompt, task_id=task_id)
+        _cron_context.run, run_claimed_turn, agent, prompt, {"task_id": task_id})
     # Deregister when the TURN ends, not when this watcher gives up on it: an inactivity-timed-out
     # run can keep going until shutdown.
     _cron_forget_in_finally = False
@@ -4352,7 +4361,7 @@ def _compose_run_delivery(
     elif success:
         deliver_content = final_response
         _resolve_incidents_for_recovered_job(job)
-    elif _is_restart_killed(job["id"]):
+    elif _is_restart_killed(job["id"]) or _is_owed_skew_cut(job, err):
         # Fork (#1429, t_e0aa9875): killed by the gateway shutdown drain (-15/-9 while draining) —
         # not a job failure. The run is still recorded and run_one_job re-queues one fire after
         # restart; only the page and the failure incident are skipped.
@@ -5937,7 +5946,7 @@ from cron.scheduler_delivery import (
     _resolve_delivery_target, _resolve_delivery_targets,
 )
 from cron.scheduler_script import (
-    _get_script_timeout, _get_session_db_timeout, _run_job_script, _run_job_script_with_claim_heartbeat,
+    _get_script_timeout, _get_session_db_timeout, _refire_allowed, _run_job_script, _run_job_script_with_claim_heartbeat,
     _start_heartbeat_thread,
 )
 from cron.scheduler_prompt import (

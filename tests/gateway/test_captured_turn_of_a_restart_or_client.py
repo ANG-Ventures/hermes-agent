@@ -39,6 +39,7 @@ from tests.gateway.test_buzz_adapter import DM_CHANNEL, OTHER_PUBKEY, AGENT_PUBK
 
 documents, make, stores = rig.documents, rig.make, rig.stores   # the rig's fixtures
 
+COUNTED_MATRIX = SessionSource(platform=Platform.MATRIX, chat_id=ROOM, chat_type="dm", user_id="@dana:example.org", message_id="$2")
 KIM = ("U3", "Kim", "and gowns", "m3")
 
 
@@ -235,12 +236,65 @@ async def test_client_text_after_an_uncounted_opener_goes_by_the_next_count(tmp_
             assert authority.register(dataclasses.replace(opened, shared_session=False, shared_unproven=False)) == ref
             return
         human = MessageEvent(text="again", message_id="human-2", source=replace_source(
-            opened, message_id="human-2", shared_session=shared, shared_unproven=unproven))
+            opened, message_id="human-2", shared_session=shared, shared_unproven=unproven,
+            members_counted_at=None if unproven else 1.0))
         with native_callback(authority.runner, human, tmp_path):
             await authority.admit_native(human)
     dm = dict(chat_id="7", chat_type="dm", user_id="42", user_name="Dana Example")
     event = await _client_turn(tmp_path, monkeypatch, dm, before=next_message)
     assert (event.source.shared_session, event.source.shared_unproven) == (shared, unproven)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("way", ["evicted", "exhausted", "parked", "claimed"])
+@pytest.mark.parametrize("capture, counted, count_after, flags", [
+    (False, False, None, (True, True)), (False, False, 2, (False, False)), (False, True, None, (False, False)),
+    (True, False, None, (False, False))], ids=["uncounted", "uncounted, then counted", "counted", "capture on"])
+async def test_a_client_sends_an_uncounted_steer_it_got_back(tmp_path, monkeypatch, way, capture, counted, count_after, flags):
+    """A client's turn ends before it reads a chat message that joined it. No adapter drains a queue behind that turn, so
+    the steer goes back on the client's receipt, as text, and the client sends it as its next turn."""
+    from gateway.run_busy import leftover_steer_display_metadata
+    from gateway.run_turn import GatewayTurnMixin
+    from gateway.session_ingress import executing_admission
+    from gateway.session_results import execution_result
+    monkeypatch.setattr("agent.memory_manager.group_memory_capture", lambda: capture)
+    receipt = {}
+
+    def hand_back(authority, ref):
+        runner, live = authority.runner, authority.sessions[ref.session_id]
+        key, source = live.route, live.source
+        assert not source.shared_session
+        agent, joined = _agent(), replace_source(source, shared_session=not counted, shared_unproven=not counted)
+        assert steer_with_provenance(agent, agent.steer, "BRAVO", internal=False, event=MessageEvent(text="BRAVO", source=joined))
+        tokens = executing_admission.set(True), execution_result.set({"result": receipt})
+        try:
+            if way == "evicted":
+                runner._agent_cache = {key: (agent, "sig")}
+                assert runner._take_steer_before_eviction(key, source) is None
+            else:
+                text = agent._drain_pending_steer()
+                meta = leftover_steer_display_metadata(agent, text)
+                result = {"compression_exhausted": True, "pending_steer": text, inbound_record.LEFTOVER_STEER_META: meta}
+                adapter = runner._delivery_adapter_for(source)
+                if way == "exhausted":
+                    assert runner._defer_past_failed_settlement(result, adapter, source, key, None)
+                else:
+                    event = None if way == "parked" else GatewayTurnMixin._leftover_steer_event(text, meta, source, None)
+                    if event is not None:
+                        from gateway import queue_mgmt
+                        queue_mgmt.mark_inflight(runner, key, event)
+                    assert runner._park_past_failed_settlement(
+                        result, adapter, source, key, event, None, steer_queued=event is not None)
+        finally:
+            execution_result.reset(tokens[1])
+            executing_admission.reset(tokens[0])
+        assert receipt == {"pending_steer": "BRAVO"}
+        if count_after:
+            inbound_record.recounted(live, dataclasses.replace(COUNTED_MATRIX, members_counted_at=9.0))
+    dm = dict(chat_id="7", chat_type="dm", user_id="42", user_name="Dana Example")
+    event = await _client_turn(tmp_path, monkeypatch, dm, "BRAVO", before=hand_back)
+    assert (event.source.shared_session, event.source.shared_unproven) == flags
+    assert getattr(event, "_senders", None) == (UNKNOWN if flags[0] else None)
 
 
 @pytest.mark.parametrize("ticketed", ["steer", "redirect"])

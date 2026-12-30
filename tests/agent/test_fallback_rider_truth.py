@@ -264,7 +264,7 @@ def test_relay_synthetic_classes_match_the_relay_contract():
         "upstream attempt timed out": "conn", "pool deadline exceeded": "conn",
         "upstream unreachable on every box": "conn", "upstream unreachable": "conn",
         "upstream capacity unavailable for the requested model": "pool_pressure",
-        "overflow_exhausted": "pool_pressure", "no eligible sub": "quota_model",
+        "no eligible sub": "quota_model",
     }
     for error, cls in relay_class.items():
         assert error in fbe.RELAY_SYNTHETIC_HOP

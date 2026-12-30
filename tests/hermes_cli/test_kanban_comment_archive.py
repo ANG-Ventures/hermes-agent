@@ -619,11 +619,43 @@ def test_a_backup_that_lacks_them_never_rotates_a_whole_one_out(fake, tmp_path):
         assert "kanban.db" in zf.namelist()
 
 
+@pytest.mark.parametrize("extra", [AS_OF, ""])
+def test_a_checkpointed_board_exports_whole_and_its_checkpoint_does_not_move(tmp_path, monkeypatch, all_assignees_spawnable,
+                                                                             extra):
+    """t_c314edbd: the export's scrub wrote to the copy without the function its checkpoint triggers call."""
+    _make(tmp_path, monkeypatch, extra)
+    tables = {"tasks": "id, title, body", "task_comments": "id, task_id, author, body, created_at",
+              "task_links": "parent_id, child_id, kind"}
+
+    def content(path):
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            return {t: sorted(conn.execute(f"SELECT {cols} FROM {t}")) for t, cols in tables.items()}
+
+    board = kb.kanban_db_path()
+    witness = cp._path(board.resolve())
+    before, said = content(board), witness.read_bytes()
+    assert all(before.values()) and cp.read(witness)["state"] == "clean"
+    out = kt.export_board("default", str(tmp_path / "x"))
+    assert content(board) == before and witness.read_bytes() == said
+    with tarfile.open(out["archive"]) as tar:
+        tar.extractall(tmp_path / "out", filter="data")
+    assert content(tmp_path / "out" / "default" / "kanban.db") == before
+    got = kt.import_board(out["archive"], "copy")
+    assert content(got["db_path"]) == before and witness.read_bytes() == said
+    with monkeypatch.context() as m:   # Python 3.11 cannot switch the archive's triggers off
+        m.delattr(sqlite3, "SQLITE_DBCONFIG_ENABLE_TRIGGER", raising=False)
+        assert content(kt.import_board(out["archive"], "older")["db_path"]) == before
+    with contextlib.closing(kb.connect(board="copy")) as conn:   # an ordinary board: no witness judges its writes
+        assert not cp._present(conn) and kb.add_comment(conn, OLD, "lane-a", "written on the copy")
+    again = cli("linear-sync")
+    assert again["exit"] == 0 and "checkpoint: confirmed" in again["stdout"], again
+    assert cp.read(witness)["generation"] == json.loads(said)["generation"]
+
+
 def test_an_export_is_whole_and_an_import_refuses_one_that_is_not(fake, tmp_path):
     before = _comments()
     _run()
-    with _open(write=True) as conn:   # an unenrolled board keeps what was moved while it was enrolled
-        cp.detach(conn)
     out = kt.export_board("default", str(tmp_path / "x"))
     assert out["counts"]["task_comments"] == sum(map(len, before.values()))
     got = kt.import_board(out["archive"], "copy")

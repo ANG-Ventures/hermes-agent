@@ -2577,7 +2577,8 @@ _IN_FLIGHT = [{"role": "user", "content": "IN_FLIGHT"},
 
 def _busy(history):
     return SimpleNamespace(model="active", provider="active", base_url="http://active", api_key="synthetic",
-                           client=None, _client_kwargs={}, _fallback_chain=[], _session_messages=history)
+                           client=None, _client_kwargs={}, _fallback_chain=[], _session_messages=history,
+                           _fork_compaction_pending=False, _cached_system_prompt="prompt")   # as AIAgent declares them
 
 
 def test_busy_parent_forks_from_its_last_completed_request(monkeypatch, caplog):
