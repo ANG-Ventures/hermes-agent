@@ -29,7 +29,7 @@ from tests.hermes_cli.test_kanban_linear_w5 import cli
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 
 SIZE, SECRET = "egress:field_unapproved", "egress:secret_pattern"
-BIG_TITLE, BIG_BODY, BIG_COMMENT = "t" * 513, "b" * 50_001, "c" * 20_001
+BIG_TITLE, BIG_BODY, BIG_COMMENT = "t" * 513, "b" * 50_001, "c" * 62_617
 KEYED = f"the example key is {FAKE_SECRET}"
 LEGACY_KEYS = {"version", "scope", "incarnation", "file", "generation", "state", "digest", "serial"}
 
