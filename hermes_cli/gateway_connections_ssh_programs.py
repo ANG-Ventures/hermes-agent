@@ -53,7 +53,7 @@ def marker_judge(text,env):
     return ('ours' if 'ours' in states else 'live' if live else 'dead'),(live[0] if live else None)
 
 def marker_stat(pid):
-    raw=open('/proc/%d/stat'%pid).read()
+    raw=open('/proc/%d/stat'%pid,encoding='utf-8').read()
     return raw[raw.rfind(')')+2:].split()
 
 def marker_win(pid):
@@ -87,7 +87,7 @@ def marker_ct(pid):
     try:
         if os.name=='nt':return marker_win(pid)[1]
         if sys.platform.startswith('linux'):
-            with open('/proc/stat') as stat:btime=next(int(line.split()[1]) for line in stat if line.startswith('btime '))
+            with open('/proc/stat',encoding='utf-8') as stat:btime=next(int(line.split()[1]) for line in stat if line.startswith('btime '))
             return btime+int(marker_stat(pid)[19])/os.sysconf('SC_CLK_TCK')
         # UTC like update_lock._stdlib_create_time: a local-time lstart is ambiguous in the repeated DST hour.
         import calendar,subprocess

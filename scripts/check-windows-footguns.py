@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Grep-based checker for Windows cross-platform footguns.
+Checker for Windows cross-platform footguns: line patterns, plus the syntax tree for file-opening calls.
 
 Flags common patterns that break silently on Windows. Run before PRs —
 cheap, fast, catches regressions in a codebase that runs on three OSes.
@@ -39,8 +39,9 @@ import os
 import re
 import subprocess
 import sys
+import textwrap
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -134,6 +135,41 @@ EXCLUDED_FILES = {
 }
 
 
+@dataclass(frozen=True)
+class FileCall:
+    """One ``open()`` / ``os.fdopen()`` / ``x.open()`` / ``x.read_text()`` / ``x.write_text()`` call."""
+
+    name: str  # "open" is the builtin; a method call is ".open"
+    first_line: int
+    last_line: int
+    # Every mode the call can take; None is one that cannot be read from the call.
+    modes: tuple[str | None, ...]
+    encoding: str | None  # the literal, if it is one
+    may_set_encoding: bool
+    names_pseudo_file: bool
+
+    def is_text_without_encoding(self) -> bool:
+        return not self.may_set_encoding and any(mode is None or "b" not in mode for mode in self.modes)
+
+    def is_utf8_read(self) -> bool:
+        return (
+            _UTF8.fullmatch(self.encoding or "") is not None
+            # Kernel pseudo-files: Linux generates them, no Windows tool can BOM them.
+            and not self.names_pseudo_file
+            and all(mode is not None and not _WRITE_MODE.search(mode) for mode in self.modes)
+        )
+
+    def is_bom_write(self) -> bool:
+        return _UTF8_SIG.fullmatch(self.encoding or "") is not None and any(
+            mode is not None and _WRITE_MODE.search(mode) for mode in self.modes
+        )
+
+
+_UTF8 = re.compile(r"utf[-_]?8", re.IGNORECASE)
+_UTF8_SIG = re.compile(r"utf[-_]?8[-_]sig", re.IGNORECASE)
+_WRITE_MODE = re.compile(r"[wax+]")
+
+
 @dataclass
 class Footgun:
     """A Windows cross-platform footgun pattern."""
@@ -156,14 +192,15 @@ class Footgun:
     # Literal substrings of which at least one must appear for `pattern` to match.
     needles: tuple[str, ...] = ()
     needles_lower: bool = False
-    # The rule reads a file-opening call's mode or encoding: a nested call in its first argument is cut out first.
-    reads_open_args: bool = False
+    # The rule is about a file-opening call's own mode or encoding: it judges the calls in the file's
+    # syntax tree. `pattern` and `post_filter` serve it only in a file that does not parse.
+    call_filter: Callable[[FileCall], bool] | None = None
 
 
 FOOTGUNS: list[Footgun] = [
     Footgun(
         name="open() without encoding= on text mode",
-        reads_open_args=True,
+        call_filter=lambda call: call.name == "open" and call.is_text_without_encoding(),
         # Match builtins.open() specifically — NOT os.open(), .open()
         # method calls (Path.open, tarfile.open, zf.open, webbrowser.open,
         # Image.open, wave.open, etc), or `async def open()` method
@@ -204,7 +241,7 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="os.fdopen() without encoding= on text mode",
-        reads_open_args=True,
+        call_filter=lambda call: call.name == "fdopen" and call.is_text_without_encoding(),
         # ruff PLW1514 covers builtins.open/Path.read_text/write_text/
         # Path.open but NOT os.fdopen — a bare text-mode fdopen still
         # decodes/encodes with the locale default (cp1252 on Windows).
@@ -431,13 +468,9 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="bare Path.read_text()/write_text() without encoding=",
+        call_filter=lambda call: call.name in {"read_text", "write_text"} and call.is_text_without_encoding(),
         # Match ``.read_text(`` / ``.write_text(`` when the same line does
-        # not pass ``encoding=``. Multi-line calls where encoding= sits on
-        # a later line are handled by the post_filter's lookahead-free
-        # heuristic accepting a small false-negative rate — the AST guard
-        # test in tests/gateway/test_gateway_utf8_encoding.py catches the
-        # gateway/adapters exactly, and this rule catches the common
-        # single-line form everywhere else.
+        # not pass ``encoding=`` (only in a file that does not parse).
         pattern=re.compile(r"\.(read_text|write_text)\s*\("),
         message=(
             "Path.read_text()/write_text() without encoding= uses "
@@ -456,14 +489,13 @@ FOOTGUNS: list[Footgun] = [
             # on a later line. Balance parens from the call opener instead
             # of requiring the line to END with ``)`` so chained forms like
             # ``read_text()[:4000]`` / ``read_text().splitlines()`` are
-            # still caught. AST-level enforcement for multi-line calls
-            # lives in the gateway guard test.
+            # still caught.
             and _call_closes_on_line(line, m.end())
         ),
     ),
     Footgun(
         name="read with encoding='utf-8' (BOM-intolerant — use 'utf-8-sig')",
-        reads_open_args=True,
+        call_filter=FileCall.is_utf8_read,
         # Fires when a READ-shaped call passes plain utf-8. Windows tooling
         # (PowerShell Set-Content/Out-File, some editors) BOM-prefixes files
         # it touches; a plain-utf-8 read then hands '\ufeff{...' to
@@ -495,7 +527,7 @@ FOOTGUNS: list[Footgun] = [
     ),
     Footgun(
         name="write with encoding='utf-8-sig' (emits a BOM)",
-        reads_open_args=True,
+        call_filter=FileCall.is_bom_write,
         # The inverse direction: utf-8-sig on a WRITE emits the BOM — the
         # exact bytes the read-side rule exists to tolerate. Never produce
         # them ourselves.
@@ -701,7 +733,135 @@ _SUBPROCESS_TEXT_RULE = "subprocess text=True without explicit encoding="
 _SUBPROCESS_CALL_ATTRS = frozenset({"run", "Popen", "call", "check_output", "check_call"})
 
 
-def _multiline_subprocess_text_true(source: str) -> list[tuple[int, int, int]]:
+def _parse(source: str) -> ast.Module | Exception:
+    """The file's syntax tree, or the error that kept it from being read."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # SyntaxWarning noise from escapes
+            return ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError) as exc:
+        return exc
+
+
+# Position of the mode and of the encoding among the positional arguments, and the mode when none is given.
+# An omitted mode on a method `.open()` stays unknown: the receiver may be anything.
+_FILE_CALLS: dict[str, tuple[int | None, int, str | None]] = {
+    "open": (1, 3, "r"),
+    "fdopen": (1, 3, "r"),
+    ".open": (0, 2, None),
+    "read_text": (None, 0, "r"),
+    "write_text": (None, 1, "w"),
+}
+_FILE_CALL_HINT = re.compile(r"\b(?:open|fdopen|read_text|write_text)\s*\(")
+# Prose writes "failed open (no holders)" and "the open() call"; code has the bracket on the name and an argument.
+_EMBEDDED_CALL = re.compile(r"(?:\.|(?<!\w))(?:open|fdopen)\((?!\s*\))")
+_MODE_LITERAL = re.compile(r"[rwaxbtU+]{1,4}")
+
+
+def _file_calls(nodes: list[ast.AST]) -> list[FileCall]:
+    return [call for node in nodes if isinstance(node, ast.Call) and (call := _file_call(node))]
+
+
+def _file_call(node: ast.Call) -> FileCall | None:
+    func = node.func
+    if isinstance(func, ast.Name) and func.id in {"open", "fdopen"}:
+        name = func.id
+    elif isinstance(func, ast.Attribute) and func.attr in {"open", "fdopen", "read_text", "write_text"}:
+        name = ".open" if func.attr == "open" else func.attr
+    else:
+        return None
+    mode_at, encoding_at, default_mode = _FILE_CALLS[name]
+    # Behind *args or **kwargs anything can be passed.
+    splat = any(isinstance(arg, ast.Starred) for arg in node.args) or any(k.arg is None for k in node.keywords)
+    mode = None if mode_at is None else _argument(node, "mode", mode_at)
+    encoding = _argument(node, "encoding", encoding_at)
+    return FileCall(
+        name=name,
+        # A chained call is where its own name is, not where the chain starts.
+        first_line=func.end_lineno or node.lineno,
+        last_line=node.end_lineno or node.lineno,
+        modes=(None if splat and mode_at is not None else default_mode,) if mode is None else _modes(mode),
+        encoding=_literal(encoding),
+        may_set_encoding=encoding is not None or splat,
+        names_pseudo_file=any((_literal(n) or "").startswith(("/proc/", "/sys/")) for n in ast.walk(node)),
+    )
+
+
+def _quoted_file_calls(nodes: list[ast.AST], lines: list[str]) -> list[FileCall]:
+    """The file-opening calls of Python scripts held in string literals (``[sys.executable, "-c", "..."]``).
+
+    A child runs them with the same platform default.
+    """
+    # Docstrings, and the pieces of an f-string, are not scripts of their own.
+    skip = {id(n.value) for n in nodes if isinstance(n, ast.Expr)}
+    skip.update(id(piece) for n in nodes if isinstance(n, ast.JoinedStr) for piece in n.values)
+    calls: list[FileCall] = []
+    for node in nodes:
+        if not isinstance(node, (ast.Constant, ast.JoinedStr)) or id(node) in skip:
+            continue
+        # `_` stands in for a value that is only known at run time.
+        pieces = node.values if isinstance(node, ast.JoinedStr) else [node]
+        script = "".join("_" if isinstance(piece, ast.FormattedValue) else _literal(piece) or "" for piece in pieces)
+        if not _FILE_CALL_HINT.search(script):
+            continue
+        first, last = node.lineno, node.end_lineno or node.lineno
+        for call in _script_calls(script):
+            # A script written line for line is aligned with the literal's end; else its first line that names the call.
+            spelled = re.compile(rf"\b{call.name.lstrip('.')}\s*\(")
+            aligned = [last - text.count("\n") + call.first_line - 1 for text in (script, script.rstrip("\n"))]
+            at = next(
+                (n for n in (*aligned, *range(first, last + 1)) if first <= n <= last and spelled.search(lines[n - 1])),
+                first,
+            )
+            calls.append(replace(call, first_line=at, last_line=min(last, at + call.last_line - call.first_line)))
+    return calls
+
+
+def _script_calls(script: str) -> list[FileCall]:
+    filled = re.sub(r"%[rs]", "_", script)
+    for text in (script, filled):
+        tree = _parse(textwrap.dedent(text))
+        if not isinstance(tree, Exception):
+            return _file_calls(list(ast.walk(tree)))
+    # Python inside a shell command, or a piece of a script: read each call that is whole.
+    calls: list[FileCall] = []
+    for m in _EMBEDDED_CALL.finditer(filled):
+        end: int | None = m.end()
+        while (end := _first_arg_end(filled, end)) is not None and filled[end] == ",":
+            end += 1
+        tree = _parse("x" * m.group().startswith(".") + filled[m.start():end + 1]) if end is not None else None
+        if isinstance(tree, ast.Module):
+            line = filled.count("\n", 0, m.start())
+            calls += [
+                replace(call, first_line=call.first_line + line, last_line=call.last_line + line)
+                for call in _file_calls(list(ast.walk(tree)))
+            ]
+    return calls
+
+
+def _argument(call: ast.Call, keyword: str, position: int) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == keyword:
+            return kw.value
+    before = call.args[: position + 1]
+    if len(before) <= position or any(isinstance(arg, ast.Starred) for arg in before):
+        return None
+    return before[position]
+
+
+def _literal(node: ast.AST | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _modes(node: ast.expr) -> tuple[str | None, ...]:
+    if isinstance(node, ast.IfExp):
+        return _modes(node.body) + _modes(node.orelse)
+    mode = _literal(node)
+    # `archive.open("member.txt")` passes a name where Path.open() takes the mode.
+    return (mode if mode is not None and _MODE_LITERAL.fullmatch(mode) else None,)
+
+
+def _multiline_subprocess_text_true(nodes: list[ast.AST]) -> list[tuple[int, int, int]]:
     """AST pass for the ``text=True`` rule: subprocess calls split over lines.
 
     The line-based rule needs ``subprocess.X(`` and ``text=True`` on the same
@@ -712,20 +872,13 @@ def _multiline_subprocess_text_true(source: str) -> list[tuple[int, int, int]]:
     ``encoding=`` nor ``**kwargs`` (encoding may be in the dict — same
     conservative skip as the open() rule). Single-line calls are left to the
     line rule. Returns ``(text_kw_line, call_first_line, call_last_line)``.
-    Unparseable files return [] — the line rules still run on them.
     """
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # SyntaxWarning noise from escapes
-            tree = ast.parse(source)
-    except (SyntaxError, ValueError, RecursionError):
-        return []
     aliases = {"subprocess", "_sp"}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             aliases.update(a.asname or a.name for a in node.names if a.name == "subprocess")
     hits: list[tuple[int, int, int]] = []
-    for node in ast.walk(tree):
+    for node in nodes:
         if not isinstance(node, ast.Call) or node.end_lineno == node.lineno:
             continue
         func = node.func
@@ -748,6 +901,7 @@ def _multiline_subprocess_text_true(source: str) -> list[tuple[int, int, int]]:
     return hits
 
 
+# From here to _is_write_shaped: how a file that does not parse is read, line by line.
 # Mode-extraction for file-opening calls, so the encoding-direction rules
 # can tell a read from a write. Three shapes, first match wins:
 #   builtin open(path, "r") / os.fdopen(fd, "w")  — mode is the SECOND arg
@@ -896,25 +1050,70 @@ def _rule_matches(fg: Footgun, code: str, line: str) -> bool:
         return False
 
 
-def scan_file(path: Path, footguns: list[Footgun], *, text: str | None = None) -> list[tuple[int, str, Footgun]]:
-    """Return a list of (line_number, line, footgun) for unsuppressed matches."""
+def scan_file(
+    path: Path, footguns: list[Footgun], *, text: str | None = None, notes: list[str] | None = None,
+) -> list[tuple[int, str, Footgun]]:
+    """Return a list of (line_number, line, footgun) for unsuppressed matches.
+
+    ``notes`` collects why the file-opening calls had to be read line by line, if they had to.
+    """
     if text is None:
         try:
             text = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             return []
     path_str = str(path)
+    footguns = [fg for fg in footguns if not any(part in path_str for part in fg.path_allowlist)]
+    # Parse only files a tree rule can flag: ast.parse on every file is most of the --all wall time.
+    call_rules = [fg for fg in footguns if fg.call_filter] if _FILE_CALL_HINT.search(text) else []
+    text_rule = next((fg for fg in footguns if fg.name == _SUBPROCESS_TEXT_RULE and fg.pattern.search(text)), None)
+    tree = _parse(text) if call_rules or text_rule else None
+    if isinstance(tree, Exception):
+        if call_rules and notes is not None:
+            notes.append(f"does not parse ({tree}): file-opening calls were read line by line")
+        return _line_matches(footguns, text)
+
+    matches = _line_matches([fg for fg in footguns if not fg.call_filter], text)
+    if tree is None:
+        return matches
+    # ast numbers lines on \r\n, \r and \n only; str.splitlines() also
+    # splits on \f, \v, \x1c... and would drift the report line.
+    lines = re.split(r"\r\n|\r|\n", text)
+    nodes = list(ast.walk(tree))
+    # (line to report, first and last line of the call, rule)
+    found = [
+        (call.first_line, call.first_line, call.last_line, fg)
+        for call in ([*_file_calls(nodes), *_quoted_file_calls(nodes, lines)] if call_rules else ())
+        for fg in call_rules
+        if fg.call_filter and fg.call_filter(call)
+    ]
+    if text_rule is not None:
+        found += [(*hit, text_rule) for hit in _multiline_subprocess_text_true(nodes)]
+    seen = {(ln, fg.name) for ln, _, fg in matches}
+    for report, first, last, fg in found:
+        line = lines[report - 1]
+        # Suppression marker anywhere in the call's span counts.
+        if (
+            (report, fg.name) in seen
+            or any(SUPPRESS_MARKER.search(ln) for ln in lines[first - 1:last])
+            or any(hint in line for hint in GUARD_HINTS)
+        ):
+            continue
+        seen.add((report, fg.name))
+        matches.append((report, line.rstrip(), fg))
+    matches.sort(key=lambda m: m[0])
+    return matches
+
+
+def _line_matches(footguns: list[Footgun], text: str) -> list[tuple[int, str, Footgun]]:
+    """What the rules' line patterns find."""
     code_lines = _code_lines(text)
     # One needle test per rule over everything the rules will see. A one-line triple-quoted
     # string is cut out of `code`, joining what surrounds it, so the raw text is not enough.
     all_code = "\n".join(code for _, _, code in code_lines)
     file_is_ascii = all_code.isascii()
     text_lower = _lower_for_re_ignorecase(all_code, is_ascii=file_is_ascii) if any(fg.needles_lower for fg in footguns) else ""
-    active_footguns = [
-        fg for fg in footguns
-        if not (fg.path_allowlist and any(s in path_str for s in fg.path_allowlist))
-        and _has_needle(fg, all_code, text_lower)
-    ]
+    active_footguns = [fg for fg in footguns if _has_needle(fg, all_code, text_lower)]
     if not active_footguns:
         return []
     need_line_lower = any(fg.needles_lower for fg in active_footguns)
@@ -927,34 +1126,11 @@ def scan_file(path: Path, footguns: list[Footgun], *, text: str | None = None) -
                 continue
             # (what the pattern sees, what the post-filter sees)
             views = [(code, line)]
-            if fg.reads_open_args:
+            if fg.call_filter:
                 outer, *inner = _open_call_views(code)
                 views = [(outer, _open_call_views(line)[0]), *((arg, arg) for arg in inner)]
             if any(_rule_matches(fg, *view) for view in views):
                 matches.append((i, line.rstrip(), fg))
-
-    text_rule = next((fg for fg in footguns if fg.name == _SUBPROCESS_TEXT_RULE), None)
-    # Parse only files that contain ``text=True`` at all: ast.parse on every
-    # file doubled --all wall time and tripped the 60s full-repo-scan test.
-    if text_rule is not None and text_rule.pattern.search(text) and not (
-        text_rule.path_allowlist and any(s in path_str for s in text_rule.path_allowlist)
-    ):
-        # ast numbers lines on \r\n, \r and \n only; str.splitlines() also
-        # splits on \f, \v, \x1c... and would drift the report line.
-        lines = re.split(r"\r\n|\r|\n", text)
-        seen = {ln for ln, _, fg in matches if fg is text_rule}
-        for kw_line, first, last in _multiline_subprocess_text_true(text):
-            if kw_line in seen:
-                continue
-            # Suppression marker anywhere in the call's span counts.
-            if any(SUPPRESS_MARKER.search(ln) for ln in lines[first - 1:last]):
-                continue
-            line = lines[kw_line - 1]
-            if any(hint in line for hint in GUARD_HINTS):
-                continue
-            seen.add(kw_line)
-            matches.append((kw_line, line.rstrip(), text_rule))
-        matches.sort(key=lambda m: m[0])
     return matches
 
 
@@ -966,6 +1142,7 @@ def _code_lines(text: str) -> list[tuple[int, str, str]]:
     # triple-quote we see; we don't try to handle nested or f-string cases.
     in_triple: str | None = None  # None, "'''", or '"""'
 
+    guard_hints = [hint for hint in GUARD_HINTS if hint in text]
     for i, line in enumerate(text.splitlines(), start=1):
         # Update triple-quote state based on this line's occurrences.
         code_for_scan = line
@@ -1007,7 +1184,7 @@ def _code_lines(text: str) -> list[tuple[int, str, str]]:
         # Skip if the line has an obvious guard — e.g. hasattr/getattr/
         # shutil.which or a platform check. False negatives are acceptable;
         # the inline suppression marker is the authoritative override.
-        if any(hint in line for hint in GUARD_HINTS):
+        if any(hint in line for hint in guard_hints):
             continue
         code = _strip_code(code_for_scan)
         if code.strip():
@@ -1119,9 +1296,11 @@ def _scan_and_format(
     for path in iter_files(roots):
         files_scanned += 1
         text = read_text(path) if read_text is not None else None
-        matches = scan_file(path, FOOTGUNS, text=text)
+        notes: list[str] = []
+        matches = scan_file(path, FOOTGUNS, text=text, notes=notes)
+        rel = path.relative_to(root).as_posix()
+        out_lines += [f"{rel}: {note}" for note in notes]
         for lineno, line, fg in matches:
-            rel = path.relative_to(root).as_posix()
             out_lines.append(f"{rel}:{lineno}: [{fg.name}]")
             out_lines.append(f"    {line.strip()}")
             out_lines.append(f"    — {fg.message}")
@@ -1139,7 +1318,7 @@ def _scan_and_format(
             "the same line.\n  Run with --list to see all rules."
         )
         return 1, "\n".join(out_lines)
-    return 0, f"✓ No Windows footguns found ({files_scanned} file(s) scanned)."
+    return 0, "\n".join([*out_lines, f"✓ No Windows footguns found ({files_scanned} file(s) scanned)."])
 
 
 ALL_ROOTS = (
