@@ -85,6 +85,12 @@ def test_sync_and_async_calls_record_the_account_that_was_sent(codex):
         ("openai-codex", "aux:title_generation", "codex:97ff9716")] * 2
 
 
+@pytest.mark.parametrize("configured", ["codex", "openai_codex"])
+def test_a_provider_alias_records_the_account_and_keeps_its_label(codex, configured):
+    ac.call_llm(task="title_generation", provider=configured, model="gpt-5.5", messages=MSG)
+    assert [(r["provider"], r["sub_key"]) for r in codex.rows] == [(configured, "codex:97ff9716")]
+
+
 def test_a_token_without_an_account_records_null_not_the_agents_account(codex):
     codex.token = "opaque"
     _call()

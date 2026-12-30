@@ -1164,7 +1164,9 @@ class _AuxRoute:
     def served_route(self, route_info):
         """``route_info`` plus the origin that answered and, on a direct sign-in lane (Codex, xAI: no relay names a
         seat), the account the served request signed in with."""
-        lane = str(route_info.get("provider") or "").strip().lower()
+        from agent.auxiliary_client import _normalize_aux_provider
+
+        lane = _normalize_aux_provider(route_info.get("provider"))   # the label may be an alias (``codex``)
         return dict(route_info, receipt_origin=self.origin, wire_sub_key=self.accounts.get(lane))
 
     def _trusted_relay(self, provider):

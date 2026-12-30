@@ -634,10 +634,10 @@ def _emit_aux_api_call_record(
     try:
         if not turn_id:
             return
-        sub_key, _ = _route_identity(
+        sub_key = wire_sub_key or _route_identity(   # wire_sub_key: set only for a sign-in lane, alias or not
             str(provider or "").strip().lower(), dict(pool_headers or {}), agent,
-            dispatch={_DISPATCH_SUB_KEY: wire_sub_key}, base_url=base_url,
-        )
+            codex_from_agent=False, base_url=base_url,
+        )[0]
         seq = _next_api_call_seq(agent, turn_id)
         from plugins.blackbox import record_api_call
 
