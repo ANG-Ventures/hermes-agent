@@ -458,7 +458,7 @@ async def test_a_call_off_leaves_the_files_of_a_platform_with_notices_on(home):
     replay_carried(life.runner)
     await life.answered("now")
     await async_wait_until(lambda: _spooled() == [other], what="the deletion of the answered one only")
-    assert "next boot" not in life.taken
+    assert life.runner._startup_restore_queue == [] and "next boot" not in life.taken
     await life.stop()
 
 
@@ -985,6 +985,7 @@ async def test_a_waiting_message_that_is_stored_again_keeps_its_time(home):
 @pytest.mark.asyncio
 async def test_one_idle_look_between_two_turns_is_no_end(home, monkeypatch):
     life = await _handed_over(home, "queue", "one")
+    life.record(life.turns[0], "done", row=False)
     looks = []
 
     def _busy(*args):
