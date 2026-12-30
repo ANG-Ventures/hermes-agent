@@ -82,12 +82,21 @@ from hermes_cli.kanban_lifecycle_guards import install_session
 from hermes_cli import kanban_card_state as _landing, record_switch
 from hermes_cli import kanban_actors as _actors
 from hermes_cli import kanban_records as _krec
+from hermes_cli.kanban_release_readers import (
+    _creation_dependency_released,
+    _landing_mode as _landing_mode,
+    _landing_on as _landing_on,
+    _legacy_hold_releases as _legacy_hold_releases,
+    _restore_legacy_hold_releases,
+    unreleased_sql,
+)
 from hermes_cli import kanban_records_decisions as _krd
 from hermes_cli import kanban_records_pr_state as _krstate
 from hermes_cli import kanban_records_prs as _krp
 from hermes_cli import kanban_records_reviews as _krv
 from hermes_cli import kanban_records_close as _krc
 from hermes_cli import kanban_records_schema as _krs
+from hermes_cli import kanban_db_attrs as _attrs
 from hermes_cli.kanban_db_attrs import sync_body
 from hermes_cli.kanban_attachment_files import AttachmentTooLarge
 from hermes_cli.kanban_identity import ask_once, audit_author, comments_inside as _comments_inside, harness_made, harness_of
@@ -4167,7 +4176,13 @@ class MutationActor:
     home: Optional[str] = None
 
 # Profiles allowed to use the ``--operator`` override. ``default`` is Apollo.
-OPERATOR_PROFILES: frozenset[str] = frozenset({"default", "apollo", "aegis"})
+# Use the pinned registry for the home/proof boundary, even when the board
+# registry is unavailable. New aliases or operators must not gain these rights.
+OPERATOR_PROFILES = frozenset(
+    label for label, actor in _actors.FALLBACK.by_label.items()
+    if actor.operator and actor.kind == "operator_agent" and label in (actor.id, "default")
+    and actor.id in ("apollo", "aegis")
+)
 _MUTATION_ACTOR: ContextVar[Optional[MutationActor]] = ContextVar(
     "kanban_mutation_actor", default=None
 )
@@ -5690,8 +5705,6 @@ def _is_ruling_answer(body: str) -> bool:
 
 def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when an operator ruling comment was written after the card's latest block."""
-    from .kanban_worker_policy import RULING_AUTHORS
-
     row = conn.execute(
         "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind IN (?, ?)",
         (task_id, *_BLOCK_REASON_EVENTS),
@@ -5707,8 +5720,29 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone()[0]
     if not n:
         return False
+    mode = record_switch.mode("actors")
+    legacy = _has_ruling(conn, task_id, n, typed=False) if mode != "on" else False
+    if mode == "off":
+        return legacy
+    try:
+        typed = _has_ruling(conn, task_id, n, typed=True)
+    except (sqlite3.Error, _actors.RegistryError) as exc:
+        _log.warning("kanban actors ruling read failed task=%s: %s", task_id, exc)
+        if mode == "shadow":
+            return legacy
+        return False
+    if mode == "shadow" and typed != legacy:
+        _log.warning("kanban actors ruling differs task=%s legacy=%s typed=%s", task_id, legacy, typed)
+    return legacy if mode == "shadow" else typed
+
+
+def _has_ruling(conn, task_id, n, *, typed):
+    from .kanban_worker_policy import RULING_AUTHORS
+
+    registry = _actors.load(kanban_home() / "config" / "actors.json") if typed else None
+    columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     for r in conn.execute(
-        "SELECT author, body, run_id FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+        f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
     ):
         author = (r["author"] or "").strip()
@@ -5716,7 +5750,17 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
             continue
         if r["run_id"] is not None:
             continue  # a dispatched worker run on this card cannot answer its own block
-        if _is_ruling_answer(r["body"] or ""):
+        if not _is_ruling_answer(r["body"] or ""):
+            continue
+        if not typed:
+            return True
+        # A missing registry may describe a claim via FALLBACK, but cannot
+        # authorize it. Check the stamp still agrees with the author.
+        if registry is None:
+            return False
+        actor = registry.by_label.get(author.lower())
+        if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
+                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
             return True
     return False
 
@@ -5881,7 +5925,10 @@ class NearDuplicateError(ValueError):
 # automated creator" predicate signature dedup uses (humans, the operator CLI default, apollo/aegis are exempt).
 # The moratorium no longer uses it (deny list since t_74e34bfc); keep the two predicates separate.
 AUTOMATED_CREATOR_HUMAN_PREFIXES = ("human:",)
-AUTOMATED_CREATOR_HUMAN_NAMES = frozenset({"", "user", "operator", "apollo", "aegis"})
+AUTOMATED_CREATOR_HUMAN_NAMES = frozenset({"", "operator"}) | frozenset(
+    label for label, actor in _actors.FALLBACK.by_label.items()
+    if actor.id in OPERATOR_PROFILES and label in (actor.id, "user")
+)
 
 
 class MintCapError(ValueError):
@@ -6135,6 +6182,18 @@ def factory_intake() -> str:
     return "open" if isinstance(value, str) and value.strip().lower() == "open" else "paused"
 
 
+def _read_attrs_for_kernel(mode, read):
+    if mode == "off":
+        return None
+    try:
+        return read()
+    except Exception as exc:
+        if mode == "on":
+            raise
+        _krec.failed("attrs", exc)
+        return None
+
+
 def check_factory_first(title: Optional[str], body: Optional[str], creator_task_id: Optional[str] = None) -> None:
     """Raise :class:`FactoryFirstError` when the card's only repos are factory repos and no fallback is stated.
     Never while ``kanban.factory_intake`` is not ``open`` (:func:`factory_intake`)."""
@@ -6144,15 +6203,30 @@ def check_factory_first(title: Optional[str], body: Optional[str], creator_task_
         return
     if (title or "").strip().lower().startswith(FACTORY_EXEMPT_TITLE_PREFIXES):
         return
-    if _FACTORY_NONCODE_TITLE_RE.match((title or "").strip()) or _FACTORY_NONCODE_KIND_RE.search(body or ""):
+    if _FACTORY_NONCODE_TITLE_RE.match((title or "").strip()):
         return
     enabled, factory = _factory_first_cfg()
     if not enabled or not factory:
         return
-    repos = body_repos(body)
+    mode = record_switch.mode("attrs")
+    rows = _read_attrs_for_kernel(mode, lambda: _attrs.attrs_from_body(body))
+    if rows is not None:
+        repos = {a.value for a in rows if a.name == "repo"}
+        # work_kind rows flatten lines and omit invalid tokens. Require one
+        # complete exempt declaration, not a subset assembled across lines.
+        exempt_kind = any(a.name == "work_kind" and a.value.replace("_", "-") in FACTORY_KIND_VALUES
+                          for a in rows) and _FACTORY_NONCODE_KIND_RE.search(body or "")
+        if exempt_kind or any(a.name == "factory_fallback" for a in rows):
+            repos = set()
+    if mode != "on":
+        legacy = body_repos(body)
+        if _FACTORY_NONCODE_KIND_RE.search(body or "") or any(
+                len(m[1].strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
+            legacy = set()
+        if rows is not None and (repos <= factory and bool(repos)) != (legacy <= factory and bool(legacy)):
+            _log.warning("records.attrs shadow: factory intake differs")
+        repos = legacy
     if not repos or not repos <= factory:
-        return
-    if any(len(m.group(1).strip()) >= FACTORY_FALLBACK_MIN_CHARS for m in _FACTORY_FALLBACK_RE.finditer(body or "")):
         return
     raise FactoryFirstError(
         "factory first: %s is a factory repo; file this as a Linear issue in team FAC (skill factory-spec), not a "
@@ -6457,15 +6531,8 @@ def _normalize_skills(skills: Iterable[str]) -> list[str]:
     return cleaned
 
 
-# A ``[milestone] QA`` card runs Argus on the sdlc-review procedure; the kernel
-# only force-loads that skill for review-lane spawns (off), so create attaches it
-# (kanban-review-lane-lint's "lack skill sdlc-review" finding, t_c9af70b6).
-MILESTONE_QA_TITLE_PREFIX = "[milestone] qa"
+# Still referenced by the CLI's historical creation-event display.
 MILESTONE_QA_SKILL = "sdlc-review"
-
-
-def is_milestone_qa_title(title: Optional[str]) -> bool:
-    return (title or "").strip().lower().startswith(MILESTONE_QA_TITLE_PREFIX)
 
 
 def max_event_id(conn: sqlite3.Connection) -> int:
@@ -6912,12 +6979,6 @@ def create_task(
     skills_list: Optional[list[str]] = None
     if skills is not None:
         skills_list = _normalize_skills(skills)
-    # Auto-attach sdlc-review to a ``[milestone] QA`` card (t_c9af70b6); the
-    # created event records it so the addition is never silent.
-    skills_auto_added: list[str] = []
-    if is_milestone_qa_title(title) and MILESTONE_QA_SKILL not in (skills_list or []):
-        skills_list = [*(skills_list or []), MILESTONE_QA_SKILL]
-        skills_auto_added.append(MILESTONE_QA_SKILL)
 
     pr_owner_forced: Optional[dict] = None
     # Idempotency check — return the existing task instead of creating a
@@ -7302,8 +7363,6 @@ def create_task(
                         "project_id": project_id,
                         "creator_task_id": creator_task_id,
                         "skills": list(skills_list) if skills_list else None,
-                        **({"skills_auto_added": skills_auto_added}
-                           if skills_auto_added else {}),
                         "goal_mode": bool(goal_mode) or None,
                         "model_override": model_override,
                         "provider_override": provider_override,
@@ -9335,6 +9394,30 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
     ).fetchall()
 
 
+def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None):
+    """Keep only verified operator proof, even before actor stamping is enabled."""
+    from hermes_cli import kanban_identity as ident
+
+    from gateway.session_context import is_cron_session
+
+    if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
+        return {}
+    if _actors.record_switch.mode("actors") != "off":
+        proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
+    else:
+        if _actors._typed_in_chat():
+            return {}
+        actor = _actors.resolve(author)
+        if send_back:
+            run_id, explicit = _actors._send_back_proof(conn, tid, author, actor, run_id, held_run, session_ref)
+            if explicit:
+                return {}
+        elif run_id and session_ref and review_claim_run_for_session(conn, tid, session_ref) == run_id:
+            run_id = None
+        proof = _actors._proof(author, actor, run_id, None, None)
+    return {"actor_proof": proof} if proof in ("token", "gateway") else {}
+
+
 def _add_comment_txn(
     conn: sqlite3.Connection,
     task_id: str,
@@ -9448,6 +9531,8 @@ def _add_comment_txn(
                 "session_ref": session_ref,
                 "created_at": now,
                 "comment_id": int(cur.lastrowid or 0),
+                **({} if unproven_author or grant_id or receipt else
+                   _journal_actor(conn, cur.lastrowid, task_id, signer, run_id, session_ref)),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
             },
@@ -9790,6 +9875,62 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
         pass
 
 
+def _task_actor_id(label):
+    return _actors.resolve(label).id or None
+
+
+def _stamp_task_actors(conn, task_id, kind, profile):
+    # These transitions include implicit assignments (review, send-back,
+    # dispatcher default and triage). Read the resulting label, not intent.
+    mode = record_switch.mode("actors")
+    if mode == "off":
+        return
+    try:
+        row = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            return
+        assignee = _task_actor_id(row[0])
+        if kind == "created":
+            conn.execute("UPDATE tasks SET assignee_actor=?, creator_actor=? WHERE id=?",
+                         (assignee, _task_actor_id(profile), task_id))
+        else:
+            conn.execute("UPDATE tasks SET assignee_actor=? WHERE id=?", (assignee, task_id))
+    except Exception as exc:
+        if mode == "on" or not conn.in_transaction:
+            raise
+        _krec.failed("actors", exc)
+
+
+def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> int:
+    """Count open cards needing repair, or repair them atomically. Never infer a creator from 'user'."""
+    if apply and record_switch.mode("actors") == "off":
+        raise ValueError("enable records.actors before applying")
+    # Pin one validated registry for the whole batch. resolve() falls back
+    # on read errors; that would silently replace custom aliases with labels.
+    registry = _actors.load(kanban_home() / "config" / "actors.json")
+
+    def actor_id(label):
+        bare, _ = _actors._split(label)
+        actor = registry.by_label.get(bare)
+        return actor.id if actor else bare or None
+
+    with write_txn(conn) if apply else contextlib.nullcontext():
+        rows = conn.execute(
+            "SELECT id, assignee, assignee_actor, creator_actor, "
+            "(SELECT actor_profile FROM task_events WHERE task_id=t.id AND kind='created' ORDER BY id LIMIT 1) "
+            "FROM tasks t WHERE status NOT IN ('done','archived')"
+        ).fetchall()
+        updates = []
+        for tid, label, old, creator, profile in rows:
+            # A mode-off reassignment can leave a non-null, stale assignee.
+            pair = actor_id(label), creator or actor_id(profile)
+            if pair != (old, creator):
+                updates.append((*pair, tid))
+        if apply:
+            conn.executemany("UPDATE tasks SET assignee_actor=?, creator_actor=? WHERE id=?", updates)
+        return len(updates)
+
+
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
     run_id: Optional[int] = None, _status_after: Optional[str] = None,
@@ -9807,6 +9948,16 @@ def _append_event(
         ).fetchone()[0]
     payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _event_actor()
+    if kind == "created" and _EVENT_ACTOR.get() is None:
+        # A multiplexed turn owns its creation event, not the launch process.
+        # Never infer identity from the caller-supplied created_by label.
+        from hermes_constants import get_hermes_home_override
+        if get_hermes_home_override() is not None and record_switch.mode("actors") != "off":
+            from hermes_cli.profiles import current_profile_name
+            actor_profile = current_profile_name()
+    if kind in {"created", "assigned", "specified", "decomposed", "review_requested",
+                "changes_requested", "sendback", "reopened"}:
+        _stamp_task_actors(conn, task_id, kind, actor_profile)
     if kind == "commented" and actor_session_id and _kbn.homes_mode() == "on":
         # A later /resume must not change which chat wrote this comment.
         from hermes_cli import conversations
@@ -10118,27 +10269,6 @@ def _latest_block_source(conn: sqlite3.Connection, task_id: str) -> Optional[str
     return "explicit"
 
 
-def _landing_on(conn, *, refresh=False) -> bool:
-    # Read batches start at connection open or recompute_ready. A write_txn
-    # has its own clock: never reuse a pre-lock decision for the locked recheck.
-    batch = getattr(conn, "txn_clock", None) if conn is not None and conn.in_transaction else conn
-    cached = getattr(batch, "_landing_on", None)
-    if not refresh and cached is not None:
-        return cached
-    enabled = record_switch.mode("landing") == "on"
-    if hasattr(batch, "__dict__"):
-        batch._landing_on = enabled
-    return enabled
-
-
-def unreleased_sql(conn=None) -> str:
-    """Additional gate predicate for task_links AS l. Keep raw links for provenance and placement."""
-    if not _landing_on(conn):
-        return ""
-    return (" AND (l.kind IS NOT 'after-merge' OR NOT EXISTS (SELECT 1 FROM task_link_releases r "
-            "WHERE r.parent_id=l.parent_id AND r.child_id=l.child_id AND r.released_why NOT LIKE 'shadow:%'))")
-
-
 def gating_parents(conn, child_id):
     return [r[0] for r in conn.execute(
         f"SELECT l.parent_id FROM task_links l WHERE l.child_id=? AND COALESCE(l.kind, ?) IN (?, ?){unreleased_sql(conn)}"
@@ -10149,18 +10279,6 @@ def _forget_release(conn, parent_id, child_id):
     # A replacement link is a fresh prerequisite, even between the same cards.
     _krec.write(conn, "landing", lambda: conn.execute(
         "DELETE FROM task_link_releases WHERE parent_id=? AND child_id=?", (parent_id, child_id)))
-
-
-def _had_after_merge_release(conn: sqlite3.Connection, task_id: str) -> bool:
-    """True when an ``after-merge`` edge into ``task_id`` was released: the dependency was real and is satisfied."""
-    if _landing_on(conn) and conn.execute(
-            "SELECT 1 FROM task_link_releases WHERE child_id=? AND released_why NOT LIKE 'shadow:%' LIMIT 1", (task_id,)).fetchone():
-        return True
-    # Releases before rollout have only an event.
-    return conn.execute(
-        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'after_merge_released' LIMIT 1",
-        (task_id,),
-    ).fetchone() is not None
 
 
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
@@ -10321,7 +10439,7 @@ def _promotes_to(conn: sqlite3.Connection, row: sqlite3.Row, failure_limit: int)
         # human-ops/R3 gate and remain sticky too. Only a creation hold backed by a real dependency edge may
         # auto-release; a released after-merge edge (now derived-from) was one (t_ab2499c5).
         if _latest_block_source(conn, task_id) != "initial_status" or not (
-                parents or _had_after_merge_release(conn, task_id)):
+                parents or _creation_dependency_released(conn, task_id)):
             return None
     # An unreleased after-merge edge is open even past a done parent.
     if not all(p["status"] in ("done", "archived") and p["kind"] != LINK_KIND_AFTER_MERGE for p in parents):
@@ -10367,6 +10485,7 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
         failure_limit = _kbd.DEFAULT_FAILURE_LIMIT
     from hermes_cli import kanban_after_merge as _am
     _am.release_prless_closed_parents(conn)  # starts the tick’s landing read batch
+    _restore_legacy_hold_releases(conn)
     cards = ("SELECT id, status, assignee, consecutive_failures, max_retries "
              "FROM tasks WHERE status IN ('todo', 'blocked')")
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
@@ -12432,6 +12551,20 @@ def _merged_survivor_prs(metadata: Optional[dict], survivor_pr) -> Optional[list
     return merged
 
 
+def _handback_scope(conn: sqlite3.Connection, task: Task) -> list[str]:
+    mode = record_switch.mode("attrs")
+    paths = _read_attrs_for_kernel(mode, lambda: [
+        a.value for a in _attrs.read_attrs(conn, task.id, "scope_path")])
+    if paths is not None:
+        scope = [] if paths == ["any"] else sorted(set(paths))
+        if mode == "on":
+            return scope
+    legacy = card_declared_scope(task.body)[0]
+    if paths is not None and scope != legacy:
+        _log.warning("records.attrs shadow: scope_path differs for %s", task.id)
+    return legacy
+
+
 def _enforce_branch_base(
     conn: sqlite3.Connection, task: Task, metadata: Optional[dict],
     survivor_pr=None,
@@ -12455,12 +12588,14 @@ def _enforce_branch_base(
     """
     from hermes_cli import kanban_branch_base as _bb
 
+    # A records failure must not enter the checkout guard's best-effort catch.
+    scope = _handback_scope(conn, task)
     try:
         checked = _bb.enforce_handoff(
             task.id,
             workspace_path=task.workspace_path,
             workspace_kind=task.workspace_kind,
-            scope=card_declared_scope(task.body)[0],
+            scope=scope,
             created_at=task.created_at,
             metadata=metadata,
         )
@@ -15567,8 +15702,7 @@ def _review_hold_handoff_source(conn: sqlite3.Connection, task_id: str) -> Optio
         return None
     return row["assignee"]
 DEFAULT_MAX_REVIEW_ROUNDS = 3
-MILESTONE_MARKER = "[milestone]"
-QA_REQUIRED_MARKER = "qa:required"
+
 REVIEW_POLICIES = ("all", "milestone_only", "none")
 
 
@@ -15612,10 +15746,8 @@ def configured_review_policy() -> str:
     kanban review; CI + the orchestrator merge pass are the gate). Every handoff completes
     with ``review_skipped=policy_none``; only the ``human`` sentinel or force=True bypasses.
 
-    ``milestone_only``: only *milestone* cards (see :func:`is_milestone_card`)
-    are routed to ``kanban.review_assignee``; every other card that asks for
-    review is COMPLETED instead, with a ``review_skipped`` event — CI is the
-    gate for slice work, the reviewer profile is functional QA at milestones.
+    ``milestone_only``: the milestone gate is retired. Complete in place
+    with a ``review_skipped`` event, retaining the existing policy name.
     Applies even when a reviewer PROFILE is named explicitly; only the
     ``human`` sentinel or ``force=True`` bypasses it.
 
@@ -15641,17 +15773,8 @@ def configured_review_policy() -> str:
 
 
 def is_milestone_card(conn: sqlite3.Connection, task_id: str) -> bool:
-    """A card is a milestone when its title/body carries ``[milestone]`` or
-    ``qa:required`` (any case). Nothing else: being a PARENT in ``task_links``
-    does NOT qualify — under fan-in QA every slice is the parent of its QA
-    card (spec §5.2), so a parent clause routed every slice to a reviewer."""
-    row = conn.execute(
-        "SELECT title, body FROM tasks WHERE id = ?", (task_id,)
-    ).fetchone()
-    if row is None:
-        return False
-    text = f"{row['title'] or ''}\n{row['body'] or ''}".lower()
-    return MILESTONE_MARKER in text or QA_REQUIRED_MARKER in text
+    """Compatibility predicate: the milestone gate has been retired."""
+    return False
 
 
 def count_review_rounds(conn: sqlite3.Connection, task_id: str) -> int:
@@ -16700,7 +16823,7 @@ def request_changes(
     routed_head = None if nested else _send_back_routed_head(conn, task_id)
 
     opened: list[int] = []
-    posted: list[tuple[int, int, int]] = []  # (comment_id, run_id, created_at)
+    posted: list[tuple[int, int, int, dict]] = []  # comment, run, time, journal proof
 
     def _in_txn() -> tuple[bool, Optional[str]]:
         task_row = conn.execute(
@@ -16808,7 +16931,9 @@ def request_changes(
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now))
+            proof_fields = _journal_actor(conn, comment_cur.lastrowid, task_id, comment_author,
+                                          int(current_run_id), session_ref, send_back=True, held_run=expected_run_id)
+            posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
             reviewer = _canonical_assignee(reviewer)
@@ -16904,12 +17029,12 @@ def request_changes(
         return False, f"{exc}: resume or abandon the pause first"
     # Journal the committed coverage comment (add_comment's content hook),
     # only after commit so a rolled-back send-back journals nothing.
-    for comment_id, comment_run_id, created_at in posted:
+    for comment_id, comment_run_id, created_at, proof_fields in posted:
         _journal_append(
             conn, task_id, "comment_body",
             {"author": comment_author, "body": coverage_body,
              "session_ref": None, "created_at": created_at,
-             "comment_id": comment_id},
+             "comment_id": comment_id, **proof_fields},
             actor=comment_author, run_id=comment_run_id,
         )
     return ok, detail
@@ -22908,6 +23033,8 @@ def inferred_scope_warning(body: Optional[str]) -> Optional[str]:
     scope, source = card_declared_scope(body)
     if source != "inferred" or not scope:
         return None
+    if record_switch.mode("attrs") == "on":
+        return "prose paths do not restrict handback; declare a `## Declared file scope` block or `scope: any`"
     return (
         "this card's handback will be limited to: " + ", ".join(scope)
         + "; add a `## Declared file scope` block or `scope: any`"

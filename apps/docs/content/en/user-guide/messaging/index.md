@@ -385,7 +385,14 @@ Semantics are honest at-least-once:
   permanently unreachable chat (blocked bot, deleted group) is not retried.
 - Each chat (or topic) resends on its own, oldest reply first, at most 2 chats at a time per bot. A
   blocked resend does not hold other chats. A new reply that is not streamed waits for the older ones
-  of its chat; a chat that is still blocked after 2 minutes is retried later and no longer waited for.
+  of its chat, 2 minutes at most: then it goes out first and the older ones follow it, marked as
+  recovered. The one that was being sent at that moment is cut and comes last.
+- A resend that takes longer than 2 minutes is cut and tried again later. If a long reply is cut after
+  some of its messages are out, you later see the whole reply again from its first part, marked as a
+  possible duplicate. On Telegram a resend that only waited behind another send of the same chat, such
+  as a long upload, uses up no attempt.
+- A reply you stopped with `/stop`, `/new` or `/reset` while it was being sent is not sent again. Its
+  row in the ledger reads `delivered`, which there means that nothing is owed any more.
 - Redelivery is bounded: 3 attempts, 24-hour freshness, then the row is
   abandoned. Delivered rows are pruned after 7 days.
 
@@ -450,10 +457,18 @@ answers one and closes it. The note repeats on each of his messages while an ask
 gateway:
   owner_inbox:
     note: true            # default; false = no note
+    fast_close: true      # default; false = every answer takes a model turn
     reach: false          # default; true = text and call him about blocking asks
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
+
+With `fast_close`, the gateway records a plain answer itself and starts no model turn. This covers his first typed
+message in an ask's own Discord forum post. For a decision, the whole message must be one option key, alone or after
+`rec`, `option` or `pick` ("A", "rec b"). For an approval, `approve.py close` judges his words and takes only a clear yes
+or no. The gateway then posts one line, such as "Recorded: A. The asking session has it." Anything else gets the normal
+turn: a voice message, an attachment, extra words, an answer that `approve.py` refuses or does not record within 20
+seconds, and every message after a session has already replied in that post.
 
 With `reach: true`, [reaching the owner](#reaching-the-owner-about-a-blocking-question) also covers the open asks that
 were filed as blocking. After 15 silent minutes since the filing, `approve.py text` texts him that ask. 15 minutes after

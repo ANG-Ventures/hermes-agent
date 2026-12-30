@@ -416,6 +416,8 @@ _anchors: Dict[str, tuple] = {}
 _anchors_lock = threading.Lock()
 _MAX_ANCHORS = 16
 
+BUSY_TIMEOUT_S = 30.0  # how long a connection to the database waits for another one's lock
+
 
 def _file_identity(path: Path) -> Optional[tuple]:
     try:
@@ -489,7 +491,7 @@ def connect(cron_dir: Path, *, create: bool = True) -> Iterator[Optional[sqlite3
         Path(cron_dir).mkdir(parents=True, exist_ok=True)
         with contextlib.suppress(FileExistsError):
             os.close(os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=30000,
+    conn = open_db(path, db_label=f"cron/{DB_NAME}", busy_timeout_ms=int(BUSY_TIMEOUT_S * 1000),
                    synchronous_full=True, row_factory=None)
     _ensure_anchor(path)
     try:
@@ -535,24 +537,28 @@ def _open_unchanged(path: Path) -> sqlite3.Connection:
 
 
 @contextlib.contextmanager
-def reading(cron_dir: Path, *, settle: bool = False,
-            file_gen: Optional[str] = None) -> Iterator[Optional[sqlite3.Connection]]:
+def reading(cron_dir: Path, *, settle: bool = False, file_gen: Optional[str] = None,
+            drop_unreadable: bool = False) -> Iterator[Optional[sqlite3.Connection]]:
     """``connect`` for a decision that may be a refusal: the database is not created, migrated or recovered.
     ``None`` when there is none. An older schema is brought up in an in-memory copy, and so, with *settle*, is
-    every committed generation (published, or *file_gen*, the one jobs.json names) applied."""
+    every committed generation (published, or *file_gen*, the one jobs.json names) applied; *drop_unreadable*:
+    without the staged entries nobody can read (``drop_unreadable_pending``, in that copy only)."""
     path = db_path(cron_dir)
     if not path.exists():
         yield None
         return
     with contextlib.closing(_open_unchanged(path)) as conn:
         current = _schema_is_current(conn)
-        if current and not (settle and pending_gens(conn)):
+        # Not pending_gens: a generation id can be the unreadable part.
+        if current and not (settle and conn.execute("SELECT 1 FROM pending_runtime LIMIT 1").fetchone()):
             yield conn
             return
         with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as copied:
             conn.backup(copied)
             _bring_up_schema(copied)
             if settle:
+                if drop_unreadable:
+                    drop_unreadable_pending(copied)
                 for gen in dict.fromkeys([*published_gens(copied), *([file_gen] if file_gen else [])]):
                     apply_pending(copied, gen)
             yield copied
@@ -811,6 +817,113 @@ def stage_pending(conn: sqlite3.Connection, gen: str, rows: Dict[str, Dict[str, 
 
 def pending_gens(conn: sqlite3.Connection) -> List[str]:
     return [r[0] for r in conn.execute("SELECT DISTINCT gen FROM pending_runtime").fetchall()]
+
+
+class _NotUtf8(bytes):
+    """A TEXT value SQLite cannot return as ``str``."""
+
+
+def _text_or_bytes(raw: bytes) -> Any:
+    try:
+        return raw.decode()
+    except UnicodeDecodeError:
+        return _NotUtf8(raw)
+
+
+def _unreadable_pending(conn: sqlite3.Connection) -> List[tuple]:
+    """``(rowid, entry)`` of every staged entry a load cannot apply, found by recovering each one alone in an empty
+    in-memory store; *entry* is whole, for ``put_unreadable_entries``. The key can be the unreadable part: act on the
+    rowid. A database without the table has none to name."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(pending_runtime)")}
+    if not cols:
+        return []
+    wanted = ", ".join(c if c in cols else "NULL"
+                       for c in ("gen", "job_id", "fields", "staged_at", "base", "published_at"))
+    conn.text_factory = _text_or_bytes  # one text that is not UTF-8 would otherwise fail the whole read
+    try:
+        entries = conn.execute(f"SELECT rowid, {wanted} FROM pending_runtime").fetchall()
+    finally:
+        conn.text_factory = str
+    bad = []
+    with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as scratch:
+        _bring_up_schema(scratch)
+        for rowid, *entry in entries:
+            scratch.execute("BEGIN")
+            try:
+                put_unreadable_entries(scratch, [entry])
+                for gen in pending_gen_ages(scratch):
+                    apply_pending(scratch, gen)
+            except (sqlite3.Error, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
+                bad.append((rowid, entry))
+            scratch.execute("ROLLBACK")
+    return bad
+
+
+def has_unreadable_pending(db_file: Path) -> bool:
+    """Whether a staged entry in *db_file* cannot be read. Never waits; False when the file itself cannot be."""
+    try:
+        with contextlib.closing(sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as conn:
+            return bool(_unreadable_pending(conn))
+    except sqlite3.Error:
+        return False
+
+
+def warn_unreadable_pending(conn: sqlite3.Connection, where: Path) -> None:
+    for _, (gen, job_id, *_rest) in _unreadable_pending(conn):
+        records = job_id == _RECORDS_ENTRY
+        gen, job_id = (v.decode(errors="replace") if isinstance(v, bytes) else v for v in (gen, job_id))
+        logging.getLogger(__name__).warning(
+            "%s: left out the unreadable staged %s (save %s)%s", where,
+            "record changes" if records else f"row of cron job {job_id}", gen,
+            ": removed jobs may come back" if records else "")
+
+
+def drop_unreadable_pending(conn: sqlite3.Connection) -> None:
+    """Delete the staged entries nobody can read, so the rest of their generation still applies (caller owns the
+    transaction). For a restore or removal only: a load refuses such a store, because record changes (a pause, a
+    removal) can be behind the text."""
+    for rowid, entry in _unreadable_pending(conn):
+        if entry[1] == _RECORDS_ENTRY:
+            # Without this entry the commit marker would count again (``published_gens``); only jobs.json commits it.
+            conn.execute("UPDATE pending_runtime SET published_at=NULL"
+                         " WHERE gen=(SELECT gen FROM pending_runtime WHERE rowid=?)", (rowid,))
+        else:  # one marker commits the whole generation, and this entry can be the one that has it
+            conn.execute("UPDATE pending_runtime SET published_at=coalesce(published_at,"
+                         " (SELECT published_at FROM pending_runtime WHERE rowid=?))"
+                         " WHERE gen=(SELECT gen FROM pending_runtime WHERE rowid=?)", (rowid, rowid))
+        conn.execute("DELETE FROM pending_runtime WHERE rowid=?", (rowid,))
+
+
+def settle_around_unreadable(conn: sqlite3.Connection, file_gen: Optional[str]) -> None:
+    """Apply every committed generation except its unreadable entries, which stay (caller owns the transaction):
+    until another jobs.json is in place a load refuses the store as before. Those of *file_gen* lose the commit
+    marker, so that the file's name alone commits them and they are void once it is replaced."""
+    kept = unreadable_entries(conn)
+    drop_unreadable_pending(conn)
+    for gen in dict.fromkeys([*published_gens(conn), *([file_gen] if file_gen else [])]):
+        apply_pending(conn, gen)
+    put_unreadable_entries(conn, kept)
+    conn.execute("UPDATE pending_runtime SET published_at=NULL WHERE gen=?", (file_gen,))
+
+
+def unreadable_entries(conn: sqlite3.Connection) -> List[Any]:
+    """Every staged entry nobody can read, whole, for ``put_unreadable_entries``."""
+    return [entry for _, entry in _unreadable_pending(conn)]
+
+
+def put_unreadable_entries(conn: sqlite3.Connection, entries: List[Any]) -> None:
+    """Put them back so that a load still refuses them. A text stays a TEXT: as a BLOB a load could take it,
+    ``json.loads`` guesses the encoding of bytes. In a UTF-16 database (a restore takes the backup's encoding)
+    SQLite replaces the bytes that are not UTF-8, which can make the text readable: there the entry gets ``fields``
+    that are not JSON."""
+    utf8 = conn.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
+    for entry in entries:
+        if not utf8 and any(isinstance(v, _NotUtf8) for v in entry):
+            entry = [v.decode(errors="backslashreplace") if isinstance(v, _NotUtf8) else v for v in entry]
+            entry[2] = f"unreadable: {entry[2]}"
+        values = ",".join("CAST(? AS TEXT)" if isinstance(v, _NotUtf8) else "?" for v in entry)
+        conn.execute("INSERT OR REPLACE INTO pending_runtime(gen, job_id, fields, staged_at, base, published_at)"
+                     f" VALUES ({values})", entry)
 
 
 def pending_discard_after() -> float:
@@ -1488,8 +1601,9 @@ def fold_records(conn: sqlite3.Connection, ids: Iterable[str], records: Records)
 
 
 def retirement_rows(db_file: Path, file_gen: Optional[str]) -> Dict[str, List[tuple]]:
-    """Include the live file's committed replacement, replayed only in memory (not into rollback)."""
-    with reading(db_file.parent, settle=True, file_gen=file_gen) as conn:
+    """Include the live file's committed replacement, replayed only in memory (not into rollback). For a restore or
+    removal: a staged entry nobody can read is left out, and stays in the file."""
+    with reading(db_file.parent, settle=True, file_gen=file_gen, drop_unreadable=True) as conn:
         if conn is None:
             raise sqlite3.OperationalError("missing cron database")
         return {"job_retired": conn.execute("SELECT * FROM job_retired").fetchall(),

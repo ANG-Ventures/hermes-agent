@@ -1724,6 +1724,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "skills": {
         "external_dirs": [],   # e.g. ["~/.agents/skills", "/shared/team-skills"]
         "index_desc_limit": 60,  # skill-index description chars (60..1024); wider routes better, costs tokens
+        "prompt_wording": "default",  # when to load a skill: "default" = any partial match, "calm" = a real match
         # Where skill_manage-created skills go (empty = profile-local dir). When set, new skills land here
         # AND agent-facing instructions name this path; expanded (~, ${VAR}), relative to HERMES_HOME.
         "create_dir": "",
@@ -1736,8 +1737,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Resolved once when the agent's prompt is first built; missing/disabled names warn and
         # skip; HERMES_IGNORE_RULES suppresses the list like the other auto-injected context.
         "auto_load": [],
-        # Leave folded stubs (frontmatter metadata.hermes.redirect_to) out of the prompt's skills index; they
-        # still load by name and skill_search still finds them. false = list them.
+        # Leave folded stubs (metadata.hermes.redirect_to) out of the index; they still load by name. false = list.
         "index_hide_redirects": True,
         # Substitute ${HERMES_SKILL_DIR} / ${HERMES_SESSION_ID} in SKILL.md content.
         "template_vars": True,
@@ -2326,10 +2326,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # profiles that prefer explicit kanban_notify-subscribe calls per task.
         # Undated Apollo todos: remind the oldest quiet cards first.
         "apollo_idle_wake": True,
-        "apollo_idle_wake_per_tick": 3,
-        "apollo_idle_wake_per_day": 12,
+        "apollo_idle_wake_per_tick": 3, "apollo_idle_wake_per_day": 12,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
+        "clone_skills_shared": True,  # `kanban clone` of hermes-home also clones hermes-skills at skills-shared/
         "studio_pin_requires_reason": "notice",
         # Let the dispatcher itself clear a scratch card stranded by mount
         # loss (persisted path gone, root mounted + writable again) when the
@@ -2871,9 +2871,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # rebound per cell — that runtime boundary is the cross-cell enforcement.
         "kernel_idle_timeout": 1800,
         "max_session_kernels": 4,
-        # In-flight tool calls per local session kernel when a script calls stubs from threads.
-        # 1 = the serial one-call-at-a-time wire (kill switch). Read at kernel spawn.
+        # In-flight tool calls per local kernel from script threads; 1 = serial (kill switch). Read at spawn.
         "max_parallel_tool_calls": 4,
+        "git_lane_settings": True,  # script git gets GIT_CONFIG_* useHttpPath/insteadOf/hooksPath; False = helpers only
     },
     # Tool Search replaces deferred tools in the model-facing array with the
     # tool_search / tool_describe / tool_call bridges and surfaces them on demand.

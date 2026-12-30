@@ -38,6 +38,7 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import errno
 import itertools
 import json
 import os
@@ -50,13 +51,14 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from functools import partial, wraps
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, BinaryIO, Callable, Iterator, Optional
 
 from agent import execution
 from hermes_cli import kanban_identity
@@ -913,18 +915,6 @@ def _not_forwarded(pointer: Pointer, verb: str = "", *, reads: bool) -> str:
     return ""
 
 
-def _piped_stdin(args: argparse.Namespace, files: list[dict]) -> str:
-    """The caller's stdin to its end, base64, when an option names it (``-``, ``@-``); no other call reads it, nor
-    does a ``request-changes`` that the board's home refuses whatever stdin holds."""
-    if getattr(args, "body_file", None) != "-" and not any(
-            getattr(args, dest, None) in kvi.STDIN_TOKENS for dest in AT_PATH_FLAGS.values()):
-        return ""
-    no_text = any(sent["option"] == "--body-file" and not base64.b64decode(sent["b64"]).strip() for sent in files)
-    if args.kanban_action == "request-changes" and (no_text or kvi.changes_stdin_refusal(args)):
-        return ""
-    return base64.b64encode(sys.stdin.buffer.read()).decode()
-
-
 def _send(pointer: Pointer, verb: str, payload: dict, *, capture: bool,
           timeout: float = CALL_S) -> subprocess.CompletedProcess:
     return _run([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator {verb}"], timeout=timeout,
@@ -943,14 +933,87 @@ def _named_files(args: argparse.Namespace) -> dict:
 
 
 def _carried(args: argparse.Namespace) -> list[dict]:
-    """The files of this computer a forwarded verb names, with their bytes."""
-    files = []
+    """The files of this computer a forwarded verb names, with their bytes. For one that cannot be read, why: the
+    home then answers as it would for a file of its own. A call its arguments refuse opens none of them."""
+    refused, files = kvi.input_refusal(args, args.kanban_action), []
     for option, token in _named_files(args).items():
-        path = Path(token[1:] if option in AT_PATH_FLAGS else token).expanduser()
-        if path.stat().st_size > CARRIED_MAX:
-            raise MoveRefused(f"{token} is over {CARRIED_MAX} bytes; it is not sent to the board's home")
-        files.append({"option": option, "token": token, "name": path.name, "b64": base64.b64encode(path.read_bytes()).decode()})
+        named = token[1:] if option in AT_PATH_FLAGS else token
+        path, sent = Path(named).expanduser(), {"option": option, "token": token}
+        try:
+            if refused:
+                raise OSError(errno.ECANCELED, f"not opened ({refused})", named)
+            if path.stat().st_size > CARRIED_MAX:
+                raise MoveRefused(f"{token} is over {CARRIED_MAX} bytes; it is not sent to the board's home")
+            files.append({**sent, "name": path.name, "b64": base64.b64encode(path.read_bytes()).decode()})
+        except OSError as exc:
+            if not option:
+                raise           # `attach` words a missing file itself
+            files.append({**sent, "path": named, "error": [exc.errno, exc.strerror, exc.filename]})
     return files
+
+
+# A ``serve-piped`` call may read its caller's stdin. The home asks for it (the call's ``ask`` line on stderr) when the
+# verb there reads its stdin, and only then does the caller read its own. Which calls do is said by the verb's code and
+# nowhere else: one that is refused, or whose option is text, neither waits for a stdin nor takes it from the next command.
+def _own_stdin() -> dict:
+    """This process's stdin to its end, or why it cannot be read."""
+    if sys.stdin is None:
+        return {"error": [kvi.STDIN_CLOSED]}
+    try:
+        return {"b64": base64.b64encode(sys.stdin.buffer.read()).decode()}
+    except OSError as exc:
+        return {"error": list(exc.args)}
+
+
+def _callers_stdin(wire: BinaryIO, ask: str) -> str:
+    """On the board's home: the text of the caller's stdin, decoded as this process's own would be. A connection that
+    breaks off is an error, never a shorter text."""
+    print(ask, file=sys.stderr, flush=True)
+    line = wire.readline()
+    if not line.endswith(b"\n"):
+        raise OSError("the connection to the caller ended before its stdin did")
+    answer = json.loads(line)
+    if "error" in answer:
+        raise OSError(*answer["error"])
+    _stdin_holds(base64.b64decode(answer["b64"]))
+    return sys.stdin.read()
+
+
+def _send_piped(pointer: Pointer, payload: dict) -> int:
+    """:func:`_send` of one ``hermes kanban`` call that gets this process's stdin if it asks. The time limit does not
+    run while that stdin is read."""
+    ask = uuid.uuid4().hex
+    proc = subprocess.Popen([*SSH, pointer.ssh, f"{pointer.remote_cmd} kanban coordinator serve-piped"],
+                            stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    to_home, said = proc.stdin, proc.stderr
+    assert to_home is not None and said is not None      # PIPE
+
+    def tell(message: dict) -> threading.Timer:
+        with contextlib.suppress(BrokenPipeError):      # the home is gone: its exit code says so
+            to_home.write(json.dumps(message).encode() + b"\n")
+            to_home.flush()
+        limit = threading.Timer(CALL_S, proc.kill)
+        limit.daemon = True
+        limit.start()
+        return limit
+
+    limit = tell({**payload, "ask": ask})
+    try:
+        for line in said:
+            text, asked, _ = line.decode("utf-8", "replace").partition(ask)
+            if text and sys.stderr is not None:
+                with contextlib.suppress(OSError):
+                    print(text, end="", file=sys.stderr, flush=True)
+            if asked:
+                limit.cancel()
+                limit = tell(_own_stdin())
+        return proc.wait(CALL_S)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        limit.cancel()
 
 
 def kanban_entry(args: argparse.Namespace) -> int:
@@ -972,7 +1035,9 @@ def kanban_entry(args: argparse.Namespace) -> int:
         print(f"kanban: {refusal}", file=sys.stderr)
         return MOVING_EXIT if pointer.state == MOVING else 1
     argv = sys.argv[sys.argv.index("kanban") + 1:] if "kanban" in sys.argv else []
-    payload = {"argv": argv, **_caller(), "stdin": _piped_stdin(args, files), "files": files}
+    payload = {"argv": argv, **_caller(), "files": files}
+    if kvi.names_stdin(args):
+        return _send_piped(pointer, payload)
     return _send(pointer, "serve", payload, capture=False).returncode
 
 
@@ -1032,19 +1097,35 @@ def _serve(payload: dict) -> int:
     with tempfile.TemporaryDirectory(prefix="kanban-forwarded-") as tmp:
         argv = list(payload["argv"])
         for n, sent in enumerate(payload.get("files") or ()):
+            if "error" in sent:
+                kvi.NOT_SENT[sent["path"]] = OSError(*sent["error"])
+                continue
             landed = Path(tmp) / str(n) / Path(sent["name"]).name      # its own name: `attach` stores the basename
             landed.parent.mkdir()
             landed.write_bytes(base64.b64decode(sent["b64"]))
             here = ("@" if sent["token"].startswith("@") else "") + str(landed)
             argv = _with_file(argv, sent["option"], sent["token"], here)
-        return _serve_argv(argv, payload)
+        return _serve_argv(argv)
 
 
-def _serve_argv(argv: list, payload: dict) -> int:
-    with tempfile.TemporaryFile() as piped:     # the caller's stdin, as this process's
-        piped.write(base64.b64decode(payload.get("stdin") or ""))
+def _serve_piped() -> int:
+    """:func:`_serve` of a call whose verb may ask for the caller's stdin."""
+    fd = os.dup(0)
+    wire = open(fd, "rb")
+    payload = json.loads(wire.readline())
+    kvi.stdin_text = partial(_callers_stdin, wire, payload["ask"])
+    return _serve(payload)
+
+
+def _stdin_holds(data: bytes) -> None:
+    with tempfile.TemporaryFile() as piped:
+        piped.write(data)
         piped.seek(0)
         os.dup2(piped.fileno(), 0)
+
+
+def _serve_argv(argv: list) -> int:
+    _stdin_holds(b"")       # no child of the verb gets the connection as its stdin
     sys.argv = ["hermes", "kanban", *argv]
     from hermes_cli import main as cli
     return int(cli.main() or 0)
@@ -1309,6 +1390,9 @@ def run(args: argparse.Namespace) -> int:
     global _served
     action = getattr(args, "coordinator_action", None) or "status"
     args.coordinator_action = action
+    if action == "serve-piped":
+        _served = True
+        return _serve_piped()
     if action in _SERVES:
         _served = True
         return _SERVES[action](json.loads(sys.stdin.readline()))

@@ -26,7 +26,7 @@ from typing import Mapping
 from typing import Optional
 from typing import TYPE_CHECKING
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, record_switch
-from hermes_cli import kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
+from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
@@ -6441,31 +6441,11 @@ def _caps_into_result(result, caps, caps_out: dict) -> None:
         result.placement_caps.setdefault(tid, {})["body_ignored"] = f"requires_body_ignored:{req.cap}"
 
 
-def _unplanned_routes(conn, ready_rows, unknown):
-    from hermes_cli import kanban_worker_pool as _kwp
+def _unplanned_routes(conn, ready_rows, pins) -> dict:
+    """The routes of a tick with no pool plan: the waits in ``pins`` (``unplanned_pin`` per row, None when the pin
+    asks for none) stand, and the holds that are not a pin fill in the rest."""
     row_route = {}
-    _known = None
-    _aliases = None
-    for r in ready_rows:
-        if _kwp.card_pin(r["body"]) is None:
-            continue
-        if _known is None:
-            _known = _kwp.known_host_ids(_kb.kanban_home() / "fleet")
-            _aliases = _kwp.pin_aliases(_kb.kanban_home() / "fleet")
-        _pin, _ignored = _kwp.resolve_pin(r["body"], _known, _aliases)
-        if _ignored is not None:
-            _kwp.note_ignored_pin(r["id"], _ignored)
-            explicit = isinstance(r, _PlacementRow) and not r.requirements.host_from_body
-            if _pin is None and (_known or explicit):
-                # No plan this tick, but a pool is configured: an unknown
-                # pin is refused, never run locally (t_229d6bca).
-                from hermes_cli import kanban_placement_reasons as _pr_np
-                unknown[r["id"]] = _ignored
-                row_route[r["id"]] = ("wait", _pr_np.pin_unknown_host(_ignored))
-        # Not ``elif``: a prose ``Host:`` line above a real pin returns
-        # BOTH, and the pin must still wait (Prism 56085b64).
-        if _pin is not None and _pin not in (_kwp.PIN_ANY, _kwp.PIN_STUDIO):
-            row_route[r["id"]] = ("wait", "pool_unavailable")
+    row_route.update((tid, wait) for tid, wait in pins.items() if wait is not None)
     # A carried card's workspace is on its carry host (Prism fd679a4c5702): with no plan it waits there,
     # never runs on the Studio's stale copy, whatever the host_preference switch says.
     for _rid in _kb._kwh.carried_ids(conn, [r["id"] for r in ready_rows]):
@@ -7444,23 +7424,17 @@ def _dispatch_once_locked(
         # locally (I-11). It waits until a plan can place it.
         # A pin is only a host the pool files name: with no pool configured
         # a ``host: <word>`` line is prose and the card runs locally.
-        row_route = _unplanned_routes(conn, ready_rows, result.unknown_pins)
-
+        # This loop stays in this arm: the queue-loop lint reads it here, not in a helper.
+        row_route, _fleet = {}, []
+        for r in ready_rows:
+            row_route[r["id"]] = _kha.unplanned_pin(r, _fleet, result.unknown_pins)
+        row_route = _unplanned_routes(conn, ready_rows, row_route)
         if dry_run:
             from hermes_cli.kanban_host_affinity import studio_affinity_unplanned
             studio_affinity_unplanned(
                 ready_rows, (default_assignee or "").strip() or None, result)
             _capabilities_unplanned(ready_rows, result)
-        _unplanned = sum(1 for v in row_route.values() if v == ("wait", "pool_unavailable"))
-        if _unplanned:
-            # No plan this tick: the gateway tick and the one-shot CLI both
-            # plan the pool, so this is a disabled/refused/empty pool,
-            # proc_paused, or the standalone daemon (which never places).
-            _kb._log.info(
-                "kanban dispatch: %d remote-pinned card(s) wait pool_unavailable: no pool "
-                "plan this tick (pool disabled/refused/no hosts, proc_paused, or a "
-                "standalone daemon, which never places remotely)", _unplanned,
-            )
+        _kha.log_unplanned_pins(row_route)
     # An absent pool plan must not send a sticky continuation to Studio.
     from hermes_cli import kanban_continuation as _kcont_unplanned
     if spillover is None and _kcont_unplanned.mode(_root_kanban_cfg()) == "enforce":
@@ -7486,7 +7460,8 @@ def _dispatch_once_locked(
             if _held is not None:
                 row_route[r["id"]] = ("wait", _held)
         if _mode == "shadow" and not dry_run and _typed:
-            other = _unplanned_routes(conn, _typed, {})
+            _fleet = []
+            other = _unplanned_routes(conn, _typed, {r["id"]: _kha.unplanned_pin(r, _fleet, {}) for r in _typed})
             for candidate in _typed:
                 tid = candidate["id"]
                 if tid in _pause_held:
