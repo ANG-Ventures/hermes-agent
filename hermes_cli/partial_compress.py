@@ -186,7 +186,7 @@ def rejoin_compressed_head_and_tail(
             head[-1] = {**last, "content": f"{last_content}\n\n{first_content}"}
             if shared_mark(first):
                 mark_shared(head[-1])
-            rest = rest[1:]
+            rest = tail_behind(head, list(tail[1:]))   # only the folded row holds words of both sides
         else:
             head.append({"role": "assistant" if first_role == "user" else "user", "content": ""})
 

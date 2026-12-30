@@ -129,7 +129,17 @@ def test_a_kept_tail_is_as_shared_as_it_was(turns, kept):
     assert [text for text in _private(rejoin_compressed_head_and_tail([summary], tail)) if text != "summary"] == kept
     folded = rejoin_compressed_head_and_tail([{**summary, "role": "user"}], tail)
     assert len(folded) == 2
-    assert _private(folded) == ([] if any(turns) else ["summary\n\nask 2", "reply 2"])
+    if any(turns):   # only the folded row holds words of both sides
+        assert _private(folded) == kept[1:]
+    else:
+        assert _private(folded) == ["summary\n\nask 2", "reply 2"]
+
+
+def test_a_fold_into_a_shared_summary_costs_no_later_private_turn():
+    _head, tail = split_history_for_partial_compress(_stretch(True, False, False), 2)
+    summary = {"role": "user", "content": "summary"}
+    mark_shared(summary)
+    assert _private(rejoin_compressed_head_and_tail([summary], tail)) == ["reply 1", "ask 2", "reply 2"]
 
 
 def test_a_micro_compaction_stores_the_marks_it_moves(tmp_path):

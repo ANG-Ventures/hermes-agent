@@ -68,7 +68,7 @@ def each_shared_row_marked(messages: Any) -> Any:
 def tail_behind(head: Any, tail: list[Any]) -> list[Any]:
     """*tail*, rows cut from a transcript whose shared rows are each marked, for a place behind *head*: a private first row
     says so when *head* ends shared."""
-    if _flags(head)[-1:] != [True] or not isinstance(tail[0], Mapping) or shared_mark(tail[0]):
+    if not tail or _flags(head)[-1:] != [True] or not isinstance(tail[0], Mapping) or shared_mark(tail[0]):
         return tail
     first = dict(tail[0])
     mark_shared(first, False)
