@@ -53,9 +53,19 @@ def _key(repo: str, number: int) -> tuple[str, int]:
 
 # --- read: every board, or RecordsUnreadable -----------------------------------------------------
 
-def prs_for_card(task_id: str, *, open_only: bool = True) -> list[CardPr]:
+def prs_for_card(task_id: str, *, open_only: bool = True,
+                 conn: Optional[sqlite3.Connection] = None) -> list[CardPr]:
+    """Search every board unless the caller supplies its own transaction or snapshot."""
     tail = "WHERE task_id = ?" + (" AND ended_at IS NULL" if open_only else "") + " ORDER BY id"
-    return rec.read_everywhere(CardPr, "card_prs", tail, (task_id,))
+    if conn is None:
+        return rec.read_everywhere(CardPr, "card_prs", tail, (task_id,))
+    from hermes_cli.kanban_db_board_registry import board_for_conn
+
+    with rec._reading(task_id):
+        board = board_for_conn(conn) or "snapshot"
+        cur = conn.execute(f"SELECT * FROM card_prs {tail}", (task_id,))
+        names = [col[0] for col in cur.description]
+        return [CardPr(**dict(zip(names, row)), board=board) for row in cur]
 
 
 def cards_for_pr(repo: str, number: int, *, open_only: bool = True) -> list[CardPr]:

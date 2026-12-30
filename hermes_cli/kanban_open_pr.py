@@ -61,12 +61,18 @@ QueryFn = Callable[[str, int], Optional[dict]]
 FLEET_OWNERS = frozenset({"ang-ventures", "kyzcreig"})
 
 
-def read_prs(key, field, legacy, rows):
+def read_prs(key, field, legacy, rows, *, home=None):
     """Keep the two reads independent: neither evaluates the other outside shadow."""
-    mode = record_switch.mode("prs")
+    mode = record_switch.mode("prs", home=home)
     if mode == "off":
         return legacy()
-    answer = rows()
+    try:
+        answer = rows()
+    except _prs.AmbiguousOwner:
+        # Both boards answered, but there is no single owner to compare.
+        if mode == "on":
+            raise
+        return compare_prs(key, field, legacy(), "AmbiguousOwner")
     if mode == "on":
         return answer
     old = legacy()
@@ -79,10 +85,13 @@ def compare_prs(key, field, old, answer):
     return old
 
 
-def implementing_refs(task_id: str, *, open_only: bool = False) -> list:
+def implementing_refs(task_id: str, *, conn=None, open_only: bool = False) -> list:
     """A merge ends work, not attribution. Corrections and supersessions remove attribution."""
-    return list(dict.fromkeys(_prg.PrRef(r.repo, r.number)
-                              for r in _prs.prs_for_card(task_id, open_only=open_only)
+    return implementation_refs_from(_prs.prs_for_card(task_id, open_only=open_only, conn=conn))
+
+
+def implementation_refs_from(rows):
+    return list(dict.fromkeys(_prg.PrRef(r.repo, r.number) for r in rows
                               if r.role == _prs.IMPLEMENTS and (r.ended_at is None or r.end_reason == "merged")))
 
 
@@ -1148,7 +1157,7 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     mode = record_switch.mode("prs")
     for row in rows:
         if mode != "off":
-            typed = split_fleet(implementing_refs(row["id"], open_only=use_rows))[0]
+            typed = split_fleet(implementing_refs(row["id"], conn=conn, open_only=use_rows))[0]
         if mode == "on":
             refs = typed
         else:

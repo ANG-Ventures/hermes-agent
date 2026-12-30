@@ -170,7 +170,9 @@ def card_pr_keys(conn: sqlite3.Connection, task_id: str) -> set:
     runs = [{"summary": s, "metadata": m} for s, m in conn.execute(
         "SELECT summary, metadata FROM task_runs WHERE task_id = ? ORDER BY id", (task_id,))]
     card = {"id": task_id, "result": row[0] if row else None, "runs": runs}
-    return {f"{repo.lower()}#{number}" for repo, number in card_prs(card)}
+    from hermes_cli import kanban_records_prs as prs
+    refs = card_prs(card, read_rows=lambda tid: prs.prs_for_card(tid, open_only=False, conn=conn))
+    return {f"{repo.lower()}#{number}" for repo, number in refs}
 
 
 def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_id: Optional[str] = None,
@@ -211,18 +213,17 @@ def _row_authored(conn, profiles, task_id, candidates):
     from hermes_cli import kanban_db as kb, kanban_records_prs as prs
     from hermes_cli.kanban_pr_gate import parse_pr_refs
 
-    rows = prs.prs_for_card(task_id, open_only=False) if task_id else []
+    rows = prs.prs_for_card(task_id, open_only=False, conn=conn) if task_id else []
     for key in candidates:
         for ref in parse_pr_refs(key, default_repo=None):
             rows.extend(prs.cards_for_pr(ref.repo, ref.number, open_only=False))
     out = set()
     for row in rows:
-        if row.role != prs.IMPLEMENTS or (row.ended_at is not None and row.end_reason != "merged"):
+        # A transfer ends ownership, not authorship. Repeated handbacks do
+        # not replace the link's run id, so protect later authors as well.
+        if row.role != prs.IMPLEMENTS or row.end_reason == "mistake":
             continue
-        # pr-opened can predate a handback and has no run id. In that case
-        # protect every author on the implementing card from self-review.
-        runs = kb.list_runs(conn, row.task_id) if row.run_id is None else [kb.get_run(conn, row.run_id)]
-        if any(run and run.task_id == row.task_id and run.profile in profiles for run in runs):
+        if any(run.profile in profiles for run in kb.list_runs(conn, row.task_id)):
             out.add(f"{row.repo}#{row.number}")
     return out
 

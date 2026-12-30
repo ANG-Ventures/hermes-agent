@@ -129,7 +129,7 @@ def card_pr_targets(conn: sqlite3.Connection, task_id: str, _depth: int = 0, *, 
     t_589fb988). The dispatcher's running-owner scan stays live-only: R8 only moves cards done > 14 d."""
     mode = record_switch.mode("prs") if not (_depth or _legacy) else "off"
     if mode != "off":
-        typed = {(r.repo, r.number) for r in prs.prs_for_card(task_id)
+        typed = {(r.repo, r.number) for r in prs.prs_for_card(task_id, conn=conn)
                  if r.role in (prs.IMPLEMENTS, prs.WORKS_ON) and _fleet(r.repo)}
         if mode == "on":
             return typed
@@ -159,6 +159,18 @@ def fmt_pr(target: tuple) -> str:
     return f"{target[0]}#{target[1]}"
 
 
+def _spawn_targets(conn, task_id):
+    # A queued rebase is an instruction to push, not evidence of ownership.
+    # It can race an implementer before the helper has made any handback.
+    targets = card_pr_targets(conn, task_id)
+    if record_switch.mode("prs") == "on":
+        from hermes_cli import kanban_db as kb
+        task = kb.get_task(conn, task_id)
+        if task:
+            targets.update(targets_from(None, task.idempotency_key, ()))
+    return targets
+
+
 def running_owners(conn: sqlite3.Connection, targets: set, *, exclude: str = "") -> list:
     """Running cards (worker runs, not operator claims) on any of ``targets``, oldest first."""
     if not targets:
@@ -173,7 +185,7 @@ def running_owners(conn: sqlite3.Connection, targets: set, *, exclude: str = "")
         if str(row[4] or "").startswith("human"):
             continue  # an operator `claim --review` never pushes
         heartbeat = max((int(h) for h in (row[6], row[7]) if h), default=None)
-        for target in sorted(targets & card_pr_targets(conn, row[0])):
+        for target in sorted(targets & _spawn_targets(conn, row[0])):
             if pr_state(*target) == "merged":
                 continue  # merged PR cannot reopen: nothing left to compete for (t_032a0e6f)
             out.append({"task_id": row[0], "assignee": row[1], "since": row[3] or row[2],
@@ -330,7 +342,7 @@ def refuse_rebase_card_at_birth(conn: sqlite3.Connection, idempotency_key: Optio
 def spawn_owners(conn: sqlite3.Connection, task_id: str, *, now: Optional[int] = None,
                  head_commit_fn: Optional[HeadCommitFn] = None) -> list:
     """Owners that stand between ``task_id`` and a spawn, each with ``stale`` set."""
-    owners = running_owners(conn, card_pr_targets(conn, task_id), exclude=task_id)
+    owners = running_owners(conn, _spawn_targets(conn, task_id), exclude=task_id)
     for owner in owners:
         owner["stale"] = owner_is_stale(owner, now=now, head_commit_fn=head_commit_fn)
     return owners

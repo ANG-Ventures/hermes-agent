@@ -91,3 +91,100 @@ def test_shadow_never_cuts_over(board, caplog):
     boards.switch(home, prs="off")
     assert session.card_prs(card) == [(REPO, 11)]
     assert owner.card_pr_targets(c, tid) == {(REPO, 11)}
+
+
+@pytest.mark.parametrize("open_only", [True, False])
+def test_default_reader_still_searches_every_board(board, open_only):
+    c, tid, _, _ = board
+    kb.create_board("other")
+    with kb.connect_closing(board="other") as other:
+        second = kb.create_task(other, title="second", board="other")
+        prs._link(other, second, OTHER, role="implements", source="verb")
+        other.commit()
+        for task, db, ref in ((tid, c, OWN), (second, other, OTHER)):
+            expected = prs.cards_for_pr(ref.repo, ref.number, open_only=open_only)
+            assert expected and prs.prs_for_card(task, open_only=open_only) == expected
+            assert prs.prs_for_card(task, open_only=open_only, conn=None) == expected
+            assert prs.prs_for_card(task, open_only=open_only, conn=db) == expected
+        assert not prs.prs_for_card(second, conn=c)
+    c.execute("DROP TABLE card_prs")
+    with pytest.raises(records.RecordsUnreadable):
+        prs.prs_for_card(tid, conn=c)
+
+
+def test_snapshot_uses_own_switch_and_board(board):
+    import sqlite3
+    c, tid, _, home = board
+    snapshot = home / "snapshot"
+    snapshot.mkdir()
+    boards.switch(snapshot, prs="on")
+    c.execute("UPDATE tasks SET session_id='snapshot' WHERE id=?", (tid,))
+    c.commit()
+    with sqlite3.connect(snapshot / "kanban.db") as dest:
+        c.backup(dest)
+    c.execute("DELETE FROM card_prs")
+    c.commit()
+    for mode in ("on", "off"):
+        boards.switch(home, prs=mode)
+        report = session.build(snapshot, ["snapshot"], pr_query=lambda *_: "OPEN")
+        assert report["states"] == {(REPO, 22): "OPEN"}
+        assert next(g for g in report["gates"] if g["row"] == "6b")["status"] == "FAIL"
+
+
+def test_rebase_spawn_guard_without_ownership(board, monkeypatch):
+    c, tid, _, _ = board
+    monkeypatch.setattr(owner, "pr_state", lambda *_: "open")
+    helper = kb.create_task(c, title="fold main", idempotency_key=f"rebase:{OWN}@9339c44b")
+    c.execute("UPDATE tasks SET status='running' WHERE id=?", (tid,))
+    c.commit()
+    assert [o["task_id"] for o in owner.spawn_owners(c, helper)] == [tid]
+    assert not grants.card_pr_keys(c, helper)
+    c.execute("UPDATE tasks SET status='running' WHERE id=?", (helper,))
+    assert [o["task_id"] for o in owner.spawn_owners(c, tid)] == [helper]
+
+
+def test_parked_dependency_is_not_ownership(board):
+    c, tid, _, _ = board
+    parent = kb.create_task(c, title="park", assignee="worker")
+    keep = PrRef(REPO, 33)
+    prs._link(c, parent, OTHER, role="implements", source="handback")
+    prs._link(c, parent, keep, role="implements", source="handback")
+    c.commit()
+    targets = [{"closed": str(OTHER), "successor": str(OWN), "token": "SUPERSEDED-BY"}]
+    assert successors.park(c, parent, targets, own_prs=[str(OTHER), str(keep)])
+    assert prs.implementer_card(REPO, 22).task_id == tid
+    assert grants.card_pr_keys(c, parent) == {str(keep)}
+    assert set(after._fleet_refs(c, parent)) == {keep, OWN}
+
+
+def test_routed_head_prefers_latest_active(board):
+    c, tid, _, _ = board
+    prs._link(c, tid, OTHER, role="implements", source="handback")
+    c.commit()
+    assert verb._routed_pr_head(c, tid) == ("11", str(OTHER))
+    c.execute("UPDATE card_prs SET ended_at=1,end_reason='merged' WHERE number=11")
+    c.commit()
+    assert verb._routed_pr_head(c, tid) == ("22", str(OWN))
+
+
+def test_draft_shadow_ambiguity(board, caplog):
+    c, tid, _, home = board
+    kb.create_board("other")
+    with kb.connect_closing(board="other") as other:
+        second = kb.create_task(other, title="second", board="other")
+        prs._link(other, second, OWN, role="implements", source="verb")
+        other.commit()
+    pr = {"head": {"ref": f"worker/{tid}"}}
+    with pytest.raises(prs.AmbiguousOwner):
+        fresh._owns_draft(OWN, pr, tid)
+    boards.switch(home, prs="shadow")
+    assert fresh._owns_draft(OWN, pr, tid)
+    assert "AmbiguousOwner" in caplog.text
+
+
+def test_reassigned_implementation_still_excludes_author(board):
+    c, tid, _, _ = board
+    c.execute("UPDATE card_prs SET ended_at=1,end_reason='reassigned'")
+    c.commit()
+    assert not grants.card_pr_keys(c, tid)
+    assert grants.authored_pr_keys(c, ["worker"], candidates=[str(OWN)]) == {str(OWN)}

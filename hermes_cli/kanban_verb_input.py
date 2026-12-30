@@ -359,7 +359,8 @@ def _routed_pr_head(conn, task_id: str) -> tuple[Optional[str], Optional[str]]:
                 return refs
         return []
 
-    refs = read_prs(task_id, "routed", legacy, lambda: split_fleet(implementing_refs(task_id))[0])
+    refs = read_prs(task_id, "routed", legacy, lambda: split_fleet(reversed(
+        implementing_refs(task_id, conn=conn, open_only=True)))[0])
     if not refs:
         return None, None
     ref = refs[0]
