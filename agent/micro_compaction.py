@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional, cast
 from agent.compaction_events import publish_micro
 from agent.context_compressor_telemetry import _safe_int
 from agent.conversation_compression_scaffolding import is_user_role_scaffolding
+from session_rules.shared_turns import mark_rewritten, private_rows
 from session_rules.turns import (
     COMPRESSED_SUMMARY_HAS_USER_TURN_KEY, COMPRESSED_SUMMARY_METADATA_KEY, MICRO_COMPACT_MARKER_KEY,
     MODEL_ONLY_DISPLAY_METADATA_KEY, _content_text_for_contains, record_absorbed_message,
@@ -330,7 +331,9 @@ class MicroCompactionMixin:
         self._micro_compact_cursor = exchange_end
         self._reset_micro_failure_tracking()
 
+        _private = private_rows(messages)   # before the splice, which joins rows in place
         result = self._splice_micro_compact_result(messages, exchange_start, exchange_end, supersede=_cumulative)
+        mark_rewritten(result, _private)
         self._micro_compact_cursor = self._cursor_after_splice(result, exchange_start + 1)
         if not self._sync_micro_compact_to_db(result, held=_held, start_watermark=_start_watermark):
             # Another compaction committed during the summary call. A true no-op: returning the spliced
