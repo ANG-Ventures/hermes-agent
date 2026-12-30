@@ -88,6 +88,31 @@ def test_a_closed_card_that_an_open_card_waits_for_is_still_pending():
 
 
 @pytest.mark.usefixtures("board")
+def test_a_card_whose_link_waits_for_one_that_left_the_scope_is_not_named():
+    waits, closed = _card("waits", "plain"), _card("closed", BODY)
+    _link(waits, closed)
+    assert f"pending {waits}: link {waits}>{closed}: " in _sync(3)
+    assert cli("archive", closed)["exit"] == 0
+    first = _sync(0)
+    assert _line(closed, GONE) in first and waits not in first
+    assert waits not in _sync(0) and _state(waits) == lo.CONFIRMED   # the link went with it: nothing is left to send
+
+
+@pytest.mark.usefixtures("board")
+def test_a_card_whose_link_waits_for_one_still_in_scope_is_named():
+    waits, closed, child = _card("waits", "plain"), _card("closed", BODY), _card("child", "plain")
+    _link(waits, closed)
+    _link(closed, child)
+    _sync(3)
+    for card in (child, closed):   # the child's issue names the closed card, so that one stays in scope
+        assert cli("archive", card)["exit"] == 0
+    for _ in range(2):
+        out = _sync(3)
+        assert _line(closed, "it has no issue in Linear") in out and f"pending {closed}" not in out
+        assert f"pending {waits}: link {waits}>{closed}: " in out and _state(waits) == lo.PENDING
+
+
+@pytest.mark.usefixtures("board")
 def test_a_dry_run_says_the_same_and_changes_nothing():
     card = _card("refused", BODY)
     _sync(3)

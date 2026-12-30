@@ -289,10 +289,11 @@ class _Reader:
 def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, str]:
     """t_49153e95: ``{card: the line linear-sync prints}`` of the flushed cards (``outs``) whose title or body is refused
     while nobody waits for them: closed, and no open card's prerequisite. They are not pending work. One that has no issue
-    in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does. Another card that
-    only waits to send links to these has no line ('')."""
+    in Linear leaves the scope (``cap.linear_leave_out``), as a card closed before the enrollment does; another card that
+    only waited to send links to such a one has no line (''): those links are out of scope too. A card that waits for one
+    still in scope keeps its pending line, which names the link."""
     from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
-    lines = {}
+    lines, gone = {}, set()
     for card, out in outs.items():
         refused = _TEXT_REFUSED.fullmatch(out.reason) if out.status == lo.PENDING else None
         if not refused or claim_waits(conn, card):
@@ -301,9 +302,11 @@ def let_go(conn: sqlite3.Connection, transport: Any, outs: dict) -> dict[str, st
             no_issue = bool(lo._unsent_refusal(conn, transport, card))
             with lo._txn(conn):
                 left_out = no_issue and not claim_waits(conn, card) and cap.linear_leave_out(conn, card)
+        if left_out:
+            gone.add(card)
         lines[card] = f"closed: {card} is not sent ({refused[1]}): " + (
             "it has no issue in Linear and is out of scope now; a reopen takes it back in" if left_out else
             "it has no issue in Linear" if no_issue else "its issue in Linear stays as last sent") + "\n"
     behind = [card for card, out in outs.items() if out.status == lo.PENDING and out.reason.startswith("link ") and all(
-        kind == "link" and key.partition(">")[2] in lines for kind, key, _ in lo.unconfirmed(conn, card))] if lines else []
+        kind == "link" and key.partition(">")[2] in gone for kind, key, _ in lo.unconfirmed(conn, card))] if gone else []
     return {**lines, **dict.fromkeys(behind, "")}
