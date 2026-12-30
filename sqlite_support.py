@@ -931,11 +931,13 @@ def read_only_db_uri(db_path) -> str:
 
 def name_holder_pid(pid: int) -> str:
     """``PID 123 (python3)``: the program without its arguments, which can hold a password no redaction pattern
-    knows; for text that can leave this host (a chat reply, the dashboard, a ``/debug`` log upload)."""
+    knows; for text that can leave this host (a chat reply, the dashboard, a ``/debug`` log upload). The executable's
+    file name, never ``name()``: a process can set that to its whole command line (``setproctitle``)."""
     try:
-        return f"PID {pid} ({psutil.Process(pid).name()})"
-    except Exception:  # health: allow BLE001 -- no psutil, or a process that vanished: the PID alone still names it
-        return f"PID {pid}"
+        program = os.path.basename(psutil.Process(pid).exe())
+    except Exception:  # health: allow BLE001 -- no psutil, another user's process, or one that vanished: PID alone
+        program = ""
+    return f"PID {pid} ({program})" if program else f"PID {pid}"
 
 
 def secure_db_files(

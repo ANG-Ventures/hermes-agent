@@ -3,7 +3,7 @@ Names are re-imported by ``update_cmd`` (``hermes_cli.update_cmd.<name>`` resolv
 origin helpers are imported lazily."""
 
 import logging
-import shlex
+import os
 import sys
 from pathlib import Path
 
@@ -81,20 +81,14 @@ def _migrate_sibling_profile_configs(notes: dict[str, list[str]] | None = None,
     return migrated
 
 
-def hermes_for_home(home: Path, profile: str | None = None) -> str:
-    """The command that opens *home* (*profile*: its name, when the caller knows it). Always ``-p``: bare ``hermes``
-    follows the sticky profile. Add ``--cli`` for a snapshot restore, which the TUI refuses."""
-    from hermes_constants import profile_name_for_home
-
-    profile = profile or profile_name_for_home(home)
-    return f"hermes -p {profile}" if profile else f"HERMES_HOME={shlex.quote(str(home))} hermes"
-
-
 def _not_put_back(what: str, result: dict) -> str:
     """The lines for a cron loss that a safety net found and could not repair (``profile``: set for a sibling)."""
+    from hermes_cli.gateway_migrate_backends_plan import hermes_command
+    from hermes_cli.profiles import get_profile_dir
     from hermes_constants import get_hermes_home
 
-    hermes = f"{hermes_for_home(get_hermes_home(), result.get('profile'))} --cli"
+    home = get_profile_dir(result["profile"]) if result.get("profile") else get_hermes_home()
+    hermes = f"{hermes_command(str(home), powershell=os.name == 'nt')} --cli"  # --cli: the TUI refuses a restore
     return (
         f"{result['lost']} {what} during this update and could NOT be put back: {result['reason']}\n"
         f"     Once that is resolved, run `{hermes}` and enter `/backup snapshot restore {result['snapshot_id']}`.\n"

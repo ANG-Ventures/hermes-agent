@@ -156,3 +156,15 @@ def test_the_command_opens_the_home_that_lost_the_jobs(homes, tmp_path, monkeypa
     said = update_cmd_config._not_put_back("job(s) were lost", {"lost": 1, "reason": "held", "snapshot_id": "s"})
 
     assert f"run `{opens.format(home=home)}` and enter" in said
+
+
+@pytest.mark.parametrize("sibling", [None, "work"])
+def test_the_command_names_a_root_of_its_own(homes, tmp_path, monkeypatch, sibling):
+    """`-p` looks its name up under the shell's HERMES_HOME: set for the update alone, `hermes -p work` opened
+    another install's profile of that name."""
+    root = tmp_path / "team"
+    (root / "profiles/work").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    said = update_cmd_config._not_put_back(
+        "job(s) were lost", {"lost": 1, "reason": "held", "snapshot_id": "s", "profile": sibling})
+    assert f"run `HERMES_HOME={root} hermes -p {sibling or 'default'} --cli` and enter" in said

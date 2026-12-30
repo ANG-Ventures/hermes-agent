@@ -10,6 +10,7 @@ reason to refuse, and a target that descends from the running commit is a forwar
 
 from __future__ import annotations
 
+import os
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal, Optional
@@ -129,15 +130,15 @@ def _pre_runtime_snapshot(home: Path) -> str | None:
     return None
 
 
-def _ledgered_profiles(home: Path | None) -> list[tuple[str | None, Path]]:
+def _ledgered_homes(home: Path | None) -> list[Path]:
     from hermes_cli.backup import _sibling_profile_homes
-    from hermes_constants import get_hermes_home, profile_name_for_home
+    from hermes_constants import get_hermes_home
     from persistence_assembly import profile_scope, store_location
 
     home = Path(home or get_hermes_home())
-    profiles = [(profile_name_for_home(home), home), *_sibling_profile_homes(home)]
-    stores = [(name, h, store_location(profile_scope(home=h))) for name, h in profiles]
-    return [(name, h) for name, h, db in stores if db is not None and _has_ledger_rows(db)]
+    homes = [home, *(sibling for _name, sibling in _sibling_profile_homes(home))]
+    stores = [(h, store_location(profile_scope(home=h))) for h in homes]
+    return [h for h, db in stores if db is not None and _has_ledger_rows(db)]
 
 
 def would_refuse(root: Path, target_ref: str, home: Path | None = None, *, git: Callable[..., int],
@@ -146,27 +147,27 @@ def would_refuse(root: Path, target_ref: str, home: Path | None = None, *, git: 
     """Whether ``hermes update`` would refuse ``target_ref`` here: the update check's read-only twin of
     :func:`downgrade_refusal`, so a release the updater refuses is never offered as an update.
     The store scan runs first, so ``remote`` is only consulted when some store has runtime history."""
-    return bool(_ledgered_profiles(home)) and target_predates_runtime(
+    return bool(_ledgered_homes(home)) and target_predates_runtime(
         None, root, target_ref, git=git, remote=remote, read=read)
 
 
 def downgrade_refusal(git_cmd, root: Path, target_ref: str, home: Path | None = None) -> str | None:
     """Why the update must not move to ``target_ref``, or ``None``: refuses only a pre-runtime target
     while this profile's or a sibling profile's state.db holds runtime ledger rows."""
-    ledgered = _ledgered_profiles(home)
+    ledgered = _ledgered_homes(home)
     if not ledgered or not target_predates_runtime(git_cmd, root, target_ref):
         return None
-    from hermes_cli.update_cmd_config import hermes_for_home
+    from hermes_cli.gateway_migrate_backends_plan import hermes_command
 
     lines = [f"✗ Refusing to move this install to {target_ref[:12]}: that release predates the gateway runtime "
              "these session stores now use. Downgrading is unsupported.",
-             *(f"  {h / 'state.db'} has gateway runtime history." for _name, h in ledgered),
+             *(f"  {h / 'state.db'} has gateway runtime history." for h in ledgered),
              "  The older release could not delete or prune those sessions.",
              "  To go back anyway: run `hermes gateway stop`, check out the older release with git, then put back "
              "each store's copy from before the upgrade:"]
-    for name, h in ledgered:
+    for h in ledgered:
         snapshot = _pre_runtime_snapshot(h)
-        hermes = hermes_for_home(h, name)
+        hermes = hermes_command(str(h), powershell=os.name == "nt")
         lines.append(f"    {h}: run `{hermes} --cli` and enter `/backup snapshot restore {snapshot}`." if snapshot else
                      f"    {h}: no pre-update snapshot predates the upgrade; restore a full backup taken before "
                      f"it with `{hermes} import <backup.zip>`.")

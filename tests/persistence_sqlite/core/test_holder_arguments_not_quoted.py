@@ -8,11 +8,13 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
 from persistence.core.errors import LockWait
 from persistence.sqlite._state import holders, lockowners
 from persistence.sqlite.admin import _reconcile
+from sqlite_support import name_holder_pid
 
 # /proc/locks; the child is a stub the fixture reaps
 pytestmark = [pytest.mark.platforms("linux"), pytest.mark.spawns_gateway_lookalike]
@@ -72,15 +74,38 @@ def test_the_chat_reply_of_a_turn_stopped_by_a_held_store(held):
     assert SECRET not in "".join(p.read_text(encoding="utf-8") for p in ledger.glob("*.json*"))
 
 
-def test_a_ledger_record_of_an_older_release_is_trimmed(tmp_path):
+def test_a_process_title_is_not_quoted():
+    """``setproctitle`` puts the whole command line in the name that ``psutil`` extends past 15 characters."""
+    title = f"holderlongname1 {SECRET}"
+    code = """
+import ctypes, sys
+libc = ctypes.CDLL(None)
+libc.prctl(15, b"holderlongname1", 0, 0, 0)
+print("up", flush=True)
+sys.stdin.read()
+"""
+    child = subprocess.Popen([title, "-c", code], executable=sys.executable,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline() == "up\n"
+        assert SECRET in psutil.Process(child.pid).name()  # it is there to be quoted
+        named = name_holder_pid(child.pid)
+        assert named.startswith(f"PID {child.pid} (python") and SECRET not in named, named
+    finally:
+        child.kill()
+        child.communicate()
+
+
+@pytest.mark.parametrize("recorded", [f"hermes gateway run {SECRET}", f"{SECRET}"])
+def test_a_ledger_record_of_an_older_release_names_the_pid_only(tmp_path, recorded):
     db = tmp_path / "state.db"
     ledger = Path(lockowners._ledger_dir(db))
     ledger.mkdir()
     now = time.time()
     (ledger / "42.json").write_text(json.dumps({
-        "pid": 42, "who": f"PID 42 (hermes gateway run {SECRET})", "op": "w", "since": now - 9, "state": "released",
+        "pid": 42, "who": f"PID 42 ({recorded})", "op": "w", "since": now - 9, "state": "released",
         "held_s": 8, "released_at": now}), encoding="utf-8")
-    assert lockowners.recent_ledger_holders(db, 60.0)[0].startswith("PID 42 (hermes) held the write lock")
+    assert lockowners.recent_ledger_holders(db, 60.0)[0].startswith("PID 42 held the write lock")
 
 
 def test_the_maintenance_refusal(held):

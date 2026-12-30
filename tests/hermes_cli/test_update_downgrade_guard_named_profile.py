@@ -19,14 +19,14 @@ def test_named_profile_refusal_names_its_own_profile(repo, tmp_path, monkeypatch
     base._ledgered_store(acme)
     base._pre_cutover_snapshot(acme, "20261001-000000-pre-update")
     out = guard.downgrade_refusal(["git"], repo, _rev(repo, "old-release"), home=acme)
-    assert f"{acme}: run `hermes -p acme --cli` and enter `/backup snapshot restore 20261001-000000-pre-update`" in out
-    assert "-p default" not in out
+    assert f"{acme}: run `HERMES_HOME={root} hermes -p acme --cli` and enter `/backup snapshot restore 20261001-000000-pre-update`" in out
+    assert "-p default" not in out  # and the root is named: `-p` looks the name up under the shell's HERMES_HOME
     # -p for the default root too: bare `hermes` opens the sticky profile.
     base._ledgered_store(root)
     base._pre_cutover_snapshot(root, "20261002-000000-pre-update")
     monkeypatch.setenv("HERMES_HOME", str(root))
     out = guard.downgrade_refusal(["git"], repo, _rev(repo, "old-release"), home=root)
-    assert f"{root}: run `hermes -p default --cli` and enter `/backup snapshot restore 20261002-000000-pre-update`" in out
+    assert f"{root}: run `HERMES_HOME={root} hermes -p default --cli` and enter `/backup snapshot restore 20261002-000000-pre-update`" in out
 
 
 def test_a_linked_profile_folder_keeps_its_profile_name(repo, tmp_path, monkeypatch):
@@ -39,4 +39,4 @@ def test_a_linked_profile_folder_keeps_its_profile_name(repo, tmp_path, monkeypa
     acme.symlink_to(target, target_is_directory=True)
     monkeypatch.setenv("HERMES_HOME", str(acme))
     out = guard.downgrade_refusal(["git"], repo, _rev(repo, "old-release"), home=acme)
-    assert "with `hermes -p acme import <backup.zip>`" in out
+    assert f"with `HERMES_HOME={root} hermes -p acme import <backup.zip>`" in out

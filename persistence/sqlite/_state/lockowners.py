@@ -280,8 +280,8 @@ def _write_record(hold: dict, **fields) -> None:
 
 
 def _record(hold: dict, fields: dict) -> dict:
-    return {"pid": hold["pid"], "seq": hold["seq"], "who": hold["who"], "op": hold["op"], "since": hold["since"],
-            **hold.get("extra", {}), **fields}
+    return {"pid": hold["pid"], "seq": hold["seq"], "who": hold["who"], "who_argv": False, "op": hold["op"],
+            "since": hold["since"], **hold.get("extra", {}), **fields}
 
 
 def _write_json(target: str, hold: dict, fields: dict) -> None:
@@ -681,9 +681,8 @@ def recent_ledger_holders(db_path, window_s: float, *, exclude_pid: Optional[int
         if pid == exclude_pid:
             continue
         op = rec.get("op") or "write"
-        # A process on an older release still records its arguments, and this line can reach a chat.
-        named = re.match(r"PID \d+ \([^\s()]+", str(rec.get("who")))
-        who = f"{named[0]})" if named else f"PID {pid}"
+        # Without the mark an older release wrote "who": its command line, and this line can reach a chat.
+        who = (rec.get("who") if rec.get("who_argv") is False else None) or f"PID {pid}"
         since = float(rec.get("since") or 0.0)
         if rec.get("state") == "holding" and _pid_alive(pid):
             phase = _phase_suffix(rec, now, released=False)
