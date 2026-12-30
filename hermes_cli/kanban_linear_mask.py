@@ -557,17 +557,35 @@ def note_create(conn: sqlite3.Connection, key: str, begins: bool) -> None:
                      f"DELETE FROM {CREATING} WHERE key = ?", (key,))
 
 
-def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> bool:
-    """Record a masked form of the refused ``text``; False when it may not have one, as no title may, or has it. A recorded form that
-    shows a value hidden elsewhere since is made again without it, or dropped."""
+def _open(conn: sqlite3.Connection, kind: str, key: str, field: str, text: Any) -> Optional[tuple]:
+    """``(recorded form, hidden values it shows)`` of a ``text`` that a masked form may be recorded for now, else None."""
     from hermes_cli.kanban_linear_out import text_hash
-    if conn is None or not isinstance(text, str) or not text or field == "title":
-        return False
+    if not isinstance(text, str) or not text or field == "title":
+        return None
     digest = text_hash(text)
     own, shown = _records(conn, kind, key, field).get(digest), carried(conn, kind, key, field, text)
     if (own and not shown or sr.known(conn, digest)
             or _in_linear(conn, kind, key, field, digest) or sr.released(conn, kind, key, field, text)):
+        return None
+    return own, shown
+
+
+def coming(conn: sqlite3.Connection, kind: str, key: str, field: str, text: Any) -> Any:
+    """:func:`outgoing` as the next send finds it, when :func:`make` has been through the refused ``text``. Nothing is
+    written, and only a ``masked_texts`` board makes a mask: its caller asks that."""
+    if _open(conn, kind, key, field, text) is None:
+        return outgoing(conn, kind, key, field, text)
+    made = mask(text, _values_hidden(conn, kind, key, field))
+    return text if made is None else made[0]
+
+
+def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, text: Any) -> bool:
+    """Record a masked form of the refused ``text``; False when it may not have one, as no title may, or has it. A recorded form that
+    shows a value hidden elsewhere since is made again without it, or dropped."""
+    from hermes_cli.kanban_linear_out import text_hash
+    if conn is None or (found := _open(conn, kind, key, field, text)) is None:
         return False
+    own, shown = found
     made = mask(text, before := _values_hidden(conn, kind, key, field))
     if made is not None:
         _record(conn, kind, key, field, text, *made)
@@ -582,7 +600,7 @@ def make(conn: Optional[sqlite3.Connection], kind: str, key: str, field: str, te
     if own:
         with kb.write_txn(conn):
             conn.execute(f"DELETE FROM {TABLE} WHERE kind = ? AND key = ? AND field = ? AND hash = ?",
-                         (kind, key, field, digest))
+                         (kind, key, field, text_hash(text)))
     return False
 
 

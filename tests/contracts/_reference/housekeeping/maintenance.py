@@ -502,6 +502,22 @@ class InMemoryMaintenance:
         """It searches the messages themselves."""
         return True
 
+    def context_forget_due(self) -> dict[SessionId, str]:
+        rows = self._rows()
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            for sid, marker in staged.authority["retired"].items():
+                if sid in rows:
+                    marker.pop("context_forget", None)
+            return {SessionId(sid): token for sid, marker in staged.authority["retired"].items()
+                    if (token := marker.get("context_forget"))}
+
+    def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:
+        with authority_state(self._backend, self._scope).transaction() as staged:
+            for sid, token in due.items():
+                marker = staged.authority["retired"].get(sid, {})
+                if marker.get("context_forget") == token:
+                    del marker["context_forget"]
+
     def compact_settled_results(self) -> int:
         """Reference limit: a live session's stored results are kept whole."""
         return 0
