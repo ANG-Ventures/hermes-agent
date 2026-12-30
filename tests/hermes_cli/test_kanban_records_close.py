@@ -743,3 +743,33 @@ def test_replay_does_not_bring_back_a_close_the_live_board_lost(conn, monkeypatc
     assert close.close_condition(tid).state == "open"
     _recover(conn, _snapshot(conn, tmp_path))
     assert close.close_condition(tid).state == "open"
+
+
+_ROW = {"task_id": "x", "kind": "manual", "state": "met", "set_by": "apollo", "proof": "operator", "set_at": 1, "seq": 2**62}
+
+
+@pytest.mark.parametrize("age, kind, payload, bodies, dropped", [
+    (0, "comment_body", {"comment_id": "abc", "author": "a", "body": "odd"}, ["odd", "good"], 0),
+    (1000, "comment_body", {"comment_id": "abc", "author": "a", "body": "odd"}, ["good"], 0),   # before the snapshot
+    (0, "comment_body", {"comment_id": 1.5, "author": "a", "body": "odd"}, ["odd", "good"], 0),
+    (0, "comment_body", {"comment_id": 2**70, "author": "a", "body": "odd"}, ["odd", "good"], 0),
+    (0, "commented", {"comment_id": {"a": 1}}, ["good"], 0),
+    (0, ["comment_body"], {"comment_id": 1}, ["good"], 0),
+    (0, "close_record", {"action": "met", "through_comment": "seven"}, ["good"], 0),
+    (0, "close_record", {"action": ["met"], "through_comment": [7]}, ["good"], 0),
+    (0, "close_condition", {k: v for k, v in _ROW.items() if k != "set_by"}, ["good"], 1),
+    (0, "close_condition", "met", ["good"], 1),
+])
+def test_one_odd_journal_line_costs_only_itself(conn, home, tmp_path, age, kind, payload, bodies, dropped):
+    rec.switch(home)
+    tid, other = kb.create_task(conn, title="live"), kb.create_task(conn, title="other")
+    snapshot = _snapshot(conn, tmp_path)
+    now = kb.time.time() + 5   # later than the snapshot's newest second
+    journal.append("default", tid, kind, payload, ts=now - age)
+    journal.append("default", other, "close_condition", {**_ROW, "task_id": other}, ts=now)
+    journal.append("default", tid, "comment_body", {"comment_id": 7, "author": "a", "body": "good"}, ts=now)
+    result = _recover(conn, snapshot)
+    assert [r[0] for r in conn.execute("SELECT body FROM task_comments ORDER BY body DESC")] == bodies
+    assert conn.execute("SELECT id FROM task_comments WHERE body='good'").fetchone()[0] == 7
+    assert [tuple(r) for r in conn.execute("SELECT task_id, state FROM close_conditions")] == [(other, "met")]
+    assert (result.closes_restored, result.closes_dropped) == (1, dropped)

@@ -162,10 +162,16 @@ def _journal(conn, tid):
         rec._AT_COMMIT.reset(at_commit)
 
 
+def _id(value: object) -> int | None:
+    """A comment id out of a journal line; anything SQLite could not have given a comment is no id."""
+    return value if type(value) is int and 1 <= value < 2**63 else None
+
+
 class Replay:
     """Puts the journaled rows back on a restored board, for :mod:`hermes_cli.kanban_journal_replay`. A gate is ordered
     by comment id and a close event covers comments up to an id, so ids keep their meaning: a comment comes back under
-    its own, and no id in ``entries``, the whole journal, is given to another one, now or later."""
+    its own, and no id in ``entries``, the whole journal, is given to another one, now or later. An odd line costs
+    only itself: a recovery restores everything it can read."""
 
     def __init__(self, conn: sqlite3.Connection, entries: Iterable[dict]) -> None:
         self._conn = conn
@@ -174,36 +180,45 @@ class Replay:
             conn.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('task_comments', ?)", (last_id,))
         self._columns = [r[1] for r in conn.execute("PRAGMA table_info(close_conditions)")]
         self._rows: dict[str, dict] = {}
+        self._dropped = 0
         # Read before the replay adds anything: a line is compared with what the snapshot had.
         self._had = dict(conn.execute("SELECT task_id, seq FROM close_conditions WHERE seq IS NOT NULL").fetchall()
                          if "seq" in self._columns else ())
-        self._had_events = Counter(tuple(r) for r in conn.execute(
+        self._had_events = Counter((r[0], r[1], str(r[2]), _id(r[3])) for r in conn.execute(
             "SELECT task_id, created_at, json_extract(payload, '$.action'), json_extract(payload, '$.through_comment') "
             "FROM task_events WHERE kind=?", (EVENT_KIND,)))
 
     @staticmethod
     def _named_id(record: dict) -> int:
+        kind, payload = record.get("kind"), record.get("payload")
+        if not (isinstance(kind, str) and isinstance(payload, dict)):
+            return 0
         field = {"commented": "comment_id", "comment_body": "comment_id", JOURNAL_KIND: "comment_id",
-                 EVENT_KIND: "through_comment"}.get(record.get("kind"))
-        payload = record.get("payload")
-        return (payload.get(field) or 0) if isinstance(payload, dict) else 0
+                 EVENT_KIND: "through_comment"}.get(kind)
+        return _id(payload.get(field)) or 0
 
     def comment_id(self, payload: dict) -> int | None:
         """The id to restore a comment under. None, the next free one, when a comment has it: this one, or one of
         another history of the board, which was then restored without its journal."""
-        cid = payload.get("comment_id") or None
+        cid = _id(payload.get("comment_id"))
         return None if self._conn.execute("SELECT 1 FROM task_comments WHERE id=?", (cid,)).fetchone() else cid
 
     def took(self, kind: str, tid: str | None, payload: dict) -> bool:
         if kind != JOURNAL_KIND:
             return False
-        if tid:
+        if not isinstance(payload.get("seq"), int):
+            self._drop(tid, "not a row")
+        elif tid:
             self._rows[tid] = payload   # a line has the whole row: the last one is what was lost
         return True
 
+    def _drop(self, tid: str | None, why: object) -> None:
+        self._dropped += 1
+        logging.getLogger(__name__).warning("journal replay: %s close condition dropped: %r", tid, why)
+
     def had_event(self, tid: str, payload: dict, second: int) -> bool:
         """One line for one event of the snapshot: two closes of a card in one second are two events."""
-        key = (tid, second, payload.get("action"), payload.get("through_comment"))
+        key = (tid, second, str(payload.get("action")), _id(payload.get("through_comment")))
         self._had_events[key] -= 1
         return self._had_events[key] >= 0
 
@@ -213,13 +228,22 @@ class Replay:
             if self._rows:
                 logging.getLogger(__name__).warning(
                     "journal replay: %d close condition(s) lost (snapshot predates close_conditions)", len(self._rows))
-            return 0, len(self._rows)
+            return 0, len(self._rows) + self._dropped
         newer = {tid: row for tid, row in self._rows.items() if tid not in self._had or row["seq"] > self._had[tid]}
+        restored = 0
         for tid, row in newer.items():
-            self._conn.execute(f"INSERT OR REPLACE INTO close_conditions({', '.join(self._columns)}) "
-                               f"VALUES({', '.join('?' * len(self._columns))})",
-                               [{**row, "task_id": tid}.get(c) for c in self._columns])
-        return len(newer), 0
+            self._conn.execute("SAVEPOINT close_row")
+            try:
+                self._conn.execute(f"INSERT OR REPLACE INTO close_conditions({', '.join(self._columns)}) "
+                                   f"VALUES({', '.join('?' * len(self._columns))})",
+                                   [{**row, "task_id": tid}.get(c) for c in self._columns])
+                restored += 1
+            except (sqlite3.Error, OverflowError, ValueError) as exc:   # ValueError: text that is not UTF-8
+                self._conn.execute("ROLLBACK TO close_row")
+                self._drop(tid, exc)
+            finally:
+                self._conn.execute("RELEASE close_row")
+        return restored, self._dropped
 
 
 def created(conn, tid, gate, now):
