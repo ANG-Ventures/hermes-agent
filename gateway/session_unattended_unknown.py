@@ -97,6 +97,8 @@ def settle_recovered_unattended(store, epoch) -> int:
                            store.scope.hermes_home_key)
     settled = 0
     for row in unattended:
+        if _execution(store, row, epoch):
+            continue  # a native wake needs its adapter, just like a person's turn
         try:
             store.admissions.resolve_unknown(epoch=epoch, admission_id=row['admission_id'],
                                              generation=row['generation'], notice=AUTOMATION_INTERRUPTED_NOTICE)
@@ -210,6 +212,84 @@ async def unknown_admission_current(authority, ref) -> bool:
     return any(record.status == 'unknown' for record in rows)
 
 
+# Native message IDs are supplied by transports. Only the owner's private principal
+# can make a recovery request; neither a client ID nor payload metadata is authority.
+_RECOVERY = 'gateway:boot-resume'
+
+
+def recovery_parent(store, row):
+    if not row or row.get('principal_id') != _RECOVERY:
+        return None
+    from persistence.core.errors import AuthorityRefusal
+    parent = store.turn_facts.get(row['request_id'])
+    if not parent or parent.session_id != row['target_session_id']:
+        raise AuthorityRefusal('invalid_params', field='resume_of')
+    return parent.turn_id
+
+
+def _execution(store, row, epoch):
+    from gateway.session_results import turn_facts_mode
+    native = row['payload'].get('native_text_v1')
+    if (not native or not is_chat_message(row) or row['owner_epoch'] >= epoch
+            or 'webhook_delivery' in native or row['principal_id'].startswith('msgraph:')
+            or row['principal_id'] == CRON_PRINCIPAL_ID or turn_facts_mode(store) == 'off'):
+        return None
+    found = store.turn_facts.execution(session_id=row['target_session_id'], generation=row['generation'],
+                                       head_admission_id=row['admission_id'])
+    return found if found and found[0].cause in ('person', 'wake', 'resume') else None
+
+
+def _handoff(authority, store, ref, row, group):
+    """Commit the successor before resolving the barrier. Both writes replay by turn id."""
+    from gateway.auto_resume import assess_interrupted_turn, turn_resume_limit
+    from gateway.delivery_ledger import compute_obligation_id, record_crash_left_reply
+    from gateway.session_envelope import restore_native_source
+    from gateway.session_queue_batch import compile_claim
+    from persistence.authority.admissions import AdmissionFacts
+    from persistence.conversation.messages import TranscriptRead
+    from persistence.core.errors import AuthorityRefusal
+
+    found = _execution(store, row, authority.epoch)
+    if not found:
+        return 'legacy'
+    turn, mark = found
+    if turn.stop_cause in ('user_stop', 'user_reset'):
+        return 'stopped'
+    if any(h['admission_id'] in {member['admission_id'] for member in group}
+           for h in store.worker_executions.detached_holds(epoch=authority.epoch)):
+        raise AuthorityRefusal('unknown_execution')
+    if store.admissions.find(principal_id=_RECOVERY, session_id=ref.session_id, request_id=turn.turn_id):
+        return 'queued'
+    target = store.lineage.tip(authority.physical_target(ref))
+    history = [m.as_wire_row() for m in store.messages.read_transcript(
+        target, TranscriptRead(after_id=mark, preserve_unparseable_tool_calls=True))]
+    if turn.reply_row is not None:
+        history = [m for m in history if m['id'] <= turn.reply_row]
+        if not history or history[-1]['id'] != turn.reply_row:
+            raise AuthorityRefusal('unknown_execution')
+    runner = authority.runner
+    source = restore_native_source(row['payload'], runner)
+    # The watermark, not a wall clock, bounds this turn. Reuse the live silence and fragment rules.
+    text = runner._crash_left_reply(history, 0, source)
+    if text is not None:
+        if text:
+            key = authority.sessions[ref.session_id].route
+            record_crash_left_reply(obligation_id=compute_obligation_id(key, turn.turn_id, text), session_key=key,
+                                    platform=source.platform.value, chat_id=source.chat_id, thread_id=source.thread_id,
+                                    content=text, since=turn.started_at, adapter_profile=runner._adapter_profile_for_source(source))
+        return 'reply'
+    if (turn.reply_row is not None or mark is None or turn.stop_cause not in (None, 'crash', 'restart')
+            or turn.attempt > turn_resume_limit('always')
+            or not assess_interrupted_turn(history, before_first_call=True).auto_eligible):
+        return 'legacy'
+    payload = compile_claim(row, group)['payload'] if len(group) > 1 else row['payload']
+    # Redirect is the store's priority, non-batching lane. The old unknown still fences claims.
+    store.admissions.admit(epoch=authority.epoch, principal_id=_RECOVERY, session_id=ref.session_id,
+                           request_id=turn.turn_id, payload=payload, intent='redirect', gate=authority.gate_refusal(),
+                           facts=AdmissionFacts('resume'))
+    return 'queued'
+
+
 async def settle_unattended_unknown(authority, ref) -> bool:
     """An ``unknown`` head (a turn lost across a restart, or fenced in this owner, e.g. a lost managed
     worker): settle the self-settling ones through the owner's resolution. True when any settled (here
@@ -230,6 +310,22 @@ async def settle_unattended_unknown(authority, ref) -> bool:
     for row, notice in _self_settling_unknown(rows):
         chat = not is_unattended(row)
         try:
+            from gateway.session_authority import admission_row
+            from gateway.session_queue_batch import unknown_group
+            group = await unknown_group(store, ref, row['admission_id'], row['generation'])
+            if not group:
+                settled = True
+                continue
+            members = [admission_row(member) for member in group]
+            row = members[0]
+            action = await asyncio.to_thread(_handoff, authority, store, ref, row, members)
+            if action != 'legacy':
+                await authority.resolve_unknown_as_owner(ref, row['admission_id'], row['generation'], owner_settle=True)
+                if action == 'reply':
+                    # Native recovery runs after the normal startup ledger sweep.
+                    await authority.runner._redeliver_pending_obligations()
+                settled = True
+                continue
             # The single notice is scheduled from the shielded commit callback, with the committed
             # record, so cancelling this caller can never leave a settled turn with no notice.
             await authority.resolve_unknown_as_owner(
