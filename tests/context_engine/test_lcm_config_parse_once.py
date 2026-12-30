@@ -182,8 +182,44 @@ def test_miss_rereads_the_file_under_the_parse_lock(tmp_path, monkeypatch):
         t.start()
         assert waiting.wait(5)  # it has read the old text and wants the lock
         (home / "config.yaml").write_text(newer, encoding="utf-8")
-        lcm_config._config_yaml_cache = (
-            str(home / "config.yaml"), newer, lcm_config._load_hermes_config_yaml(newer))
+        lcm_config._config_yaml_cache[str(home / "config.yaml")] = (
+            newer, lcm_config._load_hermes_config_yaml(newer))
     t.join(5)
     assert out and out[0]["lcm"]["context_threshold"] == 0.77
-    assert lcm_config._config_yaml_cache[1] == newer
+    assert lcm_config._config_yaml_cache[str(home / "config.yaml")][0] == newer
+
+
+def test_each_profile_of_one_process_gets_its_own_settings(tmp_path, monkeypatch):
+    """Prism ce51c0fea969, red on base: a gateway that serves several profiles binds the turn's home in a context
+    variable, and every ``lcm.*`` key came from the launch profile's file, which the environment names."""
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _home(tmp_path, monkeypatch, "lcm:\n  context_threshold: 0.11\n")
+    homes = {}
+    for name, value in (("one", 0.22), ("two", 0.33)):
+        homes[name] = tmp_path / name
+        homes[name].mkdir()
+        (homes[name] / "config.yaml").write_text(
+            f"lcm:\n  context_threshold: {value}\n  side_checkpoint: {str(name == 'one').lower()}\n")
+    calls = _count_parses(monkeypatch)
+
+    def read(home):
+        token = set_hermes_home_override(home)
+        try:
+            return LCMConfig.from_env().context_threshold, lcm_config.side_checkpoint_enabled()
+        finally:
+            reset_hermes_home_override(token)
+
+    for _ in range(3):
+        assert read(homes["one"]) == (0.22, True)
+        assert read(homes["two"]) == (0.33, False)
+        assert LCMConfig.from_env().context_threshold == 0.11
+    assert calls[0] == 3, "one parse per profile, however the reads alternate"
+
+
+def test_without_hermes_the_environment_names_the_home(tmp_path, monkeypatch):
+    import sys
+
+    _home(tmp_path, monkeypatch)
+    monkeypatch.setitem(sys.modules, "hermes_constants", None)  # its import raises ImportError
+    assert LCMConfig.from_env().context_threshold == 0.66

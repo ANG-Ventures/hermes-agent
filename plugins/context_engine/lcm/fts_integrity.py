@@ -9,6 +9,8 @@ back erased another thread's half-done ingest. Here the live file is only ever r
 * no clones there (ext4), or too little free space: not checked, and the result says why. Only ``/lcm doctor repair``,
   which a person runs by hand, then checks the live file (:func:`check_for_repair`).
 
+A clone of a hot file can hold back the next save for seconds, so a plain ``/lcm doctor`` makes none (``deep_check.py``).
+
 Why a clone taken while others write is consistent. An open read transaction is held around both clones. It keeps
 SQLite from restarting the WAL (or, when the WAL was already fully checkpointed, from changing the main file at all).
 The main file is cloned first and the WAL second. A checkpoint may write to the main file between the two, but only
@@ -30,7 +32,7 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -89,7 +91,7 @@ def check_external_content_fts_integrity(conn: sqlite3.Connection, spec: Externa
     still open are not part of the copy. ``unchecked`` when no copy can be made: never a verdict on the index.
     """
     try:
-        return _check_a_copy(conn, spec)
+        return _check_a_copy(lambda: _private_copy(conn), spec)
     except NoSnapshot as exc:
         return {"status": "unchecked", "detail": str(exc)}
 
@@ -100,7 +102,7 @@ def check_for_repair(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> 
     On a connection of its own, because the rollback on a shared one erased another thread's half-done ingest.
     """
     try:
-        return _check_a_copy(conn, spec)
+        return _check_a_copy(lambda: _private_copy(conn), spec)
     except NoSnapshot as exc:
         path = _database_path_for_connection(conn)
         if isinstance(exc, NoSpace) or not path:
@@ -111,9 +113,19 @@ def check_for_repair(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> 
         return _run_check(live, spec)  # ty: ignore[invalid-argument-type]
 
 
-def _check_a_copy(conn: sqlite3.Connection, spec: ExternalContentFtsSpec) -> dict[str, str]:
+def check_still_file(path: str, spec: ExternalContentFtsSpec) -> dict[str, str]:
+    """The same check of a database file that nobody has open, such as a backup. The file itself is only read."""
     try:
-        with _private_copy(conn) as copy:
+        return _check_a_copy(lambda: closing(_open_clone(path, still=True)), spec)
+    except NoSnapshot as exc:
+        return {"status": "unchecked", "detail": str(exc)}
+
+
+def _check_a_copy(
+    open_copy: Callable[[], AbstractContextManager[sqlite3.Connection]], spec: ExternalContentFtsSpec,
+) -> dict[str, str]:
+    try:
+        with open_copy() as copy:
             result = _run_check(copy, spec)
     except OSError as exc:
         if exc.errno in (errno.ENOSPC, errno.EDQUOT):
@@ -134,9 +146,9 @@ def _is_disk_full(detail: str) -> bool:
     return "disk is full" in detail or os.strerror(errno.ENOSPC) in detail
 
 
-def unchecked_reason(result: dict[str, str]) -> str:
-    """What a doctor prints after the status: why the index was not checked."""
-    return f": {result['detail']}" if result["status"] == "unchecked" else ""
+def index_note(result: dict[str, str]) -> str:
+    """What ``/lcm doctor`` prints after the status: why it was not checked, or which deep check that comes from."""
+    return "" if result["detail"] == "ok" else f": {result['detail']}"
 
 
 def repair_state(item: dict[str, Any]) -> str:
@@ -199,11 +211,12 @@ def _size_with_wal(path: str) -> int:
     return os.path.getsize(path) + (os.path.getsize(wal) if os.path.exists(wal) else 0)
 
 
-def _open_clone(path: str) -> sqlite3.Connection:
+def _open_clone(path: str, *, still: bool = False) -> sqlite3.Connection:
     """A connection to a clone of the database whose files are already unlinked.
 
     Unlinking them at once means the space comes back even when this process is killed during the check. What the
     clone costs while it lives is a second copy of each page that a checkpoint rewrites in the live file.
+    *still*: nobody writes *path*, so it needs no read transaction, and a small one is copied where nothing clones.
     """
     for leftover in _leftover_clones(path):
         _remove(leftover)
@@ -213,17 +226,14 @@ def _open_clone(path: str) -> sqlite3.Connection:
     directory = tempfile.mkdtemp(prefix=f"{os.path.basename(path)}.check-", dir=os.path.dirname(path))
     try:
         clone = os.path.join(directory, "lcm.db")
-        with closing(connect_read(path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)) as live:
-            live.execute("BEGIN")
-            live.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()  # the read transaction starts here
-            started = time.monotonic()
-            try:
-                _clone_file(path, clone)
-                if os.path.exists(path + "-wal"):
-                    _clone_file(path + "-wal", clone + "-wal")
-            finally:
-                _log_clone_time(path, size, time.monotonic() - started)
-            live.execute("ROLLBACK")
+        if still:
+            duplicate = _clone_file if size > COPY_IN_MEMORY_MAX_BYTES else shutil.copyfile
+            for suffix in ("", "-wal"):
+                if os.path.exists(path + suffix):
+                    duplicate(path + suffix, clone + suffix)
+                    os.chmod(clone + suffix, 0o600)
+        else:
+            _clone_live_file(path, clone, size)
         copy = sqlite3.connect(clone, check_same_thread=False, isolation_level=None)
         try:
             copy.execute("PRAGMA temp_store = MEMORY")
@@ -236,6 +246,20 @@ def _open_clone(path: str) -> sqlite3.Connection:
         return copy
     finally:
         shutil.rmtree(directory, ignore_errors=True)
+
+
+def _clone_live_file(path: str, clone: str, size: int) -> None:
+    with closing(connect_read(path, timeout=_BUSY_TIMEOUT_S, isolation_level=None)) as live:
+        live.execute("BEGIN")
+        live.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()  # the read transaction starts here
+        started = time.monotonic()
+        try:
+            _clone_file(path, clone)
+            if os.path.exists(path + "-wal"):
+                _clone_file(path + "-wal", clone + "-wal")
+        finally:
+            _log_clone_time(path, size, time.monotonic() - started)
+        live.execute("ROLLBACK")
 
 
 def _log_clone_time(path: str, size: int, seconds: float) -> None:

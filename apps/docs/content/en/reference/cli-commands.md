@@ -1380,9 +1380,18 @@ hermes cloud transfer --replace --new my-agent --yes
 
 ```bash
 hermes lcm bind-stored [--session ID | --all] [--apply]
+hermes lcm check-copy FILE
 ```
 
-Available when `context.engine` is `lcm`. Gives messages that `lcm.db` stored before the host's message ids their id, so
+Available when `context.engine` is `lcm`.
+
+`check-copy` checks both search indexes of a copy of this profile's `lcm.db`, for example the one in last night's
+backup. It prints `pass`, `fail` or `unchecked` per index and keeps the result for `/lcm doctor`, which shows it with the
+age of the copy. The copy is only read; the check needs a file system that can clone it (APFS, XFS, Btrfs) when it is
+over 64 MB, and write access to its folder. A live `lcm.db`, of this or another profile, is refused. Exit code: 0 all
+pass, 1 an index failed, 2 refused, 3 not checked or not kept.
+
+`bind-stored` gives messages that `lcm.db` stored before the host's message ids their id, so
 a resume finds them by id instead of by text. A resume does this by itself, except for a session with more than 20,000
 rows since its last compaction and for one with a message the host merged from several; this command searches those.
 

@@ -69,6 +69,12 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     be made the check answers `unchecked`; only `/lcm doctor repair` then checks the live file (`check_for_repair`).
     command.py and diagnostics.py say so; `/lcm doctor repair apply` is never `ok` for an index it could not check.
     Canary: tests/context_engine/test_lcm_index_check_on_a_copy.py.
+  - No deep check from a plain doctor (t_d44ec599, 2026-12-29): deep_check.py (fork-only). command.py `_doctor_text` and
+    tools.py `lcm_doctor` compare structure and row counts and report the last deep check on record; upstream runs the deep
+    check each time. `/lcm doctor deep` and cli.py `hermes lcm check-copy FILE` run it.
+    Canary: tests/context_engine/test_lcm_deep_check.py.
+  - config.yaml of the bound profile (t_d44ec599): config.py `_hermes_config_path` asks hermes_constants, not HERMES_HOME;
+    the parse cache holds one entry per path. Canary: tests/context_engine/test_lcm_config_parse_once.py.
   - FTS rebuild beside the live index (t_01b29a43, 2026-12-27): fts_rebuild.py (fork-only). Upstream rebuilds in one
     statement under the write lock. db_bootstrap.py uses it for more than INLINE_STRUCTURAL_REBUILD_MAX_ROWS rows
     (`_rebuild_beside`) and finishes an interrupted one at engine start; its drop and stale-trigger helpers moved to
