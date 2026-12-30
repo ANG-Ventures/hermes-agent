@@ -74,11 +74,15 @@ def _last_wake(events) -> int:
                 if e.kind == WAKE_EVENT and (e.payload or {}).get("source") == WAKE_SOURCE), default=0)
 
 
-def _loops_on_host(conn, task, host: Optional[str], now: int) -> bool:
-    """Whether the card's loop would run on ``host`` (None: on some pool host), on the route its lane gives it."""
+def _loops_on_host(conn, task, host: Optional[str], now: int, fallback: Any = None) -> bool:
+    """Whether the card's loop would run on ``host`` (None: on some pool host), on the route it would start on: its
+    lane's, or the tick's ``fallback`` from a capped pool (``((model, provider), capped)``), which ``kanban admit``
+    judges it on too (Prism 2e4c7551f083). ``task`` keeps that route."""
     from hermes_cli import kanban_db as _kb
     from hermes_cli.kanban_loop_host import loops_on_host
     _kb.apply_lane_model_override(task, _kb.get_lane_model_override(conn, assignee=task.assignee, now=now), now=now)
+    if fallback is not None:
+        task.model_override, task.provider_override = fallback[0]
     return loops_on_host(conn, task, SimpleNamespace(name=host) if host else "portable")
 
 
@@ -107,9 +111,11 @@ def wake_text(task_id: str, reason: str, minutes: int, host: Optional[str], boar
 
 
 def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, board: Optional[str] = None,
-           now: Optional[int] = None, routed: Callable[[Any], tuple[bool, Optional[str]]] = lambda task: (True, None)) -> list:
+           now: Optional[int] = None, routed: Callable[[Any], tuple[bool, Optional[str]]] = lambda task: (True, None),
+           fallback: Callable[[str, str], Any] = lambda task_id, assignee: None) -> list:
     """Write the wakes due this tick for ``waits`` (``{task id: wait reason}``). Returns the ids woken. The dispatcher's
-    ``routed`` says whether a host the card is routed to can still run its loop, and its pin (``kanban_loop_host``)."""
+    ``routed`` says whether a host the card is routed to can still run its loop, and its pin (``kanban_loop_host``);
+    its ``fallback`` gives the route the tick would start the card on when its own provider is capped, else None."""
     from hermes_cli import kanban_db as _kb
     from hermes_cli.kanban_loop_host import no_door, overdue
     from hermes_cli.studio_agent_pause import is_load_wait
@@ -143,7 +149,7 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
             continue
         try:
             left, host = routed(task)
-            on_host = _loops_on_host(conn, task, host, now) and left
+            on_host = _loops_on_host(conn, task, host, now, fallback(task.id, task.assignee)) and left
             text = wake_text(task.id, reason, (now - since) // 60, host, board, on_host, overdue(conn, task.id),
                              None if on_host else no_door(task, _kb.get_lane_model_override(conn, assignee=task.assignee)))
             with _kb.write_txn(conn):
@@ -156,11 +162,13 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
     return woke
 
 
-def notify_waits(conn, waits: Mapping[str, str], board: Optional[str], *routing: Any) -> None:
+def notify_waits(conn, waits: Mapping[str, str], board: Optional[str], *routing: Any,
+                 fallback: Callable[[str, str], Any] = lambda task_id, assignee: None) -> None:
     """The dispatcher's one call per tick: this wake, then the Studio default-deny wake and page. ``routing`` is what
-    the tick routed its cards by (``kanban_loop_host.host_left``)."""
+    the tick routed its cards by (``kanban_loop_host.host_left``); ``fallback`` is :func:`notify`'s."""
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
     from hermes_cli.kanban_loop_host import host_left
     from hermes_cli.kanban_studio_allowlist import notify_holds
-    notify(conn, waits, kcfg=_root_kanban_cfg(), board=board, routed=partial(host_left, conn, board, *routing))
+    notify(conn, waits, kcfg=_root_kanban_cfg(), board=board, routed=partial(host_left, conn, board, *routing),
+           fallback=fallback)
     notify_holds(conn, waits)

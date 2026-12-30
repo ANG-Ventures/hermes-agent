@@ -9517,7 +9517,8 @@ def _dispatch_once_locked(
         if result.placement_waits:
             try:
                 from hermes_cli.kanban_studio_load_wake import notify_waits
-                notify_waits(conn, result.placement_waits, board, ready_rows, spillover, _caps, _caps_out, _worktree_ports, row_route, _pause_cache)
+                notify_waits(conn, result.placement_waits, board, ready_rows, spillover, _caps, _caps_out, _worktree_ports, row_route, _pause_cache,
+                             fallback=lambda _tid, _who: provider_admission(_tid, _who, book=False)[1])
             except Exception as exc:  # never break a dispatcher tick
                 _kb._log.warning("kanban studio default-deny notify failed: %s", exc)
         if result.respawn_guard_details:
