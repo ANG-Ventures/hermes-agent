@@ -290,6 +290,10 @@ class RuntimeMetaMixin:
         retired = self._state().snapshot["retired"]
         return {sid for sid in session_ids if (retired.get(sid) or {}).get("expires")}
 
+    def deleted_sessions(self, session_ids: Sequence[str]) -> set[str]:
+        retired = self._state().snapshot["retired"]
+        return {sid for sid in session_ids if (retired.get(sid) or {}).get("deleted")}
+
     def _end(self, row: dict[str, Any], reason: str) -> None:
         row["ended_at"] = _now()
         row["end_reason"] = reason
