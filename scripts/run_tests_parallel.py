@@ -106,7 +106,10 @@ def _rmtree_force(path: str) -> None:
         try:
             os.chmod(os.path.dirname(p) if fn is os.rmdir or fn is os.listdir else p, 0o700)
             os.chmod(p, 0o700)
-            fn(p)
+            if fn is os.open:  # an unreadable directory: os.open(p) needs flags, and the walk skips it
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                fn(p)
         except OSError:
             pass
     shutil.rmtree(path, onerror=_chmod_retry)
