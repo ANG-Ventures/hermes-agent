@@ -128,7 +128,7 @@ class InMemoryUsageRepository:
         store = self._backend.scope_store(scope)
         return store.setdefault(
             "usage",
-            {"sessions": {}, "routes": {}, "route_clock": 0, "route_last_write": {}, "route_usage": {}, "route_costs": {}},
+            {"sessions": {}, "routes": {}, "route_clock": 0, "route_last_write": {}, "route_usage": {}, "route_costs": {}, "route_names": {}},
         )
 
     # ── fixture seeding seam (stand-in for the sessions capability) ──────────
@@ -312,11 +312,12 @@ class InMemoryUsageRepository:
                 "route_usage": dict(tables["route_usage"]),
                 "route_last_write": dict(tables["route_last_write"]),
                 "route_costs": dict(tables.setdefault("route_costs", {})),
+                "route_names": dict(tables.setdefault("route_names", {})),
             }
             self._attribute(staged_tables, session_id, delta.task or None, replace(delta, route=self._attribution_route(row, delta)))
             tables["sessions"][session_id] = row
             session["model"] = row.route_model
-            for name in ("routes", "route_usage", "route_last_write", "route_costs", "route_clock"):
+            for name in ("routes", "route_usage", "route_last_write", "route_costs", "route_names", "route_clock"):
                 tables[name] = staged_tables[name]
 
     @staticmethod
@@ -459,6 +460,8 @@ class InMemoryUsageRepository:
             cls._merged_cost_status(delta.cost_status, status, tables["route_usage"][key][1], actual + float(delta.actual_cost_usd or 0.0)),
             delta.cost_source if delta.cost_source is not None else source,
         )
+        if delta.billing_name:
+            tables.setdefault("route_names", {})[key] = delta.billing_name
         tables["route_clock"] += 1
         tables["route_last_write"][key] = time.time()
 
