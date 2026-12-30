@@ -197,3 +197,122 @@ def test_pruned_claim_verdict(conn):
                                  coverage=json.dumps({**board.LENSES, "head_sha": board.BASE, "pr": board.OWN}))
     assert ok, why
     assert board._verdicts(conn, "verdict", "run_id", "head_sha")[-1] == ("changes_requested", run, board.BASE)
+
+
+def test_retry_of_a_pruned_claim_keeps_the_implementer_after_a_rollback(conn, tmp_path):
+    tid = board._in_review(conn)
+    assert kb.claim_review_task(conn, tid)
+    conn.execute("DELETE FROM task_events WHERE kind='claimed' AND run_id=?", (kb.get_task(conn, tid).current_run_id,))
+    assert not kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=2,
+                                       release_claim=True, end_run=True)
+    assert kb.get_task(conn, tid).status == "review"
+    assert [json.loads(e[0])["implementer"] for e in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='review_requested'", (tid,))] == ["worker"]
+    rec.switch(tmp_path / ".hermes", reviews="shadow")
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "worker"
+
+
+def _reopened_raw_review(conn):
+    """A card whose last cycle has no implementer, reopened out of review."""
+    tid = board._card(conn)
+    board._raw(conn, tid, "review")
+    assert kb.complete_task(conn, tid, summary="done")
+    assert kb.reopen_task(conn, tid, actor="apollo", reason="reopen", to_status="ready")[0]
+    assert kb._last_cycle(conn, tid)["implementer"] is None
+    return tid
+
+
+def test_assigned_card_needs_no_implementer_for_a_sendback(conn):
+    tid = _reopened_raw_review(conn)
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.assignee) == ("ready", "worker")
+
+
+@pytest.mark.parametrize("stamped", [True, False])
+def test_demoted_review_without_implementer_needs_a_name(conn, stamped):
+    tid = kb.create_task(conn, title="t", assignee="worker")
+    board._raw(conn, tid, "review")
+    parent = kb.create_task(conn, title="parent", assignee="worker")
+    kb.link_tasks(conn, parent, tid)
+    assert kb.assign_task(conn, tid, "human:one")
+    assert not kb.claim_review_task(conn, tid)
+    assert kb.get_task(conn, tid).status == "todo"
+    if not stamped:
+        conn.execute("DELETE FROM review_assignments")
+    ok, why = kb.request_sendback(conn, tid, payload=RED)
+    assert not ok and f"hermes kanban assign {tid} <worker>" in why
+    assert kb.get_task(conn, tid).assignee == "human:one"
+    assert kb.assign_task(conn, tid, "worker")   # what the refusal says to do
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "worker"
+
+
+def test_operator_names_the_implementer_of_a_card_in_review(conn):
+    tid = board._card(conn)
+    board._raw(conn, tid, "review")
+    assert kb.assign_task(conn, tid, "human:one")
+    ok, why = kb.request_sendback(conn, tid, payload=RED)
+    assert not ok and f"hermes kanban assign {tid} <worker> --request-changes" in why
+    with pytest.raises(kb.ReviewHoldRequired):   # a human built nothing
+        kb.assign_task(conn, tid, "human:two", request_changes_reason="redo", operator="apollo")
+    assert kb.get_task(conn, tid).status == "review"
+    assert kb.assign_task(conn, tid, "builder", request_changes_reason="redo", operator="apollo")
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.assignee) == ("ready", "builder")
+    assert board._cycles(conn, tid) == [(None, "human:one", "changes_requested")]
+
+
+def _comes_back_to_its_cycle(conn, tid):
+    assert board._cycles(conn, tid) == [("worker", "human:one", "withdrawn")]
+    assert kb.unblock_task(conn, tid)
+    assert kb.get_task(conn, tid).status == "review"
+    assert board._cycles(conn, tid) == [("worker", "human:one", None)]
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert kb.get_task(conn, tid).assignee == "worker"
+
+
+def test_breaker_block_classified_in_place_keeps_the_cycle(conn):
+    tid = board._in_review(conn)
+    assert kb.claim_review_task(conn, tid)
+    assert kb._record_task_failure(conn, tid, "boom", outcome="crashed", failure_limit=1,
+                                   release_claim=True, end_run=True)
+    assert kb.block_task(conn, tid, kind="needs_input", reason="x")
+    _comes_back_to_its_cycle(conn, tid)
+
+
+def test_stalled_review_escalation_keeps_the_cycle(conn, monkeypatch):
+    tid = board._in_review(conn)
+    assert kb.claim_review_task(conn, tid)
+    run = kb.get_task(conn, tid).current_run_id
+    now = int(kb.time.time())
+    conn.executemany("INSERT INTO task_runs(task_id,status,outcome,started_at,ended_at) VALUES(?,'stalled','stalled',1,2)",
+                     [(tid,), (tid,)])
+    conn.execute("UPDATE task_runs SET started_at=? WHERE id=?", (now - 9000, run))
+    conn.execute("UPDATE tasks SET worker_pid=999999, last_heartbeat_at=? WHERE id=?", (now, tid))
+    kb._append_event(conn, tid, "heartbeat", {"progress_at": now - 9000}, run_id=run)
+    monkeypatch.setattr(kb, "_worker_cpu_active", lambda pid: False)
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", lambda *a, **k: {})
+    monkeypatch.setattr(kb, "_worker_survived_termination", lambda t: False)
+    monkeypatch.setattr(kb, "_dead_claim_release_voided", lambda *a: False)
+    assert kb.detect_progress_stalls(conn) == [tid]
+    assert kb.get_task(conn, tid).status == "blocked"
+    _comes_back_to_its_cycle(conn, tid)
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+@pytest.mark.parametrize("pruned", [False, True])
+def test_sendback_of_a_parked_review_records_who_held_it(conn, tmp_path, mode, pruned):
+    rec.switch(tmp_path / ".hermes", reviews=mode)
+    tid = board._in_review(conn)
+    assert kb.block_task(conn, tid, kind="needs_input", reason="wait")
+    parent = kb.create_task(conn, title="parent", assignee="worker")
+    kb.link_tasks(conn, parent, tid)
+    assert kb.assign_task(conn, tid, "human:two")
+    assert kb.unblock_task(conn, tid) and kb.get_task(conn, tid).status == "todo"
+    if pruned:
+        conn.execute("DELETE FROM task_events WHERE task_id=?", (tid,))
+    assert kb.request_sendback(conn, tid, payload=RED) == (True, "requeued")
+    assert board._cycles(conn, tid) == [("worker", "human:one", "changes_requested")]
+    assert kb.get_task(conn, tid).assignee == "human:two"

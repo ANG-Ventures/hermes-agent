@@ -447,8 +447,28 @@ def record_assigned(conn: sqlite3.Connection, task_id: str, reviewer: Optional[s
     rec.write(conn, "reviews", rows)
 
 
-def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str) -> None:
-    """A verb ended the review, if the card was in one, with the newest event of ``kinds``."""
+def record_blocked_again(conn: sqlite3.Connection, task_id: str) -> None:
+    """A blocked card got another block event and never left its block: its parked cycle now waits from that event, or
+    :func:`_parked` would take the event for a later stay outside review."""
+    seen = rec.prepare("reviews", lambda: _seen(conn, task_id, *BLOCKS))
+    if seen is None:
+        return
+
+    def rows() -> None:
+        cycle = _current(conn, task_id, seen)
+        if cycle is not None:   # the first block wrote no row
+            _close(conn, task_id, cycle, WITHDRAWN, seen, None)
+            return
+        parked = _parked(conn, task_id, seen)
+        if parked is not None:
+            conn.execute("UPDATE review_cycles SET close_event = ? WHERE id = ?", (seen.event, parked))
+    rec.write(conn, "reviews", rows)
+
+
+def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str, parked: bool = False) -> None:
+    """A verb ended the review, if the card was in one, with the newest event of ``kinds``. ``parked``: also one that a
+    block has withdrawn and that still waits to go on. Its reviewer stays the one who held it: whoever the card was
+    given to since then never did."""
     def read() -> tuple[_Seen, bool]:
         return _seen(conn, task_id, *kinds, moved=True), _was_review(conn, task_id, "id <= ?", sys.maxsize)
 
@@ -459,7 +479,7 @@ def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str
     rec.end_named(task_id)
 
     def ended() -> bool:
-        if not in_review and _open_row(conn, task_id) is None:
+        if not in_review and _open_row(conn, task_id) is None and not (parked and _parked(conn, task_id, seen)):
             return False
         by.append(rec.caller_proof())
         return True
@@ -468,6 +488,9 @@ def record_end(conn: sqlite3.Connection, task_id: str, outcome: str, *kinds: str
         if not by and not ended():
             return
         cycle = _current(conn, task_id, seen)
+        if cycle is None and parked:
+            waits = _parked(conn, task_id, seen)
+            cycle = conn.execute("SELECT id, open_event, opened_at FROM review_cycles WHERE id = ?", (waits,)).fetchone()
         if cycle is not None:
             _close(conn, task_id, cycle, outcome, seen, by[0])
         elif in_review:   # it began before the switch was on, or another process has closed it

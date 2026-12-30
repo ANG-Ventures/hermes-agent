@@ -8013,7 +8013,7 @@ def _reassign_request_changes(
     ok, detail = request_changes(
         conn, task_id, reason=reason, claimer=who,
         operator=f"{who}: reassign to {profile or '(unassigned)'}: {reason}",
-        nested=True,
+        nested=True, named=profile,
     )
     if not ok:
         raise ReviewHoldRequired(
@@ -15661,6 +15661,7 @@ def block_task(
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True, **declared,
             })
+            _krv.record_blocked_again(conn, task_id)
             return True
         source_status = (
             _retry_status_for_run(conn, task_id)
@@ -17180,6 +17181,7 @@ def request_changes(
     human_mirror: Optional[tuple[str, Optional[str]]] = None,
     operator: Optional[str] = None,
     operator_kind: Optional[str] = None, merge_main: bool = False, answer_ok: bool = False, nested: bool = False,
+    named: Optional[str] = None,
 ) -> tuple[bool, Optional[str]]:
     """Finish an active review run and route the task back for rework.
 
@@ -17231,6 +17233,9 @@ def request_changes(
     own refusal rolls the send-back back too (``assign_task --request-changes``,
     Prism 95da6539e615). It carries no ``coverage`` (that journals post-commit)
     and a fleet pause hold is returned as a refusal, not recorded.
+
+    ``named``: the worker an operator gives a card whose review cycle knows no implementer (``records.reviews`` on).
+    A known implementer is never replaced by it.
     """
     if nested and coverage:
         return False, "a nested send-back carries no coverage"
@@ -17288,6 +17293,8 @@ def request_changes(
         # refused handoff is judged before _open_review_run journals its
         # ``claimed`` (Prism ce26bdc8d833).
         implementer = _review_handoff_implementer(conn, task_id)
+        if implementer is None and is_worker_assignee(named) and record_switch.mode("reviews") == "on":
+            implementer = named
         handoff_error = None if implementer else _missing_implementer(conn, task_id)
         if claimer and expected_run_id is None and task_row["status"] == "review":
             if coverage_body is None and operator_reason is None:
@@ -17553,7 +17560,9 @@ def _review_handoff_implementer(conn: sqlite3.Connection, task_id: str) -> Optio
 
 def _missing_implementer(conn, task_id):
     if record_switch.mode("reviews") == "on":
-        return "review handoff has no valid implementer provenance; name the implementer before sending back"
+        send_back = ' --request-changes "<reason>"' if _task_status(conn, task_id) == "review" else ""
+        return ("review handoff has no valid implementer provenance; name the implementer: "
+                f"hermes kanban assign {task_id} <worker>{send_back}")
     if _latest_event(conn, task_id, "review_requested") is None:
         return "no prior review_requested event"
     return "review handoff has no valid implementer provenance"
@@ -17646,14 +17655,12 @@ def request_sendback(
             # the demoted card -- even to a former reviewer -- made an explicit choice, and a sendback never
             # overwrites an assignment it did not set.
             implementer = _review_handoff_implementer(conn, task_id)
-            if implementer is None and record_switch.mode("reviews") == "on" and _last_cycle(conn, task_id):
+            # Nobody to restore is a refusal only while the card still names its reviewer. Without a stamp a worker's
+            # name stands, as it does when the implementer is known; a human one leaves the card with nobody to work it.
+            if (implementer is None and record_switch.mode("reviews") == "on"
+                    and row["assignee"] in _review_cycle_reviewers(conn, task_id)
+                    and (_assignment_in_review(conn, task_id) or not is_worker_assignee(row["assignee"]))):
                 return False, _missing_implementer(conn, task_id)
-            # A block withdrew the review before unblock landed behind a
-            # parent. Reopen it before restoring the worker so record_end
-            # records changes_requested against the original reviewer.
-            if (status == "todo" and record_switch.mode("reviews") != "off"
-                    and _cycle_resume(conn, task_id) == "review"):
-                _krv.record_resume(conn, task_id)
             extra: dict = {}
             if implementer is not None:
                 extra["implementer"] = implementer
@@ -17674,7 +17681,8 @@ def request_sendback(
                 {**record, "delivery": "requeued", "status": status,
                  "resume_status": status, **extra},
             )
-            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND)
+            # A block may have withdrawn the review before the unblock landed behind a parent.
+            _krv.record_end(conn, task_id, _krv.CHANGES_REQUESTED, SENDBACK_EVENT_KIND, parked=status == "todo")
             return True, "requeued"
         if status == "review":
             implementer = _review_handoff_implementer(conn, task_id)
@@ -22530,7 +22538,7 @@ def detect_progress_stalls(
         ).fetchone()[0]
         escalate = attempts >= 2
         reason = f"worker progress stalled for {age}s; {evidence['signals']}; heartbeat age {evidence['heartbeat_age_seconds']}s"
-        with write_txn(conn):
+        with _krec.journal_at_commit(conn), write_txn(conn):
             if _dead_claim_release_voided(conn, row["id"], termination):
                 continue    # late worker evidence: the next pass re-judges it (t_bf2c4ade)
             status = "blocked" if escalate else _kdb.work_policy(row).requeue_status(
@@ -22549,6 +22557,8 @@ def detect_progress_stalls(
             )
             _append_event(conn, row["id"], "blocked" if escalate else "stalled_reclaimed",
                           {"reason": reason, **evidence}, run_id=ended)
+            if escalate:
+                _krv.record_end(conn, row["id"], _krv.WITHDRAWN, "blocked")
             if not escalate and status == _kdb.PARKED_STATUS:
                 _kdb.park_event(conn, row["id"], outcome="stalled",
                                 retry_status=_retry_status_for_run(conn, row["id"], rid), run_id=ended)

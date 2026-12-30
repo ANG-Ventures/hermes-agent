@@ -142,7 +142,8 @@ def _trigger_definitions() -> dict[str, str]:
     """.strip()
     # A REVIEW run handing the card back to review (unbound-claim release, TTL reclaim) continues the same
     # episode: its review->running claim is not an exit, and that run's profile is the reviewer, never the
-    # implementer, so no repair handoff is written for it (t_c2a562c9; regression from #177).
+    # implementer, so no repair handoff is written for it (t_c2a562c9; regression from #177). The run's role says so
+    # too: with ``records.reviews`` on, a run whose ``claimed`` event is gone still retries as a review (t_4dbe4616).
     definitions["tasks_review_handoff"] = """
         CREATE TRIGGER tasks_review_handoff
         AFTER UPDATE OF status ON tasks
@@ -158,7 +159,9 @@ def _trigger_definitions() -> dict[str, str]:
               OR EXISTS (SELECT 1 FROM task_events c WHERE c.task_id=NEW.id
                          AND c.run_id=OLD.current_run_id AND c.kind='claimed'
                          AND json_valid(c.payload)
-                         AND json_extract(c.payload, '$.source_status')='review'))
+                         AND json_extract(c.payload, '$.source_status')='review')
+              OR EXISTS (SELECT 1 FROM task_runs r WHERE r.id=OLD.current_run_id
+                         AND r.task_id=NEW.id AND r.role='review'))
           )
         BEGIN
             INSERT INTO task_events(task_id, kind, payload, created_at)
