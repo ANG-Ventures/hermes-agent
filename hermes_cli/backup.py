@@ -55,7 +55,8 @@ from hermes_cli.backup_restore import (
     _extract_member_atomically,
     _get_config_path_value,
     _import_db_member,
-    _is_store_file, _snapshot_epochs_restorable, copy_out_run, folded_into_copy, is_session_file, quick_snapshot_entries, restorable_store_copy, whole_store_copy,
+    _is_store_file, copy_out_run, folded_into_copy, is_session_file, linked_store_errors, quick_snapshot_entries, restorable_store_copy,
+    snapshot_restorable, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
@@ -1150,7 +1151,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         _census_gate(files_to_add, args.census_out, getattr(args, "census_gate", None))
     logger.info("backup phase=archive status=started files=%d", file_count)
     print(f"Backing up {file_count} files ...")
-    errors = []
+    errors = linked_store_errors(hermes_root)
     vanished: list[str] = []  # listed by the scan, deleted before the write reached them
     worktree_bundles: list[tuple[str, int]] = []  # (arcname, unpushed commit count)
     t0 = time.monotonic()
@@ -2325,7 +2326,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
     with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not (_snapshot_epochs_restorable(files, _entry_paths) and state.whole):
+        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source)):
             return False
 
         restored, incomplete, state_restored = 0, False, False
@@ -2358,13 +2359,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 if rel == "auth.json":
                     incomplete = True
                 continue
-            src, dst = entry
-            if not src.exists():
-                if rel == "auth.json":
-                    logger.error("Snapshot auth.json listed in manifest is missing: %s", src)
-                    incomplete = True
-                continue
-
+            src, dst = entry  # in the snapshot: snapshot_restorable refused a listed file it lacks
             dst.parent.mkdir(parents=True, exist_ok=True)
             if _restore_snapshot_entry(rel, state.source(rel, src), dst):
                 restored += 1
@@ -2855,7 +2850,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         logger.warning("Full-zip backup aborted: SQLite snapshot failed for %s", rel_path)
         raise _SQLiteSnapshotError(str(rel_path))
 
-    errors: list[str] = []
+    errors: list[str] = linked_store_errors(hermes_root)
 
     def _capped_errors() -> str:
         # Cap the logged list: a broken tree can fail thousands of entries in one run.

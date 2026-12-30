@@ -536,20 +536,29 @@ def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:
 
 
 def restorable_store_copy(src: Path, dst: Path) -> bool:
-    """False when ``dst``, the copy a snapshot took of the ``state.db`` at ``src``, is one no restore could read:
-    the first thing a restore reads of it is its runtime epoch (``restore_epoch_floor``), on a read-only
-    connection, and that read fails. The backup API copies pages and does not read them, so the copy of a store
-    whose schema is damaged is made without an error. Such a copy is removed: it is no recovery point, and
-    counted as one it would rotate the last readable snapshot out. One statement; what it left beside the copy is
-    taken away. Any other store, and a ``state.db`` with no epoch yet (an empty file), is restorable here."""
-    if "state.db" not in (src.name, src.resolve().name):
-        return True
+    """False when ``dst``, the copy a snapshot took of the database at ``src``, is one a restore would refuse. Such
+    a copy is no recovery point, and counted as one it would rotate the last restorable snapshot out: the backup
+    API copies pages and does not read them, so the copy of a damaged database is made without an error.
+
+    Two reads, the two a restore makes of it. A ``state.db`` copy's runtime epoch (``restore_epoch_floor``), on a
+    read-only connection: a copy that fails it is removed. Then, for every database, the bounded integrity check
+    (``verify_sqlite_integrity``: every page up to 2 GiB, header and schema above): it sees a damaged table the
+    epoch read does not touch. A copy that fails it is kept, and that is printed: it is all the snapshot has of
+    that database, for ``hermes sessions recover``. What either read left beside the copy is taken away."""
+    from hermes_cli.backup import verify_sqlite_integrity
+
     made = [side for side in ("-wal", "-shm") if not os.path.lexists(f"{dst}{side}")]
     try:
-        copy = open_store_admin(dst, read_only=True, provider="sqlite")
-        if not isinstance(copy, AdminUnsupported):
-            copy.restore_epoch_floor()
-        return True
+        if "state.db" in (src.name, src.resolve().name):
+            copy = open_store_admin(dst, read_only=True, provider="sqlite")
+            if not isinstance(copy, AdminUnsupported):
+                copy.restore_epoch_floor()
+        check = verify_sqlite_integrity(dst)
+        if not check["valid"]:
+            print(f"  ⚠ Snapshot: the copy of {src.name} fails the check a restore makes ({check['message']}); "
+                  "older snapshots are kept")
+            logger.error("The snapshot's copy of %s fails the integrity check: %s", src, check["message"])
+        return bool(check["valid"])
     except OSError as exc:
         logger.error("The snapshot's copy of %s cannot be read as a database: %s", src, exc.__cause__ or exc)
         dst.unlink(missing_ok=True)
@@ -595,6 +604,30 @@ def _snapshot_epochs_restorable(files, entry_paths) -> bool:
                 logger.error("%s", exc)
                 return False
     return True
+
+
+def snapshot_restorable(files, entry_paths, source) -> bool:
+    """The preflight of a snapshot restore, before it writes anything: False, each reason printed, when a file the
+    manifest lists is not in the snapshot, when a listed database fails the integrity check its restore makes
+    (``source(rel, src)`` is the file that restore reads), or when a ``state.db`` destination cannot prove its
+    runtime epoch. Found only while writing, any of them leaves a home with its config rolled back and its
+    database not. A session's own file is not judged here: ``restored_snapshot_state`` folds those."""
+    from hermes_cli.backup import verify_sqlite_integrity
+
+    refused = []
+    for rel in files:
+        entry = entry_paths(rel)
+        if entry is None or is_session_file(rel):
+            continue
+        src = source(rel, entry[0])
+        if not src.exists():
+            refused.append(f"{rel} is listed in the snapshot's manifest and is not in the snapshot")
+        elif entry[1].suffix == ".db" and not (check := verify_sqlite_integrity(src))["valid"]:
+            refused.append(f"the snapshot's {rel} cannot be restored ({check['message']})")
+    for why in refused:
+        print(f"  ✗ Restore: {why}; nothing was restored")
+        logger.error("Snapshot restore refused before any file was changed: %s", why)
+    return not refused and _snapshot_epochs_restorable(files, entry_paths)
 
 
 def session_file_place(parts: Iterable[str]) -> bool:
@@ -993,6 +1026,15 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
     except (OSError, PermissionError) as exc:
         logger.error("Failed to restore %s: %s", rel, exc)
         return False
+
+
+def linked_store_errors(hermes_root: Path) -> list[str]:
+    """One line for each of the home's own stores (``state.db``, ``shared-state.db``) that is a symbolic link. A
+    full backup follows no link (it would copy data from outside the home), so that store is not in the archive:
+    said as an error, the archive is reported incomplete and not as a backup of the conversations."""
+    return [f"{name}: is a symbolic link to {os.readlink(hermes_root / name)}; a link is not followed, so this "
+            "store is NOT in the archive (back up the file it leads to, or put the file in its place)"
+            for name in sorted(_STORE_FILE_NAMES) if (hermes_root / name).is_symlink()]
 
 
 _LEFT_OUT_HEADER = "Not in this backup: conversation history of named profiles"

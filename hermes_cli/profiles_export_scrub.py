@@ -5,6 +5,7 @@ Split out of :mod:`hermes_cli.profiles` (its facade over the clone/export paths)
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
@@ -99,8 +100,15 @@ def stage_export_tree(profile_dir: Path, staged: Path, ignore) -> None:
     from persistence_assembly import open_store_admin
     from hermes_cli.backup_restore import copy_out_run, whole_store_copy  # heavy: not at CLI start
 
-    shutil.copytree(profile_dir, staged, symlinks=True, ignore=ignore)
     source, copy = profile_dir / "state.db", staged / "state.db"
+    if (source.is_symlink() and "state.db" not in ignore(str(profile_dir), ["state.db"])
+            and not source.resolve().is_relative_to(profile_dir.resolve())):
+        # Refused, not written incomplete: the archive would hold the link and not the store, and
+        # ``import_profile`` refuses a whole archive that has a link out of it, so nothing in it could be used.
+        raise ValueError(f"refusing export: {source} is a symbolic link to {os.readlink(source)}, outside the "
+                         "profile, so the archive would hold the link and not the conversations; put the store "
+                         "itself at that place and run the export again")
+    shutil.copytree(profile_dir, staged, symlinks=True, ignore=ignore)
     if not copy.is_file() or copy.is_symlink():  # a link is archived as a link, with the files its store names
         return
     admin = open_store_admin(copy, read_only=False, provider="sqlite")  # reads no configuration

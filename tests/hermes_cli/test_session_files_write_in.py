@@ -647,9 +647,10 @@ def test_a_restore_folds_no_file_from_outside_the_snapshot(home, capsys):
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root writes in a read-only folder")
 @pytest.mark.platforms("posix")
-def test_a_snapshot_state_db_that_cannot_be_opened_is_judged_as_before(tmp_path, monkeypatch, caplog):
-    """Reader 3 B7: a snapshot in a folder that cannot be written restores its other files; its ``state.db`` is
-    refused by the restore's own check, in the restore's own words, and the restore is not a success."""
+def test_a_snapshot_state_db_that_cannot_be_opened_is_refused_by_the_restores_own_check(tmp_path, monkeypatch, caplog):
+    """Reader 3 B7: the ``state.db`` of a snapshot in a folder that cannot be written is refused by the restore's
+    own check, in the restore's own words. That check runs before any file is changed (t_48c8f47d), so the
+    snapshot's other files are not restored either, and the restore is not a success."""
     home = tmp_path / "plain"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -665,8 +666,8 @@ def test_a_snapshot_state_db_that_cannot_be_opened_is_judged_as_before(tmp_path,
         assert restore_quick_snapshot(snapshot, hermes_home=home) is False
     finally:
         folder.chmod(0o700)
-    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: old\n"
-    assert "Failed to restore state.db" in caplog.text and "cannot be made whole" not in caplog.text
+    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: new\n"
+    assert "the snapshot's state.db cannot be restored" in caplog.text and "cannot be made whole" not in caplog.text
 
 
 def test_a_restore_carries_a_session_file_the_snapshots_state_db_does_not_name(home, caplog):

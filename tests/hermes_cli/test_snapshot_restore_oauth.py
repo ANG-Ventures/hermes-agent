@@ -123,10 +123,10 @@ def test_auth_refusal_is_not_hidden_by_another_restored_file(tmp_path, monkeypat
     assert out.strip() == _t("snapshot.restore_incomplete", snapshot_id=snap_id)
     assert live_path.read_bytes() == before
 
-    # A manifest-listed auth.json missing from the snapshot dir also fails closed.
+    # A manifest-listed auth.json missing from the snapshot dir fails closed before any file is changed.
     (snap_dir / "auth.json").unlink()
     (home / "config.yaml").write_text("model: live\n", encoding="utf-8")
 
     assert restore_quick_snapshot(snap_id, hermes_home=home) is False
-    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: snapshot\n"
+    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: live\n"
     assert live_path.read_bytes() == before
