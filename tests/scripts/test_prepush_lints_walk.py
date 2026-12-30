@@ -154,7 +154,10 @@ def reports(tmp_path_factory):
         assert "scripts/check: " in report, report[-3000:]
         return hook.failures(report)
 
-    with ThreadPoolExecutor(max_workers=len(runs)) as pool:
+    # The four runs are some 1,300 CPU seconds, and a slice shares four cores: at normal priority the test files beside
+    # this one ran past their 60 s. On Linux nice() is the calling thread's, and what it starts inherits it.
+    nice = os.nice if sys.platform == "linux" else None
+    with ThreadPoolExecutor(max_workers=len(runs), initializer=nice, initargs=(19,)) as pool:
         return dict(zip(runs, pool.map(run, runs), strict=True))
 
 
