@@ -17,6 +17,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -72,8 +74,9 @@ def maybe_page(event: Any, error: BaseException, session_key: Optional[str] = No
     """Page once per room episode; True when a page was dispatched. Never raises."""
     key = None
     try:
+        from hermes_cli.conversations import ConversationStoreUnavailable
         key = episode_key(event)
-        if key is None:
+        if key is None or isinstance(error, ConversationStoreUnavailable):  # paged where it was raised, for every room
             return False
         loop = asyncio.get_running_loop()
         handle = _open_episodes.get(key)
@@ -161,6 +164,62 @@ def page_owed_bookkeeping(profile: str, reason: str) -> bool:
         return False
 
 
+STORE_PRODUCER = "gateway-conversation-store"
+
+
+class _StoreOutage:
+    def __init__(self) -> None:
+        self.last_error_at = time.monotonic()
+
+
+_store_lock = threading.Lock()
+_store_outage: Optional[_StoreOutage] = None  # the one that has its page
+
+
+def page_store_outage(error: Exception) -> None:
+    """One page while chats cannot be looked up (``records.conversation_address: on``), for every chat and caller,
+    on any thread; it clears after ``QUIET_S`` without an error. Never raises."""
+    global _store_outage
+    with _store_lock:
+        if _store_outage is not None:
+            _store_outage.last_error_at = time.monotonic()
+            return
+        _store_outage = outage = _StoreOutage()
+    try:
+        # health: allow HX012 -- one page for every profile: it must not run in the scope of its first caller
+        threading.Thread(target=_watch_store_outage, args=(outage, " ".join(str(error).split())[:REASON_CHARS]),
+                         name="store-outage-pager", daemon=True).start()
+    except Exception:
+        logger.error("conversation-store page not dispatched", exc_info=True)
+        _end_store_outage(outage)  # the next error tries again
+
+
+def _end_store_outage(outage: _StoreOutage, seen: Optional[float] = None) -> bool:
+    """False when an error came after *seen*: the outage goes on."""
+    global _store_outage
+    with _store_lock:
+        if seen is not None and outage.last_error_at != seen:
+            return False
+        if _store_outage is outage:
+            _store_outage = None
+        return True
+
+
+def _watch_store_outage(outage: _StoreOutage, reason: str) -> None:
+    text = (f"🔴 **Gateway cannot look chats up** · conversations.db\nreason: {reason}\n"
+            "-# Messages are refused and their senders asked to send them again; wakes and loops wait. One page for the "
+            f"outage; clears after {QUIET_S // 60} min with no new error. Way out: records.conversation_address: 'off'.")
+    resolved = f"✅ **Gateway cannot look chats up** cleared: no new error for {QUIET_S // 60} min"
+    key = ["--producer", STORE_PRODUCER, "--key", "lookup"]
+    while asyncio.run(_run_pager(["page", *key, "--text", text, "--resolve-text", resolved], None)):
+        while (left := (seen := outage.last_error_at) + QUIET_S - time.monotonic()) > 0:
+            time.sleep(left)
+        asyncio.run(_run_pager(["clear", *key], None))
+        if _end_store_outage(outage, seen):
+            return
+    _end_store_outage(outage)  # not paged: the next error tries again
+
+
 def _forget(key: str) -> None:
     handle = _open_episodes.pop(key, None)
     if handle is not None:
@@ -188,12 +247,13 @@ def _dispatch(args: List[str], page_key: Optional[str]) -> None:
     task.add_done_callback(_inflight.discard)
 
 
-async def _run_pager(args: List[str], page_key: Optional[str]) -> None:
+async def _run_pager(args: List[str], page_key: Optional[str]) -> bool:
+    """False when the pager failed; a host without one is no failure."""
     try:
         script = pager_script()
         if script is None:
             logger.warning("turn-error page skipped: episode_pager.py not found (%s)", args[:5])
-            return
+            return True
         proc = await asyncio.create_subprocess_exec(
             sys.executable, str(script), *args, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -208,7 +268,9 @@ async def _run_pager(args: List[str], page_key: Optional[str]) -> None:
             raise RuntimeError(f"episode_pager rc={proc.returncode}: "
                                f"{err.decode(errors='replace').strip()[:300]}")
         logger.info("turn-error pager %s %s: %s", args[0], args[4], outcome)
+        return True
     except Exception:
         logger.error("turn-error pager %s failed", args[:5], exc_info=True)
         if page_key is not None:
             _forget(page_key)
+        return False

@@ -262,7 +262,18 @@ def by_address(profile: str, address: Address) -> Optional[Conversation]:
 
 
 def conversation_key(source: SessionSource, legacy: str, profile: Optional[str], *, shared: bool) -> str:
-    """Resolve before admission, so the adapter, single-flight and route writer use the same key."""
+    """Resolve before admission, so the adapter, single-flight and route writer use the same key. In *on*, a chat whose
+    key cannot be told raises ``ConversationStoreUnavailable``: the operator is paged here, whoever asked; what becomes
+    of the message is the caller's (``gateway/conversation_outage.py``)."""
+    try:
+        return _conversation_key(source, legacy, profile, shared=shared)
+    except ConversationStoreUnavailable as exc:
+        from gateway.turn_error_pager import page_store_outage
+        page_store_outage(exc)
+        raise
+
+
+def _conversation_key(source: SessionSource, legacy: str, profile: Optional[str], *, shared: bool) -> str:
     mode = record_switch.mode("conversation_address")
     if mode == "off" or not source.chat_id or source.platform.value == "local":
         return legacy
@@ -281,7 +292,8 @@ def conversation_key(source: SessionSource, legacy: str, profile: Optional[str],
     if mode == "on" and (not key or key.split(":", 3)[:3] != legacy.split(":", 3)[:3]):
         home = get_process_hermes_home().resolve()
         if _sole_server(_homes(home), owner) != home:
-            raise ConversationStoreUnavailable("conversation_address: wrong route namespace or platform")
+            raise ConversationStoreUnavailable(
+                f"conversation_address: wrong route namespace or platform ({row.conversation_id})")
         # The gateway that served the profile before left this row. Once the route is saved, the writer moves the row
         # to the key it has here (ConversationWriter._settle_conflict).
         _log.warning("conversation_address: %s was another gateway's; this one serves %s now", row.conversation_id, owner)

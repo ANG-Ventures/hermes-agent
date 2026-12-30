@@ -427,6 +427,7 @@ from gateway.platforms.helpers import (
     MessageDeduplicator, ThreadParticipationTracker, convert_table_to_bullets, is_discord_channel_obfuscated,
     tag_safe_display_name,
 )
+from hermes_cli.conversations import ConversationStoreUnavailable
 from gateway.platforms.helpers import cancel_task, inline_document_text, skipped_attachment_notice
 from utils import atomic_json_write, env_float
 from gateway.platforms.base import (
@@ -6016,6 +6017,8 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         )
         try:
             session_key = store._generate_session_key(source)
+        except ConversationStoreUnavailable:
+            raise  # no evidence that the chat has no session: the sweep leaves the channel for the next one
         except Exception:
             logger.debug("[%s] backfill: session-key gen failed", self.name, exc_info=True)
             return None

@@ -1323,13 +1323,13 @@ class SessionPersistenceMixin(SessionStoreHost):
         store = self._persistence_for_key(entry.session_key)
         try:
             row = store.sessions.get(entry.session_id) if store is not None else None
-        except (sqlite3.Error, *STORE_FAILURES):
+            platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
+            source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
+            if source is None or source.platform != platform:
+                return None
+            return source if self._generate_session_key(source) == entry.session_key else None
+        except (sqlite3.Error, conversations.ConversationStoreUnavailable, *STORE_FAILURES):
             return None
-        platform = row and _messaging_platform(entry.platform.value if entry.platform else row.source)
-        source = _row_source(row, platform, self._named_profile_for_key(entry.session_key)) if platform else None
-        if source is None or source.platform != platform:
-            return None
-        return source if self._generate_session_key(source) == entry.session_key else None
 
     def _import_legacy_sessions_json_into(
         self, entries: dict[str, Any], held: dict[str, Any], db_had_entries: bool, *, db_loaded: bool = True,

@@ -30,6 +30,7 @@ from gateway.session_persistence import ConversationWriter, RoutingFile, Session
 from gateway.session_prompt_pin import SessionPromptPinMixin, sanitize_prompt_pin
 from gateway.session_recovery import SessionRecoveryMixin
 from gateway.session_room_shape import SessionRoomShapeMixin, _matrix_ids
+from hermes_cli.conversations import ConversationStoreUnavailable
 from gateway.session_routing_state import RoutingIndexState
 from gateway.session_lifecycle import SessionLifecycleMixin, _iso, _new_session_id, _now, _parse_iso, _reset_resume, stamp_cut_turn
 from gateway.session_transcript import SessionTranscriptMixin
@@ -2302,13 +2303,14 @@ class SessionStore(
                 elif kind == "dm":
                     origin.thread_id = origin.prospective_thread_id = None
                 group_per_user, thread_per_user = session_isolation_flags(self.config, Platform.DISCORD)
-                canonical = build_session_key(
-                    origin,
-                    group_sessions_per_user=group_per_user,
-                    thread_sessions_per_user=thread_per_user,
+                try:
                     # The key slot is a namespace (``main`` / ``main~``), not a profile id.
-                    profile=profile_from_session_key_namespace(parts[1]),
-                )
+                    canonical = build_session_key(
+                        origin, group_sessions_per_user=group_per_user, thread_sessions_per_user=thread_per_user,
+                        profile=profile_from_session_key_namespace(parts[1]))
+                except ConversationStoreUnavailable:  # this start goes on; the next one folds the route
+                    logger.warning("Discord session route not migrated: its conversation cannot be looked up")
+                    continue
                 groups.setdefault(canonical, []).append((key, entry))
             merged, retired_keys = self._merge_alias_groups(groups, self._entries)
             for canonical, aliases in groups.items():

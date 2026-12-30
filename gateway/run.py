@@ -48,6 +48,7 @@ from agent.turn_context import compression_made_progress
 from agent.session_activity import ActivityProvenance, AwakeIdleMeter
 from hermes_cli.config import cfg_get
 from hermes_cli.config_backend import config_exists
+from hermes_cli.conversations import ConversationStoreUnavailable
 from gateway.run_common import _csv_or_list_to_set
 from gateway.response_filters import storage_failure_reply
 from gateway.run_resume_evidence import unanswered_tool_calls_record
@@ -4335,6 +4336,8 @@ class GatewayRunner(
                 session_key = self.session_store._generate_session_key(source)
                 if isinstance(session_key, str) and session_key:
                     return session_key
+            except ConversationStoreUnavailable:
+                raise  # below, the same lookup fails again
             except Exception:
                 pass
         config = getattr(self, "config", None)
