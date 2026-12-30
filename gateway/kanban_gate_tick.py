@@ -10,14 +10,19 @@ the board loop.
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextvars
+import dataclasses
 import logging
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Tuple
+from typing import Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from hermes_cli import kanban_records, record_switch
+from hermes_cli import kanban_tick_steps as kts
 from hermes_cli import kanban_load_gate as klg
 from hermes_cli import kanban_worker_pool as kwp
 from hermes_cli import placement_ledger as pledger
@@ -278,6 +283,87 @@ def out_of_tick_local_starts(boards, connect, since: float, own_claimer: str) ->
     return out
 
 
+# How long a tick waits for the pool's probes: the muxed probe's own timeout, so a host that answers on its first
+# try is read this tick exactly as before. Measured on the Studio 2026-12-29 (t_d8da4bc1): the 17 hosts asked one
+# after the other cost 20.3 s, 14.1 s of it the one host that was off the network; asked at once the 16 that
+# answered were done in 0.64 s.
+PROBE_WAIT_S = float(kwp.PROBE_TIMEOUT_SECONDS)
+
+
+class ProbeFanout:
+    """The pool's ssh probes, one thread per host, so a host that is slow or gone does not hold the others'
+    cards (t_d8da4bc1). The builder keeps one for the life of the process.
+
+    :meth:`tick` starts a probe for every host the plan may ask and waits up to ``wait_s`` for the hosts whose
+    last probe answered. A host whose last probe FAILED is not waited for: its probe runs on, and the tick reads
+    what :func:`kwp.probe_host`'s memory holds. A host still unanswered when the tick moves on is never asked a
+    second time while that probe runs, and reads this tick as a failed probe did: its last sample (load and
+    pressure only) inside the grace ``kwp.PROBE_GRACE_FAILS`` / ``PROBE_GRACE_SECONDS``, else unreachable. Its
+    answer, when it comes, is in the memory for the next tick. Every unanswered host is logged."""
+
+    def __init__(self, wait_s: float = PROBE_WAIT_S) -> None:
+        self._wait_s = wait_s
+        self._flights: Dict[str, concurrent.futures.Future] = {}
+
+    @staticmethod
+    def _fly(fut: concurrent.futures.Future, probe: Callable, host, kw: dict) -> None:
+        try:
+            fut.set_result(probe(host, **kw))
+        # health: allow BLE001 -- the future carries it to the tick, raised where the plan asks (HostKeyChanged)
+        except BaseException as exc:
+            fut.set_exception(exc)
+
+    def tick(self, probe: Callable, hosts: Sequence, workspace_paths: Optional[Mapping[str, Sequence[str]]]
+             ) -> Callable:
+        """Start this tick's probes and return the ``probe`` :func:`kwp.plan` calls."""
+        paths = workspace_paths or {}
+        waited = []
+        for h in hosts:
+            held = tuple(paths.get(h.name, ()))
+            if not ((h.enabled and h.state == "active") or held):
+                self._flights.pop(h.name, None)    # the plan does not ask a host that takes no work
+                continue
+            fut = self._flights.get(h.name)
+            if fut is None or fut.done():          # an answer from before this tick is the memory's, not ours
+                fut = self._flights[h.name] = concurrent.futures.Future()
+                kw = {"workspace_paths": held} if held else {}
+                threading.Thread(target=contextvars.copy_context().run, args=(self._fly, fut, probe, h, kw),
+                                 name=f"kanban-probe-{h.name}", daemon=True).start()
+            rec = kwp._PROBE_MEMORY.get(h)
+            if rec is None or rec.fails == 0:
+                waited.append(fut)
+        concurrent.futures.wait(waited, timeout=self._wait_s)
+        live = {h.name for h in hosts}
+        for name in [n for n in self._flights if n not in live]:
+            del self._flights[name]
+
+        def asked(h, **kw):
+            fut = self._flights.get(h.name)
+            if fut is None:
+                return probe(h, **kw)
+            if fut.done():
+                return fut.result()
+            return self._unanswered(h)
+
+        return asked
+
+    def _unanswered(self, h):
+        rec = kwp._PROBE_MEMORY.get(h)
+        last = None
+        # One more failure than the memory has counted: this tick's, which the running probe has yet to book.
+        if (rec is not None and rec.last_sample is not None and rec.last_ok_at is not None
+                and getattr(h, "absence", None) != "optional" and rec.fails < kwp.PROBE_GRACE_FAILS
+                and time.time() - rec.last_ok_at <= kwp.PROBE_GRACE_SECONDS):
+            last = rec.last_sample
+            if isinstance(last, kwp.HostSample) and last.workspace_states is not None:
+                last = dataclasses.replace(last, workspace_states=None)
+        logger.warning(
+            "kanban pool: ssh probe %s has not answered, still running; this tick reads %s (%s)", h.target,
+            "its last sample" if last is not None else "it unreachable",
+            kwp.probe_note(h) or f"no failed probe on record, waited {self._wait_s:.0f}s")
+        return last
+
+
 # What failed lease renewals may cost before dispatch. Of 1,199 long holds of the ledger lock the Studio logged
 # to 2026-12-29, 19 lasted over 3 s (longest 14.6 s); the tick's end tries again.
 PRE_DISPATCH_GIVE_UP_S = 3.0
@@ -308,6 +394,7 @@ class GateTickBuilder:
         self._seeded: Dict[tuple, float] = {}      # out-of-tick local runs already booked
         self._pool_bad: Optional[bool] = None      # pool_health's last delivered state
         self._pool_checked_at: float = float("-inf")  # monotonic, last pool_health read
+        self._fanout = ProbeFanout()
 
     def _root(self):
         return self._fleet_dir().parent
@@ -551,7 +638,11 @@ class GateTickBuilder:
         # Continuation state (t_8bfdcc07) rides this same round-trip.
         paths = (origin_workspaces(boards, self._connect)
                  if kc.mode(cfg) != "off" else None)
-        plan = kwp.plan(list(pool.pool_hosts), remote_by_host, probe=probe,
+        ask = probe
+        if self._probe is None:                    # an injected probe is asked host by host, as the plan orders
+            with kts.step("gate_build/pool_probe"):
+                ask = self._fanout.tick(probe, pool.pool_hosts, paths)
+        plan = kwp.plan(list(pool.pool_hosts), remote_by_host, probe=ask,
                         disabled=pool.disabled, config=pool, signal=signal,
                         workspace_paths=paths)
         plan.default_remote = default_remote
