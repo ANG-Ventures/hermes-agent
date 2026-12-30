@@ -104,7 +104,7 @@ class ReplayResult:
         )
 
 
-def _links_left_out(own_links: bool, task_id: str, body: str) -> list:
+def _links_left_out(own_links: bool, task_id: Optional[str], body: str) -> list:
     return [] if own_links else [(task_id, line.strip()) for line in body.splitlines()
                                  if re.search(r"\b(?:lands-after|stacked-on):", line, re.I)]
 
