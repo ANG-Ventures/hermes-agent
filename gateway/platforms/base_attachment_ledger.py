@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, unquote
 
-from gateway.platforms.base_delivery_ledger import USER_STOP
+from gateway.platforms.base_delivery_ledger import USER_STOP, settle_stopped
 from gateway.platforms.docker_media_paths import send_pinned_media
 
 logger = logging.getLogger("gateway.platforms.base")
@@ -159,7 +159,7 @@ async def owing_attachments(adapter: Any, event: Any, session_key: str, extracte
         await owed.settle()
     except asyncio.CancelledError as cut:
         if USER_STOP in cut.args:
-            await owed.settle()
+            await settle_stopped(owed.settle())
         raise
     finally:
         _owed.reset(token)

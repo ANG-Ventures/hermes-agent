@@ -194,6 +194,53 @@ async def test_a_cut_while_a_file_is_read_for_its_row_still_names_every_file(mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('settling', ['the text', 'the files'])
+async def test_a_teardown_right_behind_a_stop_leaves_nothing_owed(monkeypatch, tmp_path, queue, settling):
+    """The stopped reply's rows are being settled when the teardown cancels its sender a second time."""
+    from gateway import delivery_ledger
+    files = [tmp_path / 'one.pdf', tmp_path / 'two.pdf']
+    if settling == 'the files':
+        chat = await _uploading(monkeypatch, tmp_path, files, 'one.pdf')
+    else:  # its text is still being sent, so the text's own row is settled first
+        monkeypatch.setenv('HERMES_MEDIA_ALLOW_DIRS', str(tmp_path))
+        for file in files:
+            file.write_bytes(b'content')
+        chat = await _chat(monkeypatch, adapter=Files())
+        sending, send = asyncio.Event(), chat.adapter.send
+
+        async def held_send(chat_id, content, reply_to=None, metadata=None):
+            if 'here' in content:
+                sending.set()
+                await asyncio.Event().wait()
+            return await send(chat_id, content, reply_to, metadata)
+        monkeypatch.setattr(chat.adapter, 'send', held_send)
+        await chat.say(' '.join(['here', *(f'MEDIA:{file}' for file in files)]))
+        await asyncio.wait_for(sending.wait(), 15)
+        monkeypatch.setattr(chat.adapter, 'send', send)
+    loop, writing, write_on = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    mark_delivered = delivery_ledger.mark_delivered
+
+    def held(obligation_id):
+        loop.call_soon_threadsafe(writing.set)
+        write_on.wait(30)
+        mark_delivered(obligation_id)
+    monkeypatch.setattr(delivery_ledger, 'mark_delivered', held)
+    senders = [task for task in chat.adapter._background_tasks if not task.done()]
+    stop = asyncio.create_task(chat.say('/stop'))
+    try:
+        await asyncio.wait_for(writing.wait(), 15)
+        teardown = asyncio.create_task(chat.adapter.cancel_background_tasks())
+        for _ in range(100):  # loop turns, in which a sender that gives up on the write would end
+            await asyncio.sleep(0)
+        ended = [task for task in senders if task.done()]
+    finally:
+        write_on.set()
+    await asyncio.gather(stop, teardown)
+    assert await _boot(chat, monkeypatch) == []
+    assert senders and not ended, 'the sender ends when its rows are settled'
+
+
+@pytest.mark.asyncio
 async def test_no_file_is_read_for_a_reply_without_rows(monkeypatch, tmp_path, queue):
     from gateway import delivery_ledger
     from gateway.platforms import base_attachment_ledger
