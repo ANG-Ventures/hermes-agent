@@ -7,6 +7,7 @@ from gateway.session_results import retain_result, admission_result
 from persistence.authority.vocabulary import admission_fingerprint
 from persistence.conversation.sessions import SESSION_TEXT_PREFIXES
 from persistence.core.errors import AuthorityRefusal
+from persistence.sqlite.conversation._store.deleted_rows import drop_deleted_rows
 from persistence.sqlite.authority._admission_store import (
     admit_session_input, claim_session_input, get_session_admission, recover_session_inputs, settle_session_input,
 )
@@ -57,6 +58,7 @@ def test_used_history_retirement_is_atomic_and_exact(backend, store):
     holder = store.holder()
     epoch = begin_runtime_epoch(holder, instance_id='restart')
     recover_session_inputs(holder, epoch=epoch)
+    assert drop_deleted_rows(holder, 60)
     assert get_session(holder, 'used') is None and get_messages(holder, 'used') == []
     with holder._read_ctx() as c:
         assert not c.execute('PRAGMA foreign_key_check').fetchall()

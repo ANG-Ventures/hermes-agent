@@ -180,6 +180,8 @@ def export_board(
         # The snapshot is a private file with no other writers, so plain
         # commit/close is enough — no need for the board DB's WAL dance.
         with contextlib.closing(sqlite3.connect(str(staged / "kanban.db"))) as snapshot:
+            # As in make_whole: the copied checkpoint triggers call this, and no witness speaks of a copy.
+            snapshot.create_function("hermes_linear_checkpoint_dirty", 2, lambda *_: 1)
             _scrub_local_state(snapshot)
             snapshot.commit()
             counts = _count_rows(snapshot)

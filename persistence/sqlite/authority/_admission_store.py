@@ -129,7 +129,8 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
         cap = ADMISSION_WAKE_MAX if facts is not None and facts.is_wake else ADMISSION_QUEUE_MAX
         # Main's cap holds in both states: a FIFO paused behind an unknown turn runs every accepted
         # input after Discard, so it must not grow without bound while nobody resolves it.
-        if queued >= cap:
+        # A row moving here (``inherits_hold_from``) already had a place: refused, it would be lost.
+        if queued >= cap and inherits_hold_from is None:
             logger.warning(
                 'Admission refused (queue_full) for session %s: %d/%d queued (principal=%s)',
                 session_id, queued, cap, principal_id,
@@ -249,7 +250,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
     while queued. ``batch`` is the exact ordered ids of the queued rows right after ``head`` that start with it at
     the same generation (one execution); a stale prefix claims nothing and answers False. The claimed head carries
     ``batch``, its siblings' claimed rows. ``turn_cause`` begins the execution's turn record in this write; the head
-    carries its ``turn_id``."""
+    carries its ``turn_id``, None when the record could not be written."""
     check_turn_cause(turn_cause)
     batch = check_batch(head if isinstance(head, str) else None, batch)
     def write(conn):
@@ -300,8 +301,9 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         _drop_claim_records(conn, *(member['admission_id'] for member in started))
         started[0]['batch'] = tuple(started[1:])
         if turn_cause is not None:
-            started[0]['turn_id'] = begin(conn, session_id=session_id, head_admission_id=row['admission_id'],
-                                          owner_epoch=epoch, generation=generation, cause=turn_cause, resume_of=resume_of)
+            started[0]['turn_id'] = best_effort(conn, 'claim', lambda: begin(
+                conn, session_id=session_id, head_admission_id=row['admission_id'], owner_epoch=epoch,
+                generation=generation, cause=turn_cause, resume_of=resume_of))
         return started[0]
     return holder._execute_write(write)
 

@@ -3152,8 +3152,9 @@ def _run_agent_with_watchdog(
     _cron_context = contextvars.copy_context()
     with _live_cron_agents_lock:
         _live_cron_agents[id(agent)] = agent
+    from gateway.session_results import run_claimed_turn
     _cron_future = _cron_pool.submit(
-        _cron_context.run, agent.run_conversation, prompt, task_id=task_id)
+        _cron_context.run, run_claimed_turn, agent, prompt, {"task_id": task_id})
     # Deregister when the TURN ends, not when this watcher gives up on it: an inactivity-timed-out
     # run can keep going until shutdown.
     _cron_forget_in_finally = False

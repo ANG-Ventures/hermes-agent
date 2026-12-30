@@ -917,6 +917,9 @@ def collect_state_db_stats(db_path: Path) -> dict[str, Any]:
         jm = _scalar("PRAGMA journal_mode")
         stats["journal_mode"] = str(jm) if jm is not None else None
         stats["messages"] = _int("SELECT COUNT(*) FROM messages")
+        if stats["messages"]:
+            from persistence.sqlite._schema_ddl import DELETED_ROWS_COUNT_SQL
+            stats["messages"] -= _int(DELETED_ROWS_COUNT_SQL) or 0
         stats["sessions"] = _int("SELECT COUNT(*) FROM sessions")
         # FTS table presence via sqlite_master (never SELECTs from the
         # virtual tables themselves — a corrupt index must not fail stats).
