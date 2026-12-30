@@ -44,6 +44,8 @@ _NOT_READ_CONNECTIONS = {
     ("lifecycle_state.py", "_init_db"): (1, "lifecycle writer connection"),
     ("maintenance.py", "backup_database"): (1, "backup destination"),
     ("maintenance.py", "rotate_backup_database"): (1, "backup destination"),
+    ("moved_rows.py", "moved_rows"): (1, "deletes a deleted chat's rows from lcm-archive.db"),
+    ("moved_rows.py", "wait_for_the_store"): (1, "takes the write lock to see whether it is free"),
     ("query_view_store.py", "__init__"): (1, "query view writer connection"),
     ("rollup_store.py", "_init_db"): (1, "rollup writer connection"),
     ("session_move.py", "import_session_tree"): (1, "one-transaction writer"),

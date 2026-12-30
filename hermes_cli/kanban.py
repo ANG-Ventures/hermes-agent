@@ -6187,7 +6187,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
                                            any(o.sent for o in outs.values()))
     held += failed or (dry_run and bool(tr.quota_paced or paced))
-    sys.stdout.write(lines + gone + say.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
+    sys.stdout.write(lines + say.over_cap_bodies(conn, enr, outs) + gone + say.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
@@ -6308,7 +6308,8 @@ def _cmd_linear_release(args: argparse.Namespace) -> int:
         except lo.LinearOutRefused as exc:
             return _err(f"kanban: linear-release: {exc.code}: {exc}", 2)
         if args.stands == "agent":
-            print(f"released {card}: the agent's {'status' if 'status' in found else 'text'} stands; the next flush sends it over Linear's")
+            print(f"released {card}: the agent's {'status' if 'status' in found else 'text'} stands; the next flush sends it over Linear's"
+                  + (f": {found['over']}" if found.get("over") else ""))
             return 0
         print(f"released {card}: the person's text in Linear stands and is now the card's")
         out = lo.flush_cards(conn, [card], tr, enrollment_id=capture.enrollment_id, yields=True)[card]

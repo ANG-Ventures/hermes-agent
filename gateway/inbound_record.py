@@ -14,7 +14,9 @@ Readers (hermes-home ``scripts/shopper-codex/chat_gate.py``, Amazon chat-buy
 approvals) treat a row without the record, or with ``forwarded``/``edited``/``merged`` set, as no proof.
 Internal (self-injected) events never carry one. A message steered into a running turn keeps its record on
 the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row built from several steers is
-``merged``.
+``merged``. So does one that redirects the turn while the model writes (its correction row), and the turn a
+command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) makes of its message: ``text`` is the
+message as sent, command included (t_a93e8c07).
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from contextvars import copy_context
 from functools import partial
 from typing import Any, NamedTuple
 
-from agent.interrupt_control import steer_senders
+from agent.interrupt_control import current_steer_senders, steer_senders
 from agent.memory_manager import group_capture_off
 from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
 from gateway.config import Platform, session_isolation_flags
@@ -236,8 +238,15 @@ def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
 
 
 def steering(event: Any, internal: bool) -> Any:
-    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn: unknown without an event."""
-    return steer_senders(NOTICE if internal else _senders(event), shared=event is not None and shared_chat(event.source))
+    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn, with its record: unknown
+    without an event."""
+    return steer_senders(NOTICE if internal else _senders(event), shared=event is not None and shared_chat(event.source),
+                         record=display_metadata(event).get(KEY))
+
+
+def steered_record() -> Any:
+    """The record ``steering`` (or a redirect handed back as a steer) names for the text now being steered."""
+    return current_steer_senders()[3]
 
 
 def shared_chat(source: Any) -> bool:
@@ -492,6 +501,11 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
         rec["merged"] = True
     out[KEY] = rec
     return out
+
+
+def redirect_display_metadata(text: Any, parts: Any) -> dict:
+    """``steer_display_metadata`` of the row an applied redirect becomes, from the ``SteerPart`` s it joins."""
+    return steer_display_metadata(text, [(part.text, False, part.record) for part in parts])
 
 
 def display_metadata(event: Any) -> dict:
