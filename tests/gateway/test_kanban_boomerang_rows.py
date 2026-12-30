@@ -260,7 +260,7 @@ def files(*claims, **sections):
     state.path.write_text(json.dumps({'claims': {c['key']: c for c in claims}, **sections}))
 
 
-def owner_settles(rig, eid):
+def owner_settles(rig, eid):  # health: allow F811 -- pytest fixture
     ref = wakes.gateway_op('owner', 'default', task_id=rig.tid, recipient=rig.cid,
                            events=[[eid, 'review_requested']], boot_id=claimant_id())[str(eid)]
     wakes.gateway_op('finish', 'default', refs=[ref], state='delivered')
@@ -271,7 +271,7 @@ def report_of(e):
 
 
 @pytest.mark.parametrize('section', ['dead_letters', 'handbacks'])
-def test_report_beside_a_settled_owner_wake_is_imported(rig, section):
+def test_report_beside_a_settled_owner_wake_is_imported(rig, section):  # health: allow F811 -- pytest fixture
     e, other = dict(entry(rig, state='terminal'), outcome='surfaced'), entry(rig, 2)
     owner_settles(rig, 1)
     files(e, other, **{section: report_of(e)})
@@ -283,7 +283,7 @@ def test_report_beside_a_settled_owner_wake_is_imported(rig, section):
 
 
 @pytest.mark.parametrize('deferred', [False, True])
-def test_deadman_page_of_an_answered_episode_starts_no_second_child(rig, deferred):
+def test_deadman_page_of_an_answered_episode_starts_no_second_child(rig, deferred):  # health: allow F811 -- pytest fixture
     from hermes_cli import kanban_db as kb, kanban_db_connect as db
     episode, = rig.sql("SELECT id FROM task_events WHERE kind='review_requested'")[0]
     with db.connect_closing() as conn, kb.write_txn(conn):
@@ -305,7 +305,7 @@ def test_deadman_page_of_an_answered_episode_starts_no_second_child(rig, deferre
 
 @pytest.mark.parametrize('between', ['off', 'shadow'])
 @pytest.mark.parametrize('ended', ['delivered', 'dead', 'pruned', 'rehomed'])
-def test_what_ended_while_the_files_ruled_stays_ended(rig, between, ended):
+def test_what_ended_while_the_files_ruled_stays_ended(rig, between, ended):  # health: allow F811 -- pytest fixture
     from tests.hermes_cli.kanban_records_board import switch
     e, runs = entry(rig), entry(rig, 2)
     state = bw.BoomerangWakeState()
@@ -337,7 +337,7 @@ def test_what_ended_while_the_files_ruled_stays_ended(rig, between, ended):
         assert rig.sql('SELECT count(*) FROM owed_wakes') == [(2,)]
 
 
-def test_restart_redispatches_each_open_claim_of_a_card(rig, monkeypatch):
+def test_restart_redispatches_each_open_claim_of_a_card(rig, monkeypatch):  # health: allow F811 -- pytest fixture
     first, second = entry(rig, 1), entry(rig, 2)
     state = bw.BoomerangWakeState()
     assert state.claim(first['key'], first) and state.claim(second['key'], second)
@@ -365,7 +365,7 @@ def test_restart_redispatches_each_open_claim_of_a_card(rig, monkeypatch):
 
 @pytest.mark.parametrize('held', ['claimed', 'deferred', 'delivered', 'dead'])
 @pytest.mark.parametrize('waited', [False, True])
-def test_no_other_path_takes_a_helpers_row(rig, monkeypatch, held, waited):
+def test_no_other_path_takes_a_helpers_row(rig, monkeypatch, held, waited):  # health: allow F811 -- pytest fixture
     """The notifier, the owner's scan and a wake that was deferred with the switch off leave it as it is."""
     from gateway import kanban_owner_wake as owner, kanban_wake_defer as defer
     from tests.hermes_cli.kanban_records_board import switch
@@ -416,13 +416,13 @@ def test_check_names_a_running_gateway_with_older_code(tmp_path, monkeypatch):
     monkeypatch.setattr(lanes, '_runtime_tree', lambda: tmp_path / 'tree')
     running = [lanes.GatewayEntry(Path(name), 1, None, sha, False)
                for name, sha in (('old', shas[0]), ('new', shas[1]), ('later', shas[2]), ('unnamed', None))]
-    monkeypatch.setattr(lanes, 'host_gateways', lambda root=None: running)
+    monkeypatch.setattr(lanes, 'host_gateways', lambda: running)
     every, older = wakes.older_gateways()
     assert every == running and [g.home.name for g in older] == ['old', 'unnamed']
 
 
 @pytest.mark.parametrize('held', ['closed', 'running', 'handbacks', 'dead_letters'])
-def test_import_goes_on_without_a_removed_board(rig, held):
+def test_import_goes_on_without_a_removed_board(rig, held):  # health: allow F811 -- pytest fixture
     from hermes_cli import kanban_db as kb
     kb.create_board('old')
     kb.remove_board('old')
@@ -434,3 +434,32 @@ def test_import_goes_on_without_a_removed_board(rig, held):
         assert set(state.claims()) == {here['key']}
         assert not state.handbacks()
         assert set(state.dead_letters()) == ({'del-1'} if held in ('handbacks', 'dead_letters') else set())
+
+
+def test_a_renamed_board_is_imported_once_under_both_its_names(rig):  # health: allow F811 -- pytest fixture
+    """Two names of one database in the files: neither import ends what the other brought."""
+    from tests.hermes_cli.kanban_records_board import switch
+    from hermes_cli import kanban_db as kb, kanban_db_connect as db
+    kb.create_board('current')
+    aliases = kb.board_aliases_path()
+    aliases.parent.mkdir(exist_ok=True)
+    aliases.write_text(json.dumps({'old': 'current'}))
+    with db.connect_closing(board='current') as conn:
+        tid = kb.create_task(conn, title='renamed', assignee='worker')
+    claims, reports = [], {}
+    for n, board in enumerate(('old', 'current'), 1):
+        e = dict(entry(rig, n, 'terminal'), board=board, task_id=tid, key=f'{board}|{tid}|{n}', outcome='surfaced')
+        claims.append(e)
+        reports[f'del-{n}'] = report_of(e)['del-1']
+    files(*claims, handbacks=reports)
+    assert set(bw.BoomerangWakeState().handbacks()) == set(reports)
+    switch(rig.home, owed_wakes='off')
+    here = entry(rig, 3)
+    assert bw.BoomerangWakeState().claim(here['key'], here)
+    switch(rig.home, owed_wakes='on')
+    for _ in range(2):
+        state = bw.BoomerangWakeState()
+        assert set(state.handbacks()) == set(reports) and not state.dead_letters()
+    for did in reports:
+        state.drop_handback(did)
+    assert not bw.BoomerangWakeState().handbacks()

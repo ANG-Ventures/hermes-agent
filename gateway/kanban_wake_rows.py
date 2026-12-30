@@ -86,11 +86,13 @@ class RowState(ah.BoomerangWakeState):
             batches.setdefault(board, []).append([task, int(event), self.refs.get(key), detail])
         if importing:
             for board in {*batches, *self.boards} - {'default'}:
-                if self._op('gone', board):   # its reports stay in the file as dead letters: see _read
+                changes = batches.pop(board, [])
+                slug = self._op('slug', board)
+                if slug is None:   # its reports stay in the file as dead letters: see _read
                     logger.warning('kanban boomerang-wake: board %s is gone, %d event(s) not imported', board,
-                                   len(batches.pop(board, ())))
-                else:   # the files may no longer name a board whose row ended since
-                    batches.setdefault(board, [])
+                                   len(changes))
+                else:   # One import per database: a renamed board has two names in the files, and may have none by now.
+                    batches[slug] = batches.get(slug, []) + changes
             # Each read asks these boards: one with closed claims only is not among them.
             self.boards = {board for board, changes in batches.items() if any(map(_is_open, changes))}
         if importing or not self.boards.issuperset(batches):

@@ -150,6 +150,13 @@ def _board_gone(board):
     return kb.board_archived(board, kb.read_board_metadata(board))
 
 
+def _board_slug(board):
+    """The name the board has now, or None when it is gone. A renamed board answers to its old names too."""
+    from hermes_cli import kanban_db as kb
+
+    return None if _board_gone(board) else kb.resolve_board_alias(board or kb.DEFAULT_BOARD)
+
+
 def gateway_op(action, board=None, **args):
     """Run the same transaction on the authoritative board for local and away gateways."""
     from hermes_cli import kanban_coordinator as coordinator, kanban_db as kb, kanban_db_connect as db
@@ -165,8 +172,9 @@ def gateway_op(action, board=None, **args):
             return None  # transient read errors must propagate
         with db.connect_closing(board=board, readonly=True) as conn:
             return _boom_read(conn, **args)
-    if action == "gone":
-        return _board_gone(board)
+    if action in ("gone", "slug"):
+        slug = _board_slug(board)
+        return slug is None if action == "gone" else slug
     if action == "pending":
         return _pending_rows(args["profile"])
     if action == "card":
@@ -462,9 +470,10 @@ def _boom_write(conn, *, profile, boot, changes, importing=False, again=False, b
                  (profile, _json(boards), _json(counts)))
 
 
-def older_gateways(root=None):
-    """``(running, older)``: the running gateways of this computer, and those among them whose code is older than the
-    wake rows' code of this checkout or cannot be named. Such a gateway can take a helper's deferred row and wake its chat a second time."""
+def older_gateways():
+    """``(running, older)``: the running gateways of this Hermes root on this computer, and those among them whose code
+    is older than the wake rows' code of this checkout or cannot be named. Such a gateway can take a helper's deferred
+    row and wake its chat a second time."""
     import subprocess
 
     from cron import lanes
@@ -472,18 +481,25 @@ def older_gateways(root=None):
     tree = lanes._runtime_tree()
     needed = subprocess.run(["git", "-C", str(tree), "log", "-1", "--format=%H", "--", "hermes_cli/kanban_wakes.py",
                              "gateway/kanban_wake_rows.py"], capture_output=True, text=True, encoding="utf-8",
-                            check=True).stdout.strip()
-    running = lanes.host_gateways(root)
+                            check=True, timeout=lanes._GIT_TIMEOUT_S).stdout.strip()
+    running = lanes.host_gateways()
     return running, [g for g in running if not lanes.code_contains_s1(g.code_sha, tree=tree, s1_sha=needed)]
 
 
 if __name__ == "__main__":
     # Before ``records.owed_wakes`` leaves off: python -m hermes_cli.kanban_wakes
-    from cron.lanes import home_label
+    import subprocess
 
-    running, older = older_gateways()
+    from cron.lanes import home_label
+    from hermes_constants import get_default_hermes_root
+
+    try:
+        running, older = older_gateways()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"not checked, keep records.owed_wakes as it is: {exc}") from exc
     for g in older:
         print(f"{home_label(g.home)} (pid {g.pid}) runs {g.code_sha or 'unknown code'}: restart it on this checkout first")
     print("keep records.owed_wakes as it is" if older else
-          f"{len(running)} running gateway(s) on this computer, each with the code of the wake rows")
+          f"{len(running)} running gateway(s) under {get_default_hermes_root()} on this computer, "
+          "each with the code of the wake rows")
     raise SystemExit(bool(older))
