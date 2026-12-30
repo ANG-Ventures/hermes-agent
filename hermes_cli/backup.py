@@ -33,7 +33,7 @@ from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
-from hermes_cli.backup_snapshot_prune import beyond_slots, contained, prune_automatic_snapshots
+from hermes_cli.backup_snapshot_prune import _newest_mtime, beyond_slots, contained, prune_automatic_snapshots
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
@@ -1976,10 +1976,17 @@ def create_quick_snapshot(
         return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size)
 
 
-def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str]) -> bool:
-    """:func:`_snapshot_db`, a failure named in *failed_dbs*, which stops the rotation. True when there is a copy to keep."""
+def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str], left_out: list[str]) -> bool:
+    """:func:`_snapshot_db`, a failure named in *failed_dbs*: the snapshot is then incomplete. True when there is a copy to
+    keep. A database not named ``*.db`` is no live store but an old copy beside one (``kanban.db.corrupt.<hash>.bak``): it
+    is named in *left_out* and not kept, since a restore refuses a whole snapshot that lists one damaged database."""
     if _snapshot_db(src, dst) and restorable_store_copy(src, dst):
         return True
+    if src.suffix != ".db":
+        dst.unlink(missing_ok=True)
+        left_out.append(rel)
+        print(f"  ⚠ Snapshot: {rel} cannot be read as a database and is left out; the file itself stays where it is")
+        return False
     failed_dbs.append(rel)
     if dst.exists():
         return True
@@ -2058,6 +2065,7 @@ def _create_quick_snapshot_locked(
 
     manifest: dict[str, int] = {}  # rel_path -> file size
     failed_dbs: list[str] = []  # present *.db that could not be snapshotted
+    left_out: list[str] = []  # unreadable old copies beside a database: named, and no fault of the snapshot
     # #68805: track protected DB files skipped for size — they are snapshot
     # incompleteness just like a failed copy, so pruning must be suppressed
     # to preserve the older complete snapshot that may contain the only
@@ -2113,7 +2121,7 @@ def _create_quick_snapshot_locked(
                 try:
                     # Through backup(): the gateway may hold the board open, with a WAL.
                     if is_database_file(sub):
-                        if not _snapshot_named(sub, dst, sub_rel, failed_dbs):
+                        if not _snapshot_named(sub, dst, sub_rel, failed_dbs, left_out):
                             continue
                     else:
                         shutil.copy2(sub, dst)
@@ -2135,7 +2143,7 @@ def _create_quick_snapshot_locked(
 
         try:
             if src.suffix == ".db":
-                if not _snapshot_named(src, dst, rel, failed_dbs):
+                if not _snapshot_named(src, dst, rel, failed_dbs, left_out):
                     continue
             else:
                 shutil.copy2(src, dst)
@@ -2179,7 +2187,7 @@ def _create_quick_snapshot_locked(
         "total_size": sum(manifest.values()),
         "files": manifest, "session_files": [],  # state.db names none: what it named was folded into its copy
         "failed_dbs": failed_dbs, "unrestorable": named_snapshot_faults(staging_dir, manifest),
-        "oversized_skipped": oversized_skipped,
+        "oversized_skipped": oversized_skipped, "left_out": left_out,
     }
     with open(staging_dir / "manifest.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
@@ -2710,22 +2718,6 @@ def _pid_alive(pid: int) -> bool:
         return True
 
 
-def _newest_mtime(path: Path) -> Optional[float]:
-    """Newest lstat mtime over path and everything under it; None when any entry is unreadable."""
-    try:
-        newest = path.lstat().st_mtime
-        for dirpath, dirnames, filenames in os.walk(path, onerror=_raise_walk_error):
-            for name in dirnames + filenames:
-                newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
-    except OSError:
-        return None
-    return newest
-
-
-def _raise_walk_error(exc: OSError) -> None:
-    raise exc
-
-
 def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_S, now: Optional[float] = None) -> int:
     """Remove ``.<id>.<pid>.partial`` staging dirs left by a killed quick snapshot. Returns count deleted.
 
@@ -2762,10 +2754,13 @@ def _sweep_stale_partials(root: Path, max_age_s: float = _QUICK_PARTIAL_MAX_AGE_
     return deleted
 
 
-def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP) -> list[str]:
-    """Remove the oldest quick snapshots beyond ``keep`` sound ones (``beyond_slots``), whoever took them; return their ids."""
+def _prune_quick_snapshots(root: Path, keep: int = _QUICK_DEFAULT_KEEP, new_id: Optional[str] = None) -> list[str]:
+    """Remove the oldest quick snapshots beyond ``keep`` sound ones (``beyond_slots``), whoever took them; return their ids.
+    A folder without a manifest is no snapshot: it takes no slot and stays. ``new_id``, just saved, has the first slot."""
     _sweep_stale_partials(root)  # staging dirs from killed runs, not in the returned ids
-    dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial"))
+    dirs = _newest_first(root, lambda d: d.is_dir() and not d.name.startswith(".") and not d.name.endswith(".partial")
+                         and (d / "manifest.json").exists())
+    dirs.sort(key=lambda d: d.name != new_id)  # stable; by name alone a renamed snapshot sorts before every date
     deleted = []
     for d in beyond_slots(dirs, keep):
         try:
@@ -2786,7 +2781,7 @@ def _rotate_quick_snapshots(root: Path, new_id: str, label: Optional[str], keep:
         logger.warning("Snapshot is incomplete: DB(s) failed to capture: %s; oversized: %s — preserving older "
                        "complete snapshots as recovery source", failed_dbs, oversized)
     if keep is None:
-        _prune_quick_snapshots(root)
+        _prune_quick_snapshots(root, new_id=new_id)
     else:
         prune_automatic_snapshots(root, new_id, label, keep)
 
