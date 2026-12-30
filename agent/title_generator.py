@@ -987,7 +987,7 @@ def maybe_auto_title(
         if not facts.human:
             return None
         user_message = flatten_message_text(facts.content).strip()
-    if not is_titleable_user_message(user_message, title_preview, authored=authored):
+    if not is_titleable_user_message(user_message, title_preview, **({"authored": True} if authored else {})):
         return None
     if not _auto_title_enabled():  # config read after the cheap guards so the file isn't touched every turn
         logger.debug("Auto-title skipped: auxiliary.title_generation.enabled=false")

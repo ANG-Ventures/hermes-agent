@@ -279,6 +279,8 @@ records:
 
 `"shadow"` writes these rows and changes nothing else. `"on"` also stores who wrote each queued message, and that changes the queue: a person's message runs before waiting automation, and a session holds at most 8 waiting automation messages. A row that fails to write never stops a message or a reply.
 
+`records.message_origin` controls how each profile distinguishes a person's messages from automated ones. `"off"` (the default) uses the existing wording and flags. `"shadow"` keeps that behavior and compares it with the stored origin. When the answers differ, Hermes logs `record_mismatch` once per key with IDs and both answers, never message text. `"on"` uses the stored origin when available. Do not set `"on"` until the transport update carries message origins through the entire request.
+
 `records.cron_occurrences` is per profile too. It keeps one row for each run a cron job owes, in that profile's `cron/runtime_state.db`: when it was due, why, and whether it is waiting, claimed, done or missed:
 
 ```yaml
