@@ -355,6 +355,27 @@ def test_uninstall_fails_on_bootout_error_and_keeps_plist(scratch, capsys):
     assert _runner_path(home).exists()
 
 
+@pytest.mark.platforms("posix")
+def test_uninstall_of_a_locked_plist_leaves_the_runner_loaded(scratch, monkeypatch, capsys):
+    import errno
+    import os
+    home, _vhome, env = scratch
+    _write_gateway(home, env)
+    assert crp.install(launchctl=FakeLaunchd().launchctl) == 0
+    real_open = os.open
+
+    def locked(path, flags, *args, **kw):
+        if str(path) == str(_runner_path(home)) and flags & os.O_WRONLY:
+            raise OSError(errno.EPERM, "Operation not permitted", str(path))
+        return real_open(path, flags, *args, **kw)
+    monkeypatch.setattr(os, "open", locked)
+    fake = FakeLaunchd(alive=[4242])
+    with pytest.raises(SystemExit) as exc:
+        crp.uninstall(launchctl=fake.launchctl, pgrep=fake.pgrep, wait_s=0)
+    assert exc.value.code == 1 and fake.calls == [] and _runner_path(home).exists()
+    assert "nothing was stopped or removed" in capsys.readouterr().out
+
+
 def test_uninstall_treats_not_loaded_bootout_as_success(scratch):
     """launchctl bootout of an absent label: rc 3 'No such process' (measured macOS 26.7)."""
     home, _vhome, env = scratch

@@ -896,6 +896,11 @@ def _restart_launchd_gateway_after_update(
                 "Recover manually: hermes gateway restart"
             )
             return [], [current_label]
+        except SystemExit as e:  # launchd cannot manage the job and the detached fallback did not start (reason above)
+            if e.code in (0, None):
+                raise
+            print("  ⚠ Gateway restart failed; the gateway may be DOWN. Recover manually: hermes gateway restart")
+            return [], [current_label]
     except (FileNotFoundError, subprocess.TimeoutExpired) as e:
         # A plist exists, so a gateway is SUPPOSED to be supervised; a broken/wedged
         # launchctl is not proof nothing needs restarting. Count it, tell the operator.
