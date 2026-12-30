@@ -1,4 +1,5 @@
 """Inbound route continuity across changes in room shape (G1-21)."""
+import json
 import sqlite3
 from dataclasses import replace
 
@@ -128,3 +129,107 @@ def test_backfill_checks_both_stores_before_writing(home, monkeypatch, caplog, o
     assert "private-chat" not in caplog.text
     assert root.peek_session_id(old.session_key) == old.session_id
     assert standalone.peek_session_id(new.session_key) == new.session_id
+
+
+@pytest.fixture
+def two_gateways(home, monkeypatch):
+    """The root gateway and the standalone one of ``work`` hold a route to one Telegram chat, not written yet."""
+    from gateway import status
+
+    peer = home / "profiles" / "work"
+    peer.mkdir(parents=True)
+    rec.switch(home, conversations="off", conversation_address="off")
+    record_switch.mode("conversations", fresh=True)
+
+    class Rig:
+        root_home, work_home, serving = home, peer, set()
+        source = SessionSource(Platform.TELEGRAM, "private-chat")
+
+        def root(self):
+            monkeypatch.setenv("HERMES_HOME", str(home))
+            return SessionStore(home / "sessions", GatewayConfig(multiplex_profiles=True))
+
+        def work(self, sessions=None):
+            monkeypatch.setenv("HERMES_HOME", str(peer))
+            return SessionStore(sessions or peer / "sessions", GatewayConfig(multiplex_profiles=False))
+
+        def switch(self, mode):
+            monkeypatch.setenv("HERMES_HOME", str(home))
+            for path in (home, peer):
+                rec.switch(path, conversations=mode, conversation_address=mode)
+            assert record_switch.mode("conversation_address", fresh=True) == mode
+
+        def sync(self, store):
+            store._conversations.kick()
+            assert store._conversations.drain()
+
+        def row(self):
+            return db.by_address("work", db.address_of(self.source, shared=True))
+
+    rig = Rig()
+    monkeypatch.setattr(status, "live_gateway_pid_for_home", lambda path: 42 if path in rig.serving else None)
+    monkeypatch.setattr(status, "read_runtime_status", lambda path: {"pid": 42, "served_profiles": ["work"]})
+    return rig
+
+
+def test_a_skipped_route_is_read_and_logged_once_until_its_owner_changes(two_gateways, monkeypatch, caplog):
+    import persistence_assembly
+
+    rig = two_gateways
+    rig.work().get_or_create_session(rig.source)
+    root = rig.root()
+    route = root.get_or_create_session(replace(rig.source, profile="work"))
+    rig.switch("on")
+    rig.serving = {rig.work_home}
+    opened, real = [], persistence_assembly.open_persistence_reader
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader",
+                        lambda home, *a, **k: opened.append(home) or real(home, *a, **k))
+
+    def skips():
+        return [r.getMessage() for r in caplog.records if "skipping" in r.getMessage()]
+
+    for _ in range(3):
+        rig.sync(root)
+    assert opened == [rig.work_home] and len(skips()) == 1 and "owner=work" in skips()[0]
+    rig.serving = set()
+    rig.sync(root), rig.sync(root)
+    assert opened == [rig.work_home] and len(skips()) == 2 and "owner=unresolved" in skips()[1]
+    rig.serving = {rig.root_home}
+    rig.sync(root)
+    assert rig.row().session_key == route.session_key and len(skips()) == 2 and len(opened) == 1
+
+
+def test_a_peer_with_its_own_sessions_directory_still_holds_its_claim(two_gateways, tmp_path):
+    """Prism 27920ca0f406: its routes are not saved under ``<home>/sessions``."""
+    rig, sessions = two_gateways, tmp_path / "elsewhere"
+    (rig.work_home / "gateway.json").write_text(json.dumps({"sessions_dir": str(sessions)}))
+    work, root = rig.work(sessions), rig.root()
+    mine = work.get_or_create_session(rig.source)
+    root.get_or_create_session(replace(rig.source, profile="work"))
+    rig.switch("on")
+    rig.serving = {rig.work_home}
+    rig.sync(work), rig.sync(root)
+    assert (rig.row().session_key, rig.row().current_session_id) == (mine.session_key, mine.session_id)
+
+
+def test_a_chat_follows_its_profile_to_the_gateway_that_serves_it_now(two_gateways, monkeypatch):
+    """Prism a5b70d0bae27, cf04729a1662: the former gateway's row must not refuse every message of the chat."""
+    rig = two_gateways
+    root = rig.root()
+    old = root.get_or_create_session(replace(rig.source, profile="work"))
+    rig.switch("on")
+    rig.serving = {rig.root_home}
+    rig.sync(root)
+    before = rig.row()
+    assert before.session_key == old.session_key
+    rig.serving = {rig.root_home, rig.work_home}  # not settled yet: refused, not a second conversation
+    work = rig.work()
+    with pytest.raises(db.ConversationStoreUnavailable, match="namespace"):
+        work.get_or_create_session(rig.source)
+    rig.serving = {rig.work_home}
+    new = work.get_or_create_session(rig.source)
+    assert new.session_key == "agent:main:telegram:dm:private-chat"
+    rig.sync(work), rig.sync(root)
+    after = rig.row()
+    assert (after.conversation_id, after.session_key) == (before.conversation_id, new.session_key)
+    assert work.get_or_create_session(rig.source).session_id == new.session_id

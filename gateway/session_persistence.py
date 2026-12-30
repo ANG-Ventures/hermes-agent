@@ -259,6 +259,7 @@ class ConversationWriter:
         self._written: dict[str, tuple] = {}
         self._file: Optional[tuple[int, int]] = None
         self._renames_read: Optional[tuple] = None
+        self._preflight = conversations.BackfillPreflight()
         self._tell(lambda: None)  # the first switch read imports the board's config reader: here, not in a save
 
     def _tell(self, change: Callable[..., None], *args: Any) -> None:
@@ -443,7 +444,7 @@ class ConversationWriter:
                 candidates.append((item.key, item.route))
             elif isinstance(item, _Moved):
                 candidates.extend((item.new_key, r) for _, r in item.old)
-        return conversations.backfill_skips(home, ((self._profile_of(k), k, r) for k, r in candidates))
+        return self._preflight.skips(home, ((self._profile_of(k), k, r) for k, r in candidates))
 
     def _write_list(self, waiting: list[_Transition], routes: dict[str, Optional[_Route]], skip: set[str]) -> None:
         for item in waiting:
