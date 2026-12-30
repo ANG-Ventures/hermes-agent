@@ -113,7 +113,8 @@ class SendOnce:
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        #: chat id -> the message that holds the cut beginning of a streamed reply (``_cut_beginning_removed``).
+        #: chat id -> the message that holds the cut beginning of a streamed reply, until the next reply to that
+        #: chat is sent: the whole reply, sent in its place (``_cut_beginning_removed``).
         self._cut_beginnings: dict[str, str] = {}
 
     async def _send_with_retry(self, *args: Any, **kwargs: Any) -> Any:
@@ -123,16 +124,17 @@ class SendOnce:
         token, until = _send_key.set(secrets.token_hex(16)), time.monotonic() + SEND_AGAIN_S
         try:
             chat_id = args[0] if args else kwargs.get("chat_id")
+            cut = self._cut_beginnings.pop(str(chat_id), None)  # this reply's to remove, posted or not
             result = await send(*args, **kwargs)
             unknown = result if _outcome_unknown(result) else None
             if unknown is None and not _no_link(result):
-                return await self._cut_beginning_removed(chat_id, result)
+                return await self._cut_beginning_removed(chat_id, cut, result)
             while time.monotonic() < until and await self._link_again(until - time.monotonic()):
                 logger.warning("relay: a reply to %s %s; sent again under its key", chat_id,
                                "found no link to the holder" if _no_link(result) else "got no answer from the holder")
                 result = await send(*args, **kwargs)
                 if result.success:
-                    return await self._cut_beginning_removed(chat_id, result)
+                    return await self._cut_beginning_removed(chat_id, cut, result)
                 if unknown is None and _outcome_unknown(result):
                     unknown = result
                 await asyncio.sleep(1.0)  # a refusal at once, with the link said to be there: no spin
@@ -153,30 +155,35 @@ class SendOnce:
         (``FINISHING_STREAMED_REPLY``; the stream's own edits are not it) says that it is the last, so the
         holder's adapter posts what does not fit the message as continuations instead of refusing it, and one
         that found no link, or got no answer, is made again when the link is there, for ``SEND_AGAIN_S`` (an
-        edit shows the same text however often it is made). A link drop used to leave the cut beginning in the
-        chat, and the whole reply was then posted beside it. Given up after that time, the message is noted:
-        the reply is sent whole next, and the cut beginning is removed when that is posted."""
+        edit shows the same text however often it is made, and the holder posts its continuations once, by the
+        edit's key). A link drop used to leave the cut beginning in the chat, and the whole reply was then
+        posted beside it. Given up after that time, the message is noted: the reply is sent whole next, and
+        the cut beginning is removed when that is posted."""
         edit = self._edit_once  # ty: ignore[unresolved-attribute]  # the adapter's one edit frame
         if not (finalize and FINISHING_STREAMED_REPLY.get()) or discord_holder() is None:
             return await edit(chat_id, message_id, content, finalize=finalize, metadata=metadata)
-        until = time.monotonic() + SEND_AGAIN_S
-        result = await edit(chat_id, message_id, content, finalize=True, metadata=metadata)
-        while (not result.success and (_not_connected(result.error) or _no_answer(result.error))
-               and time.monotonic() < until and await self._link_again(until - time.monotonic())):
-            logger.warning("relay: the edit that finishes a reply to %s found no link to the holder; made again",
-                           chat_id)
+        token, until = _send_key.set(secrets.token_hex(16)), time.monotonic() + SEND_AGAIN_S
+        try:
             result = await edit(chat_id, message_id, content, finalize=True, metadata=metadata)
-            if not result.success:
-                await asyncio.sleep(1.0)  # a refusal at once, with the link said to be there: no spin
+            while (not result.success and (_not_connected(result.error) or _no_answer(result.error))
+                   and time.monotonic() < until and await self._link_again(until - time.monotonic())):
+                logger.warning("relay: the edit that finishes a reply to %s found no link to the holder; made "
+                               "again", chat_id)
+                result = await edit(chat_id, message_id, content, finalize=True, metadata=metadata)
+                if not result.success:
+                    await asyncio.sleep(1.0)  # a refusal at once, with the link said to be there: no spin
+        finally:
+            _send_key.reset(token)
         if not result.success and (_not_connected(result.error) or _no_answer(result.error)):
             self._cut_beginnings[str(chat_id)] = str(message_id)  # given up: the reply is sent whole next
         return result
 
-    async def _cut_beginning_removed(self, chat_id: Any, result: Any) -> Any:
-        """*result*, of a reply sent to *chat_id*. When it was posted and the chat still shows the beginning of
-        a streamed reply whose finishing edit was given up (a link down longer than ``SEND_AGAIN_S``), that
-        beginning is deleted: the reply just posted is the whole of it."""
-        if result.success and (cut := self._cut_beginnings.pop(str(chat_id), None)) is not None:
+    async def _cut_beginning_removed(self, chat_id: Any, cut: Optional[str], result: Any) -> Any:
+        """*result*, of a reply sent to *chat_id*. When it was posted and the chat still shows *cut*, the
+        beginning of a streamed reply whose finishing edit was given up (a link down longer than
+        ``SEND_AGAIN_S``), that beginning is deleted: the reply just posted is the whole of it. Not posted, the
+        beginning stays, and no later reply removes it: it is all the chat shows of that reply."""
+        if result.success and cut is not None:
             if not await self.delete_message(str(chat_id), cut):  # ty: ignore[unresolved-attribute]  # the adapter's
                 logger.warning("relay: the cut beginning %s of a reply to %s was not removed; the whole reply "
                                "is posted beside it", cut, chat_id)
@@ -224,13 +231,14 @@ def _outcome_unknown(result: Any) -> bool:
 
 
 def framed(adapter: Any, action: dict) -> dict:
-    """*action* as *adapter* sends it: itself, with the reply's ``send_key`` on a ``send`` of one and
-    ``finalize`` on the ``edit`` that finishes a streamed reply (:class:`SendOnce`), and with the frame header
+    """*action* as *adapter* sends it: itself, with the reply's ``send_key`` on a ``send`` of one, ``finalize``
+    and its key on the ``edit`` that finishes a streamed reply (:class:`SendOnce`), and with the frame header
     when the adapter has a holder link."""
-    key = _send_key.get()
-    if key is not None and action.get("op") == "send":
+    key, op = _send_key.get(), action.get("op")
+    finishing = FINISHING_STREAMED_REPLY.get() and op == "edit" and discord_holder() is not None
+    if key is not None and (op == "send" or finishing):
         action = {**action, "send_key": key}
-    if FINISHING_STREAMED_REPLY.get() and action.get("op") == "edit" and discord_holder() is not None:
+    if finishing:
         action = {**action, "finalize": True}
     link = getattr(adapter, "holder_link", None)
     header = link.header(action) if link is not None else None

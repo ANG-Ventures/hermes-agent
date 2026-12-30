@@ -140,10 +140,14 @@ class DiscordOutbound:
         # One reply, whatever try of it this is. A try this holder has posted, or is posting, answers the next
         # one: the gateway sends again when it never heard the answer. After a restart of this holder the
         # reply's nonce does the same at Discord, for the few minutes Discord remembers one.
+        return await self._once(key, lambda: self._adapter.send(
+            action["chat_id"], action["content"], reply_to=reply_to, metadata={**metadata, "send_key": key}))
+
+    async def _once(self, key: str, post: Callable[[], Awaitable[SendResult]]) -> dict[str, Any]:
+        """The answer to *post*, made once for *key*: a later try of the same key gets the first one's answer."""
         posting = self._sent.get(key)
         if posting is None:
-            posting = self._sent[key] = asyncio.ensure_future(self._adapter.send(
-                action["chat_id"], action["content"], reply_to=reply_to, metadata={**metadata, "send_key": key}))
+            posting = self._sent[key] = asyncio.ensure_future(post())
             while len(self._sent) > _SENT_KEPT:
                 self._sent.popitem(last=False)
         try:
@@ -156,13 +160,18 @@ class DiscordOutbound:
 
     async def _edit(self, action: Frame) -> dict[str, Any]:
         # A reply's last edit says so (``finalize``): the adapter then posts what does not fit the message as
-        # continuations. Any other edit it would cut short and report success; refused, the host sends the text
-        # it has not shown yet as a new message.
+        # continuations, once for its key: the host makes it again when it never heard the answer. Any other
+        # edit it would cut short and report success; refused, the host sends the text it has not shown yet as
+        # a new message.
         last = action.get("finalize") is True
         if not last and len(self._adapter.format_message(action["content"])) > self._adapter.MAX_MESSAGE_LENGTH:
             return _failed("the edit does not fit one Discord message")
-        return _answer(await self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
-                                                        finalize=last, metadata=action.get("metadata")))
+
+        def edit() -> Awaitable[SendResult]:
+            return self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
+                                              finalize=last, metadata=action.get("metadata"))
+        key = str(action.get("send_key") or "")
+        return await self._once(key, edit) if last and key else _answer(await edit())
 
     async def _delete(self, action: Frame) -> dict[str, Any]:
         """Delete a message of the bot's, as the adapter does for a local connection (a host removes the cut

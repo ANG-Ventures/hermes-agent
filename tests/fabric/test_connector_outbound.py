@@ -36,6 +36,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.relay import register_relay_adapter
 from gateway.relay.auth import make_upgrade_token
 from gateway.relay.obligation_replay import wire_relay_obligation_replay
+from gateway.run_turn_final_reconcile import FINISHING_STREAMED_REPLY
 from gateway.session import SessionSource
 from gateway.stream_consumer import GatewayStreamConsumer, StreamConsumerConfig
 from persistence_assembly import profile_scope
@@ -741,6 +742,62 @@ async def test_a_streamed_reply_the_link_cut_is_finished_in_the_message_it_began
     shown = [m["text"] for m in held._client.shown()[1:]]
     assert [sum(part.count(line.strip()) for part in shown) for line in lines] == [1] * len(lines), [len(p) for p in shown]
     assert shown[0].startswith(lines[0]) and len(shown[0]) > 479, "no cut beginning is left"
+
+
+async def _finishing_edit(host, message_id, text):
+    """The gateway's edit that finishes a streamed reply (``edit_streamed_message``)."""
+    token = FINISHING_STREAMED_REPLY.set(True)
+    try:
+        return await host.edit_message(CHAT, message_id, text, finalize=True)
+    finally:
+        FINISHING_STREAMED_REPLY.reset(token)
+
+
+@pytest.mark.asyncio
+async def test_a_last_edit_whose_answer_was_lost_posts_its_continuations_once(server, held, host, monkeypatch):
+    """The holder makes a reply's last edit, with a continuation for what does not fit the message, and the
+    link drops before its answer is back. The edit is made again under its key: the continuation was posted a
+    second time."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    monkeypatch.setattr(host._transport._redial, "next_delay", lambda: 0.01)
+    seed(held)
+    begun = await host.send(CHAT, "the beginning", reply_to=QUESTION)
+    lines = [f"{n:03} streamed text for row 4 streamed text for row 4 \n" for n in range(1, 60)]
+    carry_out, lost = server.outbound, []
+
+    async def answer_lost(link, frame):
+        answer = await carry_out(link, frame)
+        if not lost:
+            lost.append(frame)
+            await link.ws.close()
+        return answer
+    server.outbound = answer_lost
+    assert (await _finishing_edit(host, begun.message_id, "".join(lines))).success
+    shown = [m["text"] for m in held._client.shown()[1:]]
+    assert lost and [sum(part.count(line.strip()) for part in shown) for line in lines] == [1] * len(lines), \
+        [len(p) for p in shown]
+
+
+@pytest.mark.asyncio
+async def test_a_cut_beginning_is_removed_only_by_the_reply_sent_in_its_place(server, held, host, monkeypatch):
+    """The last edit of a streamed reply is given up, and so is the whole reply sent in its place (the link
+    stayed down). The next reply in that chat is another turn's: the beginning, all the chat shows of the
+    earlier reply, stays. It was deleted."""
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    transport = host._transport
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    seed(held)
+    begun = await host.send(CHAT, "the beginning", reply_to=QUESTION)
+    transport.hold_redial()
+    await server.link_for(HOST).ws.close()
+    await async_wait_until(lambda: not transport.is_platform_ready("discord"), what="the link gone")
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
+    assert not (await _finishing_edit(host, begun.message_id, "the whole reply")).success
+    assert not (await host._send_with_retry(CHAT, "the whole reply", reply_to=QUESTION)).success
+    monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 240.0)
+    transport.release_redial()
+    assert (await host._send_with_retry(CHAT, "another turn's reply")).success
+    assert [m["text"] for m in held._client.shown()[1:]] == ["the beginning", "another turn's reply"]
 
 
 # ---- history, and the switch ----------------------------------------------------------------------------------------
