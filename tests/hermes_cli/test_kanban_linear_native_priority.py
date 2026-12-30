@@ -368,6 +368,41 @@ def test_a_title_sent_after_the_record_was_lost_leaves_the_persons_priority(boun
     assert _state(card) == (90, lo.CONFIRMED, None), steps
 
 
+@pytest.mark.parametrize("bound", ["house-voice", "large"], indirect=True)   # the other one sends no such text
+@pytest.mark.parametrize("edit", [{"body": "Second paragraph"}, {"title": "bravo charlie card"}], ids=["body", "title"])
+def test_a_description_linear_stores_in_its_own_form_is_no_edit_after_the_record_was_lost(bound, edit):
+    """1a6ade3f9039"""
+    fake, card = bound
+    _edit(card, body="# Heading\nFirst paragraph")
+    assert _settle()[-1]["exit"] == 0
+    stored = "# Heading\n\nFirst paragraph"
+    assert fake.issues[NATIVE]["description"] == stored
+    _lose_the_record(fake)
+    _edit(card, **edit)
+    steps = _settle()
+    assert _state(card) == (0, lo.CONFIRMED, None), steps
+    assert fake.issues[NATIVE]["description"] == edit.get("body", stored)
+    assert fake.issues[NATIVE]["title"] == edit.get("title", "alpha bravo card")
+
+
+@pytest.mark.parametrize("title", [None, "bravo charlie card"], ids=["alone", "with a title"])
+def test_a_status_linear_was_not_sent_before_the_record_was_lost_is_no_silent_confirm(bound, title):
+    """4eeaaa03e04b: whose move Linear's state is went with the record, so it is asked, and nothing is written over it."""
+    fake, card = bound
+    _lose_the_record(fake)
+    with kb.connect_closing() as conn, kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (card,))
+    if title:
+        _edit(card, title=title)
+    steps = _settle()
+    assert _state(card) == (0, lo.CONFLICT, "status_request local=ready linear=Todo"), steps
+    assert fake.issues[NATIVE]["state"] == "state-todo"
+    fake.person_edit(NATIVE, state="state-ready")
+    steps = _settle()
+    assert _state(card) == (0, lo.CONFIRMED, None), steps
+    assert fake.issues[NATIVE]["title"] == (title or "alpha bravo card")
+
+
 # --- 12. whose priority the store keeps beside the confirmed one ------------------------------------------------------
 
 def test_only_a_card_on_a_persons_issue_keeps_what_linear_had(bound):

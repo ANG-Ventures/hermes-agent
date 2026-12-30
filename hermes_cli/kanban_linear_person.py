@@ -234,6 +234,9 @@ def texts_of_new_record(transport: Any, rev: lo.Revision, issue: dict, title: st
     if lo.confirmed_guard(transport.conn, rev.key, "title") is None:
         raise TransportRefused("native_text_differs")
     unsent = lo.unsent_fields(transport.conn, rev.key, rev.payload["state"])
+    if not ours and transport._stored_is("card", issue["id"], lo.confirmed_guard(transport.conn, rev.key, "body") or "", live):
+        with lo._txn(transport.conn):   # Linear's own form of the confirmed one, whose source went with the record: no edit
+            lo._set_texts(transport.conn, rev.key, {"body": live}, "hash")
     return title if "title" in unsent else issue["title"], body if ours or "body" in unsent else live
 
 

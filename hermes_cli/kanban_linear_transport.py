@@ -1402,11 +1402,14 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
     def _first_kept(self: Any, rev: lo.Revision, status: str, priority: int) -> dict:
         """What a new record on a person's issue keeps of its values. The priority only where neither side has moved it since
         both were last settled: a kept one says that Linear's may stay. One the person moved is imported by the next poll;
-        one the board moved is not written over Linear's, and the read-back holds the card."""
+        one the board moved is not written over Linear's, and the read-back holds the card. Nor the status, in place of a
+        lost record, of a card the board moved out of intake: whether Linear was sent it is not known, so one that differs
+        is a status request, as with the record there."""
         base, last = (lo.confirmed_guard(self.conn, rev.key, f) for f in ("priority", lo.LINEARS_PRIORITY))
         last = base if last is None else last   # settled before the field existed
         same = base in (None, lo._guard("priority", rev.payload["state"]["priority"])) and last in (None, str(priority))
-        return {"status": status, "priority": priority} if same else {"status": status}
+        first = base is None or rev.payload["state"]["status"] in ("triage", intake.STAGED_STATUS)
+        return {**({"status": status} if first else {}), **({"priority": priority} if same else {})}
 
     def _still_kept(self: Any, meta: dict, mine: Any) -> dict:
         """What the native record ``meta`` keeps, without a priority that says nothing any more: Linear had another when the
