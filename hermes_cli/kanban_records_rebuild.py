@@ -140,7 +140,7 @@ def _answers(path):
     """The usable answers earlier runs kept. A line cut off by a kill is skipped, so that PR is asked again."""
     kept = {}
     try:
-        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+        lines = path.read_text(encoding='utf-8-sig', errors='replace').splitlines()
     except FileNotFoundError:
         return kept
     for line in lines:
