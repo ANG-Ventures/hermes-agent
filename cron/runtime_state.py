@@ -887,6 +887,10 @@ def drop_unreadable_pending(conn: sqlite3.Connection) -> None:
             # Without this entry the commit marker would count again (``published_gens``); only jobs.json commits it.
             conn.execute("UPDATE pending_runtime SET published_at=NULL"
                          " WHERE gen=(SELECT gen FROM pending_runtime WHERE rowid=?)", (rowid,))
+        else:  # one marker commits the whole generation, and this entry can be the one that has it
+            conn.execute("UPDATE pending_runtime SET published_at=coalesce(published_at,"
+                         " (SELECT published_at FROM pending_runtime WHERE rowid=?))"
+                         " WHERE gen=(SELECT gen FROM pending_runtime WHERE rowid=?)", (rowid, rowid))
         conn.execute("DELETE FROM pending_runtime WHERE rowid=?", (rowid,))
 
 

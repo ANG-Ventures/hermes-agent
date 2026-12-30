@@ -158,3 +158,22 @@ def test_a_staged_time_a_load_cannot_read_does_not_come_back_with_a_restore(home
     store_pair.capture(home, snap)
     store_pair.restore(snap, home)
     assert [j["repeat"]["completed"] for j in cj.load_jobs()] == [1]
+
+
+@pytest.mark.parametrize("records", [None, "{}", "{bad"], ids=["rows_only", "records", "bad_records"])
+@pytest.mark.parametrize("leg", ["db_failed", "backup_too"])
+def test_the_commit_marker_of_a_dropped_entry_still_counts_for_its_save(home, tmp_path, leg, records):
+    jid, snap = _job(), tmp_path / "snap"
+    if leg == "db_failed":
+        store_pair.capture(home, snap)
+        (snap / "runtime_state.db").unlink()
+    entries = [("b", "{bad", 1.0), (jid, _row(home, jid, **{"repeat.completed": 7}), None)]
+    if records:  # only jobs.json commits a save with record changes
+        entries.insert(1, ("", records, None))
+    for entry in entries:
+        _sql(home, "INSERT INTO pending_runtime(gen, job_id, fields, staged_at, published_at) VALUES ('g',?,?,1.0,?)",
+             entry)
+    if leg == "backup_too":
+        store_pair.capture(home, snap)
+    store_pair.restore(snap, home, db_failed=leg == "db_failed")
+    assert [j["repeat"]["completed"] for j in cj.load_jobs()] == [1 if records else 7]
