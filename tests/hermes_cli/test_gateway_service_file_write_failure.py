@@ -7,6 +7,7 @@ gateway stayed down. A full disk was worse: the file was truncated in place, so 
 import errno
 import json
 import os
+import platform
 import stat
 import subprocess
 from pathlib import Path
@@ -16,7 +17,7 @@ import pytest
 
 from hermes_cli import gateway as gw
 from hermes_cli import (
-    gateway_launchd, gateway_service_file, gateway_service_owner, update_cmd_fleet, update_cmd_posix_pause,
+    gateway_launchd, gateway_service_file, gateway_service_owner, uninstall, update_cmd_fleet, update_cmd_posix_pause,
     update_launch_files,
 )
 
@@ -460,6 +461,37 @@ def test_a_launchd_uninstall_still_removes_what_can_be_deleted(launchd, break_wr
     assert reason != "link" or target.exists()
 
 
+def _hermes_uninstall(monkeypatch, system):
+    """``hermes uninstall``'s gateway step, with the service files and the remover of *system*."""
+    for table in ("_GATEWAY_SERVICE_FILES", "_GATEWAY_SERVICE_REMOVERS"):
+        monkeypatch.setattr(uninstall, table, {platform.system(): getattr(uninstall, table)[system]})
+    monkeypatch.setattr(gw, "find_gateway_pids", lambda *a, **k: [7])
+    killed = []
+    monkeypatch.setattr(gw, "kill_gateway_processes", lambda *a, **k: killed.append(7) or 1)
+    return killed
+
+
+@posix
+@pytest.mark.parametrize("reason", ["locked", "folder", None])
+def test_hermes_uninstall_checks_every_plist_before_it_stops_a_gateway(launchd, break_writes, monkeypatch, capsys, reason):
+    other = launchd.plist.with_name(f"{LABEL}-coder.plist")  # sorts first: nothing may happen to it either
+    other.write_text(OLD, encoding="utf-8")
+    killed = _hermes_uninstall(monkeypatch, "Darwin")
+    if reason is None:
+        assert uninstall.uninstall_gateway_service() is True
+        assert killed and launchd.loaded is None and list(launchd.plist.parent.iterdir()) == []
+        return
+    if reason == "folder":
+        _lock_folder(monkeypatch, launchd.plist.parent)
+    else:
+        break_writes(launchd.plist, reason)
+    with pytest.raises(SystemExit) as exc:
+        uninstall.uninstall_gateway_service()
+    assert exc.value.code == 1 and not killed and launchd.calls == [] and launchd.loaded == OLD
+    assert sorted(launchd.plist.parent.iterdir()) == sorted([launchd.plist, other])
+    assert "nothing was stopped or removed" in capsys.readouterr().out
+
+
 # ---------------------------------------------------------------- systemd
 @pytest.fixture
 def systemd(tmp_path, monkeypatch):
@@ -546,6 +578,49 @@ def test_a_systemd_uninstall_that_cannot_delete_the_unit_stops_nothing(systemd, 
         break_writes(systemd.unit, reason)
     _refused_uninstall(gw.systemd_uninstall, systemd.unit, capsys)
     assert systemd.calls == []
+
+
+@posix
+@pytest.mark.parametrize("scope, root, refused", [("user", False, True), ("system", True, True), ("system", False, False)])
+def test_hermes_uninstall_checks_the_unit_before_it_stops_a_gateway(
+        systemd, break_writes, monkeypatch, tmp_path, capsys, scope, root, refused):
+    """Without root the system unit is left alone, so its lock stops nothing."""
+    monkeypatch.setattr(gw, "get_systemd_unit_path",
+                        lambda system=False: systemd.unit if system == (scope == "system") else tmp_path / "none.service")
+    monkeypatch.setattr(gw, "_systemd_unit_belongs_to_current_home", lambda system: True)
+    monkeypatch.setattr(uninstall.os, "geteuid", lambda: 0 if root else 1000)
+    ran = []
+    monkeypatch.setattr(uninstall.subprocess, "run", lambda cmd, **k: ran.append(cmd))
+    killed = _hermes_uninstall(monkeypatch, "Linux")
+    break_writes(systemd.unit, "locked")
+    if refused:
+        _refused_uninstall(uninstall.uninstall_gateway_service, systemd.unit, capsys)
+    else:
+        assert uninstall.uninstall_gateway_service() is True
+        assert "needs sudo to remove" in capsys.readouterr().out
+    assert ran == [] and bool(killed) is not refused and systemd.unit.exists()
+
+
+@pytest.mark.platforms("linux")
+@pytest.mark.parametrize("seen_by", ["ismount", "mountinfo"])
+def test_a_unit_that_is_a_mount_point_is_refused_before_the_stop(systemd, monkeypatch, tmp_path, capsys, seen_by):
+    """A bind mount from the same filesystem has the folder's device number, so ``os.path.ismount`` says no."""
+    monkeypatch.setattr(gw, "_assert_may_remove_systemd_unit", lambda system: None)
+    unit = tmp_path / "my units" / systemd.unit.name
+    unit.parent.mkdir()
+    systemd.unit.rename(unit)
+    monkeypatch.setattr(gw, "get_systemd_unit_path", lambda system=False: unit)
+    if seen_by == "ismount":
+        monkeypatch.setattr(os.path, "ismount", lambda path: Path(path) == unit)
+    else:
+        real_read, escaped = Path.read_text, str(unit).replace(" ", "\\040")
+
+        def read_text(self, *args, **kw):
+            line = f"3019 3013 259:0 /src/a.service {escaped} rw,noatime master:118 - xfs /dev/nvme1n1 rw\n"
+            return line if str(self) == "/proc/self/mountinfo" else real_read(self, *args, **kw)
+        monkeypatch.setattr(Path, "read_text", read_text)
+    line = _refused_uninstall(gw.systemd_uninstall, unit, capsys)
+    assert systemd.calls == [] and "it is a mount point" in line and f"`sudo umount '{unit}'`" in line
 
 
 @pytest.fixture
@@ -651,8 +726,11 @@ def _restart_phase(restarted=(), failed=(), errors=(), scoped=(), failed_scoped=
     (_restart_phase([UNIT], [], scoped=[f"system/{UNIT}"]), "activating", update_launch_files._DOWN),
     (_restart_phase([UNIT], [], scoped=[f"system/{UNIT}"]), "", update_launch_files._DOWN),
     (_restart_phase([UNIT], [], failed_scoped=[f"system/{UNIT}"]), "active", update_launch_files._RUNS),
+    (_restart_phase([UNIT], [], scoped=[f"system/{UNIT}"]), "active", update_launch_files._DOWN),
+    (_restart_phase([UNIT], [], scoped=[f"system/{UNIT}", f"user/{UNIT}"]), "active", update_launch_files._RUNS),
 ], ids=["failed-here", "failed-in-the-other", "only-the-other-failed", "only-the-other-restarted", "died-after-restart",
-        "restarts-in-a-loop", "systemd-does-not-say-the-fleet-check-does", "fleet-check-proved-it-current"])
+        "restarts-in-a-loop", "systemd-does-not-say-the-fleet-check-does", "fleet-check-proved-it-current",
+        "active-but-the-fleet-check-found-its-gateway-down", "active-and-the-down-row-can-be-the-others"])
 def test_a_systemd_unit_is_judged_by_its_own_scope_and_its_state_now(
         systemd, break_writes, monkeypatch, capsys, phase, state, outcome):
     """The fleet check's ``down`` row names the profile, which both units share; a gateway that died at startup has none."""
@@ -666,7 +744,8 @@ def test_a_systemd_unit_is_judged_by_its_own_scope_and_its_state_now(
     monkeypatch.setattr(update_launch_files, "_definition_profiles", lambda: {systemd.unit: "default"})
     break_writes(systemd.unit, "locked")
     gw.refresh_systemd_unit_if_needed()
-    rows = [] if state in ("failed", "activating") else [{"profile": "default", "pid": 7, "state": "down"}]
+    proved = bool(phase.failed_scoped_units) and not phase.failed_or_stale_units
+    rows = [] if proved or state in ("failed", "activating") else [{"profile": "default", "pid": 7, "state": "down"}]
     update_launch_files.settle_not_updated(phase, rows)
     assert update_launch_files.report_not_updated() is (outcome == update_launch_files._DOWN) and True not in asked
     last = capsys.readouterr().out.splitlines()[-1]
@@ -720,6 +799,39 @@ def test_an_update_over_a_loaded_job_ends_with_the_definition_it_did_not_update(
     last = out.splitlines()[-1]
     assert f"{launchd.plist} was NOT updated (Operation not permitted)" in last and "Unlock it (`" in last
     assert "runs on the old definition, so this does not fail the update" in last
+
+
+@posix
+def test_an_update_whose_launchd_fallback_does_not_start_exits_1(launchd, break_writes, monkeypatch, tmp_path, capsys):
+    """``launchd_restart`` ends with exit 1 there. That skipped the settlement, and the update exited 0."""
+    from hermes_cli import update_completion, update_receipt
+    fake_run = subprocess.run
+
+    def run(cmd, *args, check=False, **kw):
+        if cmd[1] == "kickstart":
+            raise subprocess.CalledProcessError(5, cmd)
+        return fake_run(cmd, *args, check=check, **kw)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(gw, "_spawn_detached_gateway", lambda: False)
+    monkeypatch.setattr("hermes_cli.update_fleet_scope.launchd_label_skip_notice", lambda label: None)
+    break_writes(launchd.plist, "locked")
+    update_receipt.begin_update_receipt()
+    started = update_receipt._current.get()
+    update_receipt._current.reset(started.current_token)
+
+    def selected(_request):
+        restarted, failed = update_cmd_fleet._restart_launchd_gateway_after_update()
+        assert (restarted, failed) == ([], [LABEL])
+        update_launch_files.settle_not_updated(_restart_phase(restarted, failed))
+        update_receipt.finalize_update_receipt("success", fleet=[])
+        return True
+    monkeypatch.setattr(update_completion, "_complete_selected", selected)
+    request = {"receipt": started.data, "windows_resume": None, "gateway_mode": False, "desktop": False}
+    assert update_completion._finish(request, tmp_path / "result.json") == 1
+    receipt = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))["receipt"]
+    assert receipt["outcome"] == "partial" and receipt["user_action"]
+    assert [f["step"] for f in receipt["followups"]] == ["launch_files"]
+    assert "exits 1" in capsys.readouterr().out.splitlines()[-1]
 
 
 @posix

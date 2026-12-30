@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from hermes_cli._startup_fast import project_root_str
-from hermes_cli.gateway_service_file import ServiceFileWriteError, write_service_file
+from hermes_cli.gateway_service_file import ServiceFileWriteError, exit_unless_removable, write_service_file
 
 PROJECT_ROOT = Path(project_root_str())
 
@@ -193,6 +193,7 @@ def uninstall(*, launchctl: Callable = _run_launchctl, pgrep: Callable = _runner
     """Boot out, remove the plist, confirm no runner process remains (spec §12 step 2)."""
     home = account_home()
     path = runner_plist_path(home)
+    exit_unless_removable(path)  # before the bootout: a loaded runner keeps running
     res = launchctl("bootout", f"gui/{_uid()}/{LABEL}")
     if res.returncode not in _BOOTOUT_NOT_LOADED and res.returncode != 0:
         # The job may still be registered; KeepAlive would respawn it. Keep the plist for a retry.
