@@ -17,6 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple, Optional
 
+from agent.link_lookup import LinkLookup
 from hermes_cli.home_data_layout import (
     CREDENTIAL_STORE_DIRS, HERMES_PROTECTED_SUBPATHS, HOME_ENV_FILES, PROXY_TOKEN_FILE, SECRET_CACHE_STORES)
 from hermes_platform.host.facts import os_family
@@ -61,8 +62,10 @@ def _hermes_dirs() -> list[Path]:
 def _profile_homes(*, strict: bool = False) -> list[Path]:
     """Resolved ``<root>/profiles/<name>`` homes, active or not. ``strict`` raises when the folder is there but
     cannot be listed, instead of answering "no profiles"."""
+    folder = _hermes_root_path() / "profiles"
     try:
-        return _resolve_each(p for p in (_hermes_root_path() / "profiles").iterdir() if p.is_dir())
+        names = [p.name for p in folder.iterdir() if p.is_dir()]
+        return _resolve_names([folder.resolve()], names, LinkLookup())
     except FileNotFoundError:
         return []
     except OSError:
@@ -84,6 +87,16 @@ def _resolve_each(paths) -> list[Path]:
     for p in paths:
         with suppress(Exception):
             out.append(p.resolve())
+    return out
+
+
+def _resolve_names(homes, names, links: LinkLookup) -> list[Path]:
+    """``_resolve_each`` of every name in every home, for homes that are resolved already."""
+    out: list[Path] = []
+    for name in names:
+        for home in homes:
+            with suppress(Exception):
+                out.append(links.resolve(home, name))
     return out
 
 
@@ -649,8 +662,9 @@ def read_rules(*, strict: bool = False) -> ReadRules:
         return tuple(deny_key(p).rstrip(os.sep) + os.sep for p in paths)
 
     hubs = [home / "skills" / ".hub" for home in homes]
-    files = _resolve_each(home / name for name in _CREDENTIAL_FILE_NAMES for home in homes)
-    dirs = [(_resolve_each(home / name for home in homes), dir_msg, file_msg)
+    links = LinkLookup()
+    files = _resolve_names(homes, _CREDENTIAL_FILE_NAMES, links)
+    dirs = [(_resolve_names(homes, [name], links), dir_msg, file_msg)
             for name, dir_msg, file_msg in _READ_DENIED_DIRS]
     return ReadRules(
         hubs=folders(hubs),

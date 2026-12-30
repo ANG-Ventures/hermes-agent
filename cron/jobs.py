@@ -4683,11 +4683,12 @@ def _file_mirror_mark(jobs_file: Path) -> Optional[tuple[float, float]]:
         return None
 
 
-def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str] = None,
+def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str] = None, settled: bool = False,
                        newer_than: Optional[tuple[float, float]] = None) -> Optional[Path]:
     """The one rename over jobs.json for every save (two-phase definition save AND the coalesced
     mirror flush, Prism 093e1acfc350). In sqlite mode it first rolls forward a generation a sibling
-    published since our recovery, because the rename erases the marker that commits it. Returns
+    published since our recovery, because the rename erases the marker that commits it (*settled*: the caller
+    has applied it, and what is left of it cannot be read). Returns
     the path the rename landed on (``atomic_replace`` resolves symlinks).
 
     ``newer_than`` (mirror flush, Prism e5b0da3eb246): our ``(epoch, seq)``. When the file on disk
@@ -4706,7 +4707,7 @@ def _publish_jobs_json(tmp_path: str, jobs_file: Path, *, own_gen: Optional[str]
             logger.info("cron runtime-state: skipped a stale jobs.json mirror (seq %s < %s on "
                         "disk)", newer_than[1], on_disk[1])
             return None
-    if _split_store() and _runtime_db_path().exists():
+    if not settled and _split_store() and _runtime_db_path().exists():
         _roll_forward_published_sibling(own_gen)
     if own_gen:
         # R2: the commit marker lives in the database, set in its own transaction BEFORE the

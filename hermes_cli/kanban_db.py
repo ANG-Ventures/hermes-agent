@@ -4168,7 +4168,13 @@ class MutationActor:
     home: Optional[str] = None
 
 # Profiles allowed to use the ``--operator`` override. ``default`` is Apollo.
-OPERATOR_PROFILES: frozenset[str] = frozenset({"default", "apollo", "aegis"})
+# Use the pinned registry for the home/proof boundary, even when the board
+# registry is unavailable. New aliases or operators must not gain these rights.
+OPERATOR_PROFILES = frozenset(
+    label for label, actor in _actors.FALLBACK.by_label.items()
+    if actor.operator and actor.kind == "operator_agent" and label in (actor.id, "default")
+    and actor.id in ("apollo", "aegis")
+)
 _MUTATION_ACTOR: ContextVar[Optional[MutationActor]] = ContextVar(
     "kanban_mutation_actor", default=None
 )
@@ -5691,8 +5697,6 @@ def _is_ruling_answer(body: str) -> bool:
 
 def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
     """True when an operator ruling comment was written after the card's latest block."""
-    from .kanban_worker_policy import RULING_AUTHORS
-
     row = conn.execute(
         "SELECT MAX(id) AS id FROM task_events WHERE task_id = ? AND kind IN (?, ?)",
         (task_id, *_BLOCK_REASON_EVENTS),
@@ -5708,8 +5712,29 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
     ).fetchone()[0]
     if not n:
         return False
+    mode = record_switch.mode("actors")
+    legacy = _has_ruling(conn, task_id, n, typed=False) if mode != "on" else False
+    if mode == "off":
+        return legacy
+    try:
+        typed = _has_ruling(conn, task_id, n, typed=True)
+    except (sqlite3.Error, _actors.RegistryError) as exc:
+        _log.warning("kanban actors ruling read failed task=%s: %s", task_id, exc)
+        if mode == "shadow":
+            return legacy
+        return False
+    if mode == "shadow" and typed != legacy:
+        _log.warning("kanban actors ruling differs task=%s legacy=%s typed=%s", task_id, legacy, typed)
+    return legacy if mode == "shadow" else typed
+
+
+def _has_ruling(conn, task_id, n, *, typed):
+    from .kanban_worker_policy import RULING_AUTHORS
+
+    registry = _actors.load(kanban_home() / "config" / "actors.json") if typed else None
+    columns = ", actor_id, actor_kind, actor_proof, via_child" if typed else ""
     for r in conn.execute(
-        "SELECT author, body, run_id FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
+        f"SELECT author, body, run_id{columns} FROM task_comments WHERE task_id = ? ORDER BY id DESC LIMIT ?",
         (task_id, int(n)),
     ):
         author = (r["author"] or "").strip()
@@ -5717,7 +5742,17 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
             continue
         if r["run_id"] is not None:
             continue  # a dispatched worker run on this card cannot answer its own block
-        if _is_ruling_answer(r["body"] or ""):
+        if not _is_ruling_answer(r["body"] or ""):
+            continue
+        if not typed:
+            return True
+        # A missing registry may describe a claim via FALLBACK, but cannot
+        # authorize it. Check the stamp still agrees with the author.
+        if registry is None:
+            return False
+        actor = registry.by_label.get(author.lower())
+        if (actor and actor.id == r["actor_id"] and actor.kind == r["actor_kind"]
+                and r["via_child"] == 0 and _actors.may_rule(actor, r["actor_proof"])):
             return True
     return False
 
@@ -5882,7 +5917,10 @@ class NearDuplicateError(ValueError):
 # automated creator" predicate signature dedup uses (humans, the operator CLI default, apollo/aegis are exempt).
 # The moratorium no longer uses it (deny list since t_74e34bfc); keep the two predicates separate.
 AUTOMATED_CREATOR_HUMAN_PREFIXES = ("human:",)
-AUTOMATED_CREATOR_HUMAN_NAMES = frozenset({"", "user", "operator", "apollo", "aegis"})
+AUTOMATED_CREATOR_HUMAN_NAMES = frozenset({"", "operator"}) | frozenset(
+    label for label, actor in _actors.FALLBACK.by_label.items()
+    if actor.id in OPERATOR_PROFILES and label in (actor.id, "user")
+)
 
 
 class MintCapError(ValueError):
@@ -9348,6 +9386,30 @@ def _task_rows(conn: sqlite3.Connection, table: str, task_id: str, order: str) -
     ).fetchall()
 
 
+def _journal_actor(conn, cid, tid, author, run_id, session_ref, *, send_back=False, held_run=None):
+    """Keep only verified operator proof, even before actor stamping is enabled."""
+    from hermes_cli import kanban_identity as ident
+
+    from gateway.session_context import is_cron_session
+
+    if not ident.is_operator_label(author) or os.environ.get(ident.CRON_JOB_ID_ENV) or is_cron_session():
+        return {}
+    if _actors.record_switch.mode("actors") != "off":
+        proof = conn.execute("SELECT actor_proof FROM task_comments WHERE id=?", (cid,)).fetchone()[0]
+    else:
+        if _actors._typed_in_chat():
+            return {}
+        actor = _actors.resolve(author)
+        if send_back:
+            run_id, explicit = _actors._send_back_proof(conn, tid, author, actor, run_id, held_run, session_ref)
+            if explicit:
+                return {}
+        elif run_id and session_ref and review_claim_run_for_session(conn, tid, session_ref) == run_id:
+            run_id = None
+        proof = _actors._proof(author, actor, run_id, None, None)
+    return {"actor_proof": proof} if proof in ("token", "gateway") else {}
+
+
 def _add_comment_txn(
     conn: sqlite3.Connection,
     task_id: str,
@@ -9461,6 +9523,8 @@ def _add_comment_txn(
                 "session_ref": session_ref,
                 "created_at": now,
                 "comment_id": int(cur.lastrowid or 0),
+                **({} if unproven_author or grant_id or receipt else
+                   _journal_actor(conn, cur.lastrowid, task_id, signer, run_id, session_ref)),
                 **({"claimed_author": claimed_author} if claimed_author else {}),
                 **({"grant_id": grant_id} if grant_id else {}),
             },
@@ -9803,6 +9867,62 @@ def _journal_append(conn: sqlite3.Connection, task_id, kind, payload, **kw) -> N
         pass
 
 
+def _task_actor_id(label):
+    return _actors.resolve(label).id or None
+
+
+def _stamp_task_actors(conn, task_id, kind, profile):
+    # These transitions include implicit assignments (review, send-back,
+    # dispatcher default and triage). Read the resulting label, not intent.
+    mode = record_switch.mode("actors")
+    if mode == "off":
+        return
+    try:
+        row = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if row is None:
+            return
+        assignee = _task_actor_id(row[0])
+        if kind == "created":
+            conn.execute("UPDATE tasks SET assignee_actor=?, creator_actor=? WHERE id=?",
+                         (assignee, _task_actor_id(profile), task_id))
+        else:
+            conn.execute("UPDATE tasks SET assignee_actor=? WHERE id=?", (assignee, task_id))
+    except Exception as exc:
+        if mode == "on" or not conn.in_transaction:
+            raise
+        _krec.failed("actors", exc)
+
+
+def backfill_task_actors(conn: sqlite3.Connection, *, apply: bool = False) -> int:
+    """Count open cards needing repair, or repair them atomically. Never infer a creator from 'user'."""
+    if apply and record_switch.mode("actors") == "off":
+        raise ValueError("enable records.actors before applying")
+    # Pin one validated registry for the whole batch. resolve() falls back
+    # on read errors; that would silently replace custom aliases with labels.
+    registry = _actors.load(kanban_home() / "config" / "actors.json")
+
+    def actor_id(label):
+        bare, _ = _actors._split(label)
+        actor = registry.by_label.get(bare)
+        return actor.id if actor else bare or None
+
+    with write_txn(conn) if apply else contextlib.nullcontext():
+        rows = conn.execute(
+            "SELECT id, assignee, assignee_actor, creator_actor, "
+            "(SELECT actor_profile FROM task_events WHERE task_id=t.id AND kind='created' ORDER BY id LIMIT 1) "
+            "FROM tasks t WHERE status NOT IN ('done','archived')"
+        ).fetchall()
+        updates = []
+        for tid, label, old, creator, profile in rows:
+            # A mode-off reassignment can leave a non-null, stale assignee.
+            pair = actor_id(label), creator or actor_id(profile)
+            if pair != (old, creator):
+                updates.append((*pair, tid))
+        if apply:
+            conn.executemany("UPDATE tasks SET assignee_actor=?, creator_actor=? WHERE id=?", updates)
+        return len(updates)
+
+
 def _append_event(
     conn: sqlite3.Connection, task_id: str, kind: str, payload: Optional[dict] = None, *,
     run_id: Optional[int] = None, _status_after: Optional[str] = None,
@@ -9820,6 +9940,16 @@ def _append_event(
         ).fetchone()[0]
     payload = _kes.stamp(conn, task_id, kind, payload, landing=_status_after)  # resulting status, same txn (t_52958ca7)
     actor_profile, actor_session_id = _event_actor()
+    if kind == "created" and _EVENT_ACTOR.get() is None:
+        # A multiplexed turn owns its creation event, not the launch process.
+        # Never infer identity from the caller-supplied created_by label.
+        from hermes_constants import get_hermes_home_override
+        if get_hermes_home_override() is not None and record_switch.mode("actors") != "off":
+            from hermes_cli.profiles import current_profile_name
+            actor_profile = current_profile_name()
+    if kind in {"created", "assigned", "specified", "decomposed", "review_requested",
+                "changes_requested", "sendback", "reopened"}:
+        _stamp_task_actors(conn, task_id, kind, actor_profile)
     if kind == "commented" and actor_session_id and _kbn.homes_mode() == "on":
         # A later /resume must not change which chat wrote this comment.
         from hermes_cli import conversations
@@ -16768,7 +16898,7 @@ def request_changes(
     routed_head = None if nested else _send_back_routed_head(conn, task_id)
 
     opened: list[int] = []
-    posted: list[tuple[int, int, int]] = []  # (comment_id, run_id, created_at)
+    posted: list[tuple[int, int, int, dict]] = []  # comment, run, time, journal proof
 
     def _in_txn() -> tuple[bool, Optional[str]]:
         task_row = conn.execute(
@@ -16876,7 +17006,9 @@ def request_changes(
                 {"author": comment_author, "len": len(coverage_body)},
                 run_id=int(current_run_id),
             )
-            posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now))
+            proof_fields = _journal_actor(conn, comment_cur.lastrowid, task_id, comment_author,
+                                          int(current_run_id), session_ref, send_back=True, held_run=expected_run_id)
+            posted.append((int(comment_cur.lastrowid or 0), int(current_run_id), now, proof_fields))
         reviewer = task_row["assignee"]
         if isinstance(reviewer, str) and reviewer.strip():
             reviewer = _canonical_assignee(reviewer)
@@ -16972,12 +17104,12 @@ def request_changes(
         return False, f"{exc}: resume or abandon the pause first"
     # Journal the committed coverage comment (add_comment's content hook),
     # only after commit so a rolled-back send-back journals nothing.
-    for comment_id, comment_run_id, created_at in posted:
+    for comment_id, comment_run_id, created_at, proof_fields in posted:
         _journal_append(
             conn, task_id, "comment_body",
             {"author": comment_author, "body": coverage_body,
              "session_ref": None, "created_at": created_at,
-             "comment_id": comment_id},
+             "comment_id": comment_id, **proof_fields},
             actor=comment_author, run_id=comment_run_id,
         )
     return ok, detail
