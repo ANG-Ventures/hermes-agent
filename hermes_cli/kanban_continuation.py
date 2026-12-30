@@ -114,12 +114,6 @@ def origin_hard_refusal(conn, row, pool, host: str, caps=None, *, requirements=N
     elif caps is not None:
         from hermes_cli import kanban_host_capabilities as khc
         skills = kb._json_or(row["skills"]) or []
-        # Typed derive skips prose. Until mint rejects undeclared SSH access,
-        # retain the hard access check even on a routing-only placement view.
-        if req is not None and caps.cmap.ssh_root:
-            from dataclasses import replace
-            access_caps = tuple(cap for _, cap in khc.ssh_root_hits(body, caps.cmap))
-            req = replace(req, hard=req.hard + access_caps)
         requirements, _none = khc.derive(body, skills, caps.cmap, requirements=req)
         # Hard requirements must hold on origin even when ordinary routing
         # only warns about capabilities.

@@ -62,8 +62,8 @@ def repair(conn: sqlite3.Connection, *, apply: bool = False) -> dict:
                 elif cls == "D" and "event" in change:
                     from hermes_cli.kanban_db_attrs import sync_body
                     body, = conn.execute("UPDATE tasks SET body=COALESCE(body,'') || ? WHERE id=? RETURNING body",
-                                         ("\nunblock_when: event:" + change["event"], tid)).fetchone()
-                    sync_body(conn, tid, body)
+                                         (line := "\nunblock_when: event:" + change["event"], tid)).fetchone()
+                    sync_body(conn, tid, body, body.removesuffix(line))
                 else:
                     from hermes_cli import kanban_db as kb
                     # Classification must not change the phase an unblock resumes.

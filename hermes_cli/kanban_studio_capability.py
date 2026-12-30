@@ -157,16 +157,14 @@ def studio_capability(requires, skills, cmap) -> Optional[dict]:
 
 
 def justify(*, rule: Optional[str], affinity: Optional[Mapping], body: Optional[str], skills,
-            assignee: Optional[str], cmap, conn=None, task_id="") -> Optional[dict]:
-    """What established a ``local`` route, or None when nothing a pool host lacks did."""
+            assignee: Optional[str], cmap, conn=None, task_id="", row=None) -> Optional[dict]:
+    """What established a ``local`` route, or None when nothing a pool host lacks did. Raises
+    :class:`kanban_records.RecordsUnreadable` when the card's rows cannot say."""
     from hermes_cli import kanban_host_capabilities as _khc
     from hermes_cli import kanban_worker_pool as _kwp
     rule = rule or ""
     aff = affinity or {}
-    try:
-        req = placement_requirements(conn, task_id)
-    except records.RecordsUnreadable:
-        return None
+    req = placement_requirements(conn, task_id, row=row)
     declared = req.hard if req is not None else _khc.declared_words(body)
     if rule.startswith("access_bound:"):
         cap = rule.split(":", 1)[1]

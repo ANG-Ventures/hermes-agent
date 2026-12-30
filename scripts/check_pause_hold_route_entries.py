@@ -50,9 +50,9 @@ Key = Tuple[str, str, str]  # (repo-relative file, enclosing function, callee)
 SITES: Dict[Key, Tuple[Optional[str], ...]] = {
     # the ready lane, then the records.placement shadow preview of the same rows (#2236)
     ("hermes_cli/kanban_db_dispatch.py", "_dispatch_once_locked", "_route_row"): ("held=_pause_held",
-                                                                                   "held=_pause_held"),
+                                                                                   "held=_shadow_held"),
     # ready-lane no-plan continuation branch, its shadow preview (#2236), then the review loop
-    ("hermes_cli/kanban_db_dispatch.py", "_dispatch_once_locked", "origin_route"): ("_pause_held", "_pause_held",
+    ("hermes_cli/kanban_db_dispatch.py", "_dispatch_once_locked", "origin_route"): ("_pause_held", "_shadow_held",
                                                                                      "_review_pause_pins"),
     ("hermes_cli/kanban_db_dispatch.py", "_route_row", "_route_row_base"): ("held=held",),
     ("hermes_cli/kanban_db_dispatch.py", "_route_row_base", "origin_route"): ("held",),
@@ -194,8 +194,8 @@ def _dispatch_once_locked(conn, rows, plan):
         if r["origin_host"] and r["id"] not in _pause_held:
             origin_route(conn, r)
     for r in rows:
-        _route_row(conn, r, plan, held=_pause_held)
-        if r["id"] in _pause_held:
+        _route_row(conn, r, plan, held=_shadow_held)
+        if r["id"] in _shadow_held:
             continue
         if r["origin_host"]:
             origin_route(conn, r)
@@ -213,7 +213,7 @@ def _route_row_base(conn, row, plan, held=None):
         return held[row["id"]]
     return origin_route(conn, row)
 '''
-_FIX_SKIP = '        if r["id"] in _pause_held:\n            continue\n'
+_FIX_SKIP = '        if r["id"] in _shadow_held:\n            continue\n'
 _FIX_SHADOW = '        if r["origin_host"]:\n            origin_route(conn, r)\n'
 _FIX_CONT = '''
 def origin_route(conn, row):
@@ -269,7 +269,7 @@ def _selftest() -> int:
         "shadow loop skips after the call": (_FIX_OK.replace(_FIX_SKIP, "").replace(
             _FIX_SHADOW, _FIX_SHADOW + _FIX_SKIP), 1),
         "shadow loop skips the rows NOT held": (_FIX_OK.replace(
-            _FIX_SKIP, _FIX_SKIP.replace(" in _pause_held", " not in _pause_held")), 1),
+            _FIX_SKIP, _FIX_SKIP.replace(" in _shadow_held", " not in _shadow_held")), 1),
         "new route entry": (_FIX_OK + "\ndef other(conn, r):\n    origin_route(conn, r)\n", 1),
         "stale row": (_FIX_OK.replace("    return origin_route(conn, row)\n", "    return None\n"), 1),
         # t_9965b8d5: the wrapper must hand the held set through, or _route_row_base's early exit never fires

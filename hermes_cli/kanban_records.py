@@ -385,11 +385,19 @@ def _layout() -> list:
 
 
 def placement_attrs_for_edit(conn: sqlite3.Connection, task_id: str):
-    """Keep row ownership for edit preflight. None means legacy body mode, not empty rows."""
+    """Keep row ownership for edit preflight; the worker's boot check reads here too. None means legacy body mode,
+    not empty rows."""
     if record_switch.mode("placement") != "on":
         return None
     from hermes_cli.kanban_db_attrs import read_attrs
     return read_attrs(conn, task_id, "requires", "host", "reach")
+
+
+def ready_requirements(conn: sqlite3.Connection) -> dict:
+    """Every claimable card's placement, without loading the cards: the gate asks on each tick."""
+    from hermes_cli.kanban_db_attrs import batch_requirements
+    return batch_requirements(conn, [tid for tid, in conn.execute(
+        "SELECT id FROM tasks WHERE status='ready' AND claim_lock IS NULL")])
 
 
 def card_facts(conn: sqlite3.Connection, task_id: str) -> Optional[dict[str, Any]]:
