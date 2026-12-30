@@ -80,15 +80,23 @@ def test_wake_whose_row_is_missing_is_sent_from_the_file(rig, caplog, mode):
     assert fire(rig) == (0, {})
 
 
-@pytest.mark.parametrize("mode,end", [
-    *((mode, end) for mode in ("off", "shadow") for end in ("delivered", "card done", "platform gone")),
-    ("on", "card done"), ("on", "platform gone")])      # on sends only what it has taken itself
+@FILE_MODES
+def test_wake_whose_row_is_missing_is_still_dropped_with_its_card(rig, caplog, mode):
+    rec.switch(rig.home, owed_wakes="shadow")
+    rig.tick(paused=True)
+    rig.sql("DELETE FROM owed_wakes")
+    rig.sql("UPDATE tasks SET status='done'")
+    rec.switch(rig.home, owed_wakes=mode)
+    caplog.clear()
+    assert fire(rig) == (0, {})
+    assert not turns(rig) and not mismatches(caplog)
+
+
+@FILE_MODES     # on ends only what it has taken itself
+@pytest.mark.parametrize("end", ["delivered", "card done", "platform gone"])
 def test_claim_of_another_holder_is_not_settled(rig, mode, end):
-    if mode == "on":
-        rig.tick(paused=True)
-    else:
-        mixed(rig)
-        rec.switch(rig.home, owed_wakes=mode)
+    mixed(rig)
+    rec.switch(rig.home, owed_wakes=mode)
     # The file was written, the gateway died before the row was deferred, and another took the wake after the lease.
     rig.sql("UPDATE owed_wakes SET state='claimed', holder='owner_wake', holder_boot_id='other', claim_expires=9999999999")
     if end == "card done":
@@ -98,7 +106,6 @@ def test_claim_of_another_holder_is_not_settled(rig, mode, end):
         for row in state.rows.values():
             row["platform"] = "no-such-platform"
         state.write()
-        rig.sql("UPDATE owed_wakes SET detail=NULL")    # on reads the row back from there
     assert fire(rig) == (int(end == "delivered"), {})
     assert rig.sql("SELECT state, holder FROM owed_wakes") == [("claimed", "owner_wake")]
 

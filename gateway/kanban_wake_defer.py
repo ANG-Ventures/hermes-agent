@@ -611,7 +611,7 @@ async def _evaluate_row(state, key, row, on):
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             if not on or not await asyncio.to_thread(_ended_with_board, state, key, row):
                 raise
-            return recorded, "its board was removed", {**row, "wake_refs": []}
+            drop = "its board was removed"
     else:
         drop = await asyncio.to_thread(_read_drop_reason, kb, row)
     return recorded, drop, row
@@ -726,8 +726,6 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                 plat = _Platform(platform_str)
             except ValueError:
                 drop = "unknown platform"
-            if drop and recorded:
-                row = await _still_held(row)
             if not drop:
                 if downgrade is not None:
                     reason = downgrade(row)
@@ -755,9 +753,9 @@ async def tick(runner: Any, *, now: Optional[float] = None,
                         state.rows.pop(key, None)
                         dirty = True
                         continue
-                    # Off and shadow go by the file: what the rows lack is reported and still sent.
-                    logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the rows; "
-                                   "sent from the file", key, row["wake_refs"])
+                    if not drop:    # off and shadow go by the file: what the rows lack is reported and still sent
+                        logger.warning("record_mismatch name=owed_wakes key=%s refs=%s deferred wake is not in the "
+                                       "rows; sent from the file", key, row["wake_refs"])
                 # Keep the durable deferral receipt intact until admission succeeds.
                 row = row.copy()
                 row["wake_refs"] = list(held.values())
