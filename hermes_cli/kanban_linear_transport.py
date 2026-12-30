@@ -315,8 +315,8 @@ class Unbound:
 
     waits = True   # ``LinearTransport.waits`` from its first request on, the viewer query
 
-    def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable) -> None:
-        self.enrollment, self.token_source, self.post = dict(enrollment), token_source, post
+    def __init__(self, enrollment: dict, token_source: Callable[[], str], post: Callable, board: Optional[str] = None) -> None:
+        self.enrollment, self.token_source, self.post, self.board = dict(enrollment), token_source, post, board
 
     def bind(self, conn: sqlite3.Connection, *, dry_run: bool = False, proves: bool = False) -> "LinearTransport":
         """``dry_run``: :class:`DryRunTransport` (reads go to Linear, every mutation is recorded, none is sent). ``proves``: as
@@ -335,7 +335,7 @@ class Unbound:
             large=large, attribution=bool(e.get(settings.ATTRIBUTION_KEY)),
             verify_creator=settings.MORATORIUM_INTAKE_KEY in e, compact_index=compact, split_index=split,
             as_of=bool(e.get(settings.AS_OF_KEY)), relations=settings.PERSON_RELATIONS_KEY in e,
-            person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits,
+            person_edits=bool(e.get(settings.PERSON_EDITS_KEY)), waits=self.waits, board=self.board,
             live_panel=li.goes_by_text(conn, e), person_comments=bool(e.get(settings.PERSON_COMMENTS_KEY)),
             masking=bool(e.get(settings.MASKED_TEXTS_KEY)), comment_parts=bool(e.get(settings.PARTS_KEY))))
 
@@ -360,12 +360,12 @@ class Unbound:
         e = self.enrollment
         large = self._large()
         return LinearTransport(None, e["team_id"], e["namespace"], self.token_source, e["workspace_id"], post=self.post,
-                               real_text=large, large=large, compact_index=self._compact(), split_index=self._split())
+                               board=self.board, real_text=large, large=large, compact_index=self._compact(), split_index=self._split())
 
 
 def build(enrollment: dict, *, post: Callable = lc.http_post,
-          token_source: Optional[Callable[[], str]] = None) -> Unbound:
-    """``kanban_linear_out.linear_gate``'s transport for one board (``enrollment``: team_id, workspace_id,
+          token_source: Optional[Callable[[], str]] = None, board: Optional[str] = None) -> Unbound:
+    """``kanban_linear_out.linear_gate``'s transport for ``board`` (``enrollment``: team_id, workspace_id,
     namespace). No network here. The two credentials are read through the caller's profile secret scope
     (``agent.secret_scope.get_secret_str``: a bound profile's own ``.env``, never another profile's environment);
     ``linear-sync`` reads them the same way. Missing ones raise, which the gate turns into its unavailable transport
@@ -377,7 +377,7 @@ def build(enrollment: dict, *, post: Callable = lc.http_post,
         if not (cid and secret):
             raise TransportRefused("credentials_missing")
         token_source = CachedToken(cid, secret, lambda: lc.mint_token_expiring(kms.LINEAR_TOKEN_URL, cid, secret))
-    return Unbound(enrollment, token_source, post)
+    return Unbound(enrollment, token_source, post, board)
 
 
 out_priority = lo.priority_bucket
@@ -505,11 +505,11 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                  attribution: bool = False, verify_creator: bool = False, compact_index: bool = False,
                  split_index: bool = False, as_of: bool = False, relations: bool = False, person_edits: bool = False,
                  waits: bool = True, live_panel: bool = False, masking: bool = False,
-                 comment_parts: bool = False, person_comments: bool = False) -> None:
+                 comment_parts: bool = False, person_comments: bool = False, board: Optional[str] = None) -> None:
         if not team_id:
             raise TransportRefused("team_missing: no team id configured")
         self.conn, self.team_id, self.namespace, self.token_source = conn, team_id, namespace, token_source
-        self.post, self.sleep, self.waits = post, sleep, waits
+        self.post, self.sleep, self.waits, self.board = post, sleep, waits, board
         if large and not real_text:
             raise TransportRefused("large_enrollment_requires_real_text")
         if (compact_index or split_index) and not large:

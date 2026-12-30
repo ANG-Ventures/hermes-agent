@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DesktopRegistryConnection, HermesConnection } from '@/global'
 import type * as HermesApi from '@/hermes'
 import { en } from '@/i18n/en'
+import { desktopSlashUnavailableMessage } from '@/lib/desktop-slash-commands'
 import { $connectionsRegistry } from '@/store/connection-registry-state'
 import { $machineVersions } from '@/store/machine-versions'
 import { setConnection } from '@/store/session'
@@ -110,4 +111,13 @@ it('the palette row and the rail row exist only on a stock build', () => {
   install(false)
   expect(renderHook(() => useUpdateRowLabel()).result.current).not.toBeNull()
   expect(render(<PortalUpdateRow />).container.querySelector('[data-slot="global-nav-update"]')).not.toBeNull()
+})
+
+it('/update in a chat names the administrator only on a managed build', () => {
+  install(true)
+  expect(desktopSlashUnavailableMessage('/update')).toBe(NOTE)
+  expect(desktopSlashUnavailableMessage('/restart')).toBe('/restart is only used from messaging platforms.')
+
+  install(false)
+  expect(desktopSlashUnavailableMessage('/update')).toBe('/update is only available in the terminal interface.')
 })

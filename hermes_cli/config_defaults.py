@@ -3270,6 +3270,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
 
     "updates": {
+        # True on a host whose administrator installs updates: /update answers that in every chat and
+        # starts nothing. Read from the ROOT config for all profiles; `hermes update` still runs.
+        "managed": False,
         # Passive version/banner checks only; explicit `hermes update --check` remains enabled.
         "check": True,
         # Pre-update backup. quick = snapshot small critical state (pairing JSONs, cron jobs,

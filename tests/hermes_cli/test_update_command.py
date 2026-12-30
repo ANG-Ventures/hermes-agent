@@ -149,3 +149,32 @@ def test_unrecognized_or_cancel_input_cancels(answer, capsys):
 
     assert self_._pending_relaunch is None
     assert not result
+
+
+# ---------------------------------------------------------------------------
+# Administrator-managed host (updates.managed: true in the root config)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def admin_managed(tmp_path, monkeypatch):
+    (tmp_path / "config.yaml").write_text("updates:\n  managed: true\n")
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    return "Updates on this computer are installed by your administrator"
+
+
+def test_admin_managed_cli_update_names_the_administrator(admin_managed, capsys):
+    self_ = _make_self(modal_response="y")
+    assert not _call(self_)
+    assert self_._pending_relaunch is None
+    assert admin_managed in capsys.readouterr().out
+
+
+def test_admin_managed_tui_update_does_not_relaunch(admin_managed, monkeypatch, capsys):
+    monkeypatch.setattr(main_tui_launch, "_make_tui_argv", lambda *_a, **_k: (["tui"], "."))
+    monkeypatch.setattr(main_tui_launch, "_run_tui", lambda *_a, **_k: 42)
+    monkeypatch.setattr("hermes_cli.relaunch.relaunch", lambda *_a, **_k: pytest.fail("relaunched as hermes update"))
+    with pytest.raises(SystemExit) as exit_info:
+        main_tui_launch._launch_tui()
+    assert exit_info.value.code == 0
+    assert admin_managed in capsys.readouterr().out

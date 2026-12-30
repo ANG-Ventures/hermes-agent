@@ -6084,7 +6084,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         return _err(msg, rc), None
 
     try:   # the gate's construction path; credentials through the caller's secret scope
-        unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source)
+        unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source, board=board)
     except klt.TransportRefused:
         return _fail(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
     try:  # one viewer query, before anything is created: a token of another workspace is refused
@@ -6241,7 +6241,7 @@ def _linear_bound(conn, verb: str):
         return _err(f"kanban: {verb}: refused: {why}; nothing changed", 2), None
     board, settings, capture = found
     try:
-        unbound = klt.build(settings, post=lc.http_post)
+        unbound = klt.build(settings, post=lc.http_post, board=board)
         tr = unbound.bind(conn)
     except klt.TransportRefused as exc:
         why = exc.code if exc.code != "credentials_missing" else f"missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}"
