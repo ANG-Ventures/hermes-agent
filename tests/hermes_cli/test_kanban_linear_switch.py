@@ -174,6 +174,14 @@ def test_a_sync_that_was_starting_is_no_failure(board, monkeypatch):
     assert step["exit"] == 0 and "switched off" in step["stdout"] and not board.requests, step
 
 
+def test_a_sync_whose_board_went_off_while_it_enrolled_ends(board, monkeypatch):
+    _do(kb.create_task, title="alpha card", body="")
+    enroll = lo.enroll
+    monkeypatch.setattr(lo, "enroll", lambda *a, **kw: (enroll(*a, **kw), lsw.kill_path().touch())[0])
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "switched off" in step["stdout"] and "IssueCreate" not in board.ops(), step
+
+
 def _with_post(unbound, post):
     unbound.post = post
     return unbound

@@ -169,6 +169,16 @@ def sync_run(conn: sqlite3.Connection, board: str, args: Any, run: Callable[[], 
         return run() if (rc := sync_refused(board, args)) is None else rc
 
 
+def still_enrolled(conn: sqlite3.Connection, board: str, dry_run: bool) -> Any:
+    """The capture enrollment of ``board``, enrolled a moment ago, by the same check as before on the file as it is now
+    (the scratch copy of a ``dry_run`` is by design not the board's own); ``LinearOutRefused`` when it went off since."""
+    from hermes_cli import kanban_db_capture as cap, kanban_linear_out as lo
+    found = cap.enrollment(conn) if dry_run else (lo.linear_settings(conn) or (None, None, None))[2]
+    if found is None:
+        raise lo.LinearOutRefused("linear_switched_off", reason(board) or f"board {board} is not enrolled for Linear any more")
+    return found
+
+
 def sync_ended(args: Any, rc: int) -> int:
     """The exit code of a ``linear-sync`` that ended with ``rc``: one that the switch cut off, wherever it was, failed at
     nothing."""

@@ -6107,13 +6107,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
                   compact=tr.compact_index, attribution=tr.attribution,   # t_eb9d3edf: format + label preflight
                   split=tr.split_index, continues=bool(enr.get(kbs.REENROL_KEY) or lsw.continues(board)))
         person.keep_proof(conn, tr)
-        if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
-            capture = cap.enrollment(conn)
-        else:
-            found = lo.linear_settings(conn)   # the same check, now on the enrolled file
-            if found is None:
-                return _fail(f"kanban: linear-sync: {lsw.reason(board)}", 3)
-            capture = found[2]
+        capture = lsw.still_enrolled(conn, board, dry_run)
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
     checkpoint_on = False
