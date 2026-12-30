@@ -38,8 +38,10 @@ from agent.credential_pool.pool import (
 )
 from agent.credential_pool.providers import (
     _get_custom_provider_config,
+    _iter_custom_providers,
     _load_config_safe,
     _norm_url,
+    _normalize_custom_pool_name,
     custom_provider_pool_key_candidates,
     get_pool_strategy,
 )
@@ -663,6 +665,29 @@ def _env_key_var_candidates(env_vars: list[str], entries: list[PooledCredential]
     return names
 
 
+def _hydrate_config_entry_env_rows(seed: _Seeder) -> None:
+    """Fill the stored ``env:VAR`` rows of a provider that only ``providers.<key>`` in config.yaml defines.
+
+    Such a row outlives the plugin that once registered the provider. Without its key it is never selectable:
+    a direct turn uses the entry's ``key_env`` instead, but a fallback walk read the empty row as a spent pool.
+    Only the variable the entry itself names is read, and no row is added: with none stored, ``key_env`` serves.
+    """
+    stored = {entry.source for entry in seed.entries if entry.source.startswith("env:")}
+    if not stored:
+        return
+    for _name, config_entry in _iter_custom_providers():
+        if _normalize_custom_pool_name(str(config_entry.get("provider_key") or "")) != seed.provider:
+            continue
+        # A pool row is picked before the entry's own credential, so a filled one must not hide a key_cmd or api_key.
+        if str(config_entry.get("key_cmd") or "").strip() or auth_mod.has_usable_secret(config_entry.get("api_key")):
+            return
+        env_var = str(config_entry.get("key_env") or config_entry.get("api_key_env") or "").strip()
+        if f"env:{env_var}" in stored and (token := get_env_prefer_dotenv(env_var)):
+            seed.upsert(f"env:{env_var}", _env_payload(
+                env_var=env_var, token=token, base_url=_norm_url(config_entry.get("base_url"))))
+        return
+
+
 def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool, set[str]]:
     seed = _Seeder(provider, entries)
     # A profile that seeds its own rows may exchange the raw env token for a runtime one; the
@@ -681,7 +706,10 @@ def _seed_from_env(provider: str, entries: list[PooledCredential]) -> tuple[bool
         return seed.result
 
     pconfig = PROVIDER_REGISTRY.get(provider)
-    if not pconfig or pconfig.auth_type != AUTH_TYPE_API_KEY:
+    if not pconfig:
+        _hydrate_config_entry_env_rows(seed)
+        return seed.result
+    if pconfig.auth_type != AUTH_TYPE_API_KEY:
         return seed.result
 
     env_url = ""
