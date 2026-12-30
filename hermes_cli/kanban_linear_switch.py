@@ -309,7 +309,8 @@ def verb_on(args: Any) -> int:
         if strangers := [b for b in named if b not in written and b not in was]:
             return kc._err(f"kanban: linear-on: refused: not a Linear board: {', '.join(strangers)}; nothing changed", 2)
         targets = named or sorted({*written, *was})
-        stay = {b: why for b in targets if b in was and (why := _changed_since(was[b].get("entry"), written.get(b)))}
+        stay = {b: why for b in targets if b in was
+                and (why := _changed_since(was[b].get("entry"), written.get(b)) or _enrol_refusal(b))}
         back = [b for b in targets if b in was and b not in stay]
         left = {b: e for b, e in was.items() if b not in back}
         if named and killed():   # the kill file held the others too: they stay off without it
@@ -337,6 +338,22 @@ def _changed_since(entry: Any, now: Any) -> str:
                 f"{record_path()}")
     moved = [k for k in LINEAR_KEYS if isinstance(entry, dict) and entry.get(k) != now.get(k)]
     return f"its {', '.join(moved)} in config.yaml changed since; the entry it had is in {record_path()}" if moved else ""
+
+
+def _enrol_refusal(board: str) -> str:
+    """Why the next ``linear-sync`` would refuse to enrol the board again, by the check that enrolment makes itself: a card
+    or comment that has its Linear id may have been deleted while the board was off."""
+    from hermes_cli import kanban_comment_archive as ca, kanban_db_capture as cap, kanban_db_connect as kbc
+    from hermes_cli import kanban_linear_out as lo
+    path = lo._board_file(board)
+    if not path or not os.path.exists(path):
+        return ""
+    try:
+        with contextlib.closing(kbc.connect(Path(path), readonly=True)) as conn:
+            again = cap.enrollment(conn) is None and lo._unenrolled_boards(conn)
+            return ca.enrol_refusal(conn, board) if again else ""
+    except (RuntimeError, ValueError, sqlite3.Error, OSError) as exc:
+        return f"its board file cannot be read: {type(exc).__name__}: {exc}"
 
 
 # --- linear-status ----------------------------------------------------------------------------------------------------

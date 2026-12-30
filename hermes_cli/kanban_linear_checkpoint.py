@@ -588,9 +588,7 @@ def retained_before(conn):
 
 
 def _drop_guard(conn):
-    for name in TRIGGERS:
-        conn.execute(f"DROP TRIGGER {name}")
-    for name in PART_TRIGGERS:
+    for name in (*TRIGGERS, *PART_TRIGGERS):   # one may be gone already: that must not keep the others in place
         conn.execute(f"DROP TRIGGER IF EXISTS {name}")
     conn.execute(f"DROP TABLE {TABLE}")
 

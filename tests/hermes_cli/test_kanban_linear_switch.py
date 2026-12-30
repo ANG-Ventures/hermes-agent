@@ -13,6 +13,7 @@ from hermes_cli import kanban as kc, kanban_backend_setting as kbs, kanban_db as
 from hermes_cli import kanban_linear_checkpoint as cp, kanban_linear_out as lo, kanban_linear_rebuild as klr
 from hermes_cli import kanban_linear_switch as lsw, kanban_linear_transport as lt, kanban_linear_watch as watch
 from hermes_cli import linear_client as lc
+from hermes_cli.kanban_archive_read import exact_rows
 from scripts import linear_rebuild_check
 from tests.hermes_cli.linear_busiest_card import _seed
 from tests.hermes_cli.linear_fake import ORG, TEAM, MeteredLinear, RecoveryLinear
@@ -300,6 +301,26 @@ def test_a_board_with_a_lost_checkpoint_and_a_lost_trigger_goes_off(board):
     assert _do(kb.add_comment, card, "lane", "written again") and _do(cap.enrollment) is None
 
 
+@pytest.mark.parametrize("tried_before", [False, True])
+def test_a_board_that_lost_a_checkpoint_guard_trigger_goes_off(board, tried_before):
+    """``tried_before``: as a run that failed at that trigger left it, the witness retired and the other guards in place."""
+    card = _do(kb.create_task, title="alpha card", body="", assignee="lane")
+    assert cli("linear-sync")["exit"] == 0
+    _do(lambda conn: conn.execute(f"DROP TRIGGER {next(iter(cp.TRIGGERS))}"))
+    if tried_before:
+        path = cp._path(cp.operational_path(kb.kanban_db_path()))
+        cp._changed(path, cp.read(path), "retired")
+        with pytest.raises(lo.sqlite3.OperationalError, match="retired"):
+            _do(kb.add_comment, card, "lane", "refused: the witness is retired")
+    step = cli("linear-off")
+    assert step["exit"] == 0 and "default: off; let go " in step["stdout"], step
+    assert _do(kb.add_comment, card, "lane", "written again") and _do(cap.enrollment) is None
+    assert _do(kb.gated_claim, card, kb.claim_task).status == "running"
+    assert cli("linear-on")["exit"] == 0
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and len(board.issues) == 1, step
+
+
 def test_a_board_whose_unenrol_failed_is_off_and_the_next_call_finishes(board, monkeypatch):
     card = _do(kb.create_task, title="alpha card", body="", assignee="lane")
     assert cli("linear-sync")["exit"] == 0
@@ -369,6 +390,38 @@ def test_on_leaves_a_board_off_whose_entry_names_another_place(board):
         assert cli("linear-sync")["exit"] == 0 and len(board.requests) == requests
     cfg.write_text(written)
     assert cli("linear-on")["exit"] == 0 and cli("linear-sync")["exit"] == 0 and len(board.issues) == 1
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_on_leaves_a_board_off_that_could_not_enrol_again(board, raw):
+    """A card with a comment in Linear was deleted while the board was off (``raw``: its row only, the comment stayed): every
+    later sync would refuse the board, so ``linear-on`` says so and leaves it off, until card and comment are back."""
+    keep, gone = (_do(kb.create_task, title=f"{name} card", body="", assignee="lane") for name in ("keep", "gone"))
+    _do(kb.add_comment, gone, "lane", "in Linear")
+    assert cli("linear-sync")["exit"] == 0 and cli("linear-off")["exit"] == 0
+    with contextlib.closing(kb.connect()) as conn:
+        task, comments = (exact_rows(conn, sql, (gone,)) for sql in (
+            "SELECT * FROM tasks WHERE id = ?", "SELECT * FROM task_comments WHERE task_id = ? ORDER BY id"))
+        if raw:
+            conn.execute("DELETE FROM tasks WHERE id = ?", (gone,))
+    if not raw:
+        assert cli("archive", gone)["exit"] == cli("archive", "--rm", gone)["exit"] == 0
+    record, requests = lsw.record_path().read_bytes(), len(board.requests)
+    for _ in range(2):
+        step = cli("linear-on")
+        assert step["exit"] == 2 and "default: stays off: refused (linear_enrol_comment_missing): 1 comment(s) " in step["stdout"], step
+        assert f"cards deleted from the board since: {gone}\n" in step["stdout"] and "default: on" not in step["stdout"], step
+        assert lsw.record_path().read_bytes() == record and lsw.off("default") and not lsw.continues("default")
+    assert cli("linear-sync")["exit"] == 0 and len(board.requests) == requests      # off, so no failing sync either
+    assert _do(kb.gated_claim, keep, kb.claim_task).status == "running"
+
+    with contextlib.closing(kb.connect()) as conn, kb.write_txn(conn):
+        for table, rows in (("tasks", task), ("task_comments", [] if raw else comments)):
+            for row in rows:
+                conn.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", tuple(row.values()))
+    assert cli("linear-on")["exit"] == 0
+    step = cli("linear-sync")
+    assert step["exit"] == 0 and "checkpoint: confirmed" in step["stdout"] and len(board.issues) == 2, step
 
 
 # --- one board of several -------------------------------------------------------------------------------------------
@@ -444,6 +497,26 @@ def test_a_board_off_with_its_tables_in_place_is_no_linear_board_beside_one_that
         assert lo.linear_settings(conn) is None and kb.gated_claim(conn, card, kb.claim_task).status == "running"
     (other,), = _rows("SELECT id FROM tasks", "default")
     assert "linear: pending" in _on("default", "comment", other, "a note")["stdout"]
+
+
+def test_a_board_that_stays_off_does_not_keep_the_others_off(two):
+    """One cannot enrol again, one has a file that cannot be read: each stays off by itself, and the kill file goes."""
+    kb.create_board("third")
+    cfg = kb.kanban_home() / "config.yaml"
+    cfg.write_text(cfg.read_text().replace("side: linear}", "side: linear, third: linear}")
+                   + f"      third: {{namespace: ns-third, team_id: {TEAM}, workspace_id: {ORG}, send: deferred, real_text: {APPROVAL}}}\n")
+    (card,), = _rows("SELECT id FROM tasks", "side")
+    with contextlib.closing(kb.connect(board="side")) as conn:
+        kb.add_comment(conn, card, "lane", "in Linear")
+    assert _on("side", "linear-sync")["exit"] == 0 and _on(None, "linear-off")["exit"] == 0
+    with contextlib.closing(kb.connect(board="side")) as conn:
+        conn.execute("DELETE FROM tasks")
+    kb.kanban_db_path("third").write_bytes(b"no database " * 1000)
+    step = _on(None, "linear-on")
+    assert step["exit"] == 2 and "side: stays off: refused (linear_enrol_comment_missing)" in step["stdout"], step
+    assert "third: stays off: its board file cannot be read: " in step["stdout"], step
+    assert "default: on; " in step["stdout"] and "kill file: removed; still off: side, third" in step["stdout"], step
+    assert kb.linear_backend_boards() == ["default"] and _on("default", "linear-sync")["exit"] == 0
 
 
 def test_naming_one_board_to_put_back_keeps_the_others_off(two):
