@@ -56,6 +56,11 @@ def _syncs(b):
     return [b.sync() for _ in range(3)]
 
 
+def _block(b):
+    with kb.connect_closing() as conn:
+        assert kb.block_task(conn, b.card, reason="synthetic", kind="needs_input")
+
+
 def _change(b, sql=None):
     """The card is unsent again, its priority as it was."""
     with kb.connect_closing() as conn, kb.write_txn(conn):
@@ -82,15 +87,12 @@ def test_the_card_is_held_and_a_release_ends_it(b, theirs, stands):
 @pytest.mark.parametrize("mover", ["board", "person"])
 def test_a_status_that_moved_too_is_not_sent_and_is_asked_about(b, mover):
     """Only the lost record said whose move it was. Linear's state stays, and the card is held for it like any other."""
-    if b.name == "large":
-        pytest.skip("a large board refuses a differing status over an issue without our record")
     b.edit("--priority", "10")
     if mover == "person":
         b.fake.person_edit(b.iid, priority=1, state="state-done")
     else:
         b.fake.person_edit(b.iid, priority=1)
-        with kb.connect_closing() as conn:
-            assert kb.block_task(conn, b.card, reason="synthetic", kind="needs_input")
+        _block(b)
     ours, theirs = ("ready", "Done") if mover == "person" else ("blocked", "Ready")
     steps = _syncs(b)
     assert b.held == [f"status_request local={ours} linear={theirs}"], steps
@@ -102,6 +104,44 @@ def test_a_status_that_moved_too_is_not_sent_and_is_asked_about(b, mover):
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
     steps = _syncs(b)
     assert (b.state, b.held, b.issue[2]) == (lo.CONFIRMED, [], 4), steps
+
+
+def test_a_persons_priority_is_imported_once_the_statuses_agree(b):
+    """The new record names no priority, so the card is sent once more. The board's own, which did not move, is no part of it."""
+    _block(b)
+    b.fake.person_edit(b.iid, priority=1)
+    steps = _syncs(b)
+    assert b.held == ["status_request local=blocked linear=Ready"] and b.issue[2] == 1, steps
+    b.fake.person_edit(b.iid, state="state-blocked")
+    steps = _syncs(b)
+    assert (b.local[2], b.issue[2], b.state, b.held) == (90, 1, lo.CONFIRMED, []), steps
+    assert b.sent("IssueUpdate") == []
+
+
+@pytest.mark.parametrize("agree", ["linear", "board"])
+@pytest.mark.parametrize("mover", ["board", "person"])
+def test_a_status_that_moved_alone_is_not_sent_and_is_asked_about(b, mover, agree):
+    if mover == "board":
+        _block(b)
+    else:
+        b.fake.person_edit(b.iid, state="state-blocked")
+        _change(b)
+    ours, theirs = ("blocked", "Ready") if mover == "board" else ("ready", "Blocked")
+    steps = _syncs(b)
+    assert (b.state, b.held) == (lo.CONFLICT, [f"status_request local={ours} linear={theirs}"]), steps
+    assert b.fake.issues[b.iid]["state"] == f"state-{theirs.lower()}" and b.sent("IssueUpdate") == []
+    if agree == "linear":
+        b.fake.person_edit(b.iid, state=f"state-{ours}")
+    elif mover == "person":
+        _block(b)
+    else:
+        with kb.connect_closing() as conn:
+            assert kb.unblock_task(conn, b.card)
+    steps = _syncs(b)
+    assert (b.state, b.held, b.sent("IssueUpdate")) == (lo.CONFIRMED, [], []), steps
+    (record,) = b.fake.issues[b.iid]["attachments"].values()   # whole again
+    assert (record["metadata"]["card"]["status"], record["metadata"]["card"]["priority"]) == (
+        ours if agree == "linear" else theirs.lower(), 75)
 
 
 @pytest.mark.parametrize("priority", ["10", "75"], ids=["differs", "same"])
@@ -128,14 +168,11 @@ def test_no_record_is_written_over_one_that_may_be_there(b, seen, priority):
 
 def test_a_listed_persons_move_is_not_applied_when_the_board_may_have_moved_too(b):
     """The new record must not say that Linear was ever sent the board's status: it was not, and the lost one is gone."""
-    if b.name == "large":
-        pytest.skip("a large board refuses a differing status over an issue without our record")
     cfg = kb.kanban_home() / "config.yaml"
     text = cfg.read_text(encoding="utf-8")
     cfg.write_text(text + (REAL if "real_text" not in text else "") + f'        person_moves: ["{PERSON}"]\n', encoding="utf-8")
     b.edit("--priority", "10")
-    with kb.connect_closing() as conn:
-        assert kb.block_task(conn, b.card, reason="synthetic", kind="needs_input")
+    _block(b)
     b.fake.person_edit(b.iid, priority=1, state="state-done")
     steps = _syncs(b)
     assert b.rows("SELECT status FROM tasks WHERE id = ?", b.card) == [("blocked",)], steps

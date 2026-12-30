@@ -151,6 +151,46 @@ def test_create_answered_duplicate_with_the_same_text_confirms(board):
     assert "IssueUpdate" not in fake.ops() and len(fake.issues) == 1
 
 
+@pytest.mark.parametrize("seen", ["later_page", "foreign"])
+def test_create_answered_duplicate_writes_no_record_over_one_that_may_be_there(board, monkeypatch, seen):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    kb.add_comment(board, a, "operator", "bravo comment")
+    assert lo.flush(board, a, tr).status == lo.CONFIRMED
+    iid = _rid(board, "card", a)
+    attachments = fake.issues[iid]["attachments"]
+    if seen == "later_page":
+        node = fake._node
+        monkeypatch.setattr(fake, "_node", lambda i: {**node(i), "attachments": {"nodes": [], "pageInfo": {"hasNextPage": True}}})
+    else:   # another board's
+        (record,), url = attachments.values(), f"{lt.URL_ROOT}synthetic-other/t_00000009"
+        attachments.clear()
+        attachments[url] = {**record, "url": url}
+    before = json.dumps(attachments)
+    fake.hide[iid] = 1
+    with pytest.raises(lt.TransportRefused, match="card_attachments_unproven"):
+        tr.send(lo.Revision("card", a, 1, tr._sent("card", key=a), lo._payload("card", a, lo.cap._state(board, "card", a))))
+    assert json.dumps(attachments) == before and fake.ops().count("IssueCreate") == 2
+
+
+def test_create_answered_duplicate_leaves_a_persons_status_and_asks(board):
+    fake = FakeLinear()
+    tr = _transport(board, fake)
+    a = kb.create_task(board, title="alpha card", body="")
+    fake.lose.add("IssueCreate")
+    lo.flush(board, a, tr)
+    iid = _rid(board, "card", a)
+    fake.issues[iid]["attachments"].clear()
+    fake.person_edit(iid, state="state-done")
+    fake.hide[iid] = len(lt.READ_DELAYS) + 1
+    out = lo.flush(board, a, tr)
+    assert (out.status, out.reason) == (lo.CONFLICT, f"status_request local={kb.get_task(board, a).status} linear=Done")
+    assert fake.issues[iid]["state"] == "state-done" and "IssueUpdate" not in fake.ops()
+    (record,) = fake.issues[iid]["attachments"].values()
+    assert not {"status", "priority"} & record["metadata"]["card"].keys()   # neither was ever sent, so none is named
+
+
 def test_stale_read_after_an_update_is_retried_not_held_as_a_conflict(board):
     fake = FakeLinear()
     tr = _transport(board, fake)
