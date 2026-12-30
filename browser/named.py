@@ -113,6 +113,22 @@ def end_pick() -> None:
         _turn_picks.pop(_choice_file(chats[0]), None)
 
 
+def add_note(out: Any, note: str) -> Any:
+    """``out``, a tool's answer, with ``note`` for the model as well; None if it is no answer that can carry one."""
+    if isinstance(out, dict):  # a native screenshot: its text part and the summary for text-only providers
+        # health: allow PLC0415 -- startup cost: the dispatch module, already loaded wherever a screenshot is returned
+        from agent.tool_dispatch_helpers import _append_subdir_hint_to_multimodal
+        _append_subdir_hint_to_multimodal(out, f"\n\nNote: {note}")
+        return out
+    try:
+        res = json.loads(out)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(res, dict):
+        return None
+    return json.dumps({**res, "browser_note": " ".join(filter(None, (res.get("browser_note"), note)))}, ensure_ascii=False)
+
+
 def note_ended_pick(out: Any) -> Any:
     """``out``, a tool's answer, saying once that the chat's explicit-only pick was another turn's: the call ran in
     the browser ``chosen`` gives without it."""
@@ -123,18 +139,14 @@ def note_ended_pick(out: Any) -> Any:
     pick = _turn_picks.get(path)
     if pick is None or pick[0] == _turn():
         return out
-    try:
-        res = json.loads(out)
-    except (TypeError, ValueError):
-        return out  # a native screenshot: the next text answer says it
-    if not isinstance(res, dict):
+    used = f"browser {now!r}" if (now := chosen()) else "the ordinary browser"
+    noted = add_note(out, f"The pick of browser {pick[1]!r} ended with the last turn; this ran in {used}; "
+                          "name it again with browser_navigate to go back.")
+    if noted is None:
         return out
     if _turn_picks.get(path) is pick:  # a parallel navigate may have picked anew
         _turn_picks.pop(path, None)
-    used = f"browser {now!r}" if (now := chosen()) else "the ordinary browser"
-    note = (f"The pick of browser {pick[1]!r} ended with the last turn; this ran in {used}; "
-            "name it again with browser_navigate to go back.")
-    return json.dumps({**res, "browser_note": " ".join(filter(None, (res.get("browser_note"), note)))}, ensure_ascii=False)
+    return noted
 
 
 def end_call() -> None:

@@ -4,10 +4,12 @@ Real registry dispatch against fake DevTools endpoints; only the agent-browser s
 """
 from __future__ import annotations
 
+import base64
 import contextvars
 import http.server
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,9 +23,10 @@ from gateway.session_context import set_session_vars
 from hermes_constants import get_hermes_home
 from tools import browser_tool as bt, browser_tool_cdp, browser_tool_lifecycle, browser_tool_session as bts
 from tools import browser_cdp_tool, browser_dialog_tool, browser_lease, browser_use_cli, browser_use_target
-from tools import browser_vault_tool, rail_preflight
+from tools import browser_vault_tool, rail_preflight, vision_tools
 from tools.registry import registry
 
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 PAGE = "https://93.184.216.34/"  # an address literal: the URL guard needs no DNS
 
 
@@ -92,7 +95,8 @@ def _call(chat: str, tool: str, *, child: str = "", turn: str = "", **args) -> d
             with delegated_child_context(child):
                 return registry.dispatch(tool, args, task_id=child)
         return registry.dispatch(tool, args, task_id=f"sid-{chat}")
-    return json.loads(contextvars.Context().run(run))
+    out = contextvars.Context().run(run)
+    return out if isinstance(out, dict) else json.loads(out)  # a native screenshot is an envelope, not text
 
 
 def _targets(rig, chat: str) -> set:
@@ -652,3 +656,48 @@ def test_an_ended_pick_and_a_dropped_choice_are_both_said(rig):
     _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
     note = _call("A", "browser_snapshot", turn="t2")["browser_note"]
     assert "no longer stays on browser 'shop'" in note and "The pick of browser 'shop' ended" in note
+
+
+@pytest.fixture
+def native_vision(monkeypatch):
+    """The main model sees images: ``browser_vision`` answers with the screenshot itself."""
+    spawn = bts._spawn_and_collect
+
+    def shoot(task_id, session, argv, command, *a, **k):
+        if command == "screenshot":
+            Path(argv[-1]).write_bytes(PNG)
+        out = spawn(task_id, session, argv, command, *a, **k)
+        return {**out, "data": {"path": argv[-1]}} if command == "screenshot" else out
+    monkeypatch.setattr(bts, "_spawn_and_collect", shoot)
+    monkeypatch.setattr(vision_tools, "_should_use_native_vision_fast_path", lambda: True)
+
+
+def _said(envelope: dict, words: str) -> list[bool]:
+    """Whether the text beside the image, and the summary a text-only provider gets instead, carry ``words``."""
+    text, image = envelope["content"]
+    assert image["type"] == "image_url" and image["image_url"]["url"].startswith("data:image/")
+    return [words in text["text"], words in envelope["text_summary"]]
+
+
+def test_a_native_screenshot_says_that_the_pick_ended(explicit, native_vision):
+    look = {"question": "What is on this page?"}
+    ended = "The pick of browser 'shop' ended with the last turn; this ran in browser 'work'"
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    during = _call("A", "browser_vision", turn="t1", **look)
+    assert _said(during, "The pick of") == [False, False]
+    explicit.reached()
+    after = _call("A", "browser_vision", turn="t2", **look)
+    assert set(explicit.reached()) == {explicit.work.ws}
+    assert _said(after, ended) == [True, True]
+    assert after["content"][1] == during["content"][1]
+    assert _said(_call("A", "browser_vision", turn="t2", **look), "The pick of") == [False, False]
+
+
+def test_a_native_screenshot_says_that_the_remembered_browser_was_dropped(rig, native_vision):
+    _call("A", "browser_navigate", url=PAGE, browser="shop")
+    _explicit_only(rig, ["shop"])
+    look = {"question": "What is on this page?"}
+    dropped = "no longer stays on browser 'shop'"
+    assert _said(_call("A", "browser_vision", **look), dropped) == [True, True]
+    assert _said(_call("A", "browser_vision", **look), dropped) == [False, False]

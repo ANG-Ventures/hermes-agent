@@ -1445,16 +1445,13 @@ def _with_dropped_choice(out: Any) -> Any:
     name = named.dropped_choice()
     if not name:
         return out
-    try:
-        res = json.loads(out)
-    except (TypeError, ValueError):
-        return out  # a native screenshot: the next text answer says it
-    if not isinstance(res, dict):
+    used = f"browser {now!r}" if (now := named.chosen()) else "the ordinary browser"
+    noted = named.add_note(out, f"This chat no longer stays on browser {name!r}, which is used only when a "
+                                f"browser_navigate names it: this call went to {used}.")
+    if noted is None:
         return out
     named.forget()
-    used = f"browser {now!r}" if (now := named.chosen()) else "the ordinary browser"
-    return _dumps({**res, "browser_note": f"This chat no longer stays on browser {name!r}, which is used only when a "
-                                          f"browser_navigate names it: this call went to {used}."})
+    return noted
 
 
 def _navigate_schema_overrides() -> dict[str, Any]:
