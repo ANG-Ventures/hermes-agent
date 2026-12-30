@@ -13,7 +13,8 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -975,6 +976,20 @@ def _rewrite_relabelled_staged_row(agent: Any, staged: dict[str, Any], content: 
             staged[PENDING_USER_CONTENT_REWRITE] = (session_id, _durable_content(content))
 
 
+# A cached agent can serve unrelated turns. Bind the producer only around its call,
+# and only for that agent (a nested child has its own producer).
+_input_origin: ContextVar = ContextVar("input_origin", default=None)
+
+
+@contextmanager
+def input_origin(agent, origin):
+    token = _input_origin.set((agent, origin))
+    try:
+        yield
+    finally:
+        _input_origin.reset(token)
+
+
 def _stage_turn_user_message(
     agent: Any, user_message: Any, persist_user_message: Any,
     persist_user_timestamp: Optional[float], persist_user_platform_id: Optional[str],
@@ -1019,6 +1034,14 @@ def _stage_turn_user_message(
     # time. Preserve either value and cover any legacy unstamped handoff.
     stamp_message_timestamp(user_msg, timestamp=persist_user_timestamp)
     stamp_review_prompt(agent, user_msg)  # before the turn-start flush stores the row
+    bound = _input_origin.get()
+    if bound and bound[0] is agent:
+        origin = bound[1]
+    else:
+        origin = {"subagent": "branch_task", "cron": "cron", "api_server": "client"}.get(_str_attr(agent, "platform"))
+    if origin and user_msg is not pending_cli_message:
+        from session_rules.origin import stamp
+        stamp(user_msg, origin)
     # Synthesized turns stamp their transcript type so the crash persist writes a typed row (never sent to the model).
     if persist_user_display_kind:
         user_msg["display_kind"] = persist_user_display_kind

@@ -120,7 +120,7 @@ def branch_notice_content(*, parent_session_id: str, row_count: int, platform: O
 
 def branch_notice_row(content: str) -> dict:
     """Transcript row for :func:`branch_notice_content` (shape of ``_branch_row``)."""
-    return {"role": "user", "content": content, "display_kind": BRANCH_NOTICE_DISPLAY_KIND}
+    return {"role": "user", "content": content, "display_kind": BRANCH_NOTICE_DISPLAY_KIND, "origin": "context_note"}
 
 
 def is_branch_notice_row(msg: dict) -> bool:
