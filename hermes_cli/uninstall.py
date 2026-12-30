@@ -245,7 +245,17 @@ def uninstall_gateway_service():
     - All platforms: standalone ``hermes gateway run`` processes
     """
     import platform
+
+    from hermes_cli.gateway_service_file import exit_unless_removable
     stopped_something = False
+
+    # 0. A service file that cannot be deleted ends the uninstall here, while everything still runs.
+    try:
+        service_files = _GATEWAY_SERVICE_FILES.get(platform.system(), list)()
+    except Exception:  # health: allow BLE001 -- the remover below meets the same error and reports it
+        service_files = []
+    for path in service_files:
+        exit_unless_removable(path)
 
     # 1. Kill any standalone gateway processes (all platforms)
     try:
@@ -271,17 +281,28 @@ def uninstall_gateway_service():
     return stopped_something
 
 
+def _systemd_gateway_units() -> list[tuple[bool, Path]]:
+    """This home's installed units, as ``(is_system, path)``."""
+    from hermes_cli.gateway import _systemd_unit_belongs_to_current_home, get_systemd_unit_path
+
+    units = [(is_system, get_systemd_unit_path(system=is_system)) for is_system in (False, True)]
+    return [(is_system, path) for is_system, path in units
+            if path.exists() and _systemd_unit_belongs_to_current_home(is_system)]
+
+
+def _removable_systemd_units() -> list[Path]:
+    """The units ``_remove_systemd_gateway`` deletes: without root it leaves the system unit alone."""
+    root = os.geteuid() == 0  # windows-footgun: ok — Linux-only systemd path
+    return [path for is_system, path in _systemd_gateway_units() if root or not is_system]
+
+
 def _remove_systemd_gateway() -> bool:
     """Linux: uninstall systemd services (both user and system scopes)."""
-    from hermes_cli.gateway import (
-        _systemctl_cmd, _systemd_unit_belongs_to_current_home, get_service_name, get_systemd_unit_path,
-    )
+    from hermes_cli.gateway import _systemctl_cmd, get_service_name
     svc_name = get_service_name()
     removed_any = False
-    for is_system, scope in ((False, "user"), (True, "system")):
-        unit_path = get_systemd_unit_path(system=is_system)
-        if not unit_path.exists() or not _systemd_unit_belongs_to_current_home(is_system):
-            continue
+    for is_system, unit_path in _systemd_gateway_units():
+        scope = "system" if is_system else "user"
         try:
             if is_system and os.geteuid() != 0:  # windows-footgun: ok — Linux-only systemd path
                 log_warn(f"System gateway service exists at {unit_path} but needs sudo to remove")
@@ -365,6 +386,8 @@ _GATEWAY_SERVICE_REMOVERS = {
     "Linux": (_remove_systemd_gateway, "Could not check systemd gateway services"),
     "Darwin": (_remove_launchd_gateway, "Could not remove launchd gateway service"),
     "Windows": (_remove_windows_gateway, "Could not check Windows gateway service")}
+# platform.system() -> the service files its remover deletes
+_GATEWAY_SERVICE_FILES = {"Linux": _removable_systemd_units, "Darwin": _launchd_gateway_plists}
 
 # Windows helpers. install.ps1 leaves four things no rc file covers: User-scope env vars
 # HERMES_HOME / HERMES_GIT_BASH_PATH (HKCU\Environment), User-scope PATH entries
