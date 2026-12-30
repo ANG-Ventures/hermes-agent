@@ -14,16 +14,17 @@ from cron import runtime_state as rs
 from hermes_cli import backup, cli_snapshot, update_cmd_config
 
 HOLD = ("import sqlite3, sys\n"
-        "con = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+        "con = sqlite3.connect(sys.argv[-1], isolation_level=None)\n"
         "con.execute('BEGIN IMMEDIATE')\n"
         "print('held', flush=True)\n"
         "sys.stdin.read()\n")
 
 
 @contextlib.contextmanager
-def _held(home):
+def _held(home, *args):
     rs.release_anchor(home / "cron")
-    proc = subprocess.Popen([sys.executable, "-c", HOLD, str(home / "cron/runtime_state.db")],
+    (home / "hold.py").write_text(HOLD, encoding="utf-8")  # a short command line: the message quoted its first 80 characters
+    proc = subprocess.Popen([sys.executable, "hold.py", *args, str(home / "cron/runtime_state.db")], cwd=home,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert proc.stdout.readline() == "held\n"
@@ -123,9 +124,35 @@ def test_an_unchanged_job_named_after_its_prompt_is_no_loss(homes, monkeypatch, 
     assert "prompt(s)" not in capsys.readouterr().out
 
 
-def test_the_holders_command_line_is_redacted(homes, monkeypatch):
-    monkeypatch.setenv("HERMES_HOME", str(homes["default"]))
-    key = "sk-proj-" + "a1B2" * 10
-    said = update_cmd_config._not_put_back("job(s) were lost", {
-        "lost": 1, "reason": f"held by PID 7 (tool --api-key {key})", "snapshot_id": "s"})
-    assert "PID 7 (tool" in said and key not in said
+@pytest.mark.parametrize("loss", ["jobs", "prompts"])
+def test_the_holders_arguments_are_not_printed_or_logged(homes, monkeypatch, capsys, caplog, loss):
+    """A chat's /update forwards the output, and no redaction pattern knows an opaque positional password."""
+    home = homes["default"]
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    snapshot = backup.create_quick_snapshot(label="pre-update", hermes_home=home)
+    _lose(home, loss)
+    capsys.readouterr()
+
+    with _held(home, "Qb7w2Px9") as pid:
+        update_cmd_config._check_and_apply_config_migration(assume_yes=True, pre_update_snapshot_id=snapshot)
+
+    out = capsys.readouterr().out
+    assert f"PID {pid} (" in out
+    assert "Qb7w2Px9" not in out + caplog.text
+
+
+@pytest.mark.parametrize("where,opens", [("profiles/work", "hermes -p work --cli"),
+                                         ("scratch", "HERMES_HOME={home} hermes --cli")])
+def test_the_command_opens_the_home_that_lost_the_jobs(homes, tmp_path, monkeypatch, where, opens):
+    """A profile folder linked to another disk, and a home that is no profile, were both called ``default``."""
+    home = homes["default"] / where
+    if where == "profiles/work":
+        home.rename(tmp_path / "elsewhere")
+        home.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    else:
+        home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    said = update_cmd_config._not_put_back("job(s) were lost", {"lost": 1, "reason": "held", "snapshot_id": "s"})
+
+    assert f"run `{opens.format(home=home)}` and enter" in said

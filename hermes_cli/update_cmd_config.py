@@ -3,6 +3,7 @@ Names are re-imported by ``update_cmd`` (``hermes_cli.update_cmd.<name>`` resolv
 origin helpers are imported lazily."""
 
 import logging
+import shlex
 import sys
 from pathlib import Path
 
@@ -82,16 +83,13 @@ def _migrate_sibling_profile_configs(notes: dict[str, list[str]] | None = None,
 
 def _not_put_back(what: str, result: dict) -> str:
     """The lines for a cron loss that a safety net found and could not repair (``profile``: set for a sibling)."""
-    from agent.redact import redact_sensitive_text
-    from hermes_cli.update_downgrade_guard import _named_profile
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home, profile_name_for_home
 
     # Always -p: bare `hermes` follows the sticky profile. --cli: the TUI refuses a snapshot restore.
-    hermes = f"hermes -p {result.get('profile') or _named_profile(get_hermes_home()) or 'default'} --cli"
-    # The reason can quote the holder's command line, and a chat's /update forwards this output.
-    reason = redact_sensitive_text(result["reason"], force=True)
+    profile = result.get("profile") or profile_name_for_home(get_hermes_home())
+    hermes = f"hermes -p {profile} --cli" if profile else f"HERMES_HOME={shlex.quote(str(get_hermes_home()))} hermes --cli"
     return (
-        f"{result['lost']} {what} during this update and could NOT be put back: {reason}\n"
+        f"{result['lost']} {what} during this update and could NOT be put back: {result['reason']}\n"
         f"     Once that is resolved, run `{hermes}` and enter `/backup snapshot restore {result['snapshot_id']}`.\n"
         "     That restores the whole pre-update snapshot: settings and sessions changed since then go back too.\n"
         "     Do it before the next `hermes update`, which deletes this snapshot.")

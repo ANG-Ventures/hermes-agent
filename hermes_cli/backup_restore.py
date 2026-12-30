@@ -203,7 +203,7 @@ def before_store_publish(fn: Callable[[], None]):
 
 def held_db_message(db: Path, waited_seconds: float, *, action: str = "restore") -> str:
     """Why *action* could not use *db* for *waited_seconds*, naming the processes that have it open and what to do."""
-    from sqlite_support import describe_holder_pid
+    from sqlite_support import name_holder_pid
 
     try:
         admin = open_store_admin(db)
@@ -211,7 +211,7 @@ def held_db_message(db: Path, waited_seconds: float, *, action: str = "restore")
     except Exception as exc:  # health: allow BLE001 -- who holds it is extra; failing to find out must not replace the refusal
         logger.warning("Could not look up what holds %s: %s", db, exc)
         holders = []
-    named = ", ".join(describe_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
+    named = ", ".join(name_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
     who = f"another process holds the database: {named}" if named else "a process that could not be named holds the database"
     return (f"{db} stayed locked for {waited_seconds:g} s: {who}. Stop it (a gateway: `hermes gateway stop`) "
             f"and run the {action} again")
