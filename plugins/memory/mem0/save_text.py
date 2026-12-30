@@ -150,3 +150,21 @@ def destructive_schemas(by_fact: bool, *, atomic: bool = False, config: dict | N
                 keyed(_DELETE_SCHEMA, "IRREVERSIBLE: erase memories including archives. Prefer memory_forget for obsolete information. "
                       "Always preview delete_linked and repeat with confirm_token. A live inferred link stops the chain.")]
     return [{**s, "description": s["description"] + note} for s in (_FORGET_SCHEMA, _DELETE_SCHEMA)]
+
+
+def write_failure_text(exc: Exception) -> str:
+    """Whether a failed write was applied, for the tool reply. Names no memory id."""
+    from .capture_drain import _classify_add_error, _status_from_msg
+    if (getattr(exc, "facts", None) or {}).get("changed"):   # Hindsight: some facts of one memory
+        return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
+    if getattr(exc, "not_applied", False):
+        return "The change was NOT applied. Re-issue it in a few minutes."
+    if getattr(exc, "which_facts", {}).get("facts_unknown"):   # a restore that names them; a status guessed from the text may be wrong
+        return "The change may NOT have been applied. Re-issue it when the store is back."
+    code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
+    why = f"HTTP {code}" if code else "no answer from the store"
+    kind = _classify_add_error(exc)
+    if kind == "deterministic_client_error":
+        return f"The change was NOT applied: the store rejected it ({why})."
+    was = "was NOT applied" if code == 503 or kind == "not_sent" else "may NOT have been applied"
+    return f"The change {was} ({why}). Re-issue it when the store is back."

@@ -141,7 +141,7 @@ class LookupFailed(RuntimeError):
 class NotApplied(RuntimeError):
     """A delete that changed nothing; the message says why."""
 
-    not_applied = True   # for _write_failure_text
+    not_applied = True   # for save_text.write_failure_text
 
 
 class RecallBreaker:

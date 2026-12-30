@@ -468,24 +468,6 @@ def _url_origin(url: str) -> str:
         return "<unparsed>"
 
 
-def _write_failure_text(exc: Exception) -> str:
-    """Whether a failed write was applied, for the tool reply. Names no memory id."""
-    from .capture_drain import _classify_add_error, _status_from_msg
-    if (getattr(exc, "facts", None) or {}).get("changed"):   # Hindsight: some facts of one memory
-        return "The change was applied to a PART of the memory. Re-issue it to finish, or do the opposite (forget, restore) to undo it."
-    if getattr(exc, "not_applied", False):
-        return "The change was NOT applied. Re-issue it in a few minutes."
-    if getattr(exc, "which_facts", {}).get("facts_unknown"):   # a restore that names them; a status guessed from the text may be wrong
-        return "The change may NOT have been applied. Re-issue it when the store is back."
-    code = _status_from_msg(f"{type(exc).__name__} {exc}".lower())
-    why = f"HTTP {code}" if code else "no answer from the store"
-    kind = _classify_add_error(exc)
-    if kind == "deterministic_client_error":
-        return f"The change was NOT applied: the store rejected it ({why})."
-    was = "was NOT applied" if code == 503 or kind == "not_sent" else "may NOT have been applied"
-    return f"The change {was} ({why}). Re-issue it when the store is back."
-
-
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect (it surfaces as the 3xx HTTPError), so a header set on the
     request is never re-sent to the redirect target."""
@@ -1890,7 +1872,7 @@ class Mem0MemoryProvider(MemoryProvider):
             self._record_success()
         except Exception as e:
             self._record_failure()
-            out = {"error": f"Failed to remember: {e}. {_write_failure_text(e)}", "verdict": "error"}
+            out = {"error": f"Failed to remember: {e}. {save_text.write_failure_text(e)}", "verdict": "error"}
         self._bgr_ledger({"fact": fact, "verdict": out["verdict"], "supersedes": supersedes or None,
                           "matched": out.get("matched"), "score": out.get("score"),
                           **{k: out[k] for k in ("retired", "not_retired") if k in out}})
@@ -3000,7 +2982,7 @@ class Mem0MemoryProvider(MemoryProvider):
                     queued = self._queue_conclude(conclusion, str(e))
                     if queued is not None:
                         return queued
-                return tool_error(f"Failed to store: {e}. {_write_failure_text(e)}")
+                return tool_error(f"Failed to store: {e}. {save_text.write_failure_text(e)}")
 
         elif tool_name in ("memory_forget", "memory_delete"):
             # C1 fail-closed: if the gate is off these tools were never registered,
@@ -3020,16 +3002,16 @@ class Mem0MemoryProvider(MemoryProvider):
                 return self._handle_delete(client, args)
             except Exception as e:
                 self._record_failure()
-                return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}", **getattr(e, "which_facts", {}))
+                return tool_error(f"{tool_name} failed: {e}. {save_text.write_failure_text(e)}", **getattr(e, "which_facts", {}))
 
-        elif tool_name == "memory_update" and self._destructive_enabled and self._updates():
+        elif tool_name == "memory_update" and self._updates():
             from . import atomic_update
             return json.dumps(atomic_update.change(self, client, args))
 
         return tool_error(f"Unknown tool: {tool_name}")
 
     def _updates(self) -> bool:
-        return self._atomic_delete() and (self._config or {}).get("hindsight_update") is True
+        return self._destructive_enabled and self._atomic_delete() and (self._config or {}).get("hindsight_update") is True
 
     def _atomic_delete(self) -> bool:
         return self._backend == "hindsight" and (self._config or {}).get("hindsight_atomic_delete") is True
@@ -3312,7 +3294,7 @@ class Mem0MemoryProvider(MemoryProvider):
         n = sum(1 for r in results if r["outcome"] in ("fail", "skipped", "partial"))
         if part := sum(1 for r in results if r["outcome"] == "partial"):
             return {"error": f"{n} of {len(results)} ids failed, {part} of them in part: their results say which facts are hidden."}
-        return {"error": f"{n} of {len(results)} ids failed. {_write_failure_text(failure)}"}
+        return {"error": f"{n} of {len(results)} ids failed. {save_text.write_failure_text(failure)}"}
 
     def _was(self, text: str, key: str = "was") -> dict:
         """The stored text for a tool reply or the ledger. On hindsight, none: a row there is a whole

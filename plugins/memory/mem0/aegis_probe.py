@@ -119,7 +119,7 @@ def _run_edit():
     p = _ProbeProvider()
     _check(p._hermes_home().resolve().parts[-2:] == ("profiles", "aegis"), "not the Aegis home")
     p.initialize("aegis-edit-" + uuid.uuid4().hex)
-    _check(p._agent_id == "aegis" and p._pin_user_id and p._updates() and p._destructive_enabled and not p._window_open(),
+    _check(p._agent_id == "aegis" and p._pin_user_id and p._updates() and not p._window_open(),
            "need writable pinned Aegis, hindsight_update with hindsight_atomic_delete, and no maintenance")
     client = p._get_client()
     for op in ("forget", "delete"):
