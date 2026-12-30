@@ -1809,7 +1809,7 @@ def _zip_cron_pairs(zf: zipfile.ZipFile, hermes_root: Path, homes: list[tuple[st
                 names = store_pair.capture(hermes_root.joinpath(*home), staged, identity=read_from)
                 if paused_names is not None and names:
                     from hermes_cli.backup_keep_host.policy import pause_staged_pair
-                    names = pause_staged_pair(Path(tmp), paused_names)
+                    names = pause_staged_pair(Path(tmp), paused_names, hermes_root.joinpath(*home))
             except (OSError, ValueError, RuntimeError) as exc:
                 on_error(rel_cron / store_pair.JOBS_NAME, exc)  # neither half archived
                 continue

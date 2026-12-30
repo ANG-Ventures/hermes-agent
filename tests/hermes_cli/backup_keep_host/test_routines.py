@@ -1,5 +1,7 @@
 import json
 import os
+import zipfile
+from argparse import Namespace
 from pathlib import Path
 
 import pytest
@@ -267,3 +269,66 @@ def test_a_backup_without_routines_removes_a_store_with_a_damaged_database(homes
     assert _jobs(dst) == {}
     cron_jobs.create_job("Check.", "every 1h", name="New")
     assert set(_jobs(dst)) == {"New"}
+
+
+def _records_on(monkeypatch, *homes_with_env: Path) -> None:
+    settings = {"HERMES_CRON_DEFINITIONS_ONLY": "1", "HERMES_CRON_OVERRIDES": "both"}
+    for home in homes_with_env:
+        with (home / ".env").open("a") as env:
+            env.writelines(f"{key}={value}\n" for key, value in settings.items())
+    for key, value in settings.items():
+        monkeypatch.setenv(key, value)
+
+
+def _cleared_job(monkeypatch, home: Path) -> str:
+    """A job ``retired.json`` lists and only the clear in the database keeps running."""
+    from cron import jobs as cron_jobs
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    (home / "cron/jobs.json").unlink()
+    jid = cron_jobs.create_job("Check.", "every 1h", name="Back")["id"]
+    _write(home, "cron/retired.json", json.dumps([{"id": jid, "retired_at": "2026-12-25T10:00:00Z"}]))
+    assert cron_jobs.load_jobs() == [] and cron_jobs.clear_retired_job(jid, by="ace", why="needed")
+    assert [job["id"] for job in cron_jobs.load_jobs()] == [jid]
+    return jid
+
+
+@pytest.mark.parametrize("removed", [False, True])
+def test_a_paused_import_keeps_the_clear_its_retired_json_needs(homes, monkeypatch, removed):
+    """cfbc6c1900a2: the paused copy lost the clear, and the first load retired the job again."""
+    from cron import jobs as cron_jobs
+    src, dst, tmp = homes
+    _records_on(monkeypatch, src, dst)
+    jid = _cleared_job(monkeypatch, src)
+    if removed:  # another job, whose kept definition a fold cannot place either
+        gone = cron_jobs.create_job("Check.", "every 1h", name="Gone")["id"]
+        cron_jobs.remove_job(gone)
+
+    _import(monkeypatch, dst, _backup(monkeypatch, src, tmp / "src.zip"), keep_host=True, routines_paused=True)
+
+    assert json.loads((dst / "cron/retired.json").read_text())[0]["id"] == jid
+    assert [(job["id"], job["state"]) for job in cron_jobs.load_jobs()] == [(jid, "paused")]
+    cron_jobs.resume_job(jid)
+    assert [(job["id"], job["state"]) for job in cron_jobs.load_jobs()] == [(jid, "scheduled")]
+    if removed:
+        assert cron_jobs.clear_retired_job(gone, by="ace", why="needed"), "the removed job came with its definition"
+
+
+def test_a_paused_backup_refuses_to_drop_a_clear_its_retired_json_needs(homes, monkeypatch, capsys):
+    """cfbc6c1900a2: the archive had ``retired.json`` and jobs.json, and not the clear between them."""
+    from cron import jobs as cron_jobs
+    from hermes_cli.backup import run_backup
+    src, dst, tmp = homes
+    _records_on(monkeypatch, src, dst)
+    jid = _cleared_job(monkeypatch, src)
+    capsys.readouterr()
+
+    assert not run_backup(Namespace(output=str(tmp / "refused.zip"), routines_paused=True))
+
+    assert f"retired.json lists job(s) {jid}" in capsys.readouterr().out
+    assert [(job["id"], job["state"]) for job in cron_jobs.load_jobs()] == [(jid, "scheduled")]
+    (src / "cron/retired.json").write_text("[]")
+    assert run_backup(Namespace(output=str(tmp / "paused.zip"), routines_paused=True))
+    with zipfile.ZipFile(tmp / "paused.zip") as archive:
+        assert not [name for name in archive.namelist() if "runtime_state" in name]
+    _import(monkeypatch, dst, tmp / "paused.zip")
+    assert [(job["id"], job["state"]) for job in cron_jobs.load_jobs()] == [(jid, "paused")]

@@ -13,8 +13,7 @@ copy/move/rename/open-for-write of either half outside this module and the store
 
   capture(home, dest)        both halves of ``home``'s live store into ``dest``, one lock section,
                              the db through the SQLite backup API (WAL-safe, pending rows included).
-                             ``fold=True`` (exports) folds the rows into the copied jobs.json and
-                             ships no database; a capture that cannot fold refuses.
+                             An export passes the staged copy to ``scrub``, the one fold there is.
   restore(src, home)         ``src``'s pair onto ``home``'s live store, one lock section. A
                              json-only source (a pre-#2287 snapshot, a legacy archive) replaces the
                              db with an empty one: the restored file's runtime is adopted on the
@@ -184,17 +183,12 @@ def _dir_identity(path: Path) -> Optional[Tuple[int, int]]:
     return (st.st_dev, st.st_ino)
 
 
-def capture(home: Path, dest: Path, *, fold: bool = False,
-            identity: Optional[List[Tuple[int, int]]] = None) -> List[str]:
+def capture(home: Path, dest: Path, *, identity: Optional[List[Tuple[int, int]]] = None) -> List[str]:
     """Copy *home*'s live pair into directory *dest* (``dest/jobs.json``, ``dest/runtime_state.db``)
     inside ONE cron lock section: the db through the SQLite backup API, so the rows, the pending
     generations and the file that names them are from one moment. Returns the names written
     (``[]`` when *home* has no jobs.json; a db with no jobs.json is refused, the rows would be
     captured with no definitions to pair them with).
-
-    ``fold=True`` (every export): the copied rows are folded into ``dest/jobs.json`` and no
-    database is left in *dest*; a fold that cannot place every row refuses (``PairRefused``) and
-    removes what it wrote, so the caller never ships an unscrubbed db or a half pair.
 
     *identity*, when given, gets the ``(st_dev, st_ino)`` of the ``cron/`` directory the members
     were read from, sampled under the lock before the reads and checked after them (Prism
@@ -230,22 +224,6 @@ def capture(home: Path, dest: Path, *, fold: bool = False,
                               "nothing captured, the halves may belong to two stores")
     if identity is not None:
         identity.append(read_from)
-    if fold and DB_NAME in written:
-        try:
-            folded = _rs.fold_staged_copy(dest, source_home=home)
-        except _rs.OpenOccurrencesNotPortable as exc:
-            _discard(dest)
-            raise PairRefused(f"{db_src}: {exc}") from exc
-        except _rs.RetiredJobsNotPortable as exc:
-            _discard(dest)
-            raise PairRefused(f"{db_src}: {exc}; nothing captured: {_KEPT_HINT}") from exc
-        if not folded:
-            _discard(dest)
-            raise PairRefused(f"{db_src} cannot be folded in full into {jobs_src} (a row with "
-                              "no definition, or an unreadable row); the database would ship "
-                              "unscrubbed. Repair cron/jobs.json or run `hermes cron "
-                              "runtime-export --to-json --retire` first")
-        written = [JOBS_NAME]
     return written
 
 
@@ -669,7 +647,10 @@ def restore_members(members: Dict[str, Callable[[], IO[bytes]]], home: Path, *,
                         _rs.drop_unreadable_pending(conn)
                 finally:
                     _rs.release_anchor(staged)
-            prepare(Path(tmp))
+            try:
+                prepare(Path(tmp))
+            finally:
+                _rs.release_anchor(staged)
         return restore(staged, home)
 
 

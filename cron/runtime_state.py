@@ -1721,7 +1721,7 @@ def _portable_records(conn: sqlite3.Connection) -> Records:
 
 
 def merged_jobs(jobs_file: Path, *, strict: bool = False,
-                complete: bool = False, source_home: Optional[Path] = None) -> List[Dict[str, Any]]:
+                complete: bool = False) -> List[Dict[str, Any]]:
     """READ-ONLY merged view for out-of-process readers (cron-health, dashboards, watchers that
     read jobs.json directly): the raw jobs list with each job's runtime row overlaid, i.e. the
     shape jobs.json had before the split. Never creates the database, never migrates, never
@@ -1756,7 +1756,7 @@ def merged_jobs(jobs_file: Path, *, strict: bool = False,
         try:
             conn.execute("BEGIN")
             if complete:
-                if has_authoritative_open_occurrences(conn, source_home or jobs_file.parent.parent):
+                if has_authoritative_open_occurrences(conn, jobs_file.parent.parent):
                     raise OpenOccurrencesNotPortable(OPEN_OCCURRENCES_HINT)
                 records = _portable_records(conn)
             for job_id, fields in conn.execute(
@@ -1826,12 +1826,11 @@ def has_authoritative_open_occurrences(conn: sqlite3.Connection, home: Path) -> 
                         "('due','claimed','running','held','interrupted') LIMIT 1").fetchone() is not None
 
 
-def fold_staged_copy(cron_dir: Path, *, source_home: Optional[Path] = None) -> bool:
+def fold_staged_copy(cron_dir: Path) -> bool:
     """For a STAGED copy of a cron dir (profile export): rewrite its jobs.json as the merged view
     and delete the database + sidecars, so the archive carries runtime text only inside jobs.json,
     where the export's secret scrubber reads it. Never call on a live store (no lock taken).
-    Pass source_home for a pair staged without its config. Raises OpenOccurrencesNotPortable
-    when an open slot is still authoritative.
+    Raises OpenOccurrencesNotPortable when an open slot is still authoritative.
     All or nothing (Prism 93002a296759): returns False (database kept, nothing written) when it
     cannot fold EVERY row: no definitions, the database cannot be read in full, a row is not a
     JSON object, or a row's job is not in jobs.json (dropping the db would lose it, and keeping it
@@ -1858,7 +1857,7 @@ def fold_staged_copy(cron_dir: Path, *, source_home: Optional[Path] = None) -> b
     try:
         # complete=True: resolves a pending generation the file names, raises on any row it
         # cannot place.
-        merged = merged_jobs(jobs_file, complete=True, source_home=source_home)
+        merged = merged_jobs(jobs_file, complete=True)
     except (RetiredJobsNotPortable, OpenOccurrencesNotPortable):
         raise
     except (OSError, ValueError, sqlite3.Error):
