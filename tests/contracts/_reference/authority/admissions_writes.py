@@ -5,10 +5,10 @@ Each verb is one ``AuthorityState.transaction``: the authority state and the sib
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Literal, Mapping
+from typing import Any, Callable, Iterable, Literal, Mapping
 
 from persistence.authority.admissions import (
-    ANY_HEAD, AdmissionRecord, AdmissionWait, CapturedResult, AdmissionGate, ClaimedAdmission, SteerTransfers,
+    ANY_HEAD, AdmissionFacts, AdmissionHold, AdmissionRecord, AdmissionWait, CapturedResult, AdmissionGate, ClaimedAdmission, SteerTransfers,
     TurnBoundary, TurnRows, batch_after, check_batch, check_return_batch, check_turn_cause, has_facts, merged_wait, raise_gate, steer_replayed, stopped_result, wait_values, wait_view)
 from persistence.authority.vocabulary import STEERING
 from persistence.core.errors import AuthorityRefusal
@@ -165,6 +165,31 @@ class AdmissionWritesMixin:
     def _store_result(authority: dict[str, Any], row: Mapping[str, Any], result: Any) -> None:
         user_message = row["payload"].get("text") if isinstance(row["payload"], dict) else None
         authority["meta"][rows._result_key(row["admission_id"])] = rows.encode(encode_result(compact_result(result, user_message=user_message)))
+
+    def admit_wake(self, *, epoch: int, principal_id: str, session_id: str, request_id: str,
+                   payload: Mapping[str, Any], facts: AdmissionFacts, gate: AdmissionGate,
+                   hold_result: AdmissionHold, merge: Callable) -> tuple[AdmissionRecord, bool]:
+        state = self._state()
+        with state.guarded():
+            row, created = self.admit(epoch=epoch, principal_id=principal_id, session_id=session_id,
+                                      request_id=request_id, payload=payload, gate=gate, facts=facts,
+                                      hold_result=hold_result)
+            if created:
+                saved = state.snapshot["admissions"]
+                old = hold_result.coalesced
+                previous = rows.encode(saved[old[0]]["payload"]) if old else None
+                saved[row.admission_id]["payload"] = rows.encode(merge(rows.encode(payload), previous))
+                row = rows.record(saved[row.admission_id])
+            return row, created
+
+    def replace_queued_text(self, *, epoch: int, session_id: str, admission_id: str, text: str) -> None:
+        state = self._state()
+        with state.transaction() as staged:
+            state.require_epoch(staged.authority, epoch)
+            row = rows.admission(staged.authority, admission_id)
+            if row["status"] != "queued" or row["target_session_id"] != session_id:
+                raise AuthorityRefusal("stale_generation")
+            row["payload"] = rows.encode({**row["payload"], "text": text})
 
     def cancel(self, *, epoch: int, admission_id: str) -> AdmissionRecord:
         state = self._state()

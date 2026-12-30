@@ -531,6 +531,16 @@ def steer_replayed(row: AdmissionRecord | Mapping[str, Any]) -> bool:
 class AdmissionRepository(Protocol):
     """The admission ledger of the handle's profile; every verb is one transaction."""
 
+    def admit_wake(self, *, epoch: int, principal_id: str, session_id: str, request_id: str,
+                   payload: Mapping[str, Any], facts: AdmissionFacts, gate: AdmissionGate,
+                   hold_result: AdmissionHold, merge: Callable) -> tuple[AdmissionRecord, bool]:
+        """Admit a wake, merging the previous queued payload for its key inside the write."""
+        ...
+
+    def replace_queued_text(self, *, epoch: int, session_id: str, admission_id: str, text: str) -> None:
+        """Replace only a queued message's text; retain delivery identity, retry fingerprint, attachments and rank."""
+        ...
+
     # Writes
 
     def admit(self, *, epoch: int, principal_id: str, session_id: str, request_id: str, payload: Mapping[str, Any], intent: Literal['queue', 'steer', 'redirect'] = 'queue', gate: AdmissionGate = None, replaces: QueuedReplacement | None = None, supersedes: str | None = None, api_target: ApiTargetClaim | None = None, rewrite: TranscriptRewrite | None = None, hosted: HostedMemberGuard | None = None, fold: QueuedFold | None = None, resumes_hold: bool = False, inherits_hold_from: str | None = None, hold_result: AdmissionHold | None = None, facts: AdmissionFacts | None = None) -> tuple[AdmissionRecord, bool]:

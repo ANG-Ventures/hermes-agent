@@ -327,6 +327,15 @@ async def gate_stopped_event(runner: Any, key: str, event: Any, adapter: Any) ->
             # A concurrent /stop wins over this read.
             if state.automatic_turns_paused is None:
                 state.automatic_turns_paused = bool(entry and entry.user_stopped_at is not None)
+    if (state.automatic_turns_paused is not True and getattr(event, 'internal', False)
+            and (event.metadata or {}).get('hermes_gateway_wake') and not event.media_urls
+            and runner._is_session_running(key)):
+        from gateway.run_busy import _is_plugin_wake, admit_busy_wake
+        from gateway.session_ingress import executing_admission
+        authority = chat_authority(runner, event.source)
+        if authority is not None and not executing_admission.get() and not _is_plugin_wake(event):
+            await admit_busy_wake(authority, key, event, adapter)
+            return True
     if state.automatic_turns_paused is not True:
         return False
     if is_system_event(runner, event):
@@ -463,8 +472,104 @@ def _write_store(runner: Any, key: str, adapter: Any, which: str, items: list[An
     return rewrite_active(runner, key, adapter, items, arm=None)
 
 
+def chat_authority(runner, source):
+    from gateway.run_busy import chat_queue_in_process
+    from gateway.session_authorities import active_authority
+    if source is None or chat_queue_in_process(runner, source):
+        return None
+    return active_authority(runner)
+
+
+def _chat_rows(runner, authority, key):
+    from gateway.session_contract import SessionRef
+    from persistence.authority.admissions import claim_order
+    owner = authority.logical_owner(runner.session_store.peek_session_id(key))
+    ref = SessionRef(authority.profile_id, owner)
+    rows = authority.persistence.admissions.list(session_id=owner) if owner else []
+    queued = [row for row in rows if row.status == 'queued' and
+              (row.payload.get('native_text_v1') or {}).get('route') == key]
+    queued.sort(key=lambda row: claim_order(intent=row.intent, author_kind=row.author_kind,
+                                            rank=row.rank, seq=row.seq))
+    return ref, queued
+
+
+def _chat_item(row, source):
+    from types import SimpleNamespace
+    native = row.payload['native_text_v1']
+    return SimpleNamespace(text=row.payload['text'], source=source, media_urls=native.get('media'),
+                           message_id=row.request_id, internal=not row.principal_id.startswith('messaging:')
+                           or 'automation' in native or 'webhook_delivery' in native
+                           or row.author_kind not in (None, 'person'), metadata={})
+
+
+def _manage_chat(runner, authority, op, key, by):
+    from gateway.session_contract import SessionActor
+    from gateway.session_ingress_media import release_admission_media
+    from gateway.session_runtime_workers import track_mutation
+    from agent.redact_cards import mask_user_message_content
+    import asyncio
+    ref, rows = _chat_rows(runner, authority, key)
+    items = [_chat_item(row, by.source) for row in rows]
+    if op.kind == 'list' or (op.kind == 'rm' and op.index is None):
+        listing = _format_items(runner, key, None, 'active', items)
+        return listing + ('\n' + t('gateway.queue.rm_pick') if items and op.kind == 'rm' else '')
+    if not rows and op.kind == 'clear':
+        return t('gateway.queue.empty')
+    idx = op.index or 0
+    if op.kind != 'clear' and not 1 <= idx <= len(items):
+        return t('gateway.queue.item_not_found', index=idx, size=len(items))
+    actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:control'}), 'queue')
+    authority.authorize(actor, ref, 'session:control')
+    store = authority.persistence
+    if op.kind in ('clear', 'rm'):
+        if op.kind == 'rm' and items[idx - 1].internal:
+            return t('gateway.queue.refused_system', index=idx)
+        targets = [row for i, (row, item) in enumerate(zip(rows, items), 1)
+                   if not item.internal and (op.kind == 'clear' or i == idx)]
+        for row in targets:
+            saved = store.admissions.cancel(epoch=authority.epoch, admission_id=row.admission_id)
+            if saved.outcome != 'cancelled':
+                return t('gateway.queue.unavailable')
+            authority._settle_cancelled(ref, row.admission_id)
+            track_mutation(authority, asyncio.to_thread(release_admission_media, store, row.admission_id))
+        if op.kind == 'rm':
+            return t('gateway.queue.removed', index=idx, preview=preview(items[idx - 1]))
+        if not targets:
+            return t('gateway.queue.empty')
+        return t('gateway.queue.cleared_one' if len(targets) == 1 else 'gateway.queue.cleared_other', count=len(targets))
+    row = rows[idx - 1]
+    if op.kind == 'edit':
+        if not op.text:
+            return t('gateway.queue.usage_edit')
+        refused = _refuse_system(runner, items, idx) or refuse_command_prompt(op.text)
+        if refused:
+            return refused
+        item = items[idx - 1]
+        item.text = mask_user_message_content(op.text)
+        store.admissions.replace_queued_text(epoch=authority.epoch, session_id=ref.session_id,
+                                             admission_id=row.admission_id, text=item.text)
+        authority._publish_pending(ref)
+        return t('gateway.queue.updated', index=idx, preview=preview(item)) + (
+            t('gateway.queue.attachment_kept') if item.media_urls else '')
+    if op.to is None:
+        return t('gateway.queue.usage_move')
+    if not 1 <= op.to <= len(rows):
+        return t('gateway.queue.move_out_of_range', size=len(rows))
+    if refused := _refuse_system(runner, items, idx, op.to):
+        return refused
+    rows.pop(idx - 1)
+    before = rows[op.to - 1].admission_id if op.to <= len(rows) else None
+    if not store.turn_facts.move(admission_id=row.admission_id, before=before):
+        return t('gateway.queue.unavailable')
+    authority._publish_pending(ref)
+    return t('gateway.queue.moved', source=idx, destination=op.to)
+
+
 def format_list(runner: Any, key: str, adapter: Any) -> str:
-    which, items = _store_for_verbs(runner, key, adapter)
+    return _format_items(runner, key, adapter, *_store_for_verbs(runner, key, adapter))
+
+
+def _format_items(runner, key, adapter, which, items):
     if not items:
         return t("gateway.queue.empty")
     header = t("gateway.queue.held_header" if which == "held" else "gateway.queue.list_header", count=len(items))
@@ -491,6 +596,13 @@ def _refuse_system(runner: Any, items: list[Any], *indices: int) -> Optional[str
 def apply_management(runner: Any, op: QueueOp, key: str, adapter: Any, by: Any = None) -> str:
     """list / rm / edit / move / clear / help. Returns the reply (always non-empty, I4). *by* is the message that
     carried the verb: whose words an edit is (``inbound_record.retyped``)."""
+    authority = chat_authority(runner, getattr(by, 'source', None))
+    if authority is not None and op.kind in ('list', 'clear', 'rm', 'edit', 'move'):
+        try:
+            return _manage_chat(runner, authority, op, key, by)
+        except Exception:
+            logger.warning('Durable queue command failed for %s', key, exc_info=True)
+            return t('gateway.queue.unavailable')
     if op.kind == "list":
         return format_list(runner, key, adapter)
     if op.kind == "help":
@@ -571,9 +683,11 @@ def refuse_command_prompt(text: str) -> Optional[str]:
     return t("gateway.queue.refused_command", command=word) if word else None
 
 
-def cap_reply(runner: Any, key: str, adapter: Any) -> Optional[str]:
+def cap_reply(runner: Any, key: str, adapter: Any, *, authority=None) -> Optional[str]:
     cap = runner._BUSY_QUEUE_MAX_PENDING  # the one cap: GatewayRunner class constant (gateway/run.py)
-    if user_depth(runner, key, adapter) >= cap:
+    depth = (user_depth(runner, key, adapter) if authority is None else
+             sum(row.principal_id.startswith('messaging:') for row in _chat_rows(runner, authority, key)[1]))
+    if depth >= cap:
         logger.warning("queue_mgmt op=add session=%s refused: at cap (%d)", key, cap)
         return t("gateway.queue.cap_reached", cap=cap)
     return None
@@ -707,6 +821,24 @@ def release_on_turn_end(runner: Any, key: str, adapter: Any) -> int:
         return 0
 
 
+async def _release_chat(runner, authority, key, busy):
+    from gateway import session_queue_hold
+    from gateway.session_contract import SessionActor
+    from gateway.session_runtime_workers import tracked_write
+    ref, rows = _chat_rows(runner, authority, key)
+    if not rows:
+        return 0
+    actor = SessionActor('messaging-control', authority.profile_id, frozenset({'session:control'}), 'queue')
+    authority.authorize(actor, ref, 'session:control')
+    stops = authority.sessions[ref.session_id].hold_stops
+    def released(stored):
+        if not session_queue_hold.release(authority, ref, stops=stops, stored=stored):
+            authority._schedule(ref)
+    await tracked_write(authority, lambda: authority.persistence.admissions.release_queue_hold(
+        epoch=authority.epoch, session_id=ref.session_id), released, ordered=True)
+    return sum(row.principal_id.startswith('messaging:') for row in rows)
+
+
 async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: bool) -> str:
     """``/queue run``: busy → interrupt the turn (which holds everything first), then restage; idle →
     restage. The running/command task's own drain then dispatches item 1 under a new generation."""
@@ -728,7 +860,15 @@ async def release(runner: Any, key: str, source: Any, adapter: Any, *, busy: boo
         await runner.async_session_store.clear_user_stopped(key, generation=generation)
         if runner._session_state(key).persistent.run_generation != generation:
             return t("gateway.queue.unavailable")
-    count = restage_held(runner, key, adapter)
+    authority = chat_authority(runner, source)
+    if authority is None:
+        count = restage_held(runner, key, adapter)
+    else:
+        try:
+            count = await _release_chat(runner, authority, key, busy)
+        except Exception:
+            logger.warning('Queue release failed for %s', key, exc_info=True)
+            return t('gateway.queue.unavailable')
     if count is not None:
         state.automatic_turns_paused = False
     if count is None:
