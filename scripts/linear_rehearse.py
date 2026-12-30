@@ -793,6 +793,8 @@ def quiet_sync_faults(rc: int, out: str, before: dict, after: dict) -> list:
     if {ref: found for ref, found in after.items() if found[1]} != refused:
         faults.append("the refused texts are not the ones from before")
     for (kind, key), (card, found) in after.items():
+        if kind == "card" and ("body", "egress:field_unapproved") in found:
+            allowed.add((card, "", ("", "linear_body_over_cap")))   # the line that names what holds its claim
         for code in found or after.get(("card", card), (card, []))[1]:   # what waits is refused with its card's code
             allowed |= {(on, f"{kind} {key}: ", code) for on in (key.split(">") if kind == "link" else [card])}
     said_of = re.findall(r"^(pending|conflict) (\S+): ((?:(?:card|comment|link) \S+: )?)(.*)$", out, re.MULTILINE)

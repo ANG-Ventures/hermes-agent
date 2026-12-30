@@ -5,7 +5,7 @@ import sys
 import time
 
 from hermes_cli import kanban_db as kb, kanban_linear_intake as kli, kanban_linear_out as lo, kanban_linear_quota as lq
-from hermes_cli import kanban_linear_parts as pt
+from hermes_cli import kanban_linear_holds as klh, kanban_linear_parts as pt
 from hermes_cli.kanban_linear_checkpoint import AS_OF, TEXTS
 
 
@@ -103,6 +103,13 @@ def flush_report(outs: dict, cards: list) -> tuple[str, int, int]:
     if waiting:
         lines += f"quota: {waiting} card(s) wait for a later run\n"
     return lines, failed, unsent
+
+
+def over_cap_bodies(conn, enr: dict, outs: dict) -> str:
+    """One more line, with a code of its own, for each card that a body over the size cap keeps from being claimed. After
+    the refusals: the scheduled job names a held card by the code of its last line, and one without a code as ``other``."""
+    return "".join(f"{lo.PENDING} {card}: {klh.BODY_OVER_CAP}\n" for card, out in outs.items()
+                   if out.status == lo.PENDING and klh.body_holds_claim(conn, card, enr))
 
 
 def bootstrapped(got: dict) -> str:
