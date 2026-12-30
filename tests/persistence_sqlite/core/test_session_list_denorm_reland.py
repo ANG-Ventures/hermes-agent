@@ -712,6 +712,7 @@ def test_every_message_insert_path_is_effective_last_active_adjacent():  # noqa:
         # and recomputes (strictly stronger than the monotonic bump) before returning.
         "conversation/_store/messages:_clone_message_rows",
         "conversation/_store/detached_results:_append_detached_result",
+        "conversation/_store/after_turn:_insert",
     }
     exempt = {
         # Repair probe, not a transcript writer (throwaway scratch copy).

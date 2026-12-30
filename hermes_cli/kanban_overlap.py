@@ -339,41 +339,45 @@ def record_overlaps(conn, task_id: str, hits: list[dict], *, now: int, append_ev
     })
 
 
-def overlap_hold_until(conn, task_id: str, requeue_kinds: Iterable[str]) -> Optional[int]:
+def overlap_hold_until(conn, task_id: str, requeue_kinds: Iterable[str], *,
+                       projected=None, detail=None) -> Optional[int]:
     """``hold_until`` of the card's newest overlap hold, unless an operator
     requeue verb landed after it (the session decided: run it).
 
     Only hold-bearing events count. A held card that a later card matches
     gets an informational ``overlap_detected`` event (no ``hold_until``);
     that event must not mask the hold (Prism P1 00beb1de4c64)."""
+    # A projected hold can outlive its event. Only a newer hold replaces it.
+    event_id, until = projected or (0, None)
     import json
 
-    row = None
-    until = None
     for cand in conn.execute(
         "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? "
-        "ORDER BY id DESC",
-        (task_id, OVERLAP_EVENT),
+        "ORDER BY id DESC", (task_id, OVERLAP_EVENT),
     ):
         try:
-            value = json.loads(cand["payload"] or "{}").get("hold_until")
+            data = json.loads(cand["payload"] or "{}")
+            value = data.get("hold_until")
         except (TypeError, ValueError, AttributeError):
             continue
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            row, until = cand, value
+            if cand["id"] > event_id:
+                event_id, until = cand["id"], int(value)
+                if detail is not None:
+                    detail.update(event_id=event_id, data=data)
             break
-    if row is None or until is None:
+    if until is None:
         return None
     kinds = tuple(requeue_kinds)
     if kinds:
         ph = ",".join("?" * len(kinds))
         later = conn.execute(
             f"SELECT 1 FROM task_events WHERE task_id = ? AND id > ? AND kind IN ({ph}) LIMIT 1",
-            (task_id, row["id"], *kinds),
+            (task_id, event_id, *kinds),
         ).fetchone()
         if later is not None:
             return None
-    return int(until)
+    return until
 
 
 def _hhmm(ts: int) -> str:

@@ -145,6 +145,28 @@ def read_session_row(session_id: str) -> Optional[dict]:
         raise SessionLookupError(f"state.db lookup for {session_id} failed: {exc}") from exc
 
 
+def read_routed_session_id(session_key: Optional[str]) -> Optional[str]:
+    """Blocking, READ-ONLY: the session the gateway routes ``session_key`` to now, or ``None``.
+
+    This is the chat's current session even after ``/resume``, which links no parent. A failed read
+    raises :class:`SessionLookupError`."""
+    if not session_key:
+        return None
+    try:
+        import json
+
+        from gateway.config import gateway_sessions_dir
+        from persistence_assembly import open_persistence_reader, profile_scope
+
+        home = profile_scope().profile_dir
+        scope = str(gateway_sessions_dir(home).resolve())
+        with open_persistence_reader(home) as store:
+            entry = store.routing.load_routing_entries(routing_scope=scope).get(session_key)
+        return json.loads(entry).get("session_id") if entry else None
+    except Exception as exc:
+        raise SessionLookupError(f"gateway route lookup for {session_key} failed: {exc}") from exc
+
+
 class HomeCache:
     """Per-card cache keyed ``(board, task_id, session_id)``: a re-homed card
     (new session_id) misses and re-resolves on the next tick."""

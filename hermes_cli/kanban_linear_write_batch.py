@@ -15,6 +15,26 @@ from hermes_cli import kanban_linear_out as lo
 _FULL_ERROR, _RATE_ERROR = re.compile(r"maximum of \d+ comments"), re.compile(r"rate ?limit")   # Linear's own words
 
 
+def mutation_order(queued: list, *, large: bool = False) -> list:
+    objects, last, commented = [], {}, set()
+    for n, (op, v) in enumerate(queued):
+        if op == "AttachmentCreate":
+            last[(v["input"]["issueId"], v["input"]["url"])] = n
+        else:
+            if large and op == "CommentCreate":
+                iid = v["input"]["issueId"]
+                if iid not in commented:
+                    # A comment may depend on a binding created in simulation. Send that full record first,
+                    # even if the size limit puts the comment in the next request.
+                    for key in [key for key in last if key[0] == iid]:
+                        objects.append(last.pop(key))
+                commented.add(iid)
+            elif large and op == "IssueUpdate":
+                commented.discard(v["id"])
+            objects.append(n)
+    return objects + sorted(last.values())
+
+
 class WriteBatch:
     """Mixed into ``LinearTransport``. ``turned_away``: the indexes in the last batch of the comments and links that the
     refused title or body of their card stopped, with nothing of them queued (t_96dcb9ca). ``put_back_refused``: of the
@@ -51,10 +71,9 @@ class WriteBatch:
                 and queued[n][0] == "CommentCreate" and queued[n][1]["input"]["issueId"] == issue}
 
     def _write_batch(self: Any, revs: list, failed: dict, owners: list, queued: list) -> bool:
-        from hermes_cli.kanban_linear_transport import _mutation_order
         if not queued:
             return False
-        queued, owners, order = self._split_records(queued, owners, _mutation_order(queued, large=self.large))
+        queued, owners, order = self._split_records(queued, owners, mutation_order(queued, large=self.large))
         requests = deque(self._write_requests(queued, order))
         while requests:
             op, doc, variables, alias_of = requests.popleft()

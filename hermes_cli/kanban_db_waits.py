@@ -1,9 +1,10 @@
-"""D2: project park and review waits. Read and settle explicit park waits."""
+"""D2: project park and review events into task_waits. Read and settle explicit park waits and track ready-card spawn holds."""
 from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
 import json
+import logging
 import re
 import sqlite3
 import time
@@ -13,6 +14,58 @@ from typing import Iterable, Optional
 from hermes_cli import record_switch
 from hermes_cli import kanban_records as records
 from hermes_cli.kanban_db_schedule import parse_until_iso
+
+HOST_TRANSIENT_REASON_RE = re.compile(
+    r"EAGAIN|Resource temporarily unavailable|BlockingIOError|Errno 35"
+    r"|process slots|out of process|maxprocperuid|fork\(?\)?:? "
+    r"(?:fails|failed|returns|Resource)|host_emergency|\bload1\b|host load",
+    re.IGNORECASE,
+)
+_log = logging.getLogger(__name__)
+
+
+def answer(question, task_id, legacy, typed, *, hold):
+    """Never consult the event fallback on a failed authoritative read."""
+    switch = mode()
+    if switch == 'off':
+        return legacy()
+    try:
+        result = typed()
+    except (records.RecordsUnreadable, sqlite3.Error) as exc:
+        _log.warning('waits %s %s %s unreadable: %s', switch, question, task_id, exc)
+        return hold if switch == 'on' else legacy()
+    if switch == 'on':
+        return result
+    old = legacy()
+    if old != result:
+        _log.warning('waits shadow difference: %s %s', question, task_id)
+    return old
+
+
+def park(conn, task_id):
+    return open_waits(conn, task_id, scope='park')
+
+
+def host_wait(conn, task_id, cutoff=None):
+    """A recovered host cannot clear a second park or a newer raw re-block."""
+    rows = park(conn, task_id)
+    if len(rows) != 1 or rows[0].kind != 'host_load' or (cutoff is not None and rows[0].opened_at > cutoff):
+        return None
+    wait = rows[0]
+    audit = conn.execute("SELECT changed_at, source FROM task_status_audit WHERE task_id=? "
+                         "AND new_status='blocked' AND old_status IS NOT new_status ORDER BY id DESC LIMIT 1",
+                         (task_id,)).fetchone()
+    if audit and (audit[0] > wait.opened_at or (audit[0] == wait.opened_at and audit[1] == 'unknown')):
+        return None
+    return wait
+
+
+def block_source(conn, task_id):
+    kinds = {wait.kind for wait in park(conn, task_id)}
+    if kinds == {'start_hold'}:
+        return 'initial_status'
+    return 'explicit' if kinds else None
+
 
 SCOPES = ("park", "review", "spawn")
 STATES = ("open", "satisfied", "released", "withdrawn")
@@ -156,9 +209,9 @@ def _read_open(conn, **filters):
 
 
 PARKED = ('blocked', 'scheduled')
-OPENERS = (*PARKED, 'gave_up', 'schedule_wake_set')
+OPENERS = (*PARKED, 'gave_up', 'schedule_wake_set', 'block_loop_detected')
 _EXITS = {'unblocked', 'promoted', 'promoted_manual', 'requeued', 'claimed', 'archived', 'completed',
-          'block_loop_detected', 'dependency_wait', 'review_requested', 'reopened', 'demoted', 'changes_requested'}
+          'dependency_wait', 'review_requested', 'reopened', 'demoted', 'changes_requested'}
 _LINE = re.compile(r'^[ \t]*unblock_when:[ \t]*(\S[^\r\n]*)$', re.M | re.I)
 _UNKNOWN = [('unknown', None, None)]
 _OPERATOR = {'start_hold', 'breaker', 'unknown', 'ruling', 'person_step', 'external', 'capability'}
@@ -177,18 +230,36 @@ def _predicate(spec, at):
     elif kind == 'ruling' and arg.strip():
         # A question id can be followed by a sentence explaining the block.
         return kind, _target(kind, arg.split()[0].rstrip('.,;')), None
-    elif kind not in _ONLY_SCOPE:
+    elif kind not in _ONLY_SCOPE and kind not in ('start_hold', 'host_load'):
         return (*parse_spec(spec), None)
     raise WaitRefused('invalid park predicate')
+
+
+def creation_hold(data):
+    # The reason alone is caller-controlled. Only pre-tag creation events
+    # lack every explicit block provenance field.
+    explicit = {'kind', 'source_status', 'recurrences', 'classified_in_place',
+                'requested_kind', 'rekind_reason'}
+    return data.get('source') == 'initial_status' or (
+        data.get('reason') == 'created with initial_status=blocked' and explicit.isdisjoint(data)
+    )
 
 
 def _specs(kind, data, body, at):
     if data.get('waits'):
         return [(name, _target(name, target), None) for name, target in data['waits']]
-    if data.get('source') == 'initial_status':
+    if kind == 'block_loop_detected':
+        questions = [spec for spec in _text_specs(at, data.get('reason')) if spec[0] in ('ruling', 'person_step')]
+        return questions or ([('person_step', 'triage', None)] if data.get('kind') == 'needs_input' else [])
+    if kind == 'blocked' and creation_hold(data):
         return [('start_hold', None, None)]
+    if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
+        return [('host_load', None, None), *_text_specs(at, data.get('reason'), body)]
     if kind == 'gave_up':
-        return [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
+        specs = [('breaker', data.get('trigger_outcome') or 'gave_up', None)]
+        if data.get('block_kind') == 'needs_input':
+            specs.append(('person_step', 'needs_input', None))
+        return specs
     wake = {'scheduled': 'until', 'schedule_wake_set': 'wake_at'}.get(kind)
     if wake and type(data.get(wake)) is int:
         timer = [('time', None, data[wake])]
@@ -196,7 +267,10 @@ def _specs(kind, data, body, at):
             # Only a deferred block declares an early release alongside its deadline.
             timer.extend(_text_specs(at, data.get('reason')))
         return timer
-    return _text_specs(at, data.get('reason'), body) or _UNKNOWN
+    specs = _text_specs(at, data.get('reason'), body)
+    if not specs and data.get('kind') == 'needs_input' and data.get('rekind_reason') != 'no_open_parent':
+        return [('person_step', 'needs_input', None)]
+    return specs or _UNKNOWN
 
 
 def _text_specs(at, reason, body=None):
@@ -231,9 +305,15 @@ def _text_specs(at, reason, body=None):
     return []
 
 
+def _counter_only(data):
+    return 'effective_limit' in data and not data.get('sticky') and not data.get('block_kind')
+
+
 def _operator_hold(name, data):
     from hermes_cli.kanban_pr_gate import owner_holds_unblock
 
+    if name == 'breaker':
+        return bool(data.get('block_kind'))
     return name in _OPERATOR or (name in ('pr_merged', 'pr_deployed') and owner_holds_unblock(data.get('reason')))
 
 
@@ -248,11 +328,17 @@ def _legacy_pr(name, source, opener):
 
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
-        open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
-                  reason=data.get('reason'), resume_status=data.get('source_status'),
+        wid = open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
+                  reason=data.get('reason', data.get('error')), resume_status=data.get('source_status'),
                   release_by='operator' if _operator_hold(name, data) else 'auto',
                   source=source, event_id=event_id, run_id=run_id,
                   opened_by=_PR_WRITER if name in ('pr_merged', 'pr_deployed') else None)
+        # Keep provenance across pruning without imposing a second, sticky limit.
+        if name == 'breaker' and _counter_only(data):
+            close_waits(conn, task_id, ids=[wid], state='released', closed_by='retry_limit')
+        if source == 'backfill' and event_id is not None:
+            conn.execute('UPDATE task_waits SET opened_at=(SELECT created_at FROM task_events WHERE id=?) WHERE id=?',
+                         (event_id, wid))
 
 
 def card_turn(conn: sqlite3.Connection, task_id: str) -> Optional[Wait]:
@@ -260,12 +346,11 @@ def card_turn(conn: sqlite3.Connection, task_id: str) -> Optional[Wait]:
 
 
 def _review_prs(conn, args):
-    # Only open PRs are indexed by card. Read merged history once per repair pass.
     first = {}
     for tid, repo, number, ended in conn.execute(
             "SELECT task_id,repo,number,ended_at FROM card_prs WHERE role='implements' "
             "AND (ended_at IS NULL OR end_reason='merged') "
-            "AND (?1 IS NULL OR task_id IN (SELECT value FROM json_each(?1))) "
+            "AND task_id IN (SELECT value FROM json_each(?)) "
             "ORDER BY ended_at IS NOT NULL,id", args):
         first.setdefault(tid, (repo, number, ended))
     return first
@@ -324,7 +409,10 @@ def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewe
             close_waits(conn, task_id, ids=[w.id for w in current], state='released')
         return True
     if reviewer is None:
-        reviewer = kb.get_task(conn, task_id).assignee
+        task = kb.get_task(conn, task_id)
+        if task is None:
+            return False
+        reviewer = task.assignee
     if prs is None:
         prs = _review_prs(conn, (json.dumps([task_id]),))
     spec = _review_spec(conn, task_id, reviewer, prs)
@@ -353,6 +441,71 @@ def _repair_reviews(conn, candidates, apply):
     prs = _review_prs(conn, (json.dumps(list(cards)),)) if cards else {}
     return [tid for tid, task in sorted(cards.items())
             if _review(conn, tid, task.status, apply=apply, reviewer=task.assignee, prs=prs)]
+
+
+def open_overlap(conn, task_id, event_id, data):
+    # Supersede the previous event; each matched card is a distinct target.
+    hits = data.get('overlaps')
+    if not isinstance(hits, list) or not hits or not all(
+            isinstance(hit, dict) and isinstance(hit.get('id'), str) and hit['id'] for hit in hits):
+        return  # Legacy events without a target remain on the event fallback.
+    close_waits(conn, task_id, scope='spawn', kind='overlap', state='withdrawn')
+    for hit in hits:
+        open_wait(conn, task_id, scope='spawn', kind='overlap', target=hit['id'],
+                  due_at=int(data['hold_until']), event_id=event_id, source='event')
+
+
+def spawn_deadline(conn, task_id, rows, now, kinds, writable):
+    """Trust projected holds even after pruning. Only import unrepresented events (until Z1)."""
+    from . import kanban_overlap as overlap
+    from .kanban_db_connect import write_txn
+
+    active = [r for r in rows if r.kind == 'overlap']
+    current = active[-1] if active else None
+    if current and not isinstance(current.due_at, int):
+        raise records.RecordsUnreadable('overlap wait missing deadline')
+    projected = (current.opened_event_id or 0, current.due_at) if current else None
+    event = {}
+    until = overlap.overlap_hold_until(conn, task_id, kinds, projected=projected, detail=event)
+    if event and until is not None and until > now:
+        if _represented(conn, task_id, event['event_id']):
+            return None
+        if writable:
+            with write_txn(conn, allow_nested=True):
+                # Do not resurrect a hold released while we waited for the writer.
+                latest = {}
+                if overlap.overlap_hold_until(conn, task_id, kinds, detail=latest) != until or latest != event:
+                    raise records.RecordsUnreadable('overlap changed during backfill')
+                if _represented(conn, task_id, event['event_id']):
+                    return None
+                open_overlap(conn, task_id, event['event_id'], event['data'])
+        return until
+    if current and writable and (until is None or until <= now):
+        close_waits(conn, task_id, ids=[r.id for r in active], state='released' if until is None else 'satisfied')
+    return until if until is not None and until > now else None
+
+
+def _represented(conn, task_id, event_id):
+    # Even a closed wait supersedes older holds left behind by event pruning.
+    return conn.execute("SELECT 1 FROM task_waits WHERE task_id=? AND scope='spawn' "
+                        "AND kind='overlap' AND opened_event_id>=? LIMIT 1", (task_id, event_id)).fetchone()
+
+
+def sync_spawn(conn, task_id, rows, hold):
+    """Run and PR ownership are live facts. Only write on a change, never per tick."""
+    from .kanban_db_connect import write_txn
+
+    active = [r for r in rows if r.kind in ('cooldown', 'pr_owner')]
+    if not hold and not active:
+        return
+    if hold and any((r.kind, r.target, r.due_at) == (hold['kind'], hold['target'], hold.get('due_at'))
+                    for r in active):
+        return
+    with write_txn(conn, allow_nested=True):
+        if active:
+            close_waits(conn, task_id, ids=[r.id for r in active], state='satisfied')
+        if hold:
+            open_wait(conn, task_id, scope='spawn', source='trigger', **hold)
 
 
 def _project(conn, fn, *args):
@@ -398,15 +551,42 @@ def on_event(conn, task_id, kind, payload, *, event_id, run_id, landing=None):
 
 def _event(conn, task_id, kind, data, event_id, run_id, landing):
     data = data if isinstance(data, dict) else {}
+    from . import kanban_db as kb, kanban_overlap as overlap
+
+    if (kind == overlap.OVERLAP_EVENT and isinstance(data.get('hold_until'), (int, float))
+            and not isinstance(data['hold_until'], bool)):
+        open_overlap(conn, task_id, event_id, data)
+    elif kind in kb._RESPAWN_GUARD_OPERATOR_REQUEUE_KINDS:
+        # Requeue can precede the first guard after cutover. Persist the release
+        # even if the requeue event itself is pruned before the hold event.
+        event = {}
+        until = overlap.overlap_hold_until(conn, task_id, (), detail=event)
+        if until and until > time.time() and not _represented(conn, task_id, event['event_id']):
+            open_overlap(conn, task_id, event['event_id'], event['data'])
+        close_waits(conn, task_id, scope='spawn', kind='overlap', state='released')
+    elif kind == 'respawn_guarded' and data.get('reason') == 'pr_owner_busy' and data.get('owner'):
+        sync_spawn(conn, task_id, open_waits(conn, task_id, scope='spawn'),
+                   dict(kind='pr_owner', target=data['owner']))
+    elif kind == 'pr_owner_reassigned' and data.get('to') == task_id:
+        active = open_waits(conn, task_id, scope='spawn')
+        close_waits(conn, task_id, ids=[r.id for r in active if r.kind == 'cooldown' or
+                                       (r.kind == 'pr_owner' and r.target == data.get('from'))], state='satisfied')
     status = landing or data.get('status_after') or data.get('status')
     if not status or kind in OPENERS:
         row = conn.execute('SELECT status, body FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not row:
             return
         status = status or row[0]
+    if kind == 'assigned' and data.get('assignee') and data.get('assignee') != data.get('from'):
+        # tasks.block_kind persists across unblocks for recurrence tracking.
+        automatic = [w.id for w in park(conn, task_id) if w.kind == 'breaker' and w.release_by == 'auto']
+        if automatic:
+            close_waits(conn, task_id, ids=automatic, state='released', closed_by='assigned')
     _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
             event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
-    if status not in PARKED:
+    if status != 'ready':
+        close_waits(conn, task_id, scope='spawn', state='released')
+    if status not in PARKED and status != 'triage':
         close_waits(conn, task_id, scope='park', state='released')
     elif kind == 'edited' and 'body' in data.get('fields', ()):
         # The dispatcher evaluates PR gates before its periodic repair pass.
@@ -417,6 +597,14 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if kind == 'blocked' and data.get('auto'):
             _, kind, data, _, _ = _current(conn, task_id, None)
         specs = _specs(kind, data, row[1], at)
+        if kind == 'scheduled' and data.get('waits') and len(specs) == 1 and specs[0][0] == 'event':
+            wid = open_wait(conn, task_id, scope='park', kind='event', target=specs[0][1])
+            conn.execute("UPDATE task_waits SET opened_event_id=?, opened_run_id=?, opened_at=?, "
+                         "resume_status=?, reason=?, source='declared' WHERE id=?",
+                         (event_id, run_id, at, data.get('source_status'), data.get('reason'), wid))
+            close_waits(conn, task_id, scope='park', state='withdrawn',
+                        ids=[wait.id for wait in park(conn, task_id) if wait.id != wid])
+            return
         carried = set(data.get('carried_wait_ids', ())) if kind == 'schedule_wake_set' else set()
         if carried:
             parked = open_waits(conn, task_id, scope='park')
@@ -447,7 +635,7 @@ def _current(conn, task_id, audit):
                 return sticky[0], kind, data, sticky[3], sticky[4]
             return sticky
         status = data.get('status_after')
-        if (status not in PARKED if status else kind in _EXITS):
+        if (status not in (*PARKED, 'triage') if status else kind in _EXITS):
             break
         if kind in OPENERS:
             if audit and (at < audit[0] or (at == audit[0] and audit[1] == 'unknown')):
@@ -463,7 +651,17 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=? AND new_status=? '
                          'AND old_status IS NOT new_status ORDER BY id DESC LIMIT 1', (task_id, status)).fetchone()
     eid, kind, data, at, run = _current(conn, task_id, audit)
-    specs = _specs(kind, data, body, at) if eid else _UNKNOWN
+    # Retention is not an exit. Preserve the original wait (including a deliberate
+    # close) unless a later status transition proves it belongs to an older park.
+    if eid is None and any(origin is not None and (not audit or opened > audit[0] or
+            (opened == audit[0] and audit[1] != 'unknown')) and not conn.execute(
+                'SELECT 1 FROM task_events WHERE id=?', (origin,)).fetchone()
+            for _, _, origin, opened, *_ in waits):
+        return False
+    if status == 'triage' and kind != 'block_loop_detected':
+        specs = []
+    else:
+        specs = _specs(kind, data, body, at) if eid else _UNKNOWN
     known = any(name != 'unknown' for name, _, _ in specs)
     replace = []
     missing = set(specs)
@@ -480,7 +678,10 @@ def _repair(conn, task_id, status, body, waits, *, apply):
                 missing.discard((name, target, due))
                 if closer == 'pr_gate' and state == 'satisfied':
                     settled.add((name, target, due))
-        elif stale or (writer in ('event', 'backfill') and (name == 'unknown' or eid)
+        elif (name == 'breaker' and writer in ('event', 'backfill') and kind == 'gave_up'
+              and (_counter_only(data) or (not data.get('block_kind') and release_by != 'auto'))):
+            replace.append(wid)
+        elif stale or (status == 'triage' and not specs) or (writer in ('event', 'backfill') and (name == 'unknown' or eid)
                        and (name, target, due) not in specs):
             replace.append(wid)
         elif release_by == 'auto' and (
@@ -493,7 +694,7 @@ def _repair(conn, task_id, status, body, waits, *, apply):
             missing.discard((name, target, due))
     # An edit can leave only previously settled merges. Give the ordinary
     # gate one retained predicate to recheck and perform the actual unblock.
-    if replace and set(specs) <= settled:
+    if replace and specs and set(specs) <= settled:
         missing.add(specs[0])
     if apply:
         if replace:
@@ -510,7 +711,7 @@ def reconcile(conn, candidates=None, *, apply=True):
     args = (json.dumps(candidates) if candidates is not None else None,)
     stale = [tid for tid, in conn.execute(
         "SELECT DISTINCT task_id FROM task_waits WHERE state='open' AND scope='park' "
-        "AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_id AND status IN ('blocked','scheduled')) "
+        "AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=task_id AND status IN ('blocked','scheduled','triage')) "
         " AND (?1 IS NULL OR task_id IN (SELECT value FROM json_each(?1))) ORDER BY task_id", args)]
     if apply:
         for tid in stale:
@@ -521,11 +722,11 @@ def reconcile(conn, candidates=None, *, apply=True):
             "SELECT w.task_id,w.id,w.kind,w.opened_event_id,w.opened_at,w.state,w.target,w.due_at,w.source,"
             "w.closed_by,w.release_by,w.opened_by "
             "FROM task_waits w JOIN tasks t ON t.id=w.task_id "
-            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled')"
+            "WHERE w.scope='park' AND t.status IN ('blocked','scheduled','triage')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
         by_card.setdefault(tid, []).append(wait)
     parked = stale + [tid for tid, status, body in conn.execute(
-        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled')"
+        "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled','triage')"
         " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
         if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
     return list(dict.fromkeys(parked + _repair_reviews(conn, candidates, apply)))
@@ -541,6 +742,10 @@ def pending_repairs(conn):
         if switch == 'on':
             raise
         records.failed('waits', exc)
+        # A long-lived connection can still carry the previous on-mode trigger.
+        # SQLite resolves its table even for unrelated status updates.
+        from hermes_cli import kanban_lifecycle_guards
+        kanban_lifecycle_guards.install(conn)
         return []
 
 

@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Tuple
 
 # Stale-module bridge: this module binds ``utils.mkstemp_beside`` at import time, so a fresh
 # import in a post-pull updater process (pre-handoff purge keeps root modules cached) dies
@@ -38,7 +38,7 @@ from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported
-from persistence.core.errors import SessionFileRefused
+from persistence.core.errors import CopyNotWhole, PersistenceError, SessionFileRefused
 from persistence_assembly import open_store_admin
 from sqlite_support import read_only_db_uri
 from hermes_cli.config_backend import drop_other_access, nixos_manages_config_mode
@@ -201,6 +201,22 @@ def before_store_publish(fn: Callable[[], None]):
         _before_store_publish.reset(token)
 
 
+def held_db_message(db: Path, waited_seconds: float, *, action: str = "restore") -> str:
+    """Why *action* could not use *db* for *waited_seconds*, naming the processes that have it open and what to do."""
+    from sqlite_support import describe_holder_pid
+
+    try:
+        admin = open_store_admin(db)
+        holders = [] if isinstance(admin, AdminUnsupported) else admin.foreign_holders()
+    except Exception as exc:  # health: allow BLE001 -- who holds it is extra; failing to find out must not replace the refusal
+        logger.warning("Could not look up what holds %s: %s", db, exc)
+        holders = []
+    named = ", ".join(describe_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
+    who = f"another process holds the database: {named}" if named else "a process that could not be named holds the database"
+    return (f"{db} stayed locked for {waited_seconds:g} s: {who}. Stop it (a gateway: `hermes gateway stop`) "
+            f"and run the {action} again")
+
+
 def _safe_restore_db(src: Path, dst: Path) -> bool:
     """Restore only while holding the destination authority's maintenance reservation.
 
@@ -271,14 +287,17 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
     process or in-process connection holds the file: replacing the inode
     under a live holder is the #90950 split-brain, so that branch fails
     closed (returns ``False``) and the caller reports the file as skipped.
+    A lock another connection keeps past this connection's busy timeout is
+    a live holder too: refused (``False``) with *dst* unchanged.
     Callers go through ``_safe_restore_db``, which validates *src* and holds
     the maintenance reservation around this publication.
     """
+    from hermes_cli.backup_sqlite import LOCK_WAIT_SECONDS, _lock_wait_guard, _SQLiteBackupTimeout
     from hermes_cli.sqlite_safe_read import connect_tracked
 
     dst_conn: Optional[sqlite3.Connection] = None
     try:
-        dst_conn = connect_tracked(str(dst), tracking_path=dst)
+        dst_conn = connect_tracked(str(dst), tracking_path=dst, timeout=LOCK_WAIT_SECONDS)
         # This connection checkpoints (TRUNCATE, then again at close) and rewrites every page of a possibly
         # live state.db: it needs the same macOS F_FULLFSYNC barrier as the owner's writer (t_e8c62e86).
         from sqlite_support import _apply_macos_checkpoint_barrier, _enforce_macos_synchronous_full
@@ -293,7 +312,12 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
             logger.debug("Pre-restore WAL checkpoint of %s skipped: %s", dst, exc)
         src_conn = sqlite3.connect(read_only_db_uri(src), uri=True)  # health: allow HX015 -- the backup being restored, not a live store
         try:
-            src_conn.backup(dst_conn)
+            try:
+                src_conn.backup(dst_conn, progress=_lock_wait_guard())
+            except _SQLiteBackupTimeout:  # no fallback: it would replace a file that is in use
+                dst_conn.close()
+                logger.error("Restore refused: %s", held_db_message(dst, LOCK_WAIT_SECONDS))
+                return False
         finally:
             src_conn.close()
         dst_conn.close()
@@ -398,34 +422,123 @@ def _restore_db_pages(src: Path, dst: Path) -> bool:
             return False
 
 
+_WHOLE_ATTEMPTS = 3  # fresh copies of a state.db whose home went on between its copy and that of a session file
+# The session files this copy-out run folded into the copy of ``state.db`` it made, as ``(home, session id)``; None
+# outside a run. Only those are left out of what the run writes.
+_FOLDED: ContextVar[Optional[set]] = ContextVar("session_files_folded_into_a_copy", default=None)
+
+
+@contextmanager
+def copy_out_run() -> Iterator[set]:
+    """One run of a command that copies a home out (a backup, a snapshot, an export, a pack). It leaves a session's
+    file out of what it writes only when it has itself folded that file into its copy of ``state.db``
+    (:func:`folded_into_copy`): the copy's own registry named it, never a look at the home's. Every other file under
+    ``sessions/<2 hex>/`` is carried as before this rule, whatever happened to the home between two steps of the run.
+    Yields the ``(home, session id)`` pairs folded so far."""
+    folded: set = set()
+    token = _FOLDED.set(folded)
+    try:
+        yield folded
+    finally:
+        _FOLDED.reset(token)
+
+
+def folded_into_copy(path: Path) -> bool:
+    """Whether ``path`` is the file (``<home>/sessions/<2 hex>/<id>.db``) of a session this run folded into its copy
+    of ``<home>/state.db``, so that the copy holds what the file held when it was fetched. False outside a run and
+    while nothing was folded, which is every home with no session in a file: no file is opened to tell."""
+    folded = _FOLDED.get()
+    if not folded or len(path.parts) < 4:
+        return False
+    home = path.parents[2]
+    return (home, path.stem) in folded and is_session_file(path.relative_to(home).as_posix())
+
+
+def whole_store_copy(copy_to: Callable[[Path], bool], src: Path, dst: Path) -> bool:
+    """Copy the store ``src`` to ``dst`` with ``copy_to`` (its admin's ``backup_to``). A ``state.db`` copy is then
+    brought to hold every session it says is in a file of its own (``StoreAdmin.make_whole``), each file fetched
+    from beside ``src``, which is only read; the sessions folded are noted for the run (:func:`copy_out_run`). A
+    copy that cannot be made whole is not kept: False with ``dst`` removed and the session and the reason printed
+    (as when no copy can be made, which is False too). A refusal that says the home went on between the two copies
+    starts again from a fresh copy, ``_WHOLE_ATTEMPTS`` times in all."""
+    for attempt in range(_WHOLE_ATTEMPTS):
+        if not copy_to(dst):
+            return False
+        if "state.db" not in (src.name, src.resolve().name):
+            return True
+        try:
+            copy = open_store_admin(dst, read_only=False, provider="sqlite")  # reads no configuration
+            if isinstance(copy, AdminUnsupported):
+                raise CopyNotWhole(None, "store", f"{dst} cannot be asked which sessions it says are in files")
+            done, folded = copy.make_whole(src.parent), _FOLDED.get()
+            if folded is not None:
+                folded.update((src.parent, session_id) for session_id in done.sessions)
+            return True
+        except (PersistenceError, OSError) as exc:
+            for side in ("", "-wal", "-shm", "-journal"):
+                dst.with_name(dst.name + side).unlink(missing_ok=True)
+            if isinstance(exc, CopyNotWhole) and exc.retry and attempt + 1 < _WHOLE_ATTEMPTS:
+                continue
+            session = getattr(exc, "session_id", None)
+            why = f"session {session!r}: {exc}" if session else str(exc)
+            print(f"  ⚠ Backup: {src} NOT captured, its copy does not hold every message: {why}")
+            logger.error("The copy of %s was not kept, it could not be made whole: %s", src, why)
+            return False
+    return False
+
+
 def quick_session_files(home: Path) -> list[str]:
-    """Every session's own SQLite file under *home* (``sessions/<2 hex>/<id>.db``, written under
-    ``persistence.provider: sqlite-sessions``), relative to it. While a session is in its file ``state.db`` lacks
-    every turn since it went there, so a quick snapshot of ``state.db`` alone would lose them on restore. None on
-    a home that never had one."""
+    """Every SQLite file in a shard of ``home`` (``sessions/<2 hex>/<name>.db``), relative to it: a session's own
+    file, or another program's database. None on a home that never had one."""
     return sorted(path.relative_to(home).as_posix() for path in (home / "sessions").glob("[0-9a-f][0-9a-f]/*.db")
                   if path.is_file() and not path.is_symlink())
 
 
 def quick_snapshot_entries(state_files, home: Path, manifest):
-    """What a quick snapshot goes through: ``state_files``, then the session files, which are one unit with
-    ``state.db``. They are left out, and that is said, when ``state.db`` did not reach ``manifest`` (over the size
-    cap, a failed copy): restored without it, an older copy of a file would take the place of the only copy of the
-    turns written since."""
+    """What a quick snapshot goes through: ``state_files``, then the files in the shards of ``sessions/``, but for
+    those this run folded into its copy of ``state.db`` (:func:`folded_into_copy`). What is left is carried as a
+    plain file: a session's file ``state.db`` does not name (one a restore or a fold left in its shard, which may
+    hold the only copy of its turns), another program's database. They are left out, and that is said, when
+    ``state.db`` did not reach ``manifest`` (over the size cap, a failed copy, a copy that could not be made
+    whole): the snapshot is then not a copy of the home's sessions at all."""
     yield from state_files
     session_files = quick_session_files(home)
     if "state.db" in manifest:
-        yield from session_files
+        yield from (rel for rel in session_files if not folded_into_copy(home / rel))
     elif session_files:
         print(f"  ⚠ Snapshot: {len(session_files)} session file(s) NOT captured: state.db was not, "
               "and they are restored only with it")
         logger.warning("Quick snapshot left out %d session file(s): state.db was not captured", len(session_files))
 
 
+def restorable_store_copy(src: Path, dst: Path) -> bool:
+    """False when ``dst``, the copy a snapshot took of the ``state.db`` at ``src``, is one no restore could read:
+    the first thing a restore reads of it is its runtime epoch (``restore_epoch_floor``), on a read-only
+    connection, and that read fails. The backup API copies pages and does not read them, so the copy of a store
+    whose schema is damaged is made without an error. Such a copy is removed: it is no recovery point, and
+    counted as one it would rotate the last readable snapshot out. One statement; what it left beside the copy is
+    taken away. Any other store, and a ``state.db`` with no epoch yet (an empty file), is restorable here."""
+    if "state.db" not in (src.name, src.resolve().name):
+        return True
+    made = [side for side in ("-wal", "-shm") if not os.path.lexists(f"{dst}{side}")]
+    try:
+        copy = open_store_admin(dst, read_only=True, provider="sqlite")
+        if not isinstance(copy, AdminUnsupported):
+            copy.restore_epoch_floor()
+        return True
+    except OSError as exc:
+        logger.error("The snapshot's copy of %s cannot be read as a database: %s", src, exc.__cause__ or exc)
+        dst.unlink(missing_ok=True)
+        return False
+    finally:
+        for side in made:
+            dst.with_name(dst.name + side).unlink(missing_ok=True)
+
+
 def snapshot_failure_level(exc: BaseException) -> int:
-    """How loud the failure of a sibling profile's pre-update snapshot is: WARNING for a profile set to session
-    files outside a lab home (no store of it opens, the staged copy's included, so it gets no snapshot); DEBUG
-    for any other, as before."""
+    """How loud the failure of a sibling profile's pre-update snapshot is: WARNING when the home the update runs
+    in is set to session files outside a lab home (no store opens under that configuration, so no profile gets a
+    snapshot); DEBUG for any other, as before."""
     refused = isinstance(exc, SessionFileRefused) and exc.reason == "lab"
     return logging.WARNING if refused else logging.DEBUG
 
@@ -462,34 +575,8 @@ def _named_session_files(door, root: Path, files) -> tuple[list[dict], list[str]
     return registry, why
 
 
-def seal_session_unit(manifest: dict, staging_dir: Path, failed_dbs: list, oversized) -> list[dict]:
-    """Make ``state.db`` and the session files of a snapshot one unit; the registry the staged ``state.db`` holds
-    (``_named_session_files``), which the snapshot's manifest carries as ``session_files``. The unit is published
-    only whole: when a file the staged ``state.db`` names is not staged (not there when it was copied, a link, over
-    the size cap, a copy that failed) or is another heat's, or any session file was missed, ``state.db`` and the
-    session files are taken back out, each reason is printed, and ``state.db`` is added to ``failed_dbs``.
-    Restored, such a ``state.db`` would name a file that is not there, or an unrelated later one."""
-    if "state.db" not in manifest:
-        return []
-    registry, why = _named_session_files(_session_door(staging_dir), staging_dir, manifest)
-    why += [f"{rel} was not copied" for rel in (*failed_dbs, *oversized) if is_session_file(rel)]
-    for rel in [rel for rel in manifest if rel == "state.db" or is_session_file(rel)]:
-        for side in ("-wal", "-shm"):  # what reading the staged copy left beside it
-            (staging_dir / (rel + side)).unlink(missing_ok=True)
-        if why:
-            (staging_dir / rel).unlink(missing_ok=True)
-            del manifest[rel]
-    if not why:
-        return registry
-    print("  ⚠ Snapshot: state.db and the session files NOT captured, they are restored only together: "
-          + "; ".join(why))
-    logger.error("Quick snapshot left out state.db and the session files: %s", "; ".join(why))
-    failed_dbs.append("state.db")
-    return []
-
-
 def is_session_file(rel: str) -> bool:
-    """Whether a quick-snapshot entry is one of :func:`quick_session_files`."""
+    """Whether a home-relative path is where a session's own file lies (``sessions/<2 hex>/<name>.db``)."""
     parts = Path(rel).parts
     return (len(parts) == 3 and parts[0] == "sessions" and len(parts[1]) == 2
             and all(c in "0123456789abcdef" for c in parts[1]) and parts[2].endswith(".db"))
@@ -629,7 +716,7 @@ def restore_session_files(meta: dict, entry_paths, home: Path, *, state_restored
 
 
 def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
-    """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed."""
+    """Publish one quick-snapshot file over ``dst``; False (logged, a database also printed) when refused or failed."""
     try:
         if dst.suffix == ".db":
             # Restore through SQLite backup API so live connections
@@ -640,6 +727,7 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
                 # Refused, failed, or source failed its integrity check:
                 # dst left as it was. Count as a failure, not a restore.
                 logger.error("Failed to restore %s: refused or source integrity check failed (see previous log)", rel)
+                print(f"  ⚠ Snapshot restore: {rel} was NOT restored (see logs)")
                 return False
         elif rel == "auth.json":
             # Refresh tokens for these OAuth providers rotate on use. A historical

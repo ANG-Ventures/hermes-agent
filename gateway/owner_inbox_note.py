@@ -2,7 +2,8 @@
 
 Asks live in the fleet's approvals ledger. When a message from an owner id (``gateway.owner_reach.owner_ids``) arrives
 in a chat that asked something, or in an ask's own forum post, the turn that reads the message also gets a note that
-names the open asks. The session decides whether the message answers one and closes it; nothing here closes an ask.
+names the open asks. The session decides whether the message answers one and closes it; nothing here closes an ask
+(``owner_inbox_fast_close`` closes the plain ones before any turn).
 
 A turn-opening message and a queued follow-up get the note as a sidecar note (``run_turn_prepare``, ``run_turn``). A
 message steered into a running turn has no sidecar, so its note is staged on the event and joins the steered text in
@@ -46,7 +47,7 @@ async def lookup(runner: Any, event: Any) -> str:
         async with asyncio.timeout(LOOKUP_CAP_S):
             async with runner._async_profile_scope_for_source(event.source):
                 enabled, redact_pii = await asyncio.to_thread(_settings, event.source.platform)
-            return _render(await _open_asks(str(event.source.chat_id)), event, redact_pii) if enabled else ""
+            return _render(await open_asks(str(event.source.chat_id)), event, redact_pii) if enabled else ""
     except Exception as exc:  # health: allow BLE001 -- the note is optional; the owner's turn must run without it
         logger.debug("owner inbox: no note, the open asks could not be read: %r", exc)
         return ""
@@ -81,13 +82,18 @@ def _settings(platform: Any) -> tuple[bool, bool]:
     return is_truthy_value(inbox.get("note"), default=True), _should_redact_pii(platform, redact)
 
 
-async def _open_asks(chat_id: str) -> list[dict]:
+async def start_approve(*args: str) -> asyncio.subprocess.Process:
+    """The fleet's ``approve.py`` with *args*, its stdout piped."""
     from terminal_backends.local import hermes_subprocess_env
     from hermes_constants import get_default_hermes_root
     script = get_default_hermes_root() / "scripts" / "approvals" / "approve.py"
-    proc = await asyncio.create_subprocess_exec(
-        sys.executable, str(script), "open-for-chat", "--chat", chat_id, "--json", stdin=asyncio.subprocess.DEVNULL,
+    return await asyncio.create_subprocess_exec(
+        sys.executable, str(script), *args, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, env=hermes_subprocess_env())
+
+
+async def open_asks(chat_id: str) -> list[dict]:
+    proc = await start_approve("open-for-chat", "--chat", chat_id, "--json")
     try:
         out, _ = await asyncio.wait_for(proc.communicate(), timeout=LOOKUP_CAP_S)
     finally:
@@ -105,12 +111,13 @@ def _render(asks: list[dict], event: Any, redact_pii: bool) -> str:
     source = event.source
     chat_id = str(source.chat_id)
     names = [f"{ask['id']} ({_problem(ask)})" for ask in asks]
-    here = [ask["id"] for ask in asks if _forum_post(ask) == chat_id]
+    here = [ask["id"] for ask in asks if forum_post(ask) == chat_id]
     via = "forum" if len(here) == len(asks) else "<forum|chat>" if here else "chat"
     known = event.message_id and not redact_pii
     message = f"{source.platform.value}:{chat_id}:{event.message_id}" if known else "<platform:chat:message id>"
     note = (f"Open inbox asks for this chat: {', '.join(names)}. If this message answers one, run approve.py close "
-            f"--id <id> --via {via} --source-msg {message} with his exact words; if he asks for more, approve.py "
+            f"--id <id> --via {via} --source-msg {message} --reading <the option key you read in his words, yes or no "
+            "for an approval>, once for each ask it answers; if he asks for more, approve.py "
             "needs-info. If it answers none, do nothing.")
     for ask_id in here:
         note += f" This thread IS ask {ask_id}: his message here is about that ask."
@@ -121,5 +128,5 @@ def _problem(ask: dict) -> str:
     return " ".join(str(ask.get("problem") or "").split())[:PROBLEM_CHARS].translate(_NO_BRACKETS)
 
 
-def _forum_post(ask: dict) -> str:
+def forum_post(ask: dict) -> str:
     return str(((ask.get("surfaces") or {}).get("forum") or {}).get("post_id") or "")

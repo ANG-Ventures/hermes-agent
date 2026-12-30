@@ -393,7 +393,8 @@ async def ask(host, held, kind):
 @pytest.mark.parametrize("kind", ["approval", "confirm", "clarify"])
 async def test_a_question_has_the_native_card_and_buttons_that_stay(kind, native, held, host):
     on_native, on_held = await ask(native, native, kind), await ask(host, held, kind)
-    assert on_held.embed.title == on_native.embed.title
+    assert getattr(on_held.embed, "title", None) == getattr(on_native.embed, "title", None)
+    assert (on_held.embed is None) is (kind == "clarify")
     assert [b.label for b in on_held.view.children] == {
         "approval": ["Allow Once", "Allow Session", "Always Allow", "Deny"],
         "confirm": ["Approve Once", "Always Approve", "Cancel"],

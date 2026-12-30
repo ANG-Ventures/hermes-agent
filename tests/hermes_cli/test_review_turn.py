@@ -40,6 +40,11 @@ def approve(c, tid, pr="o/r#11"):
         {"verdict": "APPROVE", "head_sha": "a" * 40, "pr": pr}))
 
 
+def test_review_missing_task_writes_nothing(c):
+    assert waits._review(c, "t_deadbeef", "review", apply=True) is False
+    assert c.execute("SELECT count(*) FROM task_waits").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 def test_approval_sendback_and_new_episode(c, home, mode):
     rec.switch(home, waits=mode, reviews="on", prs="shadow")
@@ -59,6 +64,24 @@ def test_approval_sendback_and_new_episode(c, home, mode):
     turn(c, tid, "verdict", "human:two")
     assert kb.complete_task(c, tid, summary="done")
     assert waits.card_turn(c, tid) is None
+
+
+def test_review_lookup_skips_unrelated_merged_history(c):
+    tid = review(c, pr_url=[f"https://github.com/ANG-Ventures/hermes-home/pull/{n}" for n in (21, 22)])
+    c.execute(
+        "INSERT INTO card_prs(task_id,repo,number,role,source,created_at,ended_at,end_reason) "
+        "SELECT 'other','o/r',value,'implements','verb',1,2,'merged' FROM json_each(?)",
+        (json.dumps(list(range(1, 10001))),),
+    )
+    # Count VM work, not elapsed time: a scan costs over 1,000 callbacks.
+    callbacks = []
+    c.set_progress_handler(lambda: callbacks.append(1) or 0, 100)
+    try:
+        prs = waits._review_prs(c, (json.dumps([tid]),))
+    finally:
+        c.set_progress_handler(None, 0)
+    assert prs == {tid: ("ang-ventures/hermes-home", 21, None)}
+    assert len(callbacks) < 20
 
 
 def test_hold_assignment_and_review_claim_return(c, monkeypatch):

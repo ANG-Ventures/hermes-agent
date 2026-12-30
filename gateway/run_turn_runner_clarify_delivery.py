@@ -16,6 +16,7 @@ import logging
 import time
 from typing import Any, Callable, Optional
 
+from agent.i18n import t
 from gateway import ask_store, owner_reach
 from gateway.config import Platform
 from gateway.owner_reach import Asked
@@ -67,6 +68,11 @@ def headless_reply(runner, *, finite: bool) -> Optional[dict]:
     return nobody_to_ask_reply(runner)
 
 
+def has_skip_button(adapter) -> bool:
+    """The adapter's own clarify card carries a Skip button, so the question needs no "Reply skip" line."""
+    return getattr(adapter, "clarify_has_skip_button", False) is True
+
+
 def text_fallback_coro(adapter, **send_kwargs):
     """The base numbered-text ``send_clarify`` as a fresh coroutine, or ``None`` when the adapter has
     no native override — its ``send_clarify`` already IS the text path, so retrying it would only
@@ -78,7 +84,21 @@ def text_fallback_coro(adapter, **send_kwargs):
         return None
     # A human-decision prompt: Telegram's "important" mode must push it, not deliver it silently (#132516).
     metadata = {**(send_kwargs.pop("metadata", None) or {}), "is_approval_prompt": True}
+    if has_skip_button(adapter):  # plain text has no button, so it says how to skip
+        send_kwargs["question"] += f"\n{t('gateway.clarify.skip_hint')}"
     return BasePlatformAdapter.send_clarify(adapter, metadata=metadata, **send_kwargs)
+
+
+def retire_card(adapter, clarify_id: str, response: str, answered: bool):
+    """The coroutine that ends *adapter*'s native card once its wait is over, or None when it keeps no card. Also after an
+    answer: one given in another viewer reached no button here. The adapter ignores a card a tap already ended."""
+    from approval.clarify_gateway import SKIP_WORD, SKIPPED
+    retire = getattr(type(adapter), "retire_clarify_card", None)
+    if not callable(retire):
+        return None
+    notice = (t("gateway.clarify.answered", response=SKIP_WORD if response == SKIPPED else response) if answered
+              else t("gateway.clarify.expired"))
+    return retire(adapter, clarify_id, notice)
 
 
 def _abort_for_outcome(outcome: str, *, session_key: str, clarify_mod) -> Optional[str]:

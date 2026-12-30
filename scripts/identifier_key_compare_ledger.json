@@ -607,11 +607,6 @@
    "why": "git object ids are hex and case-insensitive; lowercasing canonicalizes the PR head sha before the exact == compare against the resolved seen sha, so byte-exact would split one commit in two.",
    "where": "hermes_cli/kanban_handback_new_head.py:195 read_view (no-op handback, t_f716021d)"
   },
-  "hermes_cli/kanban_pr_freshness.py::_owns_draft::fold::repo::return branch_names_card(head_ref, task_id) and ref.repo.casefold() in worker_draft_repos()": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), and worker_draft_repos() folds its set the same way, so the folded repo IS the canonical key; byte-exact would miss a worker-draft repo written in another case.",
-   "where": "hermes_cli/kanban_pr_freshness.py:309 _owns_draft"
-  },
   "hermes_cli/kanban_pr_freshness.py::_unread_refuses::fold::repo::if ref.repo.casefold() not in worker_draft_repos():": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive, and worker_draft_repos() casefolds its set, so the casefolded repo is the canonical key (same as _owns_draft). A byte-exact compare would let an unreadable PR in a listed repo written in another case (o/r vs O/R) fail open, which is the hermes-home#8231 draft-to-review hole this refusal closes.",
@@ -626,11 +621,6 @@
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded repo (or (repo, number) tuple) IS the canonical key; byte-exact would split one repo/PR in two.",
    "where": "hermes_cli/kanban_sign_grants.py:145 _pr_keys"
-  },
-  "hermes_cli/kanban_sign_grants.py::card_pr_keys::fold::repo::return {f\"{repo.lower()}#{number}\" for repo, number in card_prs(card)}": {
-   "verdict": "kept",
-   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded repo (or (repo, number) tuple) IS the canonical key; byte-exact would split one repo/PR in two.",
-   "where": "hermes_cli/kanban_sign_grants.py:168 card_pr_keys"
   },
   "hermes_cli/kanban_sign_grants.py::authored_pr_keys::sql::metadata LIKE::f\"SELECT metadata FROM task_runs WHERE profile IN ({marks}) AND metadata LIKE ?\",": {
    "verdict": "kept",
@@ -731,6 +721,21 @@
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive. The folded PrRef only asks _deploy_checks whether the repo has a deploy tree, and deploy_tree_for looks it up in DEPLOY_TREES by the same lower-case key; the wait target itself keeps `ref` as written.",
    "where": "hermes_cli/kanban_db_waits.py:213 _text_specs"
+  },
+  "hermes_cli/kanban_db.py::link_tasks::sql::released_why NOT LIKE::\"SELECT 1 FROM task_link_releases WHERE parent_id=? AND child_id=? AND released_why NOT LIKE 'shadow:%'\",": {
+   "verdict": "kept",
+   "why": "`shadow:` is a constant marker, not a key: kanban_after_merge._release is the only writer of released_why and prepends that exact lower-case literal in shadow mode. The pattern has no `_` and one trailing `%`, so it is a plain prefix test; the parent and child ids in the same statement are compared with `=`.",
+   "where": "hermes_cli/kanban_db.py:8967 link_tasks"
+  },
+  "hermes_cli/kanban_open_pr.py::find_done_with_open_pr::fold::repo::known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would list a PR the card's typed ending already covers a second time.",
+   "where": "hermes_cli/kanban_open_pr.py:1143 find_done_with_open_pr"
+  },
+  "hermes_cli/kanban_open_pr.py::find_done_with_open_pr::fold::repo::refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]": {
+   "verdict": "kept",
+   "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would list a PR the card's typed ending already covers a second time.",
+   "where": "hermes_cli/kanban_open_pr.py:1144 find_done_with_open_pr"
   }
  }
 }

@@ -22,7 +22,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_attrs as kattrs, kanban_db_waits as kwaits
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli.kanban_constants import HOME_GUARDED_ACTIONS as _HOME_GUARDED_ACTIONS
 from hermes_cli.kanban_lazy import Module, handler as _lazy_handler
@@ -479,8 +478,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 return recovered
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:   # linear-sync --dry-run, linear-secrets, comment-archive open their board themselves: no init or migration here
-            if not read_only and action not in ("linear-secrets", "comment-archive") and not (
+        try:   # linear-sync --dry-run, linear-secrets, comment-archive, landing-undo open their boards themselves: no init here
+            if not (read_only or getattr(args, "records_undo", False) or action in ("linear-secrets", "comment-archive")) and not (
                     action == "linear-sync" and getattr(args, "dry_run", False)):
                 with kb.connect_closing():
                     pass
@@ -632,8 +631,6 @@ def _run_linear_verb(action: str, args: argparse.Namespace, handler) -> int:
 _SLASH_SESSION_ID: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "kanban_slash_session_id", default=None
 )
-# True inside run_slash: a /kanban call has no body stream, so ``edit --body-file -`` is refused there.
-_IN_SLASH: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_in_slash", default=False)
 
 
 def _caller_session_id() -> Optional[str]:
@@ -1047,18 +1044,6 @@ def _warn_if_silent_create(auto_subscribed: bool) -> None:
     print(_SILENT_CREATE_WARNING, file=sys.stderr)
 
 
-def _read_body_file(path: str) -> str:
-    """Read a card/comment body from ``path`` (``-`` = stdin).
-
-    Shell callers pass markdown through ``--body-file`` / a quoted heredoc
-    instead of a double-quoted argv string, where backticks and ``$(...)``
-    are executed by the shell as command substitution (t_f7e11e44).
-    """
-    if path == "-":
-        return sys.stdin.read()
-    return Path(path).expanduser().read_text(encoding="utf-8-sig")
-
-
 def _cmd_create(args: argparse.Namespace) -> int:
     from agent.delegation_context import is_dispatcher_owned_worker_context
     from hermes_cli import kanban_worker_policy as _kwp
@@ -1090,7 +1075,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
         if args.body is not None:
             return kvi.refuse("create", "--body and --body-file are mutually exclusive")
         try:
-            args.body = _read_body_file(body_file)
+            args.body = kvi.read_input(body_file)
         except OSError as exc:
             return kvi.refuse("create", f"--body-file: {exc}")
     else:
@@ -1839,7 +1824,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
             if recovered is not None:
                 return recovered
             return _err(f"no such task: {args.task_id}")
-        records = {key: rows for key in ("waits", "attrs") if (rows := _record_rows(conn, args.task_id, key))}
+        records = {key: rows for key in ("waits", "attrs") if (rows := kb.card_records(key, [args.task_id], conn=conn))}
         comments = kb.SqliteRecordStore(conn).list_comments(args.task_id)
         events = kb.SqliteRecordStore(conn).list_events(args.task_id)
         parent_links = kb.SqliteRecordStore(conn).parent_links(args.task_id)
@@ -3206,7 +3191,7 @@ def _cmd_placement(args: argparse.Namespace) -> int:
         return _err(f"placement --fleet: cannot read {root / 'config.yaml'}: {exc}")
     kcfg = (root_cfg or {}).get("kanban") if isinstance(root_cfg, dict) else None
     gate_path = getattr(args, "gate", None)
-    rep = kpv.compute(root, boards=kpv.live_boards(), gate_state=_klg.read_state(gate_path),
+    rep = kpv.compute(root, boards=kpv.live_boards(), gate_state=_klg.read_state(gate_path and os.path.expanduser(Path(gate_path))),
                       kanban_cfg=kcfg if isinstance(kcfg, dict) else {})
     if getattr(args, "json", False):
         _print_json(rep)
@@ -3525,7 +3510,7 @@ def _cmd_comment(args: argparse.Namespace) -> int:
       Saying "unknown" is the honest answer, and it is what the tri-state
       contract elsewhere in this codebase already does.
     """
-    body, error = kvi.resolve_text(args, "comment", words_attr="text")
+    body, error = kvi.resolve_text(args, "comment")
     if getattr(args, "why", False):
         with kbc.connect_closing() as conn:
             print(kvi.why_report(conn, "comment", args.task_id,
@@ -3885,7 +3870,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     ids, rc = _require_ids(args)
     if rc:
         return rc
-    summary, text_error = kvi.resolve_text(args, "complete", alias_attr="summary")
+    summary, text_error = kvi.resolve_text(args, "complete")
     json_meta, json_error = _json_alias(args, "metadata")
     if getattr(args, "why", False):
         problems = [e for e in (text_error, json_error) if e]
@@ -4097,11 +4082,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     if body_file is not None:
         if body is not None:
             return _err("kanban edit: --body and --body-file are mutually exclusive", 2)
-        if body_file == "-" and _IN_SLASH.get():
-            # /kanban has no body stream: stdin is the gateway's / slash worker's own pipe.
-            return _err("kanban edit: '--body-file -' (stdin) is not available from /kanban; pass a file path", 2)
         try:
-            body = _read_body_file(body_file)
+            body = kvi.read_input(body_file)
         except OSError as exc:
             return _err(f"kanban edit: --body-file: {exc}", 2)
     do_result = result is not None
@@ -4142,7 +4124,7 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     studio_pin_ok = (getattr(args, "studio_pin_ok", None) or "").strip()
     if studio_pin_ok and kb.asked_from_gateway():  # operator flag, as on create
         return _err("kanban edit: --studio-pin-ok is an operator CLI flag; run it from a terminal", 2)
-    studio_pin = _ksbp.refusal(body) if body is not None else None
+    from hermes_cli.kanban_records import placement_attrs_for_edit
     from hermes_cli import kanban_retired_repo as _krr
     retired_ok = (getattr(args, "retired_repo_ok", None) or "").strip()
     if retired_ok and (kb.asked_from_gateway() or WEB_CHAT_SURFACE.get()
@@ -4159,13 +4141,12 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
     rc = 0
     with kbc.connect_closing() as conn:
-        if studio_pin:
-            # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).
-            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
-            if old is None or _ksbp.verdict(old.body) is not None:
-                studio_pin = None
-            elif not studio_pin_ok:
-                return _err(f"kanban edit: {studio_pin}", 2)
+        refusal, studio_pin = _ksbp.edit_preflight(
+            body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
+            lambda: placement_attrs_for_edit(conn, args.task_id),
+        )
+        if refusal:
+            return _err(f"kanban edit: {refusal}", 2)
         if retired:
             # Same rule (t_40cfe0c3): refuse only an edit that ADDS a retired Repo: slug the old body lacked.
             old = kb.SqliteRecordStore(conn).get_task(args.task_id)
@@ -4294,7 +4275,7 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
 
 
 def _cmd_block(args: argparse.Namespace) -> int:
-    reason, text_error = kvi.resolve_text(args, "block", words_attr="reason")
+    reason, text_error = kvi.resolve_text(args, "block")
     if getattr(args, "why", False):
         with kbc.connect_closing() as conn:
             print("\n\n".join(kvi.why_report(conn, "block", tid, [text_error] if text_error else [])
@@ -4469,66 +4450,11 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     return 0 if not failed else 1
 
 
-def _record_rows(conn, tid, table):
-    from hermes_cli import kanban_records
-    try:
-        return kwaits.open_waits(conn, tid) if table == 'waits' else kattrs.read_attrs(conn, tid)
-    except kanban_records.RecordsAbsent:
-        return ()  # read-only show on a pre-records board
-
-
 def _cmd_records_input(args):
-    table, parts = args.kanban_action, args.parts
-    with kb.connect_closing() as conn:
-        if getattr(args, 'check', False) and not parts:
-            for row in conn.execute("SELECT id FROM tasks WHERE status IN ('blocked','scheduled') "
-                                    "AND NOT EXISTS (SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id "
-                                    "AND w.scope='park' AND w.state='open') ORDER BY id"):
-                print(row[0])
-            return 0
-        if len(parts) == 1:
-            for row in _record_rows(conn, parts[0], table):
-                print(row)
-            return 0
-        if os.environ.get('HERMES_KANBAN_TASK'):
-            return _err(f'kanban {table} writes are orchestrator-only')
-        if table == 'waits' and kwaits.mode() != 'on':
-            return _err('wait changes require records.waits: on')
-        with kb.write_txn(conn):
-            if table == 'waits' and len(parts) == 2 and parts[0] == 'close':
-                wid = int(parts[1])
-                row = conn.execute("SELECT task_id FROM task_waits WHERE id=? AND state='open'", (wid,)).fetchone()
-                if not row or not (args.reason or '').strip():
-                    raise ValueError('waits close needs an open id and --reason')
-                tid = row[0]
-                kb.check_home_session(conn, tid, 'unblock')
-                kwaits.close_waits(conn, tid, state='released', ids=[wid], evidence=args.reason,
-                                   closed_by=_profile_author())
-                print(wid)
-                return 0
-            if len(parts) < 3:
-                raise ValueError('expected verb CARD value')
-            op, tid, *values = parts
-            kb.check_home_session(conn, tid, 'unblock')
-            if not kb.get_task(conn, tid):
-                raise ValueError(f'unknown card {tid}')
-            if table == 'waits' and op == 'open' and len(values) == 1:
-                kind, target = kwaits.parse_spec(values[0])
-                actor = (args.on or '').strip() or None
-                if kind == 'verdict' and not actor:
-                    raise ValueError('verdict needs --on ACTOR')
-                wid = kwaits.open_wait(conn, tid, scope=kwaits._ONLY_SCOPE.get(kind, 'park'),
-                                       kind=kind, target=target, on_actor=actor,
-                                       release_by='operator' if kind in kwaits._OPERATOR else 'auto')
-                print(wid)
-            elif table == 'attr' and op in ('set', 'rm') and len(values) == 2:
-                name, value = values
-                flag = {'work_kind': 'kind', 'scope_path': 'scope'}.get(name, name)
-                if flag not in kb.CARD_FLAGS:
-                    raise ValueError(f'unknown flag attribute {name}')
-                kb.apply_card_flags(conn, tid, kb.card_flags({flag: value}), remove=op == 'rm')
-            else:
-                raise ValueError(f'invalid {table} command')
+    for row in kb.card_records(args.kanban_action, args.parts, check=getattr(args, 'check', False),
+                               reason=getattr(args, 'reason', None), on=getattr(args, 'on', None),
+                               author=_profile_author()):
+        print(row)
     return 0
 
 
@@ -4654,7 +4580,7 @@ def _cmd_reopen(args: argparse.Namespace) -> int:
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
     tid = args.task_id
-    summary, text_error = kvi.resolve_text(args, "request-review", alias_attr="summary")
+    summary, text_error = kvi.resolve_text(args, "request-review")
     summary = summary or None
     json_meta, json_error = _json_alias(args, "metadata")
     if getattr(args, "why", False):
@@ -4731,7 +4657,7 @@ def _cmd_sendback(args: argparse.Namespace) -> int:
 
 def _cmd_request_changes(args: argparse.Namespace) -> int:
     tid = args.task_id
-    reason, text_error = kvi.changes_text(args, in_slash=_IN_SLASH.get())
+    reason, text_error = kvi.resolve_text(args, "request-changes")
     reason = reason or ""
     operator = (getattr(args, "operator", None) or "").strip() or None
     rc = _resolve_change_coverage(args, tid, reason, text_error, operator)
@@ -6572,11 +6498,11 @@ def run_slash(rest: str, *, session_id: Optional[str] = None, chat_admin: Option
     # A typed CLI/TUI ``/kanban`` is hand-typed (D-O2, t_6281f908); the
     # gateway's in-process call is classified as ``gateway`` before this.
     hand = kb.HAND_TYPED_SLASH.set(True)
-    in_slash = _IN_SLASH.set(True)
+    in_slash = kvi.IN_SLASH.set(True)
     try:
         return _run_slash(rest, chat_admin=chat_admin, chat_admin_key=chat_admin_key)
     finally:
-        _IN_SLASH.reset(in_slash)
+        kvi.IN_SLASH.reset(in_slash)
         kb.HAND_TYPED_SLASH.reset(hand)
         _SLASH_SESSION_ID.reset(token)
 

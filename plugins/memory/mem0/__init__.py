@@ -1617,8 +1617,7 @@ class Mem0MemoryProvider(MemoryProvider):
         # add(timestamp=...)). See _turn_provenance.
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
         # attribute_turns (default OFF): a captured turn's text starts with its surface and sender.
-        self._attribute_lane = (attribution.lane_of(kwargs)
-                                if self._truthy(self._config.get("attribute_turns", False)) else None)
+        self._attribute_lane = attribution.lane_of(kwargs) if self._truthy(self._config.get("attribute_turns", False)) else None
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -2747,7 +2746,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
-                  turn_is_machinery: bool = False) -> None:
+                  turn_is_machinery: bool = False, turn_speakers: Optional[List[Dict[str, Any]]] = None,
+                  turn_shared: bool = False) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2767,8 +2767,7 @@ class Mem0MemoryProvider(MemoryProvider):
         #   - if the USER side alone exceeds the cap -> skip (true poison prompt, can't succeed), else
         #   - keep the turn but TRUNCATE the assistant side to the remaining budget, preserving the
         #     user fact while staying under the provider's malformed-payload ceiling.
-        user_content = user_content or ""
-        assistant_content = assistant_content or ""
+        user_content, assistant_content = user_content or "", assistant_content or ""
         if len(user_content) > _CAPTURE_MAX_TURN_CHARS:
             logger.debug("mem0 sync_turn: user content exceeds capture size cap (%d chars) — skipped",
                          len(user_content))
@@ -2790,8 +2789,9 @@ class Mem0MemoryProvider(MemoryProvider):
                 logger.debug("mem0 capture provenance skipped: %s", e)
                 provenance = None
             attributed = {}
-            if self._attribute_lane:
-                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery)
+            if self._attribute_lane:   # after the size cap: names and "> " never cost a turn its place or its reply
+                user_content = attribution.user_side(user_content, turn_speakers, shared=turn_shared)
+                attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery, speakers=turn_speakers)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,
                                   session_id=session_id or "default",
@@ -2838,12 +2838,12 @@ class Mem0MemoryProvider(MemoryProvider):
         if side._is_breaker_open() and not (tool_name in ("memory_forget", "memory_delete") and self._window_open()) and not (
                 tool_name in ("memory_forget", "memory_delete") and self._save_waits(args)):
             if tool_name == "memory_conclude" and args.get("conclusion"):
-                queued = self._queue_conclude(args["conclusion"], "circuit breaker open")
-                if queued is not None:
+                if (queued := self._queue_conclude(args["conclusion"], "circuit breaker open")) is not None:
                     return queued
             left = max(0, int(side._breaker_open_until - time.monotonic()))
+            store = self._host if side is self else str((self._config or {}).get("hindsight_host") or "").strip()
             return tool_error(
-                f"memory store is DOWN ({self._host or 'mem0 cloud'}: {side._consecutive_failures} "
+                f"memory store is DOWN ({_url_origin(store) if store else 'mem0 cloud'}: {side._consecutive_failures} "
                 f"consecutive failures; not retried for {left}s). This is NOT an empty result: "
                 f"memories exist but cannot be read now. Tell the user memory is unavailable; "
                 f"do not answer as if nothing was stored."
