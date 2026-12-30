@@ -15,18 +15,18 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_RUNNER = _REPO_ROOT / "scripts" / "run_tests_parallel.py"
+from tests.scripts.test_run_tests_parallel import _probe_root
 
 
 def _run(tmp: Path, *files: Path, extra=()):
     out = tmp / "junit"
+    root = _probe_root(tmp)  # the runner writes its duration cache into its own checkout
     proc = subprocess.run(
-        [sys.executable, str(_RUNNER), "-j", "2", "--file-timeout", "60",
+        [sys.executable, str(root / "scripts" / "run_tests_parallel.py"), "-j", "2", "--file-timeout", "60",
          "--file-retries", "0", "--junit-dir", str(out),
          "--result-file", str(out / "slice-result.json"),
          "--files", ":".join(str(f) for f in files), *extra],
-        cwd=_REPO_ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, timeout=120,
     )
     return proc, out

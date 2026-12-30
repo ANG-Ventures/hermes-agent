@@ -15,18 +15,33 @@ changes no decision, so every write here is best-effort.
 Rotation: the writer renames the live file once per UTC day
 (``gate-ticks.<YYYY-MM-DD>.jsonl``, the UTC date of its last write) and keeps
 ``KEEP_DAYS`` rotated files.
+
+``var/dispatcher-tick.json`` (t_d8da4bc1) is the same tick for a reader that wants one small file instead of
+the series: the last tick's wall and slowest step, and the median and p95 of the ticks that ended in the last
+``TICK_WINDOW_S``, next to ``TICK_TARGET_S``. :func:`publish` replaces it on every gateway tick; a monitor reads
+``median_s`` against ``target_s`` and the age of ``ts``.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import statistics
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from utils.files import atomic_json_write
+
 SERIES_FILE = "gate-ticks.jsonl"
 KEEP_DAYS = 14
+STATUS_FILE = "dispatcher-tick.json"
+# The tick's target: a ready card waits at most one tick to be placed, a dead worker one tick to be seen.
+TICK_TARGET_S = 20.0
+TICK_WINDOW_S = 900.0
+# What a restarted gateway reads back to refill the window: 900 s of ticks at ~2 KB a line fits many times over.
+_SEED_TAIL_BYTES = 512 * 1024
 
 # Every key a line carries (spec §3.6, v0.3). ``pcore_busy`` is optional:
 # written only when the gate samples it (Phase S2).
@@ -50,6 +65,8 @@ FIELDS = (
     "clone_ms",
     # t_97a78e19: wall ms per tick step, summed over boards, plus ``unattributed`` (kanban_tick_steps.record).
     "steps_ms",
+    # t_d8da4bc1: the top-level step that took the most wall this tick (``unattributed`` included), and its ms.
+    "slowest_step", "slowest_ms",
 )
 
 
@@ -148,6 +165,82 @@ def _steps_record(steps: Optional[Mapping[str, float]], wall_ms: float) -> dict:
     return record(dict(steps or {}), wall_ms)
 
 
+def slowest_step(steps_ms: Mapping[str, float]) -> tuple:
+    """``(name, ms)`` of the largest top-level step of a ``steps_ms`` record (no ``/``: those partition the
+    tick), ``(None, 0.0)`` for an empty one."""
+    top = {k: float(v) for k, v in steps_ms.items() if "/" not in k}
+    if not top:
+        return None, 0.0
+    name = max(top, key=lambda k: (top[k], k))
+    return name, top[name]
+
+
+class TickWindow:
+    """``(ts, wall s)`` of the gateway ticks that ended in the last ``TICK_WINDOW_S``. One per series file, in
+    the one process that writes it; the first use refills it from the file's tail, so a restart or a rotation
+    does not empty the monitor's window."""
+
+    def __init__(self) -> None:
+        self._ticks: deque = deque()
+        self._seeded_from: Optional[Path] = None
+
+    def _seed(self, path: Path, now: float) -> None:
+        self._seeded_from = path
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - _SEED_TAIL_BYTES))
+                lines = fh.read().splitlines()
+        except OSError:
+            return
+        for raw in lines:
+            try:
+                rec = json.loads(raw)
+                ts, wall = float(rec["ts"]), float(rec["tick_ms_wall"]) / 1000.0
+            except (ValueError, KeyError, TypeError):
+                continue                           # the tail's first line is usually cut mid-record
+            if now - TICK_WINDOW_S <= ts <= now:
+                self._ticks.append((ts, wall))
+
+    def status(self, path: Path, record: Mapping[str, Any]) -> dict:
+        """Add ``record``'s tick and return the status document. ``path`` is the series file BEFORE this
+        record is appended to it."""
+        now = float(record["ts"])
+        if self._seeded_from != path:
+            self._ticks.clear()
+            self._seed(path, now)
+        self._ticks.append((now, float(record["tick_ms_wall"]) / 1000.0))
+        while self._ticks and self._ticks[0][0] < now - TICK_WINDOW_S:
+            self._ticks.popleft()
+        walls = sorted(w for _ts, w in self._ticks)
+        median = statistics.median(walls)
+        return {
+            "ts": round(now, 3),
+            "tick_s": round(float(record["tick_ms_wall"]) / 1000.0, 3),
+            "slowest_step": record.get("slowest_step"),
+            "slowest_s": round(float(record.get("slowest_ms") or 0.0) / 1000.0, 3),
+            "target_s": TICK_TARGET_S,
+            "window_s": TICK_WINDOW_S,
+            "ticks": len(walls),
+            "median_s": round(median, 3),
+            "p95_s": round(walls[min(len(walls) - 1, int(0.95 * len(walls)))], 3),
+            "max_s": round(walls[-1], 3),
+            "over_target": median > TICK_TARGET_S,
+        }
+
+
+_WINDOW = TickWindow()
+
+
+def publish(path: Path, record: Mapping[str, Any], *, window: Optional[TickWindow] = None) -> dict:
+    """The gateway tick's two writes: the series line, then the status file next to it (:class:`TickWindow`).
+    Returns the status document. The window is read before the line is appended, so a first use that refills
+    it from the series counts this tick once; the line is written first, so a failed status write loses none."""
+    status = (_WINDOW if window is None else window).status(path, record)
+    append_record(path, record)
+    atomic_json_write(path.with_name(STATUS_FILE), status, indent=None)
+    return status
+
+
 def tick_record(*, ts: float, gate, tick, builder, allowance: Optional[int],
                 pool_budget: Optional[int],
                 spawn_paused: Optional[str], local_spawned: int, results,
@@ -221,6 +314,8 @@ def tick_record(*, ts: float, gate, tick, builder, allowance: Optional[int],
         "clone_ms": round(sum(float(getattr(r, "clone_ms", 0) or 0) for r in res), 3),
         "steps_ms": _steps_record(steps, tick_ms_wall),
     }
+    rec["slowest_step"], slowest_ms = slowest_step(rec["steps_ms"])
+    rec["slowest_ms"] = round(slowest_ms, 3)
     pcore = getattr(gate, "pcore_busy", None)
     if pcore is not None:
         rec["pcore_busy"] = pcore

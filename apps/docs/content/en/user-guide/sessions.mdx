@@ -521,11 +521,38 @@ hermes sessions delete 20250305_091523_a1b2c3d4 --yes
 
 Deleting a session that is still open in a running chat does not stop that chat: its next save recreates the session under the same id with the full in-memory transcript. Close the chat first if you want the session gone.
 
-A delete also removes the chat's saved final answers and its `/goal` and `/loop` from `state.db`. What stays is a record without chat text that keeps the id from being used again; the receipts of its finished requests go after seven days, with `sessions.auto_prune` on or off.
+A delete also removes the chat's saved final answers and its `/goal` and `/loop` from `state.db`. What stays is a record without chat text that keeps the id from being used again; the receipts of its finished requests go after seven days, with `sessions.auto_prune` on or off. The snapshots the TUI kept of the chat's delegations (`spawn-trees/`) go too. One that cannot be read stays, with a warning in the log, because it does not say which chat it belongs to. So do all of them when `spawn-trees/` is a symbolic link, because another profile may use the same folder.
+
+The chat's words leave the search index of `state.db` a little later. A running gateway takes them out on its next minutes, in steps of a few milliseconds so that other chats do not wait: about 3 minutes for a 450 MB `state.db`, 7 on a busy disk, and longer in proportion for a larger one. It needs 256 MB of free disk: with less it does nothing, says so in the log, and goes on by itself when there is room. `hermes sessions delete` does it itself when the index is small. When it tells you the words are still there and you run no gateway, run `hermes sessions optimize`.
 
 With `context.engine: lcm`, a delete also removes the chat's messages from `lcm.db`, every summary that holds only that chat, and its large outputs saved under `lcm-large-outputs/`. A summary that also covers another chat stays, and so do large outputs when that folder is a symbolic link or is set with `LCM_LARGE_OUTPUT_EXTERNALIZATION_PATH`, because other profiles may use the same folder. An agent still open on the deleted chat does not store it there again when it ends, unless a save recreated the session first. Archiving and pruning leave `lcm.db` as it is. Long-term memories a memory provider saved from the chat are not removed.
 
 Deleting a session while a turn is actively executing or compressing is refused (exits with code 1) to prevent transcript loss under the live agent. Wait for the active turn or compression to complete before deleting.
+
+#### What a delete does not change
+
+These places can still hold text of a deleted chat. The list was made by reading the code, so it may miss one.
+
+| Where | What it holds, and for how long | Why a delete leaves it |
+|---|---|---|
+| `.hermes_history` | Every prompt typed in the CLI, the TUI or Desktop, until you delete the file | It is one list for all chats, used to recall and complete what you type. An entry does not say which chat it was typed in |
+| `gateway/session_ask.json` | A question one session asked another, and the answer: until delivered, 24 hours at most. The last 500 that could not be delivered stay | Only the running gateway may write this file. A delete from another process could lose a question that is still open |
+| `lcm.db` | The rows go, but their text stays in free pages and in that file's own search index until SQLite reuses the space | It is the context engine's own database. Clearing it needs a pass over its index like the one for `state.db`, which it does not have |
+| `logs/agent.log`, `gateway.log`, `errors.log` | The opening of each inbound message, until the logs rotate | Log lines are kept to explain faults and are not sorted by chat |
+| `blackbox/turns.db` | The text and final answer of each turn, 30 days by default (`store_text`) | It is the record of usage and faults, with a retention of its own |
+| `delegation_units.db` and its JSON registry | What subagents were asked and answered | A result may still be owed to another chat |
+| `verification_evidence.db` | Commands and summaries of their output | It is evidence about the work on a project, which outlives the chat |
+| `cron/deliveries.db` and the cron output files | What a scheduled job sent | They belong to the job, not to the chat |
+| `runtime/bot_live_delivery` and the bot message cache | Replies between bots | They belong to the delivery to the other bot |
+| `state/rich_sent_index.json` | Up to 2,000 characters of each of the last 1,000 messages sent on Telegram or WhatsApp | It is keyed by the platform's message, not by chat session |
+| `pending_messages/`, `gateway/restart_followups/` | Messages a shutdown or a fault kept from being stored, until replayed. Rejected files (`.bad`, `.stale`) stay | They may be the only copy of a message |
+| `gateway/asks/`, `gateway/ask-answers/` | Questions with buttons until closed, and who chose what for about 48 hours | A tap on an old button is answered from them |
+| `state/process_output/`, `logs/process-output/`, `logs/process-results/` | Output of background commands, up to 7 days | A process can outlive its chat |
+| `sessions/.trash` | The chat's own file, only with `sqlite-sessions` | Nothing but `hermes sessions purge` deletes a session file |
+| Memory provider, its capture queue, and the central copy of fabric sync | Memories made from the chat; the copy on the other computer | They are other stores, some on another computer, with their own delete |
+| Backups, `state-snapshots/`, trajectory and MoA trace files | Whatever was in them when they were written | A backup is there to bring back what was deleted |
+
+Pages of `state.db` that were freed by an older release keep their text until SQLite reuses them or you run `hermes sessions optimize`.
 
 ### Rename a Session
 

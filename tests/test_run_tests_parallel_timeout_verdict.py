@@ -24,7 +24,7 @@ These tests pin the four asks:
      unchanged.
 
 Worktree-bytes discipline: the runner is a script, so the helpers are imported
-from the worktree file by absolute path and the e2e execs that same path.
+from the worktree file by absolute path and the e2e execs a fresh copy of it.
 """
 
 from __future__ import annotations
@@ -32,8 +32,11 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import tempfile
 import textwrap
 from pathlib import Path
+
+from tests.scripts.test_run_tests_parallel import _probe_root
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _RUNNER = _REPO_ROOT / "scripts" / "run_tests_parallel.py"
@@ -165,14 +168,17 @@ def _hanging_file(d: Path) -> Path:
 
 
 def _run_runner(*args: str, timeout: int = 180) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, str(_RUNNER), "-j", "1", *args],
-        cwd=str(_REPO_ROOT),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=timeout,
-    )
+    # A copy of the worktree bytes: the runner writes its duration cache into its own checkout.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _probe_root(Path(tmp))
+        return subprocess.run(
+            [sys.executable, str(root / "scripts" / _RUNNER.name), "-j", "1", *args],
+            cwd=str(root),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
 
 
 def test_e2e_killed_file_reports_timeout_not_noop(tmp_path: Path) -> None:

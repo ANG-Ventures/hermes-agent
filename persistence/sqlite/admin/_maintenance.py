@@ -36,6 +36,7 @@ from ..conversation._store.search import (
     _TRIGRAM_BOUNDARY_SWEEP_SQL, _TRIGRAM_CHUNK_INSERT_SQL, _VACUUM_TICK_S, _backfill_progress, _BackfillProgress,
     fts_rebuild_status,
 )
+from ..housekeeping._index_scrub import spread_segments
 from . import _reconcile
 from ._base import AdminFile
 
@@ -85,9 +86,13 @@ def _optimize_fts(holder: StoreHolder) -> int:
         conn = holder._conn if holder._conn is not None else holder._reopen_after_close_locked(context="write")
         for tbl in _present_fts_tables(holder):
             try:
+                conn.execute("BEGIN IMMEDIATE")
+                spread_segments(conn, tbl)  # else 'optimize' can keep the words of deleted messages
                 conn.execute(f"INSERT INTO {tbl}({tbl}) VALUES('optimize')")
+                conn.commit()
                 optimized += 1
             except sqlite3.DatabaseError as exc:  # SQLITE_CORRUPT is not an OperationalError
+                conn.rollback()
                 logger.warning("FTS optimize failed for %s: %s", tbl, exc)
     return optimized
 

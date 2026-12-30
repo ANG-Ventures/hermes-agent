@@ -49,6 +49,7 @@ from agent.chat_completion_stream_monitor import ProbeReceiptKey, ReceiptKey, St
 from agent.transports.chat_completions import is_router_timeout_shim, router_timeout_shim_may_follow
 from agent.fast_mode import effective_request_overrides
 from agent.lane_facts import pool_capabilities
+from agent.refused_routes import note_other_failure
 from agent.relay_lanes import is_relay_backed
 from agent.reasoning_effort import clamp_config_to_levels
 from agent.turn_context import substitute_api_content
@@ -828,10 +829,9 @@ def _record_failed_api_call(
     agent: Any, error: BaseException, api_kwargs: Optional[dict] = None,
     dispatch: Optional[dict] = None, attempt_headers: Optional[dict] = None,
 ) -> None:
+    note_other_failure(agent, error)  # the turn loop never sees an error a stream retry replaced
     response = getattr(error, "response", None)
-    status = getattr(error, "status_code", None)
-    if status is None:
-        status = getattr(response, "status_code", None)
+    status = getattr(error, "status_code", None) or getattr(response, "status_code", None)
     from tools.delegate_tool_fork import mark_fork_seed_refused
     mark_fork_seed_refused(agent, error)   # t_311416a3: route=refused before the record's cold-first-call check
     # t_9cf2cc83: a stream that broke AFTER the relay committed its head raises a transport error with

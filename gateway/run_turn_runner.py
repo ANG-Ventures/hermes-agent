@@ -1443,7 +1443,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             if _accepts_keyword(agent.run_conversation, "turn_author"):
                 # Sent on every transport: a provider gating durable writes needs the bot flag in a DM too.
                 from gateway.inbound_record import turn_author, turn_writers
-                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared) = turn_author(api, ctx.source), turn_writers(ctx.source)
+                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared, agent._turn_labelled) = turn_author(api, ctx.source), turn_writers(ctx.source)
             if ctx.title_user_message is not None:
                 kwargs["title_user_message"] = ctx.title_user_message
             if persist_user_message is not None:

@@ -112,7 +112,9 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata, superseded=(), 
                        "detail": f"closed unmerged; content gate verified superseder {cover['sha']}"}
             return (snapshot, receipt) + ((bind,) if bind else ())
     assignee = conn.execute("SELECT assignee FROM tasks WHERE id=?", (task_id,)).fetchone()["assignee"]
-    return (snapshot, collect_acceptance(contract, published_pr, assignee=assignee)) + ((bind,) if bind else ())
+    from hermes_cli.kanban_db import has_checks_wait
+    options = {'checks_wait': True} if has_checks_wait(conn, task_id) else {}
+    return (snapshot, collect_acceptance(contract, published_pr, assignee=assignee, **options)) + ((bind,) if bind else ())
 
 
 def record_acceptance(conn, task_id, acceptance):

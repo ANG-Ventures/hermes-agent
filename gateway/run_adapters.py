@@ -28,6 +28,7 @@ from gateway.config import (
 )
 from gateway.platforms.base import BasePlatformAdapter
 from gateway.platforms.helpers import carry_inbound_dedup, hand_over_held_inbound
+from gateway.relay.holder_switch import holder_retry_delay
 from gateway.run_adapters_recovery import (
     GatewaySecondaryReconnectMixin,
     _SecondaryConnectBatch,
@@ -288,7 +289,7 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
         """Build a ``_failed_platforms`` entry (startup failures and runtime fatals share the shape)."""
         now = time.monotonic()
         return {
-            "config": platform_config, "attempts": attempts, "next_retry": now + delay,
+            "config": platform_config, "attempts": attempts, "next_retry": now + holder_retry_delay(platform, delay),
             **({"queued_at": now} if queued else {}),
             "credential_claim": self._adapter_credential_claim(platform, adapter),
             "listener_claim": self._adapter_listener_claim(platform, adapter),
@@ -842,9 +843,8 @@ class GatewayAdapterLifecycleMixin(GatewaySecondaryReconnectMixin):
             platform.value, platform_state="retrying", error_code=error_code, error_message=error_message,
         )
         # Discord caps at 120s (2026-08-20 DNS outage)
-        backoff = 0 if info.pop("retry_now", False) else _reconnect_backoff(attempt, platform)
-        info["attempts"] = attempt
-        info["next_retry"] = time.monotonic() + backoff
+        backoff = 0 if info.pop("retry_now", False) else int(holder_retry_delay(platform, _reconnect_backoff(attempt, platform)))
+        info.update(attempts=attempt, next_retry=time.monotonic() + backoff)
         return backoff
 
     async def _reconnect_failed_platform(self, platform, now: float) -> None:

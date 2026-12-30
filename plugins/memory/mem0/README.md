@@ -151,7 +151,8 @@ wrote it, without names or `> `. Neither the names nor the `> ` count toward the
 A group DM is a shared chat: Slack's, and a Matrix room without a name that has more than two members or whose member count
 is not known, and a Buzz DM that `buzz dms list` names more than one other participant of. Some Buzz relays return an empty
 list there; such a DM is stored as one person's. A chat behind the relay connector counts as a group DM when the connector
-sends `shared_session`. A turn the gateway starts itself in a group DM knows it once somebody has written there.
+sends `shared_session`. A turn the gateway starts itself in a group DM knows it once somebody has written there. A Matrix
+member count that fails counts as shared for that one message only.
 
 In a shared chat somebody else may write while a turn runs. What happens then depends on `display.busy_input_mode`:
 

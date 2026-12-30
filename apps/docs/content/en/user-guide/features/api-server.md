@@ -126,6 +126,9 @@ recorded by an older release) but no answer, so whether the first attempt ran is
 unknown. It is not permission to resend the work under a new key; the first attempt may
 already have run.
 
+`DELETE /api/sessions/{id}` answers 409 while the session has work: `session_active_turn` or `session_busy` for a
+running or queued turn, and `unknown_execution` for one lost in a restart. Nothing is deleted then.
+
 After a session is deleted (`DELETE /api/sessions/{id}`), its answers are gone from the
 session store at once, and its admissions are kept as tombstones without any chat text.
 Seven days after the delete the gateway's maintenance removes them (it runs at startup and

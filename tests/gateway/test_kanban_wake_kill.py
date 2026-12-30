@@ -601,3 +601,88 @@ def test_a_block_stays_the_own_wake_of_a_subscriber_that_is_no_chat(monkeypatch,
          "events": [SimpleNamespace(id=1, kind="blocked"), SimpleNamespace(id=2, kind="crashed")]}
     asyncio.run(settle.withhold_claimed(d))
     assert set(d["suppressed"]) == withheld
+
+
+@pytest.mark.parametrize("claimant, at", [("other-host|99:1.0", None), ("here|1234:5.0", 1)])
+def test_a_last_try_in_other_hands_is_not_taken_over_for_news(one_board, monkeypatch, claimant, at):
+    """The count stays at the cap, so each takeover would be one more last try. The claimant is on another computer,
+    or hangs here for an hour; once it is gone the batch is given up, once, and the news go out."""
+    pages, alive = [], ["1234:5.0"]
+    monkeypatch.setattr("gateway.shutdown_forensics.start_page", lambda *a: pages.append(a) or True)
+    monkeypatch.setattr(kwn, "_claim_host", lambda: "here")
+    monkeypatch.setattr(gateway_status, "is_boot_id_alive", lambda boot_id: boot_id in alive)
+    tid = _card(("status", {"status": "old"}))
+    held = _claim(tid, claimant, at=at, tries=kwn.MAX_CLAIMS)
+    chat = Chat()
+    for n in range(3):
+        _news(tid, f"news-{n}")
+        _run_ticks(monkeypatch, chat, 3)
+    assert not chat.lines and _row(tid)[1] == held
+    alive.clear()
+    monkeypatch.setattr(kwn, "FOREIGN_CLAIM_S", -1)
+    _run_ticks(monkeypatch, chat, 4)
+    assert [chat.count(s) for s in ("old", "news-0", "news-1", "news-2")] == [0, 1, 1, 1]
+    assert len(pages) == len(_comments(tid)) == 1 and _row(tid)[1] is None
+
+
+class DiesIn(Chat):
+    """Every send fails, and the one that has ``needle`` in it ends the gateway."""
+
+    def __init__(self, needle):
+        super().__init__(fail=lambda _text: True)
+        self.needle = needle
+
+    async def send(self, chat_id, text, metadata=None):
+        if self.needle in text:
+            raise Killed
+        await super().send(chat_id, text, metadata)
+
+
+def test_put_backs_that_two_dead_gateways_left_are_not_all_last_tries(one_board, monkeypatch):
+    """Both die in another card's send, right after these sends failed. Only that card's batch gets a tick of its own;
+    these go out together, and with them a line that is new."""
+    cards, other = [_card(("status", {"status": "ready"})) for _ in range(4)], _card(("status", {"status": "ready"}))
+    for n in (1, 2):
+        _gateway_no(monkeypatch, n)
+        with pytest.raises(Killed):
+            _run_ticks(monkeypatch, DiesIn(other), 1)
+    assert [bool(_row(tid)[1]) for tid in (*cards, other)] == [False] * 4 + [True]
+    cards.append(_card(("status", {"status": "ready"})))
+    _gateway_no(monkeypatch, 3)
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 1)
+    assert [chat.count(tid) for tid in cards] == [1] * 5
+
+
+def test_a_failed_send_is_no_try_when_gateways_die_in_another_send(one_board, monkeypatch):
+    """Prism 0a99651d9432: gateways 1 and 2 die in the other card's send, only the third in this batch's own. That is
+    its first or second try, not its last: the fourth gateway posts it."""
+    batch, other = (_card(("status", {"status": "ready"})) for _ in range(2))
+    for n, dies_in in ((1, other), (2, other), (3, batch)):
+        _gateway_no(monkeypatch, n)
+        with pytest.raises(Killed):
+            _run_ticks(monkeypatch, DiesIn(dies_in), 3)
+    _gateway_no(monkeypatch, 4)
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 4)
+    assert (chat.count(batch), chat.count(other)) == (1, 1) and not _comments(batch)
+
+
+def test_a_last_try_that_failed_is_put_back_before_the_next_delivery(one_board, monkeypatch):
+    batch, later = _card(("status", {"status": "ready"})), []
+    _claim(batch, f"{kwn._claim_host()}|99:1.0", tries=kwn.MAX_CLAIMS - 1)
+    _gateway_no(monkeypatch, 3)
+
+    class FailsThenDies(Chat):
+        async def send(self, chat_id, text, metadata=None):
+            if later:
+                raise Killed
+            later.append(_card(("status", {"status": "ready"})))
+            raise RuntimeError("simulated outage")
+
+    with pytest.raises(Killed):
+        _run_ticks(monkeypatch, FailsThenDies(), 4)
+    _gateway_no(monkeypatch, 4)
+    chat = Chat()
+    _run_ticks(monkeypatch, chat, 4)
+    assert (chat.count(batch), chat.count(later[0])) == (1, 1) and not _comments(batch)

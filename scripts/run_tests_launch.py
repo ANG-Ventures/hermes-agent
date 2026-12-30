@@ -9,9 +9,13 @@ on a timeout. The process has the subprocess.Popen surface the runner uses:
   fork server, which imports pytest and the common third-party modules once
   for the whole run (see run_tests_fork_child for what each child resets).
 
+``retry_alone`` runs a unit the runner stopped once more, and ``retry_failed`` one that failed.
+Those runs load this module as a pytest plugin that records the outcome counts.
+
 ``runner_scratch_root`` is the directory every such process's temp root is made in.
 
 Stdlib only, like the runner: it runs before any test environment exists.
+PYTEST_DONT_REWRITE: a forked child has it imported already, which pytest warns about otherwise.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 # Third-party modules nearly every test file imports. The fork server imports
 # them once; product code and tests/conftest.py stay out so each file imports
@@ -267,3 +271,95 @@ def start_pytest(
         return proc, os.getpgid(proc.pid)
     except (ProcessLookupError, PermissionError):
         return proc, None
+
+
+# the outcomes an exit 0 can have, as both pytest and the runner name them
+_COUNTS = ("passed", "skipped", "xfailed", "xpassed")
+
+
+class _CountsRecorder:
+    """The plugin side of ``_retry``: at session end, write pytest's own outcome counts to *path*."""
+
+    def __init__(self, path: str, config: Any) -> None:
+        self.path, self.config = Path(path), config
+
+    def pytest_sessionfinish(self) -> None:
+        reporter = self.config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None:
+            counts = {k: len(reporter.stats.get(k, ())) for k in _COUNTS}
+            self.path.write_text(json.dumps({k: n for k, n in counts.items() if n}), encoding="utf-8")
+
+
+def pytest_addoption(parser: Any) -> None:
+    parser.addoption("--record-counts", help="write the outcome counts here (run_tests_launch._retry)")
+
+
+def pytest_configure(config: Any) -> None:
+    if config.getoption("--record-counts"):
+        config.pluginmanager.register(_CountsRecorder(config.getoption("--record-counts"), config))
+
+
+def _retry(
+    run: Callable[[list[str]], tuple[Path, int, str, dict, float]], pytest_args: list[str],
+) -> tuple[int, str, dict, float, bool]:
+    """(rc, output, summary, wall, hollow) of *run* with *pytest_args*.
+
+    *hollow*: it exited 0 but no test passed, which does not show that the unit can pass. In an
+    exit 0 the counts in *summary* are the ones pytest recorded (``_CountsRecorder``). The runner
+    reads its own from the last output line that has any, and a test can print one at exit
+    ("cleanup: 1 skipped").
+    """
+    with tempfile.TemporaryDirectory(prefix="retry-", dir=runner_scratch_root()) as scratch:
+        record = Path(scratch, "counts.json")
+        cut = pytest_args.index("--") if "--" in pytest_args else len(pytest_args)
+        _file, rc, output, summary, wall = run(
+            [*pytest_args[:cut], "-p", __name__, f"--record-counts={record}", *pytest_args[cut:]])
+        if rc == 0:
+            counts = json.loads(record.read_bytes()) if record.exists() else {}
+            summary = {**{k: v for k, v in summary.items() if k not in _COUNTS}, **counts}
+    if "pytest_args" in summary:  # a stopped retry is run again, with a file of its own
+        summary["pytest_args"] = pytest_args
+    return rc, output, summary, wall, rc == 0 and not (summary.get("passed") or summary.get("xpassed"))
+
+
+def retry_failed(
+    run: Callable[[list[str]], tuple[Path, int, str, dict, float]],
+    pytest_args: list[str],
+    failed: tuple[int, str, dict],
+    junit: Path | None,
+) -> tuple[int, str, dict, float]:
+    """(rc, output, summary, wall) of a second run of the unit whose first run ended in *failed*.
+
+    When no test passed in an exit 0, *failed* stands, and *junit* (which the second run
+    overwrites) is put back as the first run left it: the slice verdict reads the failure there.
+    """
+    evidence = junit.read_bytes() if junit is not None and junit.is_file() else None
+    rc, output, summary, wall, hollow = _retry(run, pytest_args)
+    if not hollow:
+        return rc, output, summary, wall
+    if junit is not None:
+        junit.unlink(missing_ok=True)
+        if evidence is not None:
+            junit.write_bytes(evidence)
+    rc, output, summary = failed
+    return rc, f"{output.rstrip()}\n(retried: exit 0 but no test passed, so this failure stands)\n", summary, wall
+
+
+def retry_alone(
+    run_once: Callable[..., tuple[Path, int, str, dict, float]],
+    file: Path,
+    stop: dict,
+    repo_root: Path,
+    file_timeout: float,
+    idle_timeout: float | None,
+) -> tuple[int, str, dict, float]:
+    """(rc, output, summary, wall) of a second run of the unit whose first run ended in the summary *stop*.
+
+    An exit 0 in which no test passed does not show that the unit can pass, so it comes back as
+    the stop it was: rc 124 and *stop* itself.
+    """
+    rc, output, summary, wall, hollow = _retry(
+        lambda args: run_once(file, args, repo_root, file_timeout, idle_timeout), stop["pytest_args"])
+    if hollow:
+        return 124, f"(no test passed, so the stop stands)\n{output}", stop, wall
+    return rc, output, summary, wall

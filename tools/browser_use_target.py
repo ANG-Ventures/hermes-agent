@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import MappingProxyType
 
+from browser import named
 from hermes_cli._startup_fast import project_root_str
 from hermes_constants import hermes_home_key
 from tools.browser_harness_dirs import harness_owner
@@ -23,6 +24,7 @@ class BrowserUseRoute:
     cdp_url: str
     local: bool
     ready: bool = True
+    named_browser: str = ""  # the chat's named browser when browser_exec opened this route
 
     def __post_init__(self):
         object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
@@ -69,7 +71,7 @@ def selection_execution(task_id, env, *, local=False):
     # to exclude selection changes through ACK/cancellation, not a later IPC sample.
     from tools.browser_tool_cdp import _resolve_cdp_override
     endpoint = env.get("BU_CDP_WS") or env.get("BU_CDP_URL")
-    route = BrowserUseRoute(env, _resolve_cdp_override(endpoint) if endpoint else "", local, False)
+    route = BrowserUseRoute(env, _resolve_cdp_override(endpoint) if endpoint else "", local, False, named.chosen())
     key = (hermes_home_key(), task_id or "default")
     with _lock:
         for peer_key, peer in list(_routes.items()):

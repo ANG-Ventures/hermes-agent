@@ -2296,8 +2296,8 @@ class GatewayKanbanWatchersMixin:
                 from gateway import kanban_lifecycle_inbox as _li
 
                 lane_dedupe.solo = _li.foreign_card
-                lane_dedupe.plan(deliveries)
-                for d in _settle.each_delivery(deliveries):
+                _settle.with_memory(self, lane_dedupe).plan(deliveries)
+                async for d in _settle.each_delivery(self, deliveries):
                     sub = d["sub"]
                     task = d["task"]
                     board_slug = d.get("board")
@@ -4325,7 +4325,7 @@ class GatewayKanbanWatchersMixin:
                     tick_ms_wall=wall_s * 1000.0, boards=len(boards or ()),
                     queries=queries, steps=_series_tick.get("steps"),
                 )
-                _gate_series.append_record(_gate_series.series_path(_kb.kanban_home()), rec)
+                _gate_series.publish(_gate_series.series_path(_kb.kanban_home()), rec)
             except Exception as exc:
                 logger.debug("kanban gate series: append failed: %s", exc)
             finally:
