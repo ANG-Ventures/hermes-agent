@@ -160,10 +160,11 @@ def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
     return {} if senders == NOTICE else {"_senders": senders, "_parts": words}
 
 
-def turn_parts() -> Any:
-    """``MessageEvent._parts`` of the turn this context runs."""
+def turn_writers(source: Any) -> tuple:
+    """``(MessageEvent._parts, shared_chat)`` of the turn this context runs. Per turn: people join a room while its agent
+    is cached."""
     from gateway.session_context import _SESSION_TURN_EVENT
-    return getattr(_SESSION_TURN_EVENT.get(), "_parts", None)
+    return getattr(_SESSION_TURN_EVENT.get(), "_parts", None), shared_chat(source)
 
 
 def turn_author(api: Any, source: Any) -> tuple:
