@@ -56,7 +56,7 @@ from hermes_cli.backup_restore import (
     _get_config_path_value,
     _import_db_member,
     _is_store_file, copy_out_run, folded_into_copy, is_session_file, linked_store_errors, quick_snapshot_entries, restorable_store_copy,
-    snapshot_restorable, whole_store_copy,
+    snapshot_restorable, unrestorable_copies, whole_store_copy,
     SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
@@ -1139,8 +1139,12 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     skipped_dirs: set = set()
     files_to_add: list[tuple[Path, Path]] = list(_iter_backup_files(hermes_root, out_path, skipped_dirs))
     external_to_add, skipped_external = _collect_external_entries()
+    errors = linked_store_errors(hermes_root)
     if not files_to_add and not external_to_add:
         logger.info("backup phase=scan status=empty duration_ms=%.1f", (time.monotonic() - scan_started) * 1000)
+        if errors:  # a home whose only data is a store behind a link: nothing was backed up, and that is not success
+            _print_capped("Backup incomplete: no archive written, the home's data is not in it:", errors, "  ")
+            return False
         print("No files to back up.")
         return True
 
@@ -1151,7 +1155,6 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         _census_gate(files_to_add, args.census_out, getattr(args, "census_gate", None))
     logger.info("backup phase=archive status=started files=%d", file_count)
     print(f"Backing up {file_count} files ...")
-    errors = linked_store_errors(hermes_root)
     vanished: list[str] = []  # listed by the scan, deleted before the write reached them
     worktree_bundles: list[tuple[str, int]] = []  # (arcname, unpushed commit count)
     t0 = time.monotonic()
@@ -2071,6 +2074,7 @@ def _create_quick_snapshot_locked(
                 for name in store_pair.capture(home, staging_dir / store_pair.CRON_DIR):
                     pair_rel = f"{store_pair.CRON_DIR}/{name}"
                     manifest[pair_rel] = (staging_dir / pair_rel).stat().st_size
+                failed_dbs += unrestorable_copies(home, staging_dir, [_CRON_RUNTIME_REL])  # counted like any copy
             except (store_pair.PairRefused, OSError, RuntimeError) as exc:
                 # Prism 5aa2d785f5af: keep jobs.json (restore_cron_jobs_if_emptied depends on
                 # it) and name the db as failed, so a restore keeps the live rows instead of
@@ -2326,7 +2330,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
     with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source)):
+        if not (state.whole and snapshot_restorable(files, _entry_paths, state.source, home)):
             return False
 
         restored, incomplete, state_restored = 0, False, False
@@ -2850,7 +2854,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         logger.warning("Full-zip backup aborted: SQLite snapshot failed for %s", rel_path)
         raise _SQLiteSnapshotError(str(rel_path))
 
-    errors: list[str] = linked_store_errors(hermes_root)
+    errors: list[str] = (linked := linked_store_errors(hermes_root))[:]  # no entry of files_to_add: not counted as a failed one
 
     def _capped_errors() -> str:
         # Cap the logged list: a broken tree can fail thousands of entries in one run.
@@ -2870,7 +2874,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         nonlocal published
         if not errors:
             published = out_path
-        elif len(errors) < len(files_to_add):
+        elif len(errors) - len(linked) < len(files_to_add):
             published = salvage_path
         return published
 

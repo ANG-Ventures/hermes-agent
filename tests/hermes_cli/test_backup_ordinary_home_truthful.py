@@ -7,9 +7,13 @@ the findings an independent reader reproduced on hermes-agent#2277 and at its me
   database that restore would refuse.
 - A full backup of a home whose ``state.db`` is a symbolic link is incomplete and names the link.
 - A profile export whose ``state.db`` is a link out of the profile is refused.
+
+The same four by other doors (Prism on hermes-agent#2402): the cron store's database copy, a live ``state.db``
+behind a link at restore, a home that holds nothing but a linked store, the automatic backup's salvage archive.
 """
 from __future__ import annotations
 
+import shutil
 import sqlite3
 import zipfile
 from argparse import Namespace
@@ -19,7 +23,7 @@ import pytest
 
 import persistence_assembly
 from hermes_cli import profiles
-from hermes_cli.backup import create_quick_snapshot, restore_quick_snapshot, run_backup
+from hermes_cli.backup import _write_full_zip_backup, create_quick_snapshot, restore_quick_snapshot, run_backup
 from hermes_constants import get_default_hermes_root
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tests.persistence_sqlite.conftest import profile_home
@@ -69,6 +73,14 @@ def _zero_root_page(db, table: str) -> None:
     with open(db, "r+b") as handle:
         handle.seek((page - 1) * size)
         handle.write(bytes(size))
+
+
+def _only_a_linked_store(home, store) -> None:
+    """``home`` holds nothing but ``state.db``, a link to ``store`` outside it."""
+    (home / "state.db").rename(store)
+    shutil.rmtree(home)
+    home.mkdir()
+    (home / "state.db").symlink_to(store)
 
 
 def _live_edit(home) -> None:
@@ -136,3 +148,49 @@ def test_an_export_of_a_profile_whose_state_db_is_a_link_out_of_it_is_refused(pr
     with pytest.raises(ValueError, match="refusing export: .*state.db is a symbolic link"):
         profiles.export_profile("ordinary", str(tmp_path / "export"))
     assert not list(tmp_path.glob("export*"))
+
+
+def test_a_snapshot_with_a_damaged_cron_database_copy_does_not_rotate_the_last_good_one_out(root, capsys, monkeypatch):
+    from cron import jobs, runtime_state
+
+    monkeypatch.setattr("cron.env_settings.launch_only_settings", lambda *_: [])
+    job = jobs.create_job(prompt="p", schedule="every 5m", name="kept", repeat=100)["id"]
+    jobs.mark_job_run(job, True)
+    good = create_quick_snapshot(label="pre-update", hermes_home=root, keep=1)
+    runtime_state.release_anchor(root / "cron")
+    _zero_root_page(root / "cron" / "runtime_state.db", "occurrences")
+    capsys.readouterr()
+    damaged = create_quick_snapshot(label="pre-update", hermes_home=root, keep=1)
+    said = capsys.readouterr().out
+    assert (root / "state-snapshots" / good / "cron" / "runtime_state.db").exists()
+    assert "runtime_state.db" in said and "older snapshots are kept" in said
+    assert restore_quick_snapshot(damaged, hermes_home=root) is False
+
+
+@pytest.mark.platforms("posix")
+def test_a_restore_onto_a_state_db_that_is_a_link_out_of_the_home_fails_and_changes_nothing(root, tmp_path, capsys):
+    snapshot = create_quick_snapshot(hermes_home=root)
+    (root / "state.db").rename(tmp_path / "chat-store.db")
+    (root / "state.db").symlink_to(tmp_path / "chat-store.db")
+    _live_edit(root)
+    assert restore_quick_snapshot(snapshot, hermes_home=root) is False
+    assert (root / "config.yaml").read_text(encoding="utf-8") == "model: live\n"
+    said = capsys.readouterr().out
+    assert "state.db" in said and "symbolic link" in said and "nothing was restored" in said
+
+
+@pytest.mark.platforms("posix")
+def test_a_full_backup_of_a_home_that_holds_only_a_linked_state_db_is_incomplete(root, tmp_path, capsys):
+    _only_a_linked_store(root, tmp_path / "chat-store.db")
+    assert run_backup(Namespace(output=str(tmp_path / "out.zip"), quick=False, label=None, keep=0)) is False
+    said = capsys.readouterr().out
+    assert "Backup incomplete" in said and "state.db: is a symbolic link" in said
+
+
+@pytest.mark.platforms("posix")
+def test_an_automatic_backup_keeps_what_it_could_read_of_a_home_with_a_linked_state_db(root, tmp_path):
+    _only_a_linked_store(root, tmp_path / "chat-store.db")
+    (root / "config.yaml").write_text("model: old\n", encoding="utf-8")
+    assert _write_full_zip_backup(tmp_path / "auto.zip", root) is None  # incomplete: not a backup of the conversations
+    with zipfile.ZipFile(tmp_path / "auto.incomplete.zip") as archive:
+        assert archive.namelist() == ["config.yaml"]

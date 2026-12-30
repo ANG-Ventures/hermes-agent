@@ -568,6 +568,13 @@ def restorable_store_copy(src: Path, dst: Path) -> bool:
             dst.with_name(dst.name + side).unlink(missing_ok=True)
 
 
+def unrestorable_copies(home: Path, staging: Path, rels: Iterable[str]) -> list[str]:
+    """Those of ``rels`` a snapshot holds a database copy of that a restore would refuse (:func:`restorable_store_copy`),
+    for a copy the snapshot took by another path than its own (the cron pair's, under the cron lock): it is kept, and
+    named among the failed databases, so the snapshot does not count toward retention."""
+    return [rel for rel in rels if (staging / rel).is_file() and not restorable_store_copy(home / rel, staging / rel)]
+
+
 def snapshot_failure_level(exc: BaseException) -> int:
     """How loud the failure of a sibling profile's pre-update snapshot is: WARNING when the home the update runs
     in is set to session files outside a lab home (no store opens under that configuration, so no profile gets a
@@ -606,10 +613,11 @@ def _snapshot_epochs_restorable(files, entry_paths) -> bool:
     return True
 
 
-def snapshot_restorable(files, entry_paths, source) -> bool:
+def snapshot_restorable(files, entry_paths, source, home: Path) -> bool:
     """The preflight of a snapshot restore, before it writes anything: False, each reason printed, when a file the
     manifest lists is not in the snapshot, when a listed database fails the integrity check its restore makes
-    (``source(rel, src)`` is the file that restore reads), or when a ``state.db`` destination cannot prove its
+    (``source(rel, src)`` is the file that restore reads) or lies behind a link out of ``home`` (the restore would
+    skip it and put the rest back), or when a ``state.db`` destination cannot prove its
     runtime epoch. Found only while writing, any of them leaves a home with its config rolled back and its
     database not. A session's own file is not judged here: ``restored_snapshot_state`` folds those."""
     from hermes_cli.backup import verify_sqlite_integrity
@@ -617,7 +625,14 @@ def snapshot_restorable(files, entry_paths, source) -> bool:
     refused = []
     for rel in files:
         entry = entry_paths(rel)
-        if entry is None or is_session_file(rel):
+        if is_session_file(rel):
+            continue
+        if entry is None:  # the restore writes nothing through a path that leaves the home or the snapshot
+            if rel.endswith(".db"):
+                dst = home / rel
+                link = f"is a symbolic link to {os.readlink(dst)}" if dst.is_symlink() else "is reached through a link"
+                refused.append(f"{rel} {link}, out of the home or of the snapshot, and a restore does not write "
+                               "through it (put the database itself at that place)")
             continue
         src = source(rel, entry[0])
         if not src.exists():
