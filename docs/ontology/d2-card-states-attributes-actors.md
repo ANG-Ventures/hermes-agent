@@ -343,6 +343,18 @@ cards and explain every difference; switch readers; stop writing the body; delet
 **Switch.** `kanban.ontology.attrs`, plus `kanban.ontology.placement_from: body | rows` for the dispatcher alone. Placement can
 go back to the body while the rest stays on rows.
 
+**Switch off (`records.placement`), once typed flags were used.** Flag, re-route and inherited rows have no body line, so the
+text must be written first:
+
+1. `hermes kanban dispatch-pause`.
+2. `python -m hermes_cli.kanban_attr_backfill --to-body --apply`, run on the board's own home. Without that home's `fleet/`
+   files no host or reach row can be written, and each such card prints `not representable; keep dispatch paused`.
+3. Its last line must be `different=0`. A row for a reach word the pool no longer names has no text form: remove it
+   (`hermes kanban attr rm CARD reach WORD`) and run step 2 again.
+4. Set `records.placement` to `shadow` or `off`, run `--to-body` once more (it must report `different=0`), resume dispatch.
+
+A host flag outranks the body's own `host:` line. A create that names two hosts is refused; an edit or `attr set` prints both.
+
 **Must stay.** The Studio default-deny policy and its override record (`kanban_studio_allowlist.py`, `kanban_studio_gap.py`): a
 rule, not a workaround, and D6's to restate as a host role. The boot check that the host really has the capability
 (`boot_check`). Custody checks before a re-route. When the ssh-and-sudo prose rule goes, the create path must refuse a body

@@ -49,7 +49,8 @@ def test_create(board, cli):
     body = "plain body\nsecond line"
     cli("create", "typed", "--body", body, "--requires", "docker")
     tid, saved = c.execute("SELECT id, body FROM tasks").fetchone()
-    assert saved == body
+    origin, _, rest = saved.partition("\n\n")
+    assert origin.startswith("origin: ") and rest == body  # byte for byte but the birth certificate every card has
     assert [(a.name, a.value, a.source) for a in attrs.read_attrs(c, tid)] == [("requires", "docker", "flag")]
 
 
