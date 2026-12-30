@@ -283,6 +283,53 @@ async def test_a_stop_while_a_files_row_is_written_leaves_nothing_owed(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('cut_by', ['the user', 'the user, then a teardown', 'a teardown'])
+@pytest.mark.parametrize('write', ['record_obligation', 'mark_attempting'])
+async def test_a_cut_while_the_texts_row_is_written(monkeypatch, queue, write, cut_by):
+    """A stopped reply is not owed to the next boot, though the thread that writes its row outlives the cancel. A
+    reply cut by a teardown still is, marked as a possible duplicate only if its row says its send had begun."""
+    from gateway import delivery_ledger
+    loop, writing, write_on, written = asyncio.get_running_loop(), asyncio.Event(), threading.Event(), asyncio.Event()
+    update, held_once = getattr(delivery_ledger, write), []
+
+    def held(*args, **row):
+        if held_once:
+            return update(*args, **row)
+        held_once.append(True)
+        loop.call_soon_threadsafe(writing.set)
+        write_on.wait(30)
+        update(*args, **row)
+        loop.call_soon_threadsafe(written.set)
+    monkeypatch.setattr(delivery_ledger, write, held)
+    chat = await _chat(monkeypatch, adapter=Files())
+    cuts = []
+    try:
+        await chat.say('here')
+        await asyncio.wait_for(writing.wait(), 15)
+        senders = [task for task in chat.adapter._background_tasks if not task.done()]
+        if 'the user' in cut_by:
+            cuts.append(asyncio.create_task(chat.say('/stop')))
+            await async_wait_until(lambda: any(task.cancelling() for task in senders), what='the cancel of /stop')
+        if 'a teardown' in cut_by:
+            cuts.append(asyncio.create_task(chat.adapter.cancel_background_tasks()))
+        for _ in range(100):  # loop turns, in which a sender that gives up on the write ends
+            await asyncio.sleep(0)
+    finally:
+        write_on.set()
+    await asyncio.wait_for(written.wait(), 15)
+    await asyncio.gather(*cuts)
+    await async_wait_until(lambda: not chat.adapter._background_tasks, what='every sender to end')
+    assert 'reply to here' not in chat.adapter.sent
+    posts = [post for (post,) in await _boot(chat, monkeypatch)]
+    if 'the user' in cut_by:
+        assert posts == []
+        return
+    [post] = posts
+    assert 'reply to here' in post and (DUPLICATE in post) == (write == 'mark_attempting')
+    assert await _boot(chat, monkeypatch) == []
+
+
+@pytest.mark.asyncio
 async def test_no_file_is_read_for_a_reply_without_rows(monkeypatch, tmp_path, queue):
     from gateway import delivery_ledger
     from gateway.platforms import base_attachment_ledger

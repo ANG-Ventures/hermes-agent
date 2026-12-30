@@ -42,17 +42,23 @@ async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_conten
     would have no tenant to send to."""
     delivery_adapter = adapter._final_delivery_adapter(event.source)
     send_metadata = delivery_adapter._final_delivery_metadata(event.source, metadata or {})
-    obligation_id = await adapter._record_delivery_obligation(
+    recording = asyncio.ensure_future(adapter._record_delivery_obligation(
         event, session_key, text_content, delivery_adapter, is_ephemeral_response,
-        routing_metadata=send_metadata)
+        routing_metadata=send_metadata))
     try:
+        obligation_id = await asyncio.shield(recording)
         result = await send(delivery_adapter, obligation_id, send_metadata)
     except asyncio.CancelledError as cut:
-        # /stop and /new: nothing is owed any more, or the next boot would send the reply the user stopped. Any
-        # other cancel leaves the row for that boot.
-        if obligation_id is not None and USER_STOP in cut.args:
-            await run_to_end(adapter._finalize_delivery_obligation(
-                obligation_id, SimpleNamespace(success=True), event, delivery_adapter))
+        # /stop and /new: nothing is owed any more, or the next boot would send the reply the user stopped. A cancel
+        # does not end the thread that writes the row, so let it land first. Any other cancel leaves the row for that
+        # boot, as far as it was written.
+        if USER_STOP in cut.args:
+            await run_to_end(recording)
+            if (stopped := recording.result()) is not None:
+                await run_to_end(adapter._finalize_delivery_obligation(
+                    stopped, SimpleNamespace(success=True), event, delivery_adapter))
+        else:
+            recording.cancel()
         raise
     if obligation_id is not None:
         await adapter._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
