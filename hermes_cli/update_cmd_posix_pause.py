@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import copy
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -799,7 +800,7 @@ def pause_at_commit_point() -> str | None:
     For legacy gateways the pause is protection, not a gate. When it cannot complete
     (discovery or the durable record fails, a stop fails), the gateways run through the swap and
     the post-commit restart refreshes them, which is how POSIX updated before the pause existed.
-    A cancellation, unsettled force stop or still-live isolated owner refuses the move. This
+    A cancellation, unsettled force stop, still-live isolated owner or locked plist refuses the move. This
     refusal is sticky for the run and reaches the caller before git writes a file."""
     token = _RUN
     if token is None:
@@ -955,6 +956,27 @@ def _mark_isolated_targets(services: list[dict], manual: list[dict], target_pids
             entry["_isolated_owner"] = True
 
 
+def _refuse_locked_service_file(jobs: list[dict]) -> None:
+    """Refuse the update while the plist it regenerates before it starts the gateway again (``_start_job``:
+    the invoking profile's) cannot be written: found out after the bootout, that left the gateway down.
+    Whether the new code changes the file is unknown here. A plist the refresh leaves alone needs no write."""
+    from hermes_cli.gateway import _service_definition_is_protected, get_launchd_label
+    for job in jobs:
+        plist = Path(job["plist"])
+        if job["label"] != get_launchd_label() or _service_definition_is_protected(plist, "launchd plist"):
+            continue
+        try:
+            with plist.open("r+b"):  # opened for writing, never written: a locked file fails here
+                pass
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise OwnerStillLive(
+                f"the gateway service file {plist} cannot be written ({exc.strerror or exc}), and the gateway was "
+                f"not stopped. Unlock it with `chflags nouchg {shlex.quote(str(plist))}` (or make it writable), "
+                "then run the update again; lock it again afterwards if it is locked on purpose") from exc
+
+
 def _pause_targets(force: bool) -> tuple[list[dict], list[dict], list[str]]:
     """An unpausable owner still imports this checkout. Never quietly exclude it from the guard."""
     discovered: list[dict] = []
@@ -964,6 +986,7 @@ def _pause_targets(force: bool) -> tuple[list[dict], list[dict], list[str]]:
         discovered.extend(units)
         jobs = _discover_launchd()
         discovered.extend(jobs)
+        _refuse_locked_service_file(jobs)
         services = units + jobs
         units, jobs, notices = _left_running(units, jobs)
         manual, more = _discover_bare({e["pid"] for e in services})
