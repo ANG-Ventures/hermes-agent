@@ -82,10 +82,13 @@ class LaneFailureDedupe:
         # lane notice: it speaks for its own card only (t_16b4b185, a fault on a
         # card the chat does not own goes to that card's agent-inbox item).
         self.solo = None
-        # ``passed_over(delivery)``: the events whose line that delivery skips, as (posted by an
-        # earlier try, given up). Neither can carry a lane's notice. A posted one has named its
-        # card already; the card of a given-up one is named by the event that carries.
+        # ``passed_over(delivery)``: the events whose line that delivery skips, as (said by an
+        # earlier try or notice, given up). Neither can carry a lane's notice. A said one has named
+        # its card already; the card of a given-up one is named by the event that carries.
         self.passed_over: Callable[[dict], tuple[set, set]] = lambda _d: (set(), set())
+        # ``named(delivery, event id)``: a notice that speaks for that event was sent.
+        self.named: Callable[[dict, int], None] = lambda _d, _event_id: None
+        self._covers: dict[tuple, list[tuple[dict, int]]] = {}
 
     def plan(self, deliveries: Iterable[dict], now: Optional[float] = None) -> None:
         """Collapse retry pairs and attach ``failure_directives`` to each delivery.
@@ -103,13 +106,13 @@ class LaneFailureDedupe:
         for d in deliveries:
             d["events"] = collapse_retry_pairs(list(d["events"]))
             d["failure_directives"] = {}
-            posted, given_up = self.passed_over(d)
+            said, given_up = self.passed_over(d)
             for ev in d["events"]:
                 if ev.kind not in FAILURE_KINDS:
                     continue
                 if (ev.payload or {}).get("stopped_early"):
                     continue  # reproduced no-op: its own needs-input notice
-                if ev.id in posted:
+                if ev.id in said:
                     continue
                 classification = failure_classification(ev.payload)
                 key = _lane_key(d, ev.kind, classification) if classification else None
@@ -123,6 +126,7 @@ class LaneFailureDedupe:
                     }
                     continue
                 groups.setdefault(key, []).append((d, ev, ev.id not in given_up))
+        self._covers = {key: [(d, ev.id) for d, ev, _speaks in members] for key, members in groups.items()}
         for key, members in groups.items():
             for d, ev, _speaks in members:
                 d["failure_directives"][ev.id] = None
@@ -137,9 +141,12 @@ class LaneFailureDedupe:
             }
 
     def mark_sent(self, key: Optional[tuple], now: Optional[float] = None) -> None:
-        """Open the quiet window once a lane notice was actually delivered."""
+        """A lane notice was actually delivered: open the quiet window, and none of the events it covers speaks
+        again, however late its batch is retried."""
         if key is not None:
             self._sent[key] = time.time() if now is None else now
+            for d, event_id in self._covers.pop(key, ()):
+                self.named(d, event_id)
 
 
 # A ``timed_out`` run whose error starts ``capped:`` ended on its iteration cap (agent/turn_finalizer.py),

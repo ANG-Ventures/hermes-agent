@@ -21,7 +21,8 @@ from gateway.kanban_watchers_common import _to_thread_process_service, logger
 from gateway.kanban_watchers_notifier import MAX_SEND_FAILURES, rewind_together, unwritten_settles
 
 #: A put-back waits this long at most for others to share its write, plus the one delivery that runs then. Until it is
-#: written, a gateway that is killed leaves the claim open, as a try its batch has used up.
+#: written, a gateway that is killed leaves the claim open, as a try its batch has used up. So only a batch on its first
+#: try waits: one a gateway has died with already is put back at once, and no wait leads to a last try.
 PUT_BACK_WAIT_S = 1.0
 
 
@@ -29,6 +30,7 @@ PUT_BACK_WAIT_S = 1.0
 class Unfinished:
     """What one subscription's batch carries from a put-back to its next try; gone once it is settled."""
     posted: set[int] = field(default_factory=set)    # events whose line went out
+    named: set[int] = field(default_factory=set)     # crashes a lane's one notice, sent from any batch, spoke for
     given_up: set[int] = field(default_factory=set)  # events whose line cannot be made: passed over
     # Exceptions no step handled, counted by the event they came at; None: before or after the lines.
     broke: dict[int | None, int] = field(default_factory=dict)
@@ -40,11 +42,11 @@ async def each_delivery(runner: Any, deliveries: list) -> AsyncIterator[Any]:
     for d in deliveries:
         if "state" in d:
             continue
+        if (waiting := _put_backs(runner)) and time.monotonic() - waiting[0][0] >= PUT_BACK_WAIT_S:
+            await write_put_backs(runner)
         d["state"] = "running"
         yield d
         d["state"] = "done"
-        if (waiting := _put_backs(runner)) and time.monotonic() - waiting[0][0] >= PUT_BACK_WAIT_S:
-            await write_put_backs(runner)
     await write_put_backs(runner)
 
 
@@ -68,10 +70,18 @@ def unfinished(runner: Any, d: dict) -> Unfinished:
     return _batches(runner).setdefault(_batch_key(d), Unfinished())
 
 
-def passed_over(runner: Any, d: dict) -> tuple[set, set]:
-    """The events of ``d`` that get no line this time: (posted by an earlier try, given up)."""
-    batch = _batches(runner).get(_batch_key(d)) or Unfinished()
-    return batch.posted | set((d.get("wake") or {}).get("replay") or ()), batch.given_up
+def with_memory(runner: Any, lanes: Any) -> Any:
+    """``lanes`` (``LaneFailureDedupe``), told what the earlier tries of a batch posted, named and gave up."""
+    def passed_over(d: dict) -> tuple[set, set]:
+        batch = _batches(runner).get(_batch_key(d)) or Unfinished()
+        return batch.posted | batch.named | set((d.get("wake") or {}).get("replay") or ()), batch.given_up
+
+    def named(d: dict, event_id: int) -> None:
+        if not d.get("settled"):
+            unfinished(runner, d).named.add(event_id)
+
+    lanes.passed_over, lanes.named = passed_over, named
+    return lanes
 
 
 def _event_ids(d: dict) -> list:
@@ -87,7 +97,12 @@ def _put_backs(runner: Any) -> list:
 
 async def put_back(runner: Any, d: dict) -> None:
     """Return a claim to its board, with the tick's others (:func:`write_put_backs`); the next tick collects it again."""
+    from hermes_cli.kanban_db_notify import OpenClaim
+
     _put_backs(runner).append((time.monotonic(), d))
+    claim = OpenClaim.parse(d["sub"].get("open_claim"))
+    if claim and claim.tries > 1:
+        await write_put_backs(runner)
 
 
 async def write_put_backs(runner: Any) -> None:

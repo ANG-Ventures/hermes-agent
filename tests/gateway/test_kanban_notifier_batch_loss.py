@@ -398,6 +398,22 @@ def test_a_crash_whose_line_was_given_up_does_not_silence_a_new_cards(one_board,
     assert a in notice and b in notice and chat.count("later") == 1
 
 
+def test_a_crash_a_notice_covered_posts_no_line_of_its_own(one_board, monkeypatch):
+    """One notice names A, which crashed twice, and B. A later line of each batch fails, and both come again when the
+    lane's quiet window has ended."""
+    crash = ("crashed", {"error": "worker unavailable"})
+    a, b = _card(crash, crash, ("status", {"status": "later"})), _card(crash, ("status", {"status": "later"}))
+    down = [1, 1]
+    chat = Chat(fail=lambda text: "later" in text and bool(down) and bool(down.pop()))
+    runner = _gateway(chat)
+    _run_ticks(monkeypatch, chat, 1, runner)
+    late = time.time() + kanban_notify_failures.LANE_WINDOW_SECONDS + 1
+    monkeypatch.setattr(kanban_notify_failures, "time", SimpleNamespace(time=lambda: late))
+    _run_ticks(monkeypatch, chat, 1, runner)
+    [notice] = [line for line in chat.lines if "worker unavailable" in line]
+    assert a in notice and b in notice and not down and chat.count("later") == 2
+
+
 @pytest.mark.parametrize("breaks", ["the send fails", "the delivery raises"])
 def test_a_gateway_that_stops_midway_ends_the_deliveries_that_wait(one_board, monkeypatch, breaks):
     """``_running`` goes False as the first of three deliveries breaks. All three are claimed: the other two go out and
@@ -469,16 +485,27 @@ def test_a_claim_the_board_will_not_take_back_stops_no_other(one_board, monkeypa
     assert [chat.count(tid) for tid in cards] == [1, 1, 1]
 
 
-def test_a_put_back_does_not_wait_for_a_long_tick(one_board, monkeypatch):
-    """A gateway killed during slow sends would leave every claim that waits as one its next has to try again."""
-    monkeypatch.setattr(kanban_notifier_settle, "PUT_BACK_WAIT_S", 0)
-    first, second = (_card(("status", {"status": "ready"})) for _ in range(2))
-    seen = []
+@pytest.mark.parametrize("raises", [False, True])
+def test_a_put_back_does_not_wait_for_a_long_tick(one_board, monkeypatch, raises):
+    """A gateway killed during slow sends would leave every claim that waits as one its next has to try again. The second
+    delivery is the slow one; ``raises``: it ends with an exception."""
+    clock = [0.0]
+    monkeypatch.setattr(kanban_notifier_settle, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    first, second, third = (_card(("status", {"status": "ready"})) for _ in range(3))
+    seen, real = [], kanban_lifecycle_inbox.foreign_card
+
+    def foreign_card(kind, home_res, sub):
+        if sub["task_id"] == second:
+            clock[0] += kanban_notifier_settle.PUT_BACK_WAIT_S
+            if raises:
+                raise RuntimeError("no route")
+        return real(kind, home_res, sub)
 
     def fail(text):
-        if second in text:
+        if third in text:
             seen.append(_subs()[first]["open_claim"])
         return first in text
 
+    monkeypatch.setattr(kanban_lifecycle_inbox, "foreign_card", foreign_card)
     _run_ticks(monkeypatch, Chat(fail=fail), 1)
     assert seen == [None]

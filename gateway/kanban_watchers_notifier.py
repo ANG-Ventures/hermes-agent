@@ -1314,7 +1314,9 @@ class _Collector:
             tries = claim.tries
         elif _claimant_lives(claim):
             # On another computer it may be dead all the same, and here it may hang: news on the card do not wait for it.
-            # On the batch's last try they do: the count stays at the cap, so a takeover would be one more last try.
+            # On the batch's last try they do: the count stays at the cap, so a takeover would be one more last try. That
+            # is until FOREIGN_CLAIM_S (an hour) after the claim when the claimant is on another computer, and until its
+            # process ends when it is here; then the batch is given up with a page and a comment, and the news go out.
             elsewhere = not claim.claimant.startswith(f"{_claim_host()}|") or time.time() - claim.at > FOREIGN_CLAIM_S
             if claim.tries >= MAX_CLAIMS or not elsewhere or not news():
                 return None

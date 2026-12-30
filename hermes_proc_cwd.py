@@ -41,9 +41,10 @@ _PROBE_CHILD = (
     "    w(json.dumps([pid, cwd, real]) + '\\n'); sys.stdout.flush()\n"
 )
 
-# pid -> the probe child stuck on it. While that child lives the mount is still dead, so
-# the pid is skipped without spawning another child that would only block the same way.
-_STUCK: dict[int, subprocess.Popen] = {}
+# (what was asked, pid) -> the probe child stuck on it. While that child lives the mount is still dead, so
+# the pid is skipped without spawning another child that would only block the same way. Per question: a real
+# path that hangs says nothing about the cwd, which was read before it.
+_STUCK: dict[tuple[str, int], subprocess.Popen] = {}
 _STUCK_LOCK = threading.Lock()
 
 
@@ -109,7 +110,7 @@ def _run_batch(pids: list[int], timeout: float, found: dict[int, tuple[str, str]
             logger.warning("cwd probe: pid %d did not answer in %.1fs (cwd on a dead mount?); skipped",
                            pid, timeout)
             with _STUCK_LOCK:
-                _STUCK[pid] = child
+                _STUCK[what, pid] = child
             _abandon(child)
             return pids[index + 1:]
         if line is None:  # child died mid-batch: skip the rest of this pass
@@ -139,10 +140,10 @@ def probe_real_cwds(pids: Iterable[int], *, timeout: float = CWD_PROBE_TIMEOUT_S
 
 def _probe(pids: Iterable[int], timeout: float, what: str) -> dict[int, tuple[str, str]]:
     with _STUCK_LOCK:
-        for pid, child in list(_STUCK.items()):
+        for key, child in list(_STUCK.items()):
             if child.poll() is not None:
-                del _STUCK[pid]
-        stuck = set(_STUCK)
+                del _STUCK[key]
+        stuck = {pid for asked, pid in _STUCK if asked == what}
     todo = [pid for pid in dict.fromkeys(pids) if pid not in stuck]
     found: dict[int, tuple[str, str]] = {}
     started = time.monotonic()
