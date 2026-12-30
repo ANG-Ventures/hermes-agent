@@ -2089,7 +2089,7 @@ def _create_quick_snapshot_locked(
             # manifest so restore can treat them uniformly.  Empty dirs are
             # skipped (nothing to snapshot).
             for sub in src.rglob("*"):
-                if not sub.is_file():
+                if not sub.is_file() or sub.name.endswith(_SQLITE_SIDECAR_SUFFIXES):  # a live -wal would replay over the copy
                     continue
                 sub_rel = sub.relative_to(home).as_posix()
                 # Skip heavy, regenerable per-board subtrees (scratch
