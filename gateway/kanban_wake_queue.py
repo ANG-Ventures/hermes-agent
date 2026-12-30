@@ -215,8 +215,11 @@ def claim_outcomes(board: Optional[str], task_id: str, event_ids: list) -> dict:
     state = ah.BoomerangWakeState()
     if not event_ids or not state.path.exists():
         return {}
-    with ah._LOCK:
-        claims = state._claims_of(state._read(shared=True))
+    if ah._row_mode(state):   # the closed ones are read by event
+        claims = state.claims_of([ah.claim_key(board, task_id, i) for i in event_ids])
+    else:
+        with ah._LOCK:
+            claims = state._claims_of(state._read(shared=True))
     owned = {i: claims.get(ah.claim_key(board, task_id, i)) for i in event_ids}
     return {i: claim.get("outcome") for i, claim in owned.items() if isinstance(claim, dict)}
 

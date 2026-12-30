@@ -405,10 +405,11 @@ def test_shutdown_cut_text(env, withheld, manual, fields, refire):
 
 @pytest.mark.parametrize("spent, fields, followup, refire", [
     (False, {}, SKEW_REFIRE, True),
-    (False, {"restart_requeue_count": 1}, SKEW_REFIRE, False),  # today's text; cron refuses the re-fire
-    (True, {}, "It will NOT be re-fired (its one re-fire is already spent on a failing streak); next scheduled "
+    (False, {"restart_requeue_count": 1}, SKEW_REFIRE, True),  # a deploy's cut does not use that count
+    (True, {}, "It will NOT be re-fired (deploys cut it for its whole time limit, or its job cannot be "
+               "re-queued); next scheduled "
                "run: {next_run_at}.", False),
-], ids=["accepted", "refused", "withheld"])
+], ids=["accepted", "restart-refire-spent", "withheld"])
 def test_code_skew_cut_text(env, spent, fields, followup, refire):
     import cron.scheduler as sched
 
@@ -458,7 +459,8 @@ OUTCOMES = [
 def test_a_run_is_read_back_from_its_row_and_from_text_alone(outcome):
     text = sentence(outcome)
     row = json.loads(json.dumps(to_row(outcome)))
-    assert set(row) == {"v", "kind", "rc", "cut_by", "refire"}
+    assert set(row) == {"v", "kind", "rc", "cut_by", "refire"} | (
+        {"cut_s"} if outcome.cut_by == "code_skew" else set())
     assert from_row(row, text) == outcome
     assert from_row(None, text) == outcome  # recorded before the row existed
 

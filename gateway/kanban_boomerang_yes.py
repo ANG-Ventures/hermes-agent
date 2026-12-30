@@ -32,6 +32,8 @@ APPROVE_BY = "boomerang/operator"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 #: the writer's line when its send-back re-read failed AFTER the stamp was posted (operator_approve sendback_recheck)
 LATE_PREFIX = "REFUSED-LATE"
+#: :func:`approve_refusal`'s reason for a held card; the surface it becomes is owed to the owner (t_6586667c)
+MERGE_HOLD_REFUSAL = "the card has an operator merge-hold comment, or its comments cannot be read"
 
 
 def _stop(name: str) -> bool:
@@ -122,7 +124,7 @@ def approve_refusal(entry: dict, verdict: dict) -> tuple:
     # The claim can be older than the hold: a restart starts it again without classifying the wake again (t_4759f1ab).
     tid, event_id = str(entry["task_id"]), int(entry["event_id"])
     if merge_hold(tid, lambda: read_wake_card(tid, event_id, board=entry.get("board")).comments):
-        return "the card has an operator merge-hold comment, or its comments cannot be read", pr, head
+        return MERGE_HOLD_REFUSAL, pr, head
     if not SHA40.match(head):
         return "the verdict carries no 40-hex head", pr, head
     m = re.fullmatch(r"([\w.-]+/[\w.-]+)#(\d+)", pr)

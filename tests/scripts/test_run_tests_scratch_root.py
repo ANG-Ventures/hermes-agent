@@ -59,7 +59,8 @@ def test_a_test_files_temp_files_land_in_the_workers_ram_area(
         f"    Path({str(seen)!r}).write_text(f'{{tmp_path}}\\n{{tempfile.mkdtemp()}}')\n",
         encoding="utf-8",
     )
-    _file, rc, output, _summary, _wall = runner._run_one_file(probe, ["-q"], tmp_path, file_timeout=60)
+    _file, rc, output, _summary, _wall = runner._run_one_file(
+        probe, ["-q", "-p", "no:cacheprovider"], Path(runner.__file__).parents[1], file_timeout=60)
 
     assert rc == 0, output
     paths = [Path(line) for line in seen.read_text(encoding="utf-8").splitlines()]
