@@ -17,7 +17,7 @@ import pytest
 from scripts import run_tests_parallel as runner
 from scripts.ci.flake_quarantine import slice_verdict
 from tests.scripts.test_run_tests_parallel import _probe_root
-from tests.scripts.test_run_tests_parallel_stop_cause import record_pass
+from tests.scripts.test_run_tests_parallel_stop_cause import record_counts
 
 # `again` turns true once a test of the first run has failed, whichever -k chunk that is
 _HEAD = """
@@ -95,6 +95,23 @@ def test_a_retry_that_passes_no_test_leaves_the_failure(tmp_path, body, mode, ex
     assert (durations[probe] == 1.5) == (bool(rc) or not extra), durations
 
 
+@pytest.mark.parametrize("junit_args", [("--junit-dir", "out"), ()], ids=["junit", "local"])
+@pytest.mark.parametrize("first_run", ["fail()", "mark.touch(); time.sleep(60)"], ids=["failed", "stopped"])
+def test_a_passing_retry_of_the_only_file_is_no_no_op(tmp_path, first_run, junit_args):
+    """The no-op gate counts what pytest ran in the retry, not what the test printed at exit."""
+    root = _probe_root(tmp_path)
+    (root / "tests").mkdir()
+    (root / "tests" / "test_probe.py").write_text(
+        f"import time{_HEAD}{_AT_EXIT.format('1 skipped')}def test_a():\n    if not again: {first_run}\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, str(root / "scripts" / "run_tests_parallel.py"), "--file-timeout", "6", "--file-retries", "1",
+         "--result-file", "out/result.json", *junit_args, "tests/test_probe.py"],
+        cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=120, check=False)
+    assert proc.returncode == 0 and "1 tests passed, 0 failed" in proc.stdout, proc.stdout
+    result = json.loads((root / "out" / "result.json").read_text(encoding="utf-8"))
+    assert slice_verdict(result, root / "out", {"entries": []}, dt.date(2026, 12, 30))[0], result
+
+
 _FAIL, _PASS, _EMPTY = (1, {"failed": 1}), (0, {"passed": 1}), (0, {"noop_exit5": 1})
 _STOP = (124, {"timed_out": 1})
 
@@ -114,7 +131,7 @@ def test_every_retry_counts_against_the_budget_and_the_wall(tmp_path, monkeypatc
     def once(file, args, *_a):
         assert args[:2] == ["-k", "chunk"]
         rc, summary = next(todo)
-        record_pass(args, summary)
+        record_counts(args, summary)
         return file, rc, f"rc {rc}", summary, 1.0
 
     monkeypatch.setattr(runner, "_run_one_file_once", once)

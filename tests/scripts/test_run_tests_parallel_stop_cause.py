@@ -41,11 +41,12 @@ _STREAMS = "[(print('line', flush=True), time.sleep(0.2)) for _ in range(600)]"
 _FAILS = "assert False"
 
 
-def record_pass(args: list[str], summary: dict) -> None:
-    """What pytest does in a retry (run_tests_launch._PassRecorder), for a fake of _run_one_file_once."""
+def record_counts(args: list[str], summary: dict) -> None:
+    """What pytest does in a retry (run_tests_launch._CountsRecorder), for a fake of _run_one_file_once."""
     for arg in args:
-        if arg.startswith("--record-pass=") and (summary.get("passed") or summary.get("xpassed")):
-            Path(arg.partition("=")[2]).touch()
+        if arg.startswith("--record-counts="):
+            counts = {k: n for k, n in summary.items() if k in ("passed", "skipped", "xfailed", "xpassed")}
+            Path(arg.partition("=")[2]).write_text(json.dumps(counts), encoding="utf-8")
 
 
 def _run(tmp_path: Path, first_run: str, *limits: str, retries: str = "1", rc: int = 0) -> str:
@@ -200,7 +201,7 @@ def test_only_a_passed_retry_clears_its_own_stop(tmp_path, monkeypatch, pool, al
 
     def run_alone(file, args, *_a):
         code, summary = next(retries)
-        record_pass(args, summary)
+        record_counts(args, summary)
         return file, code, "", dict(summary), 1.0
 
     monkeypatch.setattr(runner, "_dispatch_suite_work", dispatch)
