@@ -333,7 +333,7 @@ class HindsightClient(_DirectRestMem0Client):
         """``POST /ext/fleet/recall``. ``rerank`` and ``keyword_search`` are mem0's flags and are not
         sent: the provider clears ``rerank`` for a literal query, which this route handles itself.
         ``rerank_off`` / ``keyword_off`` leave that leg out of this one search; the store's other legs still
-        answer it (its ``skip_legs``; ``use_rerank`` / ``use_keywords`` would give up all of the fleet's own legs).
+        answer it (its ``skip_legs``).
         ``filters``: agent_id and write_kind; any other key raises, a dropped filter would widen the answer.
         ``rerank_deadline_ms`` bounds the whole exchange, since it cannot bound the rerank alone.
         ``reference_date``: the user's own time with its UTC offset; Hindsight reads "yesterday" and "last week" from
