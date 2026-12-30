@@ -31,7 +31,8 @@ REPO = Path(__file__).resolve().parents[2]
 def _inject(monkeypatch, fake) -> None:
     """Every transport the CLI builds (linear-sync, the gate, the two new verbs) talks to ``fake``."""
     real = lt.build
-    monkeypatch.setattr(lt, "build", lambda e, **kw: real(e, post=fake.post, token_source=lambda: "token-synthetic"))
+    monkeypatch.setattr(lt, "build", lambda e, *, board=None, **kw: real(
+        e, post=fake.post, token_source=lambda: "token-synthetic", board=board))
     monkeypatch.setattr(lt, "READ_DELAYS", (0.0,))
 
 
