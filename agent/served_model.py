@@ -60,12 +60,17 @@ def install_llm_response_hook(client: Any) -> Any:
     # Imported at call time: startup paths import this module, and an SDK client has already loaded httpx.
     import httpx
 
+    from agent.fork_ext.self_served import note_request
+
     http_client = getattr(client, "_client", None)
     if isinstance(http_client, (httpx.Client, httpx.AsyncClient)):
         hook = _anotify_response if isinstance(http_client, httpx.AsyncClient) else _notify_response
         hooks = http_client.event_hooks
         if hook not in hooks.get("response", ()):
             http_client.event_hooks = {**hooks, "response": [hook, *hooks.get("response", ())]}
+        if isinstance(http_client, httpx.Client) and note_request not in hooks.get("request", ()):
+            hooks = http_client.event_hooks
+            http_client.event_hooks = {**hooks, "request": [*hooks.get("request", ()), note_request]}
     return client
 
 

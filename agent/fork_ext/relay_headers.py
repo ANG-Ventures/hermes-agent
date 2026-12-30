@@ -725,8 +725,9 @@ def _direct_face_of(agent, provider) -> bool:
 
 
 def stamp_correlation_headers(agent, api_kwargs):
-    """Per HTTP attempt: a FRESH harness route id on pinned claude lanes, and
-    the lane-src classifier string on bpr + pinned lanes.
+    """Per HTTP attempt: a FRESH harness route id on pinned claude lanes and on
+    a self-served lane's own entry (:mod:`self_served`), and the lane-src
+    classifier string on bpr + pinned lanes.
 
     A pooled call never gets a harness id (the relay mints, and its id wins).
     Out-of-scope providers have both headers removed so a reused kwargs dict
@@ -744,6 +745,10 @@ def stamp_correlation_headers(agent, api_kwargs):
     if _plain_box_face(provider) == "pin" or (
             provider and _direct_face_of(agent, provider)):
         route_id = mint_harness_route_id()
+    elif CALL_ID_HEADER not in eh:   # the usage ledger joins spark-glm53's gate by the call id alone
+        from agent.fork_ext import self_served
+        route_id = self_served.mint(agent)
+    if route_id:
         eh[ROUTE_ID_HEADER] = route_id
     else:
         eh.pop(ROUTE_ID_HEADER, None)
@@ -1115,12 +1120,16 @@ def messages_call_keeps_receipt(provider, base_url) -> bool:
 
 
 def route_id_of(api_kwargs):
-    """The harness route id stamped on ``api_kwargs`` (validated), else None."""
+    """The harness route id stamped on ``api_kwargs`` (validated), else None. Also None for a self-served id the sent
+    request does not prove."""
     if not isinstance(api_kwargs, dict):
         return None
     eh = api_kwargs.get("extra_headers")
     value = eh.get(ROUTE_ID_HEADER) if isinstance(eh, dict) else None
-    return value if isinstance(value, str) and ROUTE_ID_RE.fullmatch(value) else None
+    if not (isinstance(value, str) and ROUTE_ID_RE.fullmatch(value)):
+        return None
+    from agent.fork_ext.self_served import unproven
+    return None if unproven(value) else value
 
 
 class _AuxRoute:

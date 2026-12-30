@@ -72,6 +72,7 @@ from agent.reasoning_summaries import (append_streamed_reasoning_detail, redact_
     separate_glued_reasoning_blocks, streamed_reasoning_detail_text)
 from agent.local_prompt_progress import prompt_progress, with_prompt_progress
 from agent.repetition_guard import RunawayStreamWatch, is_repetition_dominated
+from agent.fork_ext import self_served
 from agent.fork_ext.bridge_envelope import ENVELOPE_KEY, leave_out_envelope, request_envelope
 from agent.fork_ext.relay_headers import (
     _pool_affinity_headers,
@@ -88,8 +89,7 @@ from agent.fork_ext.relay_headers import (
     note_relay_streaming,
     ELR_ROUTE_ID_RE,
     OPAQUE_SERVED_BY_RE,
-    RECEIPT_CREDIT, RECEIPT_OPAQUE,
-    RECEIPT_SEAT,
+    RECEIPT_CREDIT, RECEIPT_OPAQUE, RECEIPT_SEAT,
     ROUTE_ID_RE,
     POOL_HEADER_NAMES,
     cpa_trace_fields,
@@ -366,10 +366,8 @@ def _api_call_identity(
     route = _serving_route(agent, dispatch)
     if provider is None:
         provider = route["provider"]
-    return _route_identity(
-        str(provider or "").strip().lower(), headers, agent, dispatch=dispatch,
-        base_url=route.get("base_url"),
-    )
+    return _route_identity(str(provider or "").strip().lower(), headers, agent, dispatch=dispatch,
+                           base_url=route.get("base_url"))
 
 
 def _route_identity(
@@ -543,6 +541,8 @@ def _emit_api_call_record(
         model = route["model"]
         pool_headers = dict(headers or {})
         sub_key, attribution = _api_call_identity(agent, pool_headers, provider, dispatch)
+        if seat := self_served.seat_of(route_id_of(api_kwargs)):
+            sub_key, attribution = seat, "wire"
         receipt_class = receipt_relay_class(provider, route.get("base_url"))
         seq = _next_api_call_seq(agent, turn_id)
         # Prefix-stability guard inputs (card t_c07124ab): the session the

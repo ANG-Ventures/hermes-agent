@@ -43,6 +43,13 @@ and an entry named like a subscription lane (`claude-bridge`, `cpa`) on a host t
 is neither its vendor's nor this machine. A child delegated to such an entry is
 recorded as `custom` too.
 
+An entry named `spark-*` on our own network is a model we serve ourselves, so no
+account seat exists. A main-lane call row carries `sub_key` `local:<host>` and a
+`route_id` the harness mints per attempt and sends as `x-hermes-route-id`, when
+exactly one request left under that id and went to the entry's own address. Every
+other call there (a delegated child, an auxiliary call, a resend, `spark-glm53`)
+has neither.
+
 ## Which route a turn row names
 
 `provider`, `model` and `model_slot` of a turn are those its last accepted call
