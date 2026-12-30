@@ -225,7 +225,7 @@ def test_e2e_stale_head_updated_then_routed_to_review(board, monkeypatch):
         assert meta["handoff_freshness"]["prs"]["o/r#5"]["behind_by"] == 40
 
 
-def test_e2e_green_slice_armed_milestone_not(board, monkeypatch):
+def test_e2e_green_slice_and_marked_card_both_armed(board, monkeypatch):
     _landing_policy(board, True)
     armed = []
     _use_gh(monkeypatch, FakeGh(), armed)
@@ -236,7 +236,7 @@ def test_e2e_green_slice_armed_milestone_not(board, monkeypatch):
         mid, mrun = _claimed(conn, title="[milestone] big thing")
         assert kb.complete_task(conn, mid, summary=f"done {PR_URL}",
                                 metadata={"pr_url": PR_URL}, expected_run_id=mrun)
-    assert armed == [(REPO, 5, HEAD, tid)]
+    assert armed == [(REPO, 5, HEAD, tid), (REPO, 5, HEAD, mid)]
 
 
 def test_e2e_pr_only_mentioned_in_prose_is_routed_but_never_armed(board, monkeypatch):

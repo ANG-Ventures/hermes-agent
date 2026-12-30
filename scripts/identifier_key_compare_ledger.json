@@ -737,11 +737,6 @@
    "why": "`shadow:` is a constant marker, not a key: kanban_after_merge._release is the only writer of released_why and prepends that exact lower-case literal in shadow mode. The pattern has no `_` and one trailing `%`, so it is a plain prefix test; the parent and child ids in the same statement are compared with `=`.",
    "where": "hermes_cli/kanban_db.py:8967 link_tasks"
   },
-  "hermes_cli/kanban_db.py::_had_after_merge_release::sql::released_why NOT LIKE::\"SELECT 1 FROM task_link_releases WHERE child_id=? AND released_why NOT LIKE 'shadow:%' LIMIT 1\", (task_id,)).fetchone():": {
-   "verdict": "kept",
-   "why": "`shadow:` is a constant marker, not a key: kanban_after_merge._release is the only writer of released_why and prepends that exact lower-case literal in shadow mode. The pattern has no `_` and one trailing `%`, so it is a plain prefix test; the parent and child ids in the same statement are compared with `=`.",
-   "where": "hermes_cli/kanban_db.py:10261 _had_after_merge_release"
-  },
   "hermes_cli/kanban_open_pr.py::find_done_with_open_pr::fold::repo::known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would list a PR the card's typed ending already covers a second time.",
