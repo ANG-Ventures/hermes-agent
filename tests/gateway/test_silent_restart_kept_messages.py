@@ -444,8 +444,8 @@ async def test_a_call_off_leaves_the_files_of_a_platform_with_notices_on(home):
     kept(life.runner).owed = True
     replay_carried(life.runner)
     await life.answered("now")
-    await _settled(life)
-    assert _spooled() == [other]
+    await async_wait_until(lambda: _spooled() == [other], what="the deletion of the answered one only")
+    assert "next boot" not in life.taken
     await life.stop()
 
 
@@ -773,6 +773,7 @@ async def test_a_second_drain_dates_older_messages_by_itself(home):
     _reopen_after_restart(life.runner, "test")
     await life.answered("hello")
     await _settled(life)
+    await _emptied()
     called_off = time.time()
     route = life.runner._session_key_for_source(_source())
     assert await life.runner._preserve_followup_across_restart(
