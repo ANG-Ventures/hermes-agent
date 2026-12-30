@@ -375,3 +375,101 @@ def _gc(main, *flags):
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("pm.runtime.is_runtime", lambda: True)
         return main(["gc", *flags])
+
+
+@pytest.fixture
+def tools_home(gc_home):
+    """``gc_home`` plus a tool installed by hand, and one PM installed and then superseded."""
+    from pm.lock import Facts
+
+    states, store = gc_home
+    for name in ("by-hand/v0.5.0", "faketool-1", "faketool-2"):
+        (store / name).mkdir(parents=True)
+    for version in ("1", "2"):
+        Facts(store / "facts.json").record("faketool", version, f"faketool-{version}", {}, store)
+    return states, store
+
+
+def test_pm_gc_collects_only_tools_pm_installed(tools_home, capsys):
+    from pm.cli import main
+
+    _states, store = tools_home
+    left_alone = f"left alone, not installed by pm: {store / 'by-hand'}\n"
+    assert _gc(main, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert left_alone in out and "remove an unused one by hand" in out
+    assert f"would remove {store / 'faketool-1'} " in out and f"would remove {store / 'by-hand'}" not in out
+
+    assert _gc(main) == 0
+    assert left_alone in capsys.readouterr().out
+    assert (store / "by-hand" / "v0.5.0").is_dir() and (store / "faketool-2").is_dir()
+    assert not (store / "faketool-1").exists()
+    # The mark went with the entry: a directory made there by hand later is not PM's.
+    (store / "faketool-1").mkdir()
+    assert _gc(main) == 0 and (store / "faketool-1").is_dir()
+
+
+def test_a_tool_recorded_before_marks_existed_is_collected_once_superseded(tools_home):
+    import shutil
+
+    from pm.cli import main
+    from pm.lock import Facts
+    from pm.store import INSTALLED_MARKS
+
+    _states, store = tools_home
+    shutil.rmtree(store / INSTALLED_MARKS)  # what a store written by an earlier release looks like
+    (store / "faketool-3").mkdir()
+    Facts(store / "facts.json").record("faketool", "3", "faketool-3", {}, store)
+    assert _gc(main) == 0
+    # faketool-2 was still on record when 3 replaced it; nothing vouches for 1 any more.
+    assert not (store / "faketool-2").exists() and (store / "faketool-1").is_dir()
+
+
+def test_pm_gc_installs_touches_no_tool(tools_home, capsys):
+    from pm.cli import main
+
+    states, store = tools_home
+    before = _tree(store)
+    assert _gc(main, "--installs", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert f"would remove {states['gone']} " in out and "would remove 1 item(s)" in out
+    assert states["gone"].is_dir()
+    assert _gc(main, "--installs") == 0
+    assert not states["gone"].exists() and states["present"].is_dir() and states["young"].is_dir()
+    assert _tree(store) == before
+
+
+@pytest.mark.parametrize("kept, reason", [
+    ("tools/by-hand", "not installed by pm"), ("tools/faketool-2", "a full gc would keep it"),
+    ("tools/shared-2", "a full gc would keep it"), ("installs/present", "a full gc would keep it"),
+    ("tools/missing", "no such path")])
+def test_pm_gc_only_refuses_what_a_full_run_keeps(tools_home, capsys, kept, reason):
+    from pm.cli import main
+
+    _states, store = tools_home
+    path = store.parent / kept
+    trees = (store, store.parent / "installs")
+    before = [_tree(tree) for tree in trees]
+    assert _gc(main, "--only", str(store / "faketool-1"), str(path)) == 1
+    assert f"{path}: {reason}\n" in capsys.readouterr().out
+    after = [_tree(tree) for tree in trees]
+    assert after == before
+
+
+def test_pm_gc_only_collects_exactly_the_listed_items(tools_home, capsys, monkeypatch):
+    from pm.cli import main
+
+    states, store = tools_home
+    # solo-1 is garbage only because a full run would also remove the install that pinned it.
+    monkeypatch.chdir(store)
+    assert _gc(main, "--only", "solo-1/", "--dry-run") == 0
+    assert "would remove 1 item(s)" in capsys.readouterr().out and (store / "solo-1").is_dir()
+    assert _gc(main, "--only", "solo-1/") == 0
+    assert "removed 1 of 1 item(s)" in capsys.readouterr().out
+    assert not (store / "solo-1").exists() and states["gone"].is_dir() and (store / "faketool-1").is_dir()
+    packages = json.loads((store / "facts.json").read_text(encoding="utf-8"))["packages"]
+    assert "solo" not in packages and packages["shared"]["owners"] == ["gone", "present"]
+
+    assert _gc(main, "--only", str(states["gone"]), "--only", str(store / "faketool-1")) == 0
+    assert not states["gone"].exists() and not (store / "faketool-1").exists()
+    assert (store / "by-hand").is_dir() and (store / "faketool-2").is_dir()

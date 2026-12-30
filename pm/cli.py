@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+from dataclasses import dataclass
 from pathlib import Path
 
 from pm import termux_libs
@@ -602,8 +603,12 @@ def _live_pin(store, lockfile, gone=()):
     return live
 
 
-def _dead_entries(store, keep: set[str]) -> list[Path]:
-    dead = []
+def _dead_entries(store, keep: set[str], recorded: set[str]) -> tuple[list[Path], list[Path]]:
+    """``(dead, foreign)``: PM's entries nothing keeps, and the directories PM did not install.
+
+    ``tools/`` also holds tools installed by hand. An unreferenced directory is garbage only when
+    PM made it: ``recorded`` in facts as this sweep began, or marked (``Store.installed_by_pm``)."""
+    dead, foreign = [], []
     for item in sorted(store.root.iterdir()):
         if not item.is_dir():
             continue
@@ -614,20 +619,31 @@ def _dead_entries(store, keep: set[str]) -> list[Path]:
         if item.name.startswith(".") and not item.name.startswith(".staging-"):
             continue
         if item.name not in keep:
-            dead.append(item)
-    return dead
+            ours = item.name in recorded or store.installed_by_pm(item.name)
+            (dead if ours else foreign).append(item)
+    return dead, foreign
 
 
-def _gc_store(store, facts, *, gone=()) -> tuple[int, int]:
+def _report_left_alone(foreign: list[Path]) -> None:
+    for path in foreign:
+        print(f"left alone, not installed by pm: {native(path)}")
+    if foreign:
+        print(f"gc: left {len(foreign)} director{'y' if len(foreign) == 1 else 'ies'} in tools/ alone. A version pm "
+              "installed and replaced before it marked its installs looks the same; remove an unused one by hand")
+
+
+def _gc_store(store, facts, *, gone=(), only=None) -> tuple[int, int]:
     """The sweep core shared by `pm gc` and `pm bundle`.
 
-    Removes every store entry nothing references: fetch-<sha> download-cache
+    Removes every store entry PM made that nothing references: fetch-<sha> download-cache
     dirs (the raw archives — needed only at install time, dead weight in a
     staged payload or a CI cache), orphaned package versions from an older
     lock, and expired partials. Keeps live package entries (recorded in
-    facts) and partials an in-flight download still owns. ``gone`` is the
-    install state dirs just removed: their keys leave the owners recorded in
-    facts, unless another root still holds that key. Returns (removed, kept).
+    facts), partials an in-flight download still owns and directories PM did not
+    install. ``gone`` is the install state dirs just removed: their keys leave the owners
+    recorded in facts, unless another root still holds that key. ``only`` limits the sweep to
+    those paths and the facts rows naming them; ``gone`` is then the state dirs a full run
+    would remove, judged as already removed. Returns (removed, kept).
     """
     from pm.download_state import collect_partials
     from pm import paths
@@ -639,22 +655,37 @@ def _gc_store(store, facts, *, gone=()) -> tuple[int, int]:
     with store.install_lock():
         from pm.defaults import RETIRED_DEFAULTS
 
-        facts.forget(RETIRED_DEFAULTS)
-        facts.drop_dead_pins(_live_pin(store, _lockfile()))
-        exists = _install_exists(store)
-        facts.drop_owners({state.name for state in gone if not exists(state.name)}, exists)
+        recorded = facts.mark_recorded()
+        if only is None:
+            facts.forget(RETIRED_DEFAULTS)
+            facts.drop_dead_pins(_live_pin(store, _lockfile()))
+            exists = _install_exists(store)
+            facts.drop_owners({state.name for state in gone if not exists(state.name)}, exists)
+        else:
+            live = _live_pin(store, _lockfile(), gone)
+            facts.drop_dead_pins(lambda name, row: store.entry(row["entry"]) not in only
+                                 or (name not in RETIRED_DEFAULTS and live(name, row)))
         keep = facts.entries_in_use()
-        collect_partials(partials_dir)
-        removed += _reclaim_set_aside(store)
-        for item in _dead_entries(store, keep):
+        partials = collect_partials(partials_dir, only=only)
+        removed += _reclaim_set_aside(store, only=only)
+        dead, foreign = _dead_entries(store, keep, recorded)
+        for item in dead:
+            if only is not None and item not in only:
+                continue
             print(f"removing {item.name}")
             shutil.rmtree(item, ignore_errors=True)
             removed += 1
+        store.drop_stale_marks()
+    if only is None:
+        _report_left_alone(foreign)
+    else:
+        removed += len(partials)
     return (removed, len(keep))
 
 
-def _store_garbage(store, facts, gone: list[Path]) -> list[Path]:
-    """What ``_gc_store`` would remove once the ``gone`` installs are, judged on a copy of facts."""
+def _store_garbage(store, facts, gone: list[Path]) -> tuple[list[Path], list[Path]]:
+    """What ``_gc_store`` would remove once the ``gone`` installs are, judged on a copy of facts,
+    and the directories it would leave alone as not PM's."""
     from pm.defaults import RETIRED_DEFAULTS
     from pm.download_state import collect_partials
     from pm.lock import Facts
@@ -662,16 +693,17 @@ def _store_garbage(store, facts, gone: list[Path]) -> list[Path]:
 
     garbage = collect_partials(paths.partials_root(), dry_run=True)
     if not store.root.is_dir():
-        return garbage
+        return garbage, []
     with store.install_lock(), tempfile.TemporaryDirectory() as scratch:
         copy = Path(scratch) / "facts.json"
         if facts.path.is_file():
             shutil.copyfile(facts.path, copy)
         planned = Facts(copy)
+        recorded = planned.entries_in_use()
         planned.forget(RETIRED_DEFAULTS)
         planned.drop_dead_pins(_live_pin(store, _lockfile(), gone))
-        return [*garbage, *sorted(store.root.glob(f"{_SET_ASIDE_PREFIX}*")),
-                *_dead_entries(store, planned.entries_in_use())]
+        dead, foreign = _dead_entries(store, planned.entries_in_use(), recorded)
+        return [*garbage, *sorted(store.root.glob(f"{_SET_ASIDE_PREFIX}*")), *dead], foreign
 
 
 def _disk_size(path: Path) -> int:
@@ -686,25 +718,106 @@ def _disk_size(path: Path) -> int:
     return sum(seen.values())
 
 
-def _gc_dry_run(store, facts) -> int:
+@dataclass(frozen=True)
+class _GcPlan:
+    """What a full `pm gc` would remove, by collector, and what it leaves alone as not PM's."""
+
+    orphans: list[Path]
+    store: list[Path]
+    generations: list[Path]
+    runtimes: list[Path]
+    foreign: list[Path]
+
+    def items(self) -> list[tuple[Path, str]]:
+        from pm.install_states import recorded_checkout
+
+        return [*((state, f"checkout {recorded_checkout(state)} is gone") for state in self.orphans),
+                *((path, "nothing references it") for path in (*self.store, *self.generations, *self.runtimes))]
+
+
+def _orphan_installs(**options) -> list[Path]:
+    from pm.environments import installs_root
+    from pm.install_states import GONE_CHECKOUT_MIN_AGE_SECONDS, collect_orphan_install_states
+
+    return collect_orphan_install_states(installs_root(), unused_for=GONE_CHECKOUT_MIN_AGE_SECONDS, **options)
+
+
+def _gc_plan(store, facts) -> _GcPlan:
     from hermes_cli.runtime_state import collect_generations
-    from pm.environments import install_state_dir, installs_root
-    from pm.install_states import GONE_CHECKOUT_MIN_AGE_SECONDS, collect_orphan_install_states, recorded_checkout
+    from pm.environments import install_state_dir
     from pm.runtime import collect_runtime_generations
 
-    orphans = collect_orphan_install_states(
-        installs_root(), unused_for=GONE_CHECKOUT_MIN_AGE_SECONDS, dry_run=True)
-    plan = [(state, f"checkout {recorded_checkout(state)} is gone") for state in orphans]
-    plan += [(path, "nothing references it") for path in (
-        *_store_garbage(store, facts, orphans),
-        *collect_generations(repo_root(), dry_run=True),
-        *collect_runtime_generations(install_state_dir(repo_root()) / "pm-runtime", dry_run=True))]
+    orphans = _orphan_installs(dry_run=True)
+    garbage, foreign = _store_garbage(store, facts, orphans)
+    return _GcPlan(orphans, garbage, collect_generations(repo_root(), dry_run=True),
+                   collect_runtime_generations(install_state_dir(repo_root()) / "pm-runtime", dry_run=True), foreign)
+
+
+def _print_dry_run(items: list[tuple[Path, str]]) -> int:
     total = 0
-    for path, why in plan:
+    for path, why in items:
         size = _disk_size(path)
         total += size
         print(f"would remove {native(path)} ({_fmt_bytes(size)}): {why}")
-    print(f"gc: dry run, nothing removed; would remove {len(plan)} item(s), {_fmt_bytes(total)}")
+    print(f"gc: dry run, nothing removed; would remove {len(items)} item(s), {_fmt_bytes(total)}")
+    return 0
+
+
+def _gc_path_key(path) -> str:
+    """One spelling per item: its parent's links resolved, its own name as given."""
+    spelled = Path(os.path.abspath(Path(native(path)).expanduser()))
+    return os.path.normcase(spelled.parent.resolve() / spelled.name)
+
+
+def _gc_only(store, facts, requested: list[str], *, dry_run: bool) -> int:
+    """Collect exactly the *requested* items; if a full run would keep any of them, collect none."""
+    from hermes_cli.runtime_state import collect_generations
+    from pm.environments import install_state_dir
+    from pm.runtime import collect_runtime_generations
+
+    plan = _gc_plan(store, facts)
+    known = {_gc_path_key(path): (path, why) for path, why in plan.items()}
+    foreign = {_gc_path_key(path) for path in plan.foreign}
+    chosen, refused = {}, 0
+    for name in requested:
+        key = _gc_path_key(name)
+        if key in known:
+            chosen[key] = known[key]
+            continue
+        refused += 1
+        reason = ("not installed by pm" if key in foreign
+                  else "a full gc would keep it" if os.path.lexists(key) else "no such path")
+        print(f"✗ {name}: {reason}")
+    if refused:
+        print(f"gc: nothing removed; {refused} of the paths given are not a full gc's to collect")
+        return 1
+    if dry_run:
+        return _print_dry_run(list(chosen.values()))
+    only = {path for path, _why in chosen.values()}
+    # The store first, right after the plan: removing large installs takes long enough for a
+    # planned one to be back in use, and its tools were judged as released.
+    if only.intersection(plan.store):
+        _gc_store(store, facts, gone=plan.orphans, only=only)
+    if only.intersection(plan.orphans):
+        _orphan_installs(only=only)
+    if only.intersection(plan.generations):
+        collect_generations(repo_root(), only=only)
+    if only.intersection(plan.runtimes):
+        collect_runtime_generations(install_state_dir(repo_root()) / "pm-runtime", only=only)
+    left = sorted(path for path in only if os.path.lexists(path))
+    for path in left:
+        print(f"✗ {native(path)}: still there; it came into use or could not be removed")
+    print(f"gc: removed {len(only) - len(left)} of {len(only)} item(s)")
+    return 1 if left else 0
+
+
+def _gc_installs(*, dry_run: bool) -> int:
+    from pm.install_states import recorded_checkout
+
+    if dry_run:
+        return _print_dry_run([(state, f"checkout {recorded_checkout(state)} is gone")
+                               for state in _orphan_installs(dry_run=True)])
+    print(f"gc: removed {len(_orphan_installs())} install state dir(s) of deleted checkouts; tools not touched")
     return 0
 
 
@@ -714,12 +827,17 @@ def cmd_gc(args) -> int:
     from pm.store import Store
     store = Store(writable_store_root())
     facts = _facts() if store.root == _store().root else Facts(store.root / "facts.json")
-    from pm.environments import installs_root
-    from pm.install_states import GONE_CHECKOUT_MIN_AGE_SECONDS, collect_orphan_install_states
-    if getattr(args, "dry_run", False):
-        return _gc_dry_run(store, facts)
+    dry_run = getattr(args, "dry_run", False)
+    if getattr(args, "installs", False):
+        return _gc_installs(dry_run=dry_run)
+    if only := getattr(args, "only", None):
+        return _gc_only(store, facts, only, dry_run=dry_run)
+    if dry_run:
+        plan = _gc_plan(store, facts)
+        _report_left_alone(plan.foreign)
+        return _print_dry_run(plan.items())
     # Orphans first: a deleted checkout's tool pins are released in this same pass.
-    orphans = collect_orphan_install_states(installs_root(), unused_for=GONE_CHECKOUT_MIN_AGE_SECONDS)
+    orphans = _orphan_installs()
     removed, kept = _gc_store(store, facts, gone=orphans)
     from hermes_cli.runtime_state import collect_generations
     from pm.environments import install_state_dir
@@ -1197,9 +1315,14 @@ def main(argv=None) -> int:
     p.add_argument("--requirement", action="append", default=[], metavar="REQ")
     p.set_defaults(func=cmd_environment)
 
-    p = sub.add_parser("gc", help="remove store entries nothing references")
+    p = sub.add_parser("gc", help="remove what pm installed and nothing references")
     p.add_argument("--dry-run", action="store_true",
                    help="list what would be removed, with sizes, and remove nothing")
+    scope = p.add_mutually_exclusive_group()
+    scope.add_argument("--installs", action="store_true",
+                       help="collect only the install state of deleted checkouts; touch no tool")
+    scope.add_argument("--only", nargs="+", action="extend", metavar="PATH",
+                       help="collect exactly these items; if a full gc would keep any of them, remove nothing")
     p.set_defaults(func=cmd_gc)
 
     p = sub.add_parser("bundle", help="stage a payload (repo+store+facts+relocatable venv) into --out")

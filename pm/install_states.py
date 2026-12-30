@@ -176,9 +176,10 @@ def _remove_contents(state: Path) -> bool:
 
 
 def collect_orphan_install_states(installs: Path, *, unused_for: float | None = None,
-                                  dry_run: bool = False) -> list[Path]:
+                                  dry_run: bool = False, only=None) -> list[Path]:
     """Remove every unheld orphan state dir under *installs*; returns what was removed, or with
-    *dry_run* what would be. *unused_for* is :func:`orphan_install_states`'s.
+    *dry_run* what would be. *unused_for* is :func:`orphan_install_states`'s; *only* limits the
+    removal to those state dirs.
 
     Each candidate is re-checked under its install lock right before removal: removing a large
     orphan takes long enough for another state to be synced or launched (lease taken and
@@ -193,7 +194,8 @@ def collect_orphan_install_states(installs: Path, *, unused_for: float | None = 
     data_root = installs.resolve().parent
     retention = _unused_limit(installs, unused_for)
     removed: list[Path] = []
-    for state in [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention)]:
+    for state in [s for s in sorted(installs.iterdir())
+                  if (only is None or s in only) and _is_orphan(s, data_root, retention)]:
         with _install_lock(state) as locked:
             if not locked or not _is_orphan(state, data_root, retention) or _leased(state):
                 logger.debug("orphan install state %s is held or back in use; skipped", state.name)

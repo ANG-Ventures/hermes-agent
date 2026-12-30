@@ -33,9 +33,10 @@ def partial_lock(root: Path, key: str, *, cancelled=None, wait: bool = True):
 GC_GRACE_SECONDS = 6 * 60 * 60
 
 
-def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS, dry_run: bool = False) -> list[Path]:
+def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS, dry_run: bool = False,
+                     only=None) -> list[Path]:
     """Do not let a GC snapshot race a downloader acquiring ownership. Returns the files removed,
-    or with ``dry_run`` the files that would be."""
+    or with ``dry_run`` the files that would be. ``only`` limits it to those paths."""
     removed: list[Path] = []
     if not root.is_dir():
         return removed
@@ -50,7 +51,7 @@ def collect_partials(root: Path, *, grace_seconds: float = GC_GRACE_SECONDS, dry
                 if any(path.exists() and grace_seconds > 0 and now - path.stat().st_mtime < grace_seconds for path in pair):
                     continue
                 for path in pair:
-                    if path.exists():
+                    if path.exists() and (only is None or path in only):
                         if not dry_run:
                             path.unlink(missing_ok=True)
                         removed.append(path)

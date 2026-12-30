@@ -458,6 +458,10 @@ def fetch_entry_name(digest: str) -> str:
     return f"fetch-{digest}"
 
 
+# Holds one empty file per tool entry PM installed, named like the entry.
+INSTALLED_MARKS = ".installed-by-pm"
+
+
 class Store:
     """One directory of immutable published entries plus a scratch area.
     Hash-keyed archives survive failed installs. Publication releases them."""
@@ -470,6 +474,27 @@ class Store:
 
     def published(self, name: str) -> bool:
         return self.entry(name).is_dir()
+
+    def mark_installed(self, name: str) -> None:
+        """Record that PM installed entry *name*: ``tools/`` also holds tools installed by hand, and
+        gc collects only what PM installed. Beside the entry, not in it: a file inside would change
+        the tree digest other checkouts' releases verify. They skip dot-dirs, so they leave it alone."""
+        if name == Path(name).name and self.published(name):
+            marks = self.root / INSTALLED_MARKS
+            marks.mkdir(exist_ok=True)
+            (marks / name).touch()
+
+    def installed_by_pm(self, name: str) -> bool:
+        """Whether PM made *name*: a marked tool, a cross-target stage, a cached archive or scratch."""
+        return (name.startswith(".staging-") or re.fullmatch(r"fetch-[a-f0-9]{64}", name) is not None
+                or (self.root / INSTALLED_MARKS / name).is_file()
+                or (self.entry(name) / ".pm-stage-pin.json").is_file())
+
+    def drop_stale_marks(self) -> None:
+        """Forget entries that are gone, so a mark never vouches for a later directory of that name."""
+        for mark in (self.root / INSTALLED_MARKS).glob("*"):
+            if not self.published(mark.name):
+                mark.unlink(missing_ok=True)
 
     def fetch(self, url: str, sha256: str, scratch: Path, progress=None, *, pause_event: threading.Event | None = None) -> Path:
         tick = (lambda done, total, ranges: progress(done, total)) if progress is not None else None

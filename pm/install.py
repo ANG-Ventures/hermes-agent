@@ -339,10 +339,12 @@ def _discard_entry(store: Store, entry_name: str) -> None:
                 entry_name, error)
 
 
-def _reclaim_set_aside(store: Store) -> int:
-    """Delete set-aside trees whose hold is gone; the caller holds the store lock."""
+def _reclaim_set_aside(store: Store, *, only=None) -> int:
+    """Delete set-aside trees (those in *only*, when given) whose hold is gone; the caller holds the store lock."""
     removed = 0
     for item in sorted(store.root.glob(f"{_SET_ASIDE_PREFIX}*")):
+        if only is not None and item not in only:
+            continue
         try:
             _remove_entry(store, item.name, attempts=1)
         except OSError:

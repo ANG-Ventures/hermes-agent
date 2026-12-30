@@ -268,6 +268,7 @@ class Facts:
         for key, value in self._packages.items():
             on_disk.setdefault(key, value)
         if "entry" in fact:
+            self._mark_installed((*_tool_rows(fact), *_tool_rows(on_disk.get(name))))
             fact = _with_history(fact, on_disk.get(name))
         self._packages = on_disk
         self._packages[name] = fact
@@ -372,6 +373,21 @@ class Facts:
         if changed:
             _write(self.path, {"schema": SCHEMA, "packages": packages})
         self._packages = packages
+
+    def _mark_installed(self, rows) -> None:
+        """Mark the rows' entries as PM's before a row can be dropped: gc collects a superseded
+        entry only on that evidence, and entries recorded before marks existed get theirs here."""
+        from pm.store import Store
+
+        store = Store(self.path.parent)
+        for row in rows:
+            store.mark_installed(row["entry"])
+
+    def mark_recorded(self) -> set[str]:
+        """Reread the file, mark every entry it records and return their names."""
+        self.reload()
+        self._mark_installed(row for name in self._packages for row in self.variants(name))
+        return self.entries_in_use()
 
     def entries_in_use(self) -> set[str]:
         return {fact["entry"] for name in self._packages
