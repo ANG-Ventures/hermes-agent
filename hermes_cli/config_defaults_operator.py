@@ -1,4 +1,4 @@
-"""``gateway.*`` defaults for reaching the person who runs the gateway. Pure data, like ``config_defaults``."""
+"""``gateway.*`` defaults for the person who runs the gateway: reaching him, and his off switches. Pure data, like ``config_defaults``."""
 
 from typing import Any
 
@@ -28,4 +28,8 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     # steer_answers: in busy_input_mode steer, the wake that carries his answer reaches a session inside a turn after
     # its next tool result, as a gateway notice, instead of waiting for the turn to end. Read per wake.
     "owner_inbox": {"note": True, "fast_close": True, "reach": False, "steer_answers": True},
+    # Keep each profile's resolved secrets between uses and build them again only when a file or secret source they come
+    # from changed (hermes_cli/secret_snapshot.py). False builds them on every use. Read on every use from the root
+    # config only, so a change needs no restart.
+    "profile_secret_cache": True,
 }
