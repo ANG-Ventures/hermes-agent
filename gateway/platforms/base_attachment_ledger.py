@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 from urllib.parse import quote, unquote
 
-from gateway.platforms.base_delivery_ledger import USER_STOP, settle_stopped
+from gateway.platforms.base_delivery_ledger import USER_STOP, run_to_end
 from gateway.platforms.docker_media_paths import send_pinned_media
 
 logger = logging.getLogger("gateway.platforms.base")
@@ -100,28 +100,40 @@ class _OwedAttachments:
     async def save(self) -> None:
         if self._ids is not None:
             return
-        self._ids = {}
+        ids: dict[str, str] = {}
+        self._ids = ids
         from gateway.platforms.base import _media_failure_text
         source = self._event.source
         live = self._adapter._final_delivery_adapter(source)
         routing = live._final_delivery_metadata(source, self._metadata or {})
 
-        async def record(item: dict) -> Optional[str]:
+        async def write(key: str, item: dict) -> None:
             # The content is what a build that does not know attachment rows posts: never the path.
-            return await self._adapter._record_delivery_obligation(
+            oid = await self._adapter._record_delivery_obligation(
                 self._event, self._session_key, _media_failure_text("file", attachment_name(item)), live,
                 self._ephemeral, routing_metadata={**routing, "attachment": item})
+            if oid is not None:
+                ids[key] = oid
+
+        async def record(key: str, item: dict) -> None:
+            # A cancel does not end the thread that writes: let it land first, or the row it writes outlives a /stop's
+            # settle and is owed to the next boot.
+            writing = asyncio.ensure_future(write(key, item))
+            try:
+                await asyncio.shield(writing)
+            except asyncio.CancelledError:
+                await run_to_end(writing)
+                raise
         for key, item in self.items.items():
             if key in self._local:
                 item["pin"] = None
-            if (oid := await record(item)) is not None:
-                self._ids[key] = oid
+            await record(key, item)
         # Reading a large file takes seconds, so every row is saved before the first read: a cut in between leaves
         # rows without a pin, and the next boot names those files instead of losing them. No row, no read.
-        for key in self._ids:
+        for key in ids:
             if (path := self._local.get(key)) is not None:
                 self.items[key]["pin"] = await asyncio.to_thread(_pin_of_sent, path)
-                await record(self.items[key])
+                await record(key, self.items[key])
 
     async def begin(self, keys: Iterable[str]) -> None:
         from gateway.delivery_ledger import mark_attempting
@@ -159,7 +171,7 @@ async def owing_attachments(adapter: Any, event: Any, session_key: str, extracte
         await owed.settle()
     except asyncio.CancelledError as cut:
         if USER_STOP in cut.args:
-            await settle_stopped(owed.settle())
+            await run_to_end(owed.settle())
         raise
     finally:
         _owed.reset(token)

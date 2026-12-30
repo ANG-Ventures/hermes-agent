@@ -241,6 +241,48 @@ async def test_a_teardown_right_behind_a_stop_leaves_nothing_owed(monkeypatch, t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('write', ['its first', 'the one with its pin'])
+async def test_a_stop_while_a_files_row_is_written_leaves_nothing_owed(monkeypatch, tmp_path, queue, write):
+    """A cancel does not end the thread that writes the row: a write that lands after the settle is owed again."""
+    from gateway import delivery_ledger
+    monkeypatch.setenv('HERMES_MEDIA_ALLOW_DIRS', str(tmp_path))
+    file = tmp_path / 'report.pdf'
+    file.write_bytes(b'content')
+    loop, writing, write_on = asyncio.get_running_loop(), asyncio.Event(), threading.Event()
+    settled, written = asyncio.Event(), asyncio.Event()
+    record, mark_delivered = delivery_ledger.record_obligation, delivery_ledger.mark_delivered
+
+    def held(**row):
+        item = (row.get('routing_metadata') or {}).get('attachment')
+        if not item or bool(item['pin']) != (write == 'the one with its pin'):
+            return record(**row)
+        loop.call_soon_threadsafe(writing.set)
+        write_on.wait(30)
+        record(**row)
+        loop.call_soon_threadsafe(written.set)
+
+    def settle(obligation_id):
+        mark_delivered(obligation_id)
+        if obligation_id in _stored('delivery_obligations', 'obligation_id')[1:]:
+            loop.call_soon_threadsafe(settled.set)
+    monkeypatch.setattr(delivery_ledger, 'record_obligation', held)
+    monkeypatch.setattr(delivery_ledger, 'mark_delivered', settle)
+    chat = await _chat(monkeypatch, adapter=Files())
+    await chat.say(f'here MEDIA:{file}')
+    await asyncio.wait_for(writing.wait(), 15)
+    stop = asyncio.create_task(chat.say('/stop'))
+    try:
+        await asyncio.wait({early := asyncio.create_task(settled.wait())}, timeout=1)  # the wrong order, if it can be
+        early.cancel()
+    finally:
+        write_on.set()
+    await asyncio.wait_for(written.wait(), 15)
+    await stop
+    await async_wait_until(lambda: not chat.adapter._background_tasks, what='every sender to end')
+    assert await _boot(chat, monkeypatch) == []
+
+
+@pytest.mark.asyncio
 async def test_no_file_is_read_for_a_reply_without_rows(monkeypatch, tmp_path, queue):
     from gateway import delivery_ledger
     from gateway.platforms import base_attachment_ledger
