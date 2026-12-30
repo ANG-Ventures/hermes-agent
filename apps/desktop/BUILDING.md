@@ -51,7 +51,8 @@ and both are baked into the app. The app never checks for an update (its own or 
 connected machine's), shows no update notice, button or menu entry, and refuses
 an update request in Electron. Settings ▸ About says who installs updates. Because
 the mechanism is `external`, `hermes update` does not replace the app and the app
-does not uninstall itself. No setting, runtime variable or file turns updates back
+does not uninstall itself. A Windows release package carries no App Installer
+auto-update registration. No setting, runtime variable or file turns updates back
 on; build again without the variable. Plugin and skill updates are not affected.
 
 ## Payload contents

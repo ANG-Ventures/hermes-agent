@@ -71,6 +71,7 @@ describe.each([
     render(<AboutSettings subpage="updates" />)
 
     expect(screen.getAllByText(NOTE)).toHaveLength(1)
+    expect(screen.getAllByText(en.settings.about.updates)).toHaveLength(1)
     expect(screen.getAllByText(/1\.0\.0/).length).toBeGreaterThan(0)
     expect(updateButtons()).toEqual([])
   })

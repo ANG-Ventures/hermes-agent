@@ -23,3 +23,31 @@ export function checkForUpdatesMenuItems(
 ): MenuItemConstructorOptions[] {
   return adminManagesUpdates(stamp) ? [] : [{ label: 'Check for Updates…', click: () => open() }]
 }
+
+/** The Help menu. The update entry is all it holds, so without one there is no menu. */
+export function helpMenu(items: MenuItemConstructorOptions[]): MenuItemConstructorOptions[] {
+  return items.length > 0 ? [{ label: 'Help', role: 'help', submenu: items }] : []
+}
+
+/** Refuses to start any update from an administrator-managed build. */
+export function assertUpdatesAllowed(stamp: ManagedStamp = INSTALL_STAMP): void {
+  if (adminManagesUpdates(stamp)) {
+    throw new Error(ADMIN_MANAGED_UPDATE_MESSAGE)
+  }
+}
+
+/** Refuses a request that would change a connected machine's version (apply, channel, cancel); reads pass. */
+export function assertUpdateRequestAllowed(
+  request: { method?: string; path?: string } | null | undefined,
+  stamp: ManagedStamp = INSTALL_STAMP
+): void {
+  if ((request?.method ?? 'GET').toUpperCase() === 'GET') {
+    return
+  }
+
+  const { pathname } = new URL(request?.path ?? '', 'http://backend.invalid')
+
+  if (/^\/api\/hermes\/update(\/|$)/.test(pathname)) {
+    assertUpdatesAllowed(stamp)
+  }
+}

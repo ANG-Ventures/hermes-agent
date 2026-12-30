@@ -231,7 +231,7 @@ interface ErrorSummaryRule {
   test: (msg: string) => boolean
   summarize: (msg: string) => string
   /** Recovery button attached to the toast when this rule matches. */
-  action?: (msg: string) => NotificationAction
+  action?: (msg: string) => NotificationAction | undefined
 }
 
 const ERROR_SUMMARIES: ErrorSummaryRule[] = [
@@ -308,8 +308,13 @@ const ERROR_SUMMARIES: ErrorSummaryRule[] = [
     test: msg => isOutOfSyncRpcParams(msg),
     summarize: () => translateNow('notifications.errors.rpcOutOfSync'),
     // A Webapp served by Hermes Cloud has no updater: reloading picks up the agent's new app.
-    // Nor has a build whose administrator installs updates.
-    action: () => (servedByHermesCloud() || adminManagesUpdates() ? RECOVERY_ACTIONS.reload() : RECOVERY_ACTIONS.openUpdates())
+    // On a build whose administrator installs updates, nothing the user can press fixes it.
+    action: () =>
+      adminManagesUpdates()
+        ? undefined
+        : servedByHermesCloud()
+          ? RECOVERY_ACTIONS.reload()
+          : RECOVERY_ACTIONS.openUpdates()
   },
   {
     category: 'restart_required',

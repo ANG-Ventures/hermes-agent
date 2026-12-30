@@ -9,7 +9,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs"
 import { resolve, join, relative, posix } from "path"
 import productIdentity from "../product-identity.cjs"
-import { COMMIT_TAG_RE, channelBuildRequest, releaseVersion } from "../../../scripts/msix-shared.mjs"
+import { COMMIT_TAG_RE, adminManagedBuild, channelBuildRequest, releaseVersion } from "../../../scripts/msix-shared.mjs"
 import { validateBundleEnvironment } from "./bundle-env.mjs"
 import { execFileSync } from "child_process"
 
@@ -204,13 +204,6 @@ function main() {
       (stamp.dirty ? " [DIRTY]" : "") +
       (stamp.source === "fallback" ? " [FALLBACK]" : "")
   )
-}
-
-/** HERMES_DESKTOP_MANAGED=1: an administrator installs every update of this artifact (BUILDING.md). */
-function adminManagedBuild(env) {
-  const value = (env.HERMES_DESKTOP_MANAGED || '').trim()
-  if (!['', '0', '1'].includes(value)) throw new Error(`HERMES_DESKTOP_MANAGED must be 1 or unset (got ${value})`)
-  return value === '1'
 }
 
 /** One artifact schema for source, bundled and Light builds.

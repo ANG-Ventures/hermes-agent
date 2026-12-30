@@ -46,7 +46,7 @@ import {
 import type { BrowserWindowConstructorOptions, Session } from 'electron'
 
 import { type ActiveRuntimeState, classifyActiveRuntime } from './active-runtime-state'
-import { ADMIN_MANAGED_UPDATE_MESSAGE, adminManagesUpdates, checkForUpdatesMenuItems } from './admin-managed-updates'
+import { assertUpdateRequestAllowed, assertUpdatesAllowed, checkForUpdatesMenuItems, helpMenu } from './admin-managed-updates'
 import { ExpectedApiNotFound } from './api-expected-404'
 import {
   destroyKeepaliveAgents,
@@ -6157,11 +6157,7 @@ function buildApplicationMenu() {
     ]
   })
   template.push(windowMenuTemplate(IS_MAC))
-  template.push({
-    label: 'Help',
-    role: 'help',
-    submenu: checkForUpdatesItems
-  })
+  template.push(...helpMenu(checkForUpdatesItems))
 
   return Menu.buildFromTemplate(template)
 }
@@ -14082,6 +14078,7 @@ ipcMain.handle('hermes:plugin:ws-url', (event, payload) => pluginWsUrl(payload ?
 // dials, drains only exact Desktop-owned processes, runs the launcher outside
 // those serves, proves the correlated receipt, and restores every prior scope.
 async function requestManagedSshUpdate(rawId) {
+  assertUpdatesAllowed()
   const connectionId = String(rawId || '').trim()
   const existing = managedConnectionUpdates.get(connectionId)
 
@@ -14090,11 +14087,6 @@ async function requestManagedSshUpdate(rawId) {
   }
 
   const correlationId = crypto.randomUUID()
-
-  if (adminManagesUpdates()) {
-    return refusedManagedSshUpdate(connectionId, correlationId, ADMIN_MANAGED_UPDATE_MESSAGE)
-  }
-
   const registry = readDesktopConnectionsRegistry()
   const source = registry.connections.find(connection => connection.id === connectionId)
 
@@ -14138,16 +14130,12 @@ ipcMain.handle('hermes:connections:update-managed', async (_event, rawId) => req
 // app's own update pipeline; Desktop-managed SSH uses the transactional
 // drain/update/restore lifecycle; URL remotes POST their backend updater.
 ipcMain.handle('hermes:connections:update-all', async (_event, payload) => {
+  assertUpdatesAllowed()
   const results = await updateAllConnections(
     readDesktopConnectionsRegistry().connections,
     payload,
     async (connection: RegistryConnection) => {
       const base = { connectionId: connection.id, label: connection.label, kind: connection.kind }
-
-      if (adminManagesUpdates()) {
-        return { ...base, ok: false, skipped: true, reason: 'admin-managed', detail: ADMIN_MANAGED_UPDATE_MESSAGE }
-      }
-
       const eligibility = updateEligibility(connection)
 
       if (!eligibility.eligible) {
@@ -14993,6 +14981,7 @@ async function teardownConnectionScopedProfileBackend(connectionId, profile) {
 }
 
 async function handleHermesApiRequest(request) {
+  assertUpdateRequestAllowed(request)
   // Registry-pinned request (request.connectionId): the renderer is working
   // against a REGISTERED gateway connection, so the data — cron jobs and their
   // run sessions included — lives in THAT host's state.db, not any local
