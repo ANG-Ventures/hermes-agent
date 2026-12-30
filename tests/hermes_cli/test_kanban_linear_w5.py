@@ -20,9 +20,10 @@ import pytest
 
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_capture as cap
 from hermes_cli import kanban_linear_out as lo
 from hermes_cli import kanban_linear_transport as lt
-from tests.hermes_cli.test_kanban_linear_transport import FakeLinear, _cli_board, _rid
+from tests.hermes_cli.test_kanban_linear_transport import NS, FakeLinear, _cli_board, _rid
 
 pytestmark = pytest.mark.skipif(sys.platform == "win32", reason="fcntl board sync lock")
 REPO = Path(__file__).resolve().parents[2]
@@ -345,6 +346,44 @@ def _child(tmp_path, store: Path, *argv: str, wait: bool = True):
 
 def _store(store: Path) -> dict:
     return json.loads(store.read_text(encoding="utf-8"))
+
+
+def test_a_first_enrolment_is_never_seen_half_done(tmp_path, monkeypatch):
+    """A second linear-sync that starts at any moment of the first enrolment sees a board not enrolled yet, or
+    enrolled, and never the tables without their owner row (``linear_needs_repair``)."""
+    seen = []
+
+    def look(_sql):
+        try:
+            seen.append(lo.linear_settings(second) is not None)
+        except lo.LinearOutRefused as exc:
+            seen.append(exc.code)
+
+    with contextlib.closing(_cli_board(tmp_path, monkeypatch)) as conn, contextlib.closing(kb.connect()) as second:
+        kb.create_task(conn, title="alpha card", body="")
+        conn.set_trace_callback(look)   # before each statement of the first one
+        lo.enroll(conn, NS, board="default")
+        conn.set_trace_callback(None)
+        look("")
+    assert seen[0] is False and seen[-1] is True and set(seen) == {False, True}, seen
+
+
+def test_a_first_enrolment_that_was_killed_leaves_nothing_to_repair(tmp_path, monkeypatch):
+    conn = _cli_board(tmp_path, monkeypatch)
+    kb.create_task(conn, title="alpha card", body="")
+    seed = cap.seed_linear_exclusions
+
+    def killed(c, **kw):
+        if cap.enrollment(c) is not None:   # past the size check, which seeds and rolls back
+            raise KeyboardInterrupt
+        seed(c, **kw)
+
+    with monkeypatch.context() as m, pytest.raises(KeyboardInterrupt):
+        m.setattr(cap, "seed_linear_exclusions", killed)
+        lo.enroll(conn, NS, board="default")
+    conn.close()
+    again = _child(tmp_path, tmp_path / "linear.json", "verb", "linear-sync")
+    assert again.returncode == 0, again.stdout + again.stderr
 
 
 def test_two_processes_race_claim_on_a_confirmed_card_twenty_times(tmp_path, monkeypatch):

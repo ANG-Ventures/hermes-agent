@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from agent import prompt_builder as pb
+from agent import prompt_builder as pb, skill_parse_cache as cache
 
 REPO = Path(__file__).resolve().parents[2]
 CACHE_NAME = "cache/skill_parse_cache.json"
@@ -25,7 +25,7 @@ def _fresh_process_state():
     """What a new process starts with: no rendered index, no parsed entries, no cache file loaded."""
     pb.clear_skills_system_prompt_cache()
     for name in ("_SKILL_PARSE_CACHE", "_SKILL_PARSE_DISK", "_SKILL_PARSE_DISK_NEW"):
-        getattr(pb, name, {}).clear()
+        getattr(cache, name).clear()
 
 
 def _skill(root, rel, name, desc):
@@ -61,13 +61,13 @@ def _build(home, promoted=None):
 
 def _count_parses(monkeypatch):
     calls = []
-    real = pb.parse_frontmatter
+    real = cache.parse_frontmatter
 
     def counting(content):
         calls.append(1)
         return real(content)
 
-    monkeypatch.setattr(pb, "parse_frontmatter", counting)
+    monkeypatch.setattr(cache, "parse_frontmatter", counting)
     return calls
 
 
@@ -77,10 +77,10 @@ def _child_build(home):
         import json, sys
         sys.path.insert(0, {str(REPO)!r})
         from pathlib import Path
-        from agent import prompt_builder as pb
+        from agent import prompt_builder as pb, skill_parse_cache as cache
         calls = []
-        real = pb.parse_frontmatter
-        pb.parse_frontmatter = lambda c: (calls.append(1), real(c))[1]
+        real = cache.parse_frontmatter
+        cache.parse_frontmatter = lambda c: (calls.append(1), real(c))[1]
         out = pb.build_skills_system_prompt(skills_dir_override=Path({str(home / "skills")!r}))
         print(json.dumps({{"out": out, "parses": len(calls)}}))
     """)
@@ -163,7 +163,7 @@ def test_concurrent_writers_leave_a_valid_file(home):
         import sys
         sys.path.insert(0, {str(REPO)!r})
         from pathlib import Path
-        from agent import prompt_builder as pb
+        from agent import prompt_builder as pb, skill_parse_cache as cache
         pb.build_skills_system_prompt(skills_dir_override=Path({str(h / "skills")!r}))
     """)
     env = dict(os.environ, HERMES_HOME=str(h))
@@ -174,7 +174,7 @@ def test_concurrent_writers_leave_a_valid_file(home):
         _, err = p.communicate(timeout=120)
         assert p.returncode == 0, err[-2000:]
     data = json.loads((h / CACHE_NAME).read_text(encoding="utf-8-sig"))
-    assert data["version"] == pb._SKILL_PARSE_DISK_VERSION and len(data["entries"]) >= 6
+    assert data["version"] == cache._SKILL_PARSE_DISK_VERSION and len(data["entries"]) >= 6
     assert not [p for p in h.iterdir() if p.name.endswith(".tmp")], "a writer left its temp file behind"
     _fresh_process_state()
     expected = _build(h)
@@ -256,16 +256,16 @@ def test_parser_fingerprint_is_taken_at_import(home, monkeypatch):
     """Prism b04b6ae2e5ed: a process that imported the old parser must keep stamping (and accepting) the OLD
     fingerprint after a deploy changes the parser files' stat, and a process on the new code rejects its file."""
     h, _ = home
-    at_import = pb._SKILL_PARSER_FINGERPRINT
+    at_import = cache._SKILL_PARSER_FINGERPRINT
     redeployed = [[sig[0] + 1, *sig[1:]] for sig in at_import]
-    monkeypatch.setattr(pb, "_skill_parser_fingerprint", lambda: redeployed)  # the files' stat changed after import
+    monkeypatch.setattr(cache, "_skill_parser_fingerprint", lambda: redeployed)  # the files' stat changed after import
     expected = _build(h)
     assert json.loads((h / CACHE_NAME).read_text(encoding="utf-8-sig"))["parser"] == at_import
     _fresh_process_state()
     calls = _count_parses(monkeypatch)
     assert _build(h) == expected and calls == [], "this process must still accept its own import-time stamp"
     # A process that imported the new parser has the new fingerprint: the old-parser file is not used.
-    monkeypatch.setattr(pb, "_SKILL_PARSER_FINGERPRINT", redeployed)
+    monkeypatch.setattr(cache, "_SKILL_PARSER_FINGERPRINT", redeployed)
     _fresh_process_state()
     assert _build(h) == expected and len(calls) >= 6
 

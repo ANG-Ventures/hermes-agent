@@ -24,7 +24,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple, Optional, Sequence
 
-from agent import skills_refresh
+from agent import skill_folders, skills_refresh
 from agent.skill_utils import _is_dir_redirect, _skills_cfg_get
 from utils.files import file_signature
 
@@ -51,7 +51,7 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFC", text).casefold()
 
 
-@skills_refresh.once_per_pass
+@skill_folders.once_per_pass
 def _read_root(folder: Path) -> _Root:
     from agent.prompt_builder import _build_skills_manifest  # health: allow PLC0415 -- heavy import, needed only here
     from tools.skills_tool import _declared_skill_name  # health: allow PLC0415 -- skills_tool imports this module
