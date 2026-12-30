@@ -625,6 +625,21 @@ def test_a_name_repointed_to_the_ordinary_browser_does_not_keep_its_old_page(rig
     assert asked == [] and not routes
 
 
+@pytest.mark.parametrize("variable", ["BU_CDP_WS", "BU_CDP_URL"])
+@pytest.mark.parametrize("operator,configured,reaches", [("work", "shop", False), ("shop", "work", True)])
+def test_the_ordinary_browser_is_the_one_browser_exec_would_open(rig, monkeypatch, variable, operator, configured, reaches):
+    """browser_exec takes the operator's ``BU_CDP_*`` before ``browser.cdp_url``; so does the page's right to stay."""
+    _explicit_only(rig, ["shop"])
+
+    def operator_override():
+        browser = getattr(rig, operator)
+        monkeypatch.setenv(variable, browser.ws if variable == "BU_CDP_WS" else browser.url)
+        _configure({"named_browsers": {"shop": rig.shop.url}, "named_browsers_explicit_only": ["shop"],
+                    "cdp_url": getattr(rig, configured).url})
+    asked, routes = _vault_after_exec_on_shop(rig, monkeypatch, before_fill=operator_override)
+    assert asked == ([rig.shop.ws] if reaches else []) and bool(routes) is reaches
+
+
 @pytest.mark.parametrize("before,used", [("", "the ordinary browser"), ("work", "browser 'work'")])
 @pytest.mark.parametrize("tool,args", [
     ("browser_snapshot", {}), ("browser_click", {"ref": "@e1"}), ("browser_press", {"key": "Enter"}),

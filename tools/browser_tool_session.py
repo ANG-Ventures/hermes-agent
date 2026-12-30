@@ -340,7 +340,7 @@ def sync_named_browser(task_id: Optional[str]) -> None:
     barred_url = ""
     # Compared by the endpoint the route recorded: a configured address may have moved to another browser since.
     if (route and named.is_barred(route.cdp_url, route.named_browser)
-            and route.cdp_url != (now.ws_url if now.name else _cdp._get_cdp_override())):
+            and route.cdp_url != (now.ws_url if now.name else _cdp.ordinary_exec_endpoint())):
         browser_use_target.retire_route(task_id)
         barred_url = route.cdp_url
     supervisor = SUPERVISOR_REGISTRY.get(task_id)  # browser_exec's has no session here
