@@ -1858,8 +1858,13 @@ def load_jobs() -> list[dict[str, Any]]:
         if not _destructive_ok():
             _warn_degraded_fold_once()
         elif not missing:  # else only the records define a job here: shown below first, as in sqlite mode
-            with contextlib.suppress(RuntimeRecordsUnshown, OpenOccurrencesRefused):  # keep sqlite while slots remain
+            try:
                 export_runtime_to_json(keep_orphans=True)
+            except OpenOccurrencesRefused as exc:
+                logger.warning("cron runtime-state: staying on sqlite: %s", exc)
+            except RuntimeRecordsUnshown:
+                pass  # show records below before folding
+            else:
                 # A database still there has only rows with no definition and retirements left (never
                 # dropped silently): remember its identity so later loads do not re-fold it, say so once.
                 _note_kill_switch_orphans_only()
@@ -3349,8 +3354,8 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
         _guard_against_test_write_to_live_store(jobs_file)
         _recover_pending_now()  # a generation the file names is part of the rows to export
         with _rs.connect(cron_dir) as conn:
-            if retire and _rs.has_open_occurrences(conn):
-                raise OpenOccurrencesRefused("cannot retire runtime database with open occurrences")
+            if retire and _rs.has_authoritative_open_occurrences(conn, cron_dir.parent):
+                raise OpenOccurrencesRefused(_rs.OPEN_OCCURRENCES_HINT)
             records, stored, rows, unreadable, texts = _export_snapshot(conn)
         gone = _refuse_export_over_records(jobs, records, stored, retire=retire, drop_orphans=drop_orphans,
                                            keep_orphans=keep_orphans)
@@ -3579,7 +3584,6 @@ def _with_job_runtime(job_id: Any, fn: Callable, missing: Any) -> Any:
     _rs.apply_runtime(job, copy.deepcopy(base_runtime))
     _normalize_repeat_completed(job)  # same view load_jobs hands out (a73bd19ead9a)
     _before_job_edit(job)
-    base_runtime = _rs.split_job(job)[1]
     original_def = _rs.strip_runtime(copy.deepcopy(job))
     original_job = copy.deepcopy(job)  # the baseline *fn* started from (definition + row)
     jobs = [job]

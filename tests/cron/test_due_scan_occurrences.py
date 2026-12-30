@@ -1,10 +1,12 @@
 """Occurrence cutover and portability contracts (A1:C4)."""
 import json
+import re
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 
 import pytest
 
-from cron import jobs, occurrence_store, runtime_state
+from cron import jobs, occurrence_store, runtime_state, store_pair
 
 
 @pytest.fixture
@@ -23,20 +25,56 @@ def store(tmp_path, monkeypatch):
     return directory, jid, now
 
 
-@pytest.mark.parametrize("staged", [False, True], ids=["retire", "profile-export"])
-def test_refuse_export_with_open_slot(store, staged):
+@pytest.mark.parametrize("path", ["retire", "profile-export", "capture", "scrub", "kill"])
+@pytest.mark.parametrize("mode", ["shadow", "shadow-off", "on", "on-pending-off", "on-off"])
+def test_refuse_export_with_open_slot(store, monkeypatch, caplog, mode, path):
     directory, jid, _ = store
+    switch(directory, mode.split("-")[0])
+    if mode != "on":  # also cover on before its first scan (no marker yet)
+        assert not jobs.get_due_jobs()
+    if mode.endswith("off"):
+        switch(directory, "off")
+        if mode != "on-pending-off":
+            assert not jobs.get_due_jobs()
     definitions = directory / "jobs.json"
     before = definitions.read_bytes()
-    if staged:
-        assert not runtime_state.fold_staged_copy(directory)
+    expected = runtime_state.merged_jobs(definitions, strict=True)
+    refused = mode in ("on", "on-pending-off")
+    reason = "open occurrences under row authority.*off.*scan once on each owning host.*export"
+    dest = directory.parent / "archive" / "cron"
+    caplog.clear()
+    errors = {
+        "profile-export": runtime_state.OpenOccurrencesNotPortable,
+        "capture": store_pair.PairRefused,
+        "scrub": store_pair.PairRefused,
+        "retire": jobs.OpenOccurrencesRefused,
+    }
+    with pytest.raises(errors[path], match=reason) if refused and path in errors else nullcontext():
+        if path == "profile-export":
+            assert runtime_state.fold_staged_copy(directory)
+        elif path == "capture":
+            store_pair.capture(directory.parent, dest, fold=True)
+        elif path == "scrub":
+            store_pair.scrub(directory.parent)
+        elif path == "kill":
+            monkeypatch.setenv("HERMES_CRON_RUNTIME_STATE", "json")
+            assert jobs.load_jobs()[0]["id"] == jid
+            if refused:
+                assert len(caplog.records) == 1
+                assert re.search(reason, caplog.text)
+            else:
+                assert "exported runtime fields of 1 job(s)" in caplog.text
+        else:
+            assert jobs.export_runtime_to_json(retire=True) == 1
+    if refused:
+        assert definitions.read_bytes() == before
+        assert runtime_state.db_path(directory).exists()
+        with runtime_state.transaction(directory) as conn:
+            assert len(occurrence_store.open_for(conn, jid)) == 1
     else:
-        with pytest.raises(jobs.RuntimeRetireRefused, match="occurrence"):
-            jobs.export_runtime_to_json(retire=True)
-    assert definitions.read_bytes() == before
-    assert runtime_state.db_path(directory).exists()
-    with runtime_state.transaction(directory) as conn:
-        assert len(occurrence_store.open_for(conn, jid)) == 1
+        target = dest if path == "capture" else directory
+        assert not runtime_state.db_path(target).exists()
+        assert json.loads((target / "jobs.json").read_text())["jobs"] == expected
 
 
 def test_shadow_gap_repaired_before_first_on_scan(store, monkeypatch):
