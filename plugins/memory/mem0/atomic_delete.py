@@ -101,6 +101,7 @@ def _inspected(provider, client, mid, until):
 def _receipt(answer, request):
     return (isinstance(answer, dict) and all(answer.get(k) == request[k] for k in ("operation_key", "generation", "action"))
             and answer.get("stored") is True and answer.get("erased") is (request["action"] == "erase")
+            and (request["action"] not in ("replace", "undo") or isinstance(answer.get("successor"), str) and bool(answer["successor"]))
             and type(answer.get("facts")) is int and answer["facts"] >= 0
             and type(answer.get("queued_dropped")) is int and answer["queued_dropped"] == 0)
 
@@ -126,6 +127,9 @@ def _hard(mid):
 
 
 _REASONS = {"nothing": "this memory has no live fact to forget; delete removes it", "changed": "memory changed since inspection",
+            "several": "this id is a whole conversation turn with several facts; name the one fact by its fact: id",
+            "instant": "the store could not make the new text searchable at once; ask again later",
+            "unedited": "this memory was not hidden by an edit", "later": "the edited text was itself edited or replaced since; undo that first",
             "isolation": "the store's database is at the wrong isolation level; an operator has to correct it"}
 
 
@@ -134,6 +138,8 @@ def _refusal(client, error, mid, *, keyed=True):
     said = client._detail(error)
     if error.code == 400 and said == "invalid reason":
         return "the store refused the reason; it may not hold superseded_by:, [SCRUBBED], [secret-scrubbed] or unstorable characters"
+    if error.code == 400 and said == "invalid memory action":
+        return "this store cannot edit a memory yet; an operator has to update it"
     if error.code == 404:
         if client._object_missing(error):
             return "memory not found"
@@ -165,6 +171,14 @@ def _busy(client, error):
     return next((told for said, told in _BUSY.items() if client._detail(error).startswith(said)), "")
 
 
+def _edited(body, answer):
+    receipt = {k: answer[k] for k in ("operation_key", "generation", "action", "facts", "stored", "erased", "queued_dropped", "successor")}
+    if body["action"] == "undo":   # worded as a restore: that is what was asked for
+        return {"id": body["id"], "facts": answer["facts"], "result": "restored", "hidden_id": answer["successor"], "receipt": receipt}
+    return {"results": [{"id": body["id"], "outcome": "updated", "new_id": answer["successor"], "facts": answer["facts"]}],
+            "updated": 1, "receipt": receipt}
+
+
 def _keyed(provider, client, doc, body, until, *, batch):
     # Reserve part of the remaining wait for receipt reads even if the reply stalls.
     while True:
@@ -189,6 +203,8 @@ def _keyed(provider, client, doc, body, until, *, batch):
                 return {"results": [{"id": body["id"], "outcome": "kept_live"}], "deleted": 0}
             if batch and body["action"] == "hide" and e.code == 409 and client._answer(e).get("reason") == "nothing":
                 return {"results": [{"id": body["id"], "outcome": "not_live"}], "forgotten": 0}
+            if body["action"] == "replace" and e.code == 409 and client._answer(e).get("reason") == "nothing":
+                return _no("this memory has no live text to edit: it was forgotten, edited or replaced before; search again for the current one")
             if why := _refusal(client, e, body["id"]):
                 return _no(why)
         except Exception:
@@ -198,6 +214,8 @@ def _keyed(provider, client, doc, body, until, *, batch):
             return {"error": "unconfirmed, nothing more will be sent; do not repeat it, an operator can look the operation_key up "
                              "(mem0ctl hindsight-stack receipt --key)", "operation_key": body["operation_key"]}
         break
+    if body["action"] in ("replace", "undo"):
+        return _edited(body, answer)
     erase = body["action"] == "erase"
     count = "deleted" if erase else "forgotten"
     changed = erase or answer["facts"] > 0
@@ -284,7 +302,7 @@ def reason_sent(args):
 
 def _request_body(bank, entry, generation, args, version):
     delete = entry["op"] == "delete"
-    body = {"action": "erase" if delete else "hide", "id": entry["id"], "bank_id": bank,
+    body = {"action": {"delete": "erase", "forget": "hide", "update": "replace", "restore": "undo"}[entry["op"]], "id": entry["id"], "bank_id": bank,
             "generation": generation, "operation_key": str(uuid.uuid4())}
     if version:
         body["version"] = version
@@ -302,7 +320,8 @@ def _outcome(result):
     return outcome if outcome in ("kept_live", "not_live") else "ok"
 
 
-def change_one(provider, client, tool, args, *, version=None, linked_to=None, forced=False, mode="id", deadline=None, batch=False):
+def change_one(provider, client, tool, args, *, version=None, linked_to=None, forced=False, mode="id", deadline=None, batch=False, edit=None):
+    """``edit``: the new text and its metadata, of memory_update; it counts as a forget."""
     delete = tool == "memory_delete"
     mid, restore = args.get("memory_id"), args.get("restore", False)
     if refusal := _validate(provider, args, mid, delete, restore, forced):
@@ -317,23 +336,27 @@ def change_one(provider, client, tool, args, *, version=None, linked_to=None, fo
         return _no(why)
     doc = snap["document_id"]
     if not delete and not restore and snap["hard"]:
-        return _no(_hard(mid))
+        return _no("scrubbed memory cannot be edited; memory_delete removes it for good" if edit else _hard(mid))
+    # What an edit hid comes back by its own keyed change; a store or profile without edits never says or asks so.
+    undo = restore and bool(snap.get("edited_into")) and provider._updates()
     budget = "delete" if delete else "forget"
-    entry = {"op": "restore" if restore else budget, "budget": budget, "mode": mode, "id": mid}
+    entry = {"op": "restore" if restore else "update" if edit else budget, "budget": budget, "mode": mode, "id": mid}
     if forced:
         entry["force"] = True
     if linked_to:
         entry["linked_to"] = linked_to
     if mid.startswith("fact:"):
         entry["document_id"] = doc
-    if restore:
+    if restore and not undo:
         entry["attempt"] = str(uuid.uuid4())   # a restore has no key; its slot is given back by this when restore is switched off
     else:
         body = _request_body(client.bank, entry, snap["generation"], args, version)
+        if edit or undo:
+            body.update(edit or {}, actor=provider._agent_id)
         entry["operation_key"] = body["operation_key"]
     if why := _admit(provider, entry, until):
         return _no(why)
-    if restore:
+    if restore and not undo:
         why = _guard(provider, client, doc, until)
         result = _no(why) if why else _restore(client, mid, doc, until)
     else:

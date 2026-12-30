@@ -2822,11 +2822,14 @@ class Mem0MemoryProvider(MemoryProvider):
         schemas = [PROFILE_SCHEMA, SEARCH_SCHEMA, save_text.conclude_schema(self._captures_turns())]
         if self._destructive_enabled:
             schemas += save_text.destructive_schemas(self._curates(), atomic=self._atomic_delete(), config=self._config)
+            if self._updates():
+                from .atomic_update import SCHEMA
+                schemas.append(SCHEMA)
         return schemas
 
     def handle_tool_call(self, tool_name: str, args: dict, **kwargs) -> str:
         tool_name = tool_names.current_name(tool_name)
-        if tool_name in ("memory_forget", "memory_delete") and (why := (self._config or {}).get("_destructive_problem")):
+        if tool_name in ("memory_forget", "memory_delete", "memory_update") and (why := (self._config or {}).get("_destructive_problem")):
             return tool_error(f"not applied: {why}")
         # Not offered, but still routable (the manager indexes the tools before initialize() too).
         if self._read_only and tool_name not in ("memory_profile", "memory_search"):
@@ -3014,7 +3017,14 @@ class Mem0MemoryProvider(MemoryProvider):
                 self._record_failure()
                 return tool_error(f"{tool_name} failed: {e}. {_write_failure_text(e)}", **getattr(e, "which_facts", {}))
 
+        elif tool_name == "memory_update" and self._destructive_enabled and self._updates():
+            from . import atomic_update
+            return json.dumps(atomic_update.change(self, client, args))
+
         return tool_error(f"Unknown tool: {tool_name}")
+
+    def _updates(self) -> bool:
+        return self._atomic_delete() and (self._config or {}).get("hindsight_update") is True
 
     def _atomic_delete(self) -> bool:
         return self._backend == "hindsight" and (self._config or {}).get("hindsight_atomic_delete") is True

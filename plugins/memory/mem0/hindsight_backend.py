@@ -548,6 +548,10 @@ class HindsightClient(_DirectRestMem0Client):
         facts, _ = self._facts(document_id=doc)
         return {"results": [{"id": doc, "event": "ADD"} for _ in facts]}
 
+    def history(self, memory_id) -> dict:
+        """Every edit, forget and delete by key of this memory and of what it was edited from and into, with their texts."""
+        return self._request("POST", "/ext/fleet/memory-change", body={"bank_id": self.bank, "id": str(memory_id), "action": "history"})
+
     def update(self, memory_id, text=None, metadata=None, timestamp=None, **kwargs):
         """Forget, restore, or erase a scrubbed secret: the only updates the plugin makes."""
         meta = metadata or {}
