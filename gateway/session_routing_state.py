@@ -113,6 +113,10 @@ class RoutingIndexState:
     def db_retry_due(self) -> bool:
         return self.routing_db_sync_pending and time.monotonic() >= self.routing_db_retry_at
 
+    def in_memory(self) -> bool:
+        """Whether ``_ensure_loaded`` has nothing to read or write, so the event loop may call it."""
+        return self.loaded and not self.awaits_db_reconcile and not self.db_retry_due()
+
     def db_index_replace_allowed(self, generation: int) -> bool:
         """A snapshot holding only the fallback map would delete every DB-only route."""
         if self.routing_db_loaded:

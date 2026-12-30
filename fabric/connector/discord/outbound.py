@@ -30,7 +30,7 @@ from fabric.connector.core.server import ConnectorServer, Frame, Link
 from fabric.connector.discord.inbound import InboundEvent, Sink
 from gateway.config import Platform
 from gateway.platforms.base import SendResult, _prefix_within_utf16_limit, unauthorized_action_notice
-from gateway.platforms.event import clean_attachment_filename
+from gateway.platforms.event import MessageType, clean_attachment_filename
 from gateway.relay.adapter_discord_interaction import RelayDiscordInteractionMixin
 from gateway.relay.media import MEDIA_MAX_BYTES
 from gateway.slash_access import _coerce_id_list
@@ -184,13 +184,22 @@ class DiscordOutbound:
 
         As without a relay, that is the answer a busy session gives at once. A command the host runs as a turn is
         answered in the channel; the host marks a turn's start with a reaction on the event's message id.
+
+        A command Discord let expire before it was deferred has no private reply, so its answer goes to the channel. It
+        is named by its interaction id all the same: a host that restarts before it acknowledged the command gets it
+        again, and knows it by that id only.
         """
         async def take(inbound: InboundEvent) -> None:
             event = inbound.event
-            if not event.suppress_public_echo:  # the adapter sets it on a slash command it has deferred
+            deferred = event.suppress_public_echo  # the adapter sets it on a slash command it has deferred
+            expired = (event.message_type is MessageType.COMMAND and not event.message_id
+                       and not event.prompt_response)  # neither a typed command nor a press on a button
+            if not (deferred or expired):
                 return await sink(inbound)
             interaction = event.raw_message
             command = _Command(inbound.session_key, interaction)
+            if not deferred:
+                command.settle(None)
             inbound.wire["message_id"] = str(interaction.id)  # the host names it in what it sends for this command
             self._commands[str(interaction.id)] = command
             if len(self._commands) > _COMMANDS_KEPT:

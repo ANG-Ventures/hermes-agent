@@ -10,7 +10,9 @@ import logging
 import threading
 import time
 from agent.turn_context import extract_api_content_sidecar
+from gateway import host_pin
 from gateway.session_routing_state import SessionStoreHost
+from pathlib import Path
 from session_rules.origin import known_origin
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -174,8 +176,44 @@ class SessionTranscriptMixin(SessionStoreHost):
         (#114266)."""
         if skip_db:
             return
+        if message.get("observed") and (home := self._placing_home(session_id)) is not None:
+            self._append_observed(home, session_id, message)
+            return
         with self._get_transcript_drain_lock():
             self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+
+    def _placing_home(self, session_id: str) -> Optional[Path]:
+        """The home of the profile the session is of, when its chats can be placed (``placement.sessions:
+        fabric``). None when they cannot, and when that cannot be told: the row is then written as any other.
+        By the store the row goes to, not by the scope bound here: a bot of one profile observes for a session
+        of another."""
+        try:
+            home = host_pin.home_of(self._persistence_for_session_id(session_id))
+            return home if host_pin.switched_on(home) else None
+        except Exception:   # health: allow BLE001 -- whatever it raised: the row is written as before
+            logger.debug("fabric: the home of session %s could not be told", session_id, exc_info=True)
+            return None
+
+    def _append_observed(self, home: Path, session_id: str, message: dict[str, Any]) -> None:
+        """An adapter's note of a message no turn ran for, in a profile whose chats can be placed: a chat on a
+        pool computer, which never sees this row, is owed a line of it (``host_pin.writing_outside_a_turn``).
+
+        An adapter calls this on the event loop, where ``host_pin.mirror_lock`` is taken at once or not at all.
+        When a delivery, a `/merge` or a placement holds it, the row is still written here and now (after its
+        marker, which needs no lock: a placement that looks later finds it), so a gateway that stops next has
+        it. Only the look for the chat's computer waits for the lock (``host_pin.note_when_free``): a placement
+        that looked before the marker is found by it."""
+        wrote = False
+        try:
+            with host_pin.writing_outside_a_turn(home, session_id), self._get_transcript_drain_lock():
+                self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+                wrote = True
+        except BlockingIOError:
+            if not wrote:
+                host_pin.note_mirrored(home, session_id)
+                with self._get_transcript_drain_lock():
+                    self._append_to_transcript_serialized(self._follow_reroutes(session_id), message)
+            host_pin.note_when_free(home, session_id)
 
     def _follow_reroutes(self, session_id: str) -> str:
         """Follow the compression reroute chain (cycle-guarded)."""
@@ -754,6 +792,21 @@ class SessionTranscriptMixin(SessionStoreHost):
         current = store.lineage.tip(current) or current
         row_id = store.messages.gateway_input_owner_row(current, owner)
         return None if row_id is None else (current, row_id)
+
+    def take_back_inputs(self, session_id: str, owners: list[str]) -> int:
+        """Take the active rows of these accepted inputs out of the conversation (kept, inactive): a turn on a
+        pool computer wrote them when it was sent, and the turn ended as one that must leave no message
+        (``gateway.fabric_turn``). The number taken back."""
+        taken = 0
+        with self._get_transcript_drain_lock():
+            for owner in owners:
+                located = self.live_input_row(session_id, owner)
+                if located is not None:
+                    live, row_id = located
+                    taken += int(bool(self._persistence_for_session_id(live).messages.deactivate_message(live, row_id)))
+            if taken:
+                self._clear_dirty_transcript(session_id)
+        return taken
 
     def load_transcript(self, session_id: str, *, repair_alternation: bool = True) -> list[dict[str, Any]]:
         """Load all messages from a session's transcript (state.db is canonical). Reads follow the

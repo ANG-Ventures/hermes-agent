@@ -718,7 +718,7 @@ class GatewayBusySessionMixin:
         if pending_event is None and not self._adapter_drains_after_turn(session_key):
             # Nothing drains a slot after this authority-run row: the steer goes back on the turn's
             # receipt (``_return_steer_on_receipt``) instead of running ahead of settlement.
-            self._return_steer_on_receipt(session_key, leftover_steer)
+            self._return_steer_on_receipt(session_key, leftover_steer, result.get(inbound_record.LEFTOVER_STEER_META))
             return True
         if leftover_steer:
             if pending_event is not None:
@@ -766,20 +766,22 @@ class GatewayBusySessionMixin:
         if not text:
             return None
         if not drains:
-            self._return_steer_on_receipt(session_key, text.strip(), newly_drained=True)
+            self._return_steer_on_receipt(session_key, text.strip(), meta, newly_drained=True)
             return None
         return text.strip(), meta
 
-    def _return_steer_on_receipt(self, session_key: str, text: str, *, newly_drained: bool = False) -> None:
+    def _return_steer_on_receipt(self, session_key: str, text: str, meta: Any, *, newly_drained: bool = False) -> None:
         """Hand *text* back as ``pending_steer`` on the executing admission's captured result (the
         receipt its submitter reads), once. Copying the turn result's own ``pending_steer`` is
         idempotent: text the receipt already carries is not added again. Text ``newly_drained`` from the
-        agent's buffer is a separate submission and is always added, even when it repeats a line."""
+        agent's buffer is a separate submission and is always added, even when it repeats a line. The receipt holds text
+        alone, so what *meta* says of the steer's chat stays here (``steer_handed_back``)."""
         from gateway.session_results import execution_result
         captured = execution_result.get()
         result = captured.get("result") if isinstance(captured, dict) else None
         if not isinstance(result, dict):
             return
+        inbound_record.steer_handed_back(self, session_key, meta)
         prior = str(result.get("pending_steer") or "").strip()
         if not newly_drained and f"\n{text}\n" in f"\n{prior}\n":
             return
@@ -2573,7 +2575,7 @@ class GatewayBusySessionMixin:
         if not (self._admit_bot_message_for_source(event.source) and self._admit_bot_chain(event)):
             return True
         event._bot_loop_admitted = True
-        inbound_record.keep_last_count(self, event.source)
+        await inbound_record.keep_last_count(self, event.source)
         if self._mute_drops(event):  # never steers, interrupts or queues; a bare yes/no still answers
             await self._route_plaintext_approval_while_busy(event, session_key)
             return True

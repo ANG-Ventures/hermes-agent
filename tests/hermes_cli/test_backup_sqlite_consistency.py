@@ -5,6 +5,7 @@
 """
 import contextlib
 import json
+import os
 import shutil
 import sqlite3
 import zipfile
@@ -187,3 +188,66 @@ def test_an_import_over_a_database_under_another_name_leaves_no_foreign_wal(home
         assert not backup.run_import(Namespace(zipfile=str(out), force=True))
         assert writer.execute("SELECT count(*) FROM t").fetchone() == (1501,)
     assert _read(home / rel) == ([("ok",)], 1501)
+
+
+@pytest.mark.parametrize("config", [True, False], ids=["the rest is kept", "nothing else to keep"])
+def test_a_quick_backup_that_left_a_database_out_exits_1_and_names_it(home, capsys, config):
+    """It exited 0, so a timer took the night for backed up (t_6d41d3a1)."""
+    (home / BOARD).parent.mkdir(parents=True)
+    (home / BOARD).write_bytes(b"not a database" * 100)
+    if not config:
+        (home / "config.yaml").unlink()
+    with pytest.raises(SystemExit) as exc:
+        backup.cmd_backup(Namespace(quick=True, label="nightly"))
+    out, err = capsys.readouterr()
+    assert exc.value.code == 1 and BOARD in err
+    assert ("State snapshot created: " in out) is config  # what a caller finds the rest by
+    assert "No state files found" not in out
+
+
+def test_a_whole_quick_backup_exits_0(home, capsys):
+    _live(home / BOARD).close()
+    backup.cmd_backup(Namespace(quick=True, label=None))
+    assert capsys.readouterr().err == ""
+
+
+def test_a_store_behind_a_dead_link_is_named_too(home, capsys):
+    (home / "state.db").symlink_to(home.parent / "unmounted" / "state.db")
+    with pytest.raises(SystemExit):
+        backup.cmd_backup(Namespace(quick=True, label=None))
+    assert "database(s): state.db" in capsys.readouterr().err
+
+
+def test_session_files_without_a_state_db_are_named_too(home, capsys):
+    """They are restored only with a ``state.db``, so the snapshot leaves them out."""
+    _live(home / "sessions/ab/ab123.db").close()
+    with pytest.raises(SystemExit) as exc:
+        backup.cmd_backup(Namespace(quick=True, label=None))
+    assert exc.value.code == 1 and "database(s): sessions/ab/ab123.db" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("folder", [False, True], ids=["a file that is gone", "a folder"])
+def test_a_board_that_is_a_link_to_no_file_is_named_too(home, capsys, folder):
+    target = home.parent / "unmounted"
+    if folder:
+        target.mkdir()
+    left_out = home / "kanban/workspaces/t_1/scratch.db"  # what the walk leaves out stays unnamed
+    for link in (home / BOARD, left_out):
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+    with pytest.raises(SystemExit) as exc:
+        backup.cmd_backup(Namespace(quick=True, label=None))
+    assert exc.value.code == 1 and capsys.readouterr().err.endswith(f"database(s): {BOARD}\n")
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.skipif(getattr(os, "geteuid", lambda: 1)() == 0, reason="root enters any folder")
+def test_a_board_in_a_folder_that_may_not_be_entered_is_named_too(home, capsys):
+    _live(home / BOARD).close()
+    (home / BOARD).parent.chmod(0o400)  # its names can be listed, its files not looked at
+    try:
+        with pytest.raises(SystemExit) as exc:
+            backup.cmd_backup(Namespace(quick=True, label=None))
+    finally:
+        (home / BOARD).parent.chmod(0o700)
+    assert exc.value.code == 1 and capsys.readouterr().err.endswith(f"database(s): {BOARD}\n")

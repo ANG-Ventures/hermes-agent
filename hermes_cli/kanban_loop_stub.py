@@ -221,6 +221,44 @@ def _keeps(value: Any) -> bool:
     return not isinstance(value, str) or "/Users/" not in _SKILLS.sub("", value)
 
 
+#: The fleet's own tool gate as a profile's config names it, below the Hermes root: the installed hook tree's
+#: current release. The one link on the way is ``current``, to a release beside it.
+FLEET_GATE = ("hooks-installed", "current", "hooks", "gate.py")
+_GATE_PYTHON = "/usr/bin/python3"
+
+
+def is_fleet_gate(hook: Any) -> bool:
+    """Whether *hook*, one entry of a config's ``hooks.pre_tool_call``, runs the fleet's own tool gate and nothing
+    else: exactly ``/usr/bin/python3 <root>/hooks-installed/current/hooks/gate.py``, that file being one of the
+    installed tree (not a link out of it), or the pool host's ``/usr/bin/python3 -I HOST_GATE``, as
+    :func:`derive_config` writes it. Any other interpreter, script, link or argument is a hook of the profile's
+    own, whose rule the pool host's gate would not keep."""
+    from hermes_constants import get_default_hermes_root
+    try:
+        argv = shlex.split(str(hook.get("command") or "")) if isinstance(hook, dict) else []
+    except ValueError:
+        return False
+    if argv == [_GATE_PYTHON, "-I", HOST_GATE]:
+        return True
+    installed = get_default_hermes_root() / FLEET_GATE[0]
+    if argv != [_GATE_PYTHON, str(installed.joinpath(*FLEET_GATE[1:]))]:
+        return False
+    try:    # the tree is the root's own folder, and only ``current`` leads on, to a release in it
+        script, tree = Path(argv[1]).resolve(), get_default_hermes_root().resolve() / FLEET_GATE[0]
+        return script.parts[-2:] == FLEET_GATE[2:] and script.parent.parent.parent == tree == installed.resolve()
+    except (OSError, RuntimeError):     # a link that cannot be followed is not the installed gate
+        return False
+
+
+def only_fleet_gate(hooks: Any) -> bool:
+    """Whether a config's ``hooks`` block holds the fleet's own tool gate and no other hook."""
+    if not isinstance(hooks, dict):
+        return False
+    named = {event: entries for event, entries in hooks.items() if entries}
+    entries = named.get("pre_tool_call")
+    return set(named) == {"pre_tool_call"} and isinstance(entries, list) and all(map(is_fleet_gate, entries))
+
+
 def derive_config(cfg: dict) -> dict:
     """The loop's config: the profile's without cron, gateway, platform and persistence blocks, on the local terminal,
     behind the host's gate. That gate judges every call but the board's, whatever the profile's own hooks match: the

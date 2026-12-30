@@ -26,6 +26,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Optional
+from gateway import host_pin
 from hermes_dir_acl import make_user_dir
 from persistence.core.errors import PersistenceError
 
@@ -922,8 +923,9 @@ def _recover_one_payload(persistence, path: Path, payload: dict[str, Any], *,
                        "session_key-to-id resolution failed. "
                        "The message text is preserved in %s", session_key, path)
         return False
-    target.messages.append(session_id, NewMessage(role="user", content=text,
-                                                  timestamp=payload.get("ts", int(time.time()))))
+    # No turn runs for it: a chat on a pool computer, which never sees this row, is owed a line of it.
+    host_pin.append_outside_a_turn(target, session_id, NewMessage(role="user", content=text,
+                                                                  timestamp=payload.get("ts", int(time.time()))))
     return True
 
 

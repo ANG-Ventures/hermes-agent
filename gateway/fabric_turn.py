@@ -7,7 +7,15 @@ forwards to it, and anything else answers None and runs here, as today.
 from __future__ import annotations
 
 import asyncio
+import errno
+import hashlib
+import json
 import logging
+import os
+import threading
+import time
+import uuid
+from pathlib import Path
 from typing import Any, Optional
 
 from gateway import host_pin
@@ -63,17 +71,116 @@ def _refusal(config: Any) -> str:
     """Why no chat of this profile can run on a pool computer, or "". The session process runs the profile's shell
     as the pool login on the local terminal, behind the pool host's gate and no other hook
     (``kanban_loop_stub.derive_config``): a profile that sandboxes its terminal or gates it with hooks of its own
-    would run without either."""
+    would run without either. The fleet's own tool gate is not such a hook: the pool host's gate takes its place
+    there, as it does for a worker loop (``kanban_loop_stub.only_fleet_gate``)."""
+    from hermes_cli.kanban_loop_stub import only_fleet_gate
     backend = _terminal_backend(config)
     if backend != "local":
         named = f"`{backend}`" if backend != "one that cannot be read" else backend
         return (f"This profile's terminal backend is {named}, not `local`, and a chat on a pool computer runs its "
                 "commands there as the pool's login, outside that sandbox. Nothing ran. `/host clear` runs the chat "
                 "here.")
-    if config.get("hooks"):
-        return ("This profile has `hooks` of its own, and a chat on a pool computer runs behind the pool computer's "
-                "gate only. Nothing ran. `/host clear` runs the chat here.")
+    if config.get("hooks") and not only_fleet_gate(config["hooks"]):
+        return ("This profile has `hooks` other than the fleet's tool gate, and a chat on a pool computer runs "
+                "behind the pool computer's gate only. Nothing ran. `/host clear` runs the chat here.")
     return ""
+
+
+#: In the profile home: a file per session (named as its markers) with one JSON line per message of the chat that
+#: was accepted for a pool computer and not sent there yet. The wait for the computer can take minutes, and a
+#: gateway that is killed in it has the message nowhere else: no transcript holds it before it is sent. A line
+#: leaves the file when its message is sent (it is a row of the gateway's record then) or refused to the user.
+WAITING_DIR = "fabric-waiting"
+#: One writer of a waiting file at a time: a stopped turn's release runs on a thread the stop does not end, and
+#: the next turn's message must not be appended between its read and its rewrite.
+_waiting_lock = threading.Lock()
+
+
+def _waiting_file(home: Path, session_id: str) -> Path:
+    return home / WAITING_DIR / hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def waiting(home: Path, session_id: str) -> list[dict]:
+    """The messages of the session that wait to be sent, oldest first. A line that is no entry (a write a kill
+    cut short) is none."""
+    try:
+        lines = _waiting_file(home, session_id).read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return []
+    held = []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and isinstance(entry.get("row"), dict) and entry.get("owner"):
+            held.append(entry)
+    return held
+
+
+def hold(home: Path, session_id: str, entry: Optional[dict]) -> list[dict]:
+    """*entry* is on disk before its turn waits for a computer; the answer is every message that waits, it last.
+    None adds nothing: the turn a restart resumes brings no message of its own."""
+    with _waiting_lock:
+        # An event that is delivered again while its first delivery still waits (same owner) is one message.
+        if entry is not None and entry["owner"] not in {kept["owner"] for kept in waiting(home, session_id)}:
+            path = _waiting_file(home, session_id)
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            held = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:    # on a line of its own, also after a line a kill cut short
+                left = ("\n" + json.dumps(entry) + "\n").encode()
+                while left:     # all of it, or OSError: half a line is no entry, and nobody would know
+                    wrote = os.write(held, left)
+                    if wrote <= 0:
+                        raise OSError(errno.EIO, "the waiting file took none of the entry")
+                    left = left[wrote:]
+                os.fsync(held)
+            finally:
+                os.close(held)
+        return waiting(home, session_id)
+
+
+def release(home: Path, session_id: str, owners: Any) -> None:
+    """The entries *owners* wait no more: sent, or refused to the user."""
+    with _waiting_lock:
+        left = [entry for entry in waiting(home, session_id) if entry["owner"] not in owners]
+        path = _waiting_file(home, session_id)
+        if not left:
+            path.unlink(missing_ok=True)
+            return
+        fresh = path.with_name(path.name + ".new")
+        fresh.write_text("".join(json.dumps(entry) + "\n" for entry in left), encoding="utf-8")
+        os.replace(fresh, path)
+
+
+def _entry(session_id: str, message: Any, inbound_message_id: Optional[str], persist: Optional[dict]) -> Optional[dict]:
+    """What is kept of a turn's message while it waits: the row the gateway's record gets when it is sent (the row
+    a turn that runs here writes at its start, and the mark by which every later writer knows it is written), and
+    the text the computer is sent. None for a turn with no text of its own. The mark is the platform's id of the
+    message where it has one: the platform delivers a message again when the gateway died before it answered,
+    and that is the same message, not a second one."""
+    if not message:
+        return None
+    persist = persist or {}
+    owner = "placed-" + (hashlib.sha256(f"{session_id}\n{inbound_message_id}".encode()).hexdigest()[:32]
+                         if inbound_message_id else uuid.uuid4().hex)
+    row = {"role": "user", "content": message if persist.get("message") is None else persist["message"],
+           "timestamp": persist.get("timestamp") or time.time(),
+           "display_metadata": {**(persist.get("display_metadata") or {}), "gateway_input_owner": owner}}
+    if persist.get("display_kind"):
+        row["display_kind"] = persist["display_kind"]
+    if inbound_message_id:
+        row["message_id"] = str(inbound_message_id)
+    return {"owner": owner, "message": message, "row": row}
+
+
+def _stamp_event(owner: str) -> None:
+    """The turn's event names the row its message has in the gateway's record: the writer of a turn that ended
+    in an error has the event and not the turn's result, and writes the message itself when it finds no mark."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    event = _SESSION_TURN_EVENT.get()
+    if event is not None and not getattr(event, "placed_input_owner", None):
+        event.placed_input_owner = owner
 
 
 #: The line of a message that is refused because ``host_pin.placed_once`` could not look.
@@ -90,6 +197,76 @@ def owed_text(owed: list, host: str = "") -> str:
     return " ".join(part for part in (
         f"({silent} did not answer when this chat left it: its last messages may be missing{read}.)" if silent else "",
         owed_line(owed)) if part)
+
+
+def fold_unseen(folded: Any) -> str:
+    """What the confirmation of a `/merge` adds when its target runs on a pool computer (*folded*: what the fold's
+    append found, ``host_pin.Outside``): the summary is in the gateway's record only, whatever the confirmation
+    says of the target's context. "" for a target that is the gateway's."""
+    on = getattr(folded, "unseen_on", None)
+    if on is None:
+        return ""
+    return (f"\n\n(That conversation runs on {on or 'a pool computer'}, which does not have the summary: its answers "
+            "from there are without it. `/host clear` in that conversation runs it here, with the summary.)")
+
+
+async def reply_on_leaving(body: str, session_id: Optional[str], home_of_chat: Any) -> str:
+    """The reply of `/new`: *body*, and for a profile whose chats can be placed (``host_pin.switched_on`` of
+    *home_of_chat*()) what ``with_owed_on_leaving`` adds. Off, it is *body* at once: nothing is read and no
+    thread is waited for. Whatever fails here, the reset's reply is *body*."""
+    try:
+        home = home_of_chat()
+        if not host_pin.switched_on(home):
+            return body
+        return await asyncio.to_thread(with_owed_on_leaving, body, session_id, home)
+    except Exception:   # health: allow BLE001 -- the reset is done; its reply is not held for a line
+        logger.exception("fabric: what session %s is owed could not be added to the reply of its reset", session_id)
+        return body
+
+
+def with_owed_on_leaving(body: str, session_id: Optional[str], home: Any = None) -> str:
+    """*body*, the reply of `/new`, with the line the conversation it ends is still owed. *home*: the home of the
+    profile that conversation is of (a button's callback runs with the bot's profile bound, which can be
+    another); the bound one without it. Blocking."""
+    from hermes_constants import get_hermes_home
+    home = home or get_hermes_home()
+    parts = [body, owed_on_leaving(home, session_id), unsent_on_leaving(home, session_id)]
+    return "\n\n".join(part for part in parts if part)
+
+
+def unsent_on_leaving(home: Any, session_id: Optional[str]) -> str:
+    """The line for the messages of the conversation `/new` ends that still wait to be sent to its pool computer
+    (a gateway was killed while they waited, and the turn its restart resumes did not run); "" for none. They wait
+    no more: the conversation is over, and its user is told here to send them again. Blocking."""
+    if not session_id:
+        return ""
+    try:
+        left = waiting(Path(home), session_id)
+        if not left:
+            return ""
+        release(Path(home), session_id, {entry["owner"] for entry in left})
+    except OSError:     # the file cannot be read or removed: the reset is not held for its line
+        logger.warning("fabric: the unsent messages of session %s could not be read at its reset", session_id,
+                       exc_info=True)
+        return ""
+    count = "One message" if len(left) == 1 else f"{len(left)} messages"
+    return (f"({count} of the conversation that just ended had not reached its pool computer when the gateway "
+            f"restarted, and {'was' if len(left) == 1 else 'were'} never answered. Send {'it' if len(left) == 1 else 'them'} "
+            "again here if you still want an answer.)")
+
+
+def owed_on_leaving(home: Any, session_id: Optional[str]) -> str:
+    """The line the conversation `/new` ends is still owed, for the reply of `/new`; "" for nothing, and for a
+    profile that never placed a chat. No reply of that conversation follows to carry it. It stays owed, as it is
+    not known here that the reply is delivered: `/resume` of the conversation says it again. Blocking."""
+    try:
+        if not session_id or not host_pin.placed_once(home):
+            return ""
+        from fabric.session import stub
+        return owed_text(stub.all_owed(home, session_id)).replace("this chat", "the conversation that just ended")
+    except OSError:     # a file of the hand-over that cannot be opened: the reset is not held for its line
+        logger.warning("fabric: what session %s is owed could not be read at its reset", session_id, exc_info=True)
+        return ""
 
 
 #: How long the reply of a turn that ran waits for the line the chat is owed: the read of what is owed, the
@@ -206,9 +383,88 @@ def _refused(runner: Any, line: str) -> dict[str, Any]:
     return runner._proxy_error_result(record_unexecuted_failure(line))
 
 
+def _verdict(result: Any) -> dict[str, Any]:
+    """What the far agent said of how its turn ended, for the gateway's writer: it decides by these whether the
+    turn's message stays in the record."""
+    return {name: result[name] for name in ("failed", "completed", "error", "failure_reason", "compression_exhausted",
+                                            "context_overflow") if result.get(name) is not None}
+
+
+def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_id: str, recorded: dict) -> dict[str, Any]:
+    """The gateway's result of a turn a pool computer ran; *reply*: its reply with any owed line before it."""
+    if not reply and result.get("stopped"):
+        # The lease ended the turn, not the user: said, and never recorded as an empty answer.
+        return {**runner._proxy_error_result(
+            f"The turn on {result['host']} was stopped before it answered: {result['stopped']}. Tools may already "
+            "have run. Send the message again; `/host` shows where this chat runs."),
+            "failed": True, "completed": False, "error": f"stopped: {result['stopped']}", **recorded}
+    if not reply and result.get("interrupted"):     # the user's stop: nothing to say, and no empty reply to record
+        return {"final_response": "", "messages": [], "api_calls": result.get("api_calls") or 0, "tools": [],
+                "interrupted": True, **recorded}
+    if not reply:
+        logger.warning("fabric turn on %s gave no reply: %s", result["host"], result.get("error") or result.get("frame"))
+        why = f" ({result['error']})" if result.get("error") else ""
+        return {**runner._proxy_error_result(
+            f"The turn on {result['host']} gave no reply{why}. Tools may already have run there. `/host` shows where "
+            "this chat runs."),
+            **_verdict(result), "failed": True, "completed": False, "error": result.get("error") or "no reply", **recorded}
+    # The conversation's rows are on the host and in the central copy; these two are this gateway's own record. What
+    # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer,
+    # and a turn the provider refused is taken out of what the model is sent again (the writer reads
+    # ``input_owners``). The first of the two was written when the turn was sent (``sent``), so only the reply is new.
+    return {"final_response": reply, "messages": [{"role": "user", "content": message},
+                                                  {"role": "assistant", "content": reply}],
+            "api_calls": result.get("api_calls") or 0, "tools": [], "agent_persisted": False, **recorded,
+            "history_offset": int(recorded["user_row_written"]),
+            "session_id": session_id, "response_previewed": False, "interrupted": bool(result.get("interrupted")),
+            **_verdict(result)}
+
+
+def _write_held(store: Any, home: Any, session_id: str, held: list) -> list:
+    """The messages *held* are rows of the gateway's record, each once (by its mark); the answer is the entries
+    whose row this call wrote. A message waits no more once its row is there, and only then: when a write fails,
+    it and the ones after it keep waiting, as the waiting file is their only copy here. Blocking, and one call on
+    one thread: a stop of the turn that waits for it does not end it half-way."""
+    from gateway.session_transcript import TranscriptReadError
+    rows, new = set(), []
+    try:
+        for entry in held:
+            try:    # a row from before a kill that came between the row and the release below
+                written = store.has_input_owner(session_id, entry["owner"])
+            except TranscriptReadError:
+                written = False
+            if not written:
+                store.append_to_transcript(session_id, entry["row"])
+                new.append(entry)
+            rows.add(entry["owner"])
+    finally:
+        try:
+            if rows:
+                release(home, session_id, rows)
+        except OSError:     # the rows are written: the file's fault is its own
+            logger.exception("fabric session %s: its sent messages still wait in %s", session_id, WAITING_DIR)
+    return new
+
+
+def _not_sent_yet(store: Any, home: Any, session_id: str, held: list) -> list:
+    """*held* without the messages whose mark the gateway's record holds; those wait no more. Blocking."""
+    from gateway.session_transcript import TranscriptReadError
+    try:
+        sent = [entry for entry in held if store.has_input_owner(session_id, entry["owner"])]
+    except TranscriptReadError:     # not known: sent again rather than lost
+        return held
+    if sent:
+        try:
+            release(home, session_id, {entry["owner"] for entry in sent})
+        except OSError:
+            logger.exception("fabric session %s: its sent messages still wait in %s", session_id, WAITING_DIR)
+    return [entry for entry in held if entry not in sent]
+
+
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
                           session_id: str, session_key: Optional[str], run_generation: Optional[int],
-                          spoken_then: int) -> Optional[dict[str, Any]]:
+                          history: list, inbound_message_id: Optional[str] = None,
+                          persist: Optional[dict] = None) -> Optional[dict[str, Any]]:
     from gateway.run import _load_gateway_config
     from hermes_constants import get_hermes_home, profile_name_for_home
     config, home = _load_gateway_config(), get_hermes_home()
@@ -232,12 +488,41 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
     # one chat id, so the session key is the chat's scope here.
     chat = {"scope_id": session_key, "chat_id": str(source.chat_id)} if source.chat_id else None
     still_current = runner._run_still_current_fn(session_key, run_generation)
+    spoken_then = _spoken(history)
     hosts, has_history = session_hosts(runner), spoken_then > 0
 
     def grew() -> bool:
         """The gateway's transcript of the chat holds more messages than when this turn read it: something that
         is no turn wrote into it since."""
         return _spoken(store.load_transcript(session_id)) > spoken_then
+
+    # A message with no text is the turn a restart resumes: its message is the transcript's last row already,
+    # or it waits on disk (``held``) when the gateway was killed before it was sent.
+    held: list[dict] = []
+    own = None
+    recorded: dict[str, Any] = {"user_row_written": not message}
+
+    async def sent() -> None:
+        """The turn is out. The computer may hold the message from now on and answer it with a later one, so it
+        is in this gateway's record now, as the message of a turn that runs here is from that turn's start: a
+        gateway that is stopped or killed before the turn ends would have no row of it, and the chat would be
+        without it once it runs here again."""
+        if not held:
+            return
+        try:
+            await asyncio.to_thread(_write_held, store, home, session_id, held)
+        except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
+            logger.exception("fabric session %s: its message is not in the gateway's record yet", session_id)
+            await refused_own()     # this turn's own: its end writes the row, so it waits no more
+            return
+        recorded.update(user_row_written=True, input_owners=[entry["owner"] for entry in held],
+                        input_session_id=session_id)
+        _stamp_event(held[-1]["owner"])
+
+    async def refused_own() -> None:
+        """This turn's message was not sent and the chat is told so: it waits no more."""
+        if own is not None:
+            await asyncio.to_thread(release, home, session_id, {own["owner"]})
     try:
         pinned = on and await asyncio.to_thread(lambda: host_pin.resolve(store, session_key, config).host)
         if pinned:      # before any refusal: a message that is refused before it ran is not history
@@ -248,52 +533,60 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             return _refused(
                 runner, "This chat has a model of its own (a `/model` choice or its channel's override), and a chat on a pool "
                 "computer runs the profile's model. Nothing ran. Clear the model choice, or `/host clear` to run here.")
+        if pinned:
+            # On disk before the wait for the computer, which can take minutes: a gateway killed in it has the
+            # message nowhere else. With it go the ones an earlier kill left unsent, in one turn, as waiting
+            # messages are joined for a turn that runs here.
+            own = _entry(session_id, message, inbound_message_id, persist)
+            try:
+                held[:] = await asyncio.to_thread(hold, home, session_id, own)
+            except (OSError, TypeError, ValueError):
+                logger.exception("fabric session %s: its message is not kept while it waits for %s", session_id, pinned)
+                held[:] = [own] if own is not None else []
+            if len(held) > (own is not None):
+                # A message an earlier kill left waiting whose row the record already has was sent before that
+                # kill (the row is written when the turn is out): the computer has it, and it is not sent twice.
+                held[:] = await asyncio.to_thread(_not_sent_yet, store, home, session_id, held)
+            recorded["user_row_written"] = not held
         result = await hosts.run(
             config, store, session_key, home=home, profile=profile_name_for_home(home) or "default",
-            session_id=session_id, message=message,
+            session_id=session_id, message="\n\n".join(entry["message"] for entry in held) if held else message,
             context_prompt=ephemeral_prompt_for_turn(runner, source, context_prompt, channel_prompt) if pinned else "",
             platform=platform_value(getattr(source.platform, "value", source.platform)), chat=chat,
             token=get_secret_str(TOKEN_NAME), cancelled=lambda: not still_current(), has_history=has_history,
             pin=pinned or "", grew=grew,    # the pin the checks above saw: one set since waits for the next turn
-            show=_shows(runner, source, still_current))
+            show=_shows(runner, source, still_current), on_sent=sent)
         if result is None:      # it runs here: what the chat is owed goes out before its reply
+            await refused_own()
+            # A message an earlier kill left unsent is a row of the record this chat now runs on.
+            left = await asyncio.to_thread(waiting, home, session_id)
+            if left and await asyncio.to_thread(_write_held, store, home, session_id, left):
+                # The turn that runs here now read its history before these rows were there: it reads again.
+                if isinstance(history, list):
+                    history[:] = await asyncio.to_thread(store.load_transcript, session_id)
             await _say_owed(runner, source, home, session_id, still_current)
             return None
-    except (host_pin.PinnedHostUnavailable, HostUnavailable, NotesUnreadable) as unavailable:
+    except (host_pin.PinnedHostUnavailable, host_pin.PinAskRefused, HostUnavailable, NotesUnreadable) as unavailable:
+        await refused_own()
         return _refused(runner, str(unavailable))
     except host_pin.PinWaitCancelled:
-        return {"final_response": "", "messages": [], "api_calls": 0, "tools": [], "interrupted": True}
+        await refused_own()
+        return {"final_response": "", "messages": [], "api_calls": 0, "tools": [], "interrupted": True, **recorded}
+    except asyncio.CancelledError:
+        # The user's /stop or /new ends the wait this way (the run is no longer current): the message they
+        # stopped is not kept for a later turn. A gateway that stops keeps it: its restart sends it.
+        if own is not None and not still_current() and not getattr(runner, "_draining", False):
+            release(home, session_id, {own["owner"]})
+        raise
     reply = result["final_response"]
-    if not reply and result.get("stopped"):
-        # The lease ended the turn, not the user: said, and never recorded as an empty answer.
-        return {**runner._proxy_error_result(
-            f"The turn on {result['host']} was stopped before it answered: {result['stopped']}. Tools may already "
-            "have run. Send the message again; `/host` shows where this chat runs."),
-            "failed": True, "completed": False, "error": f"stopped: {result['stopped']}"}
-    if not reply and result.get("interrupted"):     # the user's stop: nothing to say, and no empty reply to record
-        return {"final_response": "", "messages": [], "api_calls": result.get("api_calls") or 0, "tools": [],
-                "interrupted": True}
-    if not reply:
-        logger.warning("fabric turn on %s gave no reply: %s", result["host"], result.get("error") or result.get("frame"))
-        why = f" ({result['error']})" if result.get("error") else ""
-        return {**runner._proxy_error_result(
-            f"The turn on {result['host']} gave no reply{why}. Tools may already have run there. `/host` shows where "
-            "this chat runs."),
-            "failed": True, "completed": False, "error": result.get("error") or "no reply"}
-    # In a message of its own, before the reply: its send result says whether the owner has the line, and only
-    # then is it owed no more. A reply the gateway discards (the run is no longer current) says nothing. In the
-    # reply itself where the chat's adapter shows nothing else.
-    line = await _say_owed(runner, source, home, session_id, still_current, host=result["host"], with_reply=True)
-    if line:
-        reply = f"{line}\n\n{reply}"
-    # The conversation's rows are on the host and in the central copy; these two are this gateway's own record. What
-    # the far agent said of the turn (failed, not completed) stays with it: a failure's text is not a normal answer,
-    # and a turn the provider refused is not written here as a message the model is sent again.
-    return {"final_response": reply, "messages": [{"role": "user", "content": message},
-                                                  {"role": "assistant", "content": reply}],
-            "api_calls": result.get("api_calls") or 0, "tools": [], "history_offset": 0, "agent_persisted": False,
-            "session_id": session_id, "response_previewed": False, "interrupted": bool(result.get("interrupted")),
-            **{name: result[name] for name in ("failed", "completed", "error", "failure_reason") if result.get(name) is not None}}
+    if reply:
+        # In a message of its own, before the reply: its send result says whether the owner has the line, and only
+        # then is it owed no more. A reply the gateway discards (the run is no longer current) says nothing. In
+        # the reply itself where the chat's adapter shows nothing else.
+        line = await _say_owed(runner, source, home, session_id, still_current, host=result["host"], with_reply=True)
+        if line:
+            reply = f"{line}\n\n{reply}"
+    return _placed_result(runner, result, reply, message, session_id, recorded)
 
 
 def _spoken(history: Any) -> int:
@@ -306,9 +599,13 @@ def spoken(history: Any) -> bool:
 
 
 async def run_off_host(runner: Any, *, history: list, event_message_id: Optional[str], scheduled_heartbeat: bool,
-                       channel_prompt: Optional[str] = None, **turn: Any) -> Optional[dict[str, Any]]:
-    """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here."""
-    placed = await _on_pinned_host(runner, spoken_then=_spoken(history), channel_prompt=channel_prompt, **turn)
+                       channel_prompt: Optional[str] = None, inbound_message_id: Optional[str] = None,
+                       persist: Optional[dict] = None, **turn: Any) -> Optional[dict[str, Any]]:
+    """The turn's result when it ran on the pinned pool host or through the proxy; None when it runs here.
+    *persist*: what a turn that runs here writes its message's row with (``message``, ``timestamp``,
+    ``display_kind``, ``display_metadata``)."""
+    placed = await _on_pinned_host(runner, history=history, channel_prompt=channel_prompt,
+                                   inbound_message_id=inbound_message_id, persist=persist, **turn)
     if placed is not None or not runner._get_proxy_url():
         return placed
     return await runner._run_agent_via_proxy(history=history, event_message_id=event_message_id,

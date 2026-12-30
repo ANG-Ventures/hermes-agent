@@ -527,7 +527,6 @@ def test_one_board_goes_off_under_its_running_sync(two, monkeypatch):
 def test_an_imported_copy_with_the_same_entry_goes_off_alone(board, tmp_path):
     """The record names boards: another board that writes to the same place in Linear goes on, by every way to send."""
     cfg = kb.kanban_home() / "config.yaml"
-    cfg.write_text(cfg.read_text().replace(CHECKPOINT, ""))                     # an archive of a board with one is refused
     card = _do(kb.create_task, title="alpha card", body="", assignee="lane")
     assert cli("linear-sync")["exit"] == 0
     assert kt.import_board(kt.export_board("default", str(tmp_path / "default"))["archive"], "copy")["board"] == "copy"

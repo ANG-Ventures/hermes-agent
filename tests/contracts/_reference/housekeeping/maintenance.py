@@ -30,6 +30,7 @@ from persistence.housekeeping.maintenance import (
     STALE_OPEN_EMPTY_SOURCES,
     SESSION_PROJECTION_FIELDS,
     ForeignImportResult,
+    OwedDelete,
     ForeignOrigin,
     ForeignTurn,
     ImportResult,
@@ -477,6 +478,17 @@ class InMemoryMaintenance:
     def expire_retired_receipts(self) -> int:
         """Reference limit: tombstones never age out here, and its deletes leave no chat text to drop."""
         return 0
+
+    def owed_deletes(self) -> tuple[OwedDelete, ...]:
+        """Reference limit: it is in memory, so a delete whose process died is gone with it."""
+        return ()
+
+    def settle_deletes(self, session_ids: Collection[SessionId]) -> None:
+        """It notes no delete."""
+
+    def drop_deleted_rows(self, *, budget_s: float) -> Optional[bool]:
+        """Its deletes take every message with them."""
+        return None
 
     def scrub_due(self) -> bool:
         """It keeps no write-ahead log."""
