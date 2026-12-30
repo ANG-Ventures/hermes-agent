@@ -171,6 +171,23 @@ test('a tagged build that is not an eligible sideload release clears a stale Upd
   expect(fs.existsSync(stale)).toBe(false)
 })
 
+test('an administrator-managed release build registers no Windows auto-update', () => {
+  const { app } = makeFixture()
+  const stage = managed => fs.readFileSync(stageReleaseManifest(app, 'v0.27.1', {
+    ...process.env,
+    HERMES_DESKTOP_VARIANT: 'bundled',
+    HERMES_PAYLOAD_TAG: 'v0.27.1',
+    CLOUDFLARE_R2_PUBLIC_URL: assets,
+    HERMES_DESKTOP_MANAGED: managed
+  }), 'utf8')
+  const descriptor = path.join(app, 'build/Update.appinstaller')
+
+  expect(stage('')).toContain('uap13:AutoUpdate')
+  expect(fs.existsSync(descriptor)).toBe(true)
+  expect(stage('1')).not.toContain('uap13')
+  expect(fs.existsSync(descriptor)).toBe(false)
+})
+
 test('uap13:AutoUpdate lands before the closing </Properties> at any indentation, or the manifest is refused', () => {
   const template = fs.readFileSync(path.join(desktop, 'assets/msix-manifest.xml'), 'utf8')
   const tabbed = template.replace(/^[ \t]*<\/Properties>/m, '\t</Properties>')
@@ -192,7 +209,7 @@ test('electron-builder win.extraResources includes Update.appinstaller only for 
 
   function loadConfig(env) {
     vi.unstubAllEnvs()
-    for (const key of ['HERMES_DESKTOP_VARIANT', 'HERMES_PAYLOAD_TAG', 'HERMES_BUILD_COMMIT', 'CLOUDFLARE_R2_PUBLIC_URL', '_HERMES_CHANNEL_REQUEST_JSON']) {
+    for (const key of ['HERMES_DESKTOP_VARIANT', 'HERMES_PAYLOAD_TAG', 'HERMES_BUILD_COMMIT', 'CLOUDFLARE_R2_PUBLIC_URL', '_HERMES_CHANNEL_REQUEST_JSON', 'HERMES_DESKTOP_MANAGED']) {
       vi.stubEnv(key, env[key] ?? '')
     }
     delete req.cache[identityPath]
@@ -205,6 +222,7 @@ test('electron-builder win.extraResources includes Update.appinstaller only for 
 
   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_PAYLOAD_TAG: 'v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(true)
   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_PAYLOAD_TAG: 'canary.20260907T001800Z-v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(true)
+  expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_PAYLOAD_TAG: 'v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base, HERMES_DESKTOP_MANAGED: '1' }))).toBe(false)
   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'store', HERMES_PAYLOAD_TAG: 'v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)
   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'light', HERMES_PAYLOAD_TAG: 'v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)
   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_BUILD_COMMIT: 'a'.repeat(40), CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)

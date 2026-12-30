@@ -259,17 +259,26 @@ export function nativeManifestTemplate(template, version) {
 const UAP13_XMLNS = 'http://schemas.microsoft.com/appx/manifest/uap/windows10/13'
 export const EMBEDDED_APPINSTALLER_PATH = 'app\\resources\\Update.appinstaller'
 
+/** HERMES_DESKTOP_MANAGED=1: an administrator installs every update of this artifact (apps/desktop/BUILDING.md).
+ * @param {NodeJS.ProcessEnv} [env]
+ */
+export function adminManagedBuild(env = process.env) {
+  const value = (env.HERMES_DESKTOP_MANAGED || '').trim()
+  if (!['', '0', '1'].includes(value)) throw new Error(`HERMES_DESKTOP_MANAGED must be 1 or unset (got ${value})`)
+  return value === '1'
+}
+
 /**
  * Resolve the authoritative sideload Windows App Installer feed for uap13:AutoUpdate.
  * Strictly returns null for Store, commit, light, dev/local (no release tag or no HTTPS
- * R2 base), and unqualified channelRequest builds so only official stable/canary sideload
+ * R2 base), administrator-managed, and unqualified channelRequest builds so only official stable/canary sideload
  * release packages embed AutoUpdate.
  *
- * @param {{ tag?: string, store?: boolean, light?: boolean, channelRequest?: unknown, publicUrl?: string | null, variant?: string }} params
+ * @param {{ tag?: string, store?: boolean, light?: boolean, channelRequest?: unknown, publicUrl?: string | null, variant?: string, adminManaged?: boolean }} params
  * @returns {{ channel: 'stable' | 'canary', publicBase: string } | null}
  */
-export function sideloadAutoUpdateFeed({ tag, store, light, channelRequest, publicUrl, variant }) {
-  if (store || light || channelRequest || variant !== 'bundled') return null
+export function sideloadAutoUpdateFeed({ tag, store, light, channelRequest, publicUrl, variant, adminManaged }) {
+  if (adminManaged || store || light || channelRequest || variant !== 'bundled') return null
   const value = String(tag || '')
   /** @type {'stable' | 'canary' | null} */
   let channel = null

@@ -1690,6 +1690,7 @@ export const deOverrides = {
     about: {
       updates: 'Updates',
       channel: deUpdateChannel,
+      adminManaged: 'Updates auf diesem Computer werden von Ihrem Administrator installiert',
       prestageTitle: 'Updates im Hintergrund vorbereiten',
       prestageDesc: 'App-Updates herunterladen und vorbereiten, während Hermes läuft, damit der Neustart nur Sekunden dauert.',
       prestageFailed: 'Hintergrund-Update-Einstellung konnte nicht gespeichert werden'
