@@ -36,9 +36,6 @@ from gateway.platforms.api_server import (
     security_headers_middleware,
 )
 
-# Stored answers are read back here, which needs the home's state.db.
-pytestmark = pytest.mark.usefixtures("home_state_db")
-
 
 # ---------------------------------------------------------------------------
 # check_api_server_requirements
@@ -250,12 +247,12 @@ class _FakeGoogleChatAdapter:
 
 
 @pytest.fixture
-def adapter():
+def adapter(home_state_db):
     return _make_adapter()
 
 
 @pytest.fixture
-def auth_adapter():
+def auth_adapter(home_state_db):
     return _make_adapter(api_key="sk-secret")
 
 
