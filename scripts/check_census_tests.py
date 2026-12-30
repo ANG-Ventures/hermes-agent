@@ -33,6 +33,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -111,8 +112,10 @@ def _names(text: str) -> list[str]:
     lines = [line.strip() for line in text.splitlines()]
     start = next((i for i, line in enumerate(lines) if line.removeprefix("AssertionError: ").startswith("assert ")), len(lines))
     diff = lines[lines.index("Full diff:"):] if "Full diff:" in lines else []
-    said = lines[:start] + [line[1:] for line in diff if line.startswith(("+", "-"))]
-    return sorted(name.strip("'") for line in said for name in _NAME.findall(line))
+    said, more, less = (Counter(name.strip("'") for line in part for name in _NAME.findall(line)) for part in (
+        lines[:start], [line[1:] for line in diff if line.startswith("+")], [line[1:] for line in diff if line.startswith("-")]))
+    # The diff of a nested value prints a moved line on both sides: only what one side has more often is a finding.
+    return sorted((said + (more - less) + (less - more)).elements())
 
 
 def run_group(python: str, tests: tuple[str, ...], root: Path = ROOT) -> list[str]:
