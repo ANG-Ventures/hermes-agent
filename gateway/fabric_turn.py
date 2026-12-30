@@ -366,12 +366,13 @@ def _placed_result(runner: Any, result: Any, reply: str, message: Any, session_i
             **_verdict(result)}
 
 
-async def _write_held(store: Any, home: Any, session_id: str, held: list) -> None:
-    """The messages *held* are rows of the gateway's record, each once (by its mark), and wait no more."""
+def _write_held(store: Any, home: Any, session_id: str, held: list) -> None:
+    """The messages *held* are rows of the gateway's record, each once (by its mark), and wait no more. Blocking,
+    and one call on one thread: a stop of the turn that waits for it does not end it half-way."""
     for entry in held:
-        if not await asyncio.to_thread(store.has_input_owner, session_id, entry["owner"]):
-            await asyncio.to_thread(store.append_to_transcript, session_id, entry["row"])
-    await asyncio.to_thread(release, home, session_id, {entry["owner"] for entry in held})
+        if not store.has_input_owner(session_id, entry["owner"]):
+            store.append_to_transcript(session_id, entry["row"])
+    release(home, session_id, {entry["owner"] for entry in held})
 
 
 async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, channel_prompt: Optional[str], source: Any,
@@ -422,7 +423,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
         if not held:
             return
         try:
-            await _write_held(store, home, session_id, held)
+            await asyncio.to_thread(_write_held, store, home, session_id, held)
         except Exception:   # health: allow BLE001 -- the turn is out; its end writes the row, as before
             logger.exception("fabric session %s: its message is not in the gateway's record yet", session_id)
             return
@@ -467,7 +468,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
             # A message an earlier kill left unsent is a row of the record this chat now runs on.
             left = await asyncio.to_thread(waiting, home, session_id)
             if left:
-                await _write_held(store, home, session_id, left)
+                await asyncio.to_thread(_write_held, store, home, session_id, left)
             await _say_owed(runner, source, home, session_id, still_current)
             return None
     except (host_pin.PinnedHostUnavailable, HostUnavailable, NotesUnreadable) as unavailable:

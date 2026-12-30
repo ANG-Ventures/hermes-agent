@@ -127,3 +127,120 @@ def test_a_message_that_was_not_sent_is_not_in_the_gateways_record(tmp_path, mon
         assert "did not start" in refused["final_response"]
         assert users(store.load_transcript(session_id)) == []
     chat(tmp_path, monkeypatch, steps)
+
+
+# ---- round three (the independent read): P1-1, P1-2, P2-1
+
+
+def spoken_rows(history):
+    return [(row["role"], row["content"]) for row in history if row["role"] in ("user", "assistant")]
+
+
+@pytest.mark.parametrize("verdict", [{"failed": True, "failure_reason": "content_policy_blocked"},
+                                     {"failed": True, "compression_exhausted": True}],
+                         ids=["the provider refused the message", "the conversation is too long"])
+def test_a_message_the_provider_refused_is_not_sent_to_the_model_again(tmp_path, monkeypatch, verdict):
+    """P1-1. The row written when the turn was sent stayed after a refusal: once the chat ran in the gateway again
+    (`/host clear`) the refused text was sent with every later message, and each was refused. A turn the gateway
+    runs itself leaves no such row (the refused turn is taken out, an overflow writes nothing)."""
+    async def steps(rig, store, key, session_id, turn):
+        first = await answered(rig, turn("hello", []))
+        await persisted(store, key, session_id, first)
+        refused = await answered(rig, turn("REFUSE this", store.load_transcript(session_id), message_id="m2"),
+                                 reply="The provider refused that message.", result=verdict, count=2)
+        assert refused["input_owners"]
+        history = await persisted(store, key, session_id, refused)
+        assert spoken_rows(history) == [("user", "hello"), ("assistant", "host-b answers")]
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_an_error_after_a_placed_turn_was_sent_writes_its_message_once(tmp_path, monkeypatch):
+    """P2-1. The writer of a turn that ended in an error looks for the mark of the turn's input and writes the
+    message when it finds none. The row written at the send had no mark: the message was in the record twice."""
+    from types import SimpleNamespace
+
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session import AsyncSessionStore
+    from gateway.session_context import _SESSION_TURN_EVENT
+
+    async def steps(rig, store, key, session_id, turn):
+        event = MessageEvent(text="buy one ticket", source=ALICE, message_id="m1")
+        bound = _SESSION_TURN_EVENT.set(event)      # as the gateway binds the turn's event around its run
+        try:
+            await answered(rig, turn("buy one ticket", []))
+        finally:
+            _SESSION_TURN_EVENT.reset(bound)
+        writer = object.__new__(GatewayRunner)
+        writer.session_store, writer._session_db = store, store._db
+        writer._async_session_store = AsyncSessionStore(store)
+
+        async def nothing(*_a, **_k):
+            return None
+        writer._hmwa_stop_typing_for_turn = nothing
+        prepared = SimpleNamespace(history=[], persist_user_message=None, message_text="buy one ticket",
+                                   persist_user_timestamp=None, persist_user_display_kind=None,
+                                   persistence_owner=None, persistence_session_id=None)
+        await writer._hmwa_agent_error_reply(RuntimeError("between the result and its writing"), event, ALICE,
+                                             store.entry_for(key), key, prepared)
+        assert users(store.load_transcript(session_id)) == ["buy one ticket"]
+    chat(tmp_path, monkeypatch, steps)
+
+
+async def killed_while_it_waits(rig, store, session_id, turn, text="the code word is BANANA"):
+    """A message whose turn waits for host-b's session process when the gateway dies (the wait is cancelled; a
+    kill leaves the same on disk). host-b's process starts after it."""
+    started, start = asyncio.Event(), rig.hosts._process
+
+    async def slow(*where):
+        await started.wait()
+        return await start(*where)
+    rig.hosts._process = slow
+    waiting = turn(text, [])
+    await async_wait_until(lambda: fabric_turn.waiting(rig.tmp, session_id))
+    assert users(store.load_transcript(session_id)) == []       # sent nowhere: no transcript has it
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    rig.hosts._process = start
+
+
+@pytest.mark.parametrize("next_message", ["", "and the next one"], ids=["the restart resumes", "the user writes again"])
+def test_a_message_that_waited_for_its_computer_when_the_gateway_died_is_sent_once(tmp_path, monkeypatch, next_message):
+    """P1-2. Nothing held the message until its turn was sent, and the wait for the computer takes up to minutes:
+    a gateway killed in it lost the message, and the turn its restart resumed sent the computer an empty one."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_while_it_waits(rig, store, session_id, turn)
+        resumed = turn(next_message, [], message_id="m2" if next_message else None)
+        sent = await sent_to(rig, resumed)
+        want = ["the code word is BANANA", next_message] if next_message else ["the code word is BANANA"]
+        assert sent["message"] == "\n\n".join(want)
+        history = await persisted(store, key, session_id, await answered(rig, resumed, reply="BANANA it is"))
+        # each message a row of its own (read as stored: a reader for the model joins two user rows in a row)
+        assert spoken_rows(store.load_transcript(session_id, repair_alternation=False)) == [
+            *(("user", text) for text in want), ("assistant", "BANANA it is")]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+        again = turn("one more", history, message_id="m3")
+        assert (await sent_to(rig, again, count=2))["message"] == "one more"    # recovered once
+        again.cancel()
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_was_refused_before_it_was_sent_waits_no_more(tmp_path, monkeypatch):
+    """The chat was told that nothing ran: the message is not kept for a later turn to send."""
+    async def steps(rig, store, _key, session_id, turn):
+        del rig.conns["host-b"]
+        assert "did not start" in (await turn("hello", []))["final_response"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
+
+
+def test_a_message_that_waited_is_in_the_gateways_record_when_the_chat_runs_here_again(tmp_path, monkeypatch):
+    """`/host clear` after the kill: the next turn runs in the gateway, whose record is the chat's from then on."""
+    async def steps(rig, store, key, session_id, turn):
+        await killed_while_it_waits(rig, store, session_id, turn)
+        host_pin.clear(store, key)
+        assert await turn("and here", [], message_id="m2") is None      # it runs here
+        assert users(store.load_transcript(session_id)) == ["the code word is BANANA"]
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)
