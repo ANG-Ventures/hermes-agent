@@ -176,7 +176,7 @@ def card_pr_keys(conn: sqlite3.Connection, task_id: str) -> set:
 
 
 def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_id: Optional[str] = None,
-                     candidates: Iterable[str] = ()) -> set:
+                     candidates: Iterable[str] = (), _legacy: bool = False) -> set:
     """PRs a run of one of ``profiles`` recorded as its own: every such run on ``task_id``, plus any run on the
     board whose metadata names one of ``candidates`` (``owner/repo#N``). That is "the child or its parent run
     authored it": the child runs in its parent's profile, so the parent profile's runs are both."""
@@ -186,12 +186,10 @@ def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_
     from hermes_cli.kanban_open_pr import read_prs
 
     candidates = set(candidates or ())
-    return read_prs(task_id or sorted(candidates), "authored",
-                    lambda: _text_authored(conn, profiles, task_id, candidates),
-                    lambda: _row_authored(conn, profiles, task_id, candidates))
-
-
-def _text_authored(conn, profiles, task_id, candidates) -> set:
+    if not _legacy:
+        return read_prs(task_id or sorted(candidates), "authored",
+                        lambda: authored_pr_keys(conn, profiles, task_id=task_id, candidates=candidates, _legacy=True),
+                        lambda: _row_authored(conn, profiles, task_id, candidates))
     marks = ",".join("?" * len(profiles))
     out: set = set()
     if task_id:

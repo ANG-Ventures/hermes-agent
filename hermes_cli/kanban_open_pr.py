@@ -1186,12 +1186,10 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
     cache = {}
     budget = MAX_LINT_LOOKUPS
     hits = []
-
+    mode = record_switch.mode("prs")
     for row in rows:
-        def typed():
-            return split_fleet(implementing_refs(row["id"], conn=conn, open_only=use_rows))[0]
-
-        def legacy():
+        refs = []
+        if mode != "on":
             run = conn.execute(
                 "SELECT summary, metadata FROM task_runs WHERE task_id = ? "
                 "ORDER BY id DESC LIMIT 1",
@@ -1214,9 +1212,8 @@ def find_done_with_open_pr(conn: sqlite3.Connection, *, days: int = LINT_WINDOW_
                     known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}
                     refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]
                     refs.extend(split_fleet([ref for ref, reason in implemented if not reason])[0])
-            return refs
-
-        refs = read_prs(row["id"], "done", legacy, typed)
+        refs = read_prs(row["id"], "done", lambda: refs,
+                        lambda: split_fleet(implementing_refs(row["id"], conn=conn, open_only=use_rows))[0])
         opened = []
         for ref in refs:
             key = (ref.repo.lower(), ref.number)

@@ -452,10 +452,10 @@
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would split one PR into two cache/route entries.",
    "where": "hermes_cli/kanban_pr_owner.py:92 _refs"
   },
-  "hermes_cli/kanban_pr_owner.py::pr_cards.legacy::sql::title LIKE::\"SELECT id, status, assignee, created_at, rowid FROM tasks WHERE status != 'archived' AND (\"": {
+  "hermes_cli/kanban_pr_owner.py::pr_cards::sql::title LIKE::\"SELECT id, status, assignee, created_at, rowid FROM tasks WHERE status != 'archived' AND (\"": {
    "verdict": "kept",
    "why": "title/metadata LIKE is a candidate prefilter; pr_cards keeps only rows whose exact (repo, number) is in card_pr_targets(), so the LIKE cannot admit a wrong card.",
-   "where": "hermes_cli/kanban_pr_owner.py:377 pr_cards.legacy"
+   "where": "hermes_cli/kanban_pr_owner.py:338 pr_cards"
   },
   "hermes_cli/kanban_pr_owner.py::pr_head_committed_at::fold::repo::key = (repo.lower(), int(number))": {
    "verdict": "kept",
@@ -622,10 +622,10 @@
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded repo (or (repo, number) tuple) IS the canonical key; byte-exact would split one repo/PR in two.",
    "where": "hermes_cli/kanban_sign_grants.py:145 _pr_keys"
   },
-  "hermes_cli/kanban_sign_grants.py::_text_authored::sql::metadata LIKE::f\"SELECT metadata FROM task_runs WHERE profile IN ({marks}) AND metadata LIKE ?\",": {
+  "hermes_cli/kanban_sign_grants.py::authored_pr_keys::sql::metadata LIKE::f\"SELECT metadata FROM task_runs WHERE profile IN ({marks}) AND metadata LIKE ?\",": {
    "verdict": "kept",
    "why": "`%<number>%` is a candidate prefilter on run-metadata JSON; each matched row is re-parsed by _run_meta_pr_keys and intersected with the exact `owner/repo#N` key, so the LIKE cannot admit a wrong PR.",
-   "where": "hermes_cli/kanban_sign_grants.py:204 _text_authored"
+   "where": "hermes_cli/kanban_sign_grants.py:188 authored_pr_keys"
   },
   "hermes_cli/kanban_linear_relations.py::_boards_own::affix::actor_profile::return not made or not (made[-1].actor_profile or \"\").startswith(\"linear:\") # none: pruned while the card was closed": {
    "verdict": "kept",
@@ -727,15 +727,15 @@
    "why": "`shadow:` is a constant marker, not a key: kanban_after_merge._release is the only writer of released_why and prepends that exact lower-case literal in shadow mode. The pattern has no `_` and one trailing `%`, so it is a plain prefix test; the parent and child ids in the same statement are compared with `=`.",
    "where": "hermes_cli/kanban_db.py:8967 link_tasks"
   },
-  "hermes_cli/kanban_open_pr.py::find_done_with_open_pr.legacy::fold::repo::known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}": {
+  "hermes_cli/kanban_open_pr.py::find_done_with_open_pr::fold::repo::known = {(ref.repo.lower(), ref.number) for ref, _ in implemented}": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would list a PR the card's typed ending already covers a second time.",
-   "where": "hermes_cli/kanban_open_pr.py:1214 find_done_with_open_pr.legacy"
+   "where": "hermes_cli/kanban_open_pr.py:1143 find_done_with_open_pr"
   },
-  "hermes_cli/kanban_open_pr.py::find_done_with_open_pr.legacy::fold::repo::refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]": {
+  "hermes_cli/kanban_open_pr.py::find_done_with_open_pr::fold::repo::refs = [ref for ref in refs if (ref.repo.lower(), ref.number) not in known]": {
    "verdict": "kept",
    "why": "GitHub owner/repo names are case-insensitive (GitHub resolves ANG-Ventures/x and ang-ventures/x to one repo), so the folded (repo, number) tuple IS the canonical PR key; byte-exact would list a PR the card's typed ending already covers a second time.",
-   "where": "hermes_cli/kanban_open_pr.py:1215 find_done_with_open_pr.legacy"
+   "where": "hermes_cli/kanban_open_pr.py:1144 find_done_with_open_pr"
   }
  }
 }

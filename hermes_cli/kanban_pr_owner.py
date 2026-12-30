@@ -352,23 +352,16 @@ def spawn_owners(conn: sqlite3.Connection, task_id: str, *, now: Optional[int] =
     return owners
 
 
-def pr_cards(conn: sqlite3.Connection, target: tuple) -> list:
+def pr_cards(conn: sqlite3.Connection, target: tuple, *, _legacy: Optional[bool] = None) -> list:
     """Every non-archived card working on ``target``, oldest first: ``[(id, status, assignee)]``."""
-    def cards(ids, rows=()):
-        missing = sorted(set(ids) - {r[0] for r in rows})
-        rows = list(rows)
-        if missing:
-            rows += conn.execute(
-                "SELECT id, status, assignee, created_at, rowid FROM tasks WHERE status != 'archived' "
-                "AND id IN (%s)" % ",".join("?" * len(missing)), missing).fetchall()
-        rows.sort(key=lambda r: (r[3], r[4]))
-        return [tuple(r[:3]) for r in rows]
-
-    def typed():
-        return cards({r.task_id for r in prs.cards_for_pr(*target, conn=conn)
-                      if r.role in (prs.IMPLEMENTS, prs.WORKS_ON) and _fleet(r.repo)})
-
-    def legacy():
+    if _legacy is None:
+        return read_prs(fmt_pr(target), "cards", lambda: pr_cards(conn, target, _legacy=True),
+                        lambda: pr_cards(conn, target, _legacy=False))
+    rows: list = []
+    if not _legacy:
+        ids = {r.task_id for r in prs.cards_for_pr(*target, conn=conn)
+               if r.role in (prs.IMPLEMENTS, prs.WORKS_ON) and _fleet(r.repo)}
+    else:
         repo, n = target
         meta_like = (f"%{repo}#{n}%", f"%{repo}/pull/{n}%")
         # Live first, then the archive, then the tasks rows of archived ids: R8 commits the archive before it
@@ -380,10 +373,15 @@ def pr_cards(conn: sqlite3.Connection, target: tuple) -> list:
             (f"%#{n}%", f"%pull/{n}%", f"rebase:{repo}#{n}@%", *meta_like),
         ).fetchall()
         # R8 moves a long-done card's runs to kanban-archive.db; its tasks row stays.
-        return [card for card in cards(_kar.task_ids_with_run_metadata_like(conn, repo, n), rows)
-                if target in card_pr_targets(conn, card[0], archived=True, _legacy=True)]
-
-    return read_prs(fmt_pr(target), "cards", legacy, typed)
+        ids = set(_kar.task_ids_with_run_metadata_like(conn, repo, n))
+    missing = sorted(ids - {r[0] for r in rows})
+    if missing:
+        rows += conn.execute(
+            "SELECT id, status, assignee, created_at, rowid FROM tasks WHERE status != 'archived' "
+            "AND id IN (%s)" % ",".join("?" * len(missing)), missing).fetchall()
+    rows.sort(key=lambda r: (r[3], r[4]))
+    return [tuple(r[:3]) for r in rows
+            if not _legacy or target in card_pr_targets(conn, r[0], archived=True, _legacy=True)]
 
 
 def pr_card_map(conn: sqlite3.Connection, task_id: str) -> dict:
