@@ -269,7 +269,7 @@ def _under_home(home: str, fn):
 def _note_skin_broadcast() -> None:
     """Sync the baseline after the /skin RPC emits so the watcher doesn't re-broadcast it."""
     global _last_skin_sig
-    with contextlib.suppress(Exception):
+    with contextlib.suppress(Exception, ConfigBackendUnavailable):  # the watcher starts right after its first call
         if home := _skin_home_for(get_hermes_home_override()):
             sig = _skin_sig()
             key = _skin_sig_key(home)
@@ -419,8 +419,9 @@ def _broadcast_skin_if_changed() -> None:
     with contextlib.suppress(Exception, ConfigBackendUnavailable):
         sig = _skin_sig()
         if sig != _last_skin_sig:
+            payload = resolve_skin()  # before the signature is kept: a read that fails here is tried again
             _last_skin_sig = sig
-            _deliver_skin(launch, resolve_skin(), transports, launch)
+            _deliver_skin(launch, payload, transports, launch)
 
     # Secondary homes: each profile-bound peer's, plus every served sibling for host-scoped peers.
     roots = _served_skin_roots()
@@ -434,12 +435,14 @@ def _broadcast_skin_if_changed() -> None:
         with contextlib.suppress(Exception, ConfigBackendUnavailable):
             sig = _under_home(home_str, _skin_sig)
             key = str(resolved)
+            if sig == _skin_sig_by_home.get(key):
+                continue
+            payload = _under_home(home_str, resolve_skin)  # as above: before the signature is kept
             with _skin_seed_lock:
                 seen = _skin_sig_by_home.get(key)
                 _skin_sig_by_home[key] = sig
             if sig == seen or (seen is None and not host_scoped):
                 continue  # first sight seeds: the attach's ready/describe already carried this skin
-            payload = _under_home(home_str, resolve_skin)
             if seen is not None:
                 _deliver_skin(Path(home_str), payload, transports, launch)
             elif _off_stock(payload):
@@ -1060,7 +1063,7 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
     started = clock()
     try:
         sig = sig_fn()
-    except Exception:  # health: allow BLE001 -- a failing signature probe must never kill the shared change-watcher thread or skip sibling watches
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a failing signature probe must never kill the shared change-watcher thread or skip sibling watches
         finished = clock()
         _change_checked_at[event] = finished
         _update_probe_backoff(event, interval, finished - started, changed=False)
@@ -1089,7 +1092,7 @@ def _process_watch_event(event: str, interval: float, sig_fn, payload_fn, diff_f
     before = _change_sigs[event]
     try:
         payload = diff_fn(before, sig) if diff_fn is not None else payload_fn()
-    except Exception:  # health: allow BLE001 -- a failing payload builder must never kill the shared change-watcher thread; leave sig unconsumed so the next tick retries
+    except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a failing payload builder must never kill the shared change-watcher thread; leave sig unconsumed so the next tick retries
         _finish(changed=True)
         return
     _change_sigs[event] = sig
@@ -1118,7 +1121,7 @@ def _broadcast_watched_changes(now: float | None = None) -> None:
         _process_watch_event(
             event, interval, sig_fn, payload_fn, diff_slot[0] if diff_slot else None, clock=clock,
         )
-    with contextlib.suppress(Exception):  # health: allow BLE001 -- a failed poll must never end the watcher thread
+    with contextlib.suppress(Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- a failed poll must never end the watcher thread
         _push_approval_mode_changes()
 
 

@@ -60,7 +60,7 @@ def poll_approval_modes(runner) -> None:
     """One change-watcher pass (its thread): for each served profile, one config signature read; the
     mode is read only when that moved, and published only when the mode changed. First sight seeds."""
     from gateway.session_authorities import serving_authorities
-    from hermes_cli.config_backend import config_cache_version_or_none
+    from hermes_cli.config_backend import ConfigBackendUnavailable, config_cache_version_or_none
     served = set()
     for authority in serving_authorities(runner):
         key = str(authority.profile_id)
@@ -80,7 +80,7 @@ def poll_approval_modes(runner) -> None:
             loop = getattr(authority, '_loop', None) or getattr(runner, '_gateway_loop', None)
             if loop is not None and not loop.is_closed():
                 loop.call_soon_threadsafe(publish_approval_mode, authority)
-        except Exception:  # health: allow BLE001 -- one profile's unreadable config must not blind the others
+        except (Exception, ConfigBackendUnavailable):  # health: allow BLE001 -- one profile's unreadable config must not blind the others
             logger.debug('Approval mode poll failed for %s', key, exc_info=True)
     with _lock:
         for key in set(_seen) - served:

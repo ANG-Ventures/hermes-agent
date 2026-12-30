@@ -1873,3 +1873,42 @@ def test_custom_endpoint_make_default_refuses_when_its_provider_entry_is_locked(
             id="new-probe", name="new-probe", base_url="https://new.example/v1", model="new-model", make_default=True))
     assert exc.value.status_code == 403, exc.value
     assert plane.profile("default")["values"].get("model") in (None, {}), plane.profile("default")
+
+
+@pytest.mark.parametrize("profile", ["", "work"])
+def test_the_scope_a_save_binds_for_its_token_does_not_move_its_read_base(plane, monkeypatch, profile):
+    """Under multiplexing a save binds the profile's secret scope to get its bearer, and that reads config (the cache
+    switch, ``secrets.inherit_env``). A poll that landed since the caller's read must not be undone by the save."""
+    from agent import secret_scope
+    from plugins.config_backends.remote import client
+    from tui_gateway.launch_profile_policy import owner_secret_scope
+    from hermes_cli import secret_snapshot
+    from hermes_cli.config_backend import Changes, read_config_doc
+
+    home = plane.home / "profiles" / profile if profile else plane.home
+    home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(secret_snapshot, "_CACHE", {})
+    was = secret_scope.is_multiplex_active()
+    secret_scope.set_multiplex_active(True)
+    try:
+        values = plane.profile(profile or "default")["values"]
+        values.update({"display": {"skin": "ares", "compact": False}})
+        owner_secret_scope(home)  # a kept snapshot
+        backend = get_config_backend()
+        doc = read_config_doc(home / "config.yaml")
+        plane.upper = {"display": {"personality": "pirate"}}
+        plane.profile(profile or "default")["values"]["display"]["skin"] = "mono"
+        plane.profile(profile or "default")["version"] += 1
+        backend.poll_all()
+        real = client.bearer
+
+        def bearer(owner):  # the stub's credential is the IdP kind; the Nous kind binds this scope first
+            owner_secret_scope(owner)
+            return real(owner)
+
+        monkeypatch.setattr(client, "bearer", bearer)
+        doc["display"]["compact"] = True
+        backend.write_changes(home, Changes(document=doc))
+    finally:
+        secret_scope.set_multiplex_active(was)
+    assert plane.profile(profile or "default")["values"]["display"] == {"skin": "mono", "compact": True}

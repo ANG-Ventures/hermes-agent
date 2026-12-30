@@ -102,14 +102,19 @@ def build_profile_secret_snapshot(hermes_home: Path, *, process_home: Optional[b
     dropped); only ``launch_secret_scope`` passes it.
 
     Without *template_env*, the home's last snapshot is returned while nothing it was built from has changed."""
+    from hermes_cli.config_backend import get_config_backend
+
     home = Path(hermes_home)
     # The switch is asked only with a snapshot to return: the first bind can be for the token that a remote config
     # backend's first read needs, which must read no config (``_bind_owner_secret_scope``).
     key = (str(home), process_home, launch_env is not None)
-    if template_env is None and (key not in _CACHE or _cache_enabled(home)):
-        return _cached_or_built(key, home, process_home, launch_env)
-    _count(home, "built")
-    return _build(home, process_home=process_home, template_env=template_env, launch_env=launch_env)
+    # A remote config save binds this scope for its token: what is read here must not become the document that save
+    # is compared with.
+    with get_config_backend().preserve_read_base():
+        if template_env is None and (key not in _CACHE or _cache_enabled(home)):
+            return _cached_or_built(key, home, process_home, launch_env)
+        _count(home, "built")
+        return _build(home, process_home=process_home, template_env=template_env, launch_env=launch_env)
 
 
 def _build(home: Path, *, process_home: Optional[bool], template_env: Optional[dict[str, str]] = None,

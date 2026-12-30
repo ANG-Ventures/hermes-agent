@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
@@ -171,7 +172,7 @@ def test_a_failed_read_is_not_kept(watched, monkeypatch):
     assert peer.skins == [("work", "mono")]
 
 
-def _run_watcher_until(server, monkeypatch, ticks):
+def _run_watcher_until(server, monkeypatch, ticks, watched_changes=lambda: None):
     """The watcher thread's own loop for *ticks* passes; True when it was still running at the last one."""
     from types import SimpleNamespace
 
@@ -186,7 +187,7 @@ def _run_watcher_until(server, monkeypatch, ticks):
             raise Done
 
     monkeypatch.setattr(server, "_skin_watcher_started", False)
-    monkeypatch.setattr(server, "_broadcast_watched_changes", lambda: None)
+    monkeypatch.setattr(server, "_broadcast_watched_changes", watched_changes)
     monkeypatch.setattr(server, "_wake_room_drivers", lambda: None)
     monkeypatch.setattr(server.time, "sleep", sleep)
     monkeypatch.setattr(server.threading, "Thread",
@@ -237,6 +238,85 @@ def test_one_homes_unavailable_config_costs_only_that_home(watched, monkeypatch)
     assert peer.skins == [("work", "mono")]
 
 
+@pytest.mark.parametrize("fails_in", ["signature", "payload", "approval poll"])
+def test_an_outage_in_another_watch_does_not_end_the_watcher_thread(watched, monkeypatch, fails_in):
+    """The pet probe and the approval-mode poll read config on the same thread; the watches after them still run."""
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    server, _root, _peer, _reads, _snapshots = watched
+    ran = []
+
+    def outage(*_a):
+        raise ConfigBackendUnavailable("no config for the launch home")
+
+    signature = outage if fails_in == "signature" else lambda: object()
+    monkeypatch.setattr(server, "_CHANGE_WATCHES", {
+        "pet.changed": (0.0, signature, outage if fails_in == "payload" else dict),
+        "cron.changed": (0.0, lambda: ran.append(1), dict)})
+    for name in ("_change_sigs", "_change_checked_at", "_change_broadcast_at", "_change_backoff"):
+        monkeypatch.setattr(server, name, {})
+    monkeypatch.setattr(server, "_push_approval_mode_changes", outage if fails_in == "approval poll" else lambda: None)
+    assert _run_watcher_until(server, monkeypatch, 3, server._broadcast_watched_changes)
+    assert len(ran) == 3
+
+
+def test_one_profiles_outage_does_not_hide_the_others_approval_mode(monkeypatch):
+    from types import SimpleNamespace
+
+    from gateway import session_approval_mode, session_authorities
+    from hermes_cli import config_backend
+
+    def version(path):
+        if path.parent.name == "argus":
+            raise config_backend.ConfigBackendUnavailable("no config for argus")
+        return 1
+
+    monkeypatch.setattr(session_approval_mode, "_seen", {})
+    monkeypatch.setattr(session_authorities, "serving_authorities",
+                        lambda _runner: [SimpleNamespace(profile_id=f"/homes/{name}") for name in NAMES])
+    monkeypatch.setattr(config_backend, "config_cache_version_or_none", version)
+    monkeypatch.setattr(session_approval_mode, "profile_approval_mode", lambda _authority: "smart")
+    session_approval_mode.poll_approval_modes(None)
+    assert session_approval_mode._seen == {"/homes/work": (1, "smart")}
+
+
+def test_an_outage_at_the_first_look_still_starts_the_watcher(watched, monkeypatch):
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    server, root, peer, _reads, _snapshots = watched
+    real, calls = server._skin_sig, []
+
+    def first_fails():
+        calls.append(1)
+        if len(calls) == 1:
+            raise ConfigBackendUnavailable("not yet")
+        return real()
+
+    monkeypatch.setattr(server, "_skin_sig", first_fails)
+    _write(root / "profiles" / "work", "mono")
+    assert _run_watcher_until(server, monkeypatch, 2)
+    assert ("work", "mono") in peer.skins
+
+
+@pytest.mark.parametrize("name, tag", [("work", "work"), ("", "default")])
+def test_a_repaint_whose_config_read_met_an_outage_goes_out_on_the_next_pass(watched, monkeypatch, name, tag):
+    from hermes_cli.config_backend import ConfigBackendUnavailable
+
+    server, root, peer, _reads, _snapshots = watched
+    real = server.resolve_skin
+
+    def outage():
+        raise ConfigBackendUnavailable("the second read of the pass")
+
+    _write(root / "profiles" / name if name else root, "mono")
+    monkeypatch.setattr(server, "resolve_skin", outage)
+    server._broadcast_skin_if_changed()
+    assert peer.skins == []
+    monkeypatch.setattr(server, "resolve_skin", real)
+    server._broadcast_skin_if_changed()
+    assert peer.skins == [(tag, "mono")]
+
+
 def test_a_read_that_failed_after_another_reader_got_the_file_is_not_kept(watched, monkeypatch):
     from hermes_cli import config_effective
 
@@ -273,8 +353,8 @@ def test_ignored_user_configs_are_not_opened(watched, monkeypatch):
 
 def test_a_home_no_longer_served_is_dropped(watched):
     server, root, _peer, reads, _snapshots = watched
-    assert {path.split("/")[-2] for path in server._skin_name_by_config} == {"root", *NAMES}
+    assert {Path(path).parent.name for path in server._skin_name_by_config} == {"root", *NAMES}
     server._served_profile_homes.discard(root / "profiles" / "argus")
     server._broadcast_skin_if_changed()
-    assert {path.split("/")[-2] for path in server._skin_name_by_config} == {"root", "work"}
+    assert {Path(path).parent.name for path in server._skin_name_by_config} == {"root", "work"}
     assert reads == {}  # the homes still served keep theirs
