@@ -188,26 +188,36 @@ def _refresh_resumes(authority, store, ref, rows):
     from pathlib import Path
     from gateway.run import _profile_runtime_scope
     from gateway.session_ancillary import physical_target
-    from hermes_cli.goal_command import refresh_resume
+    from hermes_cli.goal_command import refresh_resume, resume_token
     from hermes_cli.goals import GoalManager
 
     with _profile_runtime_scope(Path(authority.profile_id), hydrate_secrets=False):
         mgr = GoalManager(store.lineage.tip(physical_target(authority, ref)))
+        generated = True
         for row in rows:
             payload = row['payload']
             cli = payload.get('cli_turn_v1', {})
             if not (token := cli.pop('goal_resume', None)):
+                generated = False
                 continue
             original = payload['text']
             resolved, writer = refresh_resume(mgr, original, token, media=bool(payload.get('attachments_v1')))
             if resolved is None:
                 return row['admission_id']
+            # The prompt exactly as handed out: an edit or a file reference the person added is their message.
+            generated = (generated and resolved == mgr.next_continuation_prompt()
+                         and resume_token(mgr.state, original) == token)
             payload['text'] = resolved
             if writer:
                 row['resumed_writer'] = writer
             if (api := cli.get('api_text')) and api.startswith(original):
                 cli['api_text'] = resolved + api[len(original):]
-    return compile_claim(rows[0], rows if len(rows) > 1 else [])
+    claim = compile_claim(rows[0], rows if len(rows) > 1 else [])
+    if generated:
+        # Execution copy only, never a client's field: the committed row keeps the token, so a claim that is
+        # returned or recovered after a restart is verified and marked again.
+        claim['payload'].setdefault('cli_turn_v1', {})['goal_turn'] = True
+    return claim
 
 
 async def claim_ready(authority, store, ref, live, prepared, batch):
