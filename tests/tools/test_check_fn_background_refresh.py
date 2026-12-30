@@ -289,6 +289,145 @@ def test_a_probe_that_fails_before_it_reads_its_key_does_not_answer_for_other_ke
     assert two_turns.read(two_turns.start()) is True
 
 
+def _register(monkeypatch, name, check):
+    schema = {"name": name, "description": "x", "parameters": {"type": "object", "properties": {}}}
+    registry_module.registry.register(name=name, toolset="mcp-refresh-probe", schema=schema,
+                                      handler=lambda args, **kw: "ok", check_fn=check)
+    monkeypatch.setitem(registry_module.registry._tools, name, registry_module.registry._tools[name])
+
+
+def test_a_slow_list_build_takes_the_answers_that_came_meanwhile(two_turns, names, monkeypatch):
+    """Session A (new key) saw the backend down and is held up by another check. Meanwhile an old turn's list, with the
+    backend up, is kept. A stored its own older list over that one, and every new session got it."""
+    up, held, release = [False], threading.Event(), threading.Event()
+
+    def slow_once():
+        if not held.is_set():
+            assert asked, "the backend was asked before this check"
+            held.set()
+            assert release.wait(30)
+        return True
+
+    asked = []
+    monkeypatch.setattr(registry_module, "_NO_CACHE_CHECK_FNS", {slow_once})
+    _register(monkeypatch, "a_backend_tool", lambda: asked.append(1) or up[0])
+    _register(monkeypatch, "b_slow_tool", slow_once)
+    old, built = two_turns.start(), []
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    session_a = threading.Thread(target=lambda: built.append(names(two_turns.start())), daemon=True)
+    session_a.start()
+    assert held.wait(30)
+    up[0] = True
+    two_turns.edit("REFRESH_PROBE_KEY=k\nEDITED=1\n")
+    try:
+        assert "a_backend_tool" in names(old)
+    finally:
+        release.set()
+    session_a.join(30)
+    assert "a_backend_tool" in names(two_turns.start())
+    assert "a_backend_tool" in built[0]
+
+
+@pytest.mark.parametrize("name", ["read_file", "terminal"])
+@pytest.mark.parametrize("text", ["REFRESH_PROBE_KEY=rotated\n", "REFRESH_PROBE_KEY=k\nSECOND_KEY=added\n", ""])
+def test_a_changed_key_and_a_failed_probe_do_not_take_read_file_or_terminal(two_turns, monkeypatch, name, text):
+    """Their check reads keys under TERMINAL_ENV=modal. Any other tool gets no grace from another key's success."""
+    from agent.secret_scope import get_secret
+    from tools import schemas  # noqa: F401 -- registers the tools
+
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    up = [True]
+
+    def check():
+        two_turns.probes.append((get_secret("REFRESH_PROBE_KEY"), get_secret("SECOND_KEY")))
+        return up[0]
+
+    two_turns.check = check
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert two_turns.read(two_turns.start()) is True
+    two_turns.edit(text)
+    up[0] = False
+    assert two_turns.read(two_turns.start()) is False
+    invalidate_check_fn_cache()
+
+    monkeypatch.setattr(registry_module.registry.get_entry(name), "check_fn", check)
+    up[0] = True
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert two_turns.read(two_turns.start()) is True
+    two_turns.edit(text)
+    up[0], probes = False, len(two_turns.probes)
+    assert two_turns.read(two_turns.start()) is True
+    assert len(two_turns.probes) == probes + 1, "the changed key was asked for"
+
+
+def test_a_session_that_could_not_read_the_env_keeps_its_tool(two_turns, monkeypatch):
+    """An unreadable file is not an empty one: what it holds is not known, so the last success counts."""
+    from hermes_cli import profile_env
+
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    two_turns.edit("REFRESH_PROBE_KEY=k\n")
+    assert two_turns.read(two_turns.start()) is True
+
+    def refused(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(profile_env, "open", refused, raising=False)
+        secrets = two_turns.start()
+    assert "REFRESH_PROBE_KEY" not in secrets
+    assert two_turns.read(secrets) is True
+    assert two_turns.read({"REFRESH_PROBE_KEY": ""}) is False, "a key that was read as empty is known"
+    assert two_turns.read(two_turns.start()) is True
+    two_turns.edit("")
+    assert two_turns.read(two_turns.start()) is False, "readable again, and the key is gone"
+
+
+@pytest.mark.parametrize("passed_before", [True, False])
+def test_a_caller_waits_one_probe_timeout_for_a_free_place_and_is_not_answered_for(two_turns, monkeypatch, passed_before):
+    """12 callers with 12 keys and a slow probe: the last one waited for all the rounds before its own."""
+    from types import SimpleNamespace
+
+    from agent.secret_scope import get_secret
+
+    clock = [1000.0]
+    monkeypatch.setattr(registry_module, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None))
+    monkeypatch.setattr(registry_module, "_ensure_check_fn_refresher", lambda: True)
+    monkeypatch.setattr(registry_module, "_CHECK_FN_FAILURE_GRACE_SECONDS", 3600.0)
+    release, held, running = threading.Event(), threading.Semaphore(0), []
+
+    def slow():
+        running.append(get_secret("REFRESH_PROBE_KEY"))
+        if running[-1] == "before":
+            return passed_before
+        held.release()
+        assert release.wait(30)
+        return False
+
+    two_turns.check = slow
+    assert two_turns.read({"REFRESH_PROBE_KEY": "before"}) is passed_before
+    turns = [threading.Thread(target=two_turns.read, args=({"REFRESH_PROBE_KEY": str(n)},), daemon=True)
+             for n in range(registry_module._CHECK_FN_VERSIONS_MAX)]
+    for turn in turns:
+        turn.start()
+        assert held.acquire(timeout=30)
+    waiting, answers, real_hold = threading.Event(), [], registry_module.secret_reads_hold
+    monkeypatch.setattr(registry_module, "secret_reads_hold", lambda reads, **kw: (
+        waiting.set() if threading.current_thread() is late else None) or real_hold(reads, **kw))
+    late = threading.Thread(target=lambda: answers.append(two_turns.read({"REFRESH_PROBE_KEY": "late"})), daemon=True)
+    late.start()
+    assert waiting.wait(30)
+    late.join(0.2)
+    clock[0] += registry_module._CHECK_FN_PROBE_TIMEOUT_SECONDS
+    release.set()
+    for turn in (*turns, late):
+        turn.join(30)
+    assert answers == [passed_before], "the last answer of the check stands"
+    assert "late" not in running
+    clock[0] += registry_module._CHECK_FN_GRACE_REUSE_SECONDS
+    assert two_turns.read({"REFRESH_PROBE_KEY": "late"}) is False
+    assert running[-1] == "late", "it was never asked for this key, so nothing was stored for it"
+
+
 def test_which_reads_make_a_secret_an_input_of_the_check(two_turns, monkeypatch):
     """A key read by another way than ``get_secret`` counts. One that config.yaml names does not: the config is parsed
     once, so only the check that happened to load it would lose its grace over an edit of a provider's key."""

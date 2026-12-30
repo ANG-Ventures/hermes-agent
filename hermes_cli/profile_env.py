@@ -104,6 +104,8 @@ _ENV_FILE_CACHE_LOCK = threading.Lock()
 _ENV_FILE_CACHE_MAX = 64  # one entry per profile home in practice
 # Bumped by every invalidation: a scope prepared before a Hermes ``.env`` write is stale after it.
 _ENV_FILE_GENERATION = 0
+# How often each ``.env`` was there and could not be read. A scope built then lacks its names without their being gone.
+_ENV_FILE_UNREADABLE: dict[str, int] = {}
 
 
 def global_env_snapshot(home: Optional[Path] = None) -> dict[str, str]:
@@ -117,6 +119,15 @@ def global_env_snapshot(home: Optional[Path] = None) -> dict[str, str]:
 def env_file_generation() -> int:
     """How many times a ``.env`` writer invalidated the memo (``invalidate_env_file_cache``)."""
     return _ENV_FILE_GENERATION
+
+
+def unreadable_env_reads(env_path: Path) -> int:
+    """How many reads of *env_path* failed although the file is there (rights, disk)."""
+    return _ENV_FILE_UNREADABLE.get(_home_file_key(env_path), 0)
+
+
+def _home_file_key(env_path: Path) -> str:
+    return os.path.join(hermes_constants.hermes_home_key(Path(env_path).parent), Path(env_path).name)
 
 
 def invalidate_env_file_cache(env_path: Optional[Path] = None) -> None:
@@ -160,9 +171,12 @@ def load_env_file(env_path: Path, *, for_overwrite_check: bool = False) -> dict[
     try:
         with open(env_path, "rb") as handle:
             raw = handle.read()
-    except OSError:
+    except OSError as exc:
+        unreadable = None if isinstance(exc, (FileNotFoundError, NotADirectoryError)) else _home_file_key(env_path)
         with _ENV_FILE_CACHE_LOCK:
             _ENV_FILE_CACHE.pop(key, None)
+            if unreadable is not None:
+                _ENV_FILE_UNREADABLE[unreadable] = _ENV_FILE_UNREADABLE.get(unreadable, 0) + 1
         return {}
 
     with _ENV_FILE_CACHE_LOCK:

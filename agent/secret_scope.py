@@ -15,7 +15,7 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from pathlib import Path
-from typing import Callable, Dict, Iterator, Mapping, Optional, Tuple
+from typing import Callable, Container, Dict, Iterator, Mapping, Optional, Tuple
 
 from hermes_cli import profile_env
 # Kept importable from here: old updaters load load_env_file and _is_global_env after the checkout swap
@@ -292,9 +292,14 @@ def _read_mark(name: str) -> object:
     return None if value is None else hash(value)
 
 
-def secret_reads_hold(reads: Mapping[str, object]) -> bool:
-    """Whether this context's secrets give the same answer to every read in *reads*."""
-    return all(_read_mark(name) == mark for name, mark in dict(reads).items())
+def secret_reads_hold(reads: Mapping[str, object], *, unknown: Container[str] = ()) -> bool:
+    """Whether this context's secrets give the same answer to every read in *reads*. A name in *unknown* that this
+    context holds no value for says nothing either way."""
+    for name, mark in dict(reads).items():
+        own = _read_mark(name)
+        if own != mark and not (own is None and name in unknown):
+            return False
+    return True
 
 
 def get_secret(name: str, default: Optional[str] = None) -> Optional[str]:
