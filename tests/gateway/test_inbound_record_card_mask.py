@@ -1,0 +1,233 @@
+"""A Telegram inbound record holds no card number the turn text masks (t_aeb0267c).
+
+With ``security.mask_card_numbers_user_messages`` on, the turn text was masked while the full number stayed in the
+row's ``display_metadata.inbound_record``, and in the restart spool. The number is ``test_redact_cards.VISA``:
+published sample numbers (4111 1111 1111 1111) are never masked.
+"""
+
+import json
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from gateway import inbound_record
+from gateway.fork_ext import restart_followups
+from gateway.platforms.event import MessageEvent
+from gateway.run_busy import leftover_steer_display_metadata
+from gateway.session import SessionEntry, SessionSource
+from tests.agent.test_redact_cards import VISA, _cfg
+from tests.gateway.test_inbound_record import _event, _voice_event
+from tests.gateway.test_steer_inbound_record import (
+    _agent, _busy, _correction_row, _gate_reads, _redirect, _runner, _steer, _steer_row)
+
+SAID = f"place it on {VISA}"
+MASKED = f"place it on XXXXXXXXXXXX{VISA[-4:]}"
+KNOB = "mask_card_numbers_user_messages"
+
+
+async def _idle(monkeypatch):
+    return inbound_record.display_metadata(_event(text=SAID)[1])
+
+
+async def _voice(monkeypatch):
+    ev = _voice_event()
+    path = ev.media_urls[0]
+    inbound_record.attach_transcript(ev, [path], [{"path": path, "transcript": SAID, "provider": "parakeet"}])
+    return inbound_record.display_metadata(ev)
+
+
+async def _steered(monkeypatch):
+    runner, agent = _runner(), _agent()
+    await _steer(runner, agent, _event(text=SAID)[1])
+    return _steer_row(agent)["display_metadata"]
+
+
+async def _redirected(monkeypatch):
+    runner, agent = _runner(), _agent()
+    await _redirect(runner, agent, _event(text=SAID)[1])
+    return _correction_row(agent)["display_metadata"]
+
+
+async def _leftover(monkeypatch):
+    runner, agent = _runner(), _agent()
+    await _steer(runner, agent, _event(text=SAID)[1])
+    return leftover_steer_display_metadata(agent, agent._drain_pending_steer())
+
+
+def _command(verb):
+    async def path(monkeypatch):
+        runner = _runner()
+        adapter = _busy(monkeypatch, runner)
+        _, ev = _event(text=f"/{verb} {SAID}")
+        if verb == "goal":
+            runner._enqueue_goal_turn(ev, SAID, label="kickoff", kickoff=True)
+        else:
+            await getattr(runner, f"_busy_{verb}_command")(ev, "key", ev.source)
+        return inbound_record.display_metadata(adapter._pending_messages["key"])
+    return path
+
+
+_PATHS = {"idle": _idle, "voice": _voice, "steer": _steered, "redirect": _redirected, "leftover": _leftover,
+          **{f"/{verb}": _command(verb) for verb in ("queue", "steer", "goal")}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _PATHS)
+async def test_a_stored_record_is_masked_and_approves_nothing_when_the_setting_is_on(monkeypatch, path):
+    with _cfg(**{KNOB: True}):
+        meta = await _PATHS[path](monkeypatch)
+    rec = meta[inbound_record.KEY]
+    assert VISA not in json.dumps(meta)
+    assert rec["redacted"] is True and rec["edited"] is True
+    assert (rec["text"] or rec["transcript"]).endswith(MASKED)   # his other words stay readable (a later "stop")
+    assert _gate_reads({"display_metadata": meta}) == "approval-edited"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", _PATHS)
+async def test_the_record_keeps_his_words_when_the_setting_is_off(monkeypatch, path):
+    with _cfg():
+        meta = await _PATHS[path](monkeypatch)
+    assert "redacted" not in meta[inbound_record.KEY]
+    assert _gate_reads({"display_metadata": meta}).endswith(SAID)
+
+
+def test_a_message_without_a_card_still_approves_when_the_setting_is_on():
+    with _cfg(**{KNOB: True}):
+        meta = inbound_record.display_metadata(_event(text="place it")[1])
+    assert _gate_reads({"display_metadata": meta}) == "place it"
+
+
+# -- the setting is the owning profile's: a shared bot's own profile may say otherwise ----------------------------
+
+@pytest.fixture
+def routed(tmp_path, monkeypatch):
+    """``routed(owner=, bot=)``: a runner in the receiving bot's profile whose chats run in another one."""
+    from agent import secret_scope
+
+    def make(*, owner, bot):
+        homes = {"bot": tmp_path / "bot", "owner": tmp_path / "bot" / "profiles" / "owner"}
+        for name, on in (("bot", bot), ("owner", owner)):
+            homes[name].mkdir(parents=True, exist_ok=True)
+            (homes[name] / "config.yaml").write_text(f"security:\n  {KNOB}: {str(on).lower()}\n", encoding="utf-8")
+        monkeypatch.setenv("HERMES_HOME", str(homes["bot"]))
+        runner = _runner()
+        runner.config.multiplex_profiles = True
+        monkeypatch.setattr(runner, "_resolve_profile_home_for_source", lambda source: homes["owner"])
+        return runner
+
+    before = secret_scope.is_multiplex_active()
+    secret_scope.set_multiplex_active(True)
+    yield make
+    secret_scope.set_multiplex_active(before)
+
+
+class _TurnStarted(BaseException):
+    """The turn reached the agent."""
+
+
+async def _opened_turn_metadata(runner, monkeypatch, event):
+    """The ``persist_user_display_metadata`` the real handler hands the turn *event* opens; session I/O is stubbed."""
+    entry = SessionEntry(session_id="s", session_key="key", created_at=datetime(2026, 1, 1), updated_at=datetime(2026, 1, 1))
+    seen = []
+
+    async def started(**kwargs):
+        seen.append(kwargs["persist_user_display_metadata"])
+        raise _TurnStarted
+
+    async def reraise(exc, *args):
+        raise exc
+
+    for name, value in {
+            "_hmwa_resolve_session": AsyncMock(return_value=(event.source, entry, "key")),
+            "_hmwa_open_session": AsyncMock(return_value=(False, True)), "_hmwa_acquire_turn_lease": AsyncMock(),
+            "_mark_durable_active_turn": AsyncMock(), "_hmwa_run_session_hygiene": AsyncMock(return_value=[]),
+            "_hmwa_first_contact_notes": AsyncMock(), "_async_session_store": SimpleNamespace(
+                _store=runner.session_store, load_transcript=AsyncMock(return_value=[])),
+            "_pinned_session_context_prompt": lambda *a, **kw: "", "_hmwa_agent_error_reply": reraise,
+            "_run_agent": started}.items():
+        monkeypatch.setattr(runner, name, value, raising=False)
+    runner._session_run_generation["key"] = 1
+    with pytest.raises(_TurnStarted):
+        await runner._handle_message_with_agent(event, event.source, "key", 1)
+    return seen[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [True, False])
+async def test_a_turns_row_follows_the_owning_profile(routed, monkeypatch, owner):
+    from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+    runner = routed(owner=owner, bot=not owner)
+    _, ev = _event(text=SAID)
+    prepared = SimpleNamespace(persist_user_message="x", message_text="x", persist_user_timestamp=1.0,
+                               persist_user_display_kind=None, persistence_owner="o")
+    row = GatewayTurnPersistenceMixin._hmwa_user_transcript_entry(ev, prepared, 1.0, runner)
+    for meta in (await _opened_turn_metadata(runner, monkeypatch, ev), row["display_metadata"]):
+        assert (VISA not in json.dumps(meta)) is owner
+        assert _gate_reads({"display_metadata": meta}) == ("approval-edited" if owner else SAID)
+
+
+async def _spool(runner, *args, **kw):
+    """What ``_preserve_followup_across_restart`` leaves on disk, and the turn the next boot makes of it."""
+    assert await runner._preserve_followup_across_restart("key", *args, **kw)
+    [record], _stale = restart_followups.take_followups()
+    return record, MessageEvent(text=record["text"], source=SessionSource.from_dict(record["source"]),
+                                **restart_followups.event_kwargs(record["event"]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["queued event", "bare leftover"])
+@pytest.mark.parametrize("owner", [True, False])
+async def test_a_restart_spools_the_record_as_the_owning_profile_says(routed, monkeypatch, tmp_path, owner, how):
+    runner = routed(owner=owner, bot=not owner)
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    _, ev = _event(text=SAID)
+    if how == "queued event":
+        record, turn = await _spool(runner, ev, None)
+    else:
+        record, turn = await _spool(runner, None, MASKED, ev.source,
+                                    writers={"metadata": dict(ev.metadata), "message_id": ev.message_id})
+    assert (VISA not in json.dumps(record["event"]["metadata"])) is owner
+    assert ev.metadata[inbound_record.KEY]["text"] == SAID   # the live event is not changed
+    rec = turn.metadata[inbound_record.KEY]
+    assert rec["edited"] is owner and rec.get("redacted", False) is owner
+
+
+@pytest.mark.asyncio
+async def test_a_setting_that_cannot_be_read_masks_and_still_spools(monkeypatch, tmp_path):
+    runner = _runner()
+    monkeypatch.setattr(restart_followups, "spool_dir", lambda home=None: tmp_path / "gateway" / "spool")
+    with patch.object(runner, "_profile_scope_for_source", side_effect=RuntimeError("no such profile")):
+        record, _turn = await _spool(runner, _event(text=SAID)[1], None)
+    assert VISA not in json.dumps(record["event"]["metadata"])
+
+
+# -- a carried-over steer keeps its record: one case per caller of ``_carry_over_event`` that has one -------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("masking", [True, False])
+@pytest.mark.parametrize("caller", ["exhaustion reset", "evicted agent", "behind an interrupt message"])
+async def test_a_carried_over_steer_keeps_its_record_and_message_id(monkeypatch, caller, masking):
+    runner, agent = _runner(), _agent()
+    adapter = _busy(monkeypatch, runner)
+    _, ev = _event(text=SAID if masking else "place it")
+    with _cfg(**{KNOB: masking}):
+        await _steer(runner, agent, ev)
+        if caller == "evicted agent":
+            runner._agent_cache["key"] = (agent, None)
+            runner._queue_steer_after_eviction("key", ev.source, runner._take_steer_before_eviction("key", ev.source))
+        else:
+            leftover = agent._drain_pending_steer()
+            result = {"pending_steer": leftover, "compression_exhausted": True,
+                      inbound_record.LEFTOVER_STEER_META: leftover_steer_display_metadata(agent, leftover)}
+            if caller == "exhaustion reset":
+                assert runner._defer_past_failed_settlement(result, adapter, ev.source, "key", None)
+            else:
+                runner._merge_leftover_steer(result, adapter, ev.source, "key", None, "an interrupt message")
+        turn = adapter._pending_messages["key"]
+        meta = inbound_record.display_metadata(turn)
+    assert turn.message_id == "4242"
+    assert VISA not in json.dumps(turn.metadata)
+    assert _gate_reads({"display_metadata": meta}) == ("approval-edited" if masking else "place it")

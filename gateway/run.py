@@ -5921,11 +5921,8 @@ class GatewayRunner(
         ``writers`` (``inbound_record.leftover_writers``) says who wrote an
         eventless ``pending``: ``source`` names only the turn's opener.
         """
-        from gateway.fork_ext.restart_followups import (
-            admission_fields,
-            event_fields,
-            spool_followup,
-        )
+        from gateway import inbound_record
+        from gateway.fork_ext.restart_followups import admission_fields, event_fields, spool_followup
         from gateway.session_identity import transport_profile_of
 
         fields = None
@@ -5977,6 +5974,7 @@ class GatewayRunner(
             src_dict = None
         path = None
         if src_dict:
+            fields = await inbound_record.spooled_fields(self, fields, text, src)
             try:
                 path = await asyncio.to_thread(
                     spool_followup,

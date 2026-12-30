@@ -16,14 +16,17 @@ Internal (self-injected) events never carry one. A message steered into a runnin
 the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row built from several steers is
 ``merged``. So does one that redirects the turn while the model writes (its correction row), and the turn a
 command (``/queue``, ``/moa``, ``/goal``, a ``/steer`` too late for the turn) makes of its message: ``text`` is the
-message as sent, command included (t_a93e8c07).
+message as sent, command included (t_a93e8c07). With ``security.mask_card_numbers_user_messages`` on, a stored
+record that held a card number is masked, ``redacted`` and ``edited`` (``_stored``, t_aeb0267c).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
+from contextlib import nullcontext
 from typing import Any, NamedTuple
 
 from agent.interrupt_control import current_steer_senders, steer_senders
@@ -120,6 +123,42 @@ def seal_normalized(rec: Any, turn_text: Any) -> Any:
     out = {k: v for k, v in rec.items() if k not in _SAID}
     out["redacted"] = out["edited"] = True
     return out
+
+
+def _masked(rec: dict, turn_text: Any) -> dict:
+    """*rec* with no card number the turn text masks; *rec* itself when it holds none. A masked record keeps its other
+    words: a purchase gate still reads "stop" in them. Only a number the record's own text hides drops them."""
+    masked = redact_record(rec)
+    return masked if masked.get("redacted") else seal_normalized(rec, turn_text)
+
+
+def _masking_on(runner: Any = None, source: Any = None) -> bool:
+    """Whether the profile whose turn text this is masks card numbers in it: the one that owns *source* on *runner*,
+    else the one in scope. One that cannot be read counts as on: a masked record approves nothing."""
+    from agent.redact_cards import card_knob
+    try:
+        with runner._profile_scope_for_source(source) if runner is not None else nullcontext():
+            return card_knob("mask_card_numbers_user_messages")
+    except Exception:  # health: allow BLE001 -- the turn or the restart spool goes on, with the record masked
+        logger.warning("card mask setting unreadable; the inbound record is masked", exc_info=True)
+        return True
+
+
+def _stored(rec: dict, turn_text: Any, runner: Any = None, source: Any = None) -> dict:
+    """A copy of *rec* as a row may hold it: a Matrix record always masked (t_d3f783da), any other one when its profile
+    masks the turn text (t_aeb0267c)."""
+    if rec.get("platform") == "matrix":
+        return dict(seal_normalized(rec, turn_text))
+    masked = _masked(rec, turn_text)
+    return dict(rec if masked is rec or not _masking_on(runner, source) else masked)
+
+
+async def spooled_fields(runner: Any, fields: Any, text: str, source: Any) -> Any:
+    """The event *fields* a restart spools, their record as a row may hold it."""
+    meta = fields.get("metadata") if isinstance(fields, dict) else None
+    if not isinstance(meta, dict) or not isinstance(rec := meta.get(KEY), dict):
+        return fields
+    return {**fields, "metadata": {**meta, KEY: await asyncio.to_thread(_stored, rec, text, runner, source)}}
 
 
 def mark_merged(target: Any, *others: Any) -> None:
@@ -444,6 +483,15 @@ def followup_words(event: Any, meta: Any, source: Any) -> tuple:
     return sender_words(event) if event is not None else _words(leftover_said(meta, source))
 
 
+def leftover_message_id(meta: Any) -> str | None:
+    """The platform message id a leftover steer's row carries (``platform_message_id``: restart dedup and the
+    chat-buy gate's ``telegram:<id>`` lookup), from its record; ``None`` when the row merged several messages."""
+    rec = meta.get(KEY) if isinstance(meta, dict) else None
+    if not isinstance(rec, dict) or rec.get("merged") or rec.get("message_id") is None:
+        return None
+    return str(rec["message_id"])
+
+
 def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, shared: bool = False) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only
@@ -457,9 +505,7 @@ def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None, s
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out
-    rec = dict(recs[0])
-    if rec.get("platform") == "matrix":
-        rec = dict(seal_normalized(rec, str(drained_text or "")))
+    rec = _stored(recs[0], str(drained_text or ""))
     whole = len(entries) == 1 and str(entries[0][0]).strip() == str(drained_text or "").strip()
     if not whole:
         rec["merged"] = True
@@ -472,18 +518,17 @@ def redirect_display_metadata(text: Any, parts: Any) -> dict:
     return steer_display_metadata(text, [(part.text, False, part.record) for part in parts])
 
 
-def display_metadata(event: Any) -> dict:
+def display_metadata(event: Any, runner: Any = None) -> dict:
     """``{"inbound_record": {...}}`` for a human turn whose adapter recorded one, else ``{}``. A record
-    whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged."""
+    whose ``message_id`` is not the event's (a batch that moved its id to a later message) reads merged. A caller
+    outside the turn's profile scope (the receiving bot's may be another profile's) names the *runner*."""
     if getattr(event, "internal", False):
         return {}
     meta = getattr(event, "metadata", None)
     rec = meta.get(KEY) if isinstance(meta, dict) else None
     if not isinstance(rec, dict):
         return {}
-    rec = dict(rec)
-    if rec.get("platform") == "matrix":   # t_d3f783da: the persisted record never holds what the turn text masks
-        rec = dict(seal_normalized(rec, getattr(event, "text", None)))
+    rec = _stored(rec, getattr(event, "text", None), runner, getattr(event, "source", None))
     event_id = getattr(event, "message_id", None)
     if rec.get("message_id") is not None and event_id is not None and str(event_id) != rec["message_id"]:
         rec["merged"] = True
