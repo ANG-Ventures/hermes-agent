@@ -14,8 +14,9 @@ stands; after that its ``Green one deploy behind`` line names the hosts still on
 commit, no file, or a host it does not name as green, is a loop on this host, and
 ``loop: host`` still needs a host that holds the generation. A host that refuses the start all the same costs one
 uncounted run: the card is ready again at once, and for this commit it goes to another such host. When every one of them
-has refused it, or none has taken it ``kanban.loop_host_fallback_minutes`` after a refusal (:func:`overdue`), the card is
-a loop on this host, and its run says why (:data:`FALLBACK`). Every other run whose loop stays here although it was asked
+has refused it, the card is a loop on this host; when none has taken it ``kanban.loop_host_fallback_minutes`` after a
+refusal (:func:`overdue`), so is a start on any host but one of those that has not refused it. Its run says why
+(:data:`FALLBACK`). Every other run whose loop stays here although it was asked
 to run on a pool host says why too (:data:`STAYED`): ``json_extract(payload, '$.reason')`` of those events is the count.
 
 Whatever asked for it, a loop goes to a host only if it can log in to its provider there
@@ -210,8 +211,10 @@ def refused_by(conn: sqlite3.Connection, task_id: str) -> frozenset[str]:
 
 
 def overdue(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
-    """Why the card is a loop on this host whatever :func:`loop_hosts` says, or None: ``loop_host_fallback_minutes`` have
-    passed since its last refusal and no host has started its loop since. So a wrong :func:`loop_hosts` costs minutes."""
+    """Why the card is no longer asked of its :func:`loop_hosts` alone, or None: ``loop_host_fallback_minutes`` have
+    passed since its last refusal and no host has started its loop since. The allocator is then asked for every host the
+    card can use, and a pick that refused it or is not ready is a loop on this host. So a wrong :func:`loop_hosts` costs
+    minutes. A pick that has not refused it still runs the loop (:func:`stays`)."""
     from hermes_cli.kanban_db_graph import events_of_kind
     from hermes_cli.kanban_loop_stub import STARTED
     said, minutes = _refusals(conn, task_id), _fallback_minutes()
@@ -321,8 +324,9 @@ def loops_on_host(conn: sqlite3.Connection, task: Any, host: Any) -> bool:
 
 def stays(conn: sqlite3.Connection, task: Any, host: Any) -> Optional[tuple[str, str]]:
     """Why ``task``'s agent loop runs on this host and not on ``host``, as (code, detail); None when it runs there. A card
-    that stays here for its line or the table imports no loop code. A host that refused it is out, and every host once it
-    is :func:`overdue`. A delegation unit is a runner of its own, never this loop."""
+    that stays here for its line or the table imports no loop code. A host that refused it is out, also once the card is
+    :func:`overdue`: a host that has not refused it still runs its loop then. A delegation unit is a runner of its own,
+    never this loop."""
     from hermes_cli.kanban_delegations_board import work_policy
     unit = work_policy(task).unit_runner
     if _lane_there(task.assignee, host):
@@ -339,9 +343,8 @@ def stays(conn: sqlite3.Connection, task: Any, host: Any) -> Optional[tuple[str,
     from hermes_cli.kanban_loop_stub import login_url, opted_in
     refused = refused_by(conn, task.id)
     left = fit - refused
-    late = overdue(conn, task.id)
-    if late is not None or not among(left):
-        return "refused", late or f"refused by {', '.join(sorted(refused))}"
+    if not among(left):
+        return "refused", overdue(conn, task.id) or f"refused by {', '.join(sorted(refused))}"
     if unit:
         return "delegation", "a delegation unit is no agent loop"
     if not opted_in(task):
@@ -702,7 +705,8 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
         return [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent and runs(n)] \
             or NoLoopHost(f"{NO_LOOP_HOST} ({_closed(conn, row, only, plan, silent, runs, how[0], board, cache, left_out)})")
     if fit and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
-        only = loop_hosts(conn, row, only, plan, how[0], board, cache) or only
+        # One that did not answer this tick's probe is no host left (Prism 096d1d43ef3f): the card waited on it alone.
+        only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent] or only
     every_door = fit.intersection(*_also_answers().values())
     if fit and not every_door.issuperset(plan.hosts) and host_loop(row, route, *how):
         only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
