@@ -9,7 +9,8 @@ from typing import Any, Mapping
 DEFAULT_THRESHOLD = 0.95
 _WORD = re.compile(r"[^\s,;:|()\[\]{}<>\"'`=]+")
 # An IPv6 or MAC address (or a time), whole: _WORD cuts it at its colons, and its groups in another order looked the same.
-_COLON_RUN = re.compile(r"(?<![\w:])[0-9a-f]*(?::[0-9a-f]*){2,}(?:\.\d+)*(?!\w)", re.I)
+# With its zone (%br-lan). The wildcard counts only as [::], since a bare :: is also a separator in prose.
+_COLON_RUN = re.compile(r"\[::\]|(?<![\w:])[0-9a-f]*(?::[0-9a-f]*){2,}(?:\.\d+)*(?!\w)(?:%[\w.-]+)?", re.I)
 # An absolute path with its colons: one under a directory named after an address is one path.
 _COLON_PATH = re.compile(r"(?<![^\s,;:|()\[\]{}<>\"'`=*~#+])/[^\s,;|()\[\]{}<>\"'`=]+")
 

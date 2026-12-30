@@ -257,6 +257,8 @@ def test_a_near_duplicate_with_a_new_number_or_identifier(mem0_home, tmp_path, m
     ("The relay is at ab:12:34:56:78:9a:1:2.", "The relay is at ab:12:34:56:78:9a:1:2 and ab:12:34:56:78:9a:2:1."),
     ("The relay is at [2001:db8:0:0:1:2:192.0.2.10]:443.", "The relay is at [2001:db8:0:0:1:2:192.0.2.10]:443 and [2001:db8:0:0:2:1:192.0.2.10]:443."),
     ("The relay is at fe80::1%br-lan.", "The relay is at fe80::1%br-lan and fe80::1%br-guest."),
+    ("The relay is at fe80::a%br-lan.", "The relay is at fe80::a%br-lan and fe80::a%br-guest."),
+    ("The relay listens on [::1]:9119.", "The relay listens on [::1]:9119 and [::]:9119."),
     ("The relay reads /etc/certs/2001:db8::1.crt.", "The relay reads /etc/certs/2001:db8::1.crt and /etc/certs/2001:db8::1.pem."),
     # A path under a directory named after an address is one path.
     ("The relay reads /etc/certs/2001:db8::abcd/key.pem.", "The relay reads /etc/certs/2001:db8::abcd/key.pem and /etc/certs/2001:db8::abcd/cert.pem."),
