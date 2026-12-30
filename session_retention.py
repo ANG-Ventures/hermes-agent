@@ -9,9 +9,10 @@ import json
 import logging
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Collection, Iterator, Mapping, Optional, Sequence
 
 from hermes_startup_watchdog import report_startup_progress
 from persistence.core.admin import AdminUnsupported, StoreAdmin
@@ -28,11 +29,40 @@ AUTO_VACUUM_MIN_FREELIST_RATIO = 0.25
 #: Seconds one gateway tick spends on the words deleted chats left in the search index; half of it is spent waiting.
 INDEX_SCRUB_BUDGET_S = 10.0
 
+#: Seconds a delete itself spends on what the context engine set aside of the chat; only a very long chat needs more.
+CONTEXT_FORGET_BUDGET_S = 2.0
 
-def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None) -> bool:
+#: A chat stays on the list of what the context engine owes until a look this many seconds after the first clean one is
+#: clean too. The job that moves old messages to ``lcm-archive.db`` reads up to 2,000, then writes them there 0.5 s later,
+#: or after the 30 s it waits for a lock: a chat deleted in between is written back after the delete looked.
+CONTEXT_FORGET_CONFIRM_S = 120.0
+
+#: ``state_meta`` key: for each token of ``context_forget_due``, when the engine first held nothing of the chat, or why it still does.
+CONTEXT_FORGET_PROGRESS = "context.forget.progress.v1"
+
+
+@contextmanager
+def _bound_to_profile_of(store_home) -> Iterator[tuple[str, Optional[str]]]:
+    """Run under the profile home *store_home*, so a process touching another profile's store reaches THAT profile's plugins and config -> ``(home, profile name)``."""
+    from hermes_constants import (
+        get_hermes_home, profile_name_for_home, reset_hermes_home_override, set_hermes_home_override,
+    )
+    home = os.path.abspath(os.fspath(store_home))
+    profile = profile_name_for_home(home)
+    rebind = profile is not None and os.path.realpath(home) != os.path.realpath(get_hermes_home())
+    # health: allow HX016 -- main's on_session_delete dispatch binds the store's whole profile, as it does at the pin
+    token = set_hermes_home_override(home) if rebind else None
+    try:
+        yield home, profile
+    finally:
+        if token is not None:
+            reset_hermes_home_override(token)
+
+
+def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessions_dir=None, store=None) -> bool:
     """Fire ``on_session_delete`` after a committed delete or deliberate archive.
 
-    Call right after the write commits (before follow-up cleanup that can raise), with the ids it removed or, for ``reason="archive"``, hid. *primary* is the session the caller asked for; without it the first id stands in (bulk sweeps). ``deleted_ids`` rides along when more than one row went. Dispatch runs under the store's own profile home *store_home*, so a process touching another profile's store reaches THAT profile's plugins. Late-bound and fail-open: never breaks the delete. False when the API server's stores may still hold a deleted chat's text.
+    Call right after the write commits (before follow-up cleanup that can raise), with the ids it removed or, for ``reason="archive"``, hid. *primary* is the session the caller asked for; without it the first id stands in (bulk sweeps). ``deleted_ids`` rides along when more than one row went. Dispatch runs under the store's own profile home *store_home*. *store* is where the delete noted what the context engine owes; without it nothing takes that note back. Late-bound and fail-open: never breaks the delete. False when the API server's stores may still hold a deleted chat's text.
     """
     ids = sorted({sid for sid in (deleted_ids or ()) if isinstance(sid, str) and sid})
     if not ids:
@@ -40,40 +70,83 @@ def emit_session_deleted(store_home, deleted_ids, *, reason, primary=None, sessi
     forgotten = reason != "delete"
     try:
         from hermes_cli.lifecycle import invoke_hook
-        from hermes_constants import (
-            get_hermes_home, profile_name_for_home, reset_hermes_home_override, set_hermes_home_override,
-        )
 
-        home = os.path.abspath(os.fspath(store_home))
-        profile = profile_name_for_home(home)
-        payload: dict = {"session_id": primary if primary in ids else ids[0], "reason": reason, "profile": profile}
-        if len(ids) > 1:
-            payload["deleted_ids"] = list(ids)  # a callback may edit its list; the engine cleanup below reads ours
-        if sessions_dir is not None:
-            payload["sessions_dir"] = str(sessions_dir)
-        rebind = profile is not None and os.path.realpath(home) != os.path.realpath(get_hermes_home())
-        # health: allow HX016 -- main's on_session_delete dispatch binds the store's whole profile, as it does at the pin
-        token = set_hermes_home_override(home) if rebind else None
-        try:
+        with _bound_to_profile_of(store_home) as (home, profile):
+            payload: dict = {"session_id": primary if primary in ids else ids[0], "reason": reason, "profile": profile}
+            if len(ids) > 1:
+                payload["deleted_ids"] = list(ids)  # a callback may edit its list; the engine cleanup below reads ours
+            if sessions_dir is not None:
+                payload["sessions_dir"] = str(sessions_dir)
             invoke_hook("on_session_delete", **payload)
             if reason == "delete":
-                _forget_in_context_engine(ids)
+                _forget_in_context_engine(store, ids, budget_s=CONTEXT_FORGET_BUDGET_S)
                 forgotten = _forget_in_api_stores(home)
-        finally:
-            if token is not None:
-                reset_hermes_home_override(token)
     except Exception:
         logger.warning("on_session_delete dispatch failed", exc_info=True)
     return forgotten
 
 
-def _forget_in_context_engine(ids: list[str]) -> None:
-    """A chat the user deleted also leaves the context engine's own store. The other reasons keep it there: an archived chat can come back, a repaired one lives on in another profile, and a retention prune only trims ``state.db``."""
+def _forget_in_context_engine(store, ids: Sequence[str] = (), *, budget_s: float) -> None:
+    """A chat the user deleted also leaves the context engine's own store. The other reasons keep it there: an archived chat can come back, a repaired one lives on in another profile, and a retention prune only trims ``state.db``.
+
+    The delete's own transaction noted its chats in *store*. The note goes when the engine has dropped them and, ``CONTEXT_FORGET_CONFIRM_S`` later, still holds nothing; until then ``finish_deletes`` comes back, without *ids*. Runs under the store's profile."""
+    due: Mapping[SessionId, str] = {}
     try:
-        from plugins.context_engine import forget_sessions
-        forget_sessions(ids)
+        if store is not None:
+            due = store.maintenance.context_forget_due()
+
+        def still_deleted(session_ids: Collection[str]) -> set[str]:
+            return {sid for sid in session_ids if store is None or store.sessions.list_row(SessionId(sid)) is None}
+
+        if owed := sorted({*ids, *due}):
+            from plugins.context_engine import forget_sessions
+            left = None
+            try:
+                if not forget_sessions(owed, budget_s, still_deleted):
+                    left = "there is a lot of it"
+                    logger.info("the context engine is still dropping the text of %d deleted session(s)", len(owed))
+            except Exception as exc:
+                left = str(exc) or repr(exc)
+                raise
+            finally:
+                if due:
+                    _note_progress(store, due, left)
     except Exception as exc:  # health: allow BLE001 -- cleanup after a committed delete never fails it
-        logger.warning("the context engine still holds the text of %d deleted session(s): %s", len(ids), exc)
+        logger.log(logging.WARNING if ids else logging.INFO,
+                   "the context engine still holds the text of %d deleted session(s): %s", len({*ids, *due}), exc)
+
+
+def _progress(store) -> dict[str, float | str]:
+    return json.loads(store.state_meta.get(CONTEXT_FORGET_PROGRESS) or "{}")
+
+
+def _note_progress(store, due: Mapping[SessionId, str], left: Optional[str]) -> None:
+    """After a look at the chats in *due*: *left* says why the engine still holds text of them, None that it does not."""
+    before, now = _progress(store), time.time()
+    after: dict[str, float | str] = {}
+    confirmed = {}
+    for session_id, token in due.items():
+        clean_since = before.get(token)
+        if left is not None:
+            after[token] = left
+        elif not isinstance(clean_since, float) or clean_since > now:
+            after[token] = now
+        elif now - clean_since < CONTEXT_FORGET_CONFIRM_S:
+            after[token] = clean_since
+        else:
+            confirmed[session_id] = token
+    if confirmed:
+        store.maintenance.settle_context_forget(confirmed)
+    if after != before:
+        store.state_meta.set(CONTEXT_FORGET_PROGRESS, json.dumps(after))
+
+
+def context_text_left(store) -> Optional[str]:
+    """Why the context engine still holds text of a chat the user deleted; None when the last look found none."""
+    if not (due := store.maintenance.context_forget_due()):
+        return None
+    progress = _progress(store)
+    return next((why for token in due.values() if isinstance(why := progress.get(token, "it was not looked at yet"), str)), None)
 
 
 def _forget_in_api_stores(store_home: str | Path) -> bool:
@@ -105,8 +178,11 @@ def _scrub_wal(store, *, settle: bool) -> None:
 def finish_deletes(store, *, index_budget_s: float = INDEX_SCRUB_BUDGET_S) -> bool:
     """Take the text of deleted chats out of the API server's stores and ``state.db-wal`` when a delete, of any process,
     died before it did or was stopped by a reader or a lock; then their words out of the search index, which no delete
-    does itself -> whether the index is done. A read each when nothing is due."""
+    does itself -> whether the index is done. What the context engine still holds of them goes too, for as many seconds.
+    A read each when nothing is due."""
     _finish_due(store)
+    with _bound_to_profile_of(store.scope.profile_dir):
+        _forget_in_context_engine(store, budget_s=index_budget_s)
     done = False
     try:
         done = store.maintenance.scrub_index(budget_s=index_budget_s)
@@ -180,7 +256,7 @@ def remove_session_stores(store, session_ids: Sequence[str]) -> None:
 
 def session_gone(store, gone, *, primary: Optional[str] = None) -> None:
     """What the canonical ``session.mutate`` owes after a commit that made sessions go (``MutationOutcome.gone``): the plugin hook, and for a delete the SQLite file of each deleted session, which would otherwise stay readable in its shard. The retired media is the caller's, after its projections."""
-    forgotten = emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary)
+    forgotten = emit_session_deleted(store.scope.profile_dir, gone.session_ids, reason=gone.reason, primary=primary, store=store)
     if gone.reason == "delete":
         remove_session_stores(store, gone.session_ids)
         _remove_spawn_trees(store.scope.profile_dir, gone.session_ids)
@@ -247,7 +323,8 @@ def after_sessions_removed(store, store_home, removed_ids: Sequence[str], *, rea
     """The work a delete or prune runs after its write commits, in order: the plugin hook over *removed_ids*, retired-media collection (also when nothing was removed), then the transcript files of every removed id under *sessions_dir* and its SQLite file of its own, if it has one."""
     forgotten = False
     try:
-        forgotten = emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir)
+        forgotten = emit_session_deleted(store_home, removed_ids, reason=reason, primary=primary, sessions_dir=sessions_dir,
+                                         store=store)
         collect_retired_media(store, store_home)
     finally:
         if removed_ids:
