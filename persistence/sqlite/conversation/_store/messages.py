@@ -1628,7 +1628,7 @@ def user_message_contains(holder: StoreHolder, session_ids: list[str], needle: s
     if not ids or not needle:
         return False
     row = holder._read_one(
-        f"SELECT 1 FROM messages WHERE session_id IN ({_placeholders(ids)}) AND role = 'user'"
+        f"SELECT 1 FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE id IN ({_placeholders(ids)})) AND role = 'user'"
         " AND timestamp >= ? AND (instr(content || char(10), ?) > 0 OR instr(content, ?) > 0"
         " OR instr(content, ?) > 0) LIMIT 1",
         (*ids, since, needle + "\n", needle + " ", needle + "\r"))
@@ -1837,7 +1837,8 @@ def conversation_revision(holder: StoreHolder, session_id: str, include_ancestor
     marks = _placeholders(ids)
     row = holder._read_one(
         f"SELECT COUNT(*), COALESCE(MAX(id), 0), (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions"
-        f" WHERE id IN ({marks})) FROM messages WHERE session_id IN ({marks}) AND active = 1", (*ids, *ids))
+        f" WHERE id IN ({marks})) FROM messages WHERE session_id IN (SELECT id FROM sessions WHERE id IN ({marks})) AND active = 1",
+        (*ids, *ids))
     if row is None:
         return (tuple(ids), 0, 0, 0)
     return (tuple(ids), int(row[0]), int(row[1]), int(row[2]))
@@ -2161,7 +2162,7 @@ def rewind_to_message(holder: StoreHolder, session_id: str, target_message_id: i
 
 def message_count(holder: StoreHolder, session_id: str | None = None) -> int:
     """Count messages, optionally for a specific session."""
-    sql = ("SELECT COUNT(*) FROM messages WHERE session_id = ?" if session_id else
+    sql = ("SELECT COUNT(*) FROM messages WHERE session_id = (SELECT id FROM sessions WHERE id = ?)" if session_id else
            f"SELECT (SELECT COUNT(*) FROM messages) - ({DELETED_ROWS_COUNT_SQL})")
     row = holder._read_one(sql, (session_id,) if session_id else ())
     return int(row[0]) if row is not None else 0

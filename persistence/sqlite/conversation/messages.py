@@ -653,11 +653,13 @@ class SQLiteMessageRepository:
             next_cursor=next_cursor,
         )
 
+    @_none_when_deleted
     def active_message_ids(self, session_id: SessionId) -> tuple[MessageId, ...]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return tuple(MessageId(i) for i in get_active_message_ids(holder, session_id))
 
+    @_none_when_deleted
     def active_watermark(self, session_id: SessionId) -> Watermark:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -669,6 +671,7 @@ class SQLiteMessageRepository:
         with _refusals(holder):
             return message_count(holder)
 
+    @_none_when_deleted
     def display_count(self, session_id: SessionId) -> int:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -706,6 +709,7 @@ class SQLiteMessageRepository:
         return ResumeConversations(model=_conversation(model), display=_conversation(display),
                                    ancestor_prefix=_conversation(prefix) if prefix is not None else None)
 
+    @_none_when_deleted
     def assert_resume_safe(self, session_id: SessionId, *, max_messages: int, tip_only: bool = False) -> int:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -819,12 +823,13 @@ class SQLiteMessageRepository:
             with holder._read_ctx_with_timeout(1.0) as conn:
                 row = conn.execute(
                     f"SELECT m.session_id, m.active, m.compacted, {SUPERSEDED_ORIGINAL_SQL} AS superseded"
-                    " FROM messages m WHERE m.id = ?", (message_id,)).fetchone()
+                    " FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.id = ?", (message_id,)).fetchone()
         if row is None:
             return None
         return MessageStorageState(session_id=SessionId(row["session_id"]),
                                    visibility=_visibility(row["active"], row["compacted"]), superseded=bool(row["superseded"]))
 
+    @_none_when_deleted
     def latest_row_id(self, session_id: SessionId, *, role: str = "user", offset: int = 0,
                       require_text: bool = True) -> Optional[MessageId]:
         holder = self._store.holder()
@@ -832,11 +837,13 @@ class SQLiteMessageRepository:
             row_id = latest_message_row_id(holder, session_id, role=role, offset=offset, require_text=require_text)
         return None if row_id is None else MessageId(row_id)
 
+    @_none_when_deleted
     def message_role(self, session_id: SessionId, message_id: MessageId) -> Optional[str]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return get_message_role(holder, session_id, message_id)
 
+    @_none_when_deleted
     def resolve_active_row_id(self, session_id: SessionId, message_id: MessageId) -> Optional[MessageId]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
@@ -848,6 +855,7 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return tuple(MessageId(i) for i in rewritten_held_row_ids(holder, session_id, [_held_dict(m) for m in held]))
 
+    @_none_when_deleted
     def plan_user_turn_rewind(self, session_id: SessionId, user_ordinal: int, *,
                               warm_history: Optional[Sequence[Mapping[str, Any]]] = None,
                               require_retryable: bool = False, require_composite: bool = False) -> RewindPlan:
@@ -863,6 +871,7 @@ class SQLiteMessageRepository:
             durable_prefix=tuple(plan.durable_prefix), live_view=plan.live_view, live_text=plan.live_text,
             durable_user=tuple(plan.durable_user), user_ordinal=plan.user_ordinal)
 
+    @_none_when_deleted
     def has_platform_message_id(self, session_id: SessionId, platform_message_id: str,
                                 unless_flag: Optional[str] = None) -> bool:
         holder = self._store.holder()
@@ -891,21 +900,25 @@ class SQLiteMessageRepository:
         with _refusals(holder, session_id):
             return tuple(_transcript_row(row) for row in get_messages_by_ids(holder, session_id, list(row_ids)))
 
+    @_none_when_deleted
     def active_user_row_ids_flagged(self, session_id: SessionId, platform_message_id: str, flag: str) -> tuple[MessageId, ...]:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return tuple(MessageId(i) for i in active_user_row_ids_flagged(holder, session_id, platform_message_id, flag))
 
+    @_none_when_deleted
     def has_steered_platform_message_id(self, session_id: SessionId, platform_message_id: str) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return has_steered_platform_message_id(holder, session_id, platform_message_id)
 
+    @_none_when_deleted
     def has_gateway_input_owner(self, session_id: SessionId, owner: str) -> bool:
         holder = self._store.holder()
         with _refusals(holder, session_id):
             return has_gateway_input_owner(holder, session_id, owner)
 
+    @_none_when_deleted
     def gateway_input_owner_row(self, session_id: SessionId, owner: str) -> Optional[MessageId]:
         holder = self._store.holder()
         with _refusals(holder, session_id):

@@ -13,9 +13,10 @@ from pathlib import Path
 import pytest
 
 from gateway.run_housekeeping_disk import housekeeping_settled_results
-from persistence.conversation.messages import NewMessage, ReplaceMode
+from persistence.conversation.messages import NewMessage, ReplaceMode, RewindTargetUnavailable
 from persistence.conversation.sessions import NewSession
 from persistence.sqlite.conversation._store import deleted_rows
+from persistence.sqlite.conversation._store.messages import message_count
 from persistence_assembly import open_persistence, profile_scope
 from session_retention import after_sessions_removed, finish_deletes, prune_with_cleanup, session_gone
 from tests.fixtures.storage_holder import raw_holder
@@ -93,6 +94,51 @@ def test_no_read_finds_a_deleted_chat_whose_rows_are_still_there(store, tmp_path
         store.search.search_messages("ero", limit=50), list(store.maintenance.export_all()),
     ]
     assert "heron" not in repr(found) and "bittern" in repr(found)
+
+
+def test_every_answer_about_a_deleted_chat_is_the_same_before_and_after_its_rows_go(store, tmp_path):
+    _chat(store, "gone", "heron")
+    messages, holder = store.messages, raw_holder(store)
+    ids = messages.active_message_ids("gone")
+    facts = json.dumps({"gateway_input_owner": "o", "flag": True})
+    holder._execute_write(lambda conn: conn.execute(
+        "UPDATE messages SET platform_message_id='p', display_metadata=? WHERE id=?", (facts, ids[2])))
+    reads = {
+        "message_count": lambda: message_count(holder, "gone"),
+        "active_message_ids": lambda: messages.active_message_ids("gone"),
+        "active_watermark": lambda: messages.active_watermark("gone"),
+        "display_count": lambda: messages.display_count("gone"),
+        "conversation_revision": lambda: messages.conversation_revision("gone", include_lineage=True),
+        "transcript_cursor_state": lambda: messages.transcript_cursor_state("gone", ids[5], ["gone"]),
+        "assert_resume_safe": lambda: messages.assert_resume_safe("gone", max_messages=100),
+        "latest_row_id": lambda: messages.latest_row_id("gone"),
+        "message_role": lambda: messages.message_role("gone", ids[2]),
+        "resolve_active_row_id": lambda: messages.resolve_active_row_id("gone", ids[2]),
+        "message_storage_state": lambda: messages.message_storage_state(ids[2]),
+        "plan_user_turn_rewind": lambda: messages.plan_user_turn_rewind("gone", 1),
+        "has_platform_message_id": lambda: messages.has_platform_message_id("gone", "p"),
+        "knows_platform_message_id": lambda: messages.knows_platform_message_id("p", unless_flag="other"),
+        "active_user_row_ids_flagged": lambda: messages.active_user_row_ids_flagged("gone", "p", "flag"),
+        "has_gateway_input_owner": lambda: messages.has_gateway_input_owner("gone", "o"),
+        "gateway_input_owner_row": lambda: messages.gateway_input_owner_row("gone", "o"),
+        "user_message_contains": lambda: messages.user_message_contains(["gone"], "heron"),
+    }
+
+    def answers():
+        found = {}
+        for name, read in reads.items():
+            try:
+                found[name] = read()
+            except RewindTargetUnavailable as exc:
+                found[name] = str(exc)
+        return found
+    live = answers()
+    _delete(store, tmp_path)
+    pending = answers()
+    assert store.maintenance.drop_deleted_rows(budget_s=60)
+    gone = answers()
+    assert pending == gone
+    assert [name for name in reads if live[name] == gone[name]] == []  # each read did find the live chat
 
 
 def test_the_id_stays_taken_until_the_rows_are_gone(store, tmp_path):

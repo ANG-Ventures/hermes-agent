@@ -134,10 +134,11 @@ def transcript_cursor_state(holder: StoreHolder, session_id: str, through_id: in
     the summed revision."""
     ids = list(lineage_ids) or [session_id]
     marks = _placeholders(ids)
+    held = f"SELECT id FROM sessions WHERE id IN ({marks})"
     row = holder._read_one(
-        f"SELECT (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 1"
+        f"SELECT (SELECT COUNT(*) FROM messages WHERE session_id IN ({held}) AND active = 1"
         " AND (session_id <> ? OR id <= ?)),"
-        f" (SELECT COUNT(*) FROM messages WHERE session_id IN ({marks}) AND active = 0),"
+        f" (SELECT COUNT(*) FROM messages WHERE session_id IN ({held}) AND active = 0),"
         f" (SELECT COALESCE(SUM(transcript_revision), 0) FROM sessions WHERE id IN ({marks}))",
         (*ids, session_id, int(through_id), *ids, *ids))
     if row is None:
