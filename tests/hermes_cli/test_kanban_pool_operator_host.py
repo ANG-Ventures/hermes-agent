@@ -7,7 +7,8 @@ import socket
 
 import pytest
 
-from hermes_cli import kanban_admit, kanban_coordinator
+from hermes_cli import kanban_admit, kanban_coordinator, kanban_pause_hold
+from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_worker_pool as kwp
 
 ALIASES = {
@@ -94,3 +95,23 @@ def test_which_computer_a_name_is_does_not_follow_the_role(home, monkeypatch):
     monkeypatch.setattr(socket, "gethostname", lambda: "aceai")
     assert kanban_coordinator.own_pool_host(home) == "ace-ai"
     assert kanban_coordinator.same_host("mac-studio", "mac-studio-m3u", home)
+
+
+def test_a_pause_hold_on_a_pool_host_that_dispatches_still_holds_its_aliases(home, monkeypatch):
+    """The hold is on a machine; ``build-alias`` is only in ci-hosts.json, so the alias map alone can name it."""
+    _table(home, "ace-ai")
+    (home / "fleet" / kwp.ROLES_FILE).write_text(json.dumps({"hosts": {}}))
+    (home / "fleet" / kwp.CI_HOSTS_FILE).write_text(json.dumps({"hosts": {
+        "ace-ai": {"ssh_alias": "build-alias", "transport": "ssh", "host_label": "ace-ai"}}}))
+    monkeypatch.setattr(kb, "kanban_home", lambda: home)
+    assert kwp.pin_aliases(home / "fleet")["build-alias"] == kwp.PIN_STUDIO
+    assert kanban_pause_hold.pinned_to("host: build-alias\nwork", "ace-ai", {})
+
+
+def test_a_pool_host_that_dispatches_is_still_a_named_and_reachable_machine(home):
+    _table(home, "ace-media")
+    fleet = home / "fleet"
+    pool = kwp.PoolConfig(hosts=("ace-ai", "ace-media"), pin_aliases=kwp.pin_aliases(fleet),
+                          machine_aliases=kwp.pin_aliases(fleet, role=False))
+    assert pool.pin_aliases["ace-media-ubuntu"] == kwp.PIN_STUDIO
+    assert kwp.body_host_targets("work on ace-media-ubuntu now", pool) == ("ace-media",)
