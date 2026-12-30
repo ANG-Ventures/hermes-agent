@@ -258,6 +258,9 @@ def test_a_near_duplicate_with_a_new_number_or_identifier(mem0_home, tmp_path, m
     ("The relay is at [2001:db8:0:0:1:2:192.0.2.10]:443.", "The relay is at [2001:db8:0:0:1:2:192.0.2.10]:443 and [2001:db8:0:0:2:1:192.0.2.10]:443."),
     ("The relay is at fe80::1%br-lan.", "The relay is at fe80::1%br-lan and fe80::1%br-guest."),
     ("The relay reads /etc/certs/2001:db8::1.crt.", "The relay reads /etc/certs/2001:db8::1.crt and /etc/certs/2001:db8::1.pem."),
+    # A path under a directory named after an address is one path.
+    ("The relay reads /etc/certs/2001:db8::abcd/key.pem.", "The relay reads /etc/certs/2001:db8::abcd/key.pem and /etc/certs/2001:db8::abcd/cert.pem."),
+    ("The relay reads /certs/fe80::a/key.", "The relay reads /certs/fe80::a/key and /certs/fe80::a/pem."),
 ])
 def test_what_names_one_thing_is_compared_whole(stored, more):
     from plugins.memory.mem0.near_duplicate import is_repeat
@@ -269,6 +272,7 @@ def test_what_names_one_thing_is_compared_whole(stored, more):
 @pytest.mark.parametrize("stored, again", [
     ("The relay 2001:db8::1/64 started at 13:10:21 on ci-box:8443.", "At 13:10:21 the relay 2001:db8::1/64 started on ci-box:8443."),
     ("The std::vector note :: port 8443.", "Port 8443, the std::vector note."),
+    ("The relay reads /certs/fe80::a/pem: it works.", "It works: the relay reads **/certs/fe80::a/pem**."),
 ])
 def test_the_same_address_and_other_colons_are_no_new_specific(stored, again):
     from plugins.memory.mem0.near_duplicate import is_repeat

@@ -10,13 +10,16 @@ DEFAULT_THRESHOLD = 0.95
 _WORD = re.compile(r"[^\s,;:|()\[\]{}<>\"'`=]+")
 # An IPv6 or MAC address (or a time), whole: _WORD cuts it at its colons, and its groups in another order looked the same.
 _COLON_RUN = re.compile(r"(?<![\w:])[0-9a-f]*(?::[0-9a-f]*){2,}(?:\.\d+)*(?!\w)", re.I)
+# An absolute path with its colons: one under a directory named after an address is one path.
+_COLON_PATH = re.compile(r"(?<![^\s,;:|()\[\]{}<>\"'`=*~#+])/[^\s,;|()\[\]{}<>\"'`=]+")
 
 
 def specifics(text: str) -> set[str]:
     """What names one thing: each word with a digit or an @, each absolute path and each address. Case and a minus sign count."""
     words = (w.lstrip("*~#+").rstrip(".!?*") for w in _WORD.findall(text))
     runs = {r.rstrip(".:") for r in _COLON_RUN.findall(text)} - {""}
-    return runs | {w for w in words if "@" in w or w.startswith("/") or any(c.isdigit() for c in w)}
+    paths = {p.rstrip(".!?*:") for p in _COLON_PATH.findall(text) if _COLON_RUN.search(p)}
+    return runs | paths | {w for w in words if "@" in w or w.startswith("/") or any(c.isdigit() for c in w)}
 
 
 def threshold(config: Mapping[str, Any]) -> float:
