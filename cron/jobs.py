@@ -3442,6 +3442,7 @@ def export_runtime_to_json(jobs: Optional[list[dict[str, Any]]] = None, *, retir
                     logger.warning("cron runtime-state: %s", msg)
                     return applied
                 raise RuntimeRetireRefused(msg)
+            _rs.release_anchor(cron_dir)  # and this section's kept connection
             _rs.drop_database(cron_dir)
         logger.warning("cron runtime-state: exported runtime fields of %d job(s) back into "
                        "jobs.json%s", applied, f" and removed {_rs.DB_NAME}" if retire else "")
