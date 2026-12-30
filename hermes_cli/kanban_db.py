@@ -5823,10 +5823,9 @@ def needs_input_page_candidates(
     with ``include_dependency``, waits as ``dependency`` on a parent that is
     itself ``blocked``), was not opted out, has no operator ``APOLLO … RULED``
     comment newer than its latest block (answered, waiting on an unblock; see
-    ``_ruled_since_block``), and has ``priority >= min_priority``
-    OR an ``origin:`` line naming a numeric Discord channel. Each item carries
-    ``channel`` (origin channel id or None), ``session_id`` (the card's home
-    session, which the pager resolves to a chat when ``channel`` is None).
+    ``_ruled_since_block``), and has ``priority >= min_priority`` OR an ``origin:``
+    line naming a numeric Discord channel. Each item carries ``channel`` (origin channel id or None),
+    ``session_id`` (home session, resolved to a chat when ``channel`` is None), ``woken_block_at``.
     """
     def legacy():
         return {tid: _latest_block_reason(conn, tid) for tid, status in conn.execute(
@@ -5895,7 +5894,6 @@ def needs_input_page_candidates(
             continue
         if not needs_input_page_enabled(conn, row["id"]):
             continue
-
         if row["block_kind"] == "dependency":
             parents = [
                 (r["id"], _latest_block_reason(conn, r["id"]))
@@ -5920,6 +5918,8 @@ def needs_input_page_candidates(
             "channel": channel,
             **({"recorded_profile": target[1] if target else None} if typed and cid else {}),
             "session_id": sid,
+            # A dependency wait has no block of its own, so nothing was woken for it.
+            "woken_block_at": _kbn.woken_block_at(conn, row["id"]) if row["block_kind"] == "needs_input" else None,
         })
     return out
 

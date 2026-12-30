@@ -2597,7 +2597,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Needs-input pager (t_c8ca40b4): a card blocked needs_input with
         # priority >= 100, or whose origin: line names a Discord channel id,
         # pages that channel once per (card, reason) and re-pages every 2 h
-        # while it waits (#alerts too at priority >= 200). Per card:
+        # while it waits; a block that woke a session pages at 20 min. Per card:
         # `hermes kanban edit <id> --no-page`.
         "needs_input_pager": True,
         # Also page a card parked as `dependency` on a parent that is blocked.
