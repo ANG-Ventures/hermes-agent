@@ -72,6 +72,8 @@ interface SubmitPromptOpts {
   destination?: SubmissionDestination
   queueItem?: QueueItem
   behindTurn?: boolean
+  /** The owner's token for a generated goal-resume prompt: its claim verifies the text and marks the turn. */
+  goalResume?: string
 }
 
 type PendingOwner = ReturnType<typeof pendingInputOwner>
@@ -123,6 +125,7 @@ function prepareQueueItem(
   }
 
   item.attachments ??= opts.attachments?.map(attachment => ({ ...attachment }))
+  item.goalResume ??= opts.goalResume
 
   if (opts.behindTurn) {
     item.queued = true
@@ -139,18 +142,22 @@ function submitParams(
   sid: string,
   item: QueueItem | undefined,
   submitText: string,
-  attachments: SubmitPromptOpts['attachments'],
+  opts: SubmitPromptOpts,
   voice: boolean,
   clarifyBatch: boolean
 ) {
+  const attachments = item?.attachments ?? opts.attachments
+  const goalResume = item?.goalResume ?? opts.goalResume
+
   return {
     session_id: sid,
     text: item?.preparedText ?? submitText,
-    ...((item?.attachments ?? attachments)?.length ? { attachments: item?.attachments ?? attachments } : {}),
+    ...(attachments?.length ? { attachments } : {}),
     ...(item?.controlMethod ? { execution_generation: item.executionGeneration } : {}),
     ...(item && !item.controlMethod ? { submission_id: item.submissionId, queued: item.queued !== false } : {}),
     // A busy correction (steer/redirect) is not a turn: it never claims the voice route.
     ...(!item?.controlMethod && voice && { voice_turn: true }),
+    ...(!item?.controlMethod && goalResume && { goal_resume: goalResume }),
     // Ink renders a whole question set as one form; undeclared, the owner asks one card per question.
     ...(!item?.controlMethod && clarifyBatch && { clarify_batch: true })
   }
@@ -316,7 +323,8 @@ async function submitLegacy(
     const r = await deps.gw.request<PromptSubmitResponse>('prompt.submit', {
       session_id: sid,
       text: item.preparedText ?? submitText,
-      queued: item.queued !== false
+      queued: item.queued !== false,
+      ...(item.goalResume && { goal_resume: item.goalResume })
     })
 
     const accepted = Boolean(
@@ -432,7 +440,7 @@ export function submitPrompt(
           sid,
           item,
           submitText,
-          opts.attachments,
+          opts,
           voiceTranscript === submitText.trim(),
           deps.gw.clarifyBatch === true
         )
