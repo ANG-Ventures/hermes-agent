@@ -26,9 +26,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from agent.i18n import t
 from gateway import ask_store
-from gateway.platforms.base import SendResult
+from gateway.platforms.base import ConversationStoreUnavailable, SendResult
 from gateway.session_identity import replace_source
-from hermes_cli.conversations import ConversationStoreUnavailable
 
 logger = logging.getLogger(__name__)
 
