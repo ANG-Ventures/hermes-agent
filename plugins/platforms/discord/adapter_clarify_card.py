@@ -9,6 +9,8 @@ hermes-home ``fleet/restart-approval.py`` takes the owner's Discord reply to "Re
 reads this card back from Discord, matches the text of an open question and its Skip button exactly, and refuses a card
 that was edited. A change to ``card_body``, ``small`` or the open card's button needs a change there first, and an open
 card is edited only by a tap on Skip.
+
+A card lives as long as the agent waits: the gateway ends it through ``DiscordAdapter.retire_clarify_card``.
 """
 import logging
 import re
@@ -21,7 +23,6 @@ from gateway.approval_actor import clarify_refusal
 from gateway.platforms.base import _prefix_within_utf16_limit, utf16_len
 from gateway.platforms.helpers import numbered_clarify_choices
 from plugins.platforms.discord import ask_buttons
-from plugins.platforms.discord.adapter_config_readers import _read_discord_prompt_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,11 @@ def choice_text(choice: Any) -> str:
     return str(choice).strip()
 
 
+def literal(text: str) -> str:
+    """``text`` with Discord's inline markup escaped, so it reads as typed."""
+    return re.sub(r"([\\*_~`|<>\[\]])", r"\\\1", text)
+
+
 def _question_line(lines: list[str]) -> int:
     """The line that asks: the last plain one that ends in a question mark, else the first."""
     asks, fenced = 0, False
@@ -63,13 +69,13 @@ def card_body(question: str, choices: list[str]) -> str:
     # Button labels clip past ~40 columns on mobile with no tooltip (#78115). Capped at half the
     # content so the question keeps the rest; every option keeps its line so each button has one to match.
     numbered = numbered_clarify_choices(choices, max_label_cols=40, max_chars=_MESSAGE_LIMIT // 2,
-                                        escape=lambda s: re.sub(r"([\\*_~`|<>\[\]])", r"\\\1", s)) if choices else None
+                                        len_fn=utf16_len, escape=literal) if choices else None
     tail = f"\n\n{numbered}" if numbered else ""
-    room = _MESSAGE_LIMIT - _FOOTER_ROOM - len(tail) - len("\u2753 ****")
+    room = _MESSAGE_LIMIT - _FOOTER_ROOM - utf16_len(tail) - len("\u2753 ****")
     text = str(question or "").strip()
-    if len(text) > room:
+    if utf16_len(text) > room:  # Discord counts UTF-16 units
         marker = "\n" + t("platform.discord.prompt.truncated_marker")
-        text = text[: max(0, room - len(marker))] + marker
+        text = _prefix_within_utf16_limit(text, max(0, room - utf16_len(marker))) + marker
     lines = text.split("\n")
     at = _question_line(lines)
     line = lines[at].strip()
@@ -84,37 +90,38 @@ def card_body(question: str, choices: list[str]) -> str:
 def small(body: str, line: str) -> str:
     """``body`` with ``line`` in Discord's small print under it, within the message limit."""
     line = " ".join(line.split())
-    room = _MESSAGE_LIMIT - len(body) - len("\n-# ")
-    return f"{body}\n-# {line if len(line) <= room else line[:room - 1] + _ELLIPSIS}"
+    room = _MESSAGE_LIMIT - utf16_len(body) - len("\n-# ")
+    return f"{body}\n-# {line if utf16_len(line) <= room else _prefix_within_utf16_limit(line, room - 1) + _ELLIPSIS}"
 
 
 def build_clarify_choice_view(discord, base, *, unauthorized):
     """Return the ``ClarifyChoiceView`` class on ``base`` (the adapter's shared ``_HermesView``)."""
     class ClarifyChoiceView(base):
         """One button per choice, ``✏️ Other`` and Skip; an open question has Skip alone. A choice or Skip resolves
-        the gateway clarify entry at once; ``Other`` flips to text-capture (next message answers).
-        Single-use: after the first valid click all buttons disable."""
+        the gateway clarify entry at once; ``Other`` flips to text-capture (next message answers) and
+        leaves Skip. Single-use: after the first answer all buttons disable."""
 
         def __init__(self, choices: list[str], clarify_id: str, allowed_user_ids: set, allowed_role_ids: Optional[set] = None,
                      asks_dir: Optional[Path] = None, body: str = ""):
             self.choices = list(choices)[:MAX_CHOICES]
-            super().__init__(allowed_user_ids, allowed_role_ids,
-                             timeout=_read_discord_prompt_timeout() if self.choices else _open_question_timeout())
+            super().__init__(allowed_user_ids, allowed_role_ids, timeout=_wait_timeout())
             self.clarify_id = clarify_id
             self.asks_dir = asks_dir  # where the adapter keeps its questions; who tapped is saved beside them
             self.body = body  # the card's text without its last line, which every edit writes anew
+            self.pending_retire: Optional[str] = None  # how it ended, when that came before the card was sent
             for index, choice in enumerate(self.choices):
                 self._add_button(self._button_label(index, choice), str(index), self._make_choice_callback(index, choice),
                                  discord.ButtonStyle.primary)
             if self.choices:
                 self._add_button(t("platform.discord.prompt.other"), "other", self._on_other)
-            self._add_button(t("platform.discord.prompt.clarify_skip"), "skip", self._on_skip)
+            self._skip = self._add_button(t("platform.discord.prompt.clarify_skip"), "skip", self._on_skip)
 
-        def _add_button(self, label: str, name: str, callback, style=discord.ButtonStyle.secondary) -> None:
+        def _add_button(self, label: str, name: str, callback, style=discord.ButtonStyle.secondary):
             button = discord.ui.Button(label=_prefix_within_utf16_limit(label, _LABEL_LIMIT), style=style,
                                        custom_id=f"clarify:{self.clarify_id}:{name}")
             button.callback = callback
             self.add_item(button)
+            return button
 
         @staticmethod
         def _button_label(index: int, choice: str) -> str:
@@ -148,41 +155,58 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
                 interaction, resolved_msg=t("platform.discord.prompt.clarify_already_answered"), unauth_msg=unauthorized(),
                 refusal=lambda uid: clarify_refusal(self.clarify_id, uid, extra=self.answer_extra))
 
-        async def _finish(self, interaction: discord.Interaction, key: str, **said: str) -> None:
-            """Disable the buttons and say how it ended in place of the hint; fall back to a bare defer."""
-            self.resolved = True
-            self._disable_all()
-            user = getattr(getattr(interaction, "user", None), "display_name", "user")
+        async def _show(self, interaction: discord.Interaction, key: str, **said: str) -> None:
+            """Say how it stands in place of the hint; fall back to a bare defer."""
+            said["user"] = getattr(getattr(interaction, "user", None), "display_name", "user")
+            line = t(key, **{name: literal(value) for name, value in said.items()})
             try:
-                await interaction.response.edit_message(content=small(self.body, t(key, user=user, **said)), view=self)
+                await interaction.response.edit_message(content=small(self.body, line), view=self)
             except Exception:
                 logger.debug("Discord clarify edit_message failed for %s", self.clarify_id, exc_info=True)
                 try:
                     await interaction.response.defer()
                 except Exception:
                     logger.debug("Discord clarify defer failed for %s", self.clarify_id, exc_info=True)
-            finally:
-                self.stop()  # answered (or handed to typed text): release the view and its timeout
 
-        async def on_timeout(self) -> None:
+        async def _finish(self, interaction: discord.Interaction, key: str, **said: str) -> None:
+            """Disable the buttons, say how it ended and release the view with its timeout."""
+            self.resolved = True
+            self._disable_all()
+            try:
+                await self._show(interaction, key, **said)
+            finally:
+                self.stop()
+
+        async def retire(self, notice: str) -> None:
+            """The wait ended without a tap here (typed answer, timeout, cancelled): say so with ``notice``."""
             if self.resolved:
+                return  # a tap ended it, or is about to, and writes the card
+            if self._message is None:
+                self.pending_retire = self.pending_retire or notice
                 return
             self.resolved = True
-            if not self.choices:
-                return  # a late reply to an open question still counts, and an edited card would void it
+            if not self.choices:  # an edited card would void the owner's reply to it
+                if self.timeout is None:
+                    self.stop()  # with a timeout it stays until then, to tell a late tap it was answered
+                return
+            self.stop()
             self._disable_all()
-            if self._message:
-                try:
-                    await self._message.edit(
-                        content=small(self.body, t("platform.discord.prompt.expired_footer")), view=self)
-                except Exception:
-                    logger.debug("[Discord] Could not stamp prompt card", exc_info=True)  # deleted / too old
+            try:
+                await self._message.edit(content=small(self.body, literal(notice)), view=self)
+            except Exception:
+                logger.debug("[Discord] Could not stamp prompt card", exc_info=True)  # deleted / too old
+
+        async def on_timeout(self) -> None:
+            # This clock starts just before the agent's: while the question is still open, its end retires the card.
+            if clarify_gateway.get_pending(self.clarify_id) is None:
+                await self.retire(t("platform.discord.prompt.expired_footer"))
 
         async def _resolve_choice(self, interaction: discord.Interaction, index: int, choice: str) -> None:
             """Resolve the clarify with a chosen option."""
             if not await self._may_answer(interaction):
                 return
-            await self._finish(interaction, "platform.discord.prompt.answered_by", choice=choice)
+            self.resolved = True  # a second tap must not answer too
+            shown = choice
             # Round-trip the canonical choice text from the entry, not the button label.
             entry = clarify_gateway.get_pending(self.clarify_id)
             if entry and entry.choices and index < len(entry.choices):
@@ -195,7 +219,11 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             logger.info("Discord clarify button resolved (id=%s, choice_index=%d, user=%s, ok=%s)",
                         self.clarify_id, index, getattr(getattr(interaction, "user", None), "id", "?"), resolved)
             logger.debug("Discord clarify choice text (id=%s): %.100r", self.clarify_id, choice)
-            if not resolved and self.asks_dir:
+            if resolved:
+                await self._finish(interaction, "platform.discord.prompt.answered_by", choice=shown)
+                return
+            await self._finish(interaction, "platform.discord.prompt.expired_footer")
+            if self.asks_dir:
                 await ask_buttons.void_tap(self.asks_dir, self.clarify_id)
 
         async def _on_skip(self, interaction: discord.Interaction) -> None:
@@ -204,6 +232,10 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             if not await self._may_answer(interaction):
                 return
             if not clarify_gateway.resolve_gateway_clarify(self.clarify_id, clarify_gateway.SKIPPED):
+                if self.choices:
+                    await self._finish(interaction, "platform.discord.prompt.expired_footer")
+                    return
+                await self.retire("")
                 await interaction.response.send_message(
                     t("platform.discord.prompt.clarify_already_answered"), ephemeral=True)
                 return
@@ -211,17 +243,22 @@ def build_clarify_choice_view(discord, base, *, unauthorized):
             await self._finish(interaction, "platform.discord.prompt.clarify_skipped")
 
         async def _on_other(self, interaction: discord.Interaction) -> None:
-            """Flip the clarify entry into text-capture mode."""
+            """Flip the clarify entry into text-capture mode; Skip still works while he types."""
             if not await self._may_answer(interaction):
                 return
             # Don't pop: the gateway text-intercept needs the entry until the user types.
+            if clarify_gateway.get_pending(self.clarify_id) is None:
+                await self._finish(interaction, "platform.discord.prompt.expired_footer")
+                return
             clarify_gateway.mark_awaiting_text(self.clarify_id)
-            await self._finish(interaction, "platform.discord.prompt.awaiting_typed")
+            self._disable_all()
+            self._skip.disabled = False
+            await self._show(interaction, "platform.discord.prompt.awaiting_typed")
 
     return ClarifyChoiceView
 
 
-def _open_question_timeout() -> Optional[float]:
-    """Skip works as long as the agent waits for the answer (None: no limit)."""
+def _wait_timeout() -> Optional[float]:
+    """The buttons work as long as the agent waits for the answer (None: no limit)."""
     seconds = clarify_gateway.get_clarify_timeout()
     return seconds if seconds > 0 else None

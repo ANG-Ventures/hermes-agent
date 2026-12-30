@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import traceback
+import weakref
 from contextlib import nullcontext, suppress
 from typing import Callable, Dict, List, Optional, Any, Tuple
 from urllib.parse import quote, urljoin
@@ -1390,6 +1391,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
         from plugins.platforms.discord.recovery import DiscordRecoveryStore
         self._discord_recovery_store = DiscordRecoveryStore(get_hermes_home())
         self._asks_dir = get_hermes_home() / "gateway" / "asks"  # ask_buttons.py: one file per open question message
+        self._clarify_views = weakref.WeakValueDictionary()  # clarify id -> its card's view, while discord.py holds it
         # Dedup cache: Discord RESUME replays events after reconnects.
         self._dedup = MessageDeduplicator()
         # Reply threading mode: "off", "first" (default; first chunk only), "all" (every chunk).
@@ -6821,9 +6823,19 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             view = ClarifyChoiceView(
                 choices=texts, clarify_id=clarify_id, allowed_user_ids=self._allowed_user_ids,
                 allowed_role_ids=self._allowed_role_ids, asks_dir=self._asks_dir, body=body)
+            self._clarify_views[clarify_id] = view
             content = body if texts else small(body, t("platform.discord.prompt.clarify_hint_text"))
             return {"content": content, "view": view}, view
-        return await self._send_prompt(chat_id, metadata, _build, fail_log="send_clarify")
+        result = await self._send_prompt(chat_id, metadata, _build, fail_log="send_clarify")
+        view = self._clarify_views.get(clarify_id)
+        if result.success and view and view.pending_retire:
+            await view.retire(view.pending_retire)
+        return result
+
+    async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
+        """The gateway ended this question without a tap on its card."""
+        if view := self._clarify_views.get(clarify_id):
+            await view.retire(notice)
 
     async def send_ask(
         self, chat_id: str, questions: list[dict], *, source, session_key: str,

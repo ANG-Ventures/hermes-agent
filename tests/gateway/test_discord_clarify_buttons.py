@@ -11,14 +11,17 @@ dispatcher like Telegram — the auth + resolution path is the same:
   · already-resolved or unauthorized → ephemeral "this prompt..." reply
 """
 
+import asyncio
 import json
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 
 # Repo root importable
 _repo = str(Path(__file__).resolve().parents[2])
@@ -35,6 +38,7 @@ from plugins.platforms.discord.adapter import (
 from plugins.platforms.discord.adapter_clarify_card import card_body, small
 from gateway.config import PlatformConfig
 from gateway.platforms.base import utf16_len
+from tests.waiting import async_wait_until
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +395,11 @@ def test_a_long_question_leaves_room_for_the_line_under_it():
     assert len(small(body, "u" * 900)) <= 2000
 
 
+def test_the_message_limit_counts_utf16_units():
+    for body in (card_body("\U0001f600" * 1100, []), card_body("Which?", ["\U0001f600" * 600, "\U0001f680" * 600])):
+        assert utf16_len(small(body, "\U0001f600" * 900)) <= 2000
+
+
 class TestSkipButton:
     def setup_method(self):
         _clear_clarify_state()
@@ -457,3 +466,130 @@ async def test_the_pick_replaces_nothing_but_the_last_line():
     edit = interaction.response.edit_message.await_args.kwargs
     assert edit["content"] == "\u2753 **Which?**\n-# Answered by Ace: blue"
     assert all(button.disabled for button in edit["view"].children)
+
+
+@pytest.mark.asyncio
+async def test_the_last_line_shows_name_and_choice_as_typed():
+    from approval import clarify_gateway as cm
+    _clear_clarify_state()
+    cm.register("cidE", "sk-E", "Which?", ["~~keep backups~~"])
+    view = _discord_adapter.ClarifyChoiceView(["~~keep backups~~"], "cidE", {"42"}, body="b")
+    interaction = _make_interaction(user_id="42", display_name="a_b_c")
+    await view.children[0].callback(interaction)
+    assert interaction.response.edit_message.await_args.kwargs["content"] == \
+        "b\n-# Answered by a\\_b\\_c: \\~\\~keep backups\\~\\~"
+
+
+class TestCardLivesAsLongAsTheWait:
+    """The turn runner, the clarify wait and the adapter together; only the clock and Discord are fake."""
+
+    @pytest_asyncio.fixture
+    async def ask(self, monkeypatch):
+        from approval import clarify_gateway as cm
+        from gateway.run_turn_runner import TurnRunner
+        _clear_clarify_state()
+        clock = SimpleNamespace(now=1000.0)
+        monkeypatch.setattr(cm, "time", SimpleNamespace(monotonic=lambda: clock.now, time=time.time))
+        adapter = _make_adapter(allowed_users={"42"})
+        message = MagicMock(id=5, edit=AsyncMock())
+        channel = MagicMock(send=AsyncMock(return_value=message))
+        adapter._client.get_channel = MagicMock(return_value=channel)
+
+        async def start(choices):
+            loop = asyncio.get_running_loop()
+            runner = object.__new__(TurnRunner)
+            runner._approval_owner = None
+            runner._ctx = SimpleNamespace(
+                _status_adapter=adapter, _status_chat_id="9001", _status_thread_metadata={},
+                session_key="sk-W", stream_consumer_holder=[None])
+            runner._schedule = lambda coro, _label: asyncio.run_coroutine_threadsafe(coro, loop)
+            runner._close_native_stream_boundary = lambda *a, **k: None
+            question = {"qid": "q0", "question": "Which?", "choices": choices, "multi_select": False}
+            turn = asyncio.create_task(asyncio.to_thread(runner._clarify_callback_sync, [question]))
+            await async_wait_until(lambda: any(entry.wait_window for entry in cm._entries.values()), timeout=20)
+            entry = cm.get_pending_for_session("sk-W", include_choice_prompts=True)
+            view = channel.send.await_args.kwargs["view"]
+            posted = clock.now
+
+            async def wait(seconds):
+                """Let time pass; discord.py ends a view whose timeout is over."""
+                clock.now = posted + seconds
+                if view.timeout is not None and seconds >= view.timeout and not view.is_finished():
+                    await view.on_timeout()
+            return SimpleNamespace(turn=turn, view=view, entry=entry, wait=wait, message=message, adapter=adapter,
+                                   skip=view.children[-1])
+        yield start
+        cm.clear_session("sk-W")  # a failed test must not leave its turn waiting
+
+    @staticmethod
+    async def _settled(card):
+        reply = await asyncio.wait_for(card.turn, 20)
+        await async_wait_until(lambda: card.view.resolved, timeout=20)
+        return reply
+
+    @pytest.mark.asyncio
+    async def test_skip_works_until_the_wait_ends_and_both_end_together(self, ask):
+        from approval import clarify_gateway as cm
+        card = await ask(["a", "b"])
+        await card.wait(301)
+        assert cm.get_pending(card.entry.clarify_id) is card.entry
+        assert not any(button.disabled for button in card.view.children)
+        card.message.edit.assert_not_called()
+
+        await card.wait(cm.DEFAULT_CLARIFY_TIMEOUT)
+        assert (await self._settled(card))["outcome"] == "timed_out"
+        assert cm.get_pending(card.entry.clarify_id) is None
+        assert all(button.disabled for button in card.view.children) and card.view.is_finished()
+        card.message.edit.assert_awaited_once()
+        assert "expired" in card.message.edit.await_args.kwargs["content"]
+
+    @pytest.mark.asyncio
+    async def test_other_leaves_skip_while_typed_text_is_awaited(self, ask):
+        card = await ask(["a", "b"])
+        await card.view.children[2].callback(_make_interaction())
+        assert card.entry.awaiting_text
+        assert [button.disabled for button in card.view.children] == [True, True, True, False]
+        await card.wait(301)
+        interaction = _make_interaction(display_name="Ace")
+        await card.skip.callback(interaction)
+        assert await self._settled(card) == {"answers": {"q0": None}, "outcome": "submitted"}
+        assert interaction.response.edit_message.await_args.kwargs["content"].endswith("-# Skipped by Ace")
+        assert card.view.is_finished()
+
+    @pytest.mark.asyncio
+    async def test_a_tap_after_the_wait_ended_never_says_answered(self, ask):
+        from approval import clarify_gateway as cm
+        card = await ask(["a", "b"])
+        cm.clear_session("sk-W")
+        interaction = _make_interaction()
+        await card.view.children[0].callback(interaction)
+        interaction.response.edit_message.assert_awaited_once()
+        assert "expired" in interaction.response.edit_message.await_args.kwargs["content"]
+        await self._settled(card)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("choices", [["a", "b"], None])
+    async def test_a_typed_answer_releases_the_view(self, ask, monkeypatch, choices):
+        """With no wait limit too. Only a card with choices is edited: the reboot gate refuses an edited open card."""
+        from approval import clarify_gateway as cm
+        monkeypatch.setattr(cm, "get_clarify_timeout", lambda: 0)
+        card = await ask(choices)
+        assert card.view.timeout is None
+        cm.attempt_text_response(card.entry.clarify_id, "a")
+        await card.adapter.retire_clarify_card(card.entry.clarify_id, "answered: a")
+        await self._settled(card)
+        assert card.view.is_finished()
+        assert card.message.edit.await_count == (1 if choices else 0)
+
+    @pytest.mark.asyncio
+    async def test_a_question_that_ends_before_its_card_is_posted(self):
+        adapter = _make_adapter(allowed_users={"42"})
+        message = MagicMock(id=5, edit=AsyncMock())
+
+        async def send(**_kwargs):
+            await adapter.retire_clarify_card("cidQ", "cancelled")
+            return message
+
+        adapter._client.get_channel = MagicMock(return_value=MagicMock(send=send))
+        await adapter.send_clarify(chat_id="9001", question="Which?", choices=["a"], clarify_id="cidQ", session_key="s")
+        assert message.edit.await_args.kwargs["content"].endswith("-# cancelled")

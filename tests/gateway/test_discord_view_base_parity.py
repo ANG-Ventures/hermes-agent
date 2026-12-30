@@ -85,7 +85,6 @@ async def test_unauthorized_click_uses_the_shared_notice(monkeypatch, name, call
         ("slash", lambda v, i: v._resolve(i, "once", None, "x")),
         ("update", lambda v, i: v._respond(i, "y", None, "x")),
         ("clarify", lambda v, i: v._resolve_choice(i, 0, "a")),
-        ("clarify", lambda v, i: v._on_other(i)),
         ("model", lambda v, i: v._switch_selected_model(i, "m2")),
         ("model", lambda v, i: v._on_cancel(i)),
     ],
