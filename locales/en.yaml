@@ -610,6 +610,7 @@ gateway:
       tool: "a tool result"
       message: "the last message"
   update:
+    admin_managed: "Updates on this computer are installed by your administrator"
     platform_not_messaging: "✗ /update is only available from messaging platforms. Run `hermes update` from the terminal."
     not_git_repo: "✗ Not a git repository — cannot update."
     hermes_cmd_not_found: "✗ Could not locate the `hermes` command. Hermes is running, but the update command could not find the executable on PATH or via the current Python interpreter. Try running `hermes update` manually in your terminal."

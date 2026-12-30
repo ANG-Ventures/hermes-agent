@@ -606,6 +606,7 @@ gateway:
       tool: "a tool result"
     now_at_notext: "↦ Now at — {who} (no text)."
   update:
+    admin_managed: "يثبّت المسؤول لديك التحديثات على هذا الكمبيوتر"
     platform_not_messaging: "✗ /update متاح فقط من منصّات المراسلة. شغّل `hermes update` من الطرفية."
     not_git_repo: "✗ ليس مستودع git — لا يمكن التحديث."
     hermes_cmd_not_found: "✗ تعذّر تحديد موقع أمر `hermes`. Hermes يعمل، لكن أمر التحديث لم يجد الملف التنفيذي على PATH أو عبر مُفسّر Python الحالي. جرّب تشغيل `hermes update` يدويًا في طرفيتك."

@@ -606,6 +606,7 @@ gateway:
     now_empty: "↦ Now at — start of the thread (no messages left)."
     busy: "⏳ The database was busy — nothing was changed. Try /undo again in a moment."
   update:
+    admin_managed: "Is é do riarthóir a shuiteálann nuashonruithe ar an ríomhaire seo"
     platform_not_messaging: "✗ Tá /update ar fáil amháin ó ardáin teachtaireachtaí. Rith `hermes update` ón teirminéal."
     not_git_repo: "✗ Ní stór git é seo — ní féidir nuashonrú."
     hermes_cmd_not_found: "✗ Níorbh fhéidir an t-ordú `hermes` a aimsiú. Tá Hermes ag rith, ach níorbh fhéidir leis an ordú nuashonraithe an inrite a aimsiú ar PATH ná tríd an léirmhínitheoir Python reatha. Bain triail as `hermes update` a rith de láimh i do theirminéal."

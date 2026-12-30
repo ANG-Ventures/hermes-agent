@@ -115,6 +115,7 @@ from gateway.owner_reach import reports_admitted
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
 from gateway.platforms import api_server_drain as _api_drain, docker_media_paths as _docker_media
+from hermes_cli.update_contract import admin_managed_update_reply
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
 from gateway.platforms.api_server_memory_sessions import ApiServerMemorySessions
 from gateway.platforms.api_server_bot_chat import reset_local_title_owner
@@ -3658,6 +3659,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         already persisted: the transcript's unanswered tail row is adopted from ``conversation_history``
         as THIS turn's user message instead of being appended a second time
         (``agent.session_persistence.adopt_unanswered_turn``; #115325)."""
+        if notice := await asyncio.to_thread(admin_managed_update_reply, user_message):
+            self._activate_admitted_request()
+            return ({"final_response": notice, "messages": [], "api_calls": 0, "tools": []},
+                    {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
         if getattr(self.gateway_runner, "session_authority", None) is not None:
             from gateway.session_api_turn import run_api_turn
             return await run_api_turn(self, user_message=user_message, conversation_history=conversation_history,

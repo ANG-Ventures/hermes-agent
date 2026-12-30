@@ -161,6 +161,27 @@ def evaluate_update_admission(project_root: Path) -> Optional[UpdateRefusal]:
     return None
 
 
+def admin_managed_update_notice() -> Optional[str]:
+    """What ``/update`` answers on a host whose administrator installs updates (``updates.managed: true``
+    in the ROOT config, for every profile), else None. ``hermes update`` does not read the key: it is
+    how the administrator updates."""
+    from agent.i18n import t
+    from utils import is_truthy_value
+    from hermes_cli.config import read_host_root_config
+
+    section = read_host_root_config().get("updates")
+    managed = isinstance(section, dict) and is_truthy_value(section.get("managed"))
+    return t("gateway.update.admin_managed") if managed else None
+
+
+def admin_managed_update_reply(message: object) -> Optional[str]:
+    """The notice for an API chat message that is exactly ``/update``; those clients send slash
+    commands as plain text, so the model would get it as a request."""
+    if not isinstance(message, str) or message.strip().lower() != "/update":
+        return None
+    return admin_managed_update_notice()
+
+
 def record_refusal_receipt(refusal: UpdateRefusal) -> None:
     """Write a minimal ``refused`` receipt for a blocked update attempt.
 

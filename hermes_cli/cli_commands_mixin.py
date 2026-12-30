@@ -1958,6 +1958,10 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
         confirmed (the caller exits the app; the relaunch runs on the main thread after
         prompt_toolkit restores terminal modes), False when cancelled."""
         from hermes_cli.config import is_managed, format_managed_message
+        from hermes_cli.update_contract import admin_managed_update_notice
+        if notice := admin_managed_update_notice():
+            print(f"  {notice}")
+            return False
         if is_managed():
             print(f"  ✗ {format_managed_message(_t('update.managed_action'))}")
             return False
