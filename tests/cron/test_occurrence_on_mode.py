@@ -144,6 +144,24 @@ def test_a_slot_whose_only_run_came_early_still_fires(home, clock, monkeypatch, 
     assert fires == ["11:00", "11:30", "12:00", "12:30"]
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_quota_recovery_fire_runs_in_a_zone_off_utc(home, clock, mode):
+    """``quota_hold.is_recovery_fire`` compares the hold with ``next_run_at`` as text."""
+    clock["now"] = datetime.fromisoformat("2026-12-28T08:00:00-08:00")
+    _switch(home, mode)
+    jid = _job(timezone="America/Los_Angeles")
+    clock["now"] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid), quota_hold_seconds=3600,
+                             recover_consumed_fire=True)
+    clock["now"] += timedelta(minutes=30)
+    assert _dispatch() == []
+    held = jobs.get_job(jid)
+    assert held["quota_hold_until"] == held["next_run_at"]
+    clock["now"] = datetime.fromisoformat(held["next_run_at"])  # 10:01, off the 09:00 lattice
+    assert _dispatch() == [jid]
+
+
 @pytest.mark.parametrize("early_ok", [True, False])
 @pytest.mark.parametrize("mode", ["shadow", "on"])
 def test_a_store_set_back_to_a_slot_that_was_run_again_goes_on(home, clock, monkeypatch, mode, early_ok):
@@ -274,6 +292,20 @@ def test_an_edit_and_a_claim_wait_for_a_locked_database_once(home, clock, monkey
     assert waits == [1]
     assert _dispatch() == [jid]
     assert _claim(jid)
+
+
+def test_a_kept_connection_does_not_keep_the_wait_of_its_last_user(home, clock):
+    _switch(home, "on")
+    _job()
+
+    def wait(**kw):
+        with rs.connect(home / "cron", **kw) as conn:
+            return id(conn), conn.execute("PRAGMA busy_timeout").fetchone()[0]
+
+    with rs.one_connection():
+        scan, edit, again = wait(busy_timeout_s=2.0), wait(), wait(busy_timeout_s=2.0)
+    assert (scan[1], edit[1], again[1]) == (2000, rs.BUSY_TIMEOUT_S * 1000, 2000)
+    assert scan[0] == edit[0] == again[0]  # one connection
 
 
 # --- rows that were lost or fell behind ---

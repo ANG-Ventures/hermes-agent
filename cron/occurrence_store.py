@@ -341,7 +341,7 @@ def _project(job, rows):
         from cron.jobs import NEXT_RUN_EXPR_KEY
         job[NEXT_RUN_EXPR_KEY] = row.schedule_key
     if row.hold_reason == 'quota':
-        job['quota_hold_until'] = at
+        job['quota_hold_until'] = job['next_run_at']  # this instant, and spelled alike: readers compare the text
 
 
 def _adopt(conn, job, jid):
