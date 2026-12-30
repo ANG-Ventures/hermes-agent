@@ -169,6 +169,7 @@ def test_an_old_turns_slow_probe_neither_serves_nor_replaces_a_new_sessions(two_
         release.set()
     turn.join(10)
     assert answers and two_turns.read(two_turns.start()) is True
+    assert two_turns.probes == [False, True], "the late old answer left the new session's verdict in place"
 
 
 def test_a_removed_key_gets_no_grace_from_an_old_turn(two_turns, monkeypatch):
