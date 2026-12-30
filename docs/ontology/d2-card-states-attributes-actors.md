@@ -153,6 +153,16 @@ The trigger never raises.
 1. Table, trigger and hook, switch at `shadow`: rows are written, nobody reads them.
 2. Backfill open cards only (495), from the newest block event. A reason that does not parse gets `unknown`, never a guess.
 3. Callers can state the wait (`--wait kind:target`, tool field `wait`). Old reasons with `unblock_when:` still parse, once, at write time. `time:<iso>` becomes `time` with `due_at`.
+   The two spellings differ on a timed card (`schedule --at`, `block --kind deferred --until`):
+   - `--wait kind:target` is an added gate. The card wakes when its time has passed and every `--wait` is closed. Its row
+     has source `declared` and survives a new wake time.
+   - an `unblock_when:` line in the body or reason is an early exit: the time or the predicate, whichever comes first. Its
+     row has source `event` or `backfill` and never holds the timer.
+
+   A park wait can be opened only on a parked card (`blocked`, `scheduled`, `triage`).
+   A dispatcher that predates `--wait` (hermes-agent 2304) wakes a timed card at its time and does not see the gate. No text
+   can hold it, because text is an early exit. So every process that runs the dispatcher tick must carry this rule before
+   `records.waits` goes on.
 4. Convert readers one file at a time. Each compares both answers over a copy of the live board before it switches.
 5. Delete the parsers.
 

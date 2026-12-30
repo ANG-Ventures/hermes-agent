@@ -6734,7 +6734,10 @@ def card_records(table, parts, *, conn=None, check=False, reason=None, on=None, 
             return [row[0] for row in conn.execute(
                 "SELECT id FROM tasks WHERE status IN ('blocked','scheduled') "
                 "AND NOT EXISTS (SELECT 1 FROM task_waits w WHERE w.task_id=tasks.id "
-                "AND w.scope='park' AND w.state='open') ORDER BY id")]
+                "AND w.scope='park' AND w.state='open') "
+                "AND NOT (status='scheduled' AND COALESCE(next_eligible_at,0)>?) ORDER BY id",
+                # A timer wakes its card without an open row; no rows are kept while the switch is off.
+                (int(time.time()) if kwaits.mode() == 'on' else float('inf'),))]
         if len(parts) == 1:
             try:
                 return kwaits.open_waits(conn, parts[0]) if table == 'waits' else kattrs.read_attrs(conn, parts[0])
@@ -6759,10 +6762,14 @@ def card_records(table, parts, *, conn=None, check=False, reason=None, on=None, 
                 raise ValueError('expected verb CARD value')
             op, tid, *values = parts
             check_home_session(conn, tid, 'unblock')
-            if not get_task(conn, tid):
+            task = get_task(conn, tid)
+            if not task:
                 raise ValueError(f'unknown card {tid}')
             if table == 'waits' and op == 'open' and len(values) == 1:
                 kind, target = kwaits.parse_spec(values[0])
+                if kind not in kwaits._ONLY_SCOPE and task.status not in (*kwaits.PARKED, 'triage'):
+                    raise ValueError(f'{tid} is {task.status}: a park wait does not hold it from dispatch and the next '
+                                     'tick releases it; park the card with block or schedule and --wait')
                 actor = (on or '').strip() or None
                 if kind == 'verdict' and not actor:
                     raise ValueError('verdict needs --on ACTOR')
@@ -15621,6 +15628,7 @@ def block_task(
                     raise BlockRefused('cannot combine --wait with an invalid or timed unblock_when line')
                 if (name, target) not in declared['waits']:
                     declared['waits'].append((name, target))
+                    declared.setdefault('text_waits', []).append((name, target))
         if (not declared and kind is None and cur_row["status"] in ('running', 'ready', 'review')
                 and not re.search(r"(?m)^unblock_when:\s*\S+:\S+", reason or "")):
             raise BlockRefused("block needs a kind or an explicit unblock_when predicate")
@@ -15789,6 +15797,7 @@ def block_task(
                     "kind": kind,
                     "recurrences": recurrences,
                     "limit": BLOCK_RECURRENCE_LIMIT,
+                    **declared,
                     "source_status": source_status,
                 },
                 run_id=run_id,
@@ -18224,14 +18233,10 @@ def unblock_task(
                                 (task_id, scheduled_due)).fetchone():
                 return False
             if _kwaits.mode() == 'on':
-                park = _kwaits.open_waits(conn, task_id, scope='park')
-                # A deferred block's projected predicates are early exits, not extra gates.
-                timers = {w.opened_event_id for w in park if w.kind == 'time' and w.opened_event_id is not None}
-                for w in park:
-                    if w.source in ('event', 'backfill') and w.opened_event_id in timers:
-                        continue
-                    if w.kind != 'time' or w.due_at > scheduled_due:
-                        return False
+                # next_eligible_at is the timer. What the board read from text is an early exit, never an extra gate.
+                if any(w.source == 'declared' and w.kind != 'time'
+                       for w in _kwaits.open_waits(conn, task_id, scope='park')):
+                    return False
         if expect_host_wait is not None:
             if _kwaits.mode() != 'on' or _task_status(conn, task_id) != 'blocked':
                 return False
