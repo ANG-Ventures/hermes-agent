@@ -1123,6 +1123,19 @@ def route_id_of(api_kwargs):
     return value if isinstance(value, str) and ROUTE_ID_RE.fullmatch(value) else None
 
 
+def _sent_accounts(authorization) -> dict:
+    """``{sign-in lane: account key}`` read from one sent request's ``Authorization`` value; ``{}`` without a bearer."""
+    from types import SimpleNamespace
+
+    from agent.chat_completion_helpers import _WIRE_ACCOUNT_KEY_FNS
+
+    scheme, _, token = str(authorization or "").partition(" ")
+    if scheme.lower() != "bearer":
+        return {}
+    sent = SimpleNamespace(api_key=token.strip())
+    return {lane: key_of(sent) for lane, key_of in _WIRE_ACCOUNT_KEY_FNS.items()}
+
+
 class _AuxRoute:
     """One auxiliary call's harness route id and what the WIRE saw.
 
@@ -1134,7 +1147,7 @@ class _AuxRoute:
     relay answer with its own ``x-pool-route-id``.
     """
 
-    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id")
+    __slots__ = ("route_id", "offered_to", "wire", "served_by", "origin", "cpa_trace_id", "accounts")
 
     def __init__(self):
         self.route_id = mint_harness_route_id()
@@ -1146,6 +1159,13 @@ class _AuxRoute:
         # t_0f6922db: the origin the served request was SENT to (request URL), same rule.
         self.origin = None
         self.cpa_trace_id = None   # X-Cpa-Trace-Id of the served response, same rule
+        self.accounts = {}   # t_ca19ebab: _sent_accounts of the served request, same rule; never the token
+
+    def served_route(self, route_info):
+        """``route_info`` plus the origin that answered and, on a direct sign-in lane (Codex, xAI: no relay names a
+        seat), the account the served request signed in with."""
+        lane = str(route_info.get("provider") or "").strip().lower()
+        return dict(route_info, receipt_origin=self.origin, wire_sub_key=self.accounts.get(lane))
 
     def _trusted_relay(self, provider):
         p = str(provider or "").strip().lower()
@@ -1224,6 +1244,7 @@ def aux_route_headers(provider, base_url=None) -> dict:
         route.served_by = None
         route.origin = None
         route.cpa_trace_id = None
+        route.accounts = {}
         p = provider.strip().lower() if isinstance(provider, str) else ""
         if not (takes_aux_route_id(p) or direct_pinned_face(p, base_url)):
             return {}
@@ -1255,6 +1276,7 @@ def note_aux_http_response(response) -> None:
         route.origin = _relay_origin(getattr(request, "url", None)) if request is not None else None
         route.served_by = (getattr(response, "headers", None) or {}).get(_POOL_SERVED_BY_HEADER) or None
         route.cpa_trace_id = (getattr(response, "headers", None) or {}).get(CPA_TRACE_HEADER) or None
+        route.accounts = _sent_accounts(req_headers.get("authorization"))
     except Exception:
         return
 
