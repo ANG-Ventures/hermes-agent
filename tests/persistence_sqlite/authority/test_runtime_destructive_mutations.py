@@ -73,6 +73,7 @@ def test_delete_of_compressed_logical_root_retires_every_physical_continuation(s
                                            expected_revision=0, expected_generation=0, operation='delete', payload={})
     assert set(receipt['deleted_ids']) == {'root', 'child'}
     assert get_session(holder, 'child') is None
+    assert store.maintenance.drop_deleted_rows(budget_s=60)
     assert get_messages_as_conversation(holder, 'child') == []
     assert store.routing.load_routing_entries() == {}
 

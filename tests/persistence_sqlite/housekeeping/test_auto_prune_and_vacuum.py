@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from persistence.housekeeping.maintenance import PruneResult
+from persistence.sqlite.conversation._store.deleted_rows import drop_deleted_rows
 from persistence.sqlite.conversation._store.messages import append_message
 from persistence.sqlite.conversation._store.sessions import create_session, delete_session, end_session, get_session
 from session_retention import run_auto_prune_and_vacuum
@@ -148,6 +149,7 @@ class TestVacuum:
 
         for i in range(6):
             delete_session(db, f"bulk{i}", media_root=MEDIA_ROOT)
+        assert drop_deleted_rows(db, 60)
         db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         sparse = admin.freelist_ratio()
         assert sparse is not None and sparse > AUTO_VACUUM_MIN_FREELIST_RATIO

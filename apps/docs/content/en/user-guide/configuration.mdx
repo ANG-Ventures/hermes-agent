@@ -1517,6 +1517,19 @@ Only the root agent's `config.yaml` sets it. A change takes effect at once, with
 gateway logs how often it built each agent's secrets and how often it used the kept ones
 (`secret snapshots in 600 s (built/kept)`).
 
+## Skin Watcher
+
+A gateway with an open Desktop, web or TUI client looks at the `display.skin` of every agent it serves twice a second,
+so a skin changed from another process repaints at once. It checks the time and size of each `config.yaml` and reads
+the file again only when they changed. A `display.skin` written as `${VAR}` is read every time.
+
+```yaml
+gateway:
+  skin_watch_stat_first: true   # default; false reads every config on every pass
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart.
+
 ## Gateway Restart Drain
 
 When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final

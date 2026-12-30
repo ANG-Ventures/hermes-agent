@@ -72,3 +72,15 @@ def test_non_permission_failures_propagate(tmp_path, monkeypatch):
 
     assert excinfo.value.errno == 39
     assert len(attempts) == 1  # no second attempt for a non-permission failure
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root reads 0000")
+def test_removes_an_unreadable_directory(tmp_path):
+    locked = tmp_path / "tree" / "sub" / "locked"
+    locked.mkdir(parents=True)
+    (locked / "file").write_text("x", encoding="utf-8")
+    locked.chmod(0)
+
+    rmtree_readonly(tmp_path / "tree")
+    assert not (tmp_path / "tree").exists()

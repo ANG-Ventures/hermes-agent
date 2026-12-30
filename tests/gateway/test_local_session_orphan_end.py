@@ -485,7 +485,7 @@ async def test_a_killed_oneshot_client_stops_its_running_turn(tmp_path, monkeypa
         await release.wait()
         return 'done'
 
-    async def interrupt(self, ref, params):
+    async def interrupt(self, ref, params, *, cause):
         stops.append(params['execution_generation'])
         release.set()
     monkeypatch.setattr(finite, 'execute_finite_admission', execute)
@@ -525,7 +525,7 @@ async def test_a_new_viewer_attaching_during_oneshot_teardown_keeps_the_turn_run
         await release.wait()
         return 'done'
 
-    async def interrupt(self, ref, params):
+    async def interrupt(self, ref, params, *, cause):
         stops.append(params['execution_generation'])
         release.set()
 

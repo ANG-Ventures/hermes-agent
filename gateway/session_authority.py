@@ -109,6 +109,8 @@ class LiveSession:
     handed_off_generation: int | None = None
     # ``(generation, cause)`` of the last turn that was stopped (``run_runtime.note_stop``): its first cause wins.
     stop_cause: tuple | None = None
+    # The thread writing that cause: the turn's end is written after it (``run_runtime.await_stop_write``).
+    stop_write: threading.Thread | None = None
     # ``(revision key, payload)`` of the last ``session.context_breakdown``: Desktop re-polls it on
     # every idle mount and reconnect, and a rebuild walks the whole stored transcript (#140667).
     context_breakdown: tuple | None = None

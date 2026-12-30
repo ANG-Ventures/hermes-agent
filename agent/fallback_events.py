@@ -125,8 +125,7 @@ _TEXT_TABLE: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
               "timed out")),
     ("pool_pressure", ("pool at capacity", "burn-in", "burn in",
                        "per-minute ceiling", "newly-activated",
-                       "share ceiling", "overloaded", "capacity",
-                       "overflow_exhausted")),
+                       "share ceiling", "overloaded", "capacity")),
     # "You're out of extra usage" (HTTP 400, t_f00f05bd) is this seat's
     # overage wall, not a malformed request; the third-party-apps 400 above
     # matches auth first and never reaches this row. The model-cap sentence
@@ -161,7 +160,6 @@ RELAY_SYNTHETIC_HOP: Dict[str, str] = {
     "client cancelled": "relay",
     "pool dispatch error": "relay",
     "upstream capacity unavailable for the requested model": "relay",
-    "overflow_exhausted": "relay",
     "no eligible sub": "relay",
     "confirm probe failed": "relay->bridge",
     "no box could serve /v1/models": "relay->bridge",

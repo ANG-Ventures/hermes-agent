@@ -132,11 +132,36 @@ def refuse_parked_route(adapter, source, profile, reply_to=None):
     logger.warning(
         '[%s] Refusing inbound event for %s: routed profile %r on %s is parked (reason=profile_parked); '
         'nothing was admitted, a resend notice to the sender is scheduled', name, chat_id, profile, platform)
+    _schedule_refusal(adapter, source, reply_to or getattr(source, 'message_id', None))
+
+
+def refuse_unnamed_chat(adapter, event):
+    """Refuse a person's message in a chat whose conversation cannot be looked up now
+    (:mod:`gateway.conversation_outage`), as :func:`refuse_parked_route` does and with its notice."""
+    from gateway.platforms.helpers import sender_may_see_activity
+    source = event.source
+    name, chat_id = getattr(adapter, 'name', '?'), source.chat_id
+    scope = _retryable_ingress.get()
+    if scope is not None and scope.open:
+        scope.refused = True
+        how = 'the delivery is answered retryably'
+    elif not sender_may_see_activity(adapter, event):
+        how = 'its sender is not authorized and is not told'
+    elif not _notice_due(adapter, 'conversation', source.platform.value, chat_id):
+        how = 'the chat was already told'
+    else:
+        how = 'a resend notice to the sender is scheduled'
+        _schedule_refusal(adapter, source, event.message_id or getattr(source, 'message_id', None))
+    logger.warning('[%s] Refusing inbound event for %s: its conversation cannot be looked up '
+                   '(reason=conversation_store); nothing was admitted, %s', name, chat_id, how)
+
+
+def _schedule_refusal(adapter, source, reply_to):
     try:
-        task = asyncio.get_running_loop().create_task(
-            _send_refusal(adapter, source, reply_to or getattr(source, 'message_id', None)))
+        task = asyncio.get_running_loop().create_task(_send_refusal(adapter, source, reply_to))
     except RuntimeError:
-        logger.warning('[%s] Could not refuse the parked-profile event for %s: no running loop', name, chat_id)
+        logger.warning('[%s] Could not refuse the event for %s: no running loop',
+                       getattr(adapter, 'name', '?'), getattr(source, 'chat_id', '?'))
         return
     tasks = getattr(adapter, '_background_tasks', None)
     if isinstance(tasks, set):
@@ -154,9 +179,9 @@ async def _send_refusal(adapter, source, reply_to):
         result = await adapter.send(source.chat_id, PARKED_ROUTE_NOTICE, reply_to=reply_to, metadata=metadata)
         if getattr(result, 'success', True) is False:
             # Safe fields only: the raw ``error`` can echo tokens or message content.
-            logger.warning('[%s] The parked-profile refusal to %s was not delivered (error_kind=%s, retryable=%s)',
+            logger.warning('[%s] The refusal to %s was not delivered (error_kind=%s, retryable=%s)',
                            getattr(adapter, 'name', '?'), getattr(source, 'chat_id', '?'),
                            getattr(result, 'error_kind', None), getattr(result, 'retryable', None))
     except Exception:
-        logger.warning('[%s] Could not send the parked-profile refusal to %s',
+        logger.warning('[%s] Could not send the refusal to %s',
                        getattr(adapter, 'name', '?'), getattr(source, 'chat_id', '?'), exc_info=True)

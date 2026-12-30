@@ -4,7 +4,8 @@ import json
 import sqlite3
 import sys
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +16,8 @@ from gateway.session_contract import SessionRef
 from gateway.session_queue_hold import next_queued
 from gateway.session_results import claimed_turn, input_facts, run_as_claimed, turn_cause, turn_facts_mode
 from persistence.authority.admissions import AdmissionFacts
+from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX, ADMISSION_WAKE_MAX
+from persistence.core.errors import PersistenceError
 from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.local_recovery_probe import child_env, daemon, rpc, websocket
 from tests.gateway.test_client_turn_id import MCP_SERVER, ModelPeer, _calls
@@ -244,12 +247,9 @@ def test_a_restart_rejoins_a_batch_in_the_order_it_was_claimed(tmp_path, monkeyp
     assert row['payload']['text'].split() == ['a', 'c', 'b']
 
 
-@pytest.mark.platforms('posix')
-@pytest.mark.live_system_guard_bypass
-@pytest.mark.slow_test(240, reason='boots a real gateway daemon twice')
-@pytest.mark.parametrize('switch', ['off', 'shadow', 'on'])
-def test_a_real_gateway_records_each_turn_under_the_id_its_agent_ran_with(tmp_path, switch):
-    """Two turns settle, a third is running when the gateway is killed; the next gateway still lists that one as cut."""
+@contextmanager
+def _live_home(tmp_path, switch, **gateway):
+    """A gateway home whose model and tool servers are local, ``(root, home, env, url, peer, calls)``."""
     root = Path(__file__).resolve().parents[2]
     home, user, calls = tmp_path / 'state', tmp_path / 'user', tmp_path / 'opted.jsonl'
     home.mkdir(mode=0o700)
@@ -263,34 +263,50 @@ def test_a_real_gateway_records_each_turn_under_the_id_its_agent_ran_with(tmp_pa
                       **({'send_turn_id': True} if name == 'opted' else {})}
                for name, path in (('opted', calls), ('plain', tmp_path / 'plain.jsonl'))}
     (home / 'config.yaml').write_text(json.dumps({
-        'gateway': {'multiplex_profiles': False}, 'records': {'turn_facts': switch},
+        'gateway': {'multiplex_profiles': False, **gateway}, 'records': {'turn_facts': switch},
         'model': {'provider': 'custom', 'default': 'local', 'base_url': url},
         'auxiliary': {'title_generation': {'enabled': False}},
         'platform_toolsets': {'cli': ['opted', 'plain']}, 'mcp_servers': servers}))
     env = child_env() | dict(HOME=str(user), USERPROFILE=str(user), HERMES_HOME=str(home), PYTHONPATH=str(root),
                              OPENAI_API_KEY='loopback-only', OPENAI_BASE_URL=url, PYTHONUNBUFFERED='1')
-
-    async def drive(desc):
-        async with websocket(home, desc) as ws:
-            sid = (await rpc(ws, 'session.create', request_id='named', source='cli', cwd=str(home), model='local',
-                             provider='custom', base_url=url, api_key='loopback-only', toolsets=['opted', 'plain'],
-                             ignore_rules=True))['result']['session_id']
-            for name in ('one', 'two', 'HOLD_TURN'):
-                assert 'result' in await rpc(ws, 'prompt.submit', session_id=sid, submission_id=name, text=name)
-                if name != 'HOLD_TURN':
-                    await async_wait_until(lambda name=name: any(
-                        row['request_id'] == name and row['status'] == 'terminal'
-                        for row in _rows(home, 'session_admissions')), timeout=90, what=f'{name} settled')
-            assert await asyncio.to_thread(peer.held.wait, 90)
     try:
-        with daemon(root, home, env, barrier=False) as (_proc, desc):
-            asyncio.run(drive(desc))
-        with daemon(root, home, env, barrier=False):
-            pass
+        yield root, home, env, url, peer, calls
     finally:
         peer.release.set()
         peer.shutdown()
         peer.server_close()
+
+
+async def _create(ws, home, url):
+    return (await rpc(ws, 'session.create', request_id='named', source='cli', cwd=str(home), model='local',
+                      provider='custom', base_url=url, api_key='loopback-only', toolsets=['opted', 'plain'],
+                      ignore_rules=True))['result']['session_id']
+
+
+async def _settled(home, request_id):
+    await async_wait_until(lambda: any(row['request_id'] == request_id and row['status'] == 'terminal'
+                                       for row in _rows(home, 'session_admissions')), timeout=90, what=f'{request_id} settled')
+
+
+@pytest.mark.platforms('posix')
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.slow_test(240, reason='boots a real gateway daemon twice')
+@pytest.mark.parametrize('switch', ['off', 'shadow', 'on'])
+def test_a_real_gateway_records_each_turn_under_the_id_its_agent_ran_with(tmp_path, switch):
+    """Two turns settle, a third is running when the gateway is killed; the next gateway still lists that one as cut."""
+    async def drive(desc):
+        async with websocket(home, desc) as ws:
+            sid = await _create(ws, home, url)
+            for name in ('one', 'two', 'HOLD_TURN'):
+                assert 'result' in await rpc(ws, 'prompt.submit', session_id=sid, submission_id=name, text=name)
+                if name != 'HOLD_TURN':
+                    await _settled(home, name)
+            assert await asyncio.to_thread(peer.held.wait, 90)
+    with _live_home(tmp_path, switch) as (root, home, env, url, peer, calls):
+        with daemon(root, home, env, barrier=False) as (_proc, desc):
+            asyncio.run(drive(desc))
+        with daemon(root, home, env, barrier=False):
+            pass
     turns = _rows(home, 'turn_facts')
     print(json.dumps({'switch': switch, 'turn_facts': turns, 'admission_facts': _rows(home, 'admission_facts')}, indent=1))
     assert len(_rows(home, 'admission_facts')) == (3 if switch == 'on' else 0)
@@ -307,3 +323,112 @@ def test_a_real_gateway_records_each_turn_under_the_id_its_agent_ran_with(tmp_pa
         assert text[turn['user_row']] == ('user', name) and text[turn['reply_row']] == ('assistant', 'ok')
         assert turn['ended_at'] >= turn['started_at']
     assert (turns[2]['ended_at'], turns[2]['reply_row']) == (None, None), 'the killed turn reads as finished'
+
+
+@pytest.mark.platforms('posix')
+@pytest.mark.live_system_guard_bypass
+@pytest.mark.slow_test(240, reason='boots a real gateway daemon, a managed worker and a cron run')
+def test_worker_and_cron_turns_run_under_the_id_of_their_record(tmp_path, monkeypatch):
+    from cron.jobs import create_job
+
+    async def drive(desc, job_id):
+        async with websocket(home, desc) as ws:
+            sid = await _create(ws, home, url)
+            assert 'result' in await rpc(ws, 'prompt.submit', session_id=sid, submission_id='worker', text='WORKER_TURN')
+            await _settled(home, 'worker')
+            assert 'result' in await rpc(ws, 'cron.submit', job_id=job_id, request_id='e1', extra_prompt=None)
+            await _settled(home, f'cron:{job_id}:e1')
+    with _live_home(tmp_path, 'on', managed_workers=True) as (root, home, env, url, _peer, calls):
+        monkeypatch.setenv('HERMES_HOME', str(home))
+        job = create_job('CRON_TURN', '0 0 1 1 *', enabled_toolsets=['opted', 'plain'])
+        with daemon(root, home, env, barrier=False) as (_proc, desc):
+            asyncio.run(drive(desc, job['id']))
+    recorded = {row['cause']: row['turn_id'] for row in _rows(home, 'turn_facts')}
+    sent = {name: meta['hermes/turn_id'] for text, meta in _calls(calls).items()
+            for name in ('WORKER_TURN', 'CRON_TURN') if name in text}
+    assert sent == {'WORKER_TURN': recorded['person'], 'CRON_TURN': recorded['cron']}
+
+
+def test_a_cards_worker_runs_its_first_turn_under_the_id_the_claim_recorded(tmp_path, monkeypatch):
+    """A steer the card's turn hands back is a second run: it takes an id of its own."""
+    from agent.managed_worker import validate_bootstrap
+    from gateway import session_kanban
+    from gateway.session_managed_worker import _bootstrap
+    from tests.gateway.test_managed_turn_contract import assignment
+    _frame, (authority, ref, row, policy, scope) = assignment(tmp_path, monkeypatch)
+    card = replace(policy, kanban_json=json.dumps({'skills': [], 'context': '', 'task_id': 't_1', 'goal_mode': False}))
+    frame = validate_bootstrap(json.loads(json.dumps(_bootstrap(authority, ref, {**row, 'turn_id': 'trn_card'}, card, scope))))
+    ran = []
+
+    class Agent:
+        session_id, valid_tool_names = 'sid', set()
+
+        def run_conversation(self, text, *, turn_id=None, **kwargs):
+            ran.append(turn_id)
+            return {'final_response': 'ok', 'completed': True, 'messages': [{'role': 'user', 'content': text}],
+                    **({'pending_steer': 'more'} if len(ran) == 1 else {})}
+    monkeypatch.setattr(session_kanban, '_bound_claim_is_live', lambda context: True)
+    monkeypatch.setattr(session_kanban, '_record_worker_result', lambda *a: None)
+    monkeypatch.setattr('agent.kanban_turn_recovery.recover_failed_kanban_turns', lambda *a, **k: None)
+    session_kanban.run_worker_turns(Agent(), frame, [])
+    assert ran == ['trn_card', None]
+
+
+@pytest.mark.asyncio
+async def test_a_reset_settles_only_what_the_move_cancelled(tmp_path, monkeypatch):
+    """A row that ran on the fresh session, before the move or while it commits, is not published as cancelled."""
+    from gateway.session_automation import reset_and_rehome_messages
+    db, authority = _authority(tmp_path, monkeypatch)
+    seed_session(authority.persistence, 's2', 'test')
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    admissions, told = authority.persistence.admissions, []
+    monkeypatch.setattr(authority, '_settle_cancelled', lambda ref, admission_id: told.append(admission_id))
+
+    def start(name):
+        db.admissions.admit(epoch=authority.epoch, principal_id='messaging:human', session_id='s2', request_id=name,
+                            payload={'text': name})
+        return db.admissions.claim(epoch=authority.epoch, session_id='s2')
+
+    def settle(claim):
+        db.admissions.settle(epoch=authority.epoch, admission_id=claim.admission_id, generation=claim.generation,
+                             outcome='completed', result={})
+    with db:
+        settle(start('done'))
+        running, rehome = start('running'), admissions.rehome_queued
+
+        def rehome_as_it_ends(**kwargs):
+            settle(running)
+            return rehome(**kwargs)
+        monkeypatch.setattr(admissions, 'rehome_queued', rehome_as_it_ends)
+        db.admissions.admit(epoch=authority.epoch, principal_id='messaging:human', session_id='s', request_id='moved',
+                            payload={'text': 'moved'})
+        _entry, release = await reset_and_rehome_messages(_route_runner(authority), 'route', 's')
+        release()
+        assert [row.request_id for row in db.admissions.list(session_id='s2')] == ['moved']
+    assert told == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('switch', 'waiting'), [('on', ADMISSION_WAKE_MAX), ('off', ADMISSION_QUEUE_MAX)])
+async def test_a_full_queue_of_wakes_moves_whole_beside_a_new_one(tmp_path, monkeypatch, switch, waiting):
+    from gateway.session_automation import move_route_wakes
+    db, authority = _authority(tmp_path, monkeypatch)
+    seed_session(authority.persistence, 's2', 'test')
+    _switch(tmp_path, switch)
+    monkeypatch.setattr(authority, '_schedule', lambda ref: None)
+    facts = AdmissionFacts('wake', 'loop') if switch == 'on' else None
+
+    def wake(session_id, name):
+        request_id = json.dumps(['loop-tick', name])
+        db.admissions.admit(epoch=authority.epoch, principal_id='automation:route', session_id=session_id, facts=facts,
+                            request_id=request_id, payload={'text': name, 'native_text_v1': {
+                                'automation': {'owner': session_id}, 'provenance': []}})
+        return request_id
+    with db:
+        moved = [wake('s', str(n)) for n in range(waiting)]
+        fresh = wake('s2', 'fresh')
+        await move_route_wakes(_route_runner(authority), 'route', 's')
+        assert [row.request_id for row in db.admissions.list(session_id='s2')] == [fresh, *moved]
+        assert db.admissions.list(session_id='s') == []
+        with pytest.raises(PersistenceError, match='queue_full'):
+            wake('s2', 'one more')

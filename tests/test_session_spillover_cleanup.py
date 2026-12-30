@@ -15,7 +15,7 @@ import pytest
 
 from gateway.session_ingress_media import native_inputs_root
 from persistence_assembly import open_persistence, profile_scope
-from session_retention import collect_retired_media
+import session_retention
 from tests.fixtures.storage_holder import raw_holder
 from tests.fixtures.storage_seed import seed_messages, seed_session
 from tools.results import (
@@ -52,6 +52,12 @@ def _pointer(home, name, size=150_000):
     return _build_persisted_message(
         preview="preview", has_more=True, original_size=size,
         file_path=str(home / "cache" / "spillover" / name))
+
+
+def collect_retired_media(db, home):
+    """What a caller does after the verb: the chat's rows, which name the archives, go first."""
+    db.maintenance.drop_deleted_rows(budget_s=60)
+    session_retention.collect_retired_media(db, home)
 
 
 def _media_root():

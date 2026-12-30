@@ -67,6 +67,7 @@ def test_a_swept_session_restores_once_its_fence_ages_out(db, store):
     exported = to_legacy_export_dict(store.maintenance.export_session('swept'))
     end_session(db, 'swept', 'test')
     assert store.maintenance.prune_sessions(older_than_days=None, media_root=MEDIA_ROOT).count == 1
+    assert store.maintenance.drop_deleted_rows(budget_s=60)
     db._execute_write(lambda conn: prune_retired_tombstones(conn, older_than=0))
     assert store.maintenance.import_sessions([exported]).imported == 1
     assert get_session(db, 'swept') is not None
