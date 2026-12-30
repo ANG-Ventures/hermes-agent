@@ -220,23 +220,23 @@ def _legacy_block(payload: Optional[dict]) -> Optional[str]:
 
 def machine_comment(author: Any, actor_sid: Any, *, conn: sqlite3.Connection, task_id: str,
                     comment_id: Any, mode: str) -> bool:
+    """By the comment's stamp, read on this board only. Today's name rule answers without one (from before the switch,
+    or archived since), and for a worker of another card: nobody else reads that note. A worker's on its own card is quiet."""
     from hermes_cli import kanban_actors
 
     if mode != "off" and comment_id:
         try:
-            # Read the exact columns on this board, not the archive. The public
-            # Comment model omits actor stamps; this accessor preserves them.
             from hermes_cli.kanban_archive_read import archived_comments
-
-            cid = int(comment_id)
-            row = archived_comments(conn, [cid]).get(cid, {})
+            # The public Comment model omits actor stamps; this accessor preserves them.
+            row = next(iter(archived_comments(conn, [int(comment_id)]).values()), {})
         except (sqlite3.Error, OverflowError, TypeError, ValueError):
             row = {}
         kind, proof = row.get("actor_kind"), row.get("actor_proof")
         if row.get("task_id") == task_id and kind in kanban_actors.KINDS and proof in kanban_actors.PROOFS:
             typed = kind in ("automation", "worker") or proof in ("run", "cron")
+            others_worker = proof == "run" and kind != "automation" and row.get("run_id") is None
             # An unproven operator claim cannot clear the legacy machine filter.
-            if typed or (kind != "unknown" and proof != "none"):
+            if not others_worker and (typed or (kind != "unknown" and proof != "none")):
                 if mode == "on":
                     return typed
                 legacy = _legacy_machine_comment(author, actor_sid)

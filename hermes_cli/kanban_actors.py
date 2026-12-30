@@ -9,6 +9,7 @@ import argparse
 from collections import Counter
 from contextlib import closing, nullcontext
 import json
+import logging
 import math
 import os
 import re
@@ -19,6 +20,8 @@ from typing import NamedTuple, Optional
 
 from hermes_constants import named_profile_is_live
 from hermes_cli import kanban_records as records, record_switch
+
+_log = logging.getLogger(__name__)
 
 SCHEMA = 1
 KINDS = ("person", "operator_agent", "worker", "automation", "external", "unknown")
@@ -93,7 +96,8 @@ def _split(label) -> tuple:
     return s, not unverified and (bool(grant) or not child)
 
 
-def _is_label(x) -> bool:
+def is_label(x) -> bool:
+    """A lower-case label as the registry lists it: no ``unverified:``, ``[grant:...]`` or ``(subagent)``."""
     return isinstance(x, str) and bool(x) and _split(x) == (x, True)
 
 
@@ -101,7 +105,7 @@ def _row(row) -> tuple:
     if not isinstance(row, dict) or set(row) != FIELDS:
         raise RegistryError("a row needs exactly the fields {}: {!r}".format(", ".join(sorted(FIELDS)), row))
     aid, kind, aliases = row["id"], row["kind"], row["aliases"]
-    if not isinstance(aliases, list) or not all(_is_label(x) for x in [aid, *aliases]):
+    if not isinstance(aliases, list) or not all(is_label(x) for x in [aid, *aliases]):
         raise RegistryError(f"{aid!r}: id and aliases must be lower-case labels with no kernel decoration")
     if kind not in LISTED_KINDS:
         raise RegistryError("{}: kind {!r} is not one of {} (a worker is an installed profile)".format(aid, kind, ", ".join(LISTED_KINDS)))
@@ -111,7 +115,7 @@ def _row(row) -> tuple:
         raise RegistryError(f"{aid}: automation can not be an operator")
     if kind != "operator_agent" and row["spawnable"]:
         raise RegistryError(f"{aid}: a {kind} can not be spawnable")
-    if row["assignee_label"] is not None and not _is_label(row["assignee_label"]):
+    if row["assignee_label"] is not None and not is_label(row["assignee_label"]):
         raise RegistryError(f"{aid}: assignee_label must be a label or null")
     return Actor(aid, kind, row["operator"], row["spawnable"], row["assignee_label"]), aliases
 
@@ -128,14 +132,22 @@ def load(path) -> Registry:
     rows, prefixes = doc.get("actors"), doc.get("external_prefixes")
     if not isinstance(rows, list) or not rows:
         raise RegistryError("actors must be a non-empty list")
-    if not isinstance(prefixes, list) or not all(_is_label(p) and p.endswith(":") for p in prefixes):
+    if not isinstance(prefixes, list) or not all(is_label(p) and p.endswith(":") for p in prefixes):
         raise RegistryError("external_prefixes must be a list of lower-case prefixes ending in ':'")
     return _index([_row(r) for r in rows], prefixes)
 
 
 @lru_cache(maxsize=4)
-def _cached(path, stamp):
-    return load(path)
+def _cached(path, stamp) -> Optional[Registry]:
+    """One parse per version of the file, also of a malformed one (None). A file that could not be opened is asked
+    again: that can pass without the file changing."""
+    try:
+        return load(path)
+    except RegistryError as exc:
+        if isinstance(exc.__cause__, OSError):
+            raise
+        _log.warning("actor registry %s is not usable, only the operators are known: %s", path, exc)
+        return None
 
 
 def resolve(label) -> Actor:
@@ -149,13 +161,15 @@ def resolve(label) -> Actor:
     except (OSError, RegistryError):
         registry = None
     bare, authority = _split(label)
-    actor = (registry or FALLBACK).by_label.get(bare)
+    # A registry that leaves an operator's row out does not take the operator's authority away: every card would strand.
+    actor = (registry.by_label.get(bare) if registry else None) or FALLBACK.by_label.get(bare)
     if actor is not None:
         return actor if authority else replace(actor, operator=False)
     if registry is not None:
         if any(bare.startswith(p) and bare != p for p in registry.external_prefixes):
             return Actor(bare, "external", False, False, None)
-        if re.fullmatch(r"[a-z0-9][a-z0-9_-]*", bare) and named_profile_is_live(root / "profiles" / bare):
+        # The length of a profile name. Python 3.11 raises on a path component that is too long; 3.14 answers False.
+        if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", bare) and named_profile_is_live(root / "profiles" / bare):
             return Actor(bare, "worker", False, True, bare)
     return Actor(bare, "unknown", False, False, None)
 
@@ -312,8 +326,12 @@ def _historical_proof(conn, task_id, payload, run_id, author, grant_id, cron_job
 
 
 def backfill(conn, *, apply=False):
-    """Count or fill missing stamps only. Already stamped rows (including replay) stand."""
+    """Count or fill missing stamps only. Already stamped rows (including replay) stand.
+
+    A ruling author's comment with nothing to prove it stays unstamped: that is how ``find_ruled_parent`` knows a
+    ruling from before the switch, and a 'none' here would take it back."""
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_worker_policy import RULING_AUTHORS
 
     if apply and record_switch.mode("actors") == "off":
         raise ValueError("enable records.actors before applying")
@@ -346,6 +364,8 @@ def backfill(conn, *, apply=False):
                 "WHERE t.status NOT IN ('done','archived') AND c.actor_proof IS NULL"):
             payload, run = events.get((tid, cid), ({}, None))
             proof = _historical_proof(conn, tid, payload, run, author, grant, job)
+            if proof == "none" and author.lower() in RULING_AUTHORS:
+                continue
             fields = _fields(author, resolve(author), proof)
             counts[f"{fields[1]}/{proof}"] += 1
             if apply:

@@ -492,6 +492,11 @@
    "why": "prefilter on PROSE/JSON (no identifier key in the pattern; the literal is a constant marker); every matched row is re-parsed and checked exactly in Python.",
    "where": "hermes_cli/kanban_terminal_pending.py:86 approve_head"
   },
+  "hermes_cli/kanban_records_schema.py::mark_imported::sql::lower(author) IN::conn.execute(\"UPDATE task_comments SET actor_proof = 'none' WHERE actor_proof IS NOT NULL OR \"": {
+   "verdict": "kept",
+   "why": "the same fold as kanban_worker_policy.find_ruled_parent, whose reader this must cover: an imported comment by `Apollo` left unstamped would be read there as a ruling from before the actors switch.",
+   "where": "hermes_cli/kanban_records_schema.py:524 mark_imported"
+  },
   "hermes_cli/kanban_worker_policy.py::find_ruled_parent::sql::lower(author) IN::f\"SELECT {fields} FROM task_comments WHERE task_id = ? AND \"": {
    "verdict": "kept",
    "why": "comment authors are display labels, not keys: live boards carry `Apollo` (37 rows on default, 13 on others, 2026-10-12) for the ruling author `apollo`; byte-exact would silently stop honouring those rulings.",
