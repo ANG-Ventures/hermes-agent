@@ -1,0 +1,146 @@
+"""A skill written in this process costs the next new session that skill, not all of them (t_23b7c3c2).
+
+In the live gateway some session called ``skill_manage`` every 95 s. Each call threw the kept index and every file
+digest away, so 79 of 82 slow prompt builds read ~2,100 skill files again on the turn, 8 s each.
+"""
+import json
+import os
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from agent import prompt_builder as pb, skills_refresh
+from agent.system_prompt import _skills_prompt
+from tests.tools.test_skill_search import _write_skill
+from tools import skill_manager_tool
+
+
+@pytest.fixture
+def shared(tmp_path, monkeypatch):
+    """A profile with one local skill and two shared folders, as last seen by two passes; no pass runs by itself."""
+    monkeypatch.setattr(skills_refresh, "_loop", lambda: None)
+    home = tmp_path / "home"
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    one, two = tmp_path / "one", tmp_path / "two"
+    _write_skill(home / "skills", "notes", "local-notes", "Take notes.")
+    for n in range(4):
+        _write_skill(one, "ops", f"ops-{n}", f"Operate {n}.")
+        _write_skill(two, "art", f"art-{n}", f"Draw {n}.")
+    (home / "config.yaml").write_text(f"skills:\n  external_dirs:\n    - {one}\n    - {two}\n", encoding="utf-8")
+    skills_refresh.clear()
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    _index(), _index("subagent")
+    skills_refresh.refresh()
+    skills_refresh.refresh()  # answered from the render cache: it must leave the next session as much as the first
+    return one
+
+
+def _index(platform="discord", *promoted) -> str:
+    return _skills_prompt(SimpleNamespace(
+        valid_tool_names={"skills_list", "skill_view", "skill_manage"}, platform=platform, provider="openrouter",
+        api_mode="chat_completions", session_id="s1", _delegate_skills=promoted)) or ""
+
+
+def _from_scratch(*args):
+    """The index as a process that kept nothing builds it."""
+    skills_refresh.clear()
+    pb.clear_skills_system_prompt_cache(clear_snapshot=True)
+    return _index(*args)
+
+
+def _manage(action, name, **args):
+    result = json.loads(skill_manager_tool.skill_manage(action, name, **args))
+    assert result["success"], result
+
+
+def _content(name, description, body="Steps."):
+    return f"---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n\n{body}\n"
+
+
+@pytest.fixture
+def skill_reads(shared, monkeypatch):
+    """Skill folders and files this thread asked the filesystem about."""
+    seen, me = [], threading.current_thread()
+
+    def spy(name):
+        real = getattr(os, name)
+
+        def call(path=".", *args, **kwargs):
+            if threading.current_thread() is me and not isinstance(path, int) and os.path.basename(
+                    os.path.dirname(path := os.fspath(path))) in {"ops", "art", *(f"{k}-{n}" for k in ("ops", "art") for n in range(4))}:
+                seen.append(path)
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(os, name, call)
+    for name in ("stat", "lstat", "scandir"):
+        spy(name)
+    return seen
+
+
+def test_a_new_kind_of_session_reads_no_shared_skill(skill_reads):
+    skill_reads.clear()
+    assert "ops-1: Operate 1." in _index("subagent", "ops-1")
+    assert skill_reads == []
+
+
+@pytest.mark.parametrize("write", [
+    lambda: _manage("patch", "ops-1", old_string="# ops-1", new_string="# ops-1 again"),
+    lambda: _manage("write_file", "ops-1", file_path="references/more.md", file_content="More."),
+], ids=["body", "reference"])
+def test_a_write_that_changes_no_row_leaves_the_kept_index(skill_reads, write, monkeypatch):
+    before = _index()
+    write()
+    monkeypatch.setattr(pb, "build_skills_system_prompt", lambda **_: pytest.fail("worked out again"))
+    skill_reads.clear()
+    assert _index() == before
+    assert skill_reads == []
+
+
+def test_after_a_changed_description_only_that_skill_is_read(skill_reads):
+    _index()
+    _manage("edit", "ops-1", content=_content("ops-1", "Use when operating one."))
+    _manage("edit", "ops-1", content=_content("ops-1", "Use when operating it."))
+    skill_reads.clear()
+    for args in ((), ("subagent", "ops-1")):
+        assert "ops-1: Use when operating it." in _index(*args)
+    assert not [path for path in skill_reads if "ops-1" not in path]
+
+
+@pytest.mark.parametrize("write", [
+    lambda: _manage("edit", "ops-1", content=_content("ops-1", "Use when operating it.")),
+    lambda: _manage("edit", "ops-1", content=_content("renamed", "Use when operating it.")),
+    lambda: _manage("edit", "ops-1", content=_content("art-1", "Use when two share a name.")),
+    lambda: _manage("create", "fresh", content=_content("fresh", "Use when new."), category="ops"),
+    lambda: _manage("delete", "ops-1"),
+    lambda: _manage("delete", "local-notes"),
+], ids=["description", "renamed", "name taken", "create", "delete", "delete local"])
+def test_the_index_after_a_write_is_the_one_built_from_scratch(shared, write):
+    before = _index()
+    write()
+    kept = _index(), _index("subagent", "ops-2")
+    assert kept[0] != before
+    assert kept == (_from_scratch(), _from_scratch("subagent", "ops-2"))
+
+
+def test_a_write_during_a_pass_is_not_lost_when_the_pass_ends(shared, monkeypatch):
+    real, wrote = pb.build_skills_system_prompt, []
+
+    def build(**kwargs):
+        text = real(**kwargs)
+        if not wrote:
+            wrote.append(_manage("edit", "ops-1", content=_content("ops-1", "Use when operating it.")))
+        return text
+    monkeypatch.setattr(pb, "build_skills_system_prompt", build)
+    _index()  # the pass works an answer out the way its newest caller would
+    skills_refresh.refresh()
+    assert wrote and "ops-1: Use when operating it." in _index()
+    assert "ops-1: Use when operating it." in _index("subagent", "ops-1")
+
+
+def test_a_row_edited_behind_a_later_write_is_not_taken_for_unchanged(shared):
+    """Another program changes the row, then a write here changes only the body."""
+    skill = shared / "ops" / "ops-1" / "SKILL.md"
+    _index()
+    skill.write_text(_content("ops-1", "Use when edited by hand."), encoding="utf-8")
+    _manage("patch", "ops-1", old_string="Steps.", new_string="Other steps.")
+    assert "ops-1: Use when edited by hand." in _index()

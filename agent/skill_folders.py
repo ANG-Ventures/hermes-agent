@@ -6,10 +6,14 @@ build (t_6ee5ae02). Here an unchanged folder costs one ``stat``.
 """
 from __future__ import annotations
 
+import contextvars
+import functools
 import os
 import threading
 from collections import OrderedDict
 from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Callable, Optional, TypeVar
 
 from agent.cache_bounds import publish_lru
 from hermes_cli.stale_modules import drop_stale_root_modules
@@ -26,6 +30,12 @@ _LOCK = threading.Lock()
 # Adding, removing or renaming an entry moves a POSIX folder's mtime and ctime. Windows has no change
 # time to back a restored mtime up, so there every walk is a real one.
 _SIGNED = os.name != "nt"
+
+_T = TypeVar("_T")
+
+# What the running background pass (``agent.skills_refresh``) already read, or what a new session takes over from the
+# last one: (function, folder) -> its result. None outside both: every read is then real.
+WALKED: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar("skills_refresh_walked", default=None)
 
 
 def walk(top: str) -> Iterator[tuple[str, list[str], tuple[str, ...]]]:
@@ -79,3 +89,26 @@ def _list(folder: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
                 is_dir = False
             (dirs if is_dir else files).append(entry.name)
     return tuple(dirs), tuple(files), linked
+
+
+# once_per_pass walk -> (its result, root, a skill folder below root) -> the result with that folder walked again
+REWALKS: dict[Callable, Callable[[Any, Path, Path], Any]] = {}
+
+
+def once_per_pass(walk: Callable[[Path], _T], rewalk: Optional[Callable[[_T, Path, Path], _T]] = None) -> Callable[[Path], _T]:
+    """Within one background pass, *walk* a folder once and hand every asker that result. *rewalk*: how to bring a
+    result up to date for one skill folder; without it the whole root is walked again after a write there."""
+    if rewalk is not None:
+        REWALKS[walk] = rewalk
+
+    @functools.wraps(walk)
+    def walked(folder: Path) -> _T:
+        done = WALKED.get()
+        if done is None:
+            return walk(folder)
+        key = (walk, str(folder))
+        if key not in done:
+            done[key] = walk(folder)
+        return done[key]
+
+    return walked
