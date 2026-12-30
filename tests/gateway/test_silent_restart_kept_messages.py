@@ -450,9 +450,10 @@ async def test_a_call_off_leaves_the_files_of_a_platform_with_notices_on(home):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["wake", "joined"])
+@pytest.mark.parametrize("kind", ["wake", "joined", "steered"])
 async def test_an_answered_message_without_a_row_of_its_own_id_is_not_offered_again(home, kind):
-    """A wake has no platform id, and a joined message's row has the id of the one it was joined to."""
+    """A wake has no platform id, a joined message's row has the id of the one it was joined to, and one steered
+    into a running turn is named only in the text of its row."""
     wake = kind == "wake"
     for text in ("a", "b"):
         rf.spool_followup("agent:main:telegram:dm:701", text, _source().to_dict(), kept=True,
@@ -465,6 +466,13 @@ async def test_an_answered_message_without_a_row_of_its_own_id_is_not_offered_ag
     if wake:
         first.record(a, "done")
         first.record(b, "done")
+    elif kind == "steered":
+        store = first.runner.session_store
+        session = store.get_or_create_session(_source()).session_id
+        for event in (a, b):
+            store.append_to_transcript(session, {
+                "role": "user", "content": first.runner._steer_text_with_origin(event.text, event), "display_kind": "steer"})
+        store.append_to_transcript(session, {"role": "assistant", "content": "done"})
     else:
         mark_merged(a, b)
         first.record(a, "done")
