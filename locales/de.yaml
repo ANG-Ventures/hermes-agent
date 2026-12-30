@@ -606,6 +606,7 @@ gateway:
     error: "⚠️ Couldn't complete /undo (internal error — nothing was changed). It's been logged."
     draining: "⏳ Der letzte Zug wurde gestoppt, beendet aber noch seinen aktuellen Schritt — /undo ist noch nicht möglich. Versuchen Sie es gleich erneut."
   update:
+    admin_managed: "Updates auf diesem Computer werden von Ihrem Administrator installiert"
     platform_not_messaging: "✗ /update ist nur auf Messaging-Plattformen verfügbar. Führen Sie `hermes update` im Terminal aus."
     not_git_repo: "✗ Kein Git-Repository — Update nicht möglich."
     hermes_cmd_not_found: "✗ Der Befehl `hermes` konnte nicht gefunden werden. Hermes läuft, aber der Update-Befehl konnte das ausführbare Programm weder im PATH noch über den aktuellen Python-Interpreter finden. Versuchen Sie, `hermes update` manuell im Terminal auszuführen."
@@ -777,6 +778,7 @@ gateway:
     page_info: " ({start}–{end} von {total})"
   clarify:
     hint_single: "Antworten Sie mit der Nummer, dem Optionstext oder Ihrer eigenen Antwort."
+    hint_several: 'Antworten Sie mit Fragenummer und Optionsbuchstabe, gern mehrere auf einmal (z. B. "1a, 2b"), oder in eigenen Worten.'
     hint_multi: "Mehrfachauswahl möglich — antworten Sie mit den Nummern, getrennt durch Kommas oder Leerzeichen (z. B. \"1, 3\"), dem Optionstext oder Ihrer eigenen Antwort."
     option_line: "  {index}. {choice}"
     question: "❓ {question}"

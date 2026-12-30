@@ -228,8 +228,23 @@ def latest_session_admission(holder, *, session_id: str, payload_marker: str) ->
 _ANY_HEAD = object()
 
 
+def _check_resume_parent(conn, session_id, epoch, cause, parent):
+    from ._runtime import RESULT_PREFIX
+    # resolve_unknown closes the facts row before the next claim. The old admission
+    # distinguishes this interrupted execution from a completed turn without text.
+    if cause != 'resume' or not isinstance(parent, str) or not conn.execute("""
+            SELECT 1 FROM turn_facts t JOIN session_admissions a ON a.admission_id=t.head_admission_id
+            WHERE t.turn_id=? AND t.session_id=? AND a.target_session_id=t.session_id
+              AND a.generation=t.generation AND a.owner_epoch<? AND t.owner_epoch<?
+              AND a.status='terminal' AND a.outcome='interrupted' AND t.reply_row IS NULL
+              AND (t.stop_cause IS NULL OR t.stop_cause IN ('restart','crash'))
+              AND NOT EXISTS (SELECT 1 FROM state_meta WHERE key=? || a.admission_id)
+            """, (parent, session_id, epoch, epoch, RESULT_PREFIX)).fetchone():
+        raise AuthorityRefusal('invalid_params', field='resume_of')
+
+
 def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=_ANY_HEAD,
-                        batch=(), turn_cause=None) -> dict[str, Any] | Literal[False] | None:
+                        batch=(), turn_cause=None, resume_of=None) -> dict[str, Any] | Literal[False] | None:
     """Claim the queue's head (``CLAIM_ORDER``). ``gate`` (the owner's ``GateRefusal``, or a callable answered here on every attempt)
     refuses right after the epoch fence. ``head`` is the admission id the caller's preclaim checks validated (None: it saw nothing queued); if
     the head is another row by the time this write runs, nothing is claimed and False tells the caller to re-read and
@@ -264,6 +279,8 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         # A person's Stop holds these rows until they resume the queue (``hold_session_queue``), across restarts.
         if held_requests(conn, session_id) & {member['request_id'] for member in (row, *siblings)}:
             raise AuthorityRefusal('queue_held')
+        if resume_of is not None:
+            _check_resume_parent(conn, session_id, epoch, turn_cause, resume_of)
         generation = session['runtime_generation'] + 1
         conn.execute('UPDATE sessions SET runtime_generation=? WHERE id=?', (generation, session_id))
         # The transcript high-water mark at the claim (``messages.id`` is AUTOINCREMENT across every
@@ -287,7 +304,7 @@ def claim_session_input(holder, *, epoch: int, session_id: str, gate=None, head=
         started[0]['batch'] = tuple(started[1:])
         if turn_cause is not None:
             started[0]['turn_id'] = begin(conn, session_id=session_id, head_admission_id=row['admission_id'],
-                                          owner_epoch=epoch, generation=generation, cause=turn_cause)
+                                          owner_epoch=epoch, generation=generation, cause=turn_cause, resume_of=resume_of)
         return started[0]
     return holder._execute_write(write)
 

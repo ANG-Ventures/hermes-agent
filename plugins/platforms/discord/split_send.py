@@ -1,6 +1,7 @@
 """One reply as several Discord messages: what landed is remembered, so a retry goes on from the next one."""
 from __future__ import annotations
 
+import hashlib
 import logging
 from typing import Any, Optional
 
@@ -15,6 +16,11 @@ _TIMED_OUT = "Discord request timed out"
 # 50083: an edit (or a send) in an archived thread. 160005: a send in a locked one, which a message cannot reopen.
 _ARCHIVED_CODES = (50083, 160005)
 _RECEIPTS_KEPT = 256
+
+
+def chunk_nonce(send_key: str, index: int) -> str:
+    """The Discord nonce of message *index* of the reply *send_key* names: a number of at most 19 digits."""
+    return str(int(hashlib.sha256(f"{send_key}:{index}".encode()).hexdigest()[:15], 16))
 
 
 def _is_archived_thread_error(exc: BaseException) -> bool:
@@ -85,11 +91,15 @@ class DiscordSplitSendMixin:
         prior = len(delivered)
         reference = self._reply_reference_for_send(reply_to, channel)
         failure = None
+        send_key = (metadata or {}).get("send_key")  # a holder's: every try of one reply carries the same
         for chunk in chunks:
             chunk_reference = reference if self._reply_to_mode == "all" or not delivered else None
+            # Discord posts a nonce once (for a few minutes): a try that arrived and was never answered is not
+            # posted again by the next try. Without a key discord.py draws one for each call.
+            once = {"nonce": chunk_nonce(send_key, len(delivered))} if send_key else {}
             try:
                 try:
-                    msg = await channel.send(content=chunk, reference=chunk_reference)
+                    msg = await channel.send(content=chunk, reference=chunk_reference, **once)
                 except Exception as e:
                     if chunk_reference is None or not self._is_reply_reference_rejected(e):
                         raise
@@ -97,7 +107,7 @@ class DiscordSplitSendMixin:
                         "[%s] Reply target %s rejected the reply reference; retrying send without reply reference",
                         self.name, reply_to)
                     reference = None
-                    msg = await channel.send(content=chunk, reference=None)
+                    msg = await channel.send(content=chunk, reference=None, **once)
             except Exception as e:  # health: allow BLE001 -- every send failure becomes a typed result
                 failure = await self._failed_send(e, target)
                 self._name_owed_chunks(failure, chunks[len(delivered) - prior:], delivered,

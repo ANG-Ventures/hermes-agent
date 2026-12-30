@@ -441,8 +441,20 @@ class SessionMaintenance(Protocol):
         """Whether a user's delete, of any process, has not finished: its own transaction says so, and a ``scrub_wal`` that succeeds takes it back. False on a store that keeps no write-ahead log."""
         ...
 
-    def scrub_wal(self) -> bool:
-        """Take the text of deleted sessions out of the store's write-ahead log, by emptying it into the store. False when another connection's read or write stopped that: it stays due. True on a store that keeps no such log."""
+    def scrub_wal(self, *, settle: bool = True) -> bool:
+        """Take the text of deleted sessions out of the store's write-ahead log, by emptying it into the store. False when another connection's read or write stopped that: it stays due. True on a store that keeps no such log. Without ``settle`` the delete stays due all the same: something else it owes is not done."""
+        ...
+
+    def scrub_index(self, *, budget_s: float) -> bool:
+        """Take the words of chats a user deleted or cleared, in any process, out of the store's search index -> whether none is left there. It works in short writes, off the write lock for as long as it was on it, and stops after about ``budget_s`` seconds; the next call, of any process, carries on. It does nothing while the disk is short of room. One that finishes makes ``scrub_due`` true again: the index's old pages are still in the write-ahead log. True at once when no delete is waiting, and on a store whose index keeps nothing of a deleted row."""
+        ...
+
+    def context_forget_due(self) -> Mapping[SessionId, str]:
+        """The chats a user deleted, in any process, that the context engine's own store may still hold, each with the token of its delete. Each delete names its chats in its own transaction. A chat whose session exists again is not deleted any more, and leaves the list."""
+        ...
+
+    def settle_context_forget(self, due: Mapping[SessionId, str]) -> None:
+        """Take the chats of an earlier ``context_forget_due`` off that list: the context engine's store has dropped them. One deleted again since then stays on it."""
         ...
 
     def compact_settled_results(self) -> int:

@@ -115,6 +115,7 @@ from gateway.owner_reach import reports_admitted
 from gateway.platforms import (
     api_server_room_dispatch as _room_dispatch, api_server_room_grants as _room_grants, api_server_runs as _api_runs)
 from gateway.platforms import api_server_drain as _api_drain, docker_media_paths as _docker_media
+from hermes_cli.update_contract import admin_managed_update_reply
 from gateway.platforms.api_server_openai_routes import OpenAICompatRoutesMixin
 from gateway.platforms.api_server_memory_sessions import ApiServerMemorySessions
 from gateway.platforms.api_server_bot_chat import reset_local_title_owner
@@ -131,7 +132,7 @@ from gateway.parked_route_refusal import ParkedRouteRefused
 from gateway.platforms._shared import bearer_token, coerce_port as _coerce_port, get_scoped_secret as _get_scoped_secret, secrets_match
 from gateway.platforms.plugin import install_plugin_route_dispatcher
 from gateway.platforms.tcp_site import start_tcp_site
-from persistence import RetiredSessionError, SessionWriteGuarded
+from persistence import AuthorityRefusal, RetiredSessionError, SessionWriteGuarded
 from persistence.conversation.messages import ConversationRequest, NewMessage, ReplaceMode, TranscriptRead, TranscriptView
 from persistence.conversation.sessions import CanonicalTitleLocked, NewSession, RuntimeLock, SessionExists, \
     SessionLineageKind, SessionOrder, SessionQuery, SessionWindow, TitleConflict
@@ -2728,11 +2729,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             sessions_dir = Path(get_hermes_home()) / "sessions"
         except Exception:
             logger.debug("sessions dir unavailable for delete of %s", session_id, exc_info=True)
-        from gateway.platforms.api_server_store import delete_session
+        from gateway.platforms.api_server_store import delete_refused, delete_session
         try:
             deleted = await _api_drain.drain_gate(self).to_thread(delete_session, store, session_id, sessions_dir)
-        except SessionWriteGuarded as exc:
-            return _error_response(str(exc), 409, code="session_active_turn")
+        except (SessionWriteGuarded, AuthorityRefusal) as exc:
+            return delete_refused(exc)
         if deleted:
             # A hard delete must also drop the gateway's durable channel→session routing entries
             # for the id, or the next inbound message resolves the SAME id and run_agent's
@@ -3058,7 +3059,6 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_id = ctx["session_id"]
         history = await self._conversation_history_for_session(session_id)
         from gateway.platforms.api_server_authority_runs import store_error_response
-        from persistence import AuthorityRefusal
         try:
             result, usage = await self._run_agent(conversation_history=history, **ctx["run_kwargs"])
             # One policy-gated re-run of a transiently failed turn, as the local (``bots.dm_delivery``)
@@ -3659,6 +3659,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         already persisted: the transcript's unanswered tail row is adopted from ``conversation_history``
         as THIS turn's user message instead of being appended a second time
         (``agent.session_persistence.adopt_unanswered_turn``; #115325)."""
+        if notice := await asyncio.to_thread(admin_managed_update_reply, user_message):
+            self._activate_admitted_request()
+            return ({"final_response": notice, "messages": [], "api_calls": 0, "tools": []},
+                    {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0})
         if getattr(self.gateway_runner, "session_authority", None) is not None:
             from gateway.session_api_turn import run_api_turn
             return await run_api_turn(self, user_message=user_message, conversation_history=conversation_history,

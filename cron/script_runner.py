@@ -229,10 +229,11 @@ def _inflight_refire_spent() -> List[tuple]:
 def _inflight_refire_status() -> tuple:
     """``(spent, failed_keys)``. ``spent``: ``(job_id, elapsed_s)`` per in-flight run whose job
     could NOT be re-fired if killed now (the test ``request_restart_requeue`` applies) and whose last
-    run was ``ok`` or never recorded. A run that is itself the re-fire, a job at the cap, a job on
-    its final finite repetition, a one-shot or an unreadable job counts, so the bounded skew drain
-    waits for it instead of losing the run (Prism 05343ab9e749, cd1ea5071578).
-    ``failed_keys``: in-flight keys of re-fire-spent jobs whose last run failed. They do not hold
+    run was ``ok`` or never recorded. A job on its final finite repetition, a one-shot or an
+    unreadable job counts, so the bounded skew drain waits for it instead of losing the run (Prism
+    cd1ea5071578). A run that is itself a re-fire does not: it is cut and re-fired again, bounded by
+    ``cron/skew_cuts.py`` (t_87765894).
+    ``failed_keys``: in-flight keys of such jobs whose last run failed. They do not hold
     the drain (t_af461294): killing one more run of an already-red streak loses nothing, and their
     wait held every deploy for up to the script timeout. The bounded kill withholds their re-fire."""
     import cron.scheduler as sched
@@ -251,7 +252,7 @@ def _inflight_refire_status() -> tuple:
             with _profile_cron_scope(sched._inflight_home_path(home_key)):
                 job = get_job(job_id)
             # The in-flight run is not in repeat.completed yet: mark_job_run counts it.
-            available = restart_refire_refusal(job, run_counted=False) is None
+            available = restart_refire_refusal(job, run_counted=False, skew_cut=True) is None
         except Exception:
             logger.debug("re-fire lookup failed for %s", job_id, exc_info=True)
             available = False
@@ -268,7 +269,7 @@ def _inflight_refire_status() -> tuple:
 def _inflight_finish_requested() -> List[tuple]:
     """``(job_id, elapsed_s, max_s)`` per in-flight run whose row sets ``drain_finish_s`` and has
     run for less than that (t_fa0b5cff): the bounded skew drain waits for it instead of cutting it
-    at ``RUNNER_SKEW_DRAIN_MAX_S``. A run past its own maximum is cut like any other."""
+    at the drain's bound (``lanes.skew_drain_max_s``). A run past its own maximum is cut like any other."""
     import cron.scheduler as sched
     from cron.jobs import drain_finish_seconds, get_job
     from cron.scheduler_provider import _profile_cron_scope
@@ -387,6 +388,7 @@ class ScriptRunner:
         self.draining = False
         self.draining_since: Optional[str] = None
         self._draining_mono = float("-inf")
+        self._skew_drain_max_s = float(lanes.RUNNER_SKEW_DRAIN_CEILING_S)  # read when a drain arms
         self.sigterm = False
         self._skew_bounded = False
         # The last disk sha accepted without a drain (None = the boot sha). Later skews diff
@@ -603,8 +605,10 @@ class ScriptRunner:
             self.draining = True
             self.draining_since = _now_iso()
             self._draining_mono = time.monotonic()
-            logger.warning("script runner draining: code skew; exiting 0 once in-flight scripts end "
-                           "(at most %s s, then terminate + re-queue)", lanes.RUNNER_SKEW_DRAIN_MAX_S)
+            self._skew_drain_max_s = lanes.skew_drain_max_s()
+            logger.warning("script runner draining: code skew; exiting 0 once %d in-flight script(s) "
+                           "end (at most %.0f s, then terminate + re-queue)", _inflight_count(),
+                           self._skew_drain_max_s)
         if not self.draining:
             return
         if _inflight_count() == 0:
@@ -625,17 +629,17 @@ class ScriptRunner:
                 self._check_skew_bound()
             return
         if (not self.draining or self._bound_polled or self.sigterm
-                or time.monotonic() - self._draining_mono < float(lanes.RUNNER_SKEW_DRAIN_MAX_S)):
+                or time.monotonic() - self._draining_mono < self._skew_drain_max_s):
             return
         self._bound_polled = True
         if _inflight_count():
             self._check_skew_bound()
 
     def _check_skew_bound(self) -> None:
-        if time.monotonic() - self._draining_mono >= float(lanes.RUNNER_SKEW_DRAIN_MAX_S):
+        if time.monotonic() - self._draining_mono >= self._skew_drain_max_s:
             # Bounded drain (t_c15baa4b), only while every in-flight job can still be re-fired:
-            # killing a run that is itself the re-fire (or a job at RESTART_REQUEUE_MAX) would lose
-            # it until its next schedule, so then the drain waits as before (Prism 05343ab9e749).
+            # killing a one-shot or a job's final repetition would lose it, so then the drain waits
+            # as before (Prism cd1ea5071578).
             spent, failed = _inflight_refire_status()
             if spent:
                 names = ", ".join(f"{job_id} {elapsed}s" for job_id, elapsed in spent)
@@ -653,9 +657,9 @@ class ScriptRunner:
             if not self._land_hold_settled():
                 return
             logger.warning("script runner code-skew drain bounded: re-fire available; %d script(s) "
-                           "in flight past %s s, terminating them (one re-fire each) and exiting 0; "
+                           "in flight past %.0f s, terminating them (one re-fire each) and exiting 0; "
                            "re-fire withheld for re-fire-spent failing job(s): %s",
-                           _inflight_count(), lanes.RUNNER_SKEW_DRAIN_MAX_S,
+                           _inflight_count(), self._skew_drain_max_s,
                            ", ".join(sorted(j for _h, j in failed)) or "-")
             self._skew_withhold = failed
             self._skew_bounded = True

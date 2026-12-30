@@ -4,10 +4,12 @@ Real registry dispatch against fake DevTools endpoints; only the agent-browser s
 """
 from __future__ import annotations
 
+import base64
 import contextvars
 import http.server
 import json
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -21,9 +23,10 @@ from gateway.session_context import set_session_vars
 from hermes_constants import get_hermes_home
 from tools import browser_tool as bt, browser_tool_cdp, browser_tool_lifecycle, browser_tool_session as bts
 from tools import browser_cdp_tool, browser_dialog_tool, browser_lease, browser_use_cli, browser_use_target
-from tools import browser_vault_tool, rail_preflight
+from tools import browser_url_policy, browser_vault_tool, rail_preflight, vision_tools
 from tools.registry import registry
 
+PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
 PAGE = "https://93.184.216.34/"  # an address literal: the URL guard needs no DNS
 
 
@@ -92,7 +95,8 @@ def _call(chat: str, tool: str, *, child: str = "", turn: str = "", **args) -> d
             with delegated_child_context(child):
                 return registry.dispatch(tool, args, task_id=child)
         return registry.dispatch(tool, args, task_id=f"sid-{chat}")
-    return json.loads(contextvars.Context().run(run))
+    out = contextvars.Context().run(run)
+    return out if isinstance(out, dict) else json.loads(out)  # a native screenshot is an envelope, not text
 
 
 def _targets(rig, chat: str) -> set:
@@ -540,7 +544,7 @@ def _browser_exec_opens(chat: str, ws: str, *, turn: str) -> None:
     contextvars.Context().run(run)
 
 
-@pytest.mark.parametrize("advertised", ["127.0.0.1", "localhost"])
+@pytest.mark.parametrize("advertised", ["127.0.0.1", "localhost", "[::1]"])
 def test_a_dialog_is_not_answered_in_the_explicit_browser_after_its_turn(explicit, monkeypatch, advertised):
     explicit.shop.ws = explicit.shop.ws.replace("127.0.0.1", advertised)
     contextvars.Context().run(lambda: (set_session_vars(session_key="A"), set_blackbox_turn(object(), "t1"),
@@ -584,3 +588,212 @@ def test_vault_leaves_the_explicit_page_browser_exec_opened(rig, monkeypatch, ad
     out = _call("A", tool, turn="t1" if case in ("same turn", "empty list") else "t2", **args)
     assert asked == ([rig.shop.ws] if reaches else [])
     assert out["error_type"] == "selected_target_unavailable"  # the fake daemon grants no lease either way
+
+
+def _vault_after_exec_on_shop(rig, monkeypatch, *, before_fill) -> tuple[list, dict]:
+    """browser_exec opens a page in ``shop`` in turn t1, ``before_fill()``, then a vault fill in t2: the pages the vault
+    asked its daemon for, and the routes left."""
+    asked: list = []
+    monkeypatch.setattr(browser_use_cli, "is_browser_use_cli_mode", lambda: True)
+    monkeypatch.setattr(browser_use_target, "_routes", {})
+    monkeypatch.setattr(browser_use_target, "_daemon_request", lambda route, _request: asked.append(route.cdp_url) or (1, {}))
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    _browser_exec_opens("A", rig.shop.ws, turn="t1")
+    before_fill()
+    assert not _call("A", "browser_vault_fill", turn="t2", handle="h").get("success")
+    return asked, browser_use_target._routes
+
+
+@pytest.mark.parametrize("names,kept", [(["shop"], False), ([], True)])
+def test_the_explicit_page_is_no_vault_target_once_the_remembered_browser_is_back(rig, monkeypatch, names, kept):
+    """``kept``: with an empty list the route stays, as before, and the vault refuses it by address."""
+    _explicit_only(rig, names)
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+
+    def back_on_work():
+        if kept:  # nothing is explicit-only: ``shop`` was remembered, so the chat has to name ``work``
+            contextvars.Context().run(lambda: (set_session_vars(session_key="A"), named.choose("work")))
+    asked, routes = _vault_after_exec_on_shop(rig, monkeypatch, before_fill=back_on_work)
+    assert asked == [] and bool(routes) is kept
+
+
+def test_a_name_repointed_to_the_ordinary_browser_does_not_keep_its_old_page(rig, monkeypatch):
+    """The page is still in the old window; only the name's address moved to ``browser.cdp_url``."""
+    def repoint():
+        _configure({"named_browsers": {"shop": rig.work.url}, "named_browsers_explicit_only": ["shop"], "cdp_url": rig.work.url})
+    asked, routes = _vault_after_exec_on_shop(rig, monkeypatch, before_fill=repoint)
+    assert asked == [] and not routes
+
+
+@pytest.mark.parametrize("variable", ["BU_CDP_WS", "BU_CDP_URL"])
+@pytest.mark.parametrize("operator,configured,reaches", [("work", "shop", False), ("shop", "work", True)])
+def test_the_ordinary_browser_is_the_one_browser_exec_would_open(rig, monkeypatch, variable, operator, configured, reaches):
+    """browser_exec takes the operator's ``BU_CDP_*`` before ``browser.cdp_url``; so does the page's right to stay."""
+    _explicit_only(rig, ["shop"])
+
+    def operator_override():
+        browser = getattr(rig, operator)
+        monkeypatch.setenv(variable, browser.ws if variable == "BU_CDP_WS" else browser.url)
+        _configure({"named_browsers": {"shop": rig.shop.url}, "named_browsers_explicit_only": ["shop"],
+                    "cdp_url": getattr(rig, configured).url})
+    asked, routes = _vault_after_exec_on_shop(rig, monkeypatch, before_fill=operator_override)
+    assert asked == ([rig.shop.ws] if reaches else []) and bool(routes) is reaches
+
+
+@pytest.mark.parametrize("before,used", [("", "the ordinary browser"), ("work", "browser 'work'")])
+@pytest.mark.parametrize("tool,args", [
+    ("browser_snapshot", {}), ("browser_click", {"ref": "@e1"}), ("browser_press", {"key": "Enter"}),
+    ("browser_cdp", {"method": "Browser.getVersion"}),
+])
+def test_the_first_call_after_the_turn_says_once_that_the_pick_ended(explicit, monkeypatch, tool, args, before, used):
+    endpoints: list = []
+
+    async def cdp_call(endpoint, *_a):
+        endpoints.append(endpoint)
+        return {}
+    monkeypatch.setattr(browser_cdp_tool, "_cdp_call", cdp_call)
+    monkeypatch.setattr(browser_cdp_tool, "_browser_cdp_private_guard", lambda **_k: None)
+    if before:
+        _call("A", "browser_navigate", url=PAGE, browser=before)
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    assert "browser_note" not in _call("A", tool, turn="t1", **args)
+    explicit.reached(), endpoints.clear()
+    assert _call("A", tool, turn="t2", **args)["browser_note"] == (
+        f"The pick of browser 'shop' ended with the last turn; this ran in {used}; "
+        "name it again with browser_navigate to go back.")
+    assert explicit.shop.ws not in {*explicit.reached(), *endpoints}
+    assert "browser_note" not in _call("A", tool, turn="t2", **args)
+
+
+def test_an_ended_pick_and_a_dropped_choice_are_both_said(rig):
+    _call("A", "browser_navigate", url=PAGE, browser="shop")
+    _explicit_only(rig, ["shop"])
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    note = _call("A", "browser_snapshot", turn="t2")["browser_note"]
+    assert "no longer stays on browser 'shop'" in note and "The pick of browser 'shop' ended" in note
+
+
+@pytest.fixture
+def native_vision(monkeypatch):
+    """The main model sees images: ``browser_vision`` answers with the screenshot itself."""
+    spawn = bts._spawn_and_collect
+
+    def shoot(task_id, session, argv, command, *a, **k):
+        if command == "screenshot":
+            Path(argv[-1]).write_bytes(PNG)
+        out = spawn(task_id, session, argv, command, *a, **k)
+        return {**out, "data": {"path": argv[-1]}} if command == "screenshot" else out
+    monkeypatch.setattr(bts, "_spawn_and_collect", shoot)
+    monkeypatch.setattr(vision_tools, "_should_use_native_vision_fast_path", lambda: True)
+
+
+def _said(envelope: dict, words: str) -> list[bool]:
+    """Whether the text beside the image, and the summary a text-only provider gets instead, carry ``words``."""
+    text, image = envelope["content"]
+    assert image["type"] == "image_url" and image["image_url"]["url"].startswith("data:image/")
+    return [words in text["text"], words in envelope["text_summary"]]
+
+
+def test_a_native_screenshot_says_that_the_pick_ended(explicit, native_vision):
+    look = {"question": "What is on this page?"}
+    ended = "The pick of browser 'shop' ended with the last turn; this ran in browser 'work'"
+    _call("A", "browser_navigate", url=PAGE, browser="work")
+    _call("A", "browser_navigate", turn="t1", url=PAGE, browser="shop")
+    during = _call("A", "browser_vision", turn="t1", **look)
+    assert _said(during, "The pick of") == [False, False]
+    explicit.reached()
+    after = _call("A", "browser_vision", turn="t2", **look)
+    assert set(explicit.reached()) == {explicit.work.ws}
+    assert _said(after, ended) == [True, True]
+    assert after["content"][1] == during["content"][1]
+    assert _said(_call("A", "browser_vision", turn="t2", **look), "The pick of") == [False, False]
+
+
+def test_a_native_screenshot_says_that_the_remembered_browser_was_dropped(rig, native_vision):
+    _call("A", "browser_navigate", url=PAGE, browser="shop")
+    _explicit_only(rig, ["shop"])
+    look = {"question": "What is on this page?"}
+    dropped = "no longer stays on browser 'shop'"
+    assert _said(_call("A", "browser_vision", **look), dropped) == [True, True]
+    assert _said(_call("A", "browser_vision", **look), dropped) == [False, False]
+
+
+def _left_on_shop(rig, monkeypatch, *, session: bool) -> SimpleNamespace:
+    """Turn t1 picked ``shop``, which advertises ``localhost`` for its configured ``127.0.0.1``, and browser_exec left
+    a page and a supervisor there; ``session``: a built-in session too. ``seen()``: every browser reached since."""
+    rig.shop.ws = rig.shop.ws.replace("127.0.0.1", "localhost")
+    monkeypatch.setattr(browser_use_cli, "is_browser_use_cli_mode", lambda: True)
+    monkeypatch.setattr(browser_use_target, "_routes", {})
+    asked: list = []
+    monkeypatch.setattr(browser_use_target, "_daemon_request", lambda route, _request: asked.append(route.cdp_url) or (1, {}))
+
+    async def cdp_call(endpoint, *_a):
+        asked.append(endpoint)
+        return {"targetInfos": []}
+    monkeypatch.setattr(browser_cdp_tool, "_cdp_call", cdp_call)
+    _call("A", "browser_navigate", turn="t1", url=PAGE if session else "http://127.0.0.1:8000/", browser="shop")
+    _browser_exec_opens("A", rig.shop.ws, turn="t1")
+    supervisor = _OldSupervisor(rig.shop.ws)
+    monkeypatch.setitem(SUPERVISOR_REGISTRY._by_task, "sid-A", supervisor)
+    rig.commands.clear(), rig.supervised.clear(), asked.clear()
+
+    def seen() -> set:
+        return ({cdp for _task, command, cdp in rig.commands if command != "close"} | {cdp for _task, cdp in rig.supervised}
+                | set(asked) | ({rig.shop.ws} if supervisor.used else set()))
+    return SimpleNamespace(seen=seen, asked=asked, supervisor=supervisor)
+
+
+@pytest.mark.parametrize("ordinary,session,turn", [
+    ("", False, "t1"), ("", False, "t2"), ("remembered", True, "t2"), ("operator", False, "t2"),
+])
+@pytest.mark.parametrize("tool,args", [
+    ("browser_navigate", {"url": PAGE}), ("browser_snapshot", {}), ("browser_click", {"ref": "@e1"}),
+    ("browser_type", {"ref": "@e1", "text": "x"}), ("browser_press", {"key": "Enter"}),
+    ("browser_vision", {"question": "q"}), ("browser_console", {}), ("browser_console", {"expression": "1"}),
+    ("browser_cdp", {"method": "Browser.getVersion"}), ("browser_cdp", {"method": "DOM.getDocument", "frame_id": "f"}),
+    ("browser_dialog", {"action": "accept"}), ("browser_vault_fill", {"handle": "h"}),
+    ("browser_vault_save_login", {"label": "l"}), ("browser_vault_enter_code", {}),
+])
+def test_no_call_reaches_the_explicit_browser_after_its_turn(rig, native_vision, monkeypatch, tool, args, ordinary, session, turn):
+    """Turn t1 is the control: the same call does reach it there. ``operator``: BU_CDP_WS is that very browser, so it
+    is the one browser_exec opens unasked and the vault may act there; ``browser.cdp_url``, where every other tool
+    goes, is another."""
+    _explicit_only(rig, ["shop"])
+    if ordinary == "remembered":
+        _call("A", "browser_navigate", url=PAGE, browser="work")
+    left = _left_on_shop(rig, monkeypatch, session=session)
+    if ordinary == "operator":
+        monkeypatch.setenv("BU_CDP_WS", rig.shop.ws)
+        _configure({"named_browsers": {"shop": rig.shop.url}, "named_browsers_explicit_only": ["shop"],
+                    "cdp_url": rig.work.url, "cloud_provider": "local"})
+    if turn == "t1" and tool == "browser_navigate":
+        args = {**args, "browser": "shop"}
+    _call("A", tool, turn=turn, **args)
+    assert (rig.shop.ws in left.seen()) is (turn == "t1" or (ordinary == "operator" and "vault" in tool)), left.seen()
+
+
+def test_a_supervisor_leaves_the_explicit_browser_whose_name_left_the_config(rig, monkeypatch):
+    """The route still says as which name it was opened."""
+    _explicit_only(rig, ["shop"])
+    left = _left_on_shop(rig, monkeypatch, session=False)
+    _configure({"named_browsers": {}, "named_browsers_explicit_only": ["shop"], "cloud_provider": "local"})
+    assert not _call("A", "browser_dialog", turn="t2", action="accept")["success"]
+    assert left.seen() == set()
+
+
+def test_a_framed_call_is_judged_in_the_browser_it_runs_in(rig, monkeypatch):
+    """No named browser here: browser_exec's supervisor is on the operator's BU_CDP_WS, ``browser.cdp_url`` is another
+    browser, and a parallel browser_exec replaces the supervisor while the guard is reading."""
+    _configure({"cdp_url": rig.work.url})
+    old, new = _OldSupervisor(rig.shop.ws), _OldSupervisor(rig.work.ws)
+    monkeypatch.setitem(SUPERVISOR_REGISTRY._by_task, "sid-A", old)
+    judged: list = []
+
+    async def cdp_call(endpoint, *_a):
+        judged.append(endpoint)
+        SUPERVISOR_REGISTRY._by_task["sid-A"] = new
+        return {"targetInfos": [{"targetId": "f", "type": "page", "url": PAGE}]}
+    monkeypatch.setattr(browser_cdp_tool, "_cdp_call", cdp_call)
+    monkeypatch.setattr(browser_url_policy, "eval_ssrf_guard_active", lambda: True)
+    _call("A", "browser_cdp", method="DOM.getDocument", frame_id="f")
+    assert judged == [rig.shop.ws] and old.used and not new.used

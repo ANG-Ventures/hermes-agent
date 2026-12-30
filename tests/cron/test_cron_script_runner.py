@@ -89,10 +89,13 @@ def root(tmp_path, monkeypatch):
     lanes._knob_cache.clear()
 
 
-def _write_config(home: Path, *, knob):
+def _write_config(home: Path, *, knob, skew_drain_max_s=0):
+    """``skew_drain_max_s`` 0 = the short bound most drain tests here cut at; None = unset."""
     text = "cron:\n  oneshot_catchup_s: 0\n"
     if knob is not None:
         text += f"  script_runner:\n    enabled: {knob}\n"
+        if skew_drain_max_s is not None:
+            text += f"    skew_drain_max_s: {skew_drain_max_s}\n"
     (home / "config.yaml").write_text(text, encoding="utf-8")
     # A new (mtime, size) signature: never served from the knob cache.
     st = (home / "config.yaml").stat()
@@ -1689,23 +1692,22 @@ def test_d_skew_kill_rechecks_first_pass_survivors_after_the_confirmed_pass(root
 
 
 @pytest.mark.parametrize("last_status,bounded", [("error", True), ("ok", False), (None, False)])
-def test_d_bounded_drain_does_not_wait_on_a_refire_spent_failing_job(root, monkeypatch,
-                                                                       last_status, bounded):
-    """t_af461294 (P1-A): a re-fire-spent job (restart_requeue_count at the cap) whose last run
-    failed no longer holds the bounded skew drain: past RUNNER_SKEW_DRAIN_MAX_S the runner takes the
-    bounded path and withholds that job's re-fire. A spent job whose last run was ok (or never ran)
-    still makes the drain wait (Prism 05343ab9e749)."""
+def test_d_bounded_drain_does_not_wait_on_an_unrefirable_failing_job(root, monkeypatch,
+                                                                     last_status, bounded):
+    """t_af461294 (P1-A): a job that cannot be re-fired (here: disabled) whose last run failed does
+    not hold the bounded skew drain: past RUNNER_SKEW_DRAIN_MAX_S the runner takes the bounded path
+    and withholds that job's re-fire. One whose last run was ok (or never ran) still makes the drain
+    wait (Prism 9b45f30f3479)."""
     import types
 
     import cron.scheduler as sched
     from cron import lanes, script_runner
-    from cron.jobs import RESTART_REQUEUE_COUNT_KEY, RESTART_REQUEUE_MAX, update_job
+    from cron.jobs import update_job
     from cron.scheduler_provider import _profile_cron_scope
 
     j = _job(root, "spent", "spent.sh", due_now=False)
     with _profile_cron_scope(root):
-        update_job(j["id"], {RESTART_REQUEUE_COUNT_KEY: RESTART_REQUEUE_MAX,
-                             "last_status": last_status})
+        update_job(j["id"], {"enabled": False, "last_status": last_status})
     key = sched._inflight_key(j["id"], root)
     clock = {"t": 1000.0}
     monkeypatch.setattr(script_runner, "time", types.SimpleNamespace(
@@ -1790,20 +1792,19 @@ def test_d_code_skew_drain_waits_on_a_jobs_final_repetition(root, tmp_path, proc
 
 
 @pytest.mark.slow_test(180, reason="real runner subprocess")
-def test_d_code_skew_drain_waits_when_refire_is_spent(root, tmp_path, procs):
-    """Prism 05343ab9e749: a run that is itself the re-fire (restart_requeue_count at
-    RESTART_REQUEUE_MAX) must not be cut by the bound, because request_restart_requeue would refuse
-    and the job would sit at last_status=error until its next schedule. The drain waits past the
-    bound (the old behaviour), sends no SIGTERM, and the run completes. This is the second skew of
-    Prism's repro: the first one killed the original run and spent the re-fire."""
-    from cron.jobs import RESTART_REQUEUE_COUNT_KEY, RESTART_REQUEUE_MAX, update_job
+def test_d_code_skew_drain_cuts_a_refire_and_requeues_it_again(root, tmp_path, procs):
+    """Prism 05343ab9e749, t_87765894: a run that is itself the re-fire (restart_requeue_count at
+    RESTART_REQUEUE_MAX) used to hold the drain, or be cut and lost. A cut by a deploy neither
+    checks nor spends that count: the bound cuts it and it is queued again."""
+    from cron.jobs import (
+        RESTART_REQUEUE_COUNT_KEY, RESTART_REQUEUE_KEY, RESTART_REQUEUE_MAX, update_job)
     from cron.runtime_state import merged_jobs
     from cron.scheduler_provider import _profile_cron_scope
 
     spid, done, termed = tmp_path / "s.pid", tmp_path / "done", tmp_path / "termed"
     skew = tmp_path / "skew"
     _script(root, "refire.sh", f"trap 'touch {termed}; exit 143' TERM\necho $$ > {spid}\n"
-                               f"sleep 8 & wait $!\ntouch {done}")
+                               f"sleep 60 & wait $!\ntouch {done}")
     job = _job(root, "refire", "refire.sh", due_now=False)
     # Fired the way _apply_restart_requeue fires a re-fire (manual_run_at == next_run_at): a plain
     # scheduled occurrence starts a fresh re-fire budget (t_2b319a64), so it would not be spent.
@@ -1824,11 +1825,11 @@ def test_d_code_skew_drain_waits_when_refire_is_spent(root, tmp_path, procs):
                              + log.read_text(encoding="utf-8")[-3000:])
     text = log.read_text(encoding="utf-8")
     assert rc == 0, text[-3000:]
-    assert done.exists() and not termed.exists(), text[-3000:]
-    assert "drain waiting: re-fire spent, " + job["id"] in text, text[-3000:]
-    assert "drain bounded" not in text, text
+    assert termed.exists() and not done.exists(), text[-3000:]
+    assert "drain bounded" in text, text
     rec = {r["id"]: r for r in merged_jobs(root / "cron" / "jobs.json")}[job["id"]]
-    assert rec.get("last_status") == "ok", rec
+    assert rec.get(RESTART_REQUEUE_KEY) and rec[RESTART_REQUEUE_COUNT_KEY] == RESTART_REQUEUE_MAX, rec
+    assert rec["last_outcome"]["refire"] is True, rec
 
 
 # --- S2 (g) / AC-4e: watchdog, tree-kill, one strike -------------------------------------------------
@@ -3007,3 +3008,97 @@ def test_t_fa0b_gated_fold_keeps_bad_spills_and_the_newest_row(root):
     assert not good.exists()
     assert not bad.exists() and bad.with_name(bad.name + ".bad").exists()
     assert rearm.apply_gated_refires(now=now) == 0  # still held to the newer run's deadline
+
+
+# --- t_e0f5327b: a code-skew drain lets running scripts finish ----------------------------------------
+
+@pytest.mark.slow_test(180, reason="real runner subprocess")
+def test_e0f_skew_drain_lets_a_running_script_finish_and_starts_no_new_one(root, tmp_path, procs):
+    """2026-12-30: 9 runtime advances cut 43 running scripts at the 120 s bound. With the knob unset
+    the runner starts nothing new, the running script ends by itself past that bound, its result is
+    recorded as an ordinary success, and only then does the runner exit for the new code."""
+    from cron.jobs import RESTART_REQUEUE_KEY
+
+    _write_config(root, knob=True, skew_drain_max_s=None)
+    spid, release, late = tmp_path / "s.pid", tmp_path / "release", tmp_path / "late"
+    skew = tmp_path / "skew"
+    _script(root, "long.sh", f"echo $$ > {spid}\nwhile [ ! -e {release} ]; do sleep 0.1; done\necho finished")
+    _script(root, "late.sh", f"touch {late}")
+    job = _daily_job_run_now(root, "long", "long.sh")
+    log = tmp_path / "runner.log"
+    runner = _spawn_runner(procs, root, log, RUNNER_HARNESS_CYCLE_S=1,
+                           RUNNER_HARNESS_SKEW=skew, RUNNER_HARNESS_SKEW_DRAIN_S=1)
+    s_pid = int(_wait_for(lambda: spid.exists() and spid.read_text().strip(), 90, what="script"))
+    skew.touch()
+    _wait_for(lambda: (_hb(root) or {}).get("state") == "draining", 30, what="draining heartbeat")
+    late_job = _job(root, "late", "late.sh")  # due now, on a runner that ticks every second
+    time.sleep(5)
+    assert runner.poll() is None, log.read_text(encoding="utf-8")[-3000:]
+    os.kill(s_pid, 0)  # five short bounds later the script still runs
+    release.touch()
+    assert runner.wait(timeout=60) == 0, log.read_text(encoding="utf-8")[-3000:]
+    text = log.read_text(encoding="utf-8")
+    assert "exit: reason=code skew drain (no script in flight)" in text, text[-3000:]
+    assert "drain bounded" not in text, text[-3000:]
+    rec = _job_rec(root, job["id"])
+    assert rec.get("last_status") == "ok" and not rec.get(RESTART_REQUEUE_KEY), rec
+    (row,) = _rows(root, f"job_id = '{job['id']}'")
+    assert row["status"] == "completed" and row["cut_by"] is None, row
+    assert not late.exists() and _rows(root, f"job_id = '{late_job['id']}'") == []
+
+
+@pytest.mark.slow_test(180, reason="real runner subprocess")
+def test_e0f_skew_drain_ceiling_still_cuts_and_requeues(root, tmp_path, procs):
+    """A script still running at ``skew_drain_max_s`` is terminated and re-queued once."""
+    from cron.jobs import RESTART_REQUEUE_KEY
+
+    _write_config(root, knob=True, skew_drain_max_s=3)
+    spid, skew = tmp_path / "s.pid", tmp_path / "skew"
+    _script(root, "long.sh", f"echo $$ > {spid}\nsleep 300")
+    job = _job(root, "long", "long.sh")
+    log = tmp_path / "runner.log"
+    runner = _spawn_runner(procs, root, log, RUNNER_HARNESS_CYCLE_S=1, RUNNER_HARNESS_SKEW=skew)
+    s_pid = int(_wait_for(lambda: spid.exists() and spid.read_text().strip(), 90, what="script"))
+    skew.touch()
+    assert runner.wait(timeout=60) == 0, log.read_text(encoding="utf-8")[-3000:]
+    assert "in flight past 3 s, terminating them" in log.read_text(encoding="utf-8")
+    assert _group_gone(s_pid)
+    assert _job_rec(root, job["id"]).get(RESTART_REQUEUE_KEY)
+
+
+@pytest.mark.slow_test(180, reason="real runner subprocess")
+def test_e0f_sigterm_during_a_long_skew_drain_still_stops_at_once(root, tmp_path, procs):
+    """A shutdown does not inherit the drain's ceiling: SIGTERM terminates the running script and
+    exits inside the shutdown wait, also while a code-skew drain is waiting for it."""
+    _write_config(root, knob=True, skew_drain_max_s=None)
+    spid, skew = tmp_path / "s.pid", tmp_path / "skew"
+    _script(root, "long.sh", f"echo $$ > {spid}\nsleep 300")
+    _job(root, "long", "long.sh")
+    log = tmp_path / "runner.log"
+    runner = _spawn_runner(procs, root, log, RUNNER_HARNESS_CYCLE_S=1, RUNNER_HARNESS_SKEW=skew)
+    s_pid = int(_wait_for(lambda: spid.exists() and spid.read_text().strip(), 90, what="script"))
+    skew.touch()
+    _wait_for(lambda: (_hb(root) or {}).get("state") == "draining", 30, what="draining heartbeat")
+    runner.send_signal(signal.SIGTERM)
+    assert runner.wait(timeout=45) == 0, log.read_text(encoding="utf-8")[-3000:]
+    assert _group_gone(s_pid)
+    assert "exit: reason=signal SIGTERM" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (None, 7200), ("0", 120), ("900", 900), ("-1", 7200), ("true", 7200), ("soon", 7200), (".inf", 7200)])
+def test_e0f_skew_drain_knob_values(root, raw, expected):
+    from cron import lanes
+
+    _write_config(root, knob=True, skew_drain_max_s=raw)
+    assert lanes.skew_drain_max_s() == expected
+
+
+def test_e0f_default_ceiling_outlasts_every_script_timeout():
+    """The ceiling covers a run that started just before the drain armed, at the shipped timeout."""
+    from cron import lanes
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    cron_cfg = DEFAULT_CONFIG["cron"]
+    assert cron_cfg["script_runner"]["skew_drain_max_s"] == lanes.RUNNER_SKEW_DRAIN_CEILING_S
+    assert lanes.RUNNER_SKEW_DRAIN_CEILING_S >= cron_cfg["script_timeout_seconds"]

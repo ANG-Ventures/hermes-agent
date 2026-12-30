@@ -113,11 +113,11 @@ class SQLiteAdmissionRepository:
 
     def claim(self, *, epoch: int, session_id: str, gate: AdmissionGate = None,
               head: str | None | AnyHead = ANY_HEAD, batch: tuple[str, ...] = (),
-              turn_cause: str | None = None) -> ClaimedAdmission | Literal[False] | None:
+              turn_cause: str | None = None, resume_of: str | None = None) -> ClaimedAdmission | Literal[False] | None:
         with refused():
             row = store.claim_session_input(self._store.holder(), epoch=epoch, session_id=session_id, gate=gate,
                                             head=store._ANY_HEAD if head is ANY_HEAD else head, batch=batch,
-                                            turn_cause=turn_cause)
+                                            turn_cause=turn_cause, resume_of=resume_of)
         return row if row is None or row is False else _claimed(row)
 
     def return_claim(self, *, epoch: int, admission_id: str, generation: int,

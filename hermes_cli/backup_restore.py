@@ -23,7 +23,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Tuple, cast
+from typing import Any, Callable, Iterator, List, Literal, Optional, Tuple, cast
 
 # Stale-module bridge: this module binds ``utils.mkstemp_beside`` at import time, so a fresh
 # import in a post-pull updater process (pre-handoff purge keeps root modules cached) dies
@@ -37,7 +37,7 @@ from hermes_cli.archive_safe import normalize_archive_parts
 from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES, external_lands_on_proxy_token
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
-from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
+from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, read_header_bytes_preopen
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.core.errors import CopyNotWhole, PersistenceError, SessionFileRefused
@@ -131,6 +131,19 @@ def _auth_restore_target(dst: Path) -> Optional[Path]:
         return None
 
 
+def _snapshot_auth_store(src: Path) -> dict:
+    """The auth store in the snapshot's ``auth.json``; ``ValueError``, with the reason, for one a restore refuses."""
+    try:
+        store = json.loads(src.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ValueError(str(exc)) from exc
+    if not isinstance(store, dict):
+        raise ValueError("top level is not an object")
+    if not any(isinstance(store.get(key), dict) for key in ("providers", "credential_pool", "systems")):
+        raise ValueError("unrecognized auth-store shape")
+    return store
+
+
 def _restore_auth_json(src: Path, dst: Path) -> bool:
     """Restore auth.json without rolling back a live single-use OAuth generation.
 
@@ -138,19 +151,9 @@ def _restore_auth_json(src: Path, dst: Path) -> bool:
     cannot land between preservation and publish.
     """
     try:
-        snapshot_store = json.loads(src.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, UnicodeError) as exc:
+        snapshot_store = _snapshot_auth_store(src)
+    except ValueError as exc:
         logger.error("Refusing auth.json restore from %s: %s", src, exc)
-        return False
-    if not isinstance(snapshot_store, dict):
-        logger.error("Refusing auth.json restore from %s: top level is not an object", src)
-        return False
-    if not (
-        isinstance(snapshot_store.get("providers"), dict)
-        or isinstance(snapshot_store.get("credential_pool"), dict)
-        or isinstance(snapshot_store.get("systems"), dict)
-    ):
-        logger.error("Refusing auth.json restore from %s: unrecognized auth-store shape", src)
         return False
     # Legacy "systems" stores are still valid snapshot input. Mirror auth._load_auth_store's
     # migration without asking that loader to create a .corrupt sidecar inside the snapshot.
@@ -536,20 +539,29 @@ def without_listed_sidecars(snap_dir: Path, files: dict) -> dict:
 
 
 def restorable_store_copy(src: Path, dst: Path) -> bool:
-    """False when ``dst``, the copy a snapshot took of the ``state.db`` at ``src``, is one no restore could read:
-    the first thing a restore reads of it is its runtime epoch (``restore_epoch_floor``), on a read-only
-    connection, and that read fails. The backup API copies pages and does not read them, so the copy of a store
-    whose schema is damaged is made without an error. Such a copy is removed: it is no recovery point, and
-    counted as one it would rotate the last readable snapshot out. One statement; what it left beside the copy is
-    taken away. Any other store, and a ``state.db`` with no epoch yet (an empty file), is restorable here."""
-    if "state.db" not in (src.name, src.resolve().name):
-        return True
+    """False when ``dst``, the copy a snapshot took of the database at ``src``, is one a restore would refuse. Such
+    a copy is no recovery point, and counted as one it would rotate the last restorable snapshot out: the backup
+    API copies pages and does not read them, so the copy of a damaged database is made without an error.
+
+    Two reads, the two a restore makes of it. A ``state.db`` copy's runtime epoch (``restore_epoch_floor``), on a
+    read-only connection: a copy that fails it is removed. Then, for every database, the bounded integrity check
+    (``verify_sqlite_integrity``: every page up to 2 GiB, header and schema above): it sees a damaged table the
+    epoch read does not touch. A copy that fails it is kept, and that is printed: it is all the snapshot has of
+    that database, for ``hermes sessions recover``. What either read left beside the copy is taken away."""
+    from hermes_cli.backup import verify_sqlite_integrity
+
     made = [side for side in ("-wal", "-shm") if not os.path.lexists(f"{dst}{side}")]
     try:
-        copy = open_store_admin(dst, read_only=True, provider="sqlite")
-        if not isinstance(copy, AdminUnsupported):
-            copy.restore_epoch_floor()
-        return True
+        if "state.db" in (src.name, src.resolve().name):
+            copy = open_store_admin(dst, read_only=True, provider="sqlite")
+            if not isinstance(copy, AdminUnsupported):
+                copy.restore_epoch_floor()
+        check = verify_sqlite_integrity(dst)
+        if not check["valid"]:
+            print(f"  ⚠ Snapshot: the copy of {src.name} fails the check a restore makes ({check['message']}); "
+                  "older snapshots are kept")
+            logger.error("The snapshot's copy of %s fails the integrity check: %s", src, check["message"])
+        return bool(check["valid"])
     except OSError as exc:
         logger.error("The snapshot's copy of %s cannot be read as a database: %s", src, exc.__cause__ or exc)
         dst.unlink(missing_ok=True)
@@ -557,6 +569,13 @@ def restorable_store_copy(src: Path, dst: Path) -> bool:
     finally:
         for side in made:
             dst.with_name(dst.name + side).unlink(missing_ok=True)
+
+
+def unrestorable_copies(home: Path, staging: Path, rels: Iterable[str]) -> list[str]:
+    """Those of ``rels`` a snapshot holds a database copy of that a restore would refuse (:func:`restorable_store_copy`),
+    for a copy the snapshot took by another path than its own (the cron pair's, under the cron lock): it is kept, and
+    named among the failed databases, so the snapshot does not count toward retention."""
+    return [rel for rel in rels if (staging / rel).is_file() and not restorable_store_copy(home / rel, staging / rel)]
 
 
 def snapshot_failure_level(exc: BaseException) -> int:
@@ -595,6 +614,106 @@ def _snapshot_epochs_restorable(files, entry_paths) -> bool:
                 logger.error("%s", exc)
                 return False
     return True
+
+
+@dataclass(frozen=True)
+class SnapshotEntry:
+    """What a file listed in a snapshot's manifest is, and what keeps it from being restored (None: nothing)."""
+    kind: Literal["database", "auth", "file"]
+    fault: Optional[str] = None
+
+
+def snapshot_entry(rel: str, src: Path, snap_dir: Path, *, pages: bool = True, database: bool = False) -> SnapshotEntry:
+    """The one judge of a listed file: the preflight, the writer and the count of what was not restored all ask it,
+    so none of them lets through what another refuses. ``src`` is the file a restore of ``rel`` reads. Restorable
+    is a regular file inside ``snap_dir`` (no folder, no link that leaves it or leads nowhere) that can be read; a
+    database, by ``is_database_file`` and not by its name (``database``: known to be one from elsewhere, whatever is
+    left of its header), that passes the integrity check its restore makes
+    (``pages=False`` for the writer: ``_safe_restore_db`` makes that check on the pages it is about to copy); an
+    ``auth.json`` that holds an auth store."""
+    kind: Literal["database", "auth", "file"] = "file"
+    fault = None
+    if not (snap_dir / rel).resolve().is_relative_to(snap_dir.resolve()):
+        fault = f"{rel} is listed in the snapshot's manifest and is a link out of the snapshot"
+    elif not src.is_file():
+        fault = f"{rel} is listed in the snapshot's manifest and is not in the snapshot"
+    elif not os.access(src, os.R_OK):
+        fault = f"the snapshot's {rel} cannot be read"
+    elif rel == "auth.json":  # by its place, before any look at its bytes: a database there is no auth store
+        kind = "auth"
+        try:
+            _snapshot_auth_store(src)
+        except ValueError as exc:
+            fault = f"the snapshot's {rel} cannot be restored ({exc})"
+    elif database or is_database_file(src):
+        from hermes_cli.backup import verify_sqlite_integrity
+
+        kind = "database"
+        if pages and not (check := verify_sqlite_integrity(src))["valid"]:
+            fault = f"the snapshot's {rel} cannot be restored ({check['message']})"
+    return SnapshotEntry(kind, fault)
+
+
+def destination_fault(rel: str, dst: Path) -> Optional[str]:
+    """What stands in the home where a restore writes ``rel`` and keeps the file from being written there: a
+    folder or anything else that is no regular file (a copy "onto" a folder lands inside it, under another name),
+    or a parent that is no folder. None when the place holds a regular file or nothing."""
+    if dst.exists() and not dst.is_file():
+        return f"{rel} in the home is not a regular file, and a restore does not write it (move it away first)"
+    parent = next((p for p in dst.parents if p.exists()), None)
+    if parent is not None and not parent.is_dir():
+        return f"{rel} cannot be written: {parent.name} in the home is not a folder (move it away first)"
+    return None
+
+
+def snapshot_faults(snap_dir: Path, files: Iterable[str], *, pages: bool = True) -> list[str]:
+    """Why a restore would refuse the snapshot in ``snap_dir`` for what the snapshot itself holds: the fault
+    :func:`snapshot_entry` finds in each file its manifest lists (a session's own file is folded, not judged).
+    Empty for a snapshot that is a recovery point. Rotation counts by this (``backup_snapshot_prune``): asked only
+    at restore, a snapshot no restore takes would still take the place of one it does."""
+    return [fault for rel in files if not is_session_file(rel)
+            and (fault := snapshot_entry(rel, snap_dir / rel, snap_dir, pages=pages).fault)]
+
+
+def named_snapshot_faults(staging: Path, files: Iterable[str]) -> list[str]:
+    """:func:`snapshot_faults` of the snapshot being made, each printed: what its manifest records as
+    ``unrestorable``. With any, the snapshot is kept for salvage and takes no restorable one's place. No database
+    is read a second time (``pages=False``): each copy went through :func:`restorable_store_copy` on its way
+    in, and one that failed is in the manifest's ``failed_dbs``, which rotation counts the same way."""
+    faults = snapshot_faults(staging, files, pages=False)
+    for fault in faults:
+        print(f"  ⚠ Snapshot: {fault}; a restore would refuse this snapshot, so older ones are kept")
+        logger.error("Quick snapshot is not restorable: %s", fault)
+    return faults
+
+
+def snapshot_restorable(files, entry_paths, source, home: Path, snap_dir: Path, databases: Iterable[str] = ()) -> bool:
+    """The preflight of a snapshot restore, before it writes anything: False, each reason printed, when a listed
+    file cannot be restored (:func:`snapshot_entry`; ``source(rel, src)`` is the file that restore reads; one of
+    ``databases``, the manifest's record, or one whose place in the home holds a database, is judged as one), when
+    the place it goes to lies behind a link out of ``home`` (a restore does not write through one) or holds what
+    is no regular file (:func:`destination_fault`), or when a ``state.db`` destination cannot prove its runtime
+    epoch. Found only while writing, any of them leaves a home
+    with some files rolled back and others not. A session's own file is not judged here:
+    ``restored_snapshot_state`` folds those."""
+    refused = []
+    for rel in files:
+        entry = entry_paths(rel)
+        if is_session_file(rel):
+            continue
+        database = rel in databases or (entry is not None and entry[1].is_file() and is_database_file(entry[1]))
+        why = snapshot_entry(rel, source(rel, snap_dir / rel), snap_dir, database=database).fault
+        if why is None and entry is None:
+            dst = home / rel
+            link = f"is a symbolic link to {os.readlink(dst)}" if dst.is_symlink() else "is reached through a link"
+            why = f"{rel} {link}, out of the home, and a restore does not write through it (put the file itself there)"
+        why = why or (entry and destination_fault(rel, entry[1]))
+        if why:
+            refused.append(why)
+    for why in refused:
+        print(f"  ✗ Restore: {why}; nothing was restored")
+        logger.error("Snapshot restore refused before any file was changed: %s", why)
+    return not refused and _snapshot_epochs_restorable(files, entry_paths)
 
 
 def session_file_place(parts: Iterable[str]) -> bool:
@@ -958,10 +1077,15 @@ def restored_snapshot_state(files, entry_paths, records_session_files: bool = Tr
                                      _unnamed_in_snapshot(files, src.parent, src))
 
 
-def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
-    """Publish one quick-snapshot file over ``dst``; False (logged, a database also printed) when refused or failed."""
+def _restore_snapshot_entry(rel: str, src: Path, dst: Path, snap_dir: Path) -> bool:
+    """Publish one quick-snapshot file over ``dst``; False (logged) when refused or failed, whatever its kind."""
     try:
-        if is_database_file(src):
+        entry = snapshot_entry(rel, src, snap_dir, pages=False)
+        if fault := entry.fault or destination_fault(rel, dst):
+            logger.error("Failed to restore %s: %s", rel, fault)
+            return False
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if entry.kind == "database":
             # Restore through SQLite backup API so live connections
             # (gateway, dashboard, another CLI session) see the
             # restored data instead of continuing to serve stale
@@ -970,9 +1094,8 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
                 # Refused, failed, or source failed its integrity check:
                 # dst left as it was. Count as a failure, not a restore.
                 logger.error("Failed to restore %s: refused or source integrity check failed (see previous log)", rel)
-                print(f"  ⚠ Snapshot restore: {rel} was NOT restored (see logs)")
                 return False
-        elif rel == "auth.json":
+        elif entry.kind == "auth":
             # Refresh tokens for these OAuth providers rotate on use. A historical
             # snapshot can therefore contain a spent pair even though the current
             # auth.json has the live successor. Restore the historical auth state
@@ -993,6 +1116,15 @@ def _restore_snapshot_entry(rel: str, src: Path, dst: Path) -> bool:
     except (OSError, PermissionError) as exc:
         logger.error("Failed to restore %s: %s", rel, exc)
         return False
+
+
+def linked_store_errors(hermes_root: Path) -> list[str]:
+    """One line for each of the home's own stores (``state.db``, ``shared-state.db``) that is a symbolic link. A
+    full backup follows no link (it would copy data from outside the home), so that store is not in the archive:
+    said as an error, the archive is reported incomplete and not as a backup of the conversations."""
+    return [f"{name}: is a symbolic link to {os.readlink(hermes_root / name)}; a link is not followed, so this "
+            "store is NOT in the archive (back up the file it leads to, or put the file in its place)"
+            for name in sorted(_STORE_FILE_NAMES) if (hermes_root / name).is_symlink()]
 
 
 _LEFT_OUT_HEADER = "Not in this backup: conversation history of named profiles"
@@ -1306,6 +1438,30 @@ def _default_new_file_mode() -> Optional[int]:
 _before_member_publish: ContextVar[Callable[[Path, Path], None] | None] = ContextVar("before_member_publish", default=None)
 
 
+def _refuse_damaged_database(staged: Path, target: Path, member: str) -> None:
+    """``OSError`` when the member extracted to ``staged`` fails the integrity check and is a SQLite database by its
+    header, or would replace one at ``target``. By the header alone: a provider's ``.db`` need not be SQLite. A
+    ``target`` whose header cannot be read is taken for one only at a size a database can have (whole pages of at
+    least 512 bytes), so an unreadable ``.env`` is still replaced. Every page is checked, whatever the size: the
+    shortcut for large files is for updates."""
+    from hermes_cli.backup import verify_sqlite_integrity
+    from hermes_cli.backup_integrity import DEFAULT_INTEGRITY_CHECK_MAX_BYTES
+
+    headers = [read_header_bytes_preopen(path, length=16) for path in (staged, target)]
+    if b"SQLite format 3\0" not in headers:
+        if headers[1] is None and target.is_file() and (size := target.stat().st_size) and size % 512 == 0:
+            raise OSError("the file in its place cannot be read and may be a database; it was not replaced")
+        return
+    if (size := staged.stat().st_size) > DEFAULT_INTEGRITY_CHECK_MAX_BYTES:
+        print(f"  Checking every page of {member} ({size / (1 << 30):.1f} GiB) before it is restored; this can take minutes ...",
+              flush=True)
+    check = verify_sqlite_integrity(staged, max_bytes=0)
+    for side in ("-wal", "-shm"):  # what the read of a WAL-mode database leaves
+        staged.with_name(staged.name + side).unlink(missing_ok=True)
+    if not check["valid"]:
+        raise OSError(f"the archived database failed its integrity check ({check['message']}); it was not restored")
+
+
 def _extract_member_atomically(
     zf: zipfile.ZipFile,
     member: str,
@@ -1342,7 +1498,8 @@ def _extract_member_atomically(
     Docker/NAS installs ``utils.restore_file_owner`` documents.  Both concerns
     delegate to the shared ``utils`` helpers rather than being re-derived here.
     The temp file is removed on any failure so a partial import leaves no
-    residue.
+    residue.  A SQLite database, by its header and not its name, is published
+    only when it passes the integrity check, and nothing else replaces one; ``OSError`` otherwise.
 
     The one bit of the old file *not* carried across is setuid/setgid.  The
     replacement bytes come out of the zip, so preserving those would let an
@@ -1380,6 +1537,7 @@ def _extract_member_atomically(
                     shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
+        _refuse_damaged_database(Path(tmp_name), target, member)
         if before := _before_member_publish.get():
             before(Path(tmp_name), target)
         real_path = Path(atomic_replace(tmp_name, target))
@@ -1595,6 +1753,8 @@ def _import_db_member_exclusive(
     be made whole fails with the home's ``state.db`` untouched. After the home's ``state.db`` was replaced, the
     files ITS registry had named are set aside (``set_replaced_aside``). No session file is written into a home.
     """
+    from hermes_cli.backup_integrity import DEFAULT_INTEGRITY_CHECK_MAX_BYTES
+
     whole = session_files if target.name == "state.db" else None
     if not target.exists():
         # "Missing" is not "unheld": a gateway or dashboard that had the database open when it
@@ -1647,6 +1807,8 @@ def _import_db_member_exclusive(
             except CopyNotWhole as exc:
                 raise OSError(_not_whole(exc)) from exc
             replaced = replaced_registry(target)
+        if staged.stat().st_size > DEFAULT_INTEGRITY_CHECK_MAX_BYTES:  # _safe_restore_db checks every page only up to it
+            _refuse_damaged_database(staged, target, member)
         if not _safe_restore_db(staged, target):
             from hermes_cli.backup import verify_sqlite_integrity
 

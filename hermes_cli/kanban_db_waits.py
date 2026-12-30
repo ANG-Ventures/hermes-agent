@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import sqlite3
+import textwrap
 import time
 from dataclasses import dataclass
 from typing import Iterable, Optional
@@ -38,7 +39,9 @@ def answer(question, task_id, legacy, typed, *, hold):
         return result
     old = legacy()
     if old != result:
-        _log.warning('waits shadow difference: %s %s', question, task_id)
+        cards = ' '.join(sorted(k for k in old.keys() | result.keys() if old.get(k) != result.get(k))) if isinstance(
+            old, dict) else task_id
+        _log.warning('waits shadow difference: %s %s', question, cards)
     return old
 
 
@@ -65,6 +68,41 @@ def block_source(conn, task_id):
     if kinds == {'start_hold'}:
         return 'initial_status'
     return 'explicit' if kinds else None
+
+
+# ``on_actor`` of what a needs_input block waits on. The block asks the operator, whatever may release it first.
+ASKED = 'operator'
+QUESTION_SQL = f"(w.kind IN ('ruling','person_step') OR w.on_actor='{ASKED}')"
+
+
+def question_event(conn, task_id):
+    """The event that asked the card's open question: an answer counts only after it."""
+    return conn.execute("SELECT MAX(w.opened_event_id) FROM task_waits w WHERE w.task_id=? AND w.scope='park' "
+                        f"AND w.state='open' AND {QUESTION_SQL}", (task_id,)).fetchone()[0]
+
+
+def pruned_resume(conn, task_id):
+    """The phase the card's park resumes in, when retention took the event that says so. Else None: ask the event."""
+    if mode() != 'on':
+        return None
+    opened = [w for w in park(conn, task_id) if w.resume_status and w.opened_event_id is not None]
+    wait = max(opened, key=lambda w: w.opened_event_id, default=None)
+    if wait is None or conn.execute('SELECT 1 FROM task_events WHERE id=?', (wait.opened_event_id,)).fetchone():
+        return None
+    return wait.resume_status
+
+
+def event_gate(conn, task_id):
+    """The open event wait that can gate a park: the current park's, or one opened since the card last changed status.
+    One bound to a park the card has left waits for the next tick to close it, and gates nothing."""
+    rows = [w for w in park(conn, task_id) if w.kind == 'event']
+    if not rows:
+        return None
+    status, moved = conn.execute(
+        "SELECT status, (SELECT MAX(changed_at) FROM task_status_audit WHERE task_id=tasks.id "
+        "AND old_status IS NOT new_status) FROM tasks WHERE id=?", (task_id,)).fetchone()
+    return next((w for w in rows if status in PARKED or (
+        w.opened_event_id is None and w.opened_at >= (moved or 0))), None)
 
 
 SCOPES = ("park", "review", "spawn")
@@ -104,6 +142,13 @@ class Wait:
     closed_at: Optional[int]
     closed_by: Optional[str]
     evidence: Optional[str]
+
+    def __str__(self):
+        what = f"{self.kind}:{self.target}" if self.target else self.kind
+        on = f" on {self.on_actor}" if self.on_actor else ""
+        due = time.strftime(" until %Y-%m-%d %H:%M:%S %Z", time.localtime(self.due_at)) if self.due_at else ""
+        why = f": {textwrap.shorten(self.reason, 160)}" if self.reason else ""
+        return f"#{self.id} {what}{on}{due}  [{self.scope}, {self.source}]{why}"
 
 
 class WaitRefused(ValueError):
@@ -245,12 +290,38 @@ def creation_hold(data):
     )
 
 
+def _given(data, name='waits'):
+    return [(kind, _target(kind, target), None) for kind, target in data.get(name) or ()]
+
+
+def _source(spec, data, projected):
+    """A caller's wait gates the card's timer. A predicate read from its text (`text_waits`) is an early exit."""
+    return 'declared' if spec in _given(data) and spec not in _given(data, 'text_waits') else projected
+
+
+def _asks(specs):
+    return any(name in ('ruling', 'person_step') for name, _, _ in specs)
+
+
+def _asks_operator(data):
+    # A dependency ask without an open parent is stored as needs_input, but waits on time, not on an answer.
+    return data.get('kind') == 'needs_input' and data.get('rekind_reason') != 'no_open_parent'
+
+
+def _triage_specs(kind, data, at):
+    """A question outlives the move to triage, by the loop breaker or by hand. A hold does not."""
+    questions = [spec for spec in _text_specs(at, data.get('reason')) if _asks([spec])]
+    specs = list(dict.fromkeys(questions + _given(data)))
+    if 'needs_input' in (data.get('kind'), data.get('block_kind')) and not _asks(specs):
+        specs.append(('person_step', 'triage' if kind == 'block_loop_detected' else 'needs_input', None))
+    return specs
+
+
 def _specs(kind, data, body, at):
-    if data.get('waits'):
-        return [(name, _target(name, target), None) for name, target in data['waits']]
     if kind == 'block_loop_detected':
-        questions = [spec for spec in _text_specs(at, data.get('reason')) if spec[0] in ('ruling', 'person_step')]
-        return questions or ([('person_step', 'triage', None)] if data.get('kind') == 'needs_input' else [])
+        return _triage_specs(kind, data, at)
+    if data.get('waits'):
+        return _given(data)
     if kind == 'blocked' and creation_hold(data):
         return [('start_hold', None, None)]
     if kind == 'blocked' and data.get('kind') == 'transient' and HOST_TRANSIENT_REASON_RE.search(data.get('reason') or ''):
@@ -268,7 +339,7 @@ def _specs(kind, data, body, at):
             timer.extend(_text_specs(at, data.get('reason')))
         return timer
     specs = _text_specs(at, data.get('reason'), body)
-    if not specs and data.get('kind') == 'needs_input' and data.get('rekind_reason') != 'no_open_parent':
+    if not specs and _asks_operator(data):
         return [('person_step', 'needs_input', None)]
     return specs or _UNKNOWN
 
@@ -329,9 +400,10 @@ def _legacy_pr(name, source, opener):
 def _open(conn, task_id, specs, data, event_id, run_id, source):
     for name, target, due in specs:
         wid = open_wait(conn, task_id, scope='park', kind=name, target=target, due_at=due,
+                  on_actor=ASKED if _asks_operator(data) and not _asks([(name, target, due)]) else None,
                   reason=data.get('reason', data.get('error')), resume_status=data.get('source_status'),
                   release_by='operator' if _operator_hold(name, data) else 'auto',
-                  source=source, event_id=event_id, run_id=run_id,
+                  source=_source((name, target, due), data, source), event_id=event_id, run_id=run_id,
                   opened_by=_PR_WRITER if name in ('pr_merged', 'pr_deployed') else None)
         # Keep provenance across pruning without imposing a second, sticky limit.
         if name == 'breaker' and _counter_only(data):
@@ -614,8 +686,9 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         if kind == 'scheduled' and data.get('waits') and len(specs) == 1 and specs[0][0] == 'event':
             wid = open_wait(conn, task_id, scope='park', kind='event', target=specs[0][1])
             conn.execute("UPDATE task_waits SET opened_event_id=?, opened_run_id=?, opened_at=?, "
-                         "resume_status=?, reason=?, source='declared' WHERE id=?",
-                         (event_id, run_id, at, data.get('source_status'), data.get('reason'), wid))
+                         "resume_status=?, reason=?, source=? WHERE id=?",
+                         (event_id, run_id, at, data.get('source_status'), data.get('reason'),
+                          _source(specs[0], data, 'event'), wid))
             close_waits(conn, task_id, scope='park', state='withdrawn',
                         ids=[wait.id for wait in park(conn, task_id) if wait.id != wid])
             return
@@ -627,7 +700,7 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             close_waits(conn, task_id, state='withdrawn', ids=[w.id for w in parked if w.id not in carried])
         else:
             close_waits(conn, task_id, scope='park', state='withdrawn')
-        _open(conn, task_id, specs, data, event_id, run_id, 'declared' if data.get('waits') else 'event')
+        _open(conn, task_id, specs, data, event_id, run_id, 'event')
 
 
 def _current(conn, task_id, audit):
@@ -662,8 +735,12 @@ def _current(conn, task_id, audit):
 
 
 def _repair(conn, task_id, status, body, waits, *, apply):
-    audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=? AND new_status=? '
-                         'AND old_status IS NOT new_status ORDER BY id DESC LIMIT 1', (task_id, status)).fetchone()
+    # A parked card moved to triage keeps its question: there the episode starts where the card was first parked.
+    since = json.dumps([*PARKED, 'triage'] if status == 'triage' else [status])
+    audit = conn.execute('SELECT changed_at,source FROM task_status_audit WHERE task_id=?1 '
+                         'AND new_status IN (SELECT value FROM json_each(?2)) '
+                         "AND COALESCE(old_status,'') NOT IN (SELECT value FROM json_each(?2)) "
+                         'ORDER BY id DESC LIMIT 1', (task_id, since)).fetchone()
     eid, kind, data, at, run = _current(conn, task_id, audit)
     # Retention is not an exit. Preserve the original wait (including a deliberate
     # close) unless a later status transition proves it belongs to an older park.
@@ -672,8 +749,8 @@ def _repair(conn, task_id, status, body, waits, *, apply):
                 'SELECT 1 FROM task_events WHERE id=?', (origin,)).fetchone()
             for _, _, origin, opened, *_ in waits):
         return False
-    if status == 'triage' and kind != 'block_loop_detected':
-        specs = []
+    if status == 'triage':
+        specs = _triage_specs(kind, data, at) if eid else []
     else:
         specs = _specs(kind, data, body, at) if eid else _UNKNOWN
     known = any(name != 'unknown' for name, _, _ in specs)

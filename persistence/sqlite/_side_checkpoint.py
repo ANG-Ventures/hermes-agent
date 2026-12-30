@@ -83,12 +83,12 @@ def passive_checkpoint(conn: sqlite3.Connection, db_path: Path) -> None:
         logger.debug("WAL checkpoint: %d/%d pages checkpointed", result[2], result[1])
 
 
-def truncating_checkpoint(conn: sqlite3.Connection, db_path: Path) -> bool:
+def truncating_checkpoint(conn: sqlite3.Connection, db_path: Path, *, wait_ms: int = 250) -> bool:
     """Empty the -wal, for text a user's delete removed -> whether it is empty. The PASSIVE checkpoint before it copies
-    the bulk while writers go on; the TRUNCATE holds them for the few frames left and at most a quarter second of waiting."""
+    the bulk while writers go on; the TRUNCATE holds them for the few frames left and at most *wait_ms* of waiting."""
     if wal_header_damage(db_path) is None:
         passive_checkpoint(conn, db_path)
-        return empty_wal(conn, wait_ms=250)
+        return empty_wal(conn, wait_ms=wait_ms)
     return False
 
 

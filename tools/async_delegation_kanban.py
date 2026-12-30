@@ -26,14 +26,16 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
+from agent.memory_provider import spawn_context_thread
 from agent.subagents.redaction import read_log_tail
 from tools import async_delegation_store as _store
 from tools.delegation_store.held import report as report_held, warn_left_behind
 from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_aside, spilled_results
 from tools.delegation_store.units import UnitsUnavailable
 from tools.delegation_unit_store import (
-    HOME_STORE_FAILURES, SET_ASIDE, attempt_of, card_of_store, delete_imported, import_begun, import_pending, import_unit_store,
-    imports_on, leave_unit_store, left_for_process, page_dropped_result, proves_owner, store_size, unit_store_dir)
+    HOME_STORE_FAILURES, SET_ASIDE, attempt_of, card_of_store, delete_leftovers, import_begun, import_pending, import_unit_store,
+    imports_on, leave_unit_store, left_for_process, page_dropped_result, proves_owner, store_size,
+    unit_store_dir)
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -80,8 +82,11 @@ def dispatcher_serves_here() -> bool:
         return False
 
 
-#: Beside the machine-global ``.dispatcher.lock``: the lock holder rewrites it every dispatcher tick.
+#: Beside the machine-global ``.dispatcher.lock``: the lock holder rewrites it while it holds the lock.
 DISPATCHER_HEARTBEAT = ".dispatcher.heartbeat"
+#: The lock holder's beat thread. It beats on its own clock: a tick can outlast the freshness window
+#: many times over (5 to 19 minutes on the Studio, t_6f416afb), and the holder is no less live for it.
+HEARTBEAT_THREAD = "kanban-dispatcher-heartbeat"
 #: A heartbeat older than ``max(HEARTBEAT_TICKS * interval, HEARTBEAT_MIN_SECONDS)`` is not live.
 HEARTBEAT_TICKS = 3
 HEARTBEAT_MIN_SECONDS = 180.0
@@ -107,7 +112,7 @@ def write_dispatcher_heartbeat(interval_s: float) -> None:
     gateways' units run in-process until the next tick."""
     try:
         path = _heartbeat_path()
-        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         tmp.write_text(json.dumps({"pid": os.getpid(), "host": _hostname(),
                                    "interval_s": float(interval_s)}), encoding="utf-8")
         os.replace(tmp, path)
@@ -115,8 +120,39 @@ def write_dispatcher_heartbeat(interval_s: float) -> None:
         logger.debug("async_delegation_kanban_heartbeat_write_failed", exc_info=True)
 
 
+_beat: Optional[Tuple[threading.Thread, threading.Event]] = None
+
+
+def start_dispatcher_heartbeat(interval_s: float) -> None:
+    """The lock holder beats from now until :func:`clear_dispatcher_heartbeat`, whatever its tick is doing."""
+    global _beat
+    _stop_dispatcher_heartbeat()
+    write_dispatcher_heartbeat(interval_s)
+    stop = threading.Event()
+    period = min(max(float(interval_s), 1.0), HEARTBEAT_MIN_SECONDS / HEARTBEAT_TICKS)
+
+    def _run() -> None:
+        while not stop.wait(period):
+            write_dispatcher_heartbeat(interval_s)
+
+    thread = spawn_context_thread(_run, name=HEARTBEAT_THREAD)
+    with _dispatcher_lock:
+        _beat = (thread, stop)
+    thread.start()
+
+
+def _stop_dispatcher_heartbeat() -> None:
+    global _beat
+    with _dispatcher_lock:
+        beat, _beat = _beat, None
+    if beat is not None:
+        beat[1].set()
+        beat[0].join(timeout=5.0)  # a write in flight lands before the caller removes the file
+
+
 def clear_dispatcher_heartbeat() -> None:
-    """Drop the heartbeat on release, only if it is this process's own."""
+    """Stop beating and drop the heartbeat on release, only if it is this process's own."""
+    _stop_dispatcher_heartbeat()
     try:
         path = _heartbeat_path()
         if json.loads(path.read_text(encoding="utf-8-sig")).get("pid") == os.getpid():
@@ -858,7 +894,8 @@ class _UnitImports:
                 return  # the next pass goes on here
             _left_checked[str(path)] = now
             if path.suffix == ".done":
-                settled = delete_imported(directory)
+                self._start_clock()
+                settled = delete_leftovers(self.home, directory, deadline=self.deadline)
             elif path.suffix != ".left":
                 settled = records is not None and self._stray(directory)
             else:

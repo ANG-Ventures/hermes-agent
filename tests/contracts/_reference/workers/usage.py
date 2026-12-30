@@ -84,7 +84,8 @@ def apply_main_usage(store: Any, session_id: str, payload: Mapping[str, Any]) ->
             billing_mode=payload.get("billing_mode") or (None if task else row.route.billing_mode) or None,
         )
         delta = UsageDelta(tokens=tokens, api_call_count=payload.get("api_call_count", 0), estimated_cost_usd=payload.get("estimated_cost_usd"), route=route,
-                           actual_cost_usd=payload.get("actual_cost_usd"), cost_status=payload.get("cost_status"), cost_source=payload.get("cost_source"))
+                           actual_cost_usd=payload.get("actual_cost_usd"), cost_status=payload.get("cost_status"), cost_source=payload.get("cost_source"),
+                           billing_name=payload.get("billing_name"))
         usage._attribute(usage._tables(scope), session_id, task or None, delta)
 
 

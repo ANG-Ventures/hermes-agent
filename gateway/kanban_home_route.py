@@ -25,10 +25,12 @@ subscriber's chat, as before.
 """
 from __future__ import annotations
 
+import logging
 import re
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 
+logger = logging.getLogger(__name__)
 ROUTE_HOME = "home"
 ROUTE_CHANNEL = "channel"
 # Kinds that follow the card home. changes_requested is new here: before this
@@ -121,6 +123,22 @@ def recorded_chat(cid: str):
         return conversations.get(cid)
     except conversations.ConversationStoreUnavailable as exc:
         raise SessionLookupError(str(exc)) from exc
+
+
+def owner_unsettled(store, cid: str, hosted: set, card: dict, mode: str) -> bool:
+    """The recorded chat is served here and has no owner only until the conversation store, or the session store,
+    catches up. While the chat runs a session here, the store is what is behind: its wake does not age out either."""
+    chat = recorded_chat(cid)
+    if not chat or chat.state != "live" or chat.profile not in hosted or not chat.session_key:
+        return False
+    if store is not None and store.lookup_by_session_key(chat.session_key) is not None:
+        if not all(item.get("held_new_session") for item in card["items"]):   # once, not at every tick
+            logger.info("kanban owner-wake: %s waits for the conversation store to list the new session of %s",
+                        card["task_id"], cid)
+        for item in card["items"]:
+            item["held_new_session"] = True
+        return True
+    return mode == "on" and bool(chat.current_session_id)
 
 
 def chat_row(chat) -> dict:

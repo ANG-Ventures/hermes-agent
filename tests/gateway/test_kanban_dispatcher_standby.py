@@ -484,3 +484,55 @@ async def test_only_the_leader_beats_and_its_release_clears_the_beat(harness):
     finally:
         await cancel(task, b)
         watchers._release_singleton_lock(owner)
+
+
+@pytest.mark.asyncio
+async def test_a_tick_longer_than_the_freshness_window_keeps_the_host_dispatcher_live(harness, monkeypatch):
+    """t_6f416afb: the Studio's tick took 5 to 19 minutes, the beat was written once per tick, and the window is
+    180 s, so a profile's own gateway read ``no_dispatcher`` and ran its background units in-process."""
+    import time
+    from unittest.mock import DEFAULT
+
+    from gateway import kanban_watchers_common as kwc
+    from tests.waiting import async_wait_until
+    from tools import async_delegation_kanban as akb
+
+    h = harness
+    h.cfg["kanban"]["dispatch_interval_seconds"] = 1
+    beat = h.path.with_name(".dispatcher.heartbeat")
+    in_tick, let_go = threading.Event(), threading.Event()
+
+    def slow_tick(*args, **kwargs):
+        in_tick.set()
+        let_go.wait(120)
+        return DEFAULT
+
+    h.dispatch.side_effect = slow_tick
+    b = runner()
+    task = asyncio.create_task(b._kanban_dispatcher_watcher())
+
+    async def run_the_clock():
+        while True:
+            _, resume = await h.clock.paused(task)
+            resume.set_result(None)
+
+    clock = asyncio.create_task(run_the_clock())
+    try:
+        assert await asyncio.to_thread(in_tick.wait, 20), "the leader never reached its tick"
+        clock.cancel()
+        await asyncio.gather(clock, return_exceptions=True)
+        # What the profile's own gateway process sees: it does not hold the lock, and no estop.
+        monkeypatch.setattr(akb, "dispatcher_serves_here", lambda: False)
+        monkeypatch.setattr(kwc, "_kanban_dispatch_allowed", lambda: True)
+        old = time.time() - 10 * akb.HEARTBEAT_MIN_SECONDS  # the tick has outlasted the window
+        os.utime(beat, (old, old))
+        await async_wait_until(akb.dispatcher_live_on_host, timeout=15,
+                               what="a fresh beat while the tick still runs")
+        assert h.dispatch.call_count == 1 and not let_go.is_set()  # still inside that one tick
+    finally:
+        clock.cancel()
+        let_go.set()
+        await cancel(task, b)
+    # The beat ends with the lock: nothing rewrites the file after the release.
+    assert not beat.exists()
+    assert not [t for t in threading.enumerate() if t.name == akb.HEARTBEAT_THREAD]

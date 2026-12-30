@@ -2440,7 +2440,7 @@ class GatewayKanbanWatchersMixin:
                             _alh.live_alerts_home, getattr(self, "session_store", None),
                             _alerts_home_sid, _hr.read_session_row,
                             **({"board": board_slug, "task_id": sub["task_id"]}
-                               if recorded and platform_str == "discord" else {}),
+                               if recorded else {}),
                         )
                         if _alerts_entry is not None:
                             _alerts_ids, _alerts_own_ids = _alh.redirect_ids(
@@ -3719,9 +3719,9 @@ class GatewayKanbanWatchersMixin:
             logger.debug("kanban dispatcher: board anchor unavailable", exc_info=True)
         write_dispatcher_heartbeat = lambda _interval: None  # noqa: E731 - bound if the import fails
         try:
-            from tools.async_delegation_kanban import set_dispatcher_active, write_dispatcher_heartbeat
+            from tools.async_delegation_kanban import set_dispatcher_active, start_dispatcher_heartbeat, write_dispatcher_heartbeat
             set_dispatcher_active(True)  # §5.1.5: a dispatcher now reaps this host's unit workers
-            write_dispatcher_heartbeat(interval)
+            start_dispatcher_heartbeat(interval)  # beats beside the tick: a long tick is still a live dispatcher
         except Exception:
             logger.debug("kanban dispatcher: could not flag the delegations runtime", exc_info=True)
         if waiting_logged or unavailable_logged:

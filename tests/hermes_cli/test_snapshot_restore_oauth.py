@@ -109,7 +109,7 @@ def test_auth_refusal_is_not_hidden_by_another_restored_file(tmp_path, monkeypat
     result = restore_quick_snapshot(snap_id, hermes_home=home)
 
     assert live_path.read_bytes() == before
-    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: snapshot\n"
+    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: live\n"  # refused before any file changed
     assert result is False
 
     # The /snapshot restore caller must not report an existing snapshot as missing.
@@ -120,13 +120,14 @@ def test_auth_refusal_is_not_hidden_by_another_restored_file(tmp_path, monkeypat
     capsys.readouterr()
     CLICommandsMixin._snapshot_restore(SimpleNamespace(), ["/snapshot", "restore", snap_id])
     out = capsys.readouterr().out
-    assert out.strip() == _t("snapshot.restore_incomplete", snapshot_id=snap_id)
+    assert out.strip().splitlines()[-1].strip() == _t("snapshot.restore_incomplete", snapshot_id=snap_id)
+    assert "auth.json cannot be restored" in out and "nothing was restored" in out
     assert live_path.read_bytes() == before
 
-    # A manifest-listed auth.json missing from the snapshot dir also fails closed.
+    # A manifest-listed auth.json missing from the snapshot dir fails closed before any file is changed.
     (snap_dir / "auth.json").unlink()
     (home / "config.yaml").write_text("model: live\n", encoding="utf-8")
 
     assert restore_quick_snapshot(snap_id, hermes_home=home) is False
-    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: snapshot\n"
+    assert (home / "config.yaml").read_text(encoding="utf-8") == "model: live\n"
     assert live_path.read_bytes() == before

@@ -58,6 +58,7 @@ def rig(tmp_path, monkeypatch):
 
     home = tmp_path / "home" / ".hermes"
     (home / "cron").mkdir(parents=True)
+    (home / "config.yaml").write_text("cron:\n  script_runner:\n    skew_drain_max_s: 0\n", encoding="utf-8")
     monkeypatch.setenv("HOME", str(home.parent))
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("SGR_LAND_WAIT_SECS", raising=False)

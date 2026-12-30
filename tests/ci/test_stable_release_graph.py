@@ -527,9 +527,13 @@ def test_a_skipped_upgrade_arm_never_skips_a_gated_publish_job():
 # Report-only lanes: they run on a release but must never hold one.
 def test_all_applicable_ci_jobs_are_aggregated():
     """Fork: upstream exempts the advisory e2e-desktop-perf job; the fork's ci.yaml does not call it."""
-    jobs = workflow("ci.yaml")["jobs"]
-    checks = {name for name, job in jobs.items() if "uses" in job}
-    assert checks <= set(jobs["all-checks-pass"]["needs"])
+    # ci-local.yaml is the fallback copy: its gate must be as complete, its triggers may differ.
+    for name in ("ci.yaml", "ci-local.yaml"):
+        jobs = workflow(name)["jobs"]
+        # Without detect the gate sees no selected lane, so every wrongly skipped job passes.
+        checks = {"detect"} | {job for job, spec in jobs.items() if "uses" in spec}
+        missing = checks - set(direct_needs(jobs, "all-checks-pass"))
+        assert not missing, f"{name}: all-checks-pass does not need {sorted(missing)}"
     assert "workflow_call" in workflow("ci.yaml")["on"]
 
 

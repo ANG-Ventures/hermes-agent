@@ -13,7 +13,8 @@ import sys
 import threading
 import time
 import uuid
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
@@ -22,7 +23,9 @@ from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.wire_projection import project_tool_calls
 from agent.memory_context import build_memory_context_block, sanitize_context
+from agent.memory_manager import group_capture_off
 from agent.memory_provider import is_trivial_prompt
+from session_rules.shared_turns import open_turn, shared_mark
 from session_rules.turns import (
     PRE_LLM_BLOCK_WITHHELD_PROMPT, VOICE_ASIDE_DISPLAY_METADATA_KEY, drop_stale_api_content, flatten_message_text,
     message_uid_or_none, stamp_message_uid,
@@ -57,7 +60,7 @@ from agent.turn_handoff import consume_handoff_context
 from agent.image_token_cost import bind_image_token_cost
 from tools.connectors.data_use import record_data_use
 from agent.usage_anchor import anchored_context_tokens, restore_usage_anchor
-from agent.turn_author import parse_turn_author
+from agent.turn_author import parse_turn_author, turn_is_shared
 
 logger = logging.getLogger(__name__)
 
@@ -975,6 +978,20 @@ def _rewrite_relabelled_staged_row(agent: Any, staged: dict[str, Any], content: 
             staged[PENDING_USER_CONTENT_REWRITE] = (session_id, _durable_content(content))
 
 
+# A cached agent can serve unrelated turns. Bind the producer only around its call,
+# and only for that agent (a nested child has its own producer).
+_input_origin: ContextVar = ContextVar("input_origin", default=None)
+
+
+@contextmanager
+def input_origin(agent, origin):
+    token = _input_origin.set((agent, origin))
+    try:
+        yield
+    finally:
+        _input_origin.reset(token)
+
+
 def _stage_turn_user_message(
     agent: Any, user_message: Any, persist_user_message: Any,
     persist_user_timestamp: Optional[float], persist_user_platform_id: Optional[str],
@@ -1019,6 +1036,14 @@ def _stage_turn_user_message(
     # time. Preserve either value and cover any legacy unstamped handoff.
     stamp_message_timestamp(user_msg, timestamp=persist_user_timestamp)
     stamp_review_prompt(agent, user_msg)  # before the turn-start flush stores the row
+    bound = _input_origin.get()
+    if bound and bound[0] is agent:
+        origin = bound[1]
+    else:
+        origin = {"subagent": "branch_task", "cron": "cron", "api_server": "client"}.get(_str_attr(agent, "platform"))
+    if origin and user_msg is not pending_cli_message:
+        from session_rules.origin import stamp
+        stamp(user_msg, origin)
     # Synthesized turns stamp their transcript type so the crash persist writes a typed row (never sent to the model).
     if persist_user_display_kind:
         user_msg["display_kind"] = persist_user_display_kind
@@ -1488,6 +1513,8 @@ def _memory_turn_start(
             author_id=_author.get("id") or None, author_name=_author.get("name") or None,
             author_is_bot=bool(_author.get("is_bot")), session_id=agent.session_id or "",
             previous_message=previous_message,
+            **{flag: True for flag, on in (("turn_shared", turn_is_shared(agent)),
+                                           ("turn_uncounted", vars(agent).get("_turn_uncounted") is True)) if on},
         ) or {}
     return _query, _handles
 
@@ -1878,6 +1905,10 @@ def build_turn_context(
     _hydrate_from_history(agent, conversation_history)
     # Every estimator this turn prices images at the cost learned from this model's real usage.
     bind_image_token_cost(agent)
+    agent._marks_shared_turns = group_capture_off(vars(agent).get("_memory_manager"))
+    if agent._marks_shared_turns:
+        open_turn(messages, user_msg, turn_is_shared(agent))   # before the flush that stores its row
+    agent._opener_mark = shared_mark(user_msg)
     # Append the user message now that close persistence is safe.
     append_message(messages, user_msg)
     current_turn_user_idx = len(messages) - 1
