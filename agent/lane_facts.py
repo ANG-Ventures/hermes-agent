@@ -12,7 +12,7 @@ import logging
 import re
 import threading
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, Mapping, Optional
+from typing import Any, Literal, Mapping, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from agent.relay_lanes import _LANE_RE, _lane_table, box_pin, grammar_pattern, unalias
@@ -93,6 +93,14 @@ _TEXT_FIELDS = ("transport", "mode", "aux", "env_url_var", "env_key_var", "env_k
 _MALFORMED = (AttributeError, KeyError, OverflowError, TypeError, ValueError, re.error)
 
 
+class _Reading(NamedTuple):
+    """What one home answers from until its table or its published facts change. Never edited, except that
+    ``words`` fills."""
+    grammar: Optional[_Grammar]                # the last good one
+    rows: Optional[Mapping[str, frozenset[str]]]  # each pool's words; None: the table on disk now is not to be trusted
+    words: dict[str, Optional[frozenset[str]]]  # what :func:`_words_in` answered, by name
+
+
 @dataclass
 class _Home:
     """What one profile home has published and last read."""
@@ -100,9 +108,8 @@ class _Home:
     generation: int
     published: dict[str, LaneFacts] = field(default_factory=dict)
     aliases: dict[str, str] = field(default_factory=dict)
-    grammar: Optional[_Grammar] = None         # the last good one
-    table_read: Optional[dict[str, Any]] = None  # the table last compiled, good or bad
-    table_good: bool = False                   # the table on disk now is the one ``grammar`` came from
+    table_read: Optional[dict[str, Any]] = None  # the table ``reading`` was made from, good or bad
+    reading: _Reading = field(default_factory=lambda: _Reading(None, None, {}))
     seats: Optional[dict[str, str]] = None     # the seat names ``generation`` last counted
     ever_pools: set[str] = field(default_factory=set)  # every pool published or read from a good table, in both spellings; only grows
 
@@ -124,10 +131,11 @@ def _next_generation() -> int:
 
 def _bound_home() -> _Home:
     key = hermes_home_key()
-    with _lock:
-        if key not in _homes:
-            _homes[key] = _Home(key, _next_generation())
-        return _homes[key]
+    home = _homes.get(key)
+    if home is None:
+        with _lock:
+            home = _homes.get(key) or _homes.setdefault(key, _Home(key, _next_generation()))
+    return home
 
 
 def _warn_once(what: str, why: str) -> None:
@@ -201,25 +209,30 @@ def _compile(table: dict[str, Any]) -> _Grammar:
     return replace(grammar, pools=pools)
 
 
-def _current_grammar(home: _Home) -> Optional[_Grammar]:
-    table, what = _lane_table(), f"lane-names.json of {home.key}"
+def _read(home: _Home) -> _Reading:
+    """``home``'s answers for the table on disk now: one stat, and a compile only when the table changed."""
+    table = _lane_table()
+    if table is not None and table is home.table_read:
+        return home.reading
+    what = f"lane-names.json of {home.key}"
     with _lock:
         if table is None:
-            home.table_read, home.table_good = None, False
+            home.reading = home.reading._replace(rows=None)
             _warn_once(what, "missing or not a JSON object")
         elif table != home.table_read:
-            home.table_read, home.table_good = table, False
             try:
                 fresh = _compile(table)
             except _MALFORMED as exc:
+                home.reading = home.reading._replace(rows=None)
                 _warn_once(what, f"malformed: {exc!r}")
             else:
-                if fresh != home.grammar:
-                    home.grammar, home.generation = fresh, _next_generation()
+                if fresh != home.reading.grammar:
+                    home.generation = _next_generation()
                 _warned.discard(what)
-                home.table_good = True
+                home.reading = _Reading(fresh, {p.name: p.capabilities for p in fresh.pools.values()}, {})
                 home.ever_pools.update(name for pool in fresh.pools.values() for name in (pool.name, pool.lane))
-        return home.grammar
+        home.table_read = table                # last: whoever sees it without the lock finds its reading there
+        return home.reading
 
 
 def _current_seats() -> dict[str, str]:
@@ -288,6 +301,7 @@ def register(facts: LaneFacts, aliases: tuple[str, ...] = ()) -> None:
             return
         home.published[facts.name] = facts
         home.aliases = new_aliases
+        home.reading = home.reading._replace(words={})
         home.generation = _next_generation()
 
 
@@ -296,18 +310,23 @@ def _published_facts(home: _Home, name: str) -> Optional[LaneFacts]:
         return home.published.get(name) or home.published.get(home.aliases.get(name, ""))
 
 
-def lane_of(provider: Optional[str]) -> Optional[LaneFacts]:
-    """The lane ``provider`` names in the bound home, or None when it names none."""
-    name = str(provider or "").strip().lower()
-    if not name:
-        return None
-    home = _bound_home()
+def _name(provider: Optional[str]) -> str:
+    return str(provider or "").strip().lower()
+
+
+def _lane_in(home: _Home, reading: _Reading, name: str) -> Optional[LaneFacts]:
     published = _published_facts(home, name)
     if published is not None:
         return published
-    grammar = _current_grammar(home)
-    parsed = _parse(grammar, name) if grammar else None
+    parsed = _parse(reading.grammar, name) if reading.grammar else None
     return (_published_facts(home, parsed.name) or parsed) if parsed else None
+
+
+def lane_of(provider: Optional[str]) -> Optional[LaneFacts]:
+    """The lane ``provider`` names in the bound home, or None when it names none."""
+    name = _name(provider)
+    home = _bound_home()
+    return _published_facts(home, name) or _lane_in(home, _read(home), name) if name else None
 
 
 def lane_family(provider: Optional[str]) -> Optional[str]:
@@ -323,9 +342,7 @@ def lane_family(provider: Optional[str]) -> Optional[str]:
 def table_is_trusted() -> bool:
     """Whether the bound home's lane-names.json, as it is on disk now, was accepted whole. :func:`lane_of`
     may still answer from an older copy when it was not; a reader that grants something asks here first."""
-    home = _bound_home()
-    _current_grammar(home)
-    return home.table_good
+    return _read(_bound_home()).rows is not None
 
 
 # What the runtime did for each pool before it read the table (ontology A1 L3, L4). These answer while there
@@ -345,11 +362,8 @@ WITHOUT_A_TABLE: Mapping[str, frozenset[str]] = {
 def _pool_rows() -> Mapping[str, frozenset[str]]:
     """Every pool and its words, from the table on disk now, not from what was published: a grant ends when
     its table is replaced, refused or deleted, and an edited row counts from the next question."""
-    home = _bound_home()
-    grammar = _current_grammar(home)
-    if grammar is None or not home.table_good:
-        return WITHOUT_A_TABLE
-    return {pool.name: pool.capabilities for pool in grammar.pools.values()}
+    rows = _read(_bound_home()).rows
+    return WITHOUT_A_TABLE if rows is None else rows
 
 
 def pools(capability: Optional[str] = None) -> frozenset[str]:
@@ -361,19 +375,27 @@ def ever_pools() -> frozenset[str]:
     """Every pool this process has known in the bound home, also after its row or its table is gone. For a
     restriction, which must outlive the row; a grant asks :func:`pools`."""
     home = _bound_home()
-    _current_grammar(home)
+    _read(home)
     with _lock:
         return frozenset(home.ever_pools)
+
+
+def _words_in(home: _Home, reading: _Reading, name: str) -> Optional[frozenset[str]]:
+    if reading.rows is None:
+        return WITHOUT_A_TABLE.get(name)
+    try:
+        return reading.words[name]
+    except KeyError:                           # a pin has none, whatever seat its letter names today
+        facts = _lane_in(home, reading, name)
+        words = reading.words[name] = reading.rows.get(facts.name) if facts and facts.face == "pool" else None
+        return words
 
 
 def pool_words(provider: Optional[str]) -> Optional[frozenset[str]]:
     """What the row of the pool ``provider`` lists. None when the name has no row of its own: a pin, a vendor,
     a pool nobody described. That is "unknown", never "cannot"."""
-    rows = _pool_rows()
-    if rows is WITHOUT_A_TABLE:
-        return rows.get(str(provider or "").strip().lower())
-    facts = lane_of(provider)
-    return rows.get(facts.name) if facts and facts.face == "pool" else None
+    home = _bound_home()
+    return _words_in(home, _read(home), _name(provider))
 
 
 def pool_capabilities(provider: Optional[str]) -> frozenset[str]:
@@ -384,18 +406,21 @@ def pool_capabilities(provider: Optional[str]) -> frozenset[str]:
 def lane_capabilities(provider: Optional[str]) -> frozenset[str]:
     """As :func:`pool_capabilities`, but a pin answers with its pool's row. A name the record does not know
     (no table to trust, ``claude-apx-07``) is read as the box pin it spells."""
-    facts = lane_of(provider) if table_is_trusted() else None
+    home, name = _bound_home(), _name(provider)
+    reading = _read(home)
+    facts = _lane_in(home, reading, name) if reading.rows is not None else None
     if facts and facts.face == "pin":
-        return pool_capabilities(facts.pool)
-    pin = None if facts else box_pin(provider)
-    return pool_capabilities({"a": "claude-apr", "b": "claude-bpr"}.get(pin[0]) if pin else provider)
+        name = _name(facts.pool)
+    elif facts is None and (pin := box_pin(name)):
+        name = {"a": "claude-apr", "b": "claude-bpr"}.get(pin[0], name)
+    return _words_in(home, reading, name) or frozenset()
 
 
 def generation() -> int:
     """Changes whenever an answer of :func:`lane_of` may have changed. For caches: no two homes share a
     number, so one cache may serve them all."""
     home = _bound_home()
-    _current_grammar(home)
+    _read(home)
     seats = _current_seats()
     with _lock:
         if seats != home.seats:

@@ -270,11 +270,11 @@ def hermes_home_key(path: str | Path | None = None) -> str:
     """Stable registry key for a Hermes home/profile dir.
 
     ``strict=False`` so profiles whose directories don't exist yet still get a key.
-
-    The resolved value is remembered per input path. A directory that does
-    not exist yet is resolved without touching the cache, because the answer
-    can change once it is created (e.g. part of the path turns out to be a symlink).
+    The resolved value is remembered per input path. A directory that does not exist yet is not, because
+    the answer can change once it is created (e.g. part of the path turns out to be a symlink).
     """
+    if path is None and (known := _HOME_KEY_CACHE.get(get_hermes_home_override() or os.environ.get("HERMES_HOME", ""))):
+        return known  # the bound home, seen before: building and expanding its Path costs more than the rest
     candidate = Path(path) if path is not None else get_hermes_home()
     raw = str(candidate)
     cached = _HOME_KEY_CACHE.get(raw)

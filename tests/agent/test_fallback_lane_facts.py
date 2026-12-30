@@ -3,6 +3,8 @@
 A pool gets the behaviour its row in lane-names.json lists; a pin names its seat and never takes over
 its pool's answers.
 """
+import os
+
 import pytest
 
 from agent import fallback_policy as fp
@@ -197,3 +199,61 @@ def test_an_unknown_capability_word_is_never_true(registry, lf, home):
 def test_a_zero_padded_pin_keeps_its_seat(registry, name, seat):
     assert fp.pin_seat(name) == seat
     assert fp.fill_pin_evidence({"from_provider": name, "http_status": 429})["seat"] == seat
+
+
+# ── what one question costs, and what is remembered between two ───────────
+
+
+@pytest.mark.parametrize("name", ["claude-apr", "claude-dtlr", "claude-alx-7", "openrouter"])
+def test_a_hundred_questions_stat_the_table_once_each_and_read_the_name_once(registry, lf, home, monkeypatch, name):
+    stats, parsed, stat, unalias = [], [], os.stat, lf.unalias
+    monkeypatch.setattr(os, "stat", lambda path, *a, **kw: stats.append(str(path)) or stat(path, *a, **kw))
+    monkeypatch.setattr(lf, "unalias", lambda table, n, **kw: parsed.append(n) or unalias(table, n, **kw))
+    for _ in range(100):
+        fp.pool_can(name, "eligibility")
+    assert (stats.count(str(home.table)), parsed.count(name)) == (100, 1)
+
+
+def test_a_remembered_answer_ends_with_the_table_or_the_publish_it_came_from(registry, lf, home):
+    def words():
+        return lf.pool_words("claude-dtlr"), lf.pool_words("claude-mine")
+
+    assert words() == (_CAPS["claude-dtlr"], None)
+    lf.register(lf.lane_of("claude-dtlr"), aliases=("claude-mine",))
+    assert words() == (_CAPS["claude-dtlr"],) * 2
+    home.write_table(pools=_with_dtlr())
+    assert words() == (frozenset(_EVERYTHING),) * 2
+    stamp, text = home.table.stat().st_mtime_ns, home.table.read_text(encoding="utf-8")
+    home.table.unlink()
+    assert words() == (lf.WITHOUT_A_TABLE["claude-dtlr"], None)
+    home.table.write_text(text, encoding="utf-8")            # the same file back, with its old mtime
+    os.utime(home.table, ns=(stamp, stamp))
+    assert words() == (frozenset(_EVERYTHING),) * 2
+
+
+def test_two_homes_asked_in_turn_keep_their_own_answers(lf, tmp_path):
+    a, b = frozen._Home(tmp_path / "a"), frozen._Home(tmp_path / "b")
+    a.write_table()
+    b.write_table(pools=_with_dtlr())
+    for _ in range(3):
+        for root, want in (("a", _CAPS["claude-dtlr"]), ("b", frozenset(_EVERYTHING))):
+            with frozen._bound(tmp_path / root):
+                assert lf.pool_words("claude-dtlr") == want
+
+
+# The three lists fallback_policy, chat_completion_helpers and fallback_wiring held until ontology A1 L3.
+_SEVEN = {"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "claude-bpr"}
+_THE_LISTS = {"eligibility": _SEVEN, "seat_attribution": _SEVEN, "session_affinity": _SEVEN - {"claude-bpr"}}
+
+
+@pytest.mark.parametrize("state", ["no table", "refused table", "table without capabilities"])
+def test_without_a_table_to_trust_the_three_old_lists_answer(registry, lf, home, state):
+    """And nothing more: a new pool belongs in the table, not in ``WITHOUT_A_TABLE``."""
+    if state == "no table":
+        home.table.unlink()
+    else:
+        home.write_table(pools=_BAD_POOLS["one lane twice" if state == "refused table"
+                                          else "no capabilities (an older table)"])
+    for word, names in _THE_LISTS.items():
+        assert lf.pools(word) == names
+        assert {n for n in (*_SEVEN, *_POOLS, "claude-dplr", "openrouter") if fp.pool_can(n, word)} == names

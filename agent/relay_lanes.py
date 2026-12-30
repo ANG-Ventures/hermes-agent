@@ -15,8 +15,12 @@ relay door (no ``-N``); an ``x`` face with ``-N`` is a pin onto one seat.
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from typing import Optional
+
+from hermes_constants import get_hermes_home, hermes_home_key
 
 _LANE_RE = re.compile(r"^claude-([abcd])([thsa]?)([pl])([xr])([fs]?)(?:-(\d+))?$")
 # The pins whose -N names the sub that serves them, so the name alone attributes a call (modes per
@@ -61,29 +65,27 @@ def is_relay_backed(provider: Optional[str]) -> bool:
     return is_relay_pooled(provider) or is_relay_pinned(provider)
 
 
-_TABLE_MEMO: dict = {}      # path -> (mtime, table): one process serves several profile homes
+_TABLE_MEMO: dict = {}      # home key -> (path, mtime, table): one process serves several profile homes
 
 
 def _lane_table() -> Optional[dict]:
-    """``$HERMES_HOME/plugins/model-providers/lane-names.json`` (hermes-home), memoised on mtime; None
-    when absent or unreadable."""
-    import json
-
+    """``$HERMES_HOME/plugins/model-providers/lane-names.json`` (hermes-home), memoised on mtime: one stat
+    per call, and the same object while the file is unchanged. None when absent or unreadable."""
     try:
-        from hermes_constants import get_hermes_home
-
-        path = get_hermes_home() / "plugins" / "model-providers" / "lane-names.json"
-        stamp = path.stat().st_mtime_ns
+        key = hermes_home_key()
+        memo = _TABLE_MEMO.get(key)
+        path = memo[0] if memo else str(get_hermes_home() / "plugins" / "model-providers" / "lane-names.json")
+        stamp = os.stat(path).st_mtime_ns
     except Exception:
         return None
-    memo = _TABLE_MEMO.get(str(path))
-    if memo is None or memo[0] != stamp:
+    if memo is None or memo[1] != stamp:
         try:
-            table = json.loads(path.read_text(encoding="utf-8-sig"))
+            with open(path, encoding="utf-8-sig") as file:
+                table = json.load(file)
         except Exception:
             table = None
-        memo = _TABLE_MEMO[str(path)] = (stamp, table if isinstance(table, dict) else None)
-    return memo[1]
+        memo = _TABLE_MEMO[key] = (path, stamp, table if isinstance(table, dict) else None)
+    return memo[2]
 
 
 def unalias(table: dict, name: str, *, floor: bool = False) -> str:
