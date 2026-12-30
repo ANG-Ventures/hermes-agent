@@ -1,15 +1,16 @@
 """skill_view calls and the characters they returned, per profile and day (read-only, prints only totals).
 
     python -m evals.skill_loads.report --days 14
-    python -m evals.skill_loads.report --days 14 --profile default --profile daedalus --json
+    python -m evals.skill_loads.report --days 14 --profile default --profile daedalus
 
 Made for a before/after comparison of ``skills.prompt_wording``. Each profile home has two stores and neither
 answers alone, so both are read:
 
 * ``blackbox/turns.db`` has the turns recorded in that home, subagents and background forks included: ``turns``
-  and ``calls``. It cuts each result at 2,000 characters, so it cannot say what a load cost.
+  and ``calls``, from each turn's list of tool names, which is kept with ``blackbox.store_text`` off too. It cuts
+  each result at 2,000 characters, so it cannot say what a load cost.
 * ``state.db`` has the whole result text, but only of messages it kept: ``stored`` results and their ``chars``.
-  Compaction copies a row, so a result counts once per session and call id, at its longest.
+  Compaction copies a row, so a result counts once per session and call id, on its first day, at its longest.
 
 Neither contains the other. A background fork's messages are not kept, so a chat profile has ``calls`` above
 ``stored``; a worker that ran on another host may have only its messages imported, so its ``stored`` is above
@@ -22,7 +23,6 @@ the day it was switched on.
 from __future__ import annotations
 
 import argparse
-import json
 import sqlite3
 import sys
 from collections.abc import Iterator
@@ -32,15 +32,16 @@ from pathlib import Path
 
 TURNS_SQL = """
 SELECT date(t.ts_start, 'unixepoch', 'localtime') AS day, COUNT(*),
-       SUM((SELECT COUNT(*) FROM turn_tool_calls c WHERE c.turn_id = t.turn_id AND c.name = 'skill_view'))
+       SUM((SELECT COUNT(*) FROM json_each(t.tools) WHERE value = 'skill_view'))
 FROM turns t WHERE t.ts_start >= ? GROUP BY day
 """
 RESULTS_SQL = """
 SELECT date(first_at, 'unixepoch', 'localtime') AS day, COUNT(*), SUM(chars) FROM (
     SELECT MIN(m.timestamp) AS first_at, MAX(LENGTH(COALESCE(m.content, ''))) AS chars
     FROM sessions s CROSS JOIN messages m ON m.session_id = s.id
-    WHERE m.timestamp >= ? AND m.role = 'tool' AND m.tool_name = 'skill_view'
+    WHERE m.role = 'tool' AND m.tool_name = 'skill_view'
     GROUP BY m.session_id, COALESCE(m.tool_call_id, m.id)
+    HAVING MIN(m.timestamp) >= ?
 ) GROUP BY day
 """
 
@@ -83,7 +84,6 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=None, help="the default profile's home (default: this user's)")
     parser.add_argument("--days", type=int, default=14, help="calendar days to cover, today included")
     parser.add_argument("--profile", action="append", help="only this profile (repeatable)")
-    parser.add_argument("--json", action="store_true", help="one JSON object per line")
     args = parser.parse_args()
     root = args.root
     if root is None:
@@ -91,10 +91,6 @@ def main() -> int:
         root = get_default_hermes_root()
     midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     found = rows(root, (midnight - timedelta(days=args.days - 1)).timestamp(), set(args.profile or ()) or None)
-    if args.json:
-        for row in found:
-            print(json.dumps(row))
-        return 0
     columns = ("profile", "day", "turns", "calls", "calls_per_turn", "stored", "chars", "chars_per_result")
     print("\t".join(columns))
     for row in found:

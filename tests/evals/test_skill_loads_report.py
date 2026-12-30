@@ -1,4 +1,5 @@
 """The skill-load report counts calls from turns.db and characters from state.db, and never writes either."""
+import json
 import sqlite3
 from contextlib import closing
 from datetime import datetime
@@ -12,12 +13,9 @@ NEXT = datetime(2026, 1, 11, 12).timestamp()
 def _turns(home, turns):
     (home / "blackbox").mkdir(parents=True)
     with closing(sqlite3.connect(home / "blackbox" / "turns.db")) as conn, conn:
-        conn.execute("CREATE TABLE turns (turn_id TEXT, ts_start REAL)")
-        conn.execute("CREATE TABLE turn_tool_calls (turn_id TEXT, seq INT, name TEXT, result_preview TEXT)")
-        for turn_id, ts, names in turns:
-            conn.execute("INSERT INTO turns VALUES (?, ?)", (turn_id, ts))
-            conn.executemany("INSERT INTO turn_tool_calls VALUES (?, ?, ?, ?)",
-                             [(turn_id, i, name, "x" * 2000) for i, name in enumerate(names)])
+        conn.execute("CREATE TABLE turns (turn_id TEXT, ts_start REAL, tools TEXT)")
+        conn.execute("CREATE TABLE turn_tool_calls (turn_id TEXT, seq INT, name TEXT)")  # empty: store_text is off
+        conn.executemany("INSERT INTO turns VALUES (?, ?, ?)", [(t, ts, json.dumps(names)) for t, ts, names in turns])
 
 
 def _state(home, messages):
@@ -52,5 +50,8 @@ def test_counts_per_profile_and_day(tmp_path):
         {"profile": "worker", "day": "2026-01-11", "turns": None, "calls": None, "stored": 1, "chars": 40,
          "calls_per_turn": None, "chars_per_result": 40},
     ]
+    # A window that opens between a result and its compacted copy: the load belongs to the day before it.
+    assert [(r["day"], r["stored"], r["chars"]) for r in report.rows(tmp_path, NEXT - 3600, {"default"})] == [
+        ("2026-01-11", 0, 0)]
     assert [r["profile"] for r in report.rows(tmp_path, DAY - 3600, {"worker"})] == ["worker"]
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.db")} == before

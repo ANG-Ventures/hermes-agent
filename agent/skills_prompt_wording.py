@@ -7,6 +7,7 @@ the lines around it are ``agent.prompt_builder``'s. One-shot sessions have their
 """
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Literal
 
 from agent.skill_utils import _skills_cfg_get
@@ -21,9 +22,10 @@ _CALM = (
 )
 
 
-def skills_prompt_wording() -> SkillsPromptWording:
-    """``skills.prompt_wording`` of the active profile; anything but ``calm`` is ``default``."""
-    value = _skills_cfg_get("prompt_wording")
+def skills_prompt_wording(skills_dir: Path | None = None) -> SkillsPromptWording:
+    """``skills.prompt_wording`` of the profile that owns *skills_dir* (default: the active one); anything but
+    ``calm`` is ``default``."""
+    value = _skills_cfg_get("prompt_wording", skills_dir.parent / "config.yaml" if skills_dir is not None else None)
     return "calm" if isinstance(value, str) and value.strip().lower() == "calm" else "default"
 
 
