@@ -59,6 +59,7 @@ KEYS: Dict[str, Tuple[type, ...]] = {
     "prefetch_join_timeout_s": _NUM,
     "prefetch_on_current_turn": _BOOL + _STR,  # default false: absent = previous-message lookup
     "prefetch_wait_s": _NUM,
+    "prefetch_grace_ms": _NUM,  # default 0 = off: a turn that would get no memory waits this much longer
     "prefetch_query_chars": _NUM,  # default 0: the whole message (up to 4,000 characters) is sent
     "temporal_search": _BOOL + _STR,
     "temporal_tz": _STR,

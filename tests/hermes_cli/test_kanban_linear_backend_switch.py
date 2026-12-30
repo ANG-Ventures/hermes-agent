@@ -867,7 +867,8 @@ def test_every_cli_subcommand_goes_through_the_linear_wrapper(tmp_path, monkeypa
     unrecorded = {"boards", "repair", "clone", "base-check", "coordinator"}
     # linear-watch never ends and writes no board: its linear-sync children go through the wrapper. comment-archive touches
     # only comments of cards Linear does not hold, and must compare --db before anything opens a board; the mark opens one.
-    unmarked = {"linear-watch", "comment-archive"}
+    # linear-off, linear-on and linear-status write no card, and must not wait for a request to Linear before they start.
+    unmarked = {"linear-watch", "comment-archive", *kc._LINEAR_SWITCH}
     missed = []
     for action in actions:
         ran.clear(), marked.clear()
