@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -127,22 +126,25 @@ def spawn_tree_folder(session_id: str) -> str:
 
 def _remove_spawn_trees(store_home: str | Path, session_ids: Sequence[str]) -> None:
     """The snapshots hold what the chat's subagents were asked and answered. Two ids can share a folder (``a.b`` and
-    ``a_b``), so each snapshot says itself whose it is; an unreadable one goes with the chat."""
+    ``a_b``), so each snapshot says itself whose it is, and only the deleted chat's own go: one that cannot be read
+    stays, and so does the folder while anything is in it."""
     for session_id in session_ids:
-        folder, others = Path(store_home) / "spawn-trees" / spawn_tree_folder(session_id), False
-        for snapshot in folder.glob("*.json"):
-            try:
-                owner = json.loads(snapshot.read_text(encoding="utf-8"))["session_id"]
-            except (OSError, ValueError, KeyError, TypeError):
-                owner = session_id
-            if owner == session_id:
-                snapshot.unlink(missing_ok=True)
-            else:
-                others = True
-        if others:
+        folder = Path(store_home) / "spawn-trees" / spawn_tree_folder(session_id)
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            for snapshot in folder.glob("*.json"):
+                try:
+                    if json.loads(snapshot.read_text(encoding="utf-8"))["session_id"] == session_id:
+                        snapshot.unlink(missing_ok=True)
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    logger.warning("%s stays: it could not be read or removed, and may be of the deleted session %s: %s",
+                                   snapshot, session_id, exc)
             (folder / "_index.jsonl").unlink(missing_ok=True)  # it quotes the goals; the list then reads the snapshots
-        else:
-            shutil.rmtree(folder, ignore_errors=True)
+            if not any(folder.iterdir()):
+                folder.rmdir()
+        except OSError as exc:
+            logger.warning("the delegation snapshots of the deleted session %s were not all removed: %s", session_id, exc)
 
 
 def remove_session_files(sessions_dir: Optional[Path], session_ids: Sequence[str]) -> None:

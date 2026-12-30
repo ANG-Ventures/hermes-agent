@@ -521,7 +521,7 @@ hermes sessions delete 20250305_091523_a1b2c3d4 --yes
 
 Deleting a session that is still open in a running chat does not stop that chat: its next save recreates the session under the same id with the full in-memory transcript. Close the chat first if you want the session gone.
 
-A delete also removes the chat's saved final answers and its `/goal` and `/loop` from `state.db`. What stays is a record without chat text that keeps the id from being used again; the receipts of its finished requests go after seven days, with `sessions.auto_prune` on or off. The snapshots the TUI kept of the chat's delegations (`spawn-trees/`) go too.
+A delete also removes the chat's saved final answers and its `/goal` and `/loop` from `state.db`. What stays is a record without chat text that keeps the id from being used again; the receipts of its finished requests go after seven days, with `sessions.auto_prune` on or off. The snapshots the TUI kept of the chat's delegations (`spawn-trees/`) go too. One that cannot be read stays, with a warning in the log, because it does not say which chat it belongs to.
 
 The chat's words leave the search index of `state.db` a little later. A running gateway takes them out on its next minutes, in steps of a few milliseconds so that other chats do not wait: about 3 minutes for a 450 MB `state.db`, 7 on a busy disk, and longer in proportion for a larger one. `hermes sessions delete` does it itself when the index is small. When it tells you the words are still there and you run no gateway, run `hermes sessions optimize`.
 

@@ -2,8 +2,10 @@
 
 SQLite frees a deleted row's pages without clearing them, so the text stayed readable in the file until they were
 reused. Its words leave the full-text index later, on the gateway's tick (``housekeeping/test_index_scrub.py``)."""
+import json
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -195,3 +197,27 @@ def test_a_chat_that_shares_the_folder_of_a_deleted_one_keeps_its_snapshots(stor
     listed = server._methods["spawn_tree.list"](1, {"session_id": "chat.one"})["result"]["entries"]
     assert [entry["session_id"] for entry in listed] == ["chat.one"]
     assert not any(SAID in path.read_text() for path in (tmp_path / "spawn-trees" / "chat_one").iterdir())
+
+
+@pytest.mark.parametrize("other", ["half written", "saved during the cleanup", "behind a symlink"])
+def test_only_a_snapshot_that_names_the_deleted_chat_goes(store, tmp_path, monkeypatch, other):
+    store.sessions.create(NewSession(session_id="chat_one", source="tui"))
+    folder, elsewhere = tmp_path / "spawn-trees" / "chat_one", tmp_path / "elsewhere"
+    (elsewhere if other == "behind a symlink" else folder).mkdir(parents=True)
+    if other == "behind a symlink":
+        folder.parent.mkdir()
+        folder.symlink_to(elsewhere)
+    (folder / "1.json").write_text(json.dumps({"session_id": "chat_one", "subagents": [{"goal": SAID}]}))
+    kept = folder / ("1.json" if other == "behind a symlink" else "2.json")
+    if other == "half written":
+        kept.write_text('{"session_id": "chat.o')
+    elif other == "saved during the cleanup":
+        unlink = Path.unlink
+
+        def then_a_save(path, missing_ok=False):
+            unlink(path, missing_ok=missing_ok)
+            if path.name == "_index.jsonl":
+                kept.write_text(json.dumps({"session_id": "chat.one"}))
+        monkeypatch.setattr(Path, "unlink", then_a_save)
+    after_sessions_removed(store, tmp_path, store.sessions.delete("chat_one", media_root=str(tmp_path / "media")), reason="delete")
+    assert [path.name for path in folder.iterdir()] == [kept.name]

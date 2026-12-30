@@ -121,6 +121,26 @@ def test_a_pass_goes_on_where_a_dead_process_left_it_and_beside_new_messages(tmp
                 assert conn.execute(f"SELECT COUNT(*) FROM {index} WHERE {index} MATCH 'later'").fetchone()[0] == calls
 
 
+def test_messages_written_during_a_long_merge_do_not_end_the_pass_early(store, tmp_path, monkeypatch):
+    """Two old segments in the merge and one new segment per message: at FTS5's default ``usermerge`` of 4 the newest
+    level hides the merge that is still open, and a step then finds nothing to do."""
+    monkeypatch.setattr(_index_scrub, "STEP_PAGES", 1)
+    for n in range(40):
+        words = " ".join(f"w{n * 400 + k:x}" for k in range(400))
+        store.messages.append("kept", NewMessage(role="user", content=words))
+    for index in INDEXES:
+        raw_holder(store)._execute_write(lambda conn, index=index: conn.execute(f"INSERT INTO {index}({index}) VALUES('optimize')"))
+    gone = _rows_of(store, "gone")
+    _delete(store, tmp_path, "gone")
+    for n in range(6):
+        assert not store.maintenance.scrub_index(budget_s=0)
+        store.messages.append("kept", NewMessage(role="user", content=f"a later line {n}"))
+    while not store.maintenance.scrub_index(budget_s=0):
+        pass
+    for index in INDEXES:
+        assert not gone & _rows_in_index(tmp_path, index)
+
+
 def test_a_chat_deleted_during_a_pass_gets_the_next_one(store, tmp_path, monkeypatch):
     monkeypatch.setattr(_index_scrub, "STEP_PAGES", 1)
     _chat(store, "gone too", "plover")

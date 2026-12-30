@@ -4,7 +4,8 @@ An FTS5 delete does not touch the segment that holds the row's words: it adds a 
 positions and marker all stay readable in the file until one merge has read both. A user's delete therefore marks the
 indexes as due, and a pass merges every segment of each into one. That is FTS5's ``'optimize'`` cut into steps: the
 first ``'merge'`` with a negative page count puts all segments of that moment into one merge, the positive ones after it
-carry on, and one that finds nothing to do says it is over.
+carry on, and one that finds nothing to do says it is over. That holds only at a ``usermerge`` of 2 (the floor the
+store's own merges set too): at FTS5's default of 4, two or three segments written meanwhile hide the open merge.
 
 FTS5's own ``secure-delete`` option is not used: it held the write lock 8 to 10 s for a 40-message chat, and an SQLite
 before 3.42 cannot read an index it touched.
@@ -46,6 +47,8 @@ def scrub_index_step(conn) -> bool:
     while left:
         table = left[0]
         if table in present:  # else a rebuild dropped it, and its words with it
+            if not begun:
+                conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('usermerge', 2)")
             before = conn.total_changes
             conn.execute(f"INSERT INTO {table}({table}, rank) VALUES('merge', ?)", (STEP_PAGES if begun else -STEP_PAGES,))
             if not begun or conn.total_changes - before >= 2:  # the INSERT itself counts as one
