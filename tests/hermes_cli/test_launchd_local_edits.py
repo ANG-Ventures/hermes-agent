@@ -42,6 +42,12 @@ def test_a_rewrite_keeps_a_copy_of_an_edited_plist_only(plist, capsys):
     assert plist.read_text(encoding="utf-8") == "<new/>"
 
 
+def test_two_copies_in_one_second_are_two_files(plist, monkeypatch):
+    monkeypatch.setattr(gateway_launchd_local_edits.time, "strftime", lambda *_a: "20260101-000000")
+    kept = [gateway_launchd_local_edits._keep_copy(plist, data) for data in (b"first", b"second")]
+    assert [copy.read_bytes() for copy in kept] == [b"first", b"second"]
+
+
 def test_a_plist_from_before_the_record_is_kept_without_claiming_an_edit(plist, capsys):
     gateway_launchd_local_edits._record().unlink()
     assert gateway_launchd._rewrite_stale_launchd_plist() is True

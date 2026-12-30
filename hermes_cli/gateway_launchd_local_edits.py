@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
@@ -43,10 +44,11 @@ def _keep_copy(plist: Path, data: bytes) -> Path:
     from hermes_cli.gateway import get_hermes_home
     folder = get_hermes_home() / "service-file-copies"
     folder.mkdir(mode=0o700, exist_ok=True)
-    copy = folder / f"{plist.stem}.{time.strftime('%Y%m%d-%H%M%S')}.{os.getpid()}.plist"
-    with os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:  # it can hold secrets
-        handle.write(data)
-    return copy
+    # mkstemp: a new file each time, mode 0600 (it can hold secrets).
+    handle, copy = tempfile.mkstemp(prefix=f"{plist.stem}.{time.strftime('%Y%m%d-%H%M%S')}.", suffix=".plist", dir=folder)
+    with os.fdopen(handle, "wb") as out:
+        out.write(data)
+    return Path(copy)
 
 
 def rewrite(plist: Path, text: str, prepare_launcher) -> None:

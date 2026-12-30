@@ -116,6 +116,7 @@ A gateway that is down, or on the old code with nothing to restart it, fails the
 `partial` with a `user_action`, the exit is 1, and a line `✗ Update not finished: ...` names the gateway and
 the one command that repairs it. The follow-ups and obligations above stay armed as well. A gateway that is
 still busy restarts itself once idle: the run prints one line, records a `gateway_restart` follow-up and exits 0.
+If the loaded job has `KeepAlive` off, nothing would start it again, so that run exits 1.
 
 Before the update boots a gateway job out it loads a guard job (`update_launchd_guard`) that launchd runs:
 when the updater is gone and the gateway job is not loaded, the guard bootstraps it, within 2 minutes, and

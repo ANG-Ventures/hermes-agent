@@ -112,6 +112,52 @@ def test_a_busy_gateway_does_not_hide_another_one_that_is_not_on_the_new_code(ca
     assert "a gateway that ran before the update is not confirmed" in _verdict(capsys)[0]
 
 
+@pytest.mark.parametrize("owed, says", [
+    (["default", "work"], ["the gateway ai.hermes.gateway-work is down. Start it with `hermes -p work gateway start`."]),
+    (["default", "served"], []),
+    (["default", None], ["a gateway that ran before the update is not confirmed on the new code."]),
+], ids=["another one is down", "only itself and a profile it serves", "one stopped with no known profile"])
+def test_a_busy_gateway_covers_only_itself_in_an_older_obligation(monkeypatch, tmp_path, capsys, owed, says):
+    """A retry's plan has no row for a gateway that was already down; the obligation still names it."""
+    from types import SimpleNamespace
+    monkeypatch.setenv("HERMES_GATEWAY_LOCK_DIR", str(tmp_path / "locks"))
+    update_cmd_fleet._write_fleet_restart_pending_marker(expected_sha="a" * 40, runtimes=[
+        {"kind": "gateway", "profile": name, "pid": 8, "stopped_unmapped": name is None} for name in owed])
+    monkeypatch.setattr(update_launchd_verdict, "_profile_homes_by_label", lambda: {
+        LABEL: ("default", tmp_path), f"{LABEL}-work": ("work", tmp_path / "work"), f"{LABEL}-served": ("served", tmp_path / "served")})
+    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda home: None)
+    monkeypatch.setattr(gw, "_launchctl_supervised_pid", lambda label: OLD_PID if label == LABEL else None)
+    monkeypatch.setattr(gw, "_is_pid_ancestor_of_current_process", lambda p: False)
+    monkeypatch.setattr(gw, "_locate_launchd_gateway_service", lambda label: (None, None))
+    plan = UpdatePlan(runtimes=[RuntimeRecord(kind="gateway", profile="default", pid=OLD_PID, supervisor="launchd")])
+    rows = [{"profile": "default", "pid": OLD_PID, "state": "restart_pending", "served_profiles": ["served"]}]
+    restart = SimpleNamespace(failed_or_stale_units=[], restarted_services=[], self_restart_pending_pids={OLD_PID})
+    update_launchd_verdict.settle_restart(restart, rows, plan, gateway_owed=True)
+    update_launchd_verdict.report()
+    lines = _verdict(capsys)
+    assert len(lines) == len(says) and all(want in line for want, line in zip(says, lines))
+
+
+# As `launchctl print` shows them on macOS 26, cut to the lines that differ.
+_PRINTED = {
+    "SuccessfulExit false": "\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n\tproperties = runatload | inferred program\n",
+    "true": "\tproperties = keepalive | runatload | inferred program\n",
+    "off": "\t\t\tkeepalive = 0\n\tproperties = runatload | inferred program\n",
+    "not readable": None,
+}
+
+
+@pytest.mark.parametrize("keep_alive, code", [("SuccessfulExit false", 0), ("true", 0), ("off", 1), ("not readable", 0)])
+def test_a_busy_gateway_is_a_success_only_if_launchd_starts_it_again(run, monkeypatch, capsys, keep_alive, code):
+    monkeypatch.setattr(gw, "_locate_launchd_gateway_service", lambda label: ("gui/501", OLD_PID))
+    monkeypatch.setattr(gw, "_launchd_print_service_output", lambda domain, label: _PRINTED[keep_alive])
+    got, receipt = run(pid=OLD_PID, pending=[OLD_PID], state="restart_pending")
+    out = capsys.readouterr().out
+    assert (got, receipt["outcome"]) == ((1, "partial") if code else (0, "success"))
+    assert ("restarts itself once idle" in out) is not bool(code)
+    assert ("KeepAlive is off" in out and "`hermes gateway restart`" in out) is bool(code)
+
+
 @pytest.mark.parametrize("raised", [RuntimeError("disk full"), SystemExit(3)], ids=["error", "exit"])
 def test_parked_local_changes_stay_exit_1_when_a_later_step_raises(run, tmp_path, monkeypatch, raised):
     """On every host: here one without a launchd gateway."""
