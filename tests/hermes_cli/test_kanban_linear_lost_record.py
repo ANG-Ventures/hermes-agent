@@ -10,7 +10,9 @@ import pytest
 
 from hermes_cli import kanban_db as kb, kanban_linear_out as lo, kanban_linear_transport as lt
 from tests.hermes_cli import test_kanban_linear_person_edits as cards
-from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS, Linear
+from tests.hermes_cli.linear_fake import PERSON
+from tests.hermes_cli.test_kanban_linear_b2 import _id
+from tests.hermes_cli.test_kanban_linear_native_priority import BOARDS, REAL, Linear
 from tests.hermes_cli.test_kanban_linear_person_edits import Board
 from tests.hermes_cli.test_kanban_linear_person_edits_one_rule import _deaf
 
@@ -122,6 +124,49 @@ def test_no_record_is_written_over_one_that_may_be_there(b, seen, priority):
         b.fake.later_page = False   # the record is seen again: the ordinary rule
         steps = _syncs(b)
         assert (b.state, b.held, b.issue[2]) == (lo.CONFIRMED, [], 4 if priority == "10" else 2), steps
+
+
+def test_a_listed_persons_move_is_not_applied_when_the_board_may_have_moved_too(b):
+    """The new record must not say that Linear was ever sent the board's status: it was not, and the lost one is gone."""
+    if b.name == "large":
+        pytest.skip("a large board refuses a differing status over an issue without our record")
+    cfg = kb.kanban_home() / "config.yaml"
+    text = cfg.read_text(encoding="utf-8")
+    cfg.write_text(text + (REAL if "real_text" not in text else "") + f'        person_moves: ["{PERSON}"]\n', encoding="utf-8")
+    b.edit("--priority", "10")
+    with kb.connect_closing() as conn:
+        assert kb.block_task(conn, b.card, reason="synthetic", kind="needs_input")
+    b.fake.person_edit(b.iid, priority=1, state="state-done")
+    steps = _syncs(b)
+    assert b.rows("SELECT status FROM tasks WHERE id = ?", b.card) == [("blocked",)], steps
+    assert b.held == ["status_request local=blocked linear=Done"] and b.fake.issues[b.iid]["state"] == "state-done"
+    b.fake.person_edit(b.iid, state="state-blocked")   # agreed: the priority is judged, and the record is whole again
+    _syncs(b)
+    assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0
+    steps = _syncs(b)
+    assert (b.state, b.held, b.issue[2]) == (lo.CONFIRMED, [], 4), steps
+    b.fake.person_edit(b.iid, state="state-ready")
+    steps = _syncs(b)
+    assert b.rows("SELECT status FROM tasks WHERE id = ?", b.card) == [("ready",)] and b.held == [], steps
+
+
+@pytest.mark.parametrize("card_too", [True, False], ids=["with_the_card", "alone"])
+def test_a_link_writes_no_record_over_one_that_may_be_there(b, card_too):
+    parent = _id(b.run("create", "bravo card", "--assignee", "lane-a", "--json"))
+    assert b.sync()["exit"] == 0
+    attachments = b.fake.issues[b.iid]["attachments"]
+    attachments.update(b.record)
+    before, b.fake.later_page = dict(attachments), True
+    if card_too:
+        _change(b)
+    assert b.run("link", parent, b.card)["exit"] == 0
+    steps = _syncs(b)
+    assert attachments == before, steps
+    b.fake.later_page = False   # the record is seen again: the link joins it
+    steps = _syncs(b)
+    (record,) = attachments.values()
+    assert list(record["metadata"]["links"]) == [f"{parent}>{b.card}"] and record["metadata"]["card"], steps
+    assert steps[-1]["exit"] == 0 and b.held == []
 
 
 def test_a_persons_priority_is_imported_when_the_boards_did_not_move(b):
