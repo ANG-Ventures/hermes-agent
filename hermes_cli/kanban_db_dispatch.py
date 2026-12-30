@@ -31,6 +31,7 @@ from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanb
 from hermes_cli import kanban_studio_allowlist as _ksallow
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
+from hermes_cli.own_python import module_hermes_argv as _module_hermes_argv
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
 from hermes_cli.kanban_worker_log import open_task_worker_log as _open_worker_log
 if TYPE_CHECKING:
@@ -5358,18 +5359,20 @@ def _portable_only(conn, row, assignee, plan, caps, cap_only, wt_port) -> tuple:
         _narrowed = _khl.preferred(_only, _khl.preferences(row["body"], _skills, _targets, plan, caps,
                                                            prose=_prose_on(plan, caps)))
         if _narrowed:
-            _only = _ProsePreferred(_narrowed, _only)
+            _only = _ProsePreferred(_narrowed[0], _only, _narrowed[1:])
     return _only, _job
 
 
 class _ProsePreferred(tuple):
     """The prose-preferred hosts (t_efd1497a, t_f1b1a9c8) that remember the hard set they narrowed: ``fallback`` (None =
-    any pool host). take() tries the preferred hosts first and falls back; ``kanban admit --host`` judges
-    eligibility on ``fallback`` (Prism 77c519869eff)."""
+    any pool host). take() tries the preferred hosts first, then each wider preferred set in ``wider``, and falls
+    back; ``kanban admit --host`` judges eligibility on ``fallback`` (Prism 77c519869eff)."""
 
-    def __new__(cls, hosts, fallback):
+    wider: tuple = ()
+
+    def __new__(cls, hosts, fallback, wider=()):
         self = super().__new__(cls, hosts)
-        self.fallback = None if fallback is None else tuple(fallback)
+        self.fallback, self.wider = None if fallback is None else tuple(fallback), tuple(tuple(w) for w in wider)
         return self
 
 
@@ -5740,13 +5743,13 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # placement.continuation says; an absent host waits, never re-clones.
         from hermes_cli import kanban_worktree_port as _kwt
         _ported = _kwt.ported_host(conn, row["id"], row["workspace_path"])
-        _missing = _kwt.hard_missing(row, caps, _ported, conn=conn) if _ported else []
-        if _missing:
-            # t_f914c529: the card now needs what the port host cannot serve (t_cf13ff3b: re-routed with
-            # requires: studio-state after a ci-box run). Hand it over once the clone there is proven clean and
-            # pushed; else it waits named on that host and clone. Any other ported card keeps its bind.
+        _missing, _refused = _kwt.bind_ends(conn, row, caps, _ported, lambda: _klh.loop_hosts(
+            conn, row, None, plan, row["assignee"] or default_assignee, board, {} if pause_cache is None else pause_cache))
+        if _missing or _refused:
+            # t_f914c529: the card now needs what the port host cannot serve, or that host refused its worker loop (Prism
+            # dd82f445e06c). Handed over once the clone there is proven clean and pushed; else it waits named there.
             _held = _kwt.release_port_bind(conn, row, _ported, _missing, getattr(plan.config, "pool_hosts", ()) or (),
-                                           dry_run=getattr(plan, "continuation_dry_run", False))
+                                           dry_run=getattr(plan, "continuation_dry_run", False), refused=_refused)
             if _held is not None:
                 if rules_out is not None:
                     rules_out[row["id"]] = _kwt.STRANDED_PREFIX
@@ -8543,7 +8546,7 @@ def _dispatch_once_locked(
             # A host-bound portable card only lands on a host the reach matrix proves (t_1e9ea7e9); None = any.
             _only = None
             _job = None
-            _excluded = None
+            _excluded, _first = None, []
             if route == "portable":
                 _only, _job = _portable_only(conn, _input, row_assignee, spillover, _caps, _cap_only,
                                              _worktree_ports.get(row["id"]))
@@ -8553,12 +8556,12 @@ def _dispatch_once_locked(
                     # `kanban admit --host` is the operator's choice, like a pin, and is not narrowed.
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
             # A prose preference is soft (Prism 77c519869eff): ``_prefer`` first, ``_only`` the hard set (all admit any asks).
-            _only, _prefer = (_only.fallback, tuple(_only)) if isinstance(_only, _ProsePreferred) else (_only, None)
-            _pref_kw = {"prefer": _prefer} if _prefer and not _any_host else {}
+            _only, _prefer = (_only.fallback, _only) if isinstance(_only, _ProsePreferred) else (_only, None)
             _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection, conn=conn,
-                                         route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board,
+                                         route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board, first=_first,
                                          left_out=lambda n: _khl.left_out(_host_limits(
                                              _input, row_assignee, spillover, _caps, _cap_only, _worktree_ports.get(row["id"]))[0], _excluded, n))
+            _pref_kw = _klh.asked_first(_first, _prefer, _any_host)
             # FWA destination fence (Prism 71b4b90b5c73): a live fwa hold on lane kanban closes a host to NEW work
             # whatever the card's origin. A pin to it waits; a portable pick skips it.
             _held_dest = _kph.held_destinations(list(spillover.hosts), _pause_cache)
@@ -8607,8 +8610,8 @@ def _dispatch_once_locked(
                     continue
                 if _any_host or not _last_resort_allowed(route, local_free, _cap_only, spillover):
                     _wt_pin = _caps_out.get("wt_pin", {}).get(row["id"])
-                    result.placement_waits[row["id"]] = (_pr.worktree_pin(_wt_pin, _refusal) if _wt_pin
-                                                         else _refusal)
+                    result.placement_waits[row["id"]] = _klh.untaken(conn, row, route, force_host, _start_held, (
+                        _pr.worktree_pin(_wt_pin, _refusal) if _wt_pin else _refusal))
                     continue
             _dest_wait = _kph.destination_wait(placed_host.name, _pause_cache) if placed_host is not None else None
             if _dest_wait is not None:                     # belt: the chosen host is re-checked before any start
@@ -9017,7 +9020,7 @@ def _dispatch_once_locked(
             require_flagship_verdict(claimed)
             if admission_event is not None:
                 with _kbc.write_txn(conn):
-                    _kb._append_event(conn, claimed.id, ADMISSION_EVENT, admission_record(admission_event, placed_host),
+                    _kb._append_event(conn, claimed.id, ADMISSION_EVENT, admission_record(admission_event, placed_host, _rid),
                                       run_id=claimed.current_run_id)
             outcome = _launch_claimed(
                 conn, claimed, str(workspace), board=board, spawn=_spawn,
@@ -9556,7 +9559,7 @@ def _dispatch_once_locked(
         if result.placement_waits:
             try:
                 from hermes_cli.kanban_studio_load_wake import notify_waits
-                notify_waits(conn, result.placement_waits, board, ready_rows, spillover, _caps, _caps_out, _worktree_ports, row_route, _pause_cache)
+                notify_waits(conn, result.placement_waits, board, ready_rows, spillover, _caps, _caps_out, _worktree_ports, row_route, _pause_cache, ask=provider_admission)
             except Exception as exc:  # never break a dispatcher tick
                 _kb._log.warning("kanban studio default-deny notify failed: %s", exc)
         if result.respawn_guard_details:
@@ -9621,16 +9624,6 @@ def _positive_int(value: Any, default: int, *, minimum: int = 1) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= minimum else default
-
-
-def _module_hermes_argv() -> list[str]:
-    """Interpreter-bound Hermes CLI invocation (``hermes_cli.main`` is the
-    console-script target — there is no top-level ``hermes`` package).
-
-    ``-P`` keeps the worker's cwd (its task workspace) off its own sys.path, so
-    a helper there named like a package (``attr.py``) cannot shadow an import.
-    Not PYTHONSAFEPATH: tool subprocesses inherit env and need script-dir imports."""
-    return [sys.executable, "-P", "-m", "hermes_cli.main"]
 
 
 def _propagate_module_import_root(cmd: list[str], env: dict[str, str]) -> None:
