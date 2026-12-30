@@ -779,7 +779,7 @@ def registry_tier(model: Optional[str], provider: Optional[str] = None) -> Optio
 
     root = get_default_hermes_root()
     _cached_view("model-meta.json", _parse_meta_view, {}, root)  # reads the file when it changed: updates _tier_memo
-    rows = _tier_memo.get(str(root))
+    rows = _tier_memo.get(str(root), {})
     if not rows or not isinstance(model, str) or not model.strip():
         return None
     name = model.strip().lower()
