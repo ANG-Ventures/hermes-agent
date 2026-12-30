@@ -351,15 +351,24 @@ def _store_opener_mark(agent, messages: list[dict]) -> None:
         return
     if mark or shared_mark(row) is None:   # a merge may have made a private opener shared
         mark_shared(row, mark)
-    find = getattr(_user_row_verbs(agent), "active_user_row_by_message_uid", None)
-    uid = message_uid_or_none(row)
     try:
-        stored = find(agent.session_id, uid) if callable(find) and uid else None
+        stored = _stored_row_id(agent, row)
     except Exception:
         logger.warning("the row that opened the turn was not looked up", exc_info=True)
         return
-    if stored and _merge_row_metadata(agent, stored[0], {SHARED_TURN: shared_mark(row)}):
+    if stored is not None and _merge_row_metadata(agent, stored, {SHARED_TURN: shared_mark(row)}):
         agent._opener_mark = None
+
+
+def _stored_row_id(agent, row: dict) -> Optional[int]:
+    """The active stored row of *row*: a user row by its uid, a summary in the assistant's role by its row id."""
+    verbs = _user_row_verbs(agent)
+    if row.get("role") == "user":
+        find, uid = getattr(verbs, "active_user_row_by_message_uid", None), message_uid_or_none(row)
+        found = find(agent.session_id, uid) if callable(find) and uid else None
+        return found[0] if found else None
+    find, row_id = getattr(verbs, "resolve_active_row_id", None), row.get("_row_id") or row.get("_db_persisted_row_id")
+    return find(agent.session_id, row_id) if callable(find) and row_id else None
 
 
 def _merge_origin_spans(agent, row_id: Any, spans: Optional[list]) -> bool:

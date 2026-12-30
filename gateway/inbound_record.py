@@ -25,10 +25,12 @@ import re
 from typing import Any, NamedTuple
 
 from agent.interrupt_control import steer_senders
+from agent.memory_manager import group_capture_off
 from agent.turn_author import NOTICE, UNKNOWN, UNKNOWN_SENDER, joined_names, joint_senders, sender_names
 from gateway.config import Platform, session_isolation_flags
 from gateway.run_status_filter import status_chat_type
 from gateway.session import is_shared_multi_user_session
+from gateway.session_authorities import all_authorities
 from gateway.session_identity import counted_alone, replace_source
 
 logger = logging.getLogger(__name__)
@@ -167,10 +169,25 @@ def recounted(live: Any, source: Any) -> None:
     """A person's message whose chat's members could be counted ends the failed count *live* opened with, and one counted
     at two ends an earlier count of more: text a client sends into that session goes by *live*'s source. Only for a
     message a person sent (``_admit_native``): a wake counts nobody, nor does a relay frame without ``shared_session``."""
-    was = getattr(live, "source", None)
-    if was is not None and was.shared_session and source.members_counted_at is not None and (
-            counted_alone(source) or (was.shared_unproven and not source.shared_unproven)):
-        live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False)
+    was, counted = getattr(live, "source", None), source.members_counted_at
+    if was is None or not was.shared_session or counted is None:
+        return
+    if not source.shared_unproven if was.shared_unproven else (
+            counted_alone(source) and (was.members_counted_at is None or counted > was.members_counted_at)):
+        live.source = replace_source(was, shared_session=source.shared_session, shared_unproven=False, members_counted_at=counted)
+
+
+def steer_handed_back(runner: Any, session_key: str, meta: Any) -> None:
+    """An unread steer goes back to the client whose turn it was meant for, as text: the client sends it as a turn of its
+    own, which runs on the live session's source (``execute_admission``). When the steer's chat was shared, or its members
+    could not be counted, that source says so until the next count (``recounted``), as after a turn such a message opened.
+    With group capture on nothing reads it, so nothing changes."""
+    if not getattr(meta, "shared", False) or not group_capture_off(None):
+        return
+    for authority in all_authorities(runner):
+        for live in authority.sessions.values():
+            if live.route == session_key and live.source is not None:
+                live.source = leftover_source(meta, live.source)
 
 
 def label_sender(config: Any, event: Any, source: Any, text: str) -> str:

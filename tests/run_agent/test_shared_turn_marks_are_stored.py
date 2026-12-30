@@ -83,6 +83,37 @@ def test_a_correction_after_a_compaction_marks_the_copy_the_compaction_stored(ch
     assert [word in text for word in ("re ALPHA", "found DELTA", "BRAVO", "CHARLIE")] == [True, True, False, False]
 
 
+@pytest.mark.parametrize("in_place", [True, False])
+def test_a_correction_after_a_summary_took_the_opener_marks_the_stored_summary(chat, in_place):
+    """The summary has the assistant's role, so no user row holds the turn's opener any more. The rows the turn wrote
+    between the compaction and the correction go with it."""
+    seen = []
+
+    def compacted(agent):
+        engine = agent.context_compressor = MagicMock(
+            compression_count=1, last_prompt_tokens=0, last_completion_tokens=0, _last_summary_error=None,
+            _last_compress_aborted=False, _last_aux_model_failure_model=None, _last_aux_model_failure_error=None)
+        engine.compress.side_effect = lambda messages, *a, **k: [
+            {"role": "user", "content": "ALPHA"},
+            {"role": "assistant", "content": "SUMMARY of BRAVO", "_compressed_summary": True},
+            {"role": "user", "content": "go on"}, *messages[-1:]]
+        agent._compression_feasibility_checked, agent.compression_in_place = True, in_place
+        messages = agent._session_messages
+        messages[:] = agent._compress_context(messages, "", approx_tokens=100, force=True)[0]
+        seen.append(agent)
+    chat("ALPHA")
+    chat("BRAVO", correction="CHARLIE", before_correction=compacted)
+    [agent] = seen
+    assert (agent.session_id == "s") is in_place
+    rows = [row for row in conversation(agent._session_db, agent.session_id) if row["role"] != "system"]
+    assert [word in str(rows) for word in ("SUMMARY", "go on", "found BRAVO", "CHARLIE", "re BRAVO")] == [True] * 5
+    assert _private(rows) == ["ALPHA"]
+    if in_place:   # the next turn loads this session
+        chat("DELTA")
+        assert [word in chat.provider.transcripts[-1] for word in ("ALPHA", "found DELTA", "SUMMARY", "BRAVO")] == [
+            True, True, False, False]
+
+
 def test_a_turn_nobody_corrects_stores_no_mark(chat):
     chat("ALPHA")
     chat("DELTA")
