@@ -142,7 +142,11 @@ All of:
    (claim prefix `<host>:`), not claimer-scoped. So `dispatcher_live_on_host()` is true in the lock
    holder itself, and elsewhere when the holder's heartbeat `kanban_home()/kanban/.dispatcher.heartbeat`
    (rewritten on acquire and every tick, removed on release) names this host, a live pid, and is no
-   older than `max(3 x dispatch interval, 180 s)`. The check is read-only; unknown is false (I6).
+   older than `max(3 x dispatch interval, 180 s)`. *Amended 2026-12-30 (t_6f416afb):* the holder also
+   rewrites it from its own thread every `min(dispatch interval, 60 s)` while it holds the lock. One
+   write per tick made every other gateway on the host read `no_dispatcher` whenever a tick outlasted
+   the window (5 to 19 minutes on the Studio), while the holder's own units, which never read the
+   beat, kept the kanban runtime. The check is read-only; unknown is false (I6).
    Ownership is unchanged: the ORIGINATING gateway creates and `spawn_now`s the card, keeps the
    record (parent session key, outbox, card-end drain, cancel) and delivers through the existing
    outbox; the lock holder's dispatcher only owns the card's lifecycle (crash sweep, stale

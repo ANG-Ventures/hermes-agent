@@ -89,10 +89,13 @@ def root(tmp_path, monkeypatch):
     lanes._knob_cache.clear()
 
 
-def _write_config(home: Path, *, knob):
+def _write_config(home: Path, *, knob, skew_drain_max_s=0):
+    """``skew_drain_max_s`` 0 = the short bound most drain tests here cut at; None = unset."""
     text = "cron:\n  oneshot_catchup_s: 0\n"
     if knob is not None:
         text += f"  script_runner:\n    enabled: {knob}\n"
+        if skew_drain_max_s is not None:
+            text += f"    skew_drain_max_s: {skew_drain_max_s}\n"
     (home / "config.yaml").write_text(text, encoding="utf-8")
     # A new (mtime, size) signature: never served from the knob cache.
     st = (home / "config.yaml").stat()
@@ -3005,3 +3008,97 @@ def test_t_fa0b_gated_fold_keeps_bad_spills_and_the_newest_row(root):
     assert not good.exists()
     assert not bad.exists() and bad.with_name(bad.name + ".bad").exists()
     assert rearm.apply_gated_refires(now=now) == 0  # still held to the newer run's deadline
+
+
+# --- t_e0f5327b: a code-skew drain lets running scripts finish ----------------------------------------
+
+@pytest.mark.slow_test(180, reason="real runner subprocess")
+def test_e0f_skew_drain_lets_a_running_script_finish_and_starts_no_new_one(root, tmp_path, procs):
+    """2026-12-30: 9 runtime advances cut 43 running scripts at the 120 s bound. With the knob unset
+    the runner starts nothing new, the running script ends by itself past that bound, its result is
+    recorded as an ordinary success, and only then does the runner exit for the new code."""
+    from cron.jobs import RESTART_REQUEUE_KEY
+
+    _write_config(root, knob=True, skew_drain_max_s=None)
+    spid, release, late = tmp_path / "s.pid", tmp_path / "release", tmp_path / "late"
+    skew = tmp_path / "skew"
+    _script(root, "long.sh", f"echo $$ > {spid}\nwhile [ ! -e {release} ]; do sleep 0.1; done\necho finished")
+    _script(root, "late.sh", f"touch {late}")
+    job = _daily_job_run_now(root, "long", "long.sh")
+    log = tmp_path / "runner.log"
+    runner = _spawn_runner(procs, root, log, RUNNER_HARNESS_CYCLE_S=1,
+                           RUNNER_HARNESS_SKEW=skew, RUNNER_HARNESS_SKEW_DRAIN_S=1)
+    s_pid = int(_wait_for(lambda: spid.exists() and spid.read_text().strip(), 90, what="script"))
+    skew.touch()
+    _wait_for(lambda: (_hb(root) or {}).get("state") == "draining", 30, what="draining heartbeat")
+    late_job = _job(root, "late", "late.sh")  # due now, on a runner that ticks every second
+    time.sleep(5)
+    assert runner.poll() is None, log.read_text(encoding="utf-8")[-3000:]
+    os.kill(s_pid, 0)  # five short bounds later the script still runs
+    release.touch()
+    assert runner.wait(timeout=60) == 0, log.read_text(encoding="utf-8")[-3000:]
+    text = log.read_text(encoding="utf-8")
+    assert "exit: reason=code skew drain (no script in flight)" in text, text[-3000:]
+    assert "drain bounded" not in text, text[-3000:]
+    rec = _job_rec(root, job["id"])
+    assert rec.get("last_status") == "ok" and not rec.get(RESTART_REQUEUE_KEY), rec
+    (row,) = _rows(root, f"job_id = '{job['id']}'")
+    assert row["status"] == "completed" and row["cut_by"] is None, row
+    assert not late.exists() and _rows(root, f"job_id = '{late_job['id']}'") == []
+
+
+@pytest.mark.slow_test(180, reason="real runner subprocess")
+def test_e0f_skew_drain_ceiling_still_cuts_and_requeues(root, tmp_path, procs):
+    """A script still running at ``skew_drain_max_s`` is terminated and re-queued once."""
+    from cron.jobs import RESTART_REQUEUE_KEY
+
+    _write_config(root, knob=True, skew_drain_max_s=3)
+    spid, skew = tmp_path / "s.pid", tmp_path / "skew"
+    _script(root, "long.sh", f"echo $$ > {spid}\nsleep 300")
+    job = _job(root, "long", "long.sh")
+    log = tmp_path / "runner.log"
+    runner = _spawn_runner(procs, root, log, RUNNER_HARNESS_CYCLE_S=1, RUNNER_HARNESS_SKEW=skew)
+    s_pid = int(_wait_for(lambda: spid.exists() and spid.read_text().strip(), 90, what="script"))
+    skew.touch()
+    assert runner.wait(timeout=60) == 0, log.read_text(encoding="utf-8")[-3000:]
+    assert "in flight past 3 s, terminating them" in log.read_text(encoding="utf-8")
+    assert _group_gone(s_pid)
+    assert _job_rec(root, job["id"]).get(RESTART_REQUEUE_KEY)
+
+
+@pytest.mark.slow_test(180, reason="real runner subprocess")
+def test_e0f_sigterm_during_a_long_skew_drain_still_stops_at_once(root, tmp_path, procs):
+    """A shutdown does not inherit the drain's ceiling: SIGTERM terminates the running script and
+    exits inside the shutdown wait, also while a code-skew drain is waiting for it."""
+    _write_config(root, knob=True, skew_drain_max_s=None)
+    spid, skew = tmp_path / "s.pid", tmp_path / "skew"
+    _script(root, "long.sh", f"echo $$ > {spid}\nsleep 300")
+    _job(root, "long", "long.sh")
+    log = tmp_path / "runner.log"
+    runner = _spawn_runner(procs, root, log, RUNNER_HARNESS_CYCLE_S=1, RUNNER_HARNESS_SKEW=skew)
+    s_pid = int(_wait_for(lambda: spid.exists() and spid.read_text().strip(), 90, what="script"))
+    skew.touch()
+    _wait_for(lambda: (_hb(root) or {}).get("state") == "draining", 30, what="draining heartbeat")
+    runner.send_signal(signal.SIGTERM)
+    assert runner.wait(timeout=45) == 0, log.read_text(encoding="utf-8")[-3000:]
+    assert _group_gone(s_pid)
+    assert "exit: reason=signal SIGTERM" in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (None, 7200), ("0", 120), ("900", 900), ("-1", 7200), ("true", 7200), ("soon", 7200), (".inf", 7200)])
+def test_e0f_skew_drain_knob_values(root, raw, expected):
+    from cron import lanes
+
+    _write_config(root, knob=True, skew_drain_max_s=raw)
+    assert lanes.skew_drain_max_s() == expected
+
+
+def test_e0f_default_ceiling_outlasts_every_script_timeout():
+    """The ceiling covers a run that started just before the drain armed, at the shipped timeout."""
+    from cron import lanes
+    from hermes_cli.config_defaults import DEFAULT_CONFIG
+
+    cron_cfg = DEFAULT_CONFIG["cron"]
+    assert cron_cfg["script_runner"]["skew_drain_max_s"] == lanes.RUNNER_SKEW_DRAIN_CEILING_S
+    assert lanes.RUNNER_SKEW_DRAIN_CEILING_S >= cron_cfg["script_timeout_seconds"]

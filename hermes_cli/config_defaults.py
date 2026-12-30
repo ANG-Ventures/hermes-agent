@@ -2229,7 +2229,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # process home's config, the gateway hands each home's plain-script (no_agent) lane to the
         # runner while the runner progresses, and ticks it itself otherwise. Only a YAML boolean
         # true enables it. Off = the gateway ticks every lane, as before.
-        "script_runner": {"enabled": False},
+        # skew_drain_max_s: after an update the runner starts no new script and restarts once the
+        # running ones have ended; past this many seconds it terminates them and re-runs each once.
+        # 0 = the old 120 s bound.
+        "script_runner": {"enabled": False, "skew_drain_max_s": 7200},
         "script_timeout_seconds": 3600,
         # Timeout (seconds) for SessionDB() init inside cron jobs: state.db open/migrate has no
         # timeout of its own against a wedged sqlite3.connect, and an unbounded hang wedges the
@@ -2309,6 +2312,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "holds": "off",
         "landing": "off",
         "links": "off",
+        "message_origin": "off",
         "owed_wakes": "off",
         "placement": "off",
         "prs": "off",
