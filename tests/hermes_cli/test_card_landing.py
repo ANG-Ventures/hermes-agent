@@ -545,14 +545,24 @@ def test_undo_changes_nothing_without_its_backup(board, capsys, monkeypatch):
     assert records.landing_left(board) == before
 
 
-def test_undo_count_does_not_migrate_a_board(board, capsys):
-    """Also a board from before the landing records: no table, nothing to undo."""
+@pytest.mark.parametrize("missing", [("TABLE task_link_releases", "close_kind"), ("TABLE task_link_releases",), ("close_kind",)])
+def test_undo_leaves_a_board_from_before_the_records_byte_equal(board, capsys, missing):
+    """No table or no column: nothing to undo, and neither the count nor --apply may migrate the file."""
     switch(kb.kanban_home(), "off")
-    board.execute("DROP TABLE task_link_releases")
+    kb.create_board("old")
+    path = kb.kanban_db_path(board="old")
+    with kb.connect_closing(path) as conn:
+        kb.create_task(conn, title="old card")
+        for what in missing:
+            conn.execute(f"DROP {what}" if what.startswith("TABLE") else f"ALTER TABLE tasks DROP COLUMN {what}")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    kb._INITIALIZED_PATHS.clear()   # as in a new process: the next writable open would migrate
+    before = path.read_bytes()
     for argv in ((), ("--apply",)):
         rc, said = undo(capsys, "records", "landing-undo", *argv)
-        assert rc == 0 and "0 released edges, 0 release rows, 0 close kinds" in said
-        assert not board.execute("SELECT 1 FROM sqlite_master WHERE name='task_link_releases'").fetchone()
+        assert rc == 0 and said.count("0 released edges, 0 release rows, 0 close kinds") == 2, said
+        assert path.read_bytes() == before
+    assert not list(path.parent.glob("*before-landing-undo*"))
 
 
 def test_undo_refuses_a_pinned_board_of_another_home(board, capsys, tmp_path, monkeypatch):

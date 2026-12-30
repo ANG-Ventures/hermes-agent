@@ -435,7 +435,8 @@ _LEFT_BY_LANDING = (   # what is counted, and the statement that removes it; the
 
 def landing_left(conn: sqlite3.Connection) -> dict[str, int]:
     """``{what: count}`` of the landing records on the board; none on one from before these records."""
-    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_link_releases'").fetchone():
+    if not conn.execute("SELECT 1 FROM pragma_table_info('task_link_releases'), pragma_table_info('tasks') t "
+                        "WHERE t.name='close_kind'").fetchone():
         return {what: 0 for what, _, _ in _LEFT_BY_LANDING}
     return {what: conn.execute(count).fetchone()[0] for what, count, _ in _LEFT_BY_LANDING}
 
