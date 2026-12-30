@@ -227,6 +227,23 @@ def cancel_owed_reply(authority, route):
     return stopped
 
 
+async def stoppable_reply(runner, route, source, send):
+    """Await *send*, a reply that goes out inside its own turn (a follow-up is chained to it). A claimed turn is not
+    cancelled by /stop or /new, so there *send* is a task of its own, which they cut as any other reply's sender.
+    True, as for a delivered reply, when they did: nothing is owed."""
+    if not (route and executing_admission.get()):
+        return await send
+    from gateway.session_authorities import active_authority
+    sender = asyncio.create_task(send)
+    _owe(active_authority(runner), route, sender, source, asyncio.Event())
+    try:
+        return await sender
+    except asyncio.CancelledError:
+        if (turn := asyncio.current_task()) is None or turn.cancelling():
+            raise
+        return True
+
+
 def _marker_adopters(authority):
     adopters = getattr(authority, 'marker_adopters', None)
     if adopters is None:

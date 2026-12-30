@@ -195,6 +195,15 @@ async def sending_attachments(*keys: str):
     await owed.settle(keys)
 
 
+def sending_image_batch(adapter: Any, images: list):
+    """Around ``send_multiple_images``: the base loop marks each image as it goes, an adapter that bundles them sends
+    all at once."""
+    from gateway.platforms.base import BasePlatformAdapter
+    send = getattr(type(adapter), "send_multiple_images", None)
+    bundled = send is not BasePlatformAdapter.send_multiple_images
+    return sending_attachments(*(url for url, _alt in images if bundled))
+
+
 def _file_send(adapter: Any, path: str, is_voice: bool, media_tag: bool) -> tuple[Callable, str, dict]:
     """``(method, its path keyword, extra keywords)``. MEDIA tags may route to send_voice, bare files never."""
     from gateway.platforms.base import _VIDEO_EXTS, should_send_media_as_audio
