@@ -91,7 +91,14 @@ class DiscordOwnerIntakeMixin:
         @client.event
         async def on_socket_raw_receive(raw: Any) -> None:
             self.read_intake(self._note_frame, raw)
-            self.read_receipts(discord_receipts, raw)
+            self.read_receipts(discord_receipts, raw, self._live_message)
+
+    async def _live_message(self: Any, channel_id: str, message_id: str) -> tuple[str, bool, str]:
+        """The message as Discord's API shows it now: author id, written by a bot or webhook, words.
+        The bot needs Read Message History in the channel."""
+        data = await self._client.http.get_message(int(channel_id), int(message_id))
+        author = data["author"]
+        return author["id"], bool(author.get("bot") or data.get("webhook_id")), data["content"]
 
     def _note_frame(self: Any, raw: Any) -> None:
         """One frame as Discord sent it, before discord.py picks a handler for it."""
