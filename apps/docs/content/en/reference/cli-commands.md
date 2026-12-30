@@ -1227,6 +1227,7 @@ The backup uses SQLite's `backup()` API for safe copying, so it works correctly 
 - Browser profiles: `browser-profile/` (the real-profile snapshot — copied Cookies / Login Data), `browser-profiles/` (live CDP profiles) at any depth, and `browser_profiles/` (the Browser Use CLI backend's Chromium user-data dir, with its own Login Data / Cookies) at the root of `~/.hermes` and of each `profiles/<name>/`. Credential stores that must never enter an archive; all are regenerated on the next launch.
 - Regenerable entries of `cache/` at those same roots — model/plugin catalogs, stamps, browser profiles, tool-output spill. Durable artifacts stay in: `cache/images`, `cache/audio`, `cache/videos`, `cache/documents`, `cache/screenshots` (media delivered to or received from you) and `cache/citations` (the grounded-citations ledger). A deeper `cache/` (inside a skill) is kept whole.
 - Unix sockets, devices, and symlinks — a zip cannot hold them; before they were excluded, a stray `gateway.sock` made every full backup report `Backup incomplete`.
+  One link is not passed over in silence: when the home's own `state.db` or `shared-state.db` is a symlink, the link is still not followed, so the archive holds no copy of that store. The backup then reports `Backup incomplete`, names the link and exits `1`. Back up the file the link leads to, or put the file itself in the link's place.
 - `portal-recovery/` and `lost+found/` at the root of `~/.hermes` — the host's own state (Hermes Cloud's recovery snapshots, often unreadable by the agent, and the volume's `lost+found/`). `hermes import` skips them in older archives that still carry them. Same-named folders in a skill or a named agent are kept.
 - The `hermes-agent` code itself (this is a user-data backup, not a repo snapshot).
 - Each named agent's conversation stores: `state.db`, `lcm.db` and `lcm-archive.db` directly under `profiles/<name>/` (they can reach tens of GB). The default agent's own stores are included. The backup lists what it left out in its output and in the zip's comment (`unzip -z <archive>`), and `hermes import` repeats the list. `hermes -p <name> backup --quick` copies an agent's `state.db` to `profiles/<name>/state-snapshots/`.
@@ -2342,7 +2343,7 @@ Manage agents — multiple isolated Hermes instances, each with its own config, 
 | `show <name>` | Show agent details (home directory, config, etc.). |
 | `alias <name> [--remove] [--name NAME]` | Manage wrapper scripts for quick agent access. |
 | `rename <old> <new>` | Rename an agent. |
-| `export <name> [-o FILE]` | Export an agent to a `.tar.gz` archive (local backup). |
+| `export <name> [-o FILE]` | Export an agent to a `.tar.gz` archive (local backup). Refused, with no archive written, when the agent's `state.db` is a symlink to a file outside its folder: the archive would hold the link without the conversations, and `import` refuses an archive with such a link. |
 | `import <archive> [--name NAME]` | Import an agent from a `.tar.gz` archive (local restore). |
 | `install <source> [--name N] [--alias] [--force] [-y]` | Install an agent distribution from a git URL or local directory. |
 | `update <name> [--force-config] [-y]` | Re-pull a distribution; preserves user data (memories, sessions, auth). |
