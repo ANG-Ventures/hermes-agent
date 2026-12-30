@@ -1,0 +1,134 @@
+"""Replay busy chat commands against the native Discord callback and SQLite."""
+import asyncio
+
+import pytest
+
+
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def chat(monkeypatch, in_process):
+    from gateway.config import GatewayConfig, Platform, PlatformConfig
+    from gateway.platforms.event import MessageEvent
+    from gateway.run import GatewayRunner
+    from gateway.session_authority import SessionAuthority, initialize_session_authority
+    from gateway.session_ingress import admit_message
+    from gateway.session_ingress_context import native_callback
+    from hermes_constants import get_hermes_home
+    from plugins.platforms.discord.adapter import DiscordAdapter
+
+    monkeypatch.setattr(SessionAuthority, '_schedule', lambda self, ref: None)
+    monkeypatch.setenv('DISCORD_ALLOWED_USERS', '42')
+    monkeypatch.setattr('gateway.session_results.turn_facts_mode', lambda store: 'on')
+    runner = GatewayRunner(GatewayConfig())
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token='fixture-token', typing_indicator=False))
+    runner.chat_queue_in_process = in_process
+    runner.adapters = {Platform.DISCORD: adapter}
+    authority = await initialize_session_authority(runner, profile_id='default', instance_id='owner')
+    runner._wire_adapter_handlers(adapter)
+    source = adapter.build_source(chat_id='42', chat_type='dm', user_id='42')
+
+    # Turn A is running; follow-up B is committed to the durable FIFO behind it.
+    follow_up = MessageEvent(text='B', source=source, message_id='B')
+    with native_callback(runner, follow_up, get_hermes_home()):
+        waiter = asyncio.create_task(admit_message(authority, follow_up))
+        for _ in range(200):
+            if authority.waiters:
+                break
+            await asyncio.sleep(0.01)
+    key = runner.session_store._generate_session_key(source)
+    owner = runner.session_store.peek_session_id(key)
+    assert [r.status for r in authority.persistence.admissions.list(session_id=owner)] == ['queued']
+
+    class RunningAgent:
+        interrupted = []
+
+        def interrupt(self, message=None):
+            self.interrupted.append(message)
+
+    runner._session_state(key).turn.agent = RunningAgent()
+    async def send(text, **kwargs):
+        event = MessageEvent(text=text, source=source, message_id=text, **kwargs)
+        with native_callback(runner, event, get_hermes_home()):
+            return await runner._handle_message(event)
+
+    try:
+        yield runner, adapter, authority, owner, key, send
+    finally:
+        tasks = [waiter, *adapter._background_tasks]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('in_process', [False, True])
+async def test_busy_stop(monkeypatch, in_process):
+    async with chat(monkeypatch, in_process) as (_, _, authority, owner, _, send):
+        reply = await send('/stop')
+        rows = authority.persistence.admissions.list(session_id=owner, pending_only=False)
+        result = [(row.request_id, row.status.value, row.outcome) for row in rows]
+        print('stop', in_process, str(reply), result)
+        assert result == [('B', 'terminal', 'cancelled')]
+        assert reply is not None
+
+
+@pytest.mark.asyncio
+async def test_queue_commands(monkeypatch):
+    from gateway import queue_mgmt
+    from gateway.session_authority import admission_row
+    from gateway.session_queue_hold import queue_order
+    from gateway.platforms.event import MessageEvent
+
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        source = authority.sessions[owner].source
+        replies = []
+        async def ack(event, adapter, message):
+            replies.append(message)
+        monkeypatch.setattr(runner, '_send_busy_reply', ack)
+        for memory in (False, True):
+            runner.chat_queue_in_process = memory
+            if memory:
+                runner._enqueue_fifo(key, MessageEvent(text='B', source=source), adapter)
+            answers = []
+            for verb in ['list', 'add C', 'edit 1 D', 'move 2 1', 'list', 'rm 2', 'clear', 'list']:
+                reply = await send('/queue ' + verb)
+                await asyncio.sleep(0)
+                answers.append(reply if reply is not None else replies.pop(0))
+                if memory:
+                    order = [e.text for e in queue_mgmt.active_items(runner, key, adapter)]
+                else:
+                    rows = authority.persistence.admissions.list(session_id=owner)
+                    order = [row.payload['text'] for row in sorted(rows, key=lambda row: queue_order(admission_row(row)))]
+                print(memory, verb, answers[-1], order)
+                answers.append(order)
+            if not memory:
+                durable = answers
+                assert answers[1] == ['B'] and answers[7] == ['C', 'D']
+            else:
+                assert answers == durable
+
+
+@pytest.mark.asyncio
+async def test_digest_reopen(monkeypatch):
+    from persistence_assembly import open_persistence
+    from gateway import queue_mgmt
+    async with chat(monkeypatch, False) as (runner, adapter, authority, owner, key, send):
+        original = authority.persistence
+        for i in range(12):
+            with open_persistence(original.scope, eager=True) as reopened:
+                authority.persistence = reopened
+                try:
+                    await send(f'notice {i}', internal=True, allow_gateway_control=False, wake_kind='kanban',
+                               metadata={'hermes_gateway_wake': True, 'card_id': f't_{i:08x}'})
+                finally:
+                    authority.persistence = original
+        wakes = [row for row in original.admissions.list(session_id=owner) if row.author_kind == 'wake']
+        assert not queue_mgmt.active_items(runner, key, adapter)
+        assert len(wakes) == 9
+        digest = wakes[-1].payload['text']
+        print(digest)
+        assert digest.startswith('[wake digest] 4 more cards need you: ')
+        assert all(f't_{i:08x}' in digest for i in range(8, 12))
