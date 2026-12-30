@@ -461,6 +461,7 @@ gateway:
     note: true            # default; false = no note
     fast_close: true      # default; false = an option key takes a model turn too
     reach: false          # default; true = text and call him about blocking asks
+    steer_answers: true   # default; false = an answer waits until the asking session's turn ends
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
@@ -470,6 +471,11 @@ message in a decision's own Discord forum post, when the whole message is one op
 or `pick` ("A", "rec b"). The gateway then posts one line, such as "Recorded: A. The asking session has it." Anything else gets the normal
 turn: every answer to an approval (the agent reads whether it is a yes), a voice message, an attachment, extra words, an answer that `approve.py` refuses or does not record within 20
 seconds, and every message after a session has already replied in that post.
+
+When he answers an ask, `approve.py` wakes the session that asked. With `steer_answers` and `busy_input_mode: steer`, a
+session that is inside a turn reads the answer after its next tool result. It arrives as a `[GATEWAY NOTICE ...]` block,
+not as a message from the user, and tells the agent to confirm the answer in the ledger first. If the turn makes no
+further tool call, or one of his own messages is already waiting in the queue, the answer runs as its own turn.
 
 With `reach: true`, [reaching the owner](#reaching-the-owner-about-a-blocking-question) also covers the open asks that
 were filed as blocking. After 15 silent minutes since the filing, `approve.py text` texts him that ask. 15 minutes after

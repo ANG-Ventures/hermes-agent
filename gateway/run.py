@@ -1341,6 +1341,7 @@ def _build_gateway_agent_history(
     from agent.message_metadata import recorded_route_note_prefix
     from agent.prompt_builder import STEER_DISPLAY_KIND
     from agent.route_identity import ROUTE_NOTE_DISPLAY_KIND
+    from session_rules.display_kinds import GATEWAY_NOTICE_DISPLAY_KIND
     from gateway.message_timestamps import (
         render_user_content_with_timestamp as _render_msg_ts,
         strip_leading_message_timestamps as _strip_msg_ts,
@@ -1390,12 +1391,11 @@ def _build_gateway_agent_history(
             entry = _build_replay_entry(role, content, msg, preserve_timestamp=(role == "user"))
             # A compaction summary is synthesized, never received: the compaction turn sends
             # it bare, so a rendered stamp here rewrote msg[0] by +30 B next turn (t_f98bc0c5).
-            # A /steer or standalone route-note row is sent bare mid-turn; stamping
-            # either on replay rewrites its cached prefix (t_4e9fb53b).
+            # A row delivered bare mid-turn stays bare: a stamp would rewrite its cached prefix (t_4e9fb53b).
             if (
                 inject_timestamps and role == "user" and isinstance(content, str)
                 and not is_standalone_summary_content(content) and not is_compaction_scaffolding(msg)
-                and msg.get("display_kind") not in (STEER_DISPLAY_KIND, ROUTE_NOTE_DISPLAY_KIND)
+                and msg.get("display_kind") not in (STEER_DISPLAY_KIND, ROUTE_NOTE_DISPLAY_KIND, GATEWAY_NOTICE_DISPLAY_KIND)
                 and content  # a sidecar-only row replays its sidecar as sent, unstamped
             ):
                 rendered = _render_msg_ts(content, replay_timestamp, tz=_msg_tz)
