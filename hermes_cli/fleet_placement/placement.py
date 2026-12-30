@@ -3716,7 +3716,7 @@ def _write_ledger(path: Path, doc: dict, *, root=None) -> None:
     loss right after a remote job launched cannot forget the reservation it was launched on (Prism 9da46cee)."""
     with _ledger_directory(path, root=root) as directory:
         with _durability()._stage("store_serialize"):
-            data = json.dumps(doc, sort_keys=True)
+            data = json.dumps(doc, sort_keys=True, separators=(",", ":"))
         if LOCKED_CHECK is not None:
             LOCKED_CHECK()
         directory.replace(path.name, data)
