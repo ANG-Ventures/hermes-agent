@@ -76,6 +76,8 @@ ORIGIN_LINE = "origin_line_in_linear"        # H1: the hold reason of a Linear d
 REFUSE_REPAIR = "linear_needs_repair"   # enrolled for Linear, but its outbound state belongs to no live enrollment
 TEXT_FIELDS = ("title", "body")  # body = the Linear description
 GUARDED = (*TEXT_FIELDS, "priority")   # B3: the guarded tuple; priority is kept as its Linear bucket (0-4)
+# Kept beside them for a person's own issue: Linear's bucket as last settled, off the confirmed one while it is its first.
+LINEARS_PRIORITY = "linears_priority"
 COMMENT_WORKER = "kanban-linear-out"
 _ID_NS = uuid.UUID("0b9f3c52-7a1e-5d44-8c2f-61e0a9d4b7c3")
 _BULLET = re.compile(r"^(\s*)[*+](?=\s)")
@@ -270,15 +272,6 @@ def left_behind_text(conn: sqlite3.Connection) -> str:
     left = cap.linear_left_behind(conn)
     return (f"\nissues: {len(left)} in Linear no longer follow their card, which is out of scope here: "
             + ", ".join(f"{card} ({status})" for card, status in left.items())) if left else ""
-
-
-def past_cap_text(conn: sqlite3.Connection) -> str:
-    """The line ``linear-sync`` prints for each included card with :func:`comments_past_cap`."""
-    why = pt.closed(conn) if pt.exists(conn) else ""
-    return "".join(f"comments: {card} has {len(keys)} past the cap of {comment_cap(conn)} per card: they stay on this "
-                   "board, are not sent, and hold neither the card nor the checkpoint"
-                   + (f"; no new part for them: {why}\n" if why else "\n")
-                   for card, keys in sorted(comments_past_cap(conn).items()) if included(conn, card))
 
 
 def _size_refusal(conn: sqlite3.Connection, *, large: bool = False, compact: bool = False,
@@ -691,7 +684,7 @@ def _guard(field: str, value: Any) -> str:
     """What the store keeps of a guarded value: the exact text's hash, or the priority's Linear bucket. Two values
     with the same guard are equal for every send, hold and import decision (a same-bucket priority is equal). A
     stored body guard is over Linear's text, never the local header (:func:`split_body`)."""
-    return str(priority_bucket(value)) if field == "priority" else text_hash(value)
+    return value if field == LINEARS_PRIORITY else str(priority_bucket(value)) if field == "priority" else text_hash(value)
 
 
 def _matches(remote: Optional[dict], sent: dict, loose: Any = ()) -> bool:
@@ -761,6 +754,9 @@ def _set_texts(conn: sqlite3.Connection, card: str, values: dict, column: str) -
         conn.execute(f"INSERT INTO kanban_linear_out_text (card, field, {column}) VALUES (?, ?, ?) "
                      f"ON CONFLICT (card, field) DO UPDATE SET {column} = excluded.{column}{clear}",
                      (card, field, _guard(field, value)))
+    if column == "hash" and "priority" in values:   # settled: Linear had this one too, not only its own first one
+        conn.execute("UPDATE kanban_linear_out_text SET hash = ? WHERE card = ? AND field = ?",
+                     (_guard("priority", values["priority"]), card, LINEARS_PRIORITY))
 
 
 def issue_ack(conn: sqlite3.Connection, iid: str) -> Optional[tuple]:
@@ -793,6 +789,8 @@ def _confirm(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict] = N
         guarded = _guarded(rev.payload)
         if guarded is not None:   # H1: the text part is the baseline
             _set_texts(conn, rev.key, _text_values(guarded), "hash")
+            if "initial_priority" in (remote or {}):
+                _set_texts(conn, rev.key, {LINEARS_PRIORITY: remote["initial_priority"]}, "hash")
         if rev.kind == "comment":
             pt.confirmed(conn, rev.key)
         if rev.kind != "link" and (state := rev.payload.get("state")):
@@ -1031,10 +1029,10 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return CONFLICT, "person_edit"
     if remote is None or (raised and (remote == before or remote.get("ack_issue") or _incomplete_record(remote, rev.payload))):
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
-    if rev.kind != "card" or li.later_save(conn, transport, rev, remote):   # t_608c7a7b: a person did, during a send without a text
+    if rev.kind != "card" or li.later_save(conn, transport, rev, remote) or (   # t_608c7a7b: a person did, during a send without a text
+            held := person.off_new_record(conn, rev, before, remote)) is None:
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
-    alone = before is None and _matches(remote, rev.payload, ("priority",))   # a first record: named, for a release to decide on
-    _hold(conn, rev, remote, why := _hold_reason(rev, remote, ["priority"] if alone else []), comments)
+    _hold(conn, rev, remote, why := _hold_reason(rev, remote, held), comments)
     return CONFLICT, why.partition(" ")[0]
 
 
@@ -1606,6 +1604,8 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
                              "WHERE linear_id=?", (*first["ack_observed"], first["ack_issue"]))
             km.keep(conn, card, baseline)
             _set_texts(conn, card, baseline, "hash")
+            if held_priority and "initial_priority" in first:   # it is Linear's first one no longer
+                _set_texts(conn, card, {LINEARS_PRIORITY: _guard("priority", live["priority"])}, "hash")
             if stands == "agent" and origin:   # H1: this release, and only it, lets the agent's text over the line
                 conn.execute("INSERT OR IGNORE INTO kanban_linear_out_agent_release (card) VALUES (?)", (card,))
             if stands == "agent" and cap.enrollment(conn) is not None:

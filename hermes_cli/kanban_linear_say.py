@@ -5,6 +5,7 @@ import sys
 import time
 
 from hermes_cli import kanban_db as kb, kanban_linear_intake as kli, kanban_linear_out as lo, kanban_linear_quota as lq
+from hermes_cli import kanban_linear_parts as pt
 from hermes_cli.kanban_linear_checkpoint import AS_OF, TEXTS
 
 
@@ -52,6 +53,15 @@ def published(witness, confirmed: str = "") -> str:
         return f"checkpoint: pending: a send or an unenrol ended it while the board was read; the next sync writes it{texts}"
     return confirmed or (f"checkpoint: confirmed generation={witness['generation']}{as_of_note(witness.get(AS_OF))}{texts}"
                          "; projected records only")
+
+
+def past_cap_text(conn) -> str:
+    """The line ``linear-sync`` prints for each included card with ``kanban_linear_out.comments_past_cap``."""
+    why = pt.closed(conn) if pt.exists(conn) else ""
+    return "".join(f"comments: {card} has {len(keys)} past the cap of {lo.comment_cap(conn)} per card: they stay on this "
+                   "board, are not sent, and hold neither the card nor the checkpoint"
+                   + (f"; no new part for them: {why}\n" if why else "\n")
+                   for card, keys in sorted(lo.comments_past_cap(conn).items()) if lo.included(conn, card))
 
 
 def secret_texts_note(decisions: dict) -> str:

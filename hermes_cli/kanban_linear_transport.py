@@ -1400,21 +1400,22 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         return live
 
     def _first_kept(self: Any, rev: lo.Revision, status: str, priority: int) -> dict:
-        """What a new record on a person's issue keeps of its values. Not the priority where the board has moved its own since
-        both were last confirmed: a kept one says that Linear's may stay. Only the lost record said whether Linear ever had
-        the confirmed one, so nothing tells whose Linear's is: it is not written over, and the read-back holds the card."""
-        base, mine = lo.confirmed_guard(self.conn, rev.key, "priority"), lo.priority_bucket(rev.payload["state"]["priority"])
-        return {"status": status, "priority": priority} if base in (None, str(mine)) else {"status": status}
+        """What a new record on a person's issue keeps of its values. The priority only where neither side has moved it since
+        both were last settled: a kept one says that Linear's may stay. One the person moved is imported by the next poll;
+        one the board moved is not written over Linear's, and the read-back holds the card."""
+        base, last = (lo.confirmed_guard(self.conn, rev.key, f) for f in ("priority", lo.LINEARS_PRIORITY))
+        same = base in (None, lo._guard("priority", rev.payload["state"]["priority"])) and last in (None, str(priority))
+        return {"status": status, "priority": priority} if same else {"status": status}
 
-    def _still_kept(self: Any, rev: lo.Revision, record: dict, kept: dict, live: Any, acked: bool) -> dict:
-        """``kept`` of ``record``, without a priority that says nothing any more: the board imported a later one whose record
-        did not land, or its own is due over a ``live`` one confirmed since (``acked``: over our write without its record)."""
-        base, mine = lo.confirmed_guard(self.conn, rev.key, "priority"), str(lo.priority_bucket(rev.payload["state"]["priority"]))
-        if "priority" not in kept or base is None:
-            return kept
-        imported = base == mine != str(lo.priority_bucket(record["card"]["priority"]))
-        due = base != mine and live != kept["priority"] and (acked or str(live) == base)
-        return {f: v for f, v in kept.items() if f != "priority"} if imported or due else kept
+    def _still_kept(self: Any, meta: dict, mine: Any) -> dict:
+        """What the native record ``meta`` keeps, without a priority that says nothing any more: Linear had another when the
+        two sides were last settled (an import, a release; its record may be lost), or that one, and the board's is due."""
+        kept, mine = meta.get("native_kept") or {}, lo._guard("priority", mine)
+        base, last = (lo.confirmed_guard(self.conn, meta["task_id"], f) for f in ("priority", lo.LINEARS_PRIORITY))
+        if last is None and base not in (None, lo._guard("priority", (meta.get("card") or {}).get("priority"))):
+            last = base   # settled before the field existed
+        dead = last not in (None, str(kept.get("priority"))) or last is not None and last == base != mine
+        return {f: v for f, v in kept.items() if f != "priority" or not dead}
 
     def _send_card(self, rev: lo.Revision) -> None:
         st = rev.payload["state"]
@@ -1450,9 +1451,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 raise TransportRefused("native_issue_unreadable")
             if not self._complete_attachments(issue) or self._foreign_record(issue):
                 raise TransportRefused("native_attachments_unproven")
-            if not (issue.get("title") == title
-                    and self._ours("card", iid, issue.get("description") or "", body)):
-                raise TransportRefused("native_text_differs")
+            title, body = person.texts_of_new_record(self, rev, issue, title, body)
             live_status, live_priority = self._native_values(issue)
             if not isinstance(live_status, str) or type(live_priority) is not int or live_priority not in _PRIORITY_IN:
                 raise TransportRefused("native_workflow_unreadable")
@@ -1463,7 +1462,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             return
         self.setup()
         state_id = self._states.get(str(st["status"]).capitalize())
-        kept = previous.get("native_kept", {}) if native and previous else {}
+        kept = self._still_kept(previous, st["priority"]) if native and previous else {}
         if state_id is None and "status" not in kept:
             raise TransportRefused(f"workflow_state_missing:{st['status']}")
         fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
@@ -1510,7 +1509,6 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
             unsent = lo.unsent_fields(self.conn, rev.key, st) | (
                 {"priority"} if issue.get("priority") == fields["priority"] else set())
-            kept = dict(self._still_kept(rev, previous, kept, issue.get("priority"), ack is not None))
             for field, wire, live, target in zip(
                     ("status", "priority"), ("stateId", "priority"), self._native_values(issue),
                     (str(st["status"]).capitalize(), fields["priority"])):
@@ -1758,7 +1756,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         lin = issue.get("priority")   # B3: a bucket equal to the local value's holds the exact local value
         priority = local.get("priority") if lin == out_priority(local.get("priority")) else _PRIORITY_IN.get(lin, lin)
         native = meta.get("native") == issue.get("id")
-        kept = meta.get("native_kept") if native else None
+        kept = self._still_kept(meta, local.get("priority")) if native else {}
         facts = {}
         request = self._status_request(issue, meta, local.get("status"))
         if request:
@@ -1773,15 +1771,14 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             # Check the exact recovery record separately from the live values used for collision detection.
             facts.update(record_status=card.get("status"), partial_record=text_stale)
         if native or checkpoint:
-            facts["record_stale"] = text_stale
-        if isinstance(kept, dict):
-            if "status" in kept:
-                status = card.get("status")
-            if type(kept.get("priority")) is int:
-                initial = kept["priority"]
-                facts["initial_priority"] = str(initial)
-                if lin != initial and lin == out_priority(card.get("priority")):
-                    facts["record_stale"] = True   # the old initial-bucket exception must be retired
+            facts["record_stale"] = text_stale or kept != meta.get("native_kept", {})
+        if "status" in kept:
+            status = card.get("status")
+        if type(kept.get("priority")) is int:
+            initial = kept["priority"]
+            facts["initial_priority"] = str(initial)
+            if lin != initial and lin == out_priority(card.get("priority")):
+                facts["record_stale"] = True   # the old initial-bucket exception must be retired
         live_title = issue.get("title") if self.large else self._live_title(issue, card, native)
         body = self._body(issue, card, local.get("body"))
         if ack is not None:
@@ -1797,7 +1794,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if not changes:
                 # Use the exact wire baseline (not today’s draft) to recognise an older acknowledged revision.
                 # Only decode the current source if the stored-form receipt also proves that exact source.
-                status = ack[2].lower() if "status" not in (kept or {}) else status
+                status = ack[2].lower() if "status" not in kept else status
         if self.large and text_stale and not facts.get("ack_changes"):
             source = eg.strip_origin_stamp(self._wire(key, None, local.get("body"))[1])
             live = issue.get("description") or ""
@@ -2157,8 +2154,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         lin = n.get("priority")
         # B3: a bucket off the confirmed one is a person's even when this app wrote the issue last (a send that left
         # Linear's priority alone), unless it is the local value's bucket (the exact local value stands)
-        kept = meta.get("native_kept") if native else None
-        initial_priority = kept.get("priority") if isinstance(kept, dict) else None
+        kept = self._still_kept(meta, (local or {}).get("priority")) if native else {}
+        initial_priority = kept.get("priority")
         confirmed = (str(initial_priority) if type(initial_priority) is int else
                      lo.confirmed_guard(self.conn, task, "priority"))
         moved = (bool(card) and type(lin) is int and lin in _PRIORITY_IN and str(lin) != confirmed

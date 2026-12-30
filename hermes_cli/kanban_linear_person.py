@@ -200,7 +200,7 @@ def _priority_moved(conn: sqlite3.Connection, rev: lo.Revision, remote: dict) ->
     """``(Linear's priority is off the confirmed one and the board's, and it is a collision)``, as :func:`edits` says."""
     conf, sent = lo._rows(conn, rev.key).get("priority", (None, None))
     live, mine = (lo._guard("priority", p["state"].get("priority")) for p in (remote, rev.payload))
-    moved = conf is not None and live not in (_priority_base(conf, remote), mine)
+    moved = conf is not None and live not in (remote.get("initial_priority", conf), mine)
     return moved, moved and mine != conf and live != sent
 
 
@@ -223,11 +223,32 @@ def _plain(conn: sqlite3.Connection, card: str, reason: str) -> bool:
     return reason.startswith("person_edit priority ") or reason == MISMATCH and _priority_sent(conn, card)
 
 
-def _priority_base(conf: Optional[str], remote: dict) -> Optional[str]:
-    """The bucket Linear held before a person moved it: a native record's own first one until the board sent another."""
-    if "initial_priority" in remote and conf == lo._guard("priority", remote["record_priority"]):
-        return remote["initial_priority"]
-    return conf
+def texts_of_new_record(transport: Any, rev: lo.Revision, issue: dict, title: str, body: str) -> tuple[str, str]:
+    """The ``(title, body)`` of the first record on a person's ``issue``: the card's own, which Linear has. Where that is not so
+    our record was lost, or the card was never bound (refused). A text the board changed since goes in as Linear has it: by it
+    the read-back (:func:`off_new_record`) and the next flush tell who changed what."""
+    from hermes_cli.kanban_linear_transport import TransportRefused
+    live, ours = issue.get("description") or "", transport._ours("card", issue["id"], issue.get("description") or "", body)
+    if issue.get("title") == title and ours:
+        return title, body
+    if lo.confirmed_guard(transport.conn, rev.key, "title") is None:
+        raise TransportRefused("native_text_differs")
+    unsent = lo.unsent_fields(transport.conn, rev.key, rev.payload["state"])
+    return title if "title" in unsent else issue["title"], body if ours or "body" in unsent else live
+
+
+def off_new_record(conn: sqlite3.Connection, rev: lo.Revision, before: Optional[dict], remote: dict) -> Optional[list]:
+    """The read-back ``remote`` of a sent card is not ``rev``. Of a first record (``before``: none) the fields the card is held
+    for, named for a release to decide on; none named: a mismatch. None: the record replaces a lost one and only the board
+    changed a text since, so the next flush sends that. A priority the board changed is held too: whose Linear's is went with
+    the lost record."""
+    if before is not None:
+        return []
+    replaces, held = lo.confirmed_guard(conn, rev.key, "title") is not None, edits(conn, rev, remote)
+    if "priority" not in (*held, *lo._loose(conn, rev)) and (replaces or lo._matches(remote, rev.payload, ("priority",))) \
+            and lo._guard("priority", remote["state"]["priority"]) != lo._guard("priority", rev.payload["state"]["priority"]):
+        held = [*held, "priority"]
+    return held if held or not replaces else None
 
 
 def _held_words(reason: str) -> list:

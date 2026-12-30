@@ -1,7 +1,8 @@
 """t_e11befad: the priority of a card taken in from a person's Linear issue, on a board without ``person_edits``.
 
-Prism raised these on hermes-agent#2282 for ``person_edits`` boards; the code is the plain path's. Offline: the recorded
-GraphQL fake, synthetic boards and text under ``tmp_path``.
+Prism raised these on hermes-agent#2282 for ``person_edits`` boards; the code is the plain path's. From 5 on (t_3b8eaee7):
+such a card ends settled, or in one hold a release can end, also after its record on the issue was lost. Offline: the
+recorded GraphQL fake, synthetic boards and text under ``tmp_path``.
 """
 from __future__ import annotations
 
@@ -184,4 +185,144 @@ def test_a_lost_record_leaves_the_priority_of_an_untouched_card(bound):
     steps = _settle()
     assert _state(card) == (0, lo.CONFIRMED, None), steps
     assert _record(fake)["native_kept"] == {"status": "Todo", "priority": 2}
+    assert fake.issues[NATIVE]["priority"] == 2 and "IssueUpdate" not in fake.ops()
+
+
+def _release(card, stands):
+    step = cli("linear-release", card, "--stands", stands)
+    assert step["exit"] == 0, step
+    return _settle()
+
+
+# --- 5. the board raises the priority of an untouched card, the person sets "No priority" -----------------------------
+
+@pytest.mark.parametrize("stands,local,bucket", [("agent", 10, 4), ("person", 0, 0)])
+def test_one_release_ends_the_hold_of_a_priority_set_to_none(bound, stands, local, bucket):
+    fake, card = bound
+    fake.person_edit(NATIVE, priority=0)
+    _edit(card, priority=10)
+    cli("linear-sync")
+    assert _state(card) == (10, lo.CONFLICT, "person_edit priority local=10 linear=0")
+    steps = _release(card, stands)
+    assert _state(card) == (local, lo.CONFIRMED, None), steps
+    assert fake.issues[NATIVE]["priority"] == bucket
+
+
+# --- 6. the record is lost, then the person changes the priority ------------------------------------------------------
+
+@pytest.mark.parametrize("agreed", [None, 3], ids=["untouched", "agreed"])
+def test_a_priority_changed_after_the_record_was_lost_is_imported(bound, agreed):
+    fake, card = bound
+    if agreed is not None:
+        fake.person_edit(NATIVE, priority=agreed)
+        assert cli("linear-sync")["exit"] == 0
+        assert _state(card) == (40, lo.CONFIRMED, None)
+    _lose_the_record(fake)
+    fake.person_edit(NATIVE, priority=1)
+    steps = _settle()
+    assert _state(card) == (90, lo.CONFIRMED, None), steps
+    assert fake.issues[NATIVE]["priority"] == 1 and "IssueUpdate" not in fake.ops()
+
+
+def test_another_edit_after_the_record_was_lost_leaves_the_priority_of_an_untouched_card(bound):
+    fake, card = bound
+    _lose_the_record(fake)
+    fake.person_edit(NATIVE)
+    steps = _settle()
+    assert _state(card) == (0, lo.CONFIRMED, None), steps
+    assert _record(fake)["native_kept"] == {"status": "Todo", "priority": 2}
+    assert "IssueUpdate" not in fake.ops()
+
+
+# --- 7. the record is lost, then the board changes the title ----------------------------------------------------------
+
+def test_a_title_changed_after_the_record_was_lost_is_sent(bound):
+    fake, card = bound
+    _lose_the_record(fake)
+    _edit(card, title="bravo charlie card")
+    steps = _settle()
+    assert _state(card) == (0, lo.CONFIRMED, None), steps
+    assert (fake.issues[NATIVE]["title"], fake.issues[NATIVE]["priority"]) == ("bravo charlie card", 2)
+
+
+@pytest.mark.parametrize("stands", ["agent", "person"])
+def test_a_title_both_changed_after_the_record_was_lost_ends_by_one_release(bound, stands):
+    fake, card = bound
+    _lose_the_record(fake)
+    _edit(card, title="bravo charlie card")
+    fake.person_edit(NATIVE, title="charlie card")
+    steps = _settle()
+    assert _state(card)[1:] == (lo.CONFLICT, "person_edit title"), steps
+    assert fake.issues[NATIVE]["title"] == "charlie card" and "IssueUpdate" not in fake.ops()
+    steps = _release(card, stands)
+    assert _state(card) == (0, lo.CONFIRMED, None), steps
+    assert fake.issues[NATIVE]["title"] == ("bravo charlie card" if stands == "agent" else "charlie card")
+
+
+@pytest.mark.parametrize("theirs", [None, 0], ids=["never", "moved"])
+def test_a_title_and_a_priority_the_board_changed_after_the_record_was_lost_wait_for_a_release(bound, theirs):
+    """The priority as in ``test_a_boards_priority_is_held_when_the_record_was_lost``: a title beside it lets nothing out."""
+    fake, card = bound
+    _lose_the_record(fake)
+    if theirs is not None:
+        fake.person_edit(NATIVE, priority=theirs)
+    _edit(card, title="bravo charlie card", priority=10)
+    live = fake.issues[NATIVE]["priority"]
+    steps = _settle()
+    assert _state(card) == (10, lo.CONFLICT, f"person_edit priority local=10 linear={live}"), steps
+    assert "IssueUpdate" not in fake.ops()
+    steps = _release(card, "agent")
+    assert _state(card) == (10, lo.CONFIRMED, None), steps
+    assert (fake.issues[NATIVE]["title"], fake.issues[NATIVE]["priority"]) == ("bravo charlie card", 4)
+
+
+def test_a_title_only_the_person_changed_after_the_record_was_lost_is_imported(bound):
+    fake, card = bound
+    _lose_the_record(fake)
+    fake.person_edit(NATIVE, title="charlie card")
+    steps = _settle()
+    assert _state(card) == (0, lo.CONFIRMED, None), steps
+    with kb.connect_closing() as conn:
+        assert kb.get_task(conn, card).title == "charlie card"
+    assert "IssueUpdate" not in fake.ops()
+
+
+# --- 8. the person puts the first priority back while the card is held ------------------------------------------------
+
+def test_an_agent_release_sends_the_boards_priority_over_the_first_one_put_back(bound):
+    fake, card = bound
+    _edit(card, title="bravo charlie card")
+    fake.person_edit(NATIVE, title="charlie card", priority=1)
+    assert cli("linear-sync")["exit"] == 3
+    fake.person_edit(NATIVE, priority=2)
+    steps = _release(card, "agent")
+    assert _state(card) == (0, lo.CONFIRMED, None), steps
+    assert (fake.issues[NATIVE]["title"], fake.issues[NATIVE]["priority"]) == ("bravo charlie card", 0)
+
+
+def test_an_agent_release_of_a_priority_the_board_took_back_sends_it(bound):
+    fake, card = bound
+    fake.person_edit(NATIVE, priority=1)
+    _edit(card, priority=10)
+    cli("linear-sync")
+    assert _state(card)[1] == lo.CONFLICT
+    _edit(card, priority=0)
+    fake.person_edit(NATIVE, priority=2)
+    steps = _release(card, "agent")
+    assert _state(card) == (0, lo.CONFIRMED, None), steps
+    assert fake.issues[NATIVE]["priority"] == 0
+
+
+# --- 9. the person sets the board's own priority, its record write is refused, then they put the first one back -------
+
+def test_a_first_priority_put_back_after_an_unrecorded_import_of_the_boards_own_is_imported(bound):
+    fake, card = bound
+    fake.person_edit(NATIVE, priority=0)
+    fake.refuse_record = 99
+    cli("linear-sync")
+    fake.refuse_record = 0
+    assert _state(card)[:2] == (0, lo.PENDING)
+    fake.person_edit(NATIVE, priority=2)
+    steps = _settle()
+    assert _state(card) == (70, lo.CONFIRMED, None), steps
     assert fake.issues[NATIVE]["priority"] == 2 and "IssueUpdate" not in fake.ops()

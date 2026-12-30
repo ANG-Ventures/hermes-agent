@@ -561,6 +561,9 @@ def _intake_native(conn, enr: InEnrollment, it: RemoteIssue, iid: str, report: P
         return True
     if res.outcome == intake.CREATED and why:
         report.intake_staged.append((iid, res.task_id, why))
+    if res.outcome == intake.EXISTING and not _pending(conn, res.task_id):   # our record on it was lost
+        from hermes_cli import kanban_linear_person as person
+        person.leave_to_flush(conn, res.task_id)
     if res.outcome == intake.EXISTING and why is None:
         bound = intake.admission(conn, enr.intake, iid)
         if bound is not None and bound["promoted_at"] is None:
