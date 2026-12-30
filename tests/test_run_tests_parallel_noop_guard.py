@@ -9,7 +9,7 @@ vacuous (mutation proof: turn the guard off and the same invocation goes green).
 
 Worktree-bytes discipline (build brief §8f / PEP660 editable install): the
 runner is a *script* (scripts/run_tests_parallel.py), so every subprocess
-invocation below execs the worktree copy by absolute path — worktree bytes by
+invocation below execs a fresh copy of the worktree file — worktree bytes by
 construction. `test_module_under_test_is_worktree_bytes` additionally imports
 the module by file path and ASSERTS the worktree marker is in `module.__file__`
 before we trust any green here.
@@ -20,9 +20,12 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
+
+from tests.scripts.test_run_tests_parallel import _probe_root
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _RUNNER = _REPO_ROOT / "scripts" / "run_tests_parallel.py"
@@ -64,14 +67,17 @@ def test_module_under_test_is_worktree_bytes() -> None:
 
 
 def _run_runner(*args: str, timeout: int = 90) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        [sys.executable, str(_RUNNER), "-j", "1", "--file-timeout", "60", *args],
-        cwd=_REPO_ROOT,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=timeout,
-    )
+    # A copy of the worktree bytes: the runner writes its duration cache into its own checkout.
+    with tempfile.TemporaryDirectory() as tmp:
+        root = _probe_root(Path(tmp))
+        return subprocess.run(
+            [sys.executable, str(root / "scripts" / _RUNNER.name), "-j", "1", "--file-timeout", "60", *args],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout,
+        )
 
 
 def _write(path: Path, body: str) -> Path:

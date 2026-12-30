@@ -9,6 +9,8 @@ on a timeout. The process has the subprocess.Popen surface the runner uses:
   fork server, which imports pytest and the common third-party modules once
   for the whole run (see run_tests_fork_child for what each child resets).
 
+``retry_alone`` runs a unit the runner stopped once more.
+
 ``runner_scratch_root`` is the directory every such process's temp root is made in.
 
 Stdlib only, like the runner: it runs before any test environment exists.
@@ -24,7 +26,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Callable, NamedTuple
 
 # Third-party modules nearly every test file imports. The fork server imports
 # them once; product code and tests/conftest.py stay out so each file imports
@@ -267,3 +269,23 @@ def start_pytest(
         return proc, os.getpgid(proc.pid)
     except (ProcessLookupError, PermissionError):
         return proc, None
+
+
+def retry_alone(
+    run_once: Callable[..., tuple[Path, int, str, dict, float]],
+    file: Path,
+    stop: dict,
+    repo_root: Path,
+    file_timeout: float,
+    idle_timeout: float | None,
+) -> tuple[int, str, dict, float]:
+    """(rc, output, summary, wall) of a second run of the unit whose first run ended in the summary *stop*.
+
+    An exit 0 in which no test passed does not show that the unit can pass, so it comes back as
+    the stop it was: rc 124 and *stop* itself. xfailed does not count: xfail(run=False) reports it
+    without running the test.
+    """
+    _file, rc, output, summary, wall = run_once(file, stop["pytest_args"], repo_root, file_timeout, idle_timeout)
+    if rc == 0 and not (summary.get("passed") or summary.get("xpassed")):
+        return 124, f"(no test passed, so the stop stands)\n{output}", stop, wall
+    return rc, output, summary, wall
