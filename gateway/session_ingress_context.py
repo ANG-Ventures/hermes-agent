@@ -256,10 +256,11 @@ def restore_provenance(runner, source, provenance):
 
 #: How often a turn that is due while its relay link is down says that it still waits for the next link.
 RELAY_LINK_WAIT_S = 30.0
-#: The most such a turn waits. Ten minutes: five times the longest cut a holder's link is tested with (120 s) and
-#: ten times the last window of a relay's re-dial ladder (60 s), so a connector or holder that restarts, however
-#: slowly, finds its turns still waiting; a link that is gone for good does not hold a turn, and the stop of its
-#: gateway, without end. After it the turn is refused as it was after the 30 s this bound replaces.
+#: The most such a turn's drain waits. Ten minutes: five times the longest cut a holder's link is tested with
+#: (120 s) and ten times the last window of a relay's re-dial ladder (60 s), so a connector or holder that
+#: restarts, however slowly, finds its turns still waiting; a link that is gone for good does not hold a task,
+#: and the stop of its gateway, without end. The bound ends the waiting, never the turn: the row stays queued
+#: (a claim that had not started goes back to the queue) and runs at the next link or the next start.
 RELAY_LINK_MAX_WAIT_S = 600.0
 _STOP_CHECK_S = 1.0  # a gateway that stops ends the wait within this
 
@@ -276,9 +277,10 @@ def _stopping(runner):
 
 async def _wait_for_link(runner, transport, platform):
     """Until *platform* has a link on *transport*: the row was stored and acknowledged, so the connector never
-    gives it again, and a turn refused for the missing link is a message nobody answers. Gives up (False) after
-    ``RELAY_LINK_MAX_WAIT_S``, when the gateway stops, and at once on a transport that will have no link
-    (closing, or its credential revoked). Says every ``RELAY_LINK_WAIT_S`` that it still waits."""
+    gives it again, and a turn refused for the missing link is a message nobody answers. Stops waiting (False)
+    after ``RELAY_LINK_MAX_WAIT_S``, when the gateway stops, and at once on a transport that will have no link
+    (closing, or its credential revoked); the caller leaves the row queued. Says every ``RELAY_LINK_WAIT_S``
+    that it still waits."""
     waited = 0.0
     while not transport.is_platform_ready(platform):
         if transport._closing or transport.auth_revoked or _stopping(runner) or waited >= RELAY_LINK_MAX_WAIT_S:
@@ -292,13 +294,32 @@ async def _wait_for_link(runner, transport, platform):
 
 
 async def relay_link_ready(runner, provenance):
-    """For a row that came through the relay: wait for its link when that is down. ``_relay_connector`` refuses
-    (``permission_denied``) with no link to ask, and a turn that was due between two links never ran."""
+    """For a claimed row that came through the relay: wait for its link when that is down. ``_relay_connector``
+    refuses (``permission_denied``) with no link to ask, and a turn that was due between two links never ran.
+    Raises :class:`RelayLinkDown` when the wait ends with no link: the turn must not start."""
     if not isinstance(provenance, dict) or 'relay' not in provenance:
         return
-    transport = _relay_transport(runner, provenance)
-    if hasattr(transport, 'wait_platform_ready'):
-        await _wait_for_link(runner, transport, provenance.get('platform'))
+    transport, platform = _relay_transport(runner, provenance), provenance.get('platform')
+    if hasattr(transport, 'wait_platform_ready') and not await _wait_for_link(runner, transport, platform):
+        raise RelayLinkDown(transport, platform)
+
+
+class TurnNotStarted(Exception):
+    """A claimed turn found no link (*down*) before anything of it ran: its claim goes back to the queue."""
+
+    def __init__(self, down):
+        super().__init__(str(down))
+        self.down = down
+
+
+def resume_link_waits(runner):
+    """A relay link is ready: the sessions whose drain stopped waiting for one are drained again."""
+    from gateway.session_authorities import serving_authorities
+    for authority in serving_authorities(runner):
+        waiting, authority.paused_by_link = authority.paused_by_link, {}
+        for session_id, ref in waiting.items():
+            if session_id in authority.sessions:
+                authority._schedule(ref)
 
 
 async def claim_when_linked(authority, ref, live):
@@ -309,7 +330,7 @@ async def claim_when_linked(authority, ref, live):
             return await authority._claim_next(ref, live)
         except RelayLinkDown as down:
             if not await _wait_for_link(getattr(authority, 'runner', None), down.transport, down.platform):
-                raise  # no link came, or none will: the refusal stands
+                raise  # the wait is over, not the turn: the drain leaves the row queued (``_pause_for_link``)
 
 
 async def reauthorize_roles(runner, source, provenance):

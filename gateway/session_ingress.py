@@ -428,6 +428,8 @@ def pause_notice(authority, ref, reason):
     restart, or a head the preflight refused). Tell the platform user through the ordinary
     reply path: once per episode for a transient pause, else again on a later message every
     ``_PAUSE_RENOTIFY_INTERVAL_SECONDS``; messages in between are admitted silently."""
+    if reason == 'relay_link_down':
+        return None  # nothing reaches a chat whose link is down, and the message is answered when it is back
     live = authority.sessions[ref.session_id]
     now = time.monotonic()
     if live.pause_notified and (reason in _TRANSIENT_PAUSE_REASONS
@@ -501,9 +503,14 @@ async def _execute_claimed(authority, ref, row):
     native = row['admission_id'] in authority.native_waiters
     authority.native_waiters.discard(row['admission_id'])
     if 'native_text_v1' in row['payload']:
-        from gateway.session_ingress_context import relay_link_ready
-        await relay_link_ready(authority.runner, row['payload']['native_text_v1'].get('provenance'))
-        event = restore_native(row['payload'], authority.runner)
+        from gateway.session_ingress_context import RelayLinkDown, TurnNotStarted, relay_link_ready
+        try:
+            await relay_link_ready(authority.runner, row['payload']['native_text_v1'].get('provenance'))
+            event = restore_native(row['payload'], authority.runner)
+        except RelayLinkDown as down:
+            # Settled as failed here, the turn was lost for good: the connector has its ACK and never gives it
+            # again. Nothing of it has run, so the claim goes back to the queue.
+            raise TurnNotStarted(down) from down
     else:
         from gateway.session_ingress_media import restore_attachments
         text = row['payload']['text']

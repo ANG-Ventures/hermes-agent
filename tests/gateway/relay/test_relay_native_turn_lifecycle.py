@@ -668,12 +668,19 @@ async def test_a_turn_due_while_the_link_stays_down_runs_when_it_is_back_however
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('link_goes', ['before its claim', 'after its claim'])
 @pytest.mark.parametrize('ends', ['the gateway stops', 'the bound passes'])
-async def test_the_wait_for_a_link_ends_when_the_gateway_stops_and_at_its_bound(tmp_path, monkeypatch, ends):
+async def test_the_wait_for_a_link_ends_at_a_stop_and_at_its_bound_and_the_turn_stays_queued(
+        tmp_path, monkeypatch, ends, link_goes):
     """The reader of PR 2381, A4: the wait above had no end, and a gateway told to stop while a turn waited took
-    46 and 49 s to stop (base: 1 s). A stop ends the wait within ``_STOP_CHECK_S``; a link that never comes back
-    ends it after ``RELAY_LINK_MAX_WAIT_S``. Either way the turn is refused as it was after the old 30 s."""
-    from gateway import session_ingress_context
+    46 and 49 s to stop (base: 1 s). A stop ends the wait within ``_STOP_CHECK_S``; a link that stays away ends
+    it after ``RELAY_LINK_MAX_WAIT_S``. Prism c182797515e6 and b2da3ef24668: the end of the wait is not the end
+    of the turn. The connector has its ACK and never gives it again, so the row stays queued (a claim whose turn
+    had not started goes back to the queue, and execution is never entered without a link), and it runs once at
+    the next link, with no new message to wake it."""
+    from gateway import session_finite, session_ingress_context
+    from gateway.session_ingress import resume_paused_drains
+    from gateway.session_persistence import authority_persistence
     monkeypatch.setattr(session_ingress_context, '_STOP_CHECK_S', 0.05)
     if ends == 'the bound passes':
         monkeypatch.setattr(session_ingress_context, 'RELAY_LINK_MAX_WAIT_S', 0.3)
@@ -687,39 +694,53 @@ async def test_the_wait_for_a_link_ends_when_the_gateway_stops_and_at_its_bound(
             return 'reply first'
         executed = _stub_model(runner, monkeypatch, {'first': slow})
         transport = adapter._transport
-        wait_platform_ready, waits, refused, claim = transport.wait_platform_ready, [], [], authority._claim_next
+        wait_platform_ready, execute, waits = transport.wait_platform_ready, session_finite.execute_finite_admission, []
 
         async def wait_for_link(*args):
             waits.append(args)
             await wait_platform_ready(*args)
         monkeypatch.setattr(transport, 'wait_platform_ready', wait_for_link)
 
-        async def claim_next(*args):
-            try:
-                return await claim(*args)
-            except AuthorityRefusal as exc:
-                refused.append(exc.reason)
-                raise
-        monkeypatch.setattr(authority, '_claim_next', claim_next)
+        async def link_goes_down():
+            send.described.clear()
+            transport._outbound_timeout_s = 0.05
+            old = transport._ws
+            await send.links[-1].close()
+            await async_wait_until(lambda: transport._ws not in (None, old), timeout=10, what='the next link, not ready')
+
+        async def execute_claimed(*args):
+            if executed and link_goes == 'after its claim' and not waits:
+                await link_goes_down()
+            return await execute(*args)
+        monkeypatch.setattr(session_finite, 'execute_finite_admission', execute_claimed)
         await send('1700000000.030000', 'D-end', 'first')
         await asyncio.wait_for(running.wait(), timeout=20)
         await send('1700000000.030100', 'D-end', 'second', thread_id='1700000000.030000')
         await async_wait_until(lambda: 'buf-1700000000.030100' in _acked(outgoing), timeout=20, what='its ACK')
-        send.described.clear()
-        transport._outbound_timeout_s = 0.05
-        old = transport._ws
-        await send.links[-1].close()
-        await async_wait_until(lambda: transport._ws not in (None, old), timeout=10, what='the next link, not ready')
+        if link_goes != 'after its claim':
+            await link_goes_down()
         finish.set()
         await async_wait_until(lambda: len(waits) >= 2, timeout=20, what='the second turn waits for its link')
         if ends == 'the gateway stops':
             monkeypatch.setattr(runner, '_draining', True)
-        await asyncio.sleep(0.6)  # the bound, and a stop check, several times over
-        seen = len(waits)
-        await asyncio.sleep(0.3)
-        assert len(waits) == seen and executed == ['first'], (seen, len(waits), refused)
-        assert refused[-1:] == ['permission_denied']
-        monkeypatch.setattr(runner, '_draining', False)
+
+        def second():
+            return [row.status for row in authority_persistence(authority).admissions.list(
+                session_id=next(iter(authority.sessions))) if row.status != 'terminal']
+
+        async def waits_no_more():
+            seen = len(waits)
+            await asyncio.sleep(0.3)  # the bound, and a stop check, several times over
+            return len(waits) == seen
+        await async_wait_until(waits_no_more, timeout=10, what='the end of the wait')
+        assert executed == ['first'] and second() == ['queued']
+        if ends == 'the gateway stops':  # as a start after the stop finds it
+            monkeypatch.setattr(runner, '_draining', False)
+            resume_paused_drains(runner)
+        send.described.set()
+        await async_wait_until(lambda: executed == ['first', 'second'], timeout=20, what='the second turn, at the next link')
+        await async_wait_until(lambda: second() == [], timeout=20, what='its settlement')
+        assert executed == ['first', 'second']
 
 
 @pytest.mark.asyncio
