@@ -18242,8 +18242,8 @@ def unblock_task(
             if row is None or card_text_digest(row[0], row[1]) != expect_card_digest:
                 return False
         if start_beside is not None:
-            from hermes_cli.kanban_loop_host import question_block
-            expect_block_event = question_block(conn, task_id, start_beside)
+            from hermes_cli.kanban_db_graph import question_to_answer
+            expect_block_event = question_to_answer(conn, task_id, start_beside, expect_block_event)
         if (expect_block_event is not None or expect_last_comment is not None) and not _unblock_expectation_holds(
                 conn, task_id, expect_block_event, expect_last_comment):
             return False

@@ -1927,7 +1927,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         card["items"] = _live_items(card, current, now)
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
-        card["title"] = current.get("title") or card.get("title") or ""
+        card["title"] = next((x for x in (current.get("title"), card.get("title")) if x and isinstance(x, str)), "")  # no BLOB
         if not card["items"] or await _posted_as_lines(runner, state, key, card, current, now):
             _expire_held(state, key, now)
             continue

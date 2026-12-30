@@ -2329,7 +2329,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "apollo_idle_wake_per_tick": 3, "apollo_idle_wake_per_day": 12,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
-        "clone_skills_shared": True,  # `kanban clone` of hermes-home also clones hermes-skills at skills-shared/
+        "clone_skills_shared": True, "clone_browsers": True,  # `kanban clone` of hermes-home also places these two repos
         "studio_pin_requires_reason": "notice",
         # Let the dispatcher itself clear a scratch card stranded by mount
         # loss (persisted path gone, root mounted + writable again) when the
