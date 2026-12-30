@@ -317,3 +317,19 @@ def test_new_says_that_a_message_of_the_conversation_it_ends_was_never_sent(tmp_
     assert said.startswith("reset\n\n(One message of the conversation that just ended had not reached")
     assert "Send it again" in said and fabric_turn.waiting(tmp_path, "s1") == []
     assert fabric_turn.with_owed_on_leaving("reset", "s1", tmp_path) == "reset"     # said once
+
+
+def test_a_coordinator_that_refuses_the_gateways_token_is_said_at_once(tmp_path, monkeypatch):
+    """Seen on the rig (round four): the profile had no FABRIC_COORDINATOR_TOKEN, the coordinator answered 403 to
+    every ask, and the chat waited the whole pin wait (600 s) with nothing said."""
+    import io
+    import urllib.error
+
+    async def steps(rig, _store, _key, session_id, turn):
+        def refuses(path, _body):
+            raise urllib.error.HTTPError(path, 403, "Forbidden", {}, io.BytesIO(b'{"error": "consumer token mismatch"}'))
+        rig.coord.post = refuses
+        said = (await asyncio.wait_for(turn("hello", []), 20))["final_response"]
+        assert "FABRIC_COORDINATOR_TOKEN" in said and "HTTP 403" in said and "Nothing ran" in said
+        assert fabric_turn.waiting(tmp_path, session_id) == []
+    chat(tmp_path, monkeypatch, steps)

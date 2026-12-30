@@ -214,8 +214,10 @@ def unsent_on_leaving(home: Any, session_id: Optional[str]) -> str:
     """The line for the messages of the conversation `/new` ends that still wait to be sent to its pool computer
     (a gateway was killed while they waited, and the turn its restart resumes did not run); "" for none. They wait
     no more: the conversation is over, and its user is told here to send them again. Blocking."""
+    if not session_id:
+        return ""
     try:
-        left = waiting(Path(home), session_id) if session_id else []
+        left = waiting(Path(home), session_id)
         if not left:
             return ""
         release(Path(home), session_id, {entry["owner"] for entry in left})
@@ -529,7 +531,7 @@ async def _on_pinned_host(runner: Any, *, message: Any, context_prompt: str, cha
                 await asyncio.to_thread(_write_held, store, home, session_id, left)
             await _say_owed(runner, source, home, session_id, still_current)
             return None
-    except (host_pin.PinnedHostUnavailable, HostUnavailable, NotesUnreadable) as unavailable:
+    except (host_pin.PinnedHostUnavailable, host_pin.PinAskRefused, HostUnavailable, NotesUnreadable) as unavailable:
         await refused_own()
         return _refused(runner, str(unavailable))
     except host_pin.PinWaitCancelled:

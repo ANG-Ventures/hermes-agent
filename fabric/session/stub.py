@@ -1146,6 +1146,14 @@ class SessionHosts:
                         self._granted[session_id] = named
                     logger.info("fabric session %s: no grant on %s yet: %s", session_id, request["pin"],
                                 said[:300].decode(errors="replace"))
+                    if refused.code in (401, 403):
+                        # Not "not yet": the coordinator does not know this gateway's token, and a wait of
+                        # ``PIN_WAIT_S`` with nothing said would end the same way.
+                        raise host_pin.PinAskRefused(
+                            f"The coordinator refused this gateway's request to run the chat on {request['pin']} "
+                            f"(HTTP {refused.code}): the profile's FABRIC_COORDINATOR_TOKEN is missing or is not the "
+                            "coordinator's `session-lease` token. Nothing ran. `/host clear` runs the chat here."
+                        ) from refused
                     raise
                 self._granted[session_id] = grant["host"]
                 return {"host": grant["host"], "grant": grant}

@@ -283,6 +283,11 @@ class PinnedHostUnavailable(RuntimeError):
         self.host = host
 
 
+class PinAskRefused(RuntimeError):
+    """The allocator refused the ask for a reason no wait changes (it does not know this caller's token). Nothing
+    ran; ``str()`` is the user's line. ``admit`` does not wait on it."""
+
+
 class PinWaitCancelled(RuntimeError):
     """The caller gave up (the user stopped the message) while it waited for the pinned computer."""
 
@@ -392,7 +397,8 @@ def admit(request: Mapping[str, Any], pin: Optional[str], ask: Callable[[Mapping
     With a pin, every ask names the pinned computer and only an answer naming it is accepted. A refusal, an
     allocator that cannot be reached and a grant on any other computer (handed back through *release*) all count
     as "not answering": the start waits, asking again, until *wait_s* has passed, then raises
-    :class:`PinnedHostUnavailable`. Blocking: call it off the event loop.
+    :class:`PinnedHostUnavailable`. An *ask* that raises :class:`PinAskRefused` is not waited on. Blocking: call
+    it off the event loop.
     """
     if not pin:
         return ask(request)
@@ -402,6 +408,8 @@ def admit(request: Mapping[str, Any], pin: Optional[str], ask: Callable[[Mapping
         answer = None
         try:
             answer = ask(asked)
+        except PinAskRefused:
+            raise
         except Exception:  # unreachable or refused: the pinned start waits, it never falls back
             logger.debug("host pin: the allocator ask for %s failed", pin, exc_info=True)
         host = _answer_host(answer)
