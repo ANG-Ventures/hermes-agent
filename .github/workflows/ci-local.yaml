@@ -125,12 +125,16 @@ permissions:
 # rerun cannot kill this child mid-flight.
 # Release (workflow_call with inputs.release) never cancels and never gets
 # cancelled: its group is github.run_id. PRs collapse per-PR; pushes use the
-# ref as before, except push:main under vars.CI_MAIN_GROUP_PER_SHA == 'true':
-# one group per sha (hermes-home#5880/#5942 shape). One shared `main` group
-# keeps ONE pending run, so a third push replaced the second (mirror run
-# 40124835454 @83bf634c, cancelled with 0 jobs) and main shas went ungraded.
+# ref as before: push:main is ONE group, so 1 run plus 1 pending, and a newer push
+# replaces the pending one (cancelled with 0 jobs; nothing cancels a started run).
+# The next run tests a tree holding every replaced commit, and all-checks-pass
+# lists them ("Name the main commits this run grades"). Measured 2026-12-30
+# (t_3d6730bd): a main run is ~1,000 runner-minutes (~70 on macOS) and main takes
+# up to 230 pushes a day, so one run per push does not fit the hosted runners.
+# vars.CI_MAIN_GROUP_PER_SHA == 'true' (one group per sha) was only ever set on
+# the retired mirror hermes-agent-ci; it is unset here on purpose.
 # The nested workflows key push:main by run_id, so concurrent main runs do not
-# cancel each other's children. Rollback: delete the repo variable.
+# cancel each other's children.
 concurrency:
   group: ci-${{ inputs.release == true && github.run_id || (github.event_name == 'pull_request' && github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.CI_MAIN_GROUP_PER_SHA == 'true' && github.sha || github.ref)) }}
   # Cancel superseded runs on BOTH pull_request and merge_group.
