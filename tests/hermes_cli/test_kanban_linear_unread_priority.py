@@ -120,6 +120,38 @@ def test_both_changed_the_priority_after_an_unread_send(b):
     assert b.held == ["person_edit priority local=40 linear=2"] and (b.local[2], b.issue[2]) == (40, 2), steps
 
 
+def test_a_priority_linear_did_not_take_is_sent_again(b):
+    """Prism 746f7c07c5c7: ``success: false`` with no error, and the read-back lost."""
+    up = _deaf(b)
+    with b.monkeypatch.context() as m:
+        m.setattr(b.fake, "_IssueUpdate", lambda v: ({"issueUpdate": {"success": False}}, None))
+        b.edit("--priority", "10")
+        b.sync()
+    up()
+    assert (b.local[2], b.issue[2], b.state, b.held) == (10, 2, lo.PENDING, [])
+    steps = _settle(b)
+    assert (b.local[2], b.issue[2], b.state, b.held) == (10, 4, lo.CONFIRMED, []), steps
+
+
+@pytest.mark.parametrize("read", [True, False], ids=["read_back", "unread"])
+def test_a_title_sent_beside_a_persons_priority_leaves_it_out(b, read):
+    """Prism 3fdcf8409151: the board's own priority is the confirmed one, so only the title goes out."""
+    if read:
+        b.edit("--priority", "10")
+        b.sync()
+    else:
+        _unread(b, "read")
+    b.fake.person_edit(b.iid, priority=1)
+    start = len(b.fake.requests)
+    b.edit("--title", "bravo charlie card")
+    steps = _settle(b)
+    sent = [sorted(v["input"]) for op, v in b.fake.requests[start:] if op == "IssueUpdate"]
+    if b.large and not read:
+        assert b.held == ["person_edit priority local=10 linear=1"] and (b.issue[2], sent) == (1, []), steps
+    else:
+        assert (b.local[2], b.issue[2], b.state, b.held, sent) == (90, 1, lo.CONFIRMED, [], [["title"]]), steps
+
+
 def test_a_first_record_whose_read_back_is_lost_sent_no_priority(tmp_path, monkeypatch, all_assignees_spawnable):
     """The record of a person's issue was lost and is written again: that says nothing of the priority Linear has."""
     b = Native(tmp_path, monkeypatch, "")

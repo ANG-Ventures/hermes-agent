@@ -86,8 +86,7 @@ class WriteBatch:
                 unsent = [n for n in unsent if n not in limited]
                 requests = deque(self._write_requests(queued, unsent) if unsent else ())
                 continue
-            if self.large or self.person_edits:
-                err, paths = self._not_applied(op, data, err, paths, alias_of)
+            err, paths = self._not_applied(op, data, err, paths, alias_of)
             for alias, n in alias_of.items():
                 if not err:   # W7: any error may have rolled back this request
                     self._keep_stored(*queued[n], (data or {}).get(alias))
@@ -102,8 +101,8 @@ class WriteBatch:
 
     @staticmethod
     def _not_applied(op: str, data: Any, err: str, paths: Any, alias_of: dict) -> tuple:
-        """A large or ``person_edits`` board's ``(err, paths)``: missing or unsuccessful results cannot be prerequisites
-        for a later chunk, nor a baseline."""
+        """``(err, paths)`` of the reply: missing or unsuccessful results cannot be prerequisites for a later chunk, nor a
+        baseline."""
         if err:
             return err, paths if op == "WriteBatch" else set(alias_of)
         unsuccessful = {a for a in alias_of if not isinstance(data.get(a), dict) or data[a].get("success") is not True}
