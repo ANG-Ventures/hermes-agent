@@ -13,6 +13,7 @@ import os
 import plistlib
 import re
 import shlex
+import subprocess
 from pathlib import Path
 
 from hermes_cli.bundled_app import PAYLOAD_DIR_NAME, same_appimage
@@ -30,8 +31,8 @@ def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
     publishes, or, on Nix/developer installs with no store Python, ``runtime_command``'s
     ``<python> -I -c "...import hermes_bootstrap..."``. A definition whose launcher is anything else
     (``venv/bin/python -m hermes_cli.main``, a checkout venv, an operator-hardened form) was written by
-    someone other than this CLI. ``osascript`` runs any script, so a plist counts only when the generated
-    wrapper can be read back and every command in it is a Hermes launcher.
+    someone other than this CLI. ``osascript`` runs any script, so a plist counts only when its script is a
+    wrapper the generator has written and every command in it is a Hermes launcher, the last one a gateway.
     """
     text = installed.lstrip("\ufeff")
     if kind == "launchd plist":
@@ -47,8 +48,11 @@ def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
         program = data.get("Program", args[0] if isinstance(args, list) and args else None)
         if program != "/usr/bin/osascript" or not isinstance(args, list) or args[:1] != ["/usr/bin/osascript"]:
             return False
+        from gateway.status import looks_like_gateway_command_line
         try:
-            return all(_launcher_of(argv)[1] is not None for argv in _service_commands(text, kind))
+            commands = _service_commands(text, kind)
+            return (all(_launcher_of(argv)[1] is not None for argv in commands)
+                    and looks_like_gateway_command_line(subprocess.list2cmdline(commands[-1])))
         except _UNREADABLE:
             return False
     # systemd allows leading whitespace and whitespace around `=`.
@@ -75,21 +79,39 @@ def _service_definition_is_hermes_generated(installed: str, kind: str) -> bool:
 
 # ``runtime_command``'s inline bootstrap names its checkout as a Python string literal.
 _INLINE_ROOT = re.compile(r"""sys\.path\.insert\(0, ('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")\)""")
-# The osascript wrapper's shell command: JXA today, AppleScript before #123595. Both quote it as JSON does.
-_OSASCRIPT_SHELL = re.compile(r'(?:\$\.system\(|do shell script )(?=")')
+# Every osascript wrapper ``launchd_program_arguments`` has written, as (osascript options, script before the
+# shell command, script after it): JXA today, AppleScript before #123595. Both quote the command as JSON does.
+_OSASCRIPT_WRAPPERS = (
+    (["-l", "JavaScript", "-e"], 'ObjC.import("stdlib"); const status=$.system(',
+     "); const signal=status & 127; "
+     "$.exit(status === -1 ? 1 : signal === 0 ? (status >> 8) & 255 : 128 + signal);"),
+    (["-e"], "do shell script ", ""),
+)
 # What reading a hand-edited definition back can raise.
-_UNREADABLE = (ValueError, SyntaxError, TypeError, IndexError)
+_UNREADABLE = (ValueError, SyntaxError, TypeError, IndexError, AttributeError)
+
+
+def _osascript_command(args: list[str]) -> list[str]:
+    """The command inside the generated wrapper *args*. The whole script and the whole shell line must be the
+    generator's: a comment, a second call or another shell operator could start something else."""
+    for options, before, after in _OSASCRIPT_WRAPPERS:
+        script = args[-1]
+        if args[1:-1] != options or not (script.startswith(before) and script.endswith(after)):
+            continue
+        shell = json.loads(script[len(before):len(script) - len(after)])
+        if not isinstance(shell, str):
+            break
+        words = shlex.split(shell)
+        command, (out, err) = words[1:-4], (words[-3], words[-1])
+        if command and shell == f"exec {shlex.join(command)} >> {shlex.quote(out)} 2>> {shlex.quote(err)}":
+            return command
+    raise ValueError("not the generated osascript wrapper")
 
 
 def _service_commands(installed: str, kind: str) -> list[list[str]]:
     """The argv of every command a generated-shape definition starts; ``_UNREADABLE`` when one cannot be read."""
     if kind == "launchd plist":
-        script = str(plistlib.loads(installed.encode("utf-8"))["ProgramArguments"][-1])
-        opener = _OSASCRIPT_SHELL.search(script)
-        if opener is None:
-            raise ValueError("not the generated osascript wrapper")
-        argv = shlex.split(json.JSONDecoder().raw_decode(script, opener.end())[0])
-        argv = argv[1:] if argv[0] == "exec" else argv
+        argv = _osascript_command(plistlib.loads(installed.encode("utf-8"))["ProgramArguments"])
         # The stderr-timestamp wrapper starts the command after ``--``: that one is the gateway.
         if "--" in argv and any("hermes_cli.stderr_timestamp" in part for part in argv[1:4]):
             return [argv, argv[argv.index("--") + 1:]]
@@ -112,7 +134,8 @@ def _launcher_of(argv: list[str]) -> tuple[str, Path | None]:
     if argv[1:3] == ["-I", "-c"] and (inline := _INLINE_ROOT.search("".join(argv[3:4]))):
         root = ast.literal_eval(inline[1])
         return root, Path(root)
-    if argv[1:2] == ["-m"] and program.parent.parent.name in ("venv", ".venv"):  # the pre-launcher generator
+    if (argv[1:2] == ["-m"] and argv[2] in ("hermes_cli.main", "hermes_cli.stderr_timestamp")
+            and program.parent.parent.name in ("venv", ".venv")):  # the pre-launcher generator
         return argv[0], program.parents[2]
     return argv[0], None
 

@@ -25,14 +25,11 @@ from types import SimpleNamespace
 import pytest
 
 import hermes_cli.gateway as gateway_cli
+from hermes_cli.gateway_launchd import launchd_program_arguments
 
-GENERATED_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>Label</key><string>ai.hermes.gateway</string>
-  <key>ProgramArguments</key><array><string>/usr/bin/osascript</string><string>-e</string>
-    <string>$.system("exec /opt/this/.hermes/bin/hermes gateway run")</string></array>
-</dict></plist>
-"""
+GENERATED_PLIST = plistlib.dumps({"Label": "ai.hermes.gateway", "ProgramArguments": launchd_program_arguments(
+    ["/opt/this/.hermes/bin/hermes", "gateway", "run"], Path("/l/gateway.log"), Path("/l/gateway.error.log"),
+)}).decode()
 
 
 @pytest.fixture

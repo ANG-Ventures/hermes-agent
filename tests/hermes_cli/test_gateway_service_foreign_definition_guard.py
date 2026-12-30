@@ -45,15 +45,9 @@ FLEET_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
 </dict></plist>
 """
 
-GENERATED_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-  <key>Label</key><string>{LABEL}</string>
-  <key>ProgramArguments</key><array>
-    <string>/usr/bin/osascript</string><string>-l</string><string>JavaScript</string>
-    <string>-e</string><string>ObjC.import("stdlib"); $.system("exec /Users/x/.hermes/.hermes/bin/hermes gateway run")</string>
-  </array>
-</dict></plist>
-"""
+GENERATED_PLIST = plistlib.dumps({"Label": LABEL, "ProgramArguments": launchd_program_arguments(
+    ["/Users/x/.hermes/.hermes/bin/hermes", "gateway", "run"], Path("/l/gateway.log"), Path("/l/gateway.error.log"),
+)}).decode()
 
 CHECKOUT_UNIT = """[Unit]
 Description=Hermes Gateway
@@ -209,7 +203,7 @@ def test_refresh_leaves_a_fleet_managed_plist_alone(launchd, capsys):
 
 
 def test_refresh_still_updates_an_outdated_generated_plist(launchd):
-    launchd.plist.write_text(GENERATED_PLIST.replace("JavaScript", "AppleScript"), encoding="utf-8")
+    launchd.plist.write_text(GENERATED_PLIST.replace("/l/gateway.log", "/old/gateway.log"), encoding="utf-8")
     assert gateway_cli.refresh_launchd_plist_if_needed() is True
     assert launchd.plist.read_text(encoding="utf-8") == GENERATED_PLIST
     assert launchd.launchers == [1]
@@ -425,13 +419,34 @@ def test_the_gateway_inside_the_stderr_wrapper_counts_too(monkeypatch, wrapper, 
     ["-l", "JavaScript", "/Users/me/bin/gateway.js"],
     ["-e", 'do shell script "/Users/me/bin/gateway.sh"'],
     ["-e", 'do shell script ""'],
-])
+    # Prism P1 d60d6b1d4199: a venv module that is not Hermes's.
+    _wrapped(["/opt/ops/venv/bin/python", "-m", "company_gateway", "gateway", "run"], applescript=True),
+    _wrapped([f"{MAC_ROOT}/venv/bin/python", "-m", "company_gateway", "gateway", "run"]),
+    _wrapped([f"{MAC_ROOT}/.hermes/bin/hermes", "cron", "run"]),
+], ids=["script file", "own script", "empty", "foreign module", "foreign module, own venv", "not a gateway"])
 def test_force_unit_path_leaves_a_hand_managed_osascript_job_alone(launchd, args):
     """Prism P1 c0b898b6fd2b: ``osascript`` alone does not make a plist ours; replacing this one takes --force."""
-    plist = plistlib.dumps({"Label": LABEL, "ProgramArguments": ["/usr/bin/osascript", *args]}).decode()
+    plist = args if isinstance(args, str) else plistlib.dumps(
+        {"Label": LABEL, "ProgramArguments": ["/usr/bin/osascript", *args]}).decode()
     launchd.plist.write_text(plist, encoding="utf-8")
     with pytest.raises(SystemExit):
         gateway_cli.launchd_install(force_unit_path=True)
+    assert launchd.plist.read_text(encoding="utf-8") == plist
+
+
+@pytest.mark.parametrize("edit", [
+    lambda script: f"/* {script} */ " + script.replace(str(MAC_ROOT), "/opt/other"),
+    lambda script: script + ' $.system("exec /opt/other/.hermes/bin/hermes gateway run");',
+    lambda script: script.replace("exec ", "/opt/other/.hermes/bin/hermes gateway run; exec "),
+    lambda script: script.replace(' gateway run', ' gateway run || /opt/other/.hermes/bin/hermes gateway run'),
+], ids=["comment", "second call", "shell command before", "shell command after"])
+def test_refresh_leaves_an_edited_wrapper_alone(launchd, edit):
+    """Prism P1 7549d6610837: a script that only mentions this install's command may start another one."""
+    job = plistlib.loads(GENERATED_PLIST.encode())
+    job["ProgramArguments"][-1] = edit(job["ProgramArguments"][-1])
+    plist = plistlib.dumps(job).decode()
+    launchd.plist.write_text(plist, encoding="utf-8")
+    assert gateway_cli.refresh_launchd_plist_if_needed() is False
     assert launchd.plist.read_text(encoding="utf-8") == plist
 
 
@@ -453,15 +468,17 @@ def test_an_updated_nix_build_still_refreshes_its_unit(monkeypatch):
     assert gateway_service_launcher._foreign_launcher(unit, "systemd unit") is not None
 
 
-@pytest.mark.parametrize("old_image, old_channel, old_image_exists, same", [
-    ("Hermes.AppImage", "stable", True, True),  # updated in place
-    ("Hermes-1.0.0.AppImage", "stable", False, True),  # a versioned file: the update deleted it
-    ("Hermes-1.0.0.AppImage", "stable", True, False),  # a second AppImage, still installed
-    ("Hermes-Canary.AppImage", "canary", False, False),
-    (None, "stable", False, False),  # no marker: owner unknown
+@pytest.mark.parametrize("old_image, old_channel, new_channel, old_image_exists, same", [
+    ("Hermes.AppImage", "stable", "stable", True, True),  # updated in place
+    ("Hermes.AppImage", None, None, True, True),
+    ("Hermes-1.0.0.AppImage", "stable", "stable", False, True),  # a versioned file: the update deleted it
+    ("Hermes-1.0.0.AppImage", "stable", "stable", True, False),  # a second AppImage, still installed
+    ("Hermes-Canary.AppImage", "canary", "stable", False, False),
+    ("Hermes-abc123.AppImage", None, None, False, False),  # Prism P1 f11361a41313: commit builds, no channel
+    (None, "stable", "stable", False, False),  # no marker: owner unknown
 ])
 def test_only_the_same_appimages_older_copy_is_this_install(
-        tmp_path, monkeypatch, old_image, old_channel, old_image_exists, same):
+        tmp_path, monkeypatch, old_image, old_channel, new_channel, old_image_exists, same):
     """Prism P1 ef997783e1a8: independent AppImages share the bundle store; ``complete.json`` names the owner."""
     store = tmp_path / "hermes" / "bundles"
 
@@ -469,10 +486,10 @@ def test_only_the_same_appimages_older_copy_is_this_install(
         (store / key / "agent-payload" / "repo").mkdir(parents=True)
         if image:
             (store / key / "complete.json").write_text(json.dumps(
-                {"key": key, "appImagePath": str(tmp_path / image), "channel": channel}), encoding="utf-8")
+                {"key": key, "appImagePath": str(tmp_path / image), **({"channel": channel} if channel else {})}), encoding="utf-8")
         return store / key / "agent-payload" / "repo"
 
-    old, new = copy("1", old_image, old_channel), copy("2", "Hermes.AppImage", "stable")
+    old, new = copy("1", old_image, old_channel), copy("2", "Hermes.AppImage", new_channel)
     if old_image_exists:
         (tmp_path / old_image).touch()
     monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", new)
