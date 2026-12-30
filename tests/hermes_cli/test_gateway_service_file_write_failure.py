@@ -479,6 +479,7 @@ def systemd(tmp_path, monkeypatch):
     monkeypatch.setattr(gw, "generate_systemd_unit", lambda system=False, run_as_user=None: NEW_UNIT)
     monkeypatch.setattr(gw, "_prepare_service_launcher", lambda **k: None)
     monkeypatch.setattr(gw, "_run_systemctl", systemctl)
+    monkeypatch.setattr(update_cmd_fleet, "_systemctl", lambda cmd, **_k: SimpleNamespace(returncode=0, stdout="", stderr=""))
     monkeypatch.setattr(gw, "_systemd_scope_preamble", lambda action, system, **_k: system)
     monkeypatch.setattr(gw, "_systemd_main_pid", lambda system=False: None)
     monkeypatch.setattr(gw, "_recover_pending_systemd_restart", lambda **_k: False)
@@ -632,22 +633,45 @@ def test_the_updates_unit_repair_does_not_stop_the_start_that_follows_it(systemd
     _unit_untouched(systemd)
 
 
-def _restart_phase(restarted=(), failed=(), errors=(), scoped=()):
+UNIT = "hermes-gateway"
+
+
+def _restart_phase(restarted=(), failed=(), errors=(), scoped=(), failed_scoped=()):
     return SimpleNamespace(restarted_services=list(restarted), failed_or_stale_units=list(failed), phase_errors=list(errors),
-                           restarted_scoped_units=set(scoped))
+                           restarted_scoped_units=set(scoped), failed_scoped_units=set(failed_scoped))
 
 
 @posix
-@pytest.mark.parametrize("scope, down", [("user", True), ("system", False)])
-def test_a_restart_in_one_systemd_scope_does_not_vouch_for_the_unit_of_that_name_in_the_other(
-        systemd, break_writes, monkeypatch, capsys, scope, down):
+@pytest.mark.parametrize("phase, state, outcome", [
+    (_restart_phase([UNIT], [UNIT], scoped=[f"user/{UNIT}"], failed_scoped=[f"system/{UNIT}"]), "active", update_launch_files._DOWN),
+    (_restart_phase([UNIT], [UNIT], scoped=[f"system/{UNIT}"], failed_scoped=[f"user/{UNIT}"]), "active", update_launch_files._RUNS),
+    (_restart_phase([], [UNIT], failed_scoped=[f"user/{UNIT}"]), "inactive", None),
+    (_restart_phase([UNIT], [], scoped=[f"user/{UNIT}"]), "inactive", None),
+    (_restart_phase([UNIT], [], scoped=[f"system/{UNIT}"]), "failed", update_launch_files._DOWN),
+    (_restart_phase([UNIT], [], scoped=[f"system/{UNIT}"]), "activating", update_launch_files._DOWN),
+    (_restart_phase([UNIT], [], scoped=[f"system/{UNIT}"]), "", update_launch_files._DOWN),
+    (_restart_phase([UNIT], [], failed_scoped=[f"system/{UNIT}"]), "active", update_launch_files._RUNS),
+], ids=["failed-here", "failed-in-the-other", "only-the-other-failed", "only-the-other-restarted", "died-after-restart",
+        "restarts-in-a-loop", "systemd-does-not-say-the-fleet-check-does", "fleet-check-proved-it-current"])
+def test_a_systemd_unit_is_judged_by_its_own_scope_and_its_state_now(
+        systemd, break_writes, monkeypatch, capsys, phase, state, outcome):
+    """The fleet check's ``down`` row names the profile, which both units share; a gateway that died at startup has none."""
     monkeypatch.setattr(gw, "_SYSTEM_UNIT_DIR", systemd.unit.parent)  # the unit that cannot be written is the system one
+    asked = []
+
+    def systemctl(cmd, **_k):
+        asked.append("--user" in cmd)
+        return SimpleNamespace(returncode=0, stdout=f"LoadState=loaded\nActiveState={state}\n" if state else "", stderr="")
+    monkeypatch.setattr(update_cmd_fleet, "_systemctl", systemctl)
+    monkeypatch.setattr(update_launch_files, "_definition_profiles", lambda: {systemd.unit: "default"})
     break_writes(systemd.unit, "locked")
     gw.refresh_systemd_unit_if_needed()
-    name = "hermes-gateway"
-    update_launch_files.settle_not_updated(_restart_phase([name], [name], scoped=[f"{scope}/{name}"]))
-    assert update_launch_files.report_not_updated() is down
-    assert "then run `sudo hermes gateway restart --system`." in capsys.readouterr().out.splitlines()[-1]
+    rows = [] if state in ("failed", "activating") else [{"profile": "default", "pid": 7, "state": "down"}]
+    update_launch_files.settle_not_updated(phase, rows)
+    assert update_launch_files.report_not_updated() is (outcome == update_launch_files._DOWN) and True not in asked
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert (outcome or "its service keeps the old definition") in last
+    assert "then run `sudo hermes gateway restart --system`." in last
 
 
 @posix

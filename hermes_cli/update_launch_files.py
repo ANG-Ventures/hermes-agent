@@ -18,6 +18,7 @@ are still rewritten. A failure never keeps the source-update tail pending: every
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -62,34 +63,62 @@ def _restart_command(path: Path) -> str:
             f"{' --system' if system else ''}")
 
 
+def _unit_state(path: Path) -> str:
+    """``ActiveState`` of the unit in its own scope; ``""`` when systemd does not say."""
+    from hermes_cli import update_cmd_fleet as fleet
+
+    try:
+        shown = fleet._systemctl(dict(fleet._SYSTEMD_SCOPES)[_scope(path)]
+                                 + ["show", "-p", "LoadState,ActiveState", path.name], timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    props = dict(line.split("=", 1) for line in (shown or "").splitlines() if "=" in line)
+    return props.get("ActiveState", "") if props.get("LoadState") == "loaded" else ""
+
+
+def _service_outcome(path: Path, restart, down_profiles) -> str | None:
+    """``_RUNS``, ``_DOWN``, or None when the update left this service alone.
+
+    The user and the system manager can each have a unit of one name, so a unit is judged by what the restart phase
+    did in its own scope, then by what systemd says of it now: it can start and then exit, and a gateway that died
+    at startup has no row in the fleet check. A ``down`` row names only the profile, so it decides when systemd
+    does not say."""
+    restarted = {name.removesuffix(".service") for name in restart.restarted_services}
+    failed = {name.removesuffix(".service") for name in restart.failed_or_stale_units}
+    down = _profiles.get(path) in down_profiles
+    ran, broke, state = path.stem in restarted, path.stem in failed, ""
+    if path.suffix == ".service":
+        key = f"{_scope(path)}/{path.stem}"
+        ran_in = {unit.removesuffix(".service") for unit in restart.restarted_scoped_units}
+        broke_in = {unit.removesuffix(".service") for unit in restart.failed_scoped_units}
+        if any(unit.partition("/")[2] == path.stem for unit in ran_in | broke_in):
+            broke = broke and key in broke_in  # the fleet check takes a unit it proves current off ``failed``
+            ran = key in ran_in or (key in broke_in and not broke)
+            down = down and ran
+        state = _unit_state(path) if ran else ""
+    if ran and not broke and (state in ("active", "reloading") or not (state or down)):
+        return _RUNS
+    return _DOWN if ran or broke or down or restart.phase_errors else None
+
+
 def settle_not_updated(restart, fleet_rows=()) -> None:
     """Before the receipt closes: record a definition whose write failed in the restart phase (a loaded launchd job's
-    plist is rewritten there) as owed, and one whose gateway did not come back as the user's to repair (exit 1).
-
-    A ``down`` row of the fleet check wins over the restart phase: a gateway can start and then exit."""
+    plist is rewritten there) as owed, and one whose gateway did not come back as the user's to repair (exit 1)."""
     from hermes_cli.update_receipt import _current, record_followup, record_user_action
 
     if not not_updated:
         return
-    restarted = {name.removesuffix(".service") for name in restart.restarted_services}
-    failed = {name.removesuffix(".service") for name in restart.failed_or_stale_units}
-    down = {row.get("profile") for row in fleet_rows if row.get("state") == "down"}
+    down_profiles = {row.get("profile") for row in fleet_rows if row.get("state") == "down"}
     _profiles.update(_definition_profiles())
     for path, exc in not_updated.items():
         if path not in _recorded:
             record_followup(FOLLOWUP_STEP, f"{path.name}: {exc}", retry=_RETRY)
-        settled = path.stem in restarted
-        if path.suffix == ".service":  # the user and the system manager can each have a unit of this name
-            scopes = {unit.partition("/")[0] for unit in restart.restarted_scoped_units
-                      if unit.partition("/")[2].removesuffix(".service") == path.stem}
-            settled = _scope(path) in scopes or (settled and not scopes)  # no scope: the fleet check credited every one
-        if settled and _profiles.get(path) not in down:
-            _outcome[path] = _RUNS
-        elif path.stem in failed or restart.phase_errors or _profiles.get(path) in down:
-            _outcome[path] = _DOWN
-            run = _current.get()
-            if run is None or not run.data.get("user_action"):  # one slot: parked local changes keep it
-                record_user_action(FOLLOWUP_STEP, _not_updated_line(path))
+        if (outcome := _service_outcome(path, restart, down_profiles)) is None:
+            continue
+        _outcome[path] = outcome
+        run = _current.get()
+        if outcome == _DOWN and (run is None or not run.data.get("user_action")):  # one slot: parked local changes keep it
+            record_user_action(FOLLOWUP_STEP, _not_updated_line(path))
 
 
 def _not_updated_line(path: Path) -> str:
