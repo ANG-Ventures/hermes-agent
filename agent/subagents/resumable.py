@@ -334,9 +334,9 @@ def record_start(run: Any) -> None:
                       # A promise belongs to one stop: this run's own stop (or boot recovery) makes it afresh.
                       "run_origin": origin, "run_started_at": durable["run_started_at"], "auto_promised": False, **auto}
             record["repo_baselines"] = durable["baselines"]
-            record.pop("unit_store", None)  # an earlier run's
-            if unit_store is not None:  # the ids do not say it: a child joined inside a unit's child writes the outer unit's
-                record["unit_store"] = unit_store
+            # The ids do not say it: a child joined inside a unit's child writes the outer unit's. None is the home store;
+            # a record without the key is older than it and does not say.
+            record["unit_store"] = unit_store
             # A running record pins too (its paths are resolved at sweep time): a crash before boot recovery ran
             # must not hand its tree to the sweep. Bounded by the same TTL.
             columns: dict[str, Any] = dict(state="running", pinned=True,

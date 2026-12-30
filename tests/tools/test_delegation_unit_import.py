@@ -590,6 +590,7 @@ def test_a_store_with_neither_file_readable_holds_only_the_children_of_its_unit(
         assert STILL_MOVING in dus.transcript_hold(home, "", "child", [None, unit.did])
         assert not dus.transcript_hold(home, "", "elsewhere", ["deleg_other", None]), "a child of another unit"
         assert not dus.transcript_hold(home, "", "elsewhere", [None, None]), "a child that ran in no unit"
+        assert dus.transcript_hold(home, "", "elsewhere", None), "a child whose record does not say where it wrote"
         assert not dus.transcript_hold(home, "", "elsewhere", [unit.did[:-1]]), "not by the beginning of a name"
 
 
@@ -745,7 +746,84 @@ def test_a_lock_on_renames_that_stays_held_does_not_hold_the_result_for_ever(hom
         assert queued == [unit.did] and "lock on renames" in dus.why_left(own)
         assert _store(home, unit.attempt) is not None
     monkeypatch.setattr(dus, "OVERRUN_SECONDS", 60.0)
+    dus._steps.clear()  # the verb is a process of its own: it does not get the answer of the gateway's last step
     assert _import_unit(own.name) == 0 and (_landed(home), _store(home, unit.attempt)) == (_LANDED, None)
+
+
+@pytest.mark.platforms("posix")
+def test_two_short_holds_of_the_lock_on_renames_are_not_one_long_one(home, unit, monkeypatch):
+    """Between them the home store was busy, so no pass came to a rename that could show the lock free."""
+    import fcntl
+
+    monkeypatch.setattr(dus, "_locked_since", {})
+    own, clock, real = unit_store_dir(home, unit.attempt), [0.0], time.monotonic
+    monkeypatch.setattr(akb, "UNIT_IMPORT_BUDGET_SECONDS", 0.0)
+    assert (_drain(home), _drain(home), _landed(home)) == ([], [], _LANDED)  # the last look is what is left
+    monkeypatch.setattr(dus, "OVERRUN_SECONDS", 0.2)
+    monkeypatch.setattr(dus, "time", SimpleNamespace(monotonic=lambda: real() + clock[0], time_ns=time.time_ns))
+
+    def _held_for_one_try():
+        with open(home / "delegation-units.lock", "a+b") as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            assert not dus._import_now(home, own, dus.time.monotonic() + 5.0) and dus.RENAMES_HELD in dus.why_waiting(own)
+    _held_for_one_try()
+    with contextlib.closing(sqlite3.connect(home / "state.db", isolation_level=None)) as busy:
+        busy.execute("BEGIN IMMEDIATE")
+        with pytest.raises(dus.HOME_STORE_FAILURES):
+            dus._import_now(home, own, dus.time.monotonic() + 0.2)
+    clock[0] = dus.LOCKED_STORE_SECONDS + 1.0
+    _held_for_one_try()
+    assert not dus.left_note(own).exists()
+    assert dus._import_now(home, own) and (_landed(home), _store(home, unit.attempt)) == (_LANDED, None)
+
+
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("flags", [(), ("--set-aside", "--yes")])
+def test_the_verb_does_not_wait_for_ever_for_the_lock_on_renames_and_names_it(home, unit, monkeypatch, capsys, flags):
+    import fcntl
+
+    own = unit_store_dir(home, unit.attempt)
+    Path(f"{own}.left").touch()
+    monkeypatch.setattr(dus, "OVERRUN_SECONDS", 0.2)
+    with open(home / "delegation-units.lock", "a+b") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        returned, code = _within(60.0, lambda: _import_unit(own.name, *flags), other.close)
+    said = capsys.readouterr().out
+    assert (returned, code, own.is_dir(), _landed(home)) == (True, 1, True, []), said
+    assert dus.RENAMES_HELD in said and "delegation-units.lock" in said and "write lock" not in said
+    assert "--set-aside" not in said, "it needs the same lock"
+    assert _import_unit(own.name, *flags) == 0
+
+
+@pytest.mark.parametrize("lets_go", [True, False])
+def test_the_gateway_asks_who_holds_a_store_whose_unit_has_ended(home, unit, monkeypatch, lets_go):
+    """Another process has it open with SQLite alone, where no storage layer refuses its writes: the gateway imported the
+    store and deleted it, and every later row it was told is saved was lost."""
+    monkeypatch.setattr(dus, "_locked_since", {})
+    own = unit_store_dir(home, unit.attempt)
+    held = f"import sqlite3; c = sqlite3.connect({str(own / 'state.db')!r}); c.execute('SELECT 1 FROM sessions').fetchall(); "
+    with _live_runner("another-card", held) as other:
+        assert (_drain(home), own.is_dir(), _landed(home), dus.left_note(own).exists()) == ([], True, [], False)
+        if not lets_go:
+            monkeypatch.setattr(dus, "LOCKED_STORE_SECONDS", 0.0)
+            assert _drain(home) == [unit.did] and f"process {other.pid} " in dus.why_left(own), "the result does not wait for ever"
+            assert (own.is_dir(), _landed(home)) == (True, [])
+    assert _drain(home) == [unit.did] if lets_go else _import_unit(own.name) == 0
+    assert (_landed(home), _store(home, unit.attempt)) == (_LANDED, None)
+
+
+def test_the_gateway_does_not_delete_a_leftover_that_a_process_holds(home, unit, monkeypatch):
+    monkeypatch.setattr(akb, "LEFT_UNIT_RETRY_SECONDS", 0.0)
+    own = unit_store_dir(home, unit.attempt)
+    with monkeypatch.context() as cut:
+        cut.setattr(dus.shutil, "rmtree", lambda *a, **kw: None)
+        cut.setattr(akb, "delete_imported", lambda directory: False)
+        assert _drain(home) == [unit.did]
+    done, = own.parent.iterdir()
+    held = f"import sqlite3; c = sqlite3.connect({str(done / 'state.db')!r}); c.execute('SELECT 1 FROM sessions').fetchall(); "
+    with _live_runner("another-card", held):
+        assert _drain(home) == [] and (done / "state.db").is_file()
+    assert _drain(home) == [] and not done.exists()
 
 
 def test_a_store_moved_aside_between_two_looks_is_not_taken_for_imported(home, unit, monkeypatch):

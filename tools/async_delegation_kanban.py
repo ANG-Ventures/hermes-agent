@@ -33,7 +33,8 @@ from tools.delegation_store.spill import prune_unclaimed, refusal, remove, set_a
 from tools.delegation_store.units import UnitsUnavailable
 from tools.delegation_unit_store import (
     HOME_STORE_FAILURES, SET_ASIDE, attempt_of, card_of_store, delete_imported, import_begun, import_pending, import_unit_store,
-    imports_on, leave_unit_store, left_for_process, page_dropped_result, proves_owner, store_size, unit_store_dir)
+    imports_on, leave_unit_store, left_for_process, leftover_holders, page_dropped_result, proves_owner, store_size,
+    unit_store_dir)
 
 logger = logging.getLogger("agent.subagents.background")
 
@@ -858,7 +859,9 @@ class _UnitImports:
                 return  # the next pass goes on here
             _left_checked[str(path)] = now
             if path.suffix == ".done":
-                settled = delete_imported(directory)
+                if holders := leftover_holders(directory):  # what they wrote since is nowhere else
+                    logger.warning("async_delegation_unit_leftover_kept unit=%s: %s", directory.name, "; ".join(holders))
+                settled = not holders and delete_imported(directory)
             elif path.suffix != ".left":
                 settled = records is not None and self._stray(directory)
             else:

@@ -43,7 +43,7 @@ def cmd_import_unit(args) -> int:
               "refused or lost.")
     if args.set_aside:
         return _set_aside(home, directory, args.yes)
-    return _import(home, directory)
+    return _import(home, directory, args.even_if_held)
 
 
 def _is_held(directory: Path, args) -> bool:
@@ -63,7 +63,7 @@ def _is_held(directory: Path, args) -> bool:
 
 def _set_aside(home: Path, directory: Path, yes: bool) -> int:
     from hermes_cli.sessions_cmd import _confirm_or_exit_code
-    from tools.delegation_unit_store import HOME_STORE_FAILURES, set_aside, stays_out
+    from tools.delegation_unit_store import HOME_STORE_FAILURES, RenameLockHeld, set_aside, stays_out
 
     try:
         lines = stays_out(home, directory)
@@ -80,6 +80,9 @@ def _set_aside(home: Path, directory: Path, yes: bool) -> int:
         kept = set_aside(directory)
     except FileNotFoundError:
         print("✗ The gateway has just moved it; nothing was set aside. See --list.")
+        return 1
+    except RenameLockHeld as exc:
+        print(f"✗ Nothing was set aside: {exc}. Run this again when that process has let go of it or is stopped.")
         return 1
     print(f"✓ Set aside, not imported: {kept}. Nothing reads it any more; delete it when you do not need it.")
     return 0
@@ -100,17 +103,19 @@ def _may_be_written(home: Path, directory: Path) -> str:
     return ""
 
 
-def _import(home: Path, directory: Path) -> int:
-    from tools.delegation_unit_store import HOME_STORE_FAILURES, import_unit_store, left_note, why_left
+def _import(home: Path, directory: Path, even_if_held: bool) -> int:
+    from tools.delegation_unit_store import (
+        HOME_STORE_FAILURES, RENAMES_HELD, import_unit_store, left_note, why_left, why_waiting)
 
     try:
-        done = import_unit_store(home, directory)
+        done = import_unit_store(home, directory, even_if_held=even_if_held)
     except (*HOME_STORE_FAILURES, OSError) as exc:
         print(f"✗ The session store is busy or unusable; nothing was lost, run this again: {exc}")
         return 1
     if not done:
-        print("✗ A process holds the write lock of the unit's store; nothing was lost, run this again when it has ended. "
-              "--set-aside --even-if-held gives up on the store.")
+        why = why_waiting(directory)  # setting it aside is a rename too, so it is no way past that lock
+        print(f"✗ Not imported yet: {why}. Nothing was lost; run this again when that has ended."
+              + ("" if why.startswith(RENAMES_HELD) else " --set-aside --even-if-held gives up on the store."))
         return 1
     if left_note(directory).exists():
         print(f"✗ Not imported, still in {directory.parent}: {why_left(directory)}")
