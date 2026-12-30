@@ -868,7 +868,7 @@ class Mem0MemoryProvider(MemoryProvider):
         self._temporal_overfetch = _TEMPORAL_DEFAULT_OVERFETCH
         self._capture = "auto"
         self._capture_provenance = False
-        self._attribute_lane, self._attribute_shared = None, False
+        self._attribute_lane = None
         self._session_id = ""
         self._prefetch_result = ""
         self._prefetch_docs = ""
@@ -1618,7 +1618,6 @@ class Mem0MemoryProvider(MemoryProvider):
         self._capture_provenance = self._truthy(self._config.get("capture_provenance", False))
         # attribute_turns (default OFF): a captured turn's text starts with its surface and sender.
         self._attribute_lane = attribution.lane_of(kwargs) if self._truthy(self._config.get("attribute_turns", False)) else None
-        self._attribute_shared = str(kwargs.get("chat_type") or "dm") != "dm"
         self._session_id = str(session_id or "")
         self._temporal_tz = str(
             self._config.get("temporal_tz", _TEMPORAL_DEFAULT_TZ) or _TEMPORAL_DEFAULT_TZ
@@ -2747,7 +2746,8 @@ class Mem0MemoryProvider(MemoryProvider):
 
     def sync_turn(self, user_content: str, assistant_content: str, *, session_id: str = "",
                   turn_user_at: Optional[float] = None, turn_author: Optional[Dict[str, Any]] = None,
-                  turn_is_machinery: bool = False, turn_speakers: Optional[List[Dict[str, Any]]] = None) -> None:
+                  turn_is_machinery: bool = False, turn_speakers: Optional[List[Dict[str, Any]]] = None,
+                  turn_shared: bool = False) -> None:
         """Enqueue the completed turn for durable, salience-gated, server-side auto-capture.
 
         A-lite: the ONLY synchronous step is a tiny durable enqueue (INV-3, never blocks the turn);
@@ -2790,7 +2790,7 @@ class Mem0MemoryProvider(MemoryProvider):
                 provenance = None
             attributed = {}
             if self._attribute_lane:   # after the size cap: names and "> " never cost a turn its place or its reply
-                user_content = attribution.user_side(user_content, turn_speakers, shared=self._attribute_shared)
+                user_content = attribution.user_side(user_content, turn_speakers, shared=turn_shared)
                 attributed["attribution"] = attribution.header(self._attribute_lane, turn_author, machinery=turn_is_machinery, speakers=turn_speakers)
             if provenance is None:
                 pipe.enqueue_turn(user_content, assistant_content,

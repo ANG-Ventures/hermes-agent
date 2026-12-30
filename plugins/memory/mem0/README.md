@@ -139,13 +139,17 @@ merged from several people's messages names them all. Examples:
 `Telegram, sender Dana and bot Relay`. A name is shown as its owner chose it: somebody called `Lee and Dana` reads as two
 people.
 
-In a shared chat (anything but a DM) the text of each message is a block: every line of it starts with `> `, so nothing a
-person writes can read as a name, as the first line or as somebody else's message. One person's turn is
+In a shared chat (anything but a DM of one person) the text of each message is a block: every line of it starts with
+`> `, so nothing a person writes can read as a name, as the first line or as somebody else's message. One person's turn is
 `user: > I ordered gloves`. When several wrote, each message stands behind its writer's name: `user: Dana: > I ordered
 gloves`, then `Lee: > please order masks`. Messages the queue merged into one turn (`queue_release_mode: merged`, a photo
-burst) are the exception: they are one block behind all the names, and who wrote which part is not recorded. A DM has one
-person: his text is stored as he wrote it, without names or `> `. Neither the names nor the `> ` count toward the
+burst) are the exception: they are one block behind all the names, and who wrote which part is not recorded. In front of a
+block a name keeps only its letters, digits, emoji and usual name marks. In a DM of one person the text is stored as he
+wrote it, without names or `> `. Neither the names nor the `> ` count toward the
 16,000-character limit of a captured turn.
+
+A group DM is a shared chat: Slack's, and a Matrix room without a name that has more than two members or whose member count
+is not known. Buzz's DMs can have several members too, but its adapter does not say so: they are stored as DMs of one person.
 
 In a shared chat somebody else may write while a turn runs. What happens then depends on `display.busy_input_mode`:
 
@@ -160,13 +164,16 @@ In a shared chat somebody else may write while a turn runs. What happens then de
   - The turn runs in the Codex app-server: the message goes to Codex directly and is in no document.
 
 Text that a Desktop or API client writes into a running turn carries no sender. In a shared chat it is `an unknown
-sender`'s (a turn of nothing else: `sender not known`); in a DM it counts as the one person's.
+sender`'s (a turn of nothing else: `sender not known`); in a DM of one person it counts as the one person's.
 
-**Still stored under the wrong name**, in a shared chat:
+**Still stored under the wrong name**, in a shared chat (card t_2ed8242a):
 
 - A message the running turn did not read (`steer`, or `interrupt` while a tool runs), when the gateway is shutting down for
   a restart. It is saved for the next start without its sender, and its turn is stored as the opener's.
 - Text sent from the Desktop while no turn is running in the chat. It is stored as the opener's.
+
+The same goes for a Buzz DM of several people (no card yet): `steer` and `interrupt` store the second person's words as the
+opener's.
 
 Before hermes-agent had this (t_cca42d0c, 2026-12-29) `steer` and `interrupt` always stored the second person's words
 under the first one's name in a shared chat. A gateway still on an older build needs `queue`.

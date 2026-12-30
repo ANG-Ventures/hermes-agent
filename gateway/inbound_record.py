@@ -22,6 +22,7 @@ from typing import Any, NamedTuple
 
 from agent.interrupt_control import steer_senders
 from agent.turn_author import NOTICE, UNKNOWN, joined_names, joint_senders, sender_names
+from gateway.run_status_filter import status_chat_type
 
 KEY = "inbound_record"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
@@ -133,7 +134,12 @@ def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
 
 def steering(event: Any, internal: bool) -> Any:
     """``interrupt_control.steer_senders`` of the words *event* steers into a running turn: unknown without an event."""
-    return steer_senders(NOTICE if internal else _senders(event) if event is not None else None)
+    return steer_senders(NOTICE if internal else _senders(event))
+
+
+def shared_chat(source: Any) -> bool:
+    """Whether several people write in *source*'s chat, also in one its adapter keys ``dm`` (a Slack group DM)."""
+    return (status_chat_type(source) or "dm") != "dm"
 
 
 def drained_words(attrs: dict, text: str) -> Any:
@@ -145,9 +151,9 @@ def drained_words(attrs: dict, text: str) -> Any:
 
 def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
     """The ``MessageEvent`` fields that say who wrote the turn an unread steer becomes. None of them (it is *source*'s own
-    user's) for notices alone and in a DM, where there is one person. In a shared chat words nobody recorded a sender for
-    are an unknown sender's."""
-    if source.chat_type == "dm":
+    user's) for notices alone and in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an
+    unknown sender's."""
+    if not shared_chat(source):
         return {}
     words = getattr(meta, "words", None) or ()
     senders = joint_senders(who for who, _text in words) or UNKNOWN

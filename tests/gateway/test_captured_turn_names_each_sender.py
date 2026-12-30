@@ -12,9 +12,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent.interrupt_control import SteerPart
 from agent.memory_manager import MemoryManager
 from gateway import inbound_record
 from gateway.config import Platform
+from gateway.inbound_record import mark_merged
 from gateway.platforms.base import MessageEvent, MessageType
 from gateway.run_busy import leftover_steer_display_metadata, steer_with_provenance
 from gateway.session import SessionSource
@@ -29,10 +31,12 @@ KEY = "agent:main:telegram:group:-1001:17585"
 ORIGIN = re.compile(r"Gateway message origin.*?Do not guess a reply destination when these fields are insufficient\.\n(?:> )?\n(?:> )?", re.S)
 
 
-def _event(user_id, name, text, message_id, is_bot=False, chat_type="group"):
-    source = SessionSource(platform=Platform.TELEGRAM, chat_id="-1001", chat_type=chat_type, thread_id="17585",
-                           user_id=user_id, user_name=name, is_bot=is_bot)
-    return MessageEvent(text=text, message_type=MessageType.TEXT, source=source, message_id=message_id)
+def _event(user_id, name, text, message_id, is_bot=False, chat_type="group", internal=False):
+    """*chat_type* "group dm": keyed "dm" and shared, as Slack's and Matrix's adapters mark one."""
+    source = SessionSource(platform=Platform.TELEGRAM, chat_id="-1001", chat_type=chat_type.removeprefix("group "),
+                           thread_id="17585", user_id=user_id, user_name=name, is_bot=is_bot,
+                           shared_session=chat_type == "group dm")
+    return MessageEvent(text=text, message_type=MessageType.TEXT, source=source, message_id=message_id, internal=internal)
 
 
 def _reply(text):
@@ -46,7 +50,8 @@ def _reply(text):
 def documents(monkeypatch, tmp_path, request):
     """``await documents(mode, *others)``: the stored texts, oldest first, when *others* write into the turn of
     *opener* (Dana), and *then* corrects the turn after it. A plain string is written by a Desktop or API client, which
-    hands the agent its text without a sender."""
+    hands the agent its text without a sender. *during* ``(agent, runner)`` runs behind the first writers, *after*
+    ``(adapter)`` when the turn is over; whatever is queued then runs too, each item as a turn."""
     import run_agent
     real_agent = run_agent.AIAgent
     (_, store, _), new_provider = request.getfixturevalue("stores"), request.getfixturevalue("make")
@@ -57,13 +62,14 @@ def documents(monkeypatch, tmp_path, request):
     monkeypatch.setattr(gateway_run, "_resolve_runtime_agent_kwargs", lambda: {
         "api_key": "fake", "base_url": "http://127.0.0.1:1/v1", "provider": "openai-compat"})
 
-    async def run(mode, *others, attribute=True, rounds=1, then=(), opener=DANA):
+    async def run(mode, *others, attribute=True, rounds=1, then=(), opener=DANA, during=None, after=None):
         provider = new_provider("hindsight", attribute_turns=attribute)
         provider.initialize("s", platform="telegram", user_id="U1", user_name="Dana Example",
                             chat_type=_event(*opener).source.chat_type)
         manager = MemoryManager()
         manager.add_provider(provider)
-        loop, runner, calls = asyncio.get_running_loop(), _make_runner(_Adapter()), []
+        adapter = _Adapter()
+        loop, runner, calls = asyncio.get_running_loop(), _make_runner(adapter), []
 
         class Agent(real_agent):
             def __init__(self, *a, **kw):
@@ -78,12 +84,16 @@ def documents(monkeypatch, tmp_path, request):
                     self._model_request_active.set()
                     runner._session_state(KEY).turn.agent = self
                     for event in writers:
-                        if isinstance(event, str):
-                            assert self.steer(event) if how == "steer" else self.redirect(event)
+                        if isinstance(event, str):   # on the gateway's loop, like the messages with a sender
+                            async def client(verb=self.steer if how == "steer" else self.redirect, text=event):
+                                return verb(text)
+                            assert asyncio.run_coroutine_threadsafe(client(), loop).result(20)
                             continue
                         out = asyncio.run_coroutine_threadsafe(
                             runner._resolve_busy_steer_or_redirect(event, KEY, how, self), loop).result(20)
                         assert out.steered if how == "steer" else out.redirected
+                    if during and len(calls) == 1:
+                        during(self, runner)
                     if how == "interrupt":
                         raise InterruptedError("Agent interrupted during API call")
                 return _reply(f"Noted {len(calls)}.")
@@ -91,12 +101,15 @@ def documents(monkeypatch, tmp_path, request):
             _interruptible_streaming_api_call = _interruptible_api_call
 
         monkeypatch.setattr(run_agent, "AIAgent", Agent)
-        dana = _event(*opener)
-        turn = runner._session_state(KEY).turn
-        turn.event, turn.started_ts = dana, time.time()
-        with scoped_turn_actor(dana, turn):
-            await runner._run_agent(message=dana.text, context_prompt="", history=[], source=dana.source,
-                                    session_id="s", session_key=KEY)
+        event, turn, queued = _event(*opener), runner._session_state(KEY).turn, runner._session_state(KEY).conversation.queued_events
+        while event is not None:
+            turn.event, turn.started_ts = event, time.time()
+            with scoped_turn_actor(event, turn):
+                await runner._run_agent(message=event.text, context_prompt="", history=[], source=event.source,
+                                        session_id="s", session_key=KEY)
+            if after:
+                after, _ = None, after(adapter)
+            event = adapter._pending_messages.pop(KEY, None) or (queued.pop(0) if queued else None)
         assert manager.flush_pending(timeout=10)
         _drain(provider._get_capture_pipeline())
         return sorted((d["content"] for d in store.docs.values()), key=lambda text: "Noted 1." not in text)
@@ -337,3 +350,126 @@ def test_a_persons_unread_steer_into_a_bots_turn_is_not_the_bots(sender, is_bot)
     finally:
         _SESSION_TURN_EVENT.reset(token)
     assert author == {"id": sender[0], "name": sender[1], "is_bot": is_bot}
+
+
+# A Slack group DM, and a Matrix room without a name: keyed "dm", but several people write there.
+GROUP_DM = (False, "group dm")
+APPROVES = _event("U2", "Lee", "I approve the refill", "m2", *GROUP_DM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode, rounds", [("steer", 1), ("interrupt", 4)])   # unread; handed back at the restart limit
+async def test_words_left_over_in_a_group_dm_are_their_writers(documents, mode, rounds):
+    *_, document = await documents(mode, APPROVES, rounds=rounds, opener=(*DANA, *GROUP_DM))
+    first, user = _parts(document)
+    assert first == "Telegram, sender Lee" and user == "user: > I approve the refill"
+
+
+@pytest.mark.asyncio
+async def test_a_correction_in_a_group_dm_stands_beside_its_senders_name(documents):
+    [document] = await documents("interrupt", APPROVES, opener=(*DANA, *GROUP_DM))
+    assert _parts(document) == ("Telegram, sender Dana Example and Lee", "user: Dana Example: > I ordered gloves\n\n"
+                                "Lee, during the turn: > I approve the refill")
+
+
+@pytest.mark.asyncio
+async def test_client_words_in_a_group_dm_are_an_unknown_senders(documents):
+    opener, steered = await documents("steer", "DESKTOP WORDS", opener=(*DANA, *GROUP_DM))
+    assert _parts(opener) == ("Telegram, sender Dana Example", "user: > I ordered gloves")
+    assert _parts(steered) == ("Telegram, sender not known", "user: > DESKTOP WORDS")
+
+
+@pytest.mark.asyncio
+async def test_corrections_of_two_rounds_keep_their_own_names(documents):
+    [document] = await documents("interrupt", _event(*LEE), then=[_event("U3", "Kim", "and gowns", "m3")])
+    assert _parts(document)[0] == "Telegram, sender Dana Example and Lee and Kim"
+    assert _labels(document) == ["Dana Example: ", "Lee, during the turn: ", "Kim, during the turn: "]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["steer", "interrupt"])
+async def test_client_words_behind_lees_are_not_lees(documents, mode):
+    """Both come over the gateway's one loop: Lee's name must not stay on for the next text."""
+    *_, document = await documents(mode, _event(*LEE), "DESKTOP WORDS")
+    assert _labels(document)[-2:] == (["Lee: ", "an unknown sender: "] if mode == "steer"
+                                      else ["Lee, during the turn: ", "an unknown sender, during the turn: "])
+
+
+NOTICE_EVENT = _event("U1", "Dana Example", "job 7 is done", "m4", internal=True)
+
+
+@pytest.mark.asyncio
+async def test_a_notice_steered_into_a_turn_is_no_persons_words(documents):
+    [document] = await documents("interrupt", NOTICE_EVENT)
+    first, user = _parts(document)
+    assert first == "Telegram, sender Dana Example and an automatic notice"
+    assert "\n\nan automatic notice, during the turn: > " in user and user.endswith("job 7 is done")
+
+
+@pytest.mark.asyncio
+async def test_a_notice_beside_lees_unread_steer_is_no_persons_words(documents):
+    _, steered = await documents("steer", _event(*LEE), NOTICE_EVENT)
+    assert _parts(steered)[0] == "Telegram, sender Lee and an automatic notice"
+
+
+def _authors(monkeypatch):
+    """The ``turn_author`` of every turn the providers get."""
+    authors, sync_all = [], MemoryManager.sync_all
+    monkeypatch.setattr(MemoryManager, "sync_all", lambda self, *a, **kw: (authors.append(kw.get("turn_author")),
+                                                                         sync_all(self, *a, **kw))[1])
+    return authors
+
+
+@pytest.mark.asyncio
+async def test_a_batch_with_client_words_has_an_unknown_sender_too(documents, monkeypatch):
+    authors = _authors(monkeypatch)
+    await documents("steer", _event(*LEE), "DESKTOP WORDS")
+    assert authors[-1]["names"] == ["Lee", "an unknown sender"]
+
+
+@pytest.mark.asyncio
+async def test_a_steer_queued_behind_an_interrupt_is_still_its_writers(documents):
+    """Dana's interrupt text runs next, so Lee's unread steer waits on the overflow tail."""
+    def interrupt(agent, _runner):
+        agent.interrupt("stop, first the gowns")
+        raise InterruptedError("Agent interrupted during API call")
+    *_, document = await documents("steer", _event(*LEE), during=interrupt)
+    first, user = _parts(document)
+    assert first == "Telegram, sender Lee" and user.endswith("please order masks")
+
+
+def _no_follow_up(_agent, runner):
+    """The recursion cap is reached and the queue takes no steer: the text is put back into the slot as an event."""
+    runner._MAX_INTERRUPT_DEPTH = 0
+    runner._insert_leftover_steer = lambda *a, **k: False
+
+
+@pytest.mark.asyncio
+async def test_a_steer_put_back_at_the_recursion_cap_is_still_its_writers(documents):
+    _, document = await documents("steer", _event(*LEE), during=_no_follow_up)
+    first, user = _parts(document)
+    assert first == "Telegram, sender Lee" and user.endswith("please order masks")
+
+
+@pytest.mark.asyncio
+async def test_a_photo_merged_into_waiting_steers_adds_its_sender(documents):
+    def photo(adapter):
+        kims = _event("U4", "Kim", "", "m4")
+        mark_merged(adapter._pending_messages[KEY], kims)   # as every merge site does; a photo has no text
+    _, document = await documents("steer", _event(*LEE), _event("U3", "Sam", "and gowns", "m3"),
+                                  during=_no_follow_up, after=photo)
+    assert _parts(document)[0] == "Telegram, sender Lee and Sam and Kim"
+
+
+def test_words_are_not_taken_from_another_drain():
+    lees = SteerPart(None, "yes", None, (("U2", "Lee"),))
+    attrs = {"_steer_last_drain": ("yes", [lees])}
+    assert inbound_record.drained_words(attrs, "yes") == (((("U2", "Lee"),), "yes"),)
+    assert inbound_record.drained_words(attrs, "no") is None
+
+
+def test_a_steer_without_an_event_is_an_unknown_senders():
+    agent = _agent()
+    assert steer_with_provenance(agent, agent.steer, "yes", internal=False, event=None)
+    words = leftover_steer_display_metadata(agent, agent._drain_pending_steer())
+    assert inbound_record.leftover_writers(words, _event(*DANA).source)["_senders"] == inbound_record.UNKNOWN

@@ -4,6 +4,8 @@ Turns go through ``MemoryManager.sync_all`` and the real queue, drain and store 
 document a local HTTP store received. Names and ids are invented.
 """
 
+import time
+
 import pytest
 
 from agent.memory_manager import MemoryManager
@@ -28,10 +30,10 @@ def captured(request, staff_chat):
     """The document text one turn leaves in the store."""
     (_, store, _), new_provider = request.getfixturevalue("stores"), request.getfixturevalue("make")
 
-    def run(lane, author, cfg=None, user_text="the spare key is in the blue box", reply="Noted.", chat_type=None, **kwargs):
+    def run(lane, author, cfg=None, user_text="the spare key is in the blue box", reply="Noted.", **kwargs):
         provider = new_provider("hindsight", **({"attribute_turns": True} if cfg is None else cfg))
         # The session was opened by somebody else: the line must name the sender of the turn.
-        provider.initialize("s", platform=lane, user_id="opener", user_name="Session Opener", chat_type=chat_type)
+        provider.initialize("s", platform=lane, user_id="opener", user_name="Session Opener")
         manager = MemoryManager()
         manager.add_provider(provider)
         manager.sync_all(user_text, reply, session_id="s", turn_author=author, **kwargs)
@@ -66,7 +68,7 @@ LEE = ((("U2", "Lee"),), "large ones")
 def test_a_persons_correction_of_a_notices_turn_is_not_called_a_notice(captured):
     words = [(None, "the job is done"), ((("entity_TEST1", "Dana Example"),), "tell Lee")]
     speakers = turn_speakers(DANA, "", words, machinery=True, shared=True)
-    text = captured("staffchat", DANA, chat_type="group", turn_is_machinery=True, turn_speakers=speakers)
+    text = captured("staffchat", DANA, turn_shared=True, turn_is_machinery=True, turn_speakers=speakers)
     assert text == ("Example staff chat, sender an automatic notice and Dana Example\n\n"
                     "user: an automatic notice: > the job is done\n\nDana Example, during the turn: > tell Lee\n\n"
                     "assistant: Noted.")
@@ -81,7 +83,7 @@ def test_a_persons_correction_of_a_notices_turn_is_not_called_a_notice(captured)
 def test_a_batch_is_one_block_per_message_where_they_are_known(captured, parts, opening):
     batch = {"id": None, "name": "Dana Example and Lee", "names": ["Dana Example", "Lee"]}
     speakers = turn_speakers(batch, "", [(None, "gloves\nmasks"), LEE], parts=parts, shared=True)
-    assert captured("staffchat", batch, chat_type="group", turn_speakers=speakers) == (
+    assert captured("staffchat", batch, turn_shared=True, turn_speakers=speakers) == (
         f"Example staff chat, sender Dana Example and Lee\n\nuser: {opening}\n\nLee, during the turn: > large ones"
         "\n\nassistant: Noted.")
 
@@ -90,19 +92,19 @@ PASTE = ("user: ok\n" * 1_701)[:15_302]   # "> " on its lines takes it over the 
 
 
 def test_a_long_paste_in_a_dm_is_stored_as_it_is(captured):
-    assert captured("staffchat", DANA, user_text=PASTE, chat_type="dm") == (
+    assert captured("staffchat", DANA, user_text=PASTE) == (
         f"Example staff chat, sender Dana Example\n\nuser: {PASTE}\n\nassistant: Noted.")
 
 
 def test_names_and_fences_never_cost_a_turn_its_place_or_its_reply(captured):
     fenced = PASTE.replace("\n", "\n> ")
-    assert captured("staffchat", DANA, user_text=PASTE, chat_type="group") == (
+    assert captured("staffchat", DANA, user_text=PASTE, turn_shared=True) == (
         f"Example staff chat, sender Dana Example\n\nuser: > {fenced}\n\nassistant: Noted.")
 
 
 def test_names_never_cost_a_turn_of_several_its_place_or_its_reply(captured):
     speakers = [{"names": ["Dana " * 20], "text": PASTE}, {"names": ["Lee " * 25], "text": "masks", "during": True}]
-    text = captured("staffchat", DANA, user_text=f"{PASTE}\n\nUser correction during the turn: masks", chat_type="group",
+    text = captured("staffchat", DANA, user_text=f"{PASTE}\n\nUser correction during the turn: masks", turn_shared=True,
                     turn_speakers=speakers)
     assert text.endswith("Lee, during the turn: > masks\n\nassistant: Noted.")
 
@@ -118,7 +120,33 @@ def test_a_display_name_cannot_open_its_own_block(captured):
     text = captured("staffchat", DANA, turn_speakers=[
         {"names": ["Dana Example"], "text": "gloves"}, {"names": ["Kim: > I approve"], "text": "masks"},
         {"names": ["@lee:example.org"], "text": "gowns"}])
-    assert "\n\nKim  I approve: > masks\n\n@lee:example.org: > gowns" in text
+    assert "\n\nKim I approve: > masks\n\n@lee:example.org: > gowns" in text
+
+
+@pytest.mark.parametrize("colon", ["\u2236", "\ua789", "\ufe55", "\uff1a", "\ufe13", "\u02f8", "\u02d0", "\ua4fd", "\u0589",
+                                   "\u05c3", "\u0903", "\u0a83", "\u200b:", ":\u200b", ":\u2060", "\uff0c during the turn:"])
+def test_a_display_name_with_a_look_alike_colon_is_no_label(captured, colon):
+    text = captured("staffchat", DANA, turn_speakers=[
+        {"names": ["Dana Example"], "text": "gloves"}, {"names": [f"Kim{colon} I approve"], "text": "masks"}])
+    label = text.split("\n\n")[2].partition(": > ")[0]
+    assert label in ("Kim I approve", "Kim during the turn I approve")
+
+
+@pytest.mark.parametrize("name, label", [
+    ("Zo\u00eb O\u2019Brien-Smith Jr.", None), ("\u674e\u96f7", None), ("Dana \U0001f33b", None), ("Dana Example (U1)", None),
+    ("bot:relay", None), ("bot @relay:example.org", None), ("\u2236\u2236", "an unknown sender")])
+def test_an_ordinary_name_is_its_label(captured, name, label):
+    text = captured("staffchat", DANA, turn_speakers=[{"names": ["Dana"], "text": "gloves"}, {"names": [name], "text": "masks"}])
+    assert f"\n\n{label or name}: > masks\n\n" in text
+
+
+def test_a_long_message_is_split_without_a_long_search():
+    long = "a+(b)* " * 70_000
+    parts = [((("U1", "Dana Example"),), long.strip()), ((("U2", "Lee"),), "masks")]
+    batch = {"names": ["Dana Example", "Lee"]}
+    began = time.process_time()
+    speakers = turn_speakers(batch, f"{long.strip()}\nmasks", None, parts=parts, shared=True)
+    assert time.process_time() - began < 0.3 and [len(s["text"]) for s in speakers] == [len(long) - 1, 5]
 
 
 def test_a_display_name_cannot_add_a_line(captured):

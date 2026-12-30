@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Iterable, Optional
 
 # The surfaces of the machine itself: a turn there without a named author is the owner's.
 _LOCAL_LANES = frozenset({"cli", "tui", "desktop", "oneshot", "local", "acp"})
+
+_NAME_MARKS = "'\u2019.-_()@&/#+*\u00b7\u30fb"
+_COLON_LETTERS = "\u02d0\ua4fd\u0903\u0a83"
 
 
 def lane_of(kwargs: dict[str, Any]) -> str:
@@ -46,9 +50,17 @@ def _block(text: str) -> str:
     return "\n".join(f"> {line}" for line in text.splitlines())
 
 
+def _plain(name: str) -> str:
+    """The letters, digits, emoji and usual name marks of *name*. A colon stays inside an id (``@lee:example.org``); what
+    only looks like one goes, also the four letters that do."""
+    kept = "".join(c for c in _one_line(name) if c in " :" + _NAME_MARKS
+                   or c not in _COLON_LETTERS and (unicodedata.category(c)[0] in "LMN" or unicodedata.category(c) == "So"))
+    return _one_line(re.sub(r"(?<![A-Za-z0-9]):|:(?![A-Za-z0-9])", "", kept)) or "an unknown sender"
+
+
 def _label(speaker: dict[str, Any]) -> str:
-    """No ``>`` and no colon that ends a word: a name cannot open its own block and go on as somebody's words."""
-    names = re.sub(r"[:\uff1a](?=\s|$)|>", "", _joined(speaker["names"]))
+    """Plain names: one cannot open its own block and go on as somebody's words."""
+    names = _joined(map(_plain, speaker["names"]))
     return f"{names}, during the turn" if speaker.get("during") else names
 
 

@@ -1105,10 +1105,11 @@ class AIAgent(
         # t_0171c33b: card numbers never reach a memory provider, its capture queue or the prefetch search.
         try:
             from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep, mask_card_numbers_speakers
-            # Who wrote what, when several people of a shared chat wrote in the turn.
+            # Who wrote what, when several people of a shared chat wrote in the turn. The gateway says per turn whether
+            # the chat is shared: a group DM has chat_type "dm" too.
+            shared = getattr(self, "_turn_shared", False) or (getattr(self, "_chat_type", None) or "dm") != "dm"
             speakers = turn_speakers(turn_author, user_text, getattr(self, "_turn_words", None),
-                                     parts=getattr(self, "_turn_parts", None), machinery=machinery,
-                                     shared=(getattr(self, "_chat_type", None) or "dm") != "dm")
+                                     parts=getattr(self, "_turn_parts", None), machinery=machinery, shared=shared)
             if card_knob("mask_card_numbers_memory_capture"):
                 user_text, response_text = mask_card_numbers(user_text), mask_card_numbers(response_text)
                 # Providers get a masked copy of the transcript; the stored rows stay as they are. The texts and the
@@ -1129,6 +1130,8 @@ class AIAgent(
                 sync_kwargs["turn_is_machinery"] = True
             if speakers:
                 sync_kwargs["turn_speakers"] = speakers
+            if shared:
+                sync_kwargs["turn_shared"] = True
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
             if not is_trivial_prompt(user_text):

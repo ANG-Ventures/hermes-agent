@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import socket
 import unicodedata
 from typing import Any, Dict, Mapping, MutableMapping, Optional
@@ -22,7 +21,7 @@ UNKNOWN = ((None, None),)
 NOTICE = ((None, MACHINERY_SENDER),)
 _BOT = "bot "
 # Between the messages of a joined text: steers, or corrections handed back together (``_redirect_text``).
-_PART_GAP = r"\n(?:\n\[Additional user correction\]\n)?"
+_PART_GAPS = ("\n\n[Additional user correction]\n", "\n")
 
 _MAX_FIELD_LEN = 200
 _MAX_CHAIN_HOPS = 1000
@@ -134,8 +133,13 @@ def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
 
 def _messages(parts: Any, text: str) -> list:
     """*parts*, ``(senders, text)`` of each message, when *text* is those messages joined and nothing else; else []."""
-    joined = _PART_GAP.join(re.escape(said) for _who, said in parts or ())
-    return list(parts) if joined and re.fullmatch(joined, text.strip()) else []
+    text, at = text.strip(), 0
+    for n, (_who, said) in enumerate(parts or ()):   # no message begins with a line break, so the longer gap is no guess
+        gap = next((gap for gap in _PART_GAPS if text.startswith(gap, at)), None) if n else ""
+        if gap is None or not text.startswith(said, at + len(gap)):
+            return []
+        at += len(gap) + len(said)
+    return list(parts) if at and at == len(text) else []
 
 
 def turn_speakers(author: Optional[dict[str, Any]], text: str, words: Any, *, parts: Any = (), machinery: bool = False,
