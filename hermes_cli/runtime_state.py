@@ -465,25 +465,28 @@ def _prune_unlocked_leases(leases: Path, *, unlink: bool = True) -> bool:
 
     Fail closed: a lease this user cannot open or remove is held, never a boot failure.
     """
-    held = False
-    for lease in leases.glob("*"):
-        try:
-            fd = _open_lease_probe(lease)
-        except FileNotFoundError:
-            continue
-        except OSError:
-            held = True
-            continue
-        try:
-            if not _lock(fd, wait=False):
-                held = True
-            elif unlink:
-                try:
-                    lease.unlink()
-                except FileNotFoundError:
-                    pass  # A peer already removed it.
-                except OSError:
-                    held = True
-        finally:
-            os.close(fd)
-    return held
+    return any([lock_file_held(lease, unlink=unlink) for lease in leases.glob("*")])
+
+
+def lock_file_held(path: Path, *, unlink: bool = False) -> bool:
+    """Whether a process holds the lock on *path*, never creating it; a file that cannot be opened
+    counts as held. ``unlink`` removes a free one, and one that cannot be removed counts as held."""
+    try:
+        fd = _open_lease_probe(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        if not _lock(fd, wait=False):
+            return True
+        if unlink:
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass  # A peer already removed it.
+            except OSError:
+                return True
+        return False
+    finally:
+        os.close(fd)

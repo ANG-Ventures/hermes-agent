@@ -560,18 +560,28 @@ def _doctor_uv_cache(*, repair: bool) -> int:
     return 0
 
 
-def _live_pin(store, lockfile, gone=frozenset()):
+def _install_exists(store, gone=()):
+    """Whether an owner key still has a state dir: this home's, or one beside a shared ``store``.
+    The key hashes a checkout path, so both can hold the same one; ``gone`` names the state dirs
+    (not the keys) to judge as already removed."""
+    from pm.environments import installs_root
+
+    roots = {installs_root(), store.root.parent / "installs"}
+    removed = {state.resolve() for state in gone}
+    return lambda owner: any((root / owner).is_dir() and (root / owner).resolve() not in removed for root in roots)
+
+
+def _live_pin(store, lockfile, gone=()):
     """Whether a tool row in ``store``'s facts is still pinned by some checkout.
 
     A row with no owners (written before per-install history) proves nothing either way and
     stays, as does one matching this checkout's own lock. Otherwise a checkout still pins its
     rows while its dependency state dir exists: the orphan sweep removes that only once it
     proves the checkout deleted, so one this process cannot see (another mount, a container
-    sharing the data root) keeps its pins. ``gone`` names installs to judge as already removed."""
-    from pm.environments import installs_root
+    sharing the data root) keeps its pins. ``gone`` is :func:`_install_exists`'s."""
     from pm.install import _identity
 
-    roots = {installs_root(), store.root.parent / "installs"}
+    exists = _install_exists(store, gone)
 
     def live(name: str, row: dict) -> bool:
         owners = row.get("owners")
@@ -583,7 +593,7 @@ def _live_pin(store, lockfile, gone=frozenset()):
         if row.get("version") == lockfile.version(name) and (
                 identity is None or (target, tuple(row.get("artifacts") or ())) == identity):
             return True
-        return any((root / owner).is_dir() for owner in owners if owner not in gone for root in roots)
+        return any(map(exists, owners))
     return live
 
 
@@ -603,16 +613,16 @@ def _dead_entries(store, keep: set[str]) -> list[Path]:
     return dead
 
 
-def _gc_store(store, facts, *, gone=frozenset()) -> tuple[int, int]:
+def _gc_store(store, facts, *, gone=()) -> tuple[int, int]:
     """The sweep core shared by `pm gc` and `pm bundle`.
 
     Removes every store entry nothing references: fetch-<sha> download-cache
     dirs (the raw archives — needed only at install time, dead weight in a
     staged payload or a CI cache), orphaned package versions from an older
     lock, and expired partials. Keeps live package entries (recorded in
-    facts) and partials an in-flight download still owns. ``gone`` names the
-    installs just removed: they leave the owners recorded in facts. Returns
-    (removed, kept).
+    facts) and partials an in-flight download still owns. ``gone`` is the
+    install state dirs just removed: their keys leave the owners recorded in
+    facts, unless another root still holds that key. Returns (removed, kept).
     """
     from pm.download_state import collect_partials
     from pm import paths
@@ -626,7 +636,8 @@ def _gc_store(store, facts, *, gone=frozenset()) -> tuple[int, int]:
 
         facts.forget(RETIRED_DEFAULTS)
         facts.drop_dead_pins(_live_pin(store, _lockfile()))
-        facts.drop_owners(gone)
+        exists = _install_exists(store)
+        facts.drop_owners({state.name for state in gone if not exists(state.name)})
         keep = facts.entries_in_use()
         collect_partials(partials_dir)
         removed += _reclaim_set_aside(store)
@@ -637,7 +648,7 @@ def _gc_store(store, facts, *, gone=frozenset()) -> tuple[int, int]:
     return (removed, len(keep))
 
 
-def _store_garbage(store, facts, gone: set[str]) -> list[Path]:
+def _store_garbage(store, facts, gone: list[Path]) -> list[Path]:
     """What ``_gc_store`` would remove once the ``gone`` installs are, judged on a copy of facts."""
     from pm.defaults import RETIRED_DEFAULTS
     from pm.download_state import collect_partials
@@ -673,16 +684,14 @@ def _disk_size(path: Path) -> int:
 def _gc_dry_run(store, facts) -> int:
     from hermes_cli.runtime_state import collect_generations
     from pm.environments import install_state_dir, installs_root
-    from pm.install_states import GONE_CHECKOUT_MIN_AGE_SECONDS, collect_orphan_install_states
-    from pm.paths import repo_root
+    from pm.install_states import GONE_CHECKOUT_MIN_AGE_SECONDS, collect_orphan_install_states, recorded_checkout
     from pm.runtime import collect_runtime_generations
 
     orphans = collect_orphan_install_states(
         installs_root(), unused_for=GONE_CHECKOUT_MIN_AGE_SECONDS, dry_run=True)
-    plan = [(state, f"checkout {(state / 'inputs' / '.project-root').read_text(encoding='utf-8-sig').strip()} is gone")
-            for state in orphans]
+    plan = [(state, f"checkout {recorded_checkout(state)} is gone") for state in orphans]
     plan += [(path, "nothing references it") for path in (
-        *_store_garbage(store, facts, {state.name for state in orphans}),
+        *_store_garbage(store, facts, orphans),
         *collect_generations(repo_root(), dry_run=True),
         *collect_runtime_generations(install_state_dir(repo_root()) / "pm-runtime", dry_run=True))]
     total = 0
@@ -706,7 +715,7 @@ def cmd_gc(args) -> int:
         return _gc_dry_run(store, facts)
     # Orphans first: a deleted checkout's tool pins are released in this same pass.
     orphans = collect_orphan_install_states(installs_root(), unused_for=GONE_CHECKOUT_MIN_AGE_SECONDS)
-    removed, kept = _gc_store(store, facts, gone={state.name for state in orphans})
+    removed, kept = _gc_store(store, facts, gone=orphans)
     from hermes_cli.runtime_state import collect_generations
     from pm.environments import install_state_dir
     from pm.paths import repo_root

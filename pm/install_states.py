@@ -81,15 +81,18 @@ def _retention_seconds(data_root: Path) -> float | None:
     return days * 86400 if isinstance(days, (int, float)) and days > 0 else None
 
 
-def _is_orphan(state: Path, data_root: Path, retention: float | None) -> bool:
-    record = state / "inputs" / ".project-root"
-    if not state.is_dir() or not record.is_file():
-        return False
+def recorded_checkout(state: Path) -> str:
+    """The checkout path *state* records, "" without one. Only a line end is trimmed: a directory
+    name may end in a space, and a trimmed path would read as a missing checkout."""
     try:
-        root = record.read_text(encoding="utf-8-sig").strip()
+        return (state / "inputs" / ".project-root").read_text(encoding="utf-8-sig").rstrip("\r\n")
     except OSError:
-        return False
-    if not root or Path(root).exists():
+        return ""
+
+
+def _is_orphan(state: Path, data_root: Path, retention: float | None) -> bool:
+    root = recorded_checkout(state)
+    if not root.strip() or Path(root).exists():
         return False
     return _provably_deleted(Path(root), data_root) or (
         retention is not None and time.time() - _last_used(state) > retention)
@@ -124,6 +127,13 @@ def _install_lock(state: Path):
         except OSError:
             held = False
         yield held
+
+
+def _install_lock_held(state: Path) -> bool:
+    """Whether :func:`_install_lock` would find the lock taken, without creating its files."""
+    from hermes_cli.runtime_state import install_lock_paths, lock_file_held
+
+    return any(lock_file_held(path) for path in install_lock_paths(state))
 
 
 def _leased(state: Path, *, prune: bool = True) -> bool:
@@ -179,7 +189,7 @@ def collect_orphan_install_states(installs: Path, *, unused_for: float | None = 
         # Leases are only read: pruning one moves its dir's mtime, the clock _last_used reads,
         # and the real run after this one would then keep the state as just used.
         return [state for state in orphan_install_states(installs, unused_for=unused_for)
-                if not _leased(state, prune=False)]
+                if not _install_lock_held(state) and not _leased(state, prune=False)]
     data_root = installs.resolve().parent
     retention = _unused_limit(installs, unused_for)
     removed: list[Path] = []

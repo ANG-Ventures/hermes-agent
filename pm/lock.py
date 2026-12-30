@@ -351,17 +351,23 @@ class Facts:
         self._packages = packages
 
     def drop_owners(self, gone: set[str]) -> None:
-        """Remove the *gone* installs from every row's owners. A row keeps its last owners: an
-        empty list reads as "written before owners were recorded", which gc never judges dead."""
+        """Remove the *gone* installs from every row's owners.
+
+        A row left without one is kept only because this checkout's lock pins it (``drop_dead_pins``
+        ran first), so this checkout claims it: an empty list would read as "written before owners
+        were recorded", which gc never judges dead."""
         packages = _read(self.path, strict=True)["packages"]
         changed = False
         for fact in packages.values():
             for row in _tool_rows(fact):
                 owners = row.get("owners") or []
                 kept = [owner for owner in owners if owner not in gone]
-                if kept and kept != owners:
-                    row["owners"] = kept
-                    changed = True
+                if kept == owners:
+                    continue
+                if not kept:
+                    _record_install_state()
+                row["owners"] = kept or [install_owner()]
+                changed = True
         if changed:
             _write(self.path, {"schema": SCHEMA, "packages": packages})
         self._packages = packages

@@ -288,6 +288,72 @@ def test_pm_gc_dry_run_lists_the_real_run_and_changes_nothing(gc_home, capsys):
     assert not states["gone"].exists() and not (store / "solo-1").exists()
 
 
+@pytest.mark.parametrize("lock", [".install.lock", "locks/install.lock"])
+def test_pm_gc_dry_run_leaves_out_a_locked_install_and_its_tools(gc_home, capsys, lock):
+    from pm.cli import main
+
+    states, store = gc_home
+    path = states["gone"] / lock
+    path.parent.mkdir(exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    assert lock_fd(fd, wait=False)
+    try:
+        assert _gc(main, "--dry-run") == 0
+        assert "would remove 0 item(s)" in capsys.readouterr().out
+        assert _gc(main) == 0
+        assert states["gone"].is_dir() and (store / "solo-1").is_dir()
+    finally:
+        os.close(fd)
+
+
+def test_pm_gc_keeps_an_owner_another_install_root_still_holds(gc_home, tmp_path, monkeypatch, capsys):
+    """The store is shared by two homes and the same checkout key has state in both."""
+    from pm.cli import main
+
+    states, store = gc_home
+    other = tmp_path / "other" / "installs"
+    monkeypatch.setattr(pm.environments, "installs_root", lambda: other)
+    mine = _state(other, "gone", tmp_path / "scratch" / "gone")
+    _age(mine, 2)
+    before = (store / "facts.json").read_bytes()
+
+    assert _gc(main, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert f"would remove {mine} " in out and "would remove 1 item(s)" in out
+    assert _gc(main) == 0
+    assert not mine.exists() and states["gone"].is_dir()
+    assert (store / "facts.json").read_bytes() == before and (store / "solo-1").is_dir()
+
+
+def test_pm_gc_claims_a_pinned_row_whose_only_owner_is_gone(gc_home, monkeypatch, tmp_path):
+    from pm.cli import main
+    from pm.lock import Lockfile, install_owner
+
+    states, store = gc_home
+    lock = Lockfile(tmp_path / "pins.json")
+    lock.set_pin("solo", "1", {})
+    monkeypatch.setattr("pm.cli._lockfile", lambda: lock)
+    assert _gc(main) == 0
+    assert not states["gone"].exists() and (store / "solo-1").is_dir()
+    packages = json.loads((store / "facts.json").read_text(encoding="utf-8"))["packages"]
+    assert packages["solo"]["owners"] == [install_owner()]
+    # The claim is backed by state, so another checkout's gc honours it.
+    assert (states["present"].parent / install_owner() / "inputs" / ".project-root").is_file()
+
+
+@pytest.mark.platforms("posix")  # Windows drops a trailing space from a directory name
+def test_pm_gc_keeps_a_present_checkout_whose_name_ends_in_a_space(gc_home, tmp_path):
+    from pm.cli import main
+
+    states, _store = gc_home
+    root = tmp_path / "scratch" / "review "
+    root.mkdir()
+    state = _state(states["gone"].parent, "spaced", root)
+    _age(state, 2)
+    assert _gc(main) == 0
+    assert state.is_dir() and not states["gone"].exists()
+
+
 def _gc(main, *flags):
     """The real parser, in this process instead of the isolated PM runtime."""
     with pytest.MonkeyPatch.context() as patch:
