@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from persistence import AuthorityRefusal, JsonValue, PermanentStoreError, SessionId
+from persistence import AuthorityRefusal, JsonValue, PermanentStoreError, SessionId, TransientStoreError
 from persistence.authority.vocabulary import OwnerRule
 from persistence.conversation.sessions import TitleConflict, sanitize_title
 from persistence.gateway.hosted_rooms import (
@@ -33,6 +33,7 @@ from session_rules.hosted_rooms import (
 from session_rules.legacy_local import same_owner
 
 from .._backend import SQLiteStore, register_repository, translated
+from .._schema_ddl import DELETED_ROWS_PREFIX
 from .._state.common import key_prefix_range
 from ._hosted_rooms_common import _epoch, fenced_update as _fenced_update, table_exists
 from ._hosted_rooms_legacy_import import _copy_rows
@@ -602,6 +603,8 @@ class SQLiteHostedRoomRepository:
                 if row["title"] != title or row["source"] != "bot_room":
                     raise HostedRoomRefusal(_ROOM_SESSION_CONFLICT)
                 return session_id
+            if conn.execute("SELECT 1 FROM state_meta WHERE key=?", (DELETED_ROWS_PREFIX + session_id,)).fetchone():
+                raise TransientStoreError("the deleted chat of this group member is still being removed; try again in a few minutes")
             clean_title = sanitize_title(title)
             conflict = conn.execute(
                 "SELECT id FROM sessions WHERE title=? AND id!=?", (clean_title, session_id)).fetchone()

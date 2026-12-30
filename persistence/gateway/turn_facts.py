@@ -46,6 +46,10 @@ class TurnFactsRepository(Protocol):
 
     def get(self, turn_id: str) -> TurnFacts | None: ...
 
+    def execution(self, *, session_id: str, generation: int, head_admission_id: str) -> tuple[TurnFacts, int | None] | None:
+        """The claim's facts (even if ended) and transcript watermark, or None without a matching execution."""
+        ...
+
     def cut(self, *, before_epoch: int) -> list[TurnFacts]:
         """Unfinished executions owned by earlier epochs, oldest first. One a surviving worker still runs for
         this epoch or a later one is not cut."""

@@ -183,9 +183,13 @@ def spoken_steer_row(agent: Any, steer_text: str) -> dict[str, Any]:
 
 def flag_spoken_redirect(agent: Any, row: dict[str, Any]) -> dict[str, Any]:
     """The correction row of an applied redirect (``_drain_pending_redirect``), flagged a voice aside when
-    every joined correction was said aloud. A live voice restates the change itself: no note is added."""
+    every joined correction was said aloud. A live voice restates the change itself: no note is added.
+    It carries the platform message's inbound record, as a steer row does (t_a93e8c07)."""
+    from agent.interrupt_control import redirect_row_display_metadata
+    if meta := redirect_row_display_metadata(agent, row["content"]):
+        row["display_metadata"] = meta
     if spoken_mode(vars(agent).get("_redirect_last_drain_voices") or [None]):
-        row["display_metadata"] = {VOICE_ASIDE_DISPLAY_METADATA_KEY: True}
+        row["display_metadata"] = {**(row.get("display_metadata") or {}), VOICE_ASIDE_DISPLAY_METADATA_KEY: True}
     return row
 
 

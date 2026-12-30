@@ -46,7 +46,8 @@ def configured_update(source_launch, tmp_path, monkeypatch):
     # offline while exercising the real selected-environment launch boundary.
     for path in repository.iterdir():
         if (path.name in {"hermes_cli", "hermes_sdk", "gateway", "agent", "tools", "browser", "plugins", "pm", "hermes_platform", "providers", "utils",
-                          "persistence", "session_rules", "speech", "approval", "bots", "terminal_backends", "hermes_agent"}
+                          "persistence", "session_rules", "speech", "approval", "bots", "terminal_backends", "hermes_agent",
+                          "fabric"}
                 or path.suffix == ".py"):
             if (root / path.name).exists():
                 # source_launch already stubs hermes_cli/source_completion.py; link the rest of that
@@ -59,6 +60,7 @@ def configured_update(source_launch, tmp_path, monkeypatch):
     def build_in_child():
         script = (
             "import json, sys; from pathlib import Path\n"
+            "import hermes_logging; hermes_logging.setup_logging()\n"  # as the real child's hermes_cli.main does
             "from hermes_cli import source_build\n"
             "source_build.source_build_env = lambda **kwargs: {}\n"
             "source_build.prepare_source_dependencies = lambda *args, **kwargs: None\n"
@@ -108,6 +110,23 @@ def test_update_names_missing_configured_features_from_selected_child(configured
     build()
     assert "fail to load them on restart" not in capfd.readouterr().out
     assert runtime_facts_path(root).read_bytes() == facts
+
+
+@pytest.mark.platforms("posix")
+def test_update_says_when_the_platform_check_cannot_run(configured_update, capfd):
+    """A first-party import failing inside the check used to drop every platform row in silence."""
+    root, _, _, config, build = configured_update
+    skipped = "Check for missing platform packages skipped"
+    build()
+    assert skipped not in capfd.readouterr().out
+
+    (root / "fabric").unlink()  # reached by the check's own import chain
+    build()  # check=True: the update child still exits 0
+    out = capfd.readouterr().out
+    assert [line for line in out.splitlines() if skipped in line] == [f"  ⚠ {skipped}: cannot import fabric"]
+    assert "MCP servers" in out and "TARGET=" in out
+    log = (config.parent / "logs" / "errors.log").read_text(encoding="utf-8")
+    assert "configured-platform dependency check skipped: No module named 'fabric'" in log
 
 
 @pytest.mark.platforms("posix")

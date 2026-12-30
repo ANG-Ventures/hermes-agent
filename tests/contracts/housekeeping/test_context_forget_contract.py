@@ -1,0 +1,40 @@
+"""Contract cases for ``context_forget_due`` and ``settle_context_forget``: which deleted chats the context engine's own store may still hold."""
+
+from __future__ import annotations
+
+from persistence.conversation.sessions import NewSession
+
+
+def _chats(store, *session_ids):
+    for session_id in session_ids:
+        store.sessions.create(NewSession(session_id=session_id, source="cli"))
+
+
+def test_a_users_delete_is_owed_until_it_is_settled(backend, scope_a, tmp_path):
+    store = backend.open(scope_a)
+    _chats(store, "a", "b", "kept")
+    assert store.maintenance.context_forget_due() == {}
+    store.sessions.delete("a", media_root=str(tmp_path))
+    first = store.maintenance.context_forget_due()
+    assert set(first) == {"a"}
+    store.sessions.delete_many(["b"], media_root=str(tmp_path))
+    # CONTRACT: settling takes off only what an earlier read named.
+    store.maintenance.settle_context_forget(first)
+    assert set(store.maintenance.context_forget_due()) == {"b"}
+
+
+def test_a_token_of_an_earlier_delete_settles_nothing(backend, scope_a, tmp_path):
+    store = backend.open(scope_a)
+    _chats(store, "a")
+    store.sessions.delete("a", media_root=str(tmp_path))
+    store.maintenance.settle_context_forget({"a": "another delete"})
+    assert set(store.maintenance.context_forget_due()) == {"a"}
+
+
+def test_a_sweep_owes_nothing(backend, scope_a, tmp_path):
+    # CONTRACT: housekeeping leaves the context engine's store as it is.
+    store = backend.open(scope_a)
+    _chats(store, "empty")
+    store.sessions.end("empty", "done")
+    assert store.sessions.delete_empty(media_root=str(tmp_path)) == ("empty",)
+    assert store.maintenance.context_forget_due() == {}

@@ -561,6 +561,7 @@ async def test_goal_continuation_ahead_is_passed_over_like_a_wake(rig):
     system item, so the person's follow-up behind it still joins the live turn."""
     runner, adapter, *_ = rig
     goal = _text("[Continuing toward your standing goal]\nGoal: ship it", "g1")
+    goal.wake_kind = "goal"
     runner._queue_or_replace_pending_event(SK, goal)
     await _arrive(runner, _text("person text", "m2"))
     agent = _Agent()
