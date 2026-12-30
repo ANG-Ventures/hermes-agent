@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional
 
 from agent.i18n import t
+from gateway.inbound_record import share_as_stored
 from gateway.kanban_artifact_delivery import deliver_artifacts
 from gateway.kanban_watchers_common import (
     _acquire_singleton_lock,
@@ -1967,7 +1968,7 @@ class GatewayKanbanWatchersMixin:
             profile=profile or None,
             scope_id=identity.scope_id or None,
         )
-        return source, identity
+        return share_as_stored(self, source), identity
 
     async def _deliver_control_wake(self, params: dict) -> dict:
         """Run one cross-process wake (control-socket ``wake`` verb).

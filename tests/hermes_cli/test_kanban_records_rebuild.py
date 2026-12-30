@@ -1,6 +1,7 @@
 """D1 A6: exercise the CLI, the hold reader and the actual snapshot restore."""
 import json
 import sqlite3
+import time
 from contextlib import closing
 
 import pytest
@@ -330,3 +331,192 @@ def test_named_without_default(tmp_path, monkeypatch):
         assert _cli(*args) == _cli(*args, '--apply') == 0
         assert c.execute('SELECT held_head FROM pr_holds').fetchone()[0] == A
         assert not kb.kanban_db_path(board='default').exists()
+
+
+# --- the GitHub lookups: pace, retry, resume, --since -------------------------------------------------
+
+class GitHub:
+    """The stub lookup: ``answer(number)`` gives the state, None for a failed lookup."""
+
+    def __init__(self, monkeypatch, answer=lambda number: 'MERGED'):
+        self.asked, self.answer = [], answer
+        monkeypatch.setattr(kanban_open_pr, 'query_pr_state', self.query)
+
+    def query(self, repo, number):
+        self.asked.append(number)
+        state = self.answer(number)
+        return state and {'state': state}
+
+
+def owned(c, numbers, status='done', closed=None):
+    """One card per PR number, each with a run that handed that PR back."""
+    out = []
+    for number in numbers:
+        tid = kb.create_task(c, title=f'card {number}')
+        c.execute("INSERT INTO task_runs(task_id,profile,status,started_at,metadata) VALUES(?,'builder','done',1,?)",
+                  (tid, json.dumps({'own_prs': [f'{PR[:-2]}{number}']})))
+        c.execute('UPDATE tasks SET status=?,completed_at=? WHERE id=?', (status, closed, tid))
+        out.append(tid)
+    return out
+
+
+def recorded(c):
+    return sorted(r[0] for r in c.execute('SELECT number FROM card_prs'))
+
+
+@pytest.fixture
+def quick(monkeypatch):
+    from hermes_cli import kanban_records_rebuild as records
+    monkeypatch.setattr(records, '_BACKOFF_S', 0.001)
+
+
+def test_lookups_keep_to_the_rate(board, monkeypatch):
+    c, _ = board
+    owned(c, range(20, 31))
+    github = GitHub(monkeypatch)
+    begun = time.monotonic()
+    assert rebuild('--apply', '--rate', '600') == 0
+    assert time.monotonic() - begun >= 1.0 and len(github.asked) == 11   # ten gaps of 0.1 s
+
+
+@pytest.mark.parametrize('rate', ['0', '-1', 'nan', 'inf', 'fast'])
+def test_rate_must_be_positive(board, rate):
+    with pytest.raises(SystemExit):
+        rebuild('--rate', rate)
+
+
+def test_failed_lookup_is_retried(board, monkeypatch, quick, capsys):
+    c, _ = board
+    owned(c, range(20, 25))
+    github = GitHub(monkeypatch, lambda n: None if n == 22 and github.asked.count(22) < 3 else 'MERGED')
+    assert rebuild('--apply', '--rate', '60000') == 0
+    assert 'asked 5, reused 0, failed 0, not reached 0 (7 requests' in capsys.readouterr().out
+    assert recorded(c) == [20, 21, 22, 23, 24]
+
+
+def test_unanswered_pr_writes_nothing_and_the_next_run_asks_only_for_it(board, monkeypatch, quick, capsys):
+    c, _ = board
+    owned(c, range(20, 25))
+    github = GitHub(monkeypatch, lambda n: None if n == 22 else 'MERGED')
+    assert rebuild('--apply', '--rate', '60000') == 1
+    said = capsys.readouterr()
+    assert 'asked 5, reused 0, failed 1, not reached 0' in said.out and '#22' in said.err
+    assert not recorded(c)
+    github.asked, github.answer = [], lambda n: 'MERGED'
+    assert rebuild('--apply', '--rate', '60000') == 0
+    assert github.asked == [22] and recorded(c) == [20, 21, 22, 23, 24]
+    assert 'asked 1, reused 4, failed 0' in capsys.readouterr().out
+
+
+def test_outage_stops_asking(board, monkeypatch, quick, capsys):
+    c, _ = board
+    owned(c, range(20, 80))
+    github = GitHub(monkeypatch, lambda n: None)
+    assert rebuild('--rate', '60000') == 1
+    assert 8 <= len(github.asked) < 60
+    assert 'reused 0' in capsys.readouterr().out
+
+
+def test_interrupted_run_on_a_copy_resumes(board, tmp_path, monkeypatch, capsys):
+    c, _ = board
+    owned(c, range(20, 40))
+    path = tmp_path / 'copy.db'
+    with closing(sqlite3.connect(path)) as copy:
+        c.backup(copy)
+
+    def stop(number):
+        if number == 30:
+            raise KeyboardInterrupt
+        return 'MERGED'
+
+    github = GitHub(monkeypatch, stop)
+    args = ('--into', str(path), '--apply', '--rate', '6000')
+    assert rebuild(*args) == 130
+    kept = tmp_path / 'copy.db.pr-lookups.jsonl'
+    answered = {json.loads(line)['number'] for line in kept.read_text().splitlines()}
+    assert answered and 30 not in answered
+    with kept.open('a') as file:
+        file.write('{"repo": "ang-ventures/hermes-agent", "num')   # killed inside a write
+    capsys.readouterr()
+    github.asked, github.answer = [], lambda n: 'MERGED'
+    assert rebuild(*args) == 0
+    assert set(github.asked) == set(range(20, 40)) - answered and len(github.asked) == 20 - len(answered)
+    assert f'asked {20 - len(answered)}, reused {len(answered)}, failed 0' in capsys.readouterr().out
+    with closing(sqlite3.connect(path)) as copy:
+        assert recorded(copy) == list(range(20, 40))
+        copy.execute('DELETE FROM card_prs')
+        copy.commit()
+    github.asked = []
+    assert rebuild(*args) == 0 and not github.asked
+
+
+def test_old_answer_is_reused_only_for_a_merged_pr(board, monkeypatch):
+    c, _ = board
+    owned(c, [20, 21])
+    old = [dict(repo='ang-ventures/hermes-agent', number=n, state=state, at=1) for n, state in ((20, 'MERGED'), (21, 'OPEN'))]
+    path = kb.kanban_db_path()
+    path.with_name(path.name + '.pr-lookups.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in old))
+    github = GitHub(monkeypatch)
+    assert rebuild('--apply') == 0
+    assert github.asked == [21]
+
+
+def test_pr_merged_after_its_answer_was_kept_is_recorded_as_merged(board, monkeypatch):
+    c, _ = board
+    owned(c, [20, 21])
+    github = GitHub(monkeypatch, lambda n: 'OPEN' if n == 20 else 'MERGED')
+    assert rebuild('--rate', '6000') == 0   # the preview keeps OPEN for #20
+    github.asked, github.answer = [], lambda n: 'MERGED'
+    assert rebuild('--apply', '--rate', '6000') == 0
+    assert github.asked == [20]
+    assert [r[0] for r in c.execute('SELECT end_reason FROM card_prs')] == ['merged', 'merged']
+
+
+def test_pr_merged_during_the_lookups_is_recorded_as_merged(board, monkeypatch):
+    c, _ = board
+    owned(c, [20, 21])
+    github = GitHub(monkeypatch, lambda n: 'OPEN' if n == 20 and 21 not in github.asked else 'MERGED')
+    assert rebuild('--apply', '--rate', '600') == 0
+    assert github.asked == [20, 21, 20]
+    assert [r[0] for r in c.execute('SELECT end_reason FROM card_prs')] == ['merged', 'merged']
+
+
+def test_pr_handed_back_during_the_lookups_is_asked_too(board, monkeypatch):
+    c, _ = board
+    owned(c, [20])
+    late = []
+
+    def answer(number):
+        if not late:
+            late.append(number)
+            with kb.connect_closing() as other:
+                owned(other, [21])
+        return 'MERGED'
+
+    github = GitHub(monkeypatch, answer)
+    assert rebuild('--apply', '--rate', '6000') == 0
+    assert github.asked == recorded(c) == [20, 21]
+
+
+def test_since_takes_open_cards_and_cards_closed_from_that_date(board, monkeypatch):
+    c, _ = board
+    day = 1797321600   # 2026-12-15T08:00:00Z
+    owned(c, [20], closed=day - 1)
+    owned(c, [21], closed=day)
+    owned(c, [22], status='archived', closed=day - 1)
+    late, early = owned(c, [23, 24], status='archived')   # archived without ever being done
+    for tid, at in ((late, day + 5), (early, day - 5)):
+        c.execute("UPDATE task_status_audit SET changed_at=? WHERE task_id=? AND new_status='archived'", (at, tid))
+    owned(c, [25], status='ready')
+    for tid, in c.execute("SELECT id FROM tasks WHERE title LIKE 'card %'").fetchall():
+        post(c, tid, 'OPERATOR OVERRIDE: round cap')
+    github = GitHub(monkeypatch)
+    assert rebuild('--apply', '--since', '2026-12-15T08:00:00+00:00', '--rate', '6000') == 0
+    assert sorted(github.asked) == recorded(c) == [21, 23, 25]
+    assert c.execute('SELECT count(*) FROM decisions').fetchone()[0] == 3
+
+
+@pytest.mark.parametrize('args', [('--since', 'last week'), ('--since', '2026-12-15', '--open-cards')])
+def test_since_refuses(board, args):
+    with pytest.raises(SystemExit):
+        rebuild(*args)

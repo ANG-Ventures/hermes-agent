@@ -367,17 +367,34 @@ def check_respawn_guard(
     #    comment means the open PR is the fix-round target, not duplicate
     #    work. Worker dependency_wait followed by promotion grants the same
     #    one-shot continuation. Both are consumed by the next spawn.
+    from hermes_cli import kanban_open_pr as op, kanban_records_prs as prs, record_switch
+
+    mode = record_switch.mode("prs")
+    owned = {}
+    last_link = 0
+    if mode != "off":
+        for link in prs.prs_for_card(task_id, conn=conn):
+            if link.role == prs.IMPLEMENTS:
+                last_link = max(last_link, link.created_at)
+                owned[(link.repo, link.number)] = f"https://github.com/{link.repo}/pull/{link.number}"
     pr_urls: list[str] = []
     newest_pr_comment_at = 0
+    owned_comment_id = 0
     assignee_row = conn.execute(
         "SELECT assignee FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
     assignee = str(assignee_row["assignee"] or "") if assignee_row else ""
     for commented_at, c in _rows_since(conn, "task_comments", task_id, now - _RESPAWN_GUARD_PR_WINDOW,
-                                       cols=", body, author", unreadable=now):  # duplicate-PR risk: fail closed
+                                       cols=", body, author, id", unreadable=now):  # duplicate-PR risk: fail closed
         body = _kb._lossy_text(c["body"]) or ""
         found = [match.group(0) for match in _RESPAWN_GUARD_PR_URL_RE.finditer(body)]
+        if mode == "on":
+            # Comments still date handoffs, but an unrelated mention cannot
+            # supersede a send-back or nominate work for automatic landing.
+            found = [url for url in found if (key := _kb._parse_github_pr_url(url))
+                     and prs._key(*key) in owned]
         if found:
+            owned_comment_id = max(owned_comment_id, c["id"])
             pr_urls.extend(found)
             # Only the assignee's own PR comment (or the kernel's completion
             # routing comment, author ``kanban``) can supersede a handoff: the
@@ -387,8 +404,21 @@ def check_respawn_guard(
             # active_pr and paged #alerts (t_da538470).
             if c["author"] in {assignee, "kanban"} - {""}:
                 newest_pr_comment_at = max(newest_pr_comment_at, commented_at)
+    if mode == "on":
+        newest_pr_comment_at = max(newest_pr_comment_at, last_link)
+        pr_urls = list(owned.values())
+    elif mode == "shadow":
+        legacy = set()
+        for url in pr_urls:
+            key = _kb._parse_github_pr_url(url)
+            legacy.add(f"https://github.com/{key[0].lower()}/pull/{key[1]}" if key else "unparseable")
+        op.compare_prs(task_id, "respawn_candidates", sorted(legacy), sorted(owned.values()))
     if pr_urls:
-        if _kb._unused_operator_intent_after_pr(conn, task_id):
+        if mode == "on":
+            resume = _kb._unused_operator_intent_after_pr(conn, task_id, (owned_comment_id, newest_pr_comment_at))
+        else:
+            resume = _kb._unused_operator_intent_after_pr(conn, task_id)
+        if resume:
             return finish(None)
         # A handoff AFTER the assignee's newest PR comment (operator reassign
         # to a different profile, reviewer changes_requested, a ``sendback``
@@ -413,7 +443,11 @@ def check_respawn_guard(
             if state in {"MERGED", "CLOSED"}:
                 continue
             # Another card's PR mentioned here is not this card's work.
-            if _kb._pr_belongs_to_other_card(repo, number, task_id):
+            row_owned = prs._key(repo, number) in owned
+            other = mode != "on" and _kb._pr_belongs_to_other_card(repo, number, task_id)
+            if mode == "shadow":
+                op.compare_prs(task_id, "respawn_other", other, not row_owned)
+            if other:
                 continue
             health = _kb._PR_MERGE_HEALTH_CACHE.get((repo.lower(), int(number))) or {}
             merge_state = health.get("merge_state")
@@ -435,10 +469,10 @@ def check_respawn_guard(
                     pr=f"https://github.com/{repo}/pull/{number}",
                     pr_state=state or "unknown",
                     hold=hold,
-                    # Only a PR whose head branch names THIS card may be
-                    # landed automatically (Prism #1545 cd0457757028).
-                    pr_owned=_kb._pr_owned_by_card(repo, number, task_id),
+                    pr_owned=row_owned if mode == "on" else _kb._pr_owned_by_card(repo, number, task_id),
                 )
+                if mode == "shadow":
+                    op.compare_prs(task_id, "respawn_owned", detail["pr_owned"], row_owned)
                 if merge_state:
                     detail["merge_state"] = merge_state
                 if fixable is not None:

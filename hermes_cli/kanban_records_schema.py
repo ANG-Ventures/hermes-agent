@@ -68,6 +68,15 @@ CREATE TABLE IF NOT EXISTS review_cycles (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_review_cycles_open ON review_cycles(task_id) WHERE closed_at IS NULL;
 
+-- Separate because older readers construct ReviewCycle from SELECT *.
+-- No row for this cycle means the assignment source is unknown.
+CREATE TABLE IF NOT EXISTS review_assignments (
+    task_id      TEXT PRIMARY KEY,
+    cycle_id     INTEGER,
+    event_id     INTEGER,
+    in_review    INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS pr_verdicts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id      TEXT NOT NULL,
@@ -337,7 +346,7 @@ COLUMNS = (
 )
 
 # Rows keyed by a card's ``task_id``: they go with the card when it is hard-deleted.
-CARD_TABLES = ("card_prs", "review_cycles", "pr_verdicts", "decisions", "close_conditions", "pr_holds",
+CARD_TABLES = ("card_prs", "review_cycles", "review_assignments", "pr_verdicts", "decisions", "close_conditions", "pr_holds",
                "task_waits", "task_attrs", "run_workers", "owed_wakes")
 
 

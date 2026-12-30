@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Set, Tuple
 
-from sqlite_support import read_only_db_uri
+from sqlite_support import name_holder_pid, read_only_db_uri
 from storage_errors import is_sqlite_lock_error
 
 try:  # Hard dependency, but tolerate scaffold-phase imports before pip install.
@@ -53,7 +53,9 @@ def _read_proc_argv(pid: int) -> Optional[list[str]]:
 
 
 def describe_holder_pid(pid: int) -> str:
-    """``PID 123 (hermes gateway run)`` for operator-facing holder lists; /proc argv first, psutil elsewhere."""
+    """``PID 123 (hermes gateway run)``; /proc argv first, psutil elsewhere. The arguments can hold a password, so only
+    for text that stays on the operator's terminal: each caller has a row in ``scripts/check_holder_pid_callers.py``.
+    Everything else uses :func:`sqlite_support.name_holder_pid`."""
     argv = _read_proc_argv(pid)
     if argv is None and psutil is not None:
         try:
@@ -613,7 +615,7 @@ def held_store_refusal(db_path: Path, *, command: str, force_hint: Optional[str]
         else:
             by_pid.setdefault(pid, set()).add(Path(target.removesuffix(" (deleted)")).name)
     lines = [f"Refusing `hermes sessions {command}`: another process is using {db_path}."]
-    lines += [f"  {describe_holder_pid(pid)}: {', '.join(sorted(by_pid[pid]))}" for pid in sorted(by_pid)]
+    lines += [f"  {name_holder_pid(pid)}: {', '.join(sorted(by_pid[pid]))}" for pid in sorted(by_pid)]
     if unknown:
         lines.append(f"  cannot prove the database is quiet (holder scan incomplete: {unknown[0][:120]})")
     profile_arg = profile_cli_selector()

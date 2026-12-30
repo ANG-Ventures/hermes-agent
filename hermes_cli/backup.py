@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -1492,10 +1493,16 @@ def run_import(args) -> Optional[int]:
             for pname in gw_profiles:
                 print(f"  hermes -p {pname} gateway install")
 
-        external.unless_rerun(_revive_gateway_after_import, hermes_root)  # a running gateway refuses that run
+        # One rule: an import that did not finish starts nothing. A gateway would run on what it left behind (this
+        # agent's old cron jobs, half a restore) and refuse the next run. Resuming the s6 gateway that
+        # ``gateway_paused`` stopped is separate: it was running before.
         if errors:
+            if not external.rerun:  # else the same import comes first
+                print("This import did not finish, so it did not start a stopped gateway. To start one on what is "
+                      "here now: hermes gateway start")
             print(external.incomplete(len(errors), args, zip_path))
             return 1
+        _revive_gateway_after_import(hermes_root)
         print("Done. Your Hermes configuration has been restored.")
 
 
@@ -2063,12 +2070,14 @@ def _create_quick_snapshot_locked(
                 # it) and name the db as failed, so a restore keeps the live rows instead of
                 # reading this as a json-only snapshot (72fe227c70de).
                 failed_dbs.append(_CRON_RUNTIME_REL)
-                print(f"  ⚠ Snapshot: cron runtime db NOT captured (jobs.json only): {exc}")
+                kept = "this snapshot holds no cron jobs"
                 try:
                     if store_pair.capture_definitions(home, staging_dir / store_pair.CRON_DIR):
                         manifest[_CRON_JOBS_REL] = (staging_dir / _CRON_JOBS_REL).stat().st_size
+                        kept = "jobs.json only"
                 except (store_pair.PairRefused, OSError, RuntimeError) as exc2:
                     logger.warning("Could not snapshot %s: %s", _CRON_JOBS_REL, exc2)
+                print(f"  ⚠ Snapshot: cron runtime db NOT captured ({kept}): {exc}")
             continue
         src = home / rel
         if not src.exists():
@@ -2396,9 +2405,9 @@ def restore_cron_jobs_if_emptied(
         hermes_home: Override for the Hermes home directory (tests).
 
     Returns:
-        ``None`` when no action was taken (the common, healthy path). On a
-        successful restore, a dict ``{"restored": True, "job_count": N,
-        "snapshot_id": ...}`` so the caller can warn the user.
+        ``None`` when nothing was lost (the common, healthy path). On a restore, ``{"restored": True,
+        "job_count": N, "snapshot_id": ...}``. When jobs were lost and could NOT be put back,
+        ``{"restored": False, "lost": N, "reason": ..., "snapshot_id": ...}``: the caller must tell the user.
     """
     if not snapshot_id:
         return None
@@ -2433,11 +2442,9 @@ def restore_cron_jobs_if_emptied(
                 encoding="utf-8-sig"))
         store_pair.restore(snap_path.parent, home, db_failed=_snapshot_cron_db_failed(meta),
                            root=_quick_snapshot_root(home) / snapshot_id)
-    except (OSError, ValueError, RuntimeError) as exc:
-        logger.error(
-            "Cron jobs were emptied during update but auto-restore failed: %s", exc
-        )
-        return None
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        logger.error("Cron jobs were emptied during update but auto-restore failed: %s", exc)
+        return {"restored": False, "lost": snap_count - live_count, "reason": str(exc), "snapshot_id": snapshot_id}
 
     logger.warning(
         "Restored %d cron job(s) from pre-update snapshot %s "
@@ -2673,8 +2680,8 @@ def restore_cron_jobs_all_profiles(
     :func:`create_pre_update_snapshots_all_profiles`. Each profile's live
     ``cron/jobs.json`` is compared against ITS OWN snapshot — restores are
     same-generation by construction (the snapshot was taken minutes ago by
-    this update run). Returns one result dict per restored profile, each
-    with a ``profile`` key added. Never raises.
+    this update run). Returns one result dict per profile that lost jobs (``restored`` False: not
+    put back), each with a ``profile`` key added. Never raises.
     """
     restored: list[dict[str, Any]] = []
     if not profile_snapshots:

@@ -203,7 +203,7 @@ def before_store_publish(fn: Callable[[], None]):
 
 def held_db_message(db: Path, waited_seconds: float, *, action: str = "restore") -> str:
     """Why *action* could not use *db* for *waited_seconds*, naming the processes that have it open and what to do."""
-    from sqlite_support import describe_holder_pid
+    from sqlite_support import name_holder_pid
 
     try:
         admin = open_store_admin(db)
@@ -211,7 +211,7 @@ def held_db_message(db: Path, waited_seconds: float, *, action: str = "restore")
     except Exception as exc:  # health: allow BLE001 -- who holds it is extra; failing to find out must not replace the refusal
         logger.warning("Could not look up what holds %s: %s", db, exc)
         holders = []
-    named = ", ".join(describe_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
+    named = ", ".join(name_holder_pid(pid) for pid in sorted({pid for pid, _ in holders if pid > 0}))
     who = f"another process holds the database: {named}" if named else "a process that could not be named holds the database"
     return (f"{db} stayed locked for {waited_seconds:g} s: {who}. Stop it (a gateway: `hermes gateway stop`) "
             f"and run the {action} again")
@@ -963,11 +963,6 @@ class ExternalPlan:
         reason = _RERUN_REASON.format("s" if len(arrived) > 1 else "", ", ".join(f"'{display_text(n)}'" for n in arrived))
         lines = {self.refusal(m, self.refused[m]): self.refusal(m, reason) for m in self.undeclared}
         return replace(self, rerun=self.undeclared, arrived=arrived), [lines.get(line, line) for line in errors]
-
-    def unless_rerun(self, step: Callable[..., None], *args: Any) -> None:
-        """Run ``step`` unless the import has to run again; that run does it."""
-        if not self.rerun:
-            step(*args)
 
     def incomplete(self, skipped: int, args: Any, archive: Path) -> str:
         """The closing lines of an import that did not restore ``skipped`` members: how to run it again

@@ -292,6 +292,7 @@ class MemoryManager:
         # construction path keeps writing.
         self._agent_context = "primary"
         self._chat_type = ""  # of the chat this agent answers in; "" outside a messaging chat
+        self._chat_shared = False  # a turn said several people write there: a group DM has chat_type "dm"
         self._history: SessionHistory | None = None
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
@@ -325,7 +326,7 @@ class MemoryManager:
         provider to keep. Asked at every hand-off, so an edit of the config reaches running chats. Recall is not
         gated, nor is a save the agent makes with a memory tool. The config is the bound profile's: a caller may name
         that profile by its secret scope alone (``caller_scope``), with the process's own home still active."""
-        return self._chat_type not in ("", "dm") and not in_owner_home(self._bound_scope, group_memory_capture)()
+        return (self._chat_shared or self._chat_type not in ("", "dm")) and not in_owner_home(self._bound_scope, group_memory_capture)()
 
     def _tool_call_keywords(self, provider: MemoryProvider) -> Optional[frozenset[str]]:
         """The keywords ``provider.handle_tool_call`` declares; None when it takes any (``**kwargs``, or
@@ -629,6 +630,7 @@ class MemoryManager:
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
         verbatim in a provider's store (#115104).
         """
+        self._chat_shared = self._chat_shared or bool(turn_shared)
         if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
         providers = list(self._providers)

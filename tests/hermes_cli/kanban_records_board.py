@@ -10,6 +10,7 @@ from pathlib import Path
 D1_TABLES = {
     "card_prs": "id task_id repo number role source base_ref run_id created_at ended_at end_reason",
     "review_cycles": "id task_id implementer reviewer opened_at open_event closed_at close_event outcome",
+    "review_assignments": "task_id cycle_id event_id in_review",
     "pr_verdicts": "id task_id cycle_id repo number head_sha base_sha verdict kind by_actor proof read_event "
                    "override_why record comment_id event_id grant_id run_id created_at",
     "decisions": "id task_id kind subject value target reason repo number head_sha by_actor proof source_msg "

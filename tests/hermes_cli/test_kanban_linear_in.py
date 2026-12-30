@@ -118,7 +118,7 @@ def test_q1_local_validation_refusal_reports_and_keeps_local_value(board, monkey
     conn, enr = board
     tid = _card(conn, enr)
 
-    def refuse(conn, fields):
+    def refuse(conn, fields, **_):
         raise ValueError("synthetic validation refusal")
     import hermes_cli.kanban_ruling_citation as rc
     monkeypatch.setattr(rc, "validate_fields", refuse)
@@ -378,10 +378,10 @@ def test_q7_rebuild_reads_from_cursor_zero_and_a_refused_card_never_aborts_the_o
     import hermes_cli.kanban_ruling_citation as rc
     real = rc.validate_fields
 
-    def refuse_dropped_wake(c, fields):      # stand-in for a local rule refusing the Linear text
+    def refuse_dropped_wake(c, fields, **kw):      # stand-in for a local rule refusing the Linear text
         if ("title", "wake condition dropped") in fields:
             raise ValueError("synthetic: wake condition missing")
-        return real(c, fields)
+        return real(c, fields, **kw)
     monkeypatch.setattr(rc, "validate_fields", refuse_dropped_wake)
     foreign = lin.RemoteIssue(issue_id=ISSUE_D, workspace_id=WS, team_id="team-other", updated_at=T0, actor=USER,
                               title="foreign team")

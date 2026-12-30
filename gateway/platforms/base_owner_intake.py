@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any, Optional
 
-from gateway import owner_reach
+from gateway import owner_reach, owner_receipts
 from gateway.config import Platform
 
 
@@ -26,6 +26,11 @@ class OwnerIntakeMixin:
     def read_intake(self, read: Callable[..., None], *args: Any) -> None:
         """Run ``read(*args)``, the adapter's own look at raw input. Never raises: a failure counts as a gap."""
         owner_reach.read_input(read, *args)
+
+    def read_receipts(self, reader: Callable[..., Iterable[dict]], raw: Any) -> None:
+        """Sign a receipt of each message of the owner in ``raw``, the platform's own event. Call it only where the
+        transport hands the event over, never with text or an event built here. Never raises."""
+        owner_receipts.read(self, reader, raw)
 
     def note_inbound(self, user_id: Any, kind: str, idle: float = 0.0) -> None:
         """Call where all input of the platform passes, before any filter, merge or queue. ``idle``: how many seconds

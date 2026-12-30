@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from contextvars import ContextVar
 from pathlib import Path
 import shutil
@@ -288,7 +289,10 @@ def test_a_numeric_user_line_publishes_the_launcher_by_uid(service_account, monk
         _uid_named_like_another(monkeypatch, account, uid, gid=os.getegid() if who == "this-uid" else 0)
     repo, _home, _interpreter = fixture_tree(account, monkeypatch)
     unit = gw.get_systemd_unit_path(system=True)
-    unit.write_text(unit.read_text().replace(f"User={home_tests.SERVICE_USER}\n", f"User={uid}\n"))
+    # The unit was installed from the test checkout; this one is *repo*'s.
+    installed = re.sub(r"^ExecStart=.*$", f'ExecStart="{repo}/.hermes/bin/hermes" "gateway" "run"',
+                       unit.read_text(), flags=re.MULTILINE)
+    unit.write_text(installed.replace(f"User={home_tests.SERVICE_USER}\n", f"User={uid}\n"))
     monkeypatch.setenv("HOME", str(service_account.caller_home.parent))
     monkeypatch.setenv("HERMES_HOME", str(service_account.caller_home))
     monkeypatch.setattr(gw, "PROJECT_ROOT", repo)
