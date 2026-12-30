@@ -45,6 +45,8 @@ _KNOWN_PATH_FRAGMENTS = (
     "scoop",
     "WinGet",
 )
+# The part of each fragment that stays whole when a path is built from several strings.
+_FRAGMENT_WORDS = (".local", ".cargo", "homebrew", "LOCALAPPDATA", "scoop", "WinGet")
 
 # Runtimes Hermes provisions into HERMES_HOME and must therefore resolve
 # through a managed-aware helper rather than PATH.
@@ -260,7 +262,13 @@ def _findings() -> list[tuple[str, str, int]]:
     return found
 
 
-def _resolution_sites() -> set[tuple[str, str, str]]:
+def _may_hold_a_site(source: str) -> bool:
+    """A site names ``shutil`` and ``which``, or two path words; a file with neither is not parsed (all took 28 s)."""
+    return ("shutil" in source and "which" in source) or sum(word in source for word in _FRAGMENT_WORDS) >= 2
+
+
+@functools.cache
+def _resolution_sites() -> frozenset[tuple[str, str, str]]:
     """Return (path, symbol, kind) for the resolution sites under review."""
     sites: set[tuple[str, str, str]] = set()
     for path in _source_files():
@@ -271,13 +279,15 @@ def _resolution_sites() -> set[tuple[str, str, str]]:
             source = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        if not _may_hold_a_site(source):
+            continue
         try:
             tree = ast.parse(source)
         except SyntaxError:
             continue
         visitor = _ResolutionSiteVisitor(tree)
         sites.update((rel, symbol, kind) for symbol, kind in visitor.sites)
-    return sites
+    return frozenset(sites)
 
 
 def _resolution_allowlist() -> set[tuple[str, str, str]]:

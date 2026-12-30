@@ -13,6 +13,9 @@ import logging
 from contextlib import nullcontext
 from typing import Optional
 
+from gateway.config import Platform
+from gateway.relay.holder_switch import connects_elsewhere
+
 logger = logging.getLogger("gateway.run")
 
 # Outcome of this stop's home-channel broadcast, read by ``_stop_persist_exit_state``.
@@ -85,6 +88,16 @@ def settle_home_online_notice_debt(runner) -> None:
         from gateway import restart_loop_guard as rlg
         rlg.record_notice_delivered()
     runner._home_notice_loop_checked = False
+
+
+class _ThroughHolder:
+    """``send`` to a chat of *platform* through *relay*, the adapter that is the link to the platform's holder."""
+
+    def __init__(self, relay, platform) -> None:
+        self._relay, self._platform = relay, platform
+
+    async def send(self, chat_id: str, content: str, metadata=None):
+        return await self._relay.send_for_platform(self._platform, chat_id, content, metadata=metadata)
 
 
 class GatewayHomeShutdownNoticeMixin:
@@ -199,6 +212,11 @@ class GatewayHomeShutdownNoticeMixin:
             if not home or not home.chat_id:
                 continue
             adapter = (self.adapters if profile is None else profile_adapters.get(profile) or {}).get(platform)  # ty: ignore[missing-attribute]
+            if adapter is None and profile is None and connects_elsewhere(platform_cfg):
+                # A holder has this platform's connection: its home is told through the link to it. No adapter
+                # of the platform's own is here, and the stop said nothing, nor the next start "online".
+                relay = self.adapters.get(Platform.RELAY)  # ty: ignore[missing-attribute]
+                adapter = _ThroughHolder(relay, platform) if relay is not None else None
             if adapter is None or not self._notice_allowed(platform, "home channel", platform_cfg):  # ty: ignore[missing-attribute]
                 continue
             dedup_key = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)

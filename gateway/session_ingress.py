@@ -228,6 +228,33 @@ def cancel_owed_reply(authority, route):
     return stopped
 
 
+def _end_with_adapter(adapter, send):
+    """The teardown of *adapter* cancels the task *send*, as it does an adapter task's own send."""
+    if (sends := getattr(adapter, '_background_tasks', None)) is not None:
+        sends.add(send)
+        send.add_done_callback(sends.discard)
+
+
+async def stoppable_reply(runner, route, source, adapter, send):
+    """Await *send*, a reply that goes out inside its own turn (a follow-up is chained to it). Neither /stop, /new nor
+    the teardown of *adapter* cancels a claimed turn, so there *send* is a task of its own, which they cut as any other
+    reply's sender. True, as for a delivered reply, when one did, and the turn goes on: after /stop or /new nothing is
+    owed, after a teardown the next boot sends what the ledger still owes (``ReplySend``)."""
+    if not (route and executing_admission.get()):
+        return await send
+    from gateway.platforms.base_attachment_ledger import ReplySend
+    from gateway.session_authorities import active_authority
+    sender = ReplySend(send)
+    _owe(active_authority(runner), route, sender, source, asyncio.Event())
+    _end_with_adapter(adapter, sender)
+    try:
+        return await sender
+    except asyncio.CancelledError:
+        if (turn := asyncio.current_task()) is None or turn.cancelling():
+            raise
+        return True
+
+
 def _marker_adopters(authority):
     adopters = getattr(authority, 'marker_adopters', None)
     if adopters is None:
@@ -401,6 +428,8 @@ def pause_notice(authority, ref, reason):
     restart, or a head the preflight refused). Tell the platform user through the ordinary
     reply path: once per episode for a transient pause, else again on a later message every
     ``_PAUSE_RENOTIFY_INTERVAL_SECONDS``; messages in between are admitted silently."""
+    if reason == 'relay_link_down':
+        return None  # nothing reaches a chat whose link is down, and the message is answered when it is back
     live = authority.sessions[ref.session_id]
     now = time.monotonic()
     if live.pause_notified and (reason in _TRANSIENT_PAUSE_REASONS
@@ -474,9 +503,14 @@ async def _execute_claimed(authority, ref, row):
     native = row['admission_id'] in authority.native_waiters
     authority.native_waiters.discard(row['admission_id'])
     if 'native_text_v1' in row['payload']:
-        from gateway.session_ingress_context import relay_link_ready
-        await relay_link_ready(authority.runner, row['payload']['native_text_v1'].get('provenance'))
-        event = restore_native(row['payload'], authority.runner)
+        from gateway.session_ingress_context import RelayLinkDown, TurnNotStarted, relay_link_ready
+        try:
+            await relay_link_ready(authority.runner, row['payload']['native_text_v1'].get('provenance'))
+            event = restore_native(row['payload'], authority.runner)
+        except RelayLinkDown as down:
+            # Settled as failed here, the turn was lost for good: the connector has its ACK and never gives it
+            # again. Nothing of it has run, so the claim goes back to the queue.
+            raise TurnNotStarted(down) from down
     else:
         from gateway.session_ingress_media import restore_attachments
         text = row['payload']['text']
@@ -766,9 +800,7 @@ async def _send_settled(authority, admission_id, delivery):
     assert send is not None  # deliver_settled runs this as a task
     _owe(authority, getattr(event, '_reply_route', None) or session_key, send,
          getattr(event, 'source', None), asyncio.Event())
-    if (sends := getattr(adapter, '_background_tasks', None)) is not None:
-        sends.add(send)  # ended with the adapter, as an adapter task's own send is
-        send.add_done_callback(sends.discard)
+    _end_with_adapter(adapter, send)
     outcome, owed = ProcessingOutcome.FAILURE, False
     try:
         with await _execution_scope(authority, home), _adapter_turn(adapter, event):

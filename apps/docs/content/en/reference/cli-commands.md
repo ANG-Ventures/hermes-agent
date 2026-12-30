@@ -1217,11 +1217,11 @@ Create a zip archive of your Hermes configuration, skills, sessions, and data. T
 
 The backup uses SQLite's `backup()` API for safe copying, so it works correctly even when Hermes is running (WAL-mode safe).
 
-**Exit status:** `0` only when every selected file landed in the archive. If some files could not be added (`Backup incomplete: …`), the zip is kept so the rest can still be restored, but the command exits `1` — a cron or systemd timer will not report a partial archive as success, and `--keep` pruning is skipped so older complete archives survive. `2` means another backup was already running.
+**Exit status:** `0` only when every selected file landed in the archive. If some files could not be added, or a database in the archive fails SQLite's integrity check (`Backup incomplete: …`, each one named), the zip is kept so the rest can still be restored, but the command exits `1` — a cron or systemd timer will not report a partial archive as success, and `--keep` pruning is skipped so older complete archives survive. `2` means another backup was already running.
 
 **What's excluded from the zip:**
 
-- `*.db-wal`, `*.db-shm`, `*.db-journal` — SQLite's WAL / shared-memory / journal sidecars. The `*.db` file already got a consistent snapshot via `sqlite3.backup()`; shipping the live sidecars alongside it would let a restore see a half-committed state.
+- `*.db-wal`, `*.db-shm`, `*.db-journal`, and the same files beside a SQLite database under any other name — SQLite's WAL / shared-memory / journal sidecars. The database file already got a consistent snapshot via `sqlite3.backup()`; shipping the live sidecars alongside it would let a restore see a half-committed state.
 - `checkpoints/` — per-session trajectory caches. Hash-keyed and regenerated per session; wouldn't port cleanly to another install anyway.
 - `models/`, `runtimes/`, `node/` at the root of `~/.hermes` (and of each `profiles/<name>/`) — regenerable runtime downloads, often tens of GB. Deeper directories with the same names (a skill's `models/`) are kept.
 - Browser profiles: `browser-profile/` (the real-profile snapshot — copied Cookies / Login Data), `browser-profiles/` (live CDP profiles) at any depth, and `browser_profiles/` (the Browser Use CLI backend's Chromium user-data dir, with its own Login Data / Cookies) at the root of `~/.hermes` and of each `profiles/<name>/`. Credential stores that must never enter an archive; all are regenerated on the next launch.
@@ -1286,7 +1286,7 @@ hermes import <zipfile> [options]
 
 Restore a previously created Hermes backup into your Hermes home directory. All files in the archive overwrite existing files in your Hermes home; `--force` only skips the confirmation prompt that fires when the target already has a Hermes installation.
 
-A memory provider's files the backup carries from outside the Hermes home (the paths its `backup_paths()` names, such as `~/.honcho`) are restored only under paths that a memory provider installed on this machine declares (a declared path outside your home directory, or the home directory itself, never counts). Any other such file is left alone, listed under the import's warnings, and the import ends incomplete. On a new machine the first import installs the memory provider plugins the backup holds without running them. When it also left such files out, it names the plugin folders it added, leaves the gateway service stopped, and ends incomplete (exit status 1) saying that running the same import again may restore them, with the command to run (`hermes -p <profile> import --force -- <zipfile>`; under a custom `HERMES_HOME` root or on Windows, the instruction and the archive path). That second run loads the plugins as any start does, restores the files they declare and starts the gateway; files they do not declare stay listed under its warnings.
+A memory provider's files the backup carries from outside the Hermes home (the paths its `backup_paths()` names, such as `~/.honcho`) are restored only under paths that a memory provider installed on this machine declares (a declared path outside your home directory, or the home directory itself, never counts). Any other such file is left alone, listed under the import's warnings, and the import ends incomplete. On a new machine the first import installs the memory provider plugins the backup holds without running them. When it also left such files out, it names the plugin folders it added, leaves the gateway service stopped, and ends incomplete (exit status 1) saying that running the same import again may restore them, with the command to run (`hermes -p <profile> import --force -- <zipfile>`; under a custom `HERMES_HOME` root or on Windows, the instruction and the archive path). That second run loads the plugins as any start does, and restores the files they declare; files they do not declare stay listed under its warnings, and that run ends incomplete too.
 
 | Option | Description |
 |--------|-------------|
@@ -1321,7 +1321,7 @@ Inside the Docker image the gateway owns `state.db`, so a plain `hermes import` 
 
 **Exit status** for `--keep-host`: `Import refused; no files restored` appears only when it stopped before the first write (a linked folder, the undo point could not be written, the gateway would not pause). Any later failure lists what was not restored and prints the undo point again.
 
-**Exit status:** `1` when the archive is damaged — before anything is written, every member is decompressed once and its CRC checked; if any fail, the command prints `Error: backup archive is damaged (N member(s) …)` with the offending members and stops with the Hermes home untouched. Also `1` when any file from the archive could not be restored (listed under `Warnings (N files skipped)` and summarised as `Import incomplete: …`). The files that did land stay in place, but a script or the dashboard will not report a partial restore as success. Runtime files the import deliberately keeps from this machine (`gateway.pid`, `gateway_state.json`, …) and the older-backup session warning below do not change the exit status.
+**Exit status:** `1` when the archive is damaged — before anything is written, every member is decompressed once and its CRC checked; if any fail, the command prints `Error: backup archive is damaged (N member(s) …)` with the offending members and stops with the Hermes home untouched. Also `1` when any file from the archive could not be restored (listed under `Warnings (N files skipped)` and summarised as `Import incomplete: …`). The files that did land stay in place, but a script or the dashboard will not report a partial restore as success. An import that ends with `1` never starts a gateway that was stopped, because it would run on what the import left behind (the scheduled jobs it was to replace, for example): fix the cause and import again, or run `hermes gateway start` to go on with what is there. In the Docker image, `--keep-host` still starts the gateway it paused. Runtime files the import deliberately keeps from this machine (`gateway.pid`, `gateway_state.json`, …) and the older-backup session warning below do not change the exit status.
 
 ### SQLite databases
 
@@ -1380,9 +1380,31 @@ hermes cloud transfer --replace --new my-agent --yes
 
 ```bash
 hermes lcm bind-stored [--session ID | --all] [--apply]
+hermes lcm check-copy FILE
 ```
 
-Available when `context.engine` is `lcm`. Gives messages that `lcm.db` stored before the host's message ids their id, so
+Available when `context.engine` is `lcm`.
+
+`check-copy` checks both search indexes of a copy of this profile's `lcm.db`, for example the one in last night's
+backup. It prints `pass`, `fail` or `unchecked` per index and keeps the result for `/lcm doctor`, which shows it with the
+age of the copy's newest data, unless a check of newer data is on record. The copy is only read; the check needs a file
+system that can clone it (APFS, XFS, Btrfs) when it is over 64 MB, and write access to its folder.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | all pass |
+| 1 | an index failed |
+| 2 | refused: no such file, a live database, or not a readable copy, such as a backup that was cut short |
+| 3 | not checked, or the result was not kept |
+
+A nightly job must alarm on 1, 2 and 3. After 2 or 3 nothing new is on record, and `/lcm doctor` goes on showing the last
+result, which may be a pass.
+
+A live `lcm.db`, of this or another profile, is refused by path, symbolic link and hard link, also where a profile's `.env`
+sets `LCM_DATABASE_PATH`. A live file that is named only in another process's environment is not recognised: it is read and,
+above 64 MB, cloned. Name only files that no process writes.
+
+`bind-stored` gives messages that `lcm.db` stored before the host's message ids their id, so
 a resume finds them by id instead of by text. A resume does this by itself, except for a session with more than 20,000
 rows since its last compaction and for one with a message the host merged from several; this command searches those.
 

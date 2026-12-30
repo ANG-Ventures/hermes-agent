@@ -2164,13 +2164,12 @@ def _(rid, params: dict) -> dict:
         roots = [_spawn_tree_session_dir(session_id or "default")]
     entries: list[dict] = []
     for d in roots:
-        if indexed := _read_spawn_tree_index(d):
-            # Skip index entries whose snapshot file was manually deleted.
-            entries.extend(e for e in indexed if (p := e.get("path")) and Path(p).exists())
-        else:  # Legacy (pre-index) sessions: full scan, once per session until the next save.
-            entries.extend(
-                entry for p in d.glob("*.json")
-                if p.name != _SPAWN_TREE_INDEX and (entry := _legacy_spawn_tree_entry(p, d.name)) is not None)
+        # Not the index entries whose snapshot file is gone, but every snapshot the index does not name: one older than
+        # the index, or of a chat that shares the folder with a deleted one, whose delete took the index along.
+        indexed = [e for e in _read_spawn_tree_index(d) if (p := e.get("path")) and Path(p).exists()]  # ty: ignore[unresolved-reference]
+        named = {Path(e["path"]).name for e in indexed}  # ty: ignore[unresolved-reference]
+        entries += indexed + [entry for p in d.glob("*.json") if p.name not in named
+                              and (entry := _legacy_spawn_tree_entry(p, d.name)) is not None]
     entries.sort(key=lambda e: e.get("finished_at") or 0, reverse=True)
     return _ok(rid, {"entries": entries[:int(params.get("limit") or 50)]})
 

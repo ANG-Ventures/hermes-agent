@@ -1268,7 +1268,7 @@ def _classify_handback(kb: Any, conn: Any, r: Any, item: dict, pr_health: Option
         return {**item, "trigger": TRIGGER_HANDBACK, "reason": _clip(payload.get("summary"), 400)}
     # t_54f4fde6: a handback parked on the review-hold lane is no decision yet; the hand-off to the
     # operator writes a fresh review_requested that wakes as usual.
-    if kb.is_review_hold_assignee(payload.get("reviewer")):
+    if kb.review_on_hold(conn, r["task_id"], payload.get("reviewer")):
         return None
     verdict = handback_pr_verdict(kb, conn, {"id": r["task_id"], "result": r["result"]}, payload,
                                   r["run_id"], pr_health, memo)
@@ -1927,7 +1927,7 @@ async def tick(runner: Any, *, now: Optional[float] = None,
         card["items"] = _live_items(card, current, now)
         # t_3151f3fd: a routed review_deadman keeps the recipient the producer resolved
         card["home_sid"] = card.get("recipient") or str(current.get("session_id") or "")
-        card["title"] = current.get("title") or card.get("title") or ""
+        card["title"] = next((x for x in (current.get("title"), card.get("title")) if x and isinstance(x, str)), "")  # no BLOB
         if not card["items"] or await _posted_as_lines(runner, state, key, card, current, now):
             _expire_held(state, key, now)
             continue

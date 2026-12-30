@@ -767,6 +767,9 @@ def activate_dependencies(project_root: Path) -> None:
             inherited = os.environ.get("PYTHONPATH", "").split(os.pathsep)
             os.environ["PYTHONPATH"] = os.pathsep.join(
                 entry for entry in inherited if entry and Path(entry).resolve() not in rejected)
+            # The supervisor's own interpreter on another tree (a scratch copy) still needs its packages.
+            if Path(sys.prefix).resolve() == supervisor.resolve():
+                rejected.discard(site_packages(supervisor).resolve())
             sys.path[:] = [entry for entry in sys.path if Path(entry).resolve() not in rejected]
 
     state = install_state_dir(project_root)

@@ -1,4 +1,4 @@
-"""The deletion fence: retired-id checks, retirement of sessions with their receipts and routes."""
+"""The deletion fence: retired-id checks, retirement of sessions with their receipts and routes; clearing a transcript."""
 
 
 import json
@@ -8,15 +8,20 @@ import uuid
 import weakref
 from persistence.core.errors import AuthorityRefusal
 from persistence.conversation.sessions import PROVIDER_OUTAGE_PREFIX, SESSION_TEXT_PREFIXES
+from persistence.sqlite._last_active import _recompute_effective_last_active_for_session
 from persistence.sqlite._state.keys import admission_fingerprint, prefix_range
 from persistence.core.canonical import canonical_json as _json
 from persistence.sqlite.authority._queue_hold import QUEUE_HOLD_PREFIX
+from persistence.sqlite.conversation._store.messages_sql import _RESET_COUNTERS_SQL
 
 
 RETIRED_PREFIX = 'gateway.retired_session.v1.'
 #: The ``state_meta`` row a user's delete writes in its own transaction: the text it removed is still in the ``-wal``.
 #: ``SQLiteSessionMaintenance.scrub_wal`` takes it back.
 WAL_SCRUB_DUE = 'wal.scrub.due.v1'
+#: Its twin for the full-text indexes, which keep the words of a deleted row until their segments merge.
+#: ``SQLiteSessionMaintenance.scrub_index`` takes it back.
+INDEX_SCRUB_DUE = 'fts.scrub.due.v1'
 logger = logging.getLogger("hermes_state")
 #: The holders of the stores opened under ``sqlite-sessions``, which have the home-file pieces: a delete on one gives
 #: up a session's own file first (``files=holder in FILE_STORES``). On any other store no statement is run for them.
@@ -148,7 +153,7 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
     ``delete_session*``, prunes and sweeps) must publish the whole fence, so it lives here once.
     The marker of an id in *expiring* (a housekeeping sweep's) ages out at the retry horizon. Without *swept* the
     marker of every other id says ``deleted``: the user's own delete (``deleted_sessions``), and the text it removes
-    is marked as still being in the ``-wal`` (``WAL_SCRUB_DUE``). *files*: the store has session files
+    is marked as still being in the ``-wal`` (``WAL_SCRUB_DUE``) and the search indexes (``INDEX_SCRUB_DUE``). *files*: the store has session files
     (``FILE_STORES``), so each id gives up its own first."""
     from persistence.sqlite.conversation._store.media import retire_spillover
     if files:
@@ -161,12 +166,35 @@ def retire_sessions(conn, session_ids, *, expiring=(), swept=False, media_root, 
     from persistence.sqlite.conversation._store.local import retire_local_receipts
     retire_local_receipts(conn, session_ids)
     if not swept and set(session_ids).difference(expiring):
-        _mark_scrub_due(conn)
+        mark_wal_scrub_due(conn)
+        # Not for an empty chat: a pass over the indexes rewrites them whole.
+        if conn.execute('SELECT 1 FROM messages WHERE session_id IN (SELECT value FROM json_each(?)) LIMIT 1',
+                        (json.dumps(list(session_ids)),)).fetchone():
+            mark_index_scrub_due(conn)
 
 
-def _mark_scrub_due(conn):
+def mark_wal_scrub_due(conn):
+    _mark_due(conn, WAL_SCRUB_DUE)
+
+
+def mark_index_scrub_due(conn):
+    _mark_due(conn, INDEX_SCRUB_DUE)
+
+
+def _mark_due(conn, key):
     conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
-                 (WAL_SCRUB_DUE, uuid.uuid4().hex))
+                 (key, uuid.uuid4().hex))
+
+
+def clear_messages(holder, session_id):
+    """Delete every row of a session and zero its message and tool-call counters; no write guard applies. The words
+    leave the search indexes as after a delete: a later one finds no row left to ask that for."""
+    def _do(conn):
+        if conn.execute('DELETE FROM messages WHERE session_id = ?', (session_id,)).rowcount:
+            mark_index_scrub_due(conn)
+        conn.execute(_RESET_COUNTERS_SQL, (session_id,))
+        _recompute_effective_last_active_for_session(conn, session_id)
+    holder._execute_write(_do)
 
 
 def _in_files(conn, session_ids):

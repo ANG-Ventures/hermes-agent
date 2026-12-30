@@ -38,7 +38,7 @@ from gateway.relay.egress import (
     is_egress_decline,
     log_decline,
 )
-from gateway.relay.holder_link import framed
+from gateway.relay.holder_link import SendOnce, framed
 from gateway.relay.inbound_admission import AdmissionLanes, admit_relay_delivery, on_inbound
 from gateway.relay.media import RelayMediaClient
 from gateway.relay.transport import RelayCredentialsMissing, RelayTransport
@@ -119,7 +119,7 @@ def _profile_from_session_key(session_key: str) -> Optional[str]:
     return None if profile == "default" else profile
 
 
-class RelayAdapter(RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePlatformAdapter):
+class RelayAdapter(SendOnce, RelayAuthLifecycleMixin, RelayDiscordInteractionMixin, BasePlatformAdapter):
     """Generic relay adapter advertising a connector-negotiated capability profile."""
 
     # The connector splits to max_message_length (never pre-truncate); its result cannot report a lost chunk.

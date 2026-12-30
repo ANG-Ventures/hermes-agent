@@ -817,7 +817,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         return failed, alias_error
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
-        failed, owners, self.turned_away, self.put_back_refused, self._reread = {}, [], set(), set(), None
+        failed, owners, self.turned_away, self.put_back_refused, self.priority_taken, self._reread = {}, [], set(), set(), set(), None
         for i, rev in enumerate(revs):
             start = len(self._collect)
             owned = self.owned.copy() if self.large else None
@@ -1467,6 +1467,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         if state_id is None and "status" not in kept:
             raise TransportRefused(f"workflow_state_missing:{st['status']}")
         fields = {"title": title, "description": body, "priority": out_priority(st["priority"]), "stateId": state_id}
+        unsent_status = False
         if issue is None:  # create-only: an id that exists is read and compared, never updated over
             if not self._mutate("IssueCreate", {"input": {"id": iid, "teamId": self.team_id, **fields}}):
                 issue = self._read_retry(lambda: self._issue(iid))
@@ -1491,15 +1492,19 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
         elif previous is None:
-            if self.large and (issue.get("title") != title or self._native_values(issue) != (
-                    str(st["status"]).capitalize(), fields["priority"])):
+            live, moved = issue.get("priority"), self._native_values(issue)[0] != str(st["status"]).capitalize()
+            if (self.large and (issue.get("title") != title or moved)) or not (
+                    _same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)) or (
+                    live != fields["priority"] and lo.confirmed_guard(self.conn, rev.key, "priority") is None):
+                # our create landed without its record and the text has changed since: never update over it. Nor over a
+                # priority (B3) when none was ever confirmed: after a lost read-back nothing would hold a person's
                 raise TransportRefused("unconfirmed_create_differs")
-            if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
-                    and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no baseline
-                # our create landed without its record and the text has changed since: never update over it
-                raise TransportRefused("unconfirmed_create_differs")
-            if (issue.get("priority"), (issue.get("state") or {}).get("name")) != (
-                    fields["priority"], str(st["status"]).capitalize()):
+            if not self._complete_attachments(issue) or self._foreign_record(issue):
+                raise TransportRefused("card_attachments_unproven")   # ours may be there unread: never an empty one over it
+            # A priority that differs is of a lost record: nothing else is sent, for nothing tells whose move a status is.
+            # The read-back of the new record then holds the card for either.
+            unsent_status = moved and live != fields["priority"]
+            if moved and not unsent_status:
                 self._mutate("IssueUpdate", {"id": iid, "input": fields})
             # else: the create landed whole (a process lost before its record went): only the record is sent
         else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
@@ -1561,6 +1566,8 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             meta["native_kept"] = kept
         meta["card"] = {"id": st["id"], "title": title, "body": body, "status": st["status"],
                         "priority": st["priority"]}
+        if unsent_status:   # as the oldest records, which name neither: no person's move is judged by this one
+            del meta["card"]["status"], meta["card"]["priority"]
         if native:   # the app's claim that this record belongs to the person's issue it sits on (recovery reads it)
             meta["native"] = iid
         self._put_meta(iid, rev.key, meta)
@@ -1678,7 +1685,10 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
                 raise TransportRefused("link_removal_evidence_missing")
         else:
             issue = self._card_issue(child)  # no native relation; the link lives only on the child's attachment
-        meta = self._writable_meta(issue) or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
+        meta = self._writable_meta(issue)
+        if meta is None and (not self._complete_attachments(issue) or self._foreign_record(issue)):
+            raise TransportRefused("link_attachment_unproven")   # the child's record may be there unread
+        meta = meta or {"schema": SCHEMA, "task_id": child, "comments": {}, "links": {}}
         meta.setdefault("links", {})[rev.key] = rev.payload
         self._put_meta(issue["id"], child, meta)
 

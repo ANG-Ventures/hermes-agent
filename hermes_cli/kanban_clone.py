@@ -437,16 +437,36 @@ SKILLS_DIR = "skills-shared"
 # Written into the placed clone: the commit it was placed at. The kanban survivor reads it to tell a copy
 # nobody worked in from a nested repository that holds work.
 PLACED_AT = "hermes.placedAt"
+# hermes-home's other untracked roots its tests import: hermes-browsers at the commit this home file pins, at the same
+# paths (card t_499005ff). Real files, as CI places them; home ignores the three paths.
+BROWSERS_REPO = "hermes-browsers"
+BROWSERS_PIN = Path("config") / "hermes-browsers.pin"
+BROWSERS_ROOTS = ("scripts/browsers", "scripts/browsers-gw", "fleet/browsers")
 
 
-def skills_url(url: str) -> Optional[str]:
-    """hermes-skills' URL in the form *url* names hermes-home in (a local source: its origin's), else ``None``."""
+def sibling_url(url: str, repo: str) -> Optional[str]:
+    """*repo*'s URL in the form *url* names hermes-home in (a local source: its origin's), else ``None``."""
     local = local_source(url)
     url = (_source_origin(local) if local is not None else url).strip()
     match = _GITHUB_URL.match(url)
     if not match or not _same_repo(parse_fleet_repo(url), HOME_REPO):
         return None
-    return url[:match.start("repo")] + SKILLS_REPO + url[match.end("repo"):]
+    return url[:match.start("repo")] + repo + url[match.end("repo"):]
+
+
+def place_browsers(url: str, home: Path) -> None:
+    """Move hermes-browsers' roots at *home*'s pin into *home*. The clone they come from is made inside ``.git`` and
+    deleted, so no nested repository is left for the survivor code to refuse."""
+    import tempfile
+
+    pin = (home / BROWSERS_PIN).read_text(encoding="utf-8-sig").strip()
+    with tempfile.TemporaryDirectory(prefix="browsers-", dir=home / ".git") as tmp:
+        made = Path(tmp) / BROWSERS_REPO
+        if clone(url, str(made), ["--quiet", "--no-checkout", "--single-branch", "--no-tags"]) != 0:
+            raise RuntimeError("git clone failed")
+        _must(_git("-C", str(made), "checkout", "--quiet", "--detach", pin), f"checkout of {BROWSERS_PIN} {pin}")
+        for root in BROWSERS_ROOTS:
+            os.replace(made / root, home / root)
 
 
 def mark_placed(dest: Path) -> None:

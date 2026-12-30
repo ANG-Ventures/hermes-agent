@@ -1492,6 +1492,22 @@ wrapped. Takes effect on the next gateway start. The guard is process-wide, so
 under multiplexing only the launching agent's `config.yaml` sets it; a
 secondary agent's value is ignored.
 
+## Agent Secret Cache
+
+A gateway asks for the secrets of every agent it serves several times a second. It keeps each agent's resolved
+secrets and builds them again when something they come from changes: the agent's `.env` or `.op.env`, the root or
+the managed `.env`, `secrets.inherit_env`, the platform plugins, or a secret source. An edited or removed key counts
+at the next use. Nothing is shared between agents.
+
+```yaml
+gateway:
+  profile_secret_cache: true   # default; false builds them on every use
+```
+
+Only the root agent's `config.yaml` sets it. A change takes effect at once, without a restart. Every ten minutes the
+gateway logs how often it built each agent's secrets and how often it used the kept ones
+(`secret snapshots in 600 s (built/kept)`).
+
 ## Gateway Restart Drain
 
 When the gateway stops or restarts (SIGTERM, `hermes update`, `hermes gateway stop`, or the final
@@ -1679,16 +1695,16 @@ lcm:
   side_checkpoint: true   # default false; read when a connection opens, so restart Hermes
 ```
 
-Saves are as durable either way. On a SQLite with the WAL-reset bug (3.7.0 to 3.51.2 without the backported fix) the switch does nothing. It does not remove the waits that follow the daily index check on macOS: once the check has cloned a large `lcm.db`, the next checkpoint can block every access to the file for seconds, whichever thread runs it. The next setting turns that check off.
+Saves are as durable either way. On a SQLite with the WAL-reset bug (3.7.0 to 3.51.2 without the backported fix) the switch does nothing. It does not remove the waits that follow an index check on macOS: once a check has cloned a large `lcm.db`, the next checkpoint can block every access to the file for seconds, whichever thread runs it.
 
-Once a day LCM checks its search index for damage. It checks a private copy, so nobody waits for the database: in memory up to 64 MB, above that a file-system clone (APFS, XFS, Btrfs), which shares its data with the original. Where the file system cannot clone (ext4), or less than a tenth of the database's size is free, a larger database is not checked: `/lcm doctor` then says `unchecked` and why. Without clones, `/lcm doctor repair` still checks it by hand, in place, which blocks writes to it meanwhile.
+LCM can check its search index for damage by itself, for example once a day. This is off by default, because above 64 MB it clones the live `lcm.db`: the save after that waited 3.3 to 3.5 seconds on one busy Mac, and an XFS clone of a very fragmented 5.9 GB file held writes back for 55 seconds. Check a backup's copy every night instead, with [`hermes lcm check-copy FILE`](../reference/cli-commands.md#hermes-lcm). The automatic check uses a private copy: in memory up to 64 MB, above that a file-system clone (APFS, XFS, Btrfs), which shares its data with the original. Where the file system cannot clone (ext4), or less than a tenth of the database's size is free, a larger database is not checked: `/lcm doctor deep` then says `unchecked` and why. Without clones, `/lcm doctor repair` still checks it by hand, in place, which blocks writes to it meanwhile.
 
 ```yaml
 lcm:
-  fts_integrity_check_interval_hours: -1   # default 24; 0 checks at every start, a negative value never
+  fts_integrity_check_interval_hours: 24   # default -1, never; 0 checks at every start
 ```
 
-It is read when a session's database opens. After `hermes config set lcm.fts_integrity_check_interval_hours -1`, restart Hermes, which also ends a check already running. `/lcm status` then says `search_index_daily_check: off`. `/lcm doctor` still checks when you run it, and makes the same clone. Without the setting, the older environment variable `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` applies.
+It is read when a session's database opens. After a change, restart Hermes, which also ends a check already running. While it is off, `/lcm status` says `search_index_daily_check: off`. `/lcm doctor` makes no clone: it compares row counts, says `index not checked here` and shows the last check's result with its age. `/lcm doctor deep` checks now and makes the clone. `/lcm doctor deep`, `/lcm doctor repair`, `/lcm doctor repair apply` and `/lcm backup` copy the live file, so while a gateway is running they only say what they would do; add `--i-know` to run them. Without the setting, the older environment variable `LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS` applies.
 
 A damaged index is rebuilt (by `/lcm doctor repair apply`, or at start when its tables are broken) as a second index beside the old one, about 0.1 seconds of write lock at a time, so saves go on. That needs free space of half the database's size and at least 1 GB; with less, the old index is kept and the repair says so. If Hermes stops during a rebuild, a later start goes on with it.
 
@@ -3496,6 +3512,7 @@ browser:
   cdp_url: ""
   # Several local browsers a chat picks by name (see Browser Automation → Named local browsers)
   named_browsers: {}             # e.g. {work: "http://127.0.0.1:9401", shop: "http://127.0.0.1:9402"}
+  named_browsers_explicit_only: []  # Names from named_browsers a chat never stays on, e.g. [shop]
   use_real_profile: false        # Browse on a managed copy of your real browser profile (opt-in)
   # Dialog supervisor — how native JS dialogs (alert / confirm / prompt / beforeunload) are handled
   dialog_policy: must_respond    # must_respond | auto_dismiss | auto_accept

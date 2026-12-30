@@ -43,6 +43,7 @@ from hermes_cli.home_data_layout import (
     SECRET_CACHE_FILES, external_lands_on_proxy_token, is_proxy_token_path, profile_root_entry)
 from hermes_cli.kanban_comment_archive import whole_copy
 from hermes_cli.sizefmt import format_bytes as _format_size
+from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
 
 from hermes_cli.backup_restore import (
     ExternalPlan, external_restore_roots, left_out_record, print_left_out,
@@ -55,12 +56,11 @@ from hermes_cli.backup_restore import (
     _get_config_path_value,
     _import_db_member,
     _is_store_file, _snapshot_epochs_restorable, copy_out_run, folded_into_copy, is_session_file, quick_snapshot_entries, restorable_store_copy, whole_store_copy,
-    restore_session_files, session_files_restorable, snapshot_failure_level,
-    _print_replaced_data_warnings,
+    SessionFileMembers, restored_snapshot_state, session_file_place, snapshot_failure_level, _print_replaced_data_warnings,
     _restore_auth_json, _restore_snapshot_entry,
     _safe_restore_db,
     _set_config_path_value,
-    _validate_backup_zip,
+    _validate_backup_zip, _is_database_member, quick_walk_leaves_out, without_listed_sidecars,
 )
 
 logger = logging.getLogger(__name__)
@@ -423,6 +423,7 @@ _EXCLUDED_DIR_PREFIXES = (
     "chrome_",          #   (chrome-debug-*, chrome-amazon-*, browser-access personas…)
     "chrome-profile",
     "playwright-",      # playwright browser user-data dirs
+    ".state-whole-", ".import-session-",  # where an import or a restore stages a state.db that is not whole yet
 )
 
 # File-name suffixes to skip
@@ -609,7 +610,7 @@ def _iter_external_files(base: Path) -> list[Path]:
             Path(dirpath), [d for d in dirnames if d not in _EXCLUDED_DIRS])
         files.extend(fp for fp in (Path(dirpath) / f for f in filenames)
                      if not (_is_non_regular_path(fp) or fp.name in _EXCLUDED_NAMES
-                             or fp.name.endswith(_EXCLUDED_SUFFIXES)))
+                             or fp.name.endswith(_EXCLUDED_SUFFIXES) or is_database_sidecar(fp)))
     return files
 
 
@@ -730,7 +731,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             # copy data from outside HERMES_HOME; never archive the output zip into itself (its open
             # staging directory is pruned above: a re-scan runs while that file is growing).
             if (_should_exclude(rel) or _is_stale_land_pair(hermes_root, rel)
-                    or _is_db_rollback_copy(hermes_root, rel)):
+                    or _is_db_rollback_copy(hermes_root, rel) or is_database_sidecar(fpath)):
                 continue
             if clean and Path(*rel.parts[len(co_parts):]).as_posix() in clean:
                 continue  # tracked + unmodified in a git checkout: the repository and its remotes have it
@@ -839,10 +840,11 @@ def _write_zip_file(zf: zipfile.ZipFile, path: Path, arcname: str) -> None:
 
 
 def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path,
-                         on_db_failure=lambda _rel: None) -> Optional[int]:
+                         on_db_failure=lambda _rel: None, on_error=lambda _rel, _why: None) -> Optional[int]:
     """Add a WAL-safe snapshot of *abs_path* to *zf*; return its byte size, or None when there is none to add.
 
-    Staged beside the output zip: /tmp may be a small tmpfs that cannot hold large databases.
+    Staged beside the output zip: /tmp may be a small tmpfs that cannot hold large databases. The backup API copies
+    a damaged database without an error: its copy is added, and named through ``on_error``.
     """
     with staged_backup_file(out_path.parent, "snapshot.db") as tmp_db:
         warn_legacy_backup_file(abs_path)
@@ -850,6 +852,8 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
             on_db_failure(rel_path)
             if not tmp_db.exists():
                 return None
+        elif not (check := verify_sqlite_integrity(tmp_db))["valid"]:
+            on_error(rel_path, f"archived, but the database is damaged ({check['message']})")
         _write_zip_file(zf, tmp_db, str(rel_path))
         return tmp_db.stat().st_size
 
@@ -857,7 +861,7 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
 def _write_zip_entries(
     zf: zipfile.ZipFile, files_to_add: list[tuple[Path, Path]], out_path: Path,
     *, on_db_failure, on_error, on_progress, track_bytes: bool, on_vanished=None) -> int:
-    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for ``*.db``; return bytes archived. A session's file this run folded into its copy of ``state.db`` is left out: that copy is made first (a home's own files are listed before its folders).
+    """Add every ``(abs_path, rel_path)`` to *zf*, WAL-safe for a database; return bytes archived. A session's file this run folded into its copy of ``state.db`` is left out: that copy is made first (a home's own files are listed before its folders).
 
     ``on_db_failure(rel_path)`` runs when a SQLite snapshot fails (may raise to abort);
     ``on_error(rel_path, exc)`` records a read failure; ``on_progress(i)`` fires every 500 files;
@@ -868,8 +872,11 @@ def _write_zip_entries(
     total_bytes = 0
     for i, (abs_path, rel_path) in enumerate(files_to_add, 1):
         try:
-            if abs_path.suffix == ".db":
-                size = None if folded_into_copy(abs_path) else _zip_sqlite_snapshot(zf, abs_path, rel_path, out_path, on_db_failure)
+            if is_database_file(abs_path):
+                # Under another name it is one more file that could not be read, not a reason to abort the run.
+                failed = on_db_failure if abs_path.suffix == ".db" else lambda rel: on_error(rel, "SQLite safe copy failed")
+                size = None if folded_into_copy(abs_path) else _zip_sqlite_snapshot(
+                    zf, abs_path, rel_path, out_path, failed, on_error)
                 if size is None:
                     continue
                 total_bytes += size
@@ -1189,14 +1196,11 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
                                            [h for h in late_homes if h not in cron_homes],
                                            out_path, lambda rel, exc: errors.append(f"{rel}: {exc}"),
                                            captured, paused_names)
-        # External memory-provider state never includes ``.db`` files in practice, so no
-        # SQLite snapshot is needed; _write_zip_file still drops a failed partial member.
-        for abs_path, arcname in external_to_add:
-            try:
-                _write_zip_file(zf, abs_path, arcname)
-                total_bytes += abs_path.stat().st_size
-            except (PermissionError, OSError, ValueError) as exc:
-                errors.append(f"{arcname}: {exc}")
+        total_bytes += _write_zip_entries(
+            zf, [(abs_path, Path(arcname)) for abs_path, arcname in external_to_add], out_path,
+            on_progress=_progress, track_bytes=True,
+            on_db_failure=lambda rel: errors.append(f"{rel}: SQLite safe copy failed"),
+            on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"))
 
         # Unpushed commits of root operator worktrees (see _WORKTREE_BUNDLE_ROOTS).
         # Staged next to the output zip (same filesystem), deleted once written.
@@ -1493,11 +1497,16 @@ def run_import(args) -> Optional[int]:
             for pname in gw_profiles:
                 print(f"  hermes -p {pname} gateway install")
 
-        if not (keep_host and keep_host.prune_refused):
-            external.unless_rerun(_revive_gateway_after_import, hermes_root)  # a running gateway refuses that run
+        # One rule: an import that did not finish starts nothing. A gateway would run on what it left behind (this
+        # agent's old cron jobs, half a restore) and refuse the next run. Resuming the s6 gateway that
+        # ``gateway_paused`` stopped is separate: it was running before.
         if errors:
+            if not external.rerun:  # else the same import comes first
+                print("This import did not finish, so it did not start a stopped gateway. To start one on what is "
+                      "here now: hermes gateway start")
             print(external.incomplete(len(errors), args, zip_path))
             return 1
+        _revive_gateway_after_import(hermes_root)
         print("Done. Your Hermes configuration has been restored.")
 
 
@@ -1520,8 +1529,8 @@ def _import_members(
         if pair_home(parts) is not None:
             continue  # restored as a pair under the cron store's own lock
         target = hermes_root / rel
-        if target.suffix == ".db" and target.resolve().is_relative_to(root_res):
-            homes.update([target.absolute().parent, target.resolve().parent])
+        if target.suffix == ".db" and target.resolve().is_relative_to(root_res) and not session_file_place(parts):
+            homes.update([target.absolute().parent, target.resolve().parent])  # a session file's folder is no home
     homes.update(keep_host.homes() if keep_host else ())
     with exclusive_maintenance(homes):
         if not keep_host:
@@ -1579,6 +1588,7 @@ def _import_members_exclusive(
     # would otherwise create newly restored files as 0600.
     new_file_mode = _default_new_file_mode()
     live_here = set(unchecked_records) | _records_of_live_profiles(members, prefix, hermes_root)  # pre-flight's stay skipped
+    session_files = SessionFileMembers(zf, hermes_root)  # folded into their state.db, never written into a home
 
     for member in members:
         # ``_external/`` provider state restores home-relative (e.g. ~/.honcho/config.json), NOT under HERMES_HOME.
@@ -1629,14 +1639,14 @@ def _import_members_exclusive(
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.suffix == ".db":
+            if target.suffix == ".db" or _is_database_member(zf, member):
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.
                 before = _count_session_rows(target)
                 kanban_before = None if before else _count_kanban_rows(target)
                 # Count the staged bytes, not the live file a writer may refill after the restore.
                 count = _count_session_rows if before else _count_kanban_rows if kanban_before else None
-                after = _import_db_member(zf, member, target, new_file_mode, count_staged=count)
+                after = _import_db_member(zf, member, target, new_file_mode, count_staged=count, session_files=session_files)
                 if before and after and after[1] < before[1]:
                     db_shrunk.append((rel, before, after))
                 if kanban_before and after and (after[0] < kanban_before[0] or after[1] < kanban_before[1]):
@@ -2086,10 +2096,8 @@ def _create_quick_snapshot_locked(
                 if not sub.is_file():
                     continue
                 sub_rel = sub.relative_to(home).as_posix()
-                # Skip heavy, regenerable per-board subtrees (scratch
-                # workspaces and task attachments can be large); we only need
-                # the board databases + their metadata to restore a board.
-                if "/workspaces/" in f"/{sub_rel}/" or "/attachments/" in f"/{sub_rel}/":
+                # Only the board databases + their metadata are needed to restore a board.
+                if quick_walk_leaves_out(sub, sub_rel):
                     continue
                 if _too_large(sub, sub_rel):
                     if sub.suffix == ".db":
@@ -2098,10 +2106,8 @@ def _create_quick_snapshot_locked(
                 dst = staging_dir / sub_rel
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    # Route SQLite DBs through the WAL-safe backup() path so a
-                    # board DB with an open WAL (the gateway may hold it at
-                    # snapshot time) is captured consistently.
-                    if sub.suffix == ".db":
+                    # Through backup(): the gateway may hold the board open, with a WAL.
+                    if is_database_file(sub):
                         if not _snapshot_named(sub, dst, sub_rel, failed_dbs):
                             continue
                     else:
@@ -2293,7 +2299,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
     with open(snap_dir / "manifest.json", encoding="utf-8-sig") as f:
         meta = json.load(f)
 
-    files = meta.get("files", {})
+    files = without_listed_sidecars(snap_dir, meta.get("files", {}))
     snap_res, home_res = snap_dir.resolve(), home.resolve()
 
     def _entry_paths(rel: str) -> Optional[tuple[Path, Path]]:
@@ -2316,10 +2322,10 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
         entry = _entry_paths(rel)
         if entry and entry[1].suffix == ".db" and not is_session_file(rel):  # a session file's home is ``home``
             homes.update([entry[1].absolute().parent, entry[1].resolve().parent])
-    with exclusive_maintenance(homes):
+    with exclusive_maintenance(homes), restored_snapshot_state(files, _entry_paths, "session_files" in meta) as state:
         # Epoch safety is a whole-profile preflight: copying config first would
         # both partially roll back the profile and report a refused DB as success.
-        if not (_snapshot_epochs_restorable(files, _entry_paths) and session_files_restorable(meta, _entry_paths, home)):
+        if not (_snapshot_epochs_restorable(files, _entry_paths) and state.whole):
             return False
 
         restored, incomplete, state_restored = 0, False, False
@@ -2345,7 +2351,7 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 incomplete = True
         for rel in files:
             if rel in (_CRON_JOBS_REL, _CRON_RUNTIME_REL) or is_session_file(rel):
-                continue  # session files: after state.db, below
+                continue  # a session file is never written into a home: restored_snapshot_state folded it into state.db
             entry = _entry_paths(rel)
             if entry is None:
                 logger.error("Manifest path traversal blocked: %s", rel)
@@ -2360,13 +2366,12 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
                 continue
 
             dst.parent.mkdir(parents=True, exist_ok=True)
-            if _restore_snapshot_entry(rel, src, dst):
+            if _restore_snapshot_entry(rel, state.source(rel, src), dst):
                 restored += 1
                 state_restored = state_restored or rel == "state.db"
             elif rel == "auth.json" or dst.suffix == ".db":
                 incomplete = True   # a database that was not put back (another process holds it) is an incomplete restore
-        session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
-        restored += session_files
+        sessions_failed = state.set_aside() if state_restored else state.files_without_state(files)
 
     logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
     return restored > 0 and not incomplete and not sessions_failed

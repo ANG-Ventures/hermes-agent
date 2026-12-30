@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -85,33 +86,48 @@ def _hook():
     return mod
 
 
+def _git_env():
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            **dict.fromkeys(("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"), "t"),
+            **dict.fromkeys(("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"), "t@example.invalid")}
+
+
 class _Clone:
     """Commits of this checkout plus edits, in a git directory of their own: nothing is written to the checkout's."""
 
-    def __init__(self, path):
+    def __init__(self, path, source=REPO):
         self.path = path
-        self.env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
-                    **dict.fromkeys(("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"), "t"),
-                    **dict.fromkeys(("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"), "t@example.invalid")}
-        objects = self.git("rev-parse", "--path-format=absolute", "--git-path", "objects", cwd=REPO)
-        head = self.git("rev-parse", "HEAD^{tree}", cwd=REPO)
-        self.git("init", "-q", str(path), cwd=REPO)
+        self.env = _git_env()
+        objects, index = (self.git("rev-parse", "--path-format=absolute", "--git-path", name, cwd=source)
+                          for name in ("objects", "index"))
+        head = self.git("rev-parse", "HEAD^{tree}", cwd=source)
+        self.git("init", "-q", str(path), cwd=source)
         (path / ".git/objects/info/alternates").write_text(objects + "\n", encoding="utf-8")
-        self.git("read-tree", head)
-        self.git(f"--work-tree={REPO}", "add", "-u", cwd=REPO, GIT_DIR=str(path / ".git"))  # the edits not committed yet
+        own = {"GIT_DIR": str(path / ".git")}
+        # The edits not committed yet. An index that knows no file's stat makes `add -u` read and hash the whole tree,
+        # so it starts from a copy of the checkout's. copy2: git tells a file edited in the second the index was written
+        # by the index's own mtime. A file flagged assume-unchanged or skip-worktree hides its edits, and a split index
+        # is not one file: those start from HEAD alone, slower.
+        tracked = self.git("ls-files", "-v", "-z", cwd=source, raw=True).split(b"\0")[:-1]
+        if tracked and all(row.startswith(b"H ") for row in tracked) \
+                and not self.git("rev-parse", "--shared-index-path", cwd=source):
+            shutil.copy2(index, path / ".git/index")
+            self.git(f"--work-tree={source}", "read-tree", "-m", "-i", head, cwd=source, **own)
+        else:
+            self.git("read-tree", head)
+        self.git(f"--work-tree={source}", "add", "-u", cwd=source, **own)
         self.tree = self.git("write-tree")
 
-    def git(self, *args, cwd=None, stdin=None, **env):
+    def git(self, *args, cwd=None, stdin=None, raw=False, **env):
         done = subprocess.run(["git", *args], cwd=cwd or self.path, env={**self.env, **env}, input=stdin,
                               capture_output=True, timeout=120, check=False)
         assert done.returncode == 0, (args, done.stderr)
-        return done.stdout.decode().strip()
+        return done.stdout if raw else done.stdout.decode().strip()
 
     def commit(self, tree, files):
         self.git("read-tree", tree)
-        for rel, data in files.items():
-            blob = self.git("hash-object", "-w", "--stdin", stdin=data)
-            self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{rel}")
+        rows = [f"100644 {self.git('hash-object', '-w', '--stdin', stdin=data)}\t{rel}\n" for rel, data in files.items()]
+        self.git("update-index", "--index-info", stdin="".join(rows).encode())  # one rewrite of the index, not one a file
         return self.git("commit-tree", self.git("write-tree"), "-m", "x")
 
     def text(self, rel):
@@ -174,3 +190,49 @@ def test_a_push_that_adds_no_finding_is_not_refused_by(name, reports):
 
 def test_no_check_is_red_only_at_a_push_that_adds_nothing(reports):
     assert {push: _hook().added(lines, reports["main"]) for push, lines in reports.items()} == dict.fromkeys(reports, [])
+
+
+@pytest.mark.parametrize("flag", [None, "--assume-unchanged", "--skip-worktree"])
+def test_the_clone_holds_what_add_u_takes_from_the_checkout(flag, tmp_path):
+    """The shortcut through the checkout's index against `add -u` on HEAD alone, which reads every file."""
+    source = tmp_path / "source"
+    odd = os.fsdecode(b"odd-\xff.txt") if sys.platform == "linux" else "odd.txt"  # macOS takes UTF-8 names only
+    names = (" first.txt", "HEAD", "gone.txt", "gone-staged.txt", "kept.txt", odd, "racy.txt", "staged.txt", "twice.txt")
+    (source / "dir").mkdir(parents=True)
+    for name in (*names, "dir/x.txt"):
+        (source / name).write_bytes(b"old\n")
+    os.utime(source / "racy.txt", (1_700_000_000, 1_700_000_000))
+
+    def git(*args, **env):
+        return subprocess.run(["git", *args], cwd=source, env={**_git_env(), **env}, capture_output=True, timeout=60,
+                              check=True).stdout
+
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "x")
+    for name in ("staged.txt", "twice.txt", "new.txt"):
+        (source / name).write_bytes(b"staged\n")
+    git("add", "staged.txt", "twice.txt", "new.txt")
+    git("rm", "-q", "gone-staged.txt")
+    if flag:
+        git("update-index", flag, " first.txt", "gone.txt")
+    for name in (" first.txt", "HEAD", odd, "twice.txt"):
+        (source / name).write_bytes(b"edited\n")
+    (source / "gone.txt").unlink()
+    (source / "dir").rename(source / "real")
+    (source / "dir").symlink_to("real")
+    # Same size, same mtime, and an index no newer than the file: only its content tells.
+    (source / "racy.txt").write_bytes(b"new\n")
+    for path in (source / "racy.txt", source / ".git/index"):
+        os.utime(path, (1_700_000_000, 1_700_000_000))
+    index = (source / ".git/index").read_bytes()
+
+    built = _Clone(tmp_path / "clone", source)
+
+    oracle = {"GIT_INDEX_FILE": str(tmp_path / "oracle-index")}
+    git("read-tree", "HEAD", **oracle)
+    git("add", "-u", **oracle)
+    want = git("write-tree", **oracle).decode().strip()
+    held, taken = (built.git("ls-tree", "-r", "-z", tree, raw=True).split(b"\0") for tree in (built.tree, want))
+    assert held == taken
+    assert (source / ".git/index").read_bytes() == index

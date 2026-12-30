@@ -434,13 +434,15 @@ def side_checkpoint_enabled() -> bool:
 
 
 INTEGRITY_CHECK_INTERVAL_ENV = "LCM_FTS_INTEGRITY_CHECK_INTERVAL_HOURS"
-DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = 24.0
+# Off: the check clones a large live lcm.db, and a save after that waited for seconds. ``hermes lcm check-copy`` checks a
+# backup's copy instead.
+DEFAULT_INTEGRITY_CHECK_INTERVAL_HOURS = -1.0
 
 
 def integrity_check_interval() -> tuple[float, str]:
     """``(hours between automatic deep checks of the search index, where that came from)``.
 
-    ``lcm.fts_integrity_check_interval_hours``, then the older env var, then 24. ``0`` checks at every engine start, a
+    ``lcm.fts_integrity_check_interval_hours``, then the older env var, then never (-1). ``0`` checks at every engine start, a
     negative value never. A source without a finite number is passed over: ``nan`` would stop the checks unnoticed, and
     YAML's ``off`` is ``False``, which as a number would mean a check at every start.
     """

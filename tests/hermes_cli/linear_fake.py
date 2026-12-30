@@ -92,6 +92,7 @@ class FakeLinear:
         self.comment_page = 100
         self.issue_queries = []
         self.moves: dict = {}   # issue id -> its state changes as Linear's history rows (t_4ddd96ba), oldest first
+        self.edits: dict = {}   # issue id -> its edits as Linear's history rows with what each changed, oldest first
         self.team_settings: dict = {}   # auto-archive and auto-close, as the drift check reads them
         self.late_moves = 0     # how many StatusMoves reads do not show the newest one yet
         self.relations: dict = {}   # relation id -> {"type", "issue", "related", "at"}: ``issue`` blocks ``related``
@@ -430,6 +431,18 @@ class FakeLinear:
                                      for i in rows[:v["first"]]],
                            "pageInfo": {"hasNextPage": len(rows) > v["first"]}}}, None
 
+    def _edited(self, iid: str, who: str, fields: dict) -> None:
+        """A history row names what it changed and null for the rest, as read live (t_7967fb54)."""
+        self.edits.setdefault(iid, []).append({
+            "createdAt": self.issues[iid]["updatedAt"], "actor": {"id": who}, "toTitle": fields.get("title"),
+            "updatedDescription": True if "description" in fields else None, "toPriority": fields.get("priority")})
+
+    def _IssueEditors(self, v):
+        if v["id"] not in self.issues:
+            return {"issue": None}, "Entity not found: Issue"
+        return {"issue": {"id": v["id"], "team": {"id": self.issues[v["id"]]["team"]},
+                          "history": {"nodes": self.edits.get(v["id"], [])[:-51:-1]}}}, None
+
     def _touch(self, iid: str, who: str = ME) -> None:
         self._old[iid] = self._node(self.issues[iid])
         at = self._now()
@@ -458,6 +471,7 @@ class FakeLinear:
             self._moved(v["id"], v["input"]["stateId"], ME)
         self.issues[v["id"]].update({{"stateId": "state", "teamId": "team"}.get(k, k): x for k, x in v["input"].items()})
         self._touch(v["id"])
+        self._edited(v["id"], ME, v["input"])
         return {"issueUpdate": {"success": True, "issue": self._stored(v["id"])}}, None
 
     def _IssueArchive(self, v):
@@ -533,6 +547,7 @@ class FakeLinear:
             self._moved(iid, fields["state"], who, bot)
         self.issues[iid].update(fields)
         self._touch(iid, who)
+        self._edited(iid, who, fields)
 
     def person_blocks(self, blocked: str, blocker: str, *, who: str = PERSON, bot=None, kind: str = "blocks") -> str:
         """As read live earlier (t_0b2f6fd8, option C): this moves ``updatedAt`` of the blocked issue only."""

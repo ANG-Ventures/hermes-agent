@@ -482,8 +482,12 @@ class InMemoryMaintenance:
         """It keeps no write-ahead log."""
         return False
 
-    def scrub_wal(self) -> bool:
+    def scrub_wal(self, *, settle: bool = True) -> bool:
         """It keeps no write-ahead log."""
+        return True
+
+    def scrub_index(self, *, budget_s: float) -> bool:
+        """It searches the messages themselves."""
         return True
 
     def compact_settled_results(self) -> int:

@@ -313,6 +313,17 @@ def card_waker(
     return dict(row) if row is not None else None
 
 
+def woken_block_at(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """When the card's latest block was written, if that block wakes a session (:func:`card_waker`); else None."""
+    if card_waker(conn, task_id) is None:
+        return None
+    row = conn.execute(
+        "SELECT created_at FROM task_events WHERE task_id = ? AND kind IN (?, ?) ORDER BY id DESC LIMIT 1",
+        (task_id, *_kb._BLOCK_REASON_EVENTS),
+    ).fetchone()
+    return row[0] if row is not None else None
+
+
 def _claim_wake(
     conn: sqlite3.Connection,
     *,
@@ -1380,6 +1391,15 @@ def rewind_notify_cursor(
     with _kb.write_txn(conn):
         return _swap_claim(conn, _sub_key(task_id, platform, chat_id, thread_id), held=claim, claim=None,
                            cursor=old_cursor, at=claimed_cursor)
+
+
+def rewind_notify_cursors(conn: sqlite3.Connection, claims: Iterable[Mapping[str, Any]]) -> None:
+    """:func:`rewind_notify_cursor` for each of ``claims`` (its keyword arguments) in one transaction."""
+    with _kb.write_txn(conn):
+        for c in claims:
+            _swap_claim(conn, _sub_key(c["task_id"], c["platform"], c["chat_id"], c["thread_id"]), held=c["claim"],
+                        claim=None, cursor=c["old_cursor"], at=c["claimed_cursor"])
+
 
 def rehome_card(
     conn: sqlite3.Connection, task_id: str, sid: str, row: Optional[Mapping[str, Any]],

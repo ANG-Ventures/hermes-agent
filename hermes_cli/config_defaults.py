@@ -557,7 +557,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_local_for_private_urls": True,
         "refuse_identity_sites": True,  # refuse sites browser_route.py marks refuse-builtin (tools/browser_identity_route.py)
         "cdp_url": "",  # persistent CDP endpoint for attaching to an existing Chromium/Chrome
-        "named_browsers": {},  # {name: "http://127.0.0.1:<port>"} a chat picks from by name (browser/named.py)
+        "named_browsers": {}, "named_browsers_explicit_only": [],  # {name: "http://127.0.0.1:<port>"}, [name] (browser/named.py)
         # Consent to browse with the user's REAL logins locally: runs on a Hermes-managed SNAPSHOT
         # of the ACTIVE default-Chromium profile (Local State -> profile.last_used; cookies, logins,
         # prefs copied and re-synced per fresh session) driven by Hermes' packaged Chromium. The
@@ -2329,7 +2329,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "apollo_idle_wake_per_tick": 3, "apollo_idle_wake_per_day": 12,
         "workspaces_root": None,
         "workspaces_root_require_mount": False,
-        "clone_skills_shared": True,  # `kanban clone` of hermes-home also clones hermes-skills at skills-shared/
+        "clone_skills_shared": True, "clone_browsers": True,  # `kanban clone` of hermes-home also places these two repos
         "studio_pin_requires_reason": "notice",
         # Let the dispatcher itself clear a scratch card stranded by mount
         # loss (persisted path gone, root mounted + writable again) when the
@@ -2597,7 +2597,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Needs-input pager (t_c8ca40b4): a card blocked needs_input with
         # priority >= 100, or whose origin: line names a Discord channel id,
         # pages that channel once per (card, reason) and re-pages every 2 h
-        # while it waits (#alerts too at priority >= 200). Per card:
+        # while it waits; a block that woke a session pages at 20 min. Per card:
         # `hermes kanban edit <id> --no-page`.
         "needs_input_pager": True,
         # Also page a card parked as `dependency` on a parent that is blocked.
@@ -3143,7 +3143,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # host 127.0.0.1:7890"). Per-platform vars (DISCORD_PROXY, TELEGRAM_PROXY, ...) are still
         # honored.
         "trust_env": True,
-        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach, owner_receipts, owner_inbox
+        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_*, profile_secret_cache
         # Media delivery. False: any emitted file path is delivered natively unless under the
         # credential/system denylist (/etc, /proc, ~/.ssh, ~/.aws, ~/.hermes/.env, auth.json). True:
         # files must be under the Hermes cache, media_delivery_allow_dirs, or fresher than
