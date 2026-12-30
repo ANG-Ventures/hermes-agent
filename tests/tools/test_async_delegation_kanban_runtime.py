@@ -1545,6 +1545,37 @@ def test_ineligible_reason_accepts_a_dispatcher_in_another_gateway(eligible, sta
         proc.wait(timeout=10)
 
 
+def test_a_profiles_own_gateway_takes_the_kanban_runtime_while_the_holders_tick_runs_long(
+        eligible, standby, tmp_path, monkeypatch):
+    """t_6f416afb: aegis has a gateway process of its own; the dispatcher is in the main process, whose tick took
+    5 to 19 minutes. The holder here is a real second process that holds leadership and never finishes a tick."""
+    from tests.waiting import wait_until
+
+    monkeypatch.setattr(akb, "dispatcher_serves_here", lambda: False)  # this process is the profile's gateway
+    root = standby.parents[1]
+    standby.parent.mkdir(parents=True, exist_ok=True)  # the holder's lock file lives there
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys; from tools import async_delegation_kanban as akb; "
+         "akb.start_dispatcher_heartbeat(1.0); print('held', flush=True); sys.stdin.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])})
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        profile_home = root / "profiles" / "beta"
+        profile_home.mkdir(parents=True)
+        monkeypatch.setenv("HERMES_HOME", str(profile_home))
+        assert akb._heartbeat_path() == standby  # the profile reads the root home's beat, not one of its own
+        old = time.time() - 10 * akb.HEARTBEAT_MIN_SECONDS  # the tick has outlasted the window
+        os.utime(standby, (old, old))
+        wait_until(lambda: akb.ineligible_reason(**eligible) is None, timeout=30,
+                   what="the unit to take the kanban runtime while the holder's tick still runs")
+    finally:
+        holder.kill()
+        holder.wait(timeout=10)
+    assert akb.ineligible_reason(**eligible) == "no_dispatcher"  # a dead holder is no dispatcher, beat or not
+
+
 def test_heartbeat_clear_removes_only_its_own(standby, tmp_path, monkeypatch):
     standby.parent.mkdir(parents=True, exist_ok=True)
     standby.write_text(json.dumps({"pid": os.getpid() + 100000, "host": akb._hostname(), "interval_s": 1}))
