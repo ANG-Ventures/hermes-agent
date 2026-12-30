@@ -29,7 +29,7 @@ from urllib.parse import unquote, urlsplit
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
-from hermes_cli import kanban_external_survivor as _ext, kanban_workspaces
+from hermes_cli import kanban_clone, kanban_external_survivor as _ext, kanban_workspaces
 from hermes_cli.cli_hint import hint_arg
 from hermes_cli.kanban_identity import inherited_card
 
@@ -614,9 +614,8 @@ def _git_marker(entry):
 def _walk(workspace, prune=None):
     """Directories under ``workspace``, pruned and bounded; depth-first.
 
-    Yields ``(path, is_repo)``. Raises :class:`SurvivorUnavailable` rather than
-    running forever when the tree exceeds the entry budget. ``prune`` (see
-    :class:`_ForeignNested`) drops subtrees owned by ANOTHER card.
+    Yields ``(path, is_repo)``; an untouched placed skills-shared is no repository. Over the entry budget it raises
+    :class:`SurvivorUnavailable`. ``prune`` (see :class:`_ForeignNested`) drops subtrees owned by ANOTHER card.
     """
     budget = _walk_budget()
     visited = 0
@@ -627,7 +626,8 @@ def _walk(workspace, prune=None):
         if visited > budget:
             raise _over_budget("repository enumeration", workspace, visited, budget)
         children, is_repo = _subdirs(here)
-        yield here, is_repo
+        yield here, is_repo and not kanban_clone.placed_untouched(
+            here, _git, lambda repo: not _status_records(repo) or _residue_only(repo))
         stack.extend(c for c in children if not (prune and prune(c)))
 
 
