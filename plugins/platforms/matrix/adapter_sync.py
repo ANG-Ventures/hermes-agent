@@ -23,6 +23,8 @@ def _message_receipt(desk: Any, room: str, event: dict[str, Any]) -> Optional[di
 
 
 def _event_receipt(desk: Any, room: str, event: dict[str, Any]) -> Optional[dict]:
+    if (event.get("unsigned") or {}).get("redacted_because"):  # what is left of a removed event
+        return desk.receipt(room, event["event_id"], event="retracted") if desk.knows(room, event["event_id"]) else None
     if event.get("type") == "m.room.redaction":
         gone = event.get("redacts") or (event.get("content") or {}).get("redacts")
         return desk.receipt(room, gone, event="retracted") if desk.knows(room, gone) else None  # whoever removed it

@@ -151,7 +151,7 @@ class OwnerReceipts:
 
     def _append(self, *lines: bytes) -> None:
         """Write *lines* and all that failed before. The gateways of this host and its gate share the file: each holds the
-        lock while it writes, and first ends a line that a failed write left torn. A line written twice does no harm."""
+        lock while it writes, and first ends a line that a failed write left torn."""
         self._unwritten += lines
         if not self._unwritten:
             return
@@ -162,12 +162,14 @@ class OwnerReceipts:
                 fcntl.flock(fd, fcntl.LOCK_EX)  # windows-footgun: ok -- see the import
                 size = os.fstat(fd).st_size
                 torn = size > 0 and os.pread(fd, 1, size - 1) != b"\n"  # windows-footgun: ok -- see the import
-                data = b"\n" * torn + b"".join(self._unwritten)
-                if (written := os.write(fd, data)) != len(data):
-                    raise OSError(f"{written} of {len(data)} bytes written")
+                while self._unwritten:
+                    data = b"\n" * torn + self._unwritten[0]
+                    if (written := os.write(fd, data)) != len(data):
+                        raise OSError(f"{written} of {len(data)} bytes written")
+                    del self._unwritten[0]
+                    torn = False
             finally:
                 os.close(fd)
-            self._unwritten.clear()
         except OSError:
             logger.exception("owner receipts: %d not written, tried again with the next; until then a gate does not find them",
                              len(self._unwritten))

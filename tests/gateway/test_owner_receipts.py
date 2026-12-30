@@ -273,6 +273,32 @@ def test_a_malformed_matrix_event_costs_only_its_own_receipt(book):
     assert _events(book) == [("message", "$2")]
 
 
+def test_a_message_that_comes_back_emptied_was_removed(book):
+    adapter = _adapter("matrix")
+    adapter.read_receipts(matrix_receipts, _matrix({}))
+    emptied = {"content": {}, "unsigned": {"redacted_because": {"event_id": "$6"}}}
+    adapter.read_receipts(matrix_receipts, _matrix(emptied, {**emptied, "event_id": "$never"}))
+    assert _events(book) == [("message", "$1"), ("retracted", "$1")]
+
+
+def test_what_fits_on_a_nearly_full_disk_is_not_written_again(book, monkeypatch):
+    adapter, real, room = _adapter("discord"), owner_receipts.os.write, []
+
+    def nearly_full(fd, data):
+        if not room:
+            raise OSError(28, "No space left on device")
+        return real(fd, data[:room.pop()])
+
+    monkeypatch.setattr(owner_receipts.os, "write", nearly_full)
+    adapter.read_receipts(discord_receipts, _discord())
+    adapter.read_receipts(discord_receipts, _discord("MESSAGE_DELETE"))
+    for _ in range(2):  # each time there is room for one line
+        book.flush()
+        room.append(len(book._unwritten[0]))
+        adapter.read_receipts(discord_receipts, _discord("MESSAGE_DELETE"))
+    assert _events(book) == [("message", "1587494507790729327"), ("retracted", "1587494507790729327")]
+
+
 def test_a_redaction_in_a_room_the_bot_left_counts(book):
     adapter = _adapter("matrix")
     adapter.read_receipts(matrix_receipts, _matrix({}))
