@@ -101,7 +101,7 @@ def _run():
                "selective restore mismatch")
     _change(p, client, doc, "erase", len(ids))
     gone = _inspect(client, doc)
-    _check(not gone["stored"] and not gone["facts"] and not gone["queued"], "cleanup incomplete")
+    _check(not any(gone[k] for k in ("stored", "facts", "live", "queued")), "cleanup incomplete")
     print(f"PASS siblings_intact=1 selective_restore={'1' if restore else 'OFF'} cleanup=1")
 
 
@@ -153,7 +153,7 @@ def _run_edit():
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--apply-aegis", action="store_true", help="retain, hide and erase the synthetic turn")
     parser.add_argument("--edit", action="store_true", help="with --apply-aegis: prove memory_update on one made-up save instead")
     args = parser.parse_args(argv)
