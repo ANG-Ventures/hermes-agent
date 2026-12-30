@@ -706,7 +706,7 @@ def _export_markdown_single(store, args, export_one, output_dir, lineage_is_logi
     from hermes_cli.session_export_md import verify_export_file
     resolved_session_id = args.session_id
     delete_target_ids = (
-        list(store.sessions.delete_targets(resolved_session_id)) if args.delete_after_verified
+        list(store.sessions.delete_targets(resolved_session_id)) or [resolved_session_id] if args.delete_after_verified
         else [resolved_session_id]
     )
     exported_items = []

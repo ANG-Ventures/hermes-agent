@@ -102,6 +102,10 @@ FORK SURFACE PRESERVED (do not "clean up" — each is deliberate):
     Three tables of ids in lcm.db (dag.py `_init_db`) say whose a summary is once its sources are gone: lcm_gone_nodes
     (also written by /new, `delete_node_batch`), lcm_deleted_messages, lcm_deleted_chats. With them a summary goes with
     the last chat it covers.
+    Leftovers of it (t_ffcb14a9, 2026-12-30): a fourth table, lcm_homes (dag.py `note_home`, called by engine.py), names
+    the homes that opened the file, and `forget_sessions` refuses one that another home uses too. command.py
+    `_delete_messages_in_steps` takes the messages out in writes of 0.1 s before `_delete_clean_candidates_atomically`.
+    dag.py `trim_deleted_messages` drops the ids in lcm_deleted_messages that no summary names.
     Canary: tests/context_engine/test_lcm_delete_owed.py.
   - A lock, an interrupt or a full disk is no sign of index damage (t_01b29a43): sqlite_util.py
     `says_nothing_about_the_data`, used by fts_index.py, fts_integrity.py and command.py. Same canary.

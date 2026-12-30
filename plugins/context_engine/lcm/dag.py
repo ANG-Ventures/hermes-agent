@@ -46,7 +46,6 @@ _TRIM_FROM_IDS = 100_000
 #: earliest (``session_retention.CONTEXT_FORGET_CONFIRM_S``), so a summary that was being written meanwhile is there.
 _TRIM_AFTER_S = 120.0
 _TRIM_STEP_IDS = 20_000
-_HOMES_NOTED: set[tuple[int, int, str, str]] = set()
 from .search_query import (
     AGE_DECAY_RATE,
     compute_search_candidate_cap,
@@ -285,15 +284,10 @@ class SummaryDAG:
         home, path = os.path.realpath(hermes_home), os.path.realpath(self.db_path)
         if not os.path.exists(path):  # an in-memory database has no second home
             return
-        st = os.stat(path)
-        key = (st.st_dev, st.st_ino, home, path)
-        if key in _HOMES_NOTED:
-            return
         with self._db_lock:
             if not self._conn.execute("SELECT 1 FROM lcm_homes WHERE home = ? AND store_path = ?", (home, path)).fetchone():
                 self._conn.execute("INSERT OR IGNORE INTO lcm_homes(home, store_path) VALUES(?, ?)", (home, path))
                 self._conn.commit()
-        _HOMES_NOTED.add(key)
 
     @staticmethod
     def other_homes(conn: sqlite3.Connection, db_path: str | Path, hermes_home: str) -> list[str]:
@@ -464,8 +458,7 @@ class SummaryDAG:
         """Of the scope, whose nodes were just deleted, keep the chats that left one because of a living chat. A node
         whose sources are nowhere never goes, so it is not looked at again; unless not *sure*: the archive could not be
         read."""
-        if sure:
-            conn.execute("DELETE FROM lcm_deleted_chats")
+        conn.execute("DELETE FROM lcm_deleted_chats")  # the chats it named are in the scope, so what they left is noted again
         conn.execute(f"INSERT OR IGNORE INTO lcm_deleted_chats(session_id) SELECT n.session_id FROM {_SHARED_NODES_TABLE} "
                      "AS shared JOIN summary_nodes AS n ON n.node_id = shared.node_id WHERE NOT (shared.unknown AND ?)", (sure,))
 
