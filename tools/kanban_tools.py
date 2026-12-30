@@ -1922,9 +1922,9 @@ def _handle_create(args: dict, **kw) -> str:
                     and routable_home_target(session_id) is not None))
         try:
             new_tid = store.create_task(
+                title=_redact(str(title).strip()), body=_redact_opt(args.get("body")), assignee=str(assignee),
                 typed_attrs=[(name, value, _redact_opt(reason))
                              for name, value, reason in kb.card_flags(args)],
-                title=_redact(str(title).strip()), body=_redact_opt(args.get("body")), assignee=str(assignee),
                 parents=tuple(parents), parents_kind=parents_kind, continues=args.get("continues"),
                 workspace_of=args.get("workspace_of") or None,
                 tenant=args.get("tenant") or os.environ.get("HERMES_TENANT"),

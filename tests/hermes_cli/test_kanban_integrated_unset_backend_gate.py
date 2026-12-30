@@ -303,6 +303,25 @@ def _blob(rev: str, rel: str) -> str | None:
 # runs on the commit's text and the later edit is put back, so both arms carry it. When the later edit REMOVED a store
 # call the commit routed, a fourth text says what stood there before the commit: the revert turns the third into it.
 LATER_LINE_EDITS = (
+    # D2 X1: block forwards wait; edit_fields performs the edit; Studio audits include typed pins.
+    ("tools/kanban_tools.py",
+     '''expected_run_id=_worker_run_id(tid), until=until, wait=args.get("wait"))''',
+     '''expected_run_id=_worker_run_id(tid), until=until)'''),
+    ("hermes_cli/kanban.py",
+     '''            if not typed_attrs and not edit_fields():''',
+     '''            ok = kb.SqliteRecordStore(conn).edit_task(
+                args.task_id, title=title, body=body,
+                result=result, summary=summary, metadata=metadata,
+            )
+            if not ok:''',
+     '''            ok = kb.edit_task(
+                conn, args.task_id, title=title, body=body,
+                result=result, summary=summary, metadata=metadata,
+            )
+            if not ok:'''),
+    ("hermes_cli/kanban.py",
+     '''_ksbp.record_override(conn, task_id, audit.get("studio", args.body), studio_pin_ok''',
+     '''_ksbp.record_override(conn, task_id, args.body, studio_pin_ok'''),
     # 918e0da5a97 (D2 P5) moved the Studio-pin check of `kanban edit` into _ksbp.edit_preflight
     ("hermes_cli/kanban.py",
      '''        refusal, studio_pin = _ksbp.edit_preflight(
@@ -463,6 +482,12 @@ def _frozen_overrides(root: Path) -> dict:
             for now, _wrote, before in edits:
                 assert reverted.count(before) == 1, f"{c[:12]} {rel}: the revert lost {before!r}"
                 reverted = reverted.replace(before, now)
+            # X1 moved the routed edit into edit_fields, outside the original hunk.
+            # The pre-adapter arm must still perform that edit, with the same flags.
+            if c.startswith("ab0e399b8916") and rel == CLI_REL:
+                moved = "return kb.SqliteRecordStore(conn).edit_task("
+                assert reverted.count(moved) == 1
+                reverted = reverted.replace(moved, "return kb.edit_task(conn,")
             _write(root, rel, reverted)
     out = {}
     # load order matters: a module loaded first imports the CHECKOUT's copy of any module not yet

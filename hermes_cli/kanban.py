@@ -1196,12 +1196,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 _default_priority = live_band_default(conn, _priority_author)
                 if _default_priority is None:
                     _default_priority = create_default_priority(args.created_by)
-            _event_mark = kb.SqliteRecordStore(conn).max_event_id()
             overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+            _event_mark = kb.SqliteRecordStore(conn).max_event_id()
             task_id = kb.SqliteRecordStore(conn).create_task(
-                title=args.title, typed_attrs=kb.card_flags(vars(args)),
-                flag_overrides=overrides,
+                title=args.title,
                 body=args.body,
+                typed_attrs=kb.card_flags(vars(args)),
+                flag_overrides=overrides,
                 assignee=args.assignee,
                 created_by=_author,
                 workspace_kind=ws_kind,
@@ -4424,8 +4425,9 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             if not already and not kb.SqliteRecordStore(conn).schedule_task(
                 tid,
                 reason=reason,
+                wait=getattr(args, "wait", None),
                 expected_run_id=_worker_run_id_for(tid),
-                wake_at=wake_at, wait=getattr(args, "wait", None),
+                wake_at=wake_at,
             ):
                 failed.append(tid)
                 print(f"cannot schedule {tid}", file=sys.stderr)
