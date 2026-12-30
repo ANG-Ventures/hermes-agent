@@ -1441,10 +1441,15 @@ _before_member_publish: ContextVar[Callable[[Path, Path], None] | None] = Contex
 
 def _refuse_damaged_database(staged: Path, target: Path) -> None:
     """``OSError`` when the member extracted to ``staged`` fails the integrity check and is a SQLite database by its
-    header, or would replace one at ``target``. By the header alone: a provider's ``.db`` need not be SQLite."""
+    header, or would replace one at ``target``. By the header alone: a provider's ``.db`` need not be SQLite. A
+    ``target`` whose header cannot be read is taken for one only at a size a database can have (whole pages of at
+    least 512 bytes), so an unreadable ``.env`` is still replaced."""
     from hermes_cli.backup import verify_sqlite_integrity
 
-    if not any(read_header_bytes_preopen(path, length=16) == b"SQLite format 3\0" for path in (staged, target)):
+    headers = [read_header_bytes_preopen(path, length=16) for path in (staged, target)]
+    if b"SQLite format 3\0" not in headers:
+        if headers[1] is None and target.is_file() and (size := target.stat().st_size) and size % 512 == 0:
+            raise OSError("the file in its place cannot be read and may be a database; it was not replaced")
         return
     check = verify_sqlite_integrity(staged)
     for side in ("-wal", "-shm"):  # what the read of a WAL-mode database leaves

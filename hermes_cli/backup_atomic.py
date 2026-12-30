@@ -133,8 +133,9 @@ def salvage_path(out_path: Path) -> Path:
 
 
 def is_kept_incomplete(path: Path) -> bool:
-    """Whether ``path`` is an archive that :func:`manual_backup_destination` kept, not one a user made there."""
-    if not path.name.endswith(INCOMPLETE_ZIP_SUFFIX):
+    """Whether ``path`` is an archive that :func:`manual_backup_destination` kept, not one a user made there. A link
+    is the user's, whatever it leads to."""
+    if not path.name.endswith(INCOMPLETE_ZIP_SUFFIX) or path.is_symlink() or not path.is_file():
         return False
     try:
         with zipfile.ZipFile(path) as zf:
@@ -161,7 +162,7 @@ def manual_backup_destination(partial: Path, out_path: Path, errors: list[str]) 
     with zipfile.ZipFile(partial, "a") as zf:
         zf.comment += INCOMPLETE_MARK
     kept, number = salvage_path(out_path), 2
-    while kept.exists() and not is_kept_incomplete(kept):
+    while os.path.lexists(kept) and not is_kept_incomplete(kept):
         kept, number = salvage_path(out_path.with_name(f"{out_path.stem}-{number}.zip")), number + 1
     print(f"\n{out_path} was left as it was: the new archive is not a good one and is kept beside it.")
     return kept

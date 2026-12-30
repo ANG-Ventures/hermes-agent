@@ -519,6 +519,21 @@ def test_an_archive_that_is_not_good_replaces_only_another_one_like_it(root, tmp
     assert len(list(tmp_path.glob("latest*.zip"))) == 3  # the second failure took the place of the first
 
 
+@pytest.mark.platforms("posix")
+@pytest.mark.parametrize("leads_to", ["nothing", "a kept archive"])
+def test_an_archive_that_is_not_good_does_not_replace_a_users_link(root, tmp_path, leads_to):
+    out, link, elsewhere = tmp_path / "latest.zip", tmp_path / "latest.incomplete.zip", tmp_path / "elsewhere.zip"
+    assert _full_backup(out) is True
+    _zero_root_page(root / "state.db", "messages")
+    if leads_to == "a kept archive":
+        assert _full_backup(out) is False
+        link.rename(elsewhere)
+    link.symlink_to(elsewhere)
+    assert _full_backup(out) is False
+    assert link.is_symlink() and link.readlink() == elsewhere
+    assert zipfile.is_zipfile(tmp_path / "latest-2.incomplete.zip")
+
+
 def test_an_archive_kept_beside_the_good_one_inside_the_home_is_not_archived_again(root):
     out = root / "latest.zip"
     assert _full_backup(out) is True
@@ -574,6 +589,25 @@ def test_an_import_does_not_put_a_file_without_a_header_over_a_memory_providers_
     assert plain.read_text(encoding="utf-8") == "archived"
     said = capsys.readouterr().out
     assert "history.sqlite: the archived database failed its integrity check" in said
+
+
+@pytest.mark.platforms("posix")
+def test_an_import_does_not_put_a_file_without_a_header_over_a_database_it_cannot_read(full, tmp_path, capsys):
+    if os.geteuid() == 0:
+        pytest.skip("root reads every file")
+    healthy = (full / HISTORY).read_bytes()
+    _no_header(full / HISTORY)
+    assert _full_backup(tmp_path / "out.zip") is True
+    (full / HISTORY).write_bytes(healthy)
+    (full / ".env").write_text("AT=live\n", encoding="utf-8")
+    for rel in (HISTORY, ".env"):
+        (full / rel).chmod(0)
+    assert _import(tmp_path / "out.zip") == 1
+    for rel in (HISTORY, ".env"):
+        (full / rel).chmod(0o600)
+    assert (full / HISTORY).read_bytes() == healthy
+    assert (full / ".env").read_text(encoding="utf-8") == "AT=snapshot\n"  # no database has its size
+    assert f"{HISTORY}: the file in its place cannot be read" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(("rel", "table"), [(HISTORY, "moves"), ("state.db", "messages")])
