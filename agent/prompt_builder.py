@@ -30,6 +30,7 @@ from agent.model_metadata import CHARS_PER_TOKEN
 from agent.runtime_cwd import resolve_agent_cwd
 from hermes_cli import kanban_review_schema as _review_schema
 from agent.delegation_context import KANBAN_DECOMPOSES_ENV
+from agent.skills_prompt_wording import SkillsPromptWording, skills_load_guidance, skills_prompt_wording
 from agent.skill_utils import (
     can_read_skills,
     EXCLUDED_SKILL_DIRS, SKILL_PROMPT_DESC_LIMIT, SKILL_SUPPORT_DIRS,
@@ -1700,7 +1701,7 @@ _ROW_BREAK_RE = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
 def _render_skills_index(
     skills_by_category: dict[str, list[tuple[str, str]]],
     compact_categories: frozenset[str] | None, available_tools: set[str] | None, unloadable: list[str] = (),
-    promoted_skills: frozenset[str] | None = None,
+    promoted_skills: frozenset[str] | None = None, wording: SkillsPromptWording = "default",
 ) -> str:
     """Render the ## Skills block; "" when there is nothing to list. *unloadable* names (different skills
     sharing a name AND relative path within one tier — one root or several) get a rename note instead of a row skill_view would refuse."""
@@ -1730,8 +1731,6 @@ def _render_skills_index(
         hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
                         "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
                         "so skill_view cannot load it — rename one.)")
-    # Don't name web_search when the session has no web tools (dangling reference).
-    _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
     index_lines = []
     for category in sorted(skills_by_category):
         entries = skills_by_category[category]
@@ -1774,15 +1773,7 @@ def _render_skills_index(
         )
     return (
         "## Skills\n"
-        "Before replying, scan the skills below. If a skill matches or is even partially relevant to your "
-        "task, you MUST load it with skill_view(name) and follow its instructions. Err on the side of "
-        "loading — it is always better to have context you don't need than to miss critical steps, pitfalls, "
-        "or established workflows. Skills contain specialized knowledge — API endpoints, tool-specific "
-        "commands, and proven workflows that outperform general-purpose approaches. Load the skill "
-        f"even if you think you could handle the task with basic tools like {_basic_tools}. "
-        "Skills also encode the user's preferred approach, conventions, and quality standards for tasks like "
-        "code review, planning, and testing — load them even for tasks you already know how to do, because "
-        "the skill defines how it should be done here.\n"
+        + skills_load_guidance(wording, available_tools) +
         "If a skill has issues, fix it with skill_manage(action='patch').\n"
         "After difficult/iterative tasks, offer to save as a skill. If a skill you loaded was missing steps, "
         "had wrong commands, or needed pitfalls you discovered, update it before finishing.\n"
@@ -1823,13 +1814,14 @@ def _build_skills_system_prompt_inner(
     files |= {(str(d), rel, *sig) for d, found in extra_manifests.items() for rel, sig in found.items()}
     # Folded stubs ("Folded into X") stay loadable by name and searchable; a row for one tells the model nothing.
     hide_redirects = is_truthy_value(_skills_cfg_get("index_hide_redirects"), default=True)
+    wording = skills_prompt_wording()
     cache_key = (
         str(skills_dir), tuple((t, str(d)) for t, d in extra_roots), files,
         tuple(sorted(str(t) for t in (available_tools or set()))),
         tuple(sorted(str(ts) for ts in (available_toolsets or set()))),
         _platform_hint, tuple(sorted(disabled)), tuple(sorted(compact_categories or ())),
         tuple(sorted(promoted_skills or ())), _oneshot_prompt_variant(), tuple(plugin_rows), tuple(gateway_rows),
-        get_skill_desc_limit(), hide_redirects,
+        get_skill_desc_limit(), hide_redirects, wording,
     )
     # An app-gated skill (``requires_apps``) is re-evaluated on every build: app presence is a host fact
     # that changes without any skill file changing, so its entry is never served from the cache.
@@ -1901,6 +1893,7 @@ def _build_skills_system_prompt_inner(
     unloadable = sorted({e["name"] for e in visible_entries if not e["load_name"]})
     result = _render_skills_index(
         skills_by_category, compact_categories, available_tools, unloadable, promoted_skills=promoted_skills,
+        wording=wording,
     )
     app_gated = any(entry.get("requires_apps") for entry, _ in candidates if isinstance(entry, dict))
     with _SKILLS_PROMPT_CACHE_LOCK:
