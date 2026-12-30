@@ -52,6 +52,7 @@ async def test_a_command_ends_the_reply_being_sent_and_the_next_turn_waits_for_t
             await asyncio.wait_for(reply.entered.wait(), 15)
             await send('1.2', 'D1', command, thread_id='T1')
             await async_wait_until(lambda: reply.sent, timeout=15, what='the reply to the command')
+            assert command == '/new' or 'Stopping' in reply.sent[0]
             await asyncio.wait_for(reply.cancelled.wait(), 15)
             await send('1.3', 'D1', 'four', thread_id='T1')
             await send('1.4', 'D2', 'elsewhere', thread_id='T2')
@@ -106,6 +107,7 @@ async def test_a_stopped_reply_the_connector_already_has_is_not_posted_after_the
             await asyncio.wait_for(holding.wait(), 15)
             await send('1.2', 'D1', command, thread_id='T1')
             await async_wait_until(lambda: posted, timeout=15, what='the reply to the command')
+            assert command == '/new' or 'Stopping' in posted[0]
             await send('1.3', 'D1', 'four', thread_id='T1')
             await send('1.4', 'D2', 'elsewhere', thread_id='T2')
             await async_wait_until(lambda: 'reply elsewhere' in posted, timeout=15, what='the second chat')
