@@ -8980,7 +8980,7 @@ def _dispatch_once_locked(
             require_flagship_verdict(claimed)
             if admission_event is not None:
                 with _kbc.write_txn(conn):
-                    _kb._append_event(conn, claimed.id, ADMISSION_EVENT, admission_record(admission_event, placed_host),
+                    _kb._append_event(conn, claimed.id, ADMISSION_EVENT, admission_record(admission_event, placed_host, _rid),
                                       run_id=claimed.current_run_id)
             outcome = _launch_claimed(
                 conn, claimed, str(workspace), board=board, spawn=_spawn,

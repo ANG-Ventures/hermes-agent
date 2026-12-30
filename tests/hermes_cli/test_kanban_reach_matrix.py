@@ -901,17 +901,17 @@ def test_a_full_host_with_the_named_resource_leaves_the_hosts_the_ssh_words_reac
     """Prism 9e7960a1b6e6: a and b reach the card's ssh target, only a has the resource its text names, a is full and c
     reaches nothing. The two preferences were one set, {a}, so the fallback opened to every host and c was picked."""
     from hermes_cli import kanban_host_limits as khl
+    assert _three_host_plan().take("alpha").name == "c"                      # the order without a preference
+    with monkeypatch.context() as told:
+        told.setattr(khl, "preferences", lambda *a, **k: [("a", "b"), ("a",)])
+        with kb.connect_closing() as conn:
+            tid = kb.create_task(conn, title="t", assignee="alpha", body="do it")
+            res, spawned = _tick(conn, _three_host_plan(full=("a",)))
+    assert spawned == [(tid, "b")], res.placement_waits
     assert khl.preferred(None, [("a", "b"), ("a",)]) == [("a",), ("a", "b")]
     assert khl.preferred(("a", "b", "c"), [("a", "b"), ("a",)]) == [("a",), ("a", "b")]
     assert khl.preferred(("a", "b"), [("a", "b")]) == [("a", "b")] and khl.preferred(("c",), [("a", "b"), ("a",)]) == []
-    assert _three_host_plan().take("alpha").name == "c"                      # the order without a preference
-    assert _three_host_plan(full=("a",)).take("alpha", prefer=("a",), prefer_wider=[("a", "b")]).name == "b"
     assert _three_host_plan(full=("a", "b")).take("alpha", prefer=("a",), prefer_wider=[("a", "b")]).name == "c"
-    monkeypatch.setattr(khl, "preferences", lambda *a, **k: [("a", "b"), ("a",)])
-    with kb.connect_closing() as conn:
-        tid = kb.create_task(conn, title="t", assignee="alpha", body="do it")
-        res, spawned = _tick(conn, _three_host_plan(full=("a",)))
-    assert spawned == [(tid, "b")], res.placement_waits
 
 
 def test_admit_outside_the_prose_preference_is_not_host_reach(kanban_home):
