@@ -172,7 +172,7 @@ def card_pr_keys(conn: sqlite3.Connection, task_id: str) -> set:
     card = {"id": task_id, "result": row[0] if row else None, "runs": runs}
     from hermes_cli import kanban_records_prs as prs
     refs = card_prs(card, read_rows=lambda tid: prs.prs_for_card(tid, open_only=False, conn=conn))
-    return {f"{repo.lower()}#{number}" for repo, number in refs}
+    return _pr_keys(f"{repo}#{number}" for repo, number in refs)
 
 
 def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_id: Optional[str] = None,

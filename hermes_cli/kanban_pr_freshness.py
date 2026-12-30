@@ -333,7 +333,7 @@ def handoff_refs(metadata=None, survivor_pr=None) -> list:
 
 
 def _owns_draft(ref, pr: dict, task_id: str) -> bool:
-    return _owns_pr(ref, pr, task_id) and ref.repo.casefold() in worker_draft_repos()
+    return _owns_pr(ref, pr, task_id) and _unread_refuses(ref)
 
 
 def _owns_pr(ref, pr: dict, task_id: str) -> bool:
@@ -416,8 +416,8 @@ def _lookup_pr(gh: GhFn, ref) -> Optional[dict]:
     return pr if isinstance(pr, dict) else None
 
 
-def _unread_refuses(ref, key: str, armable_keys) -> bool:
-    """An unreadable PR refuses (instead of failing open) only where a worker PR may be a draft: the card's own
+def _unread_refuses(ref, key: str = "", armable_keys=None) -> bool:
+    """Worker draft eligibility, shared by the ownership and unreadable-PR checks. The card's own
     handoff PR (``armable_keys``; None = every ref) in a ``config/worker-pr-draft.json`` repo (t_5c6c67c5)."""
     # Not gated on worker_draft_flip_enabled(): that switch decides only whether we flip, never
     # whether the draft gate opens (Prism 6632d57be41c).
