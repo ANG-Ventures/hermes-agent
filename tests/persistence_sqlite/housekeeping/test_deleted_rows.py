@@ -528,12 +528,17 @@ def test_counts_lineages_and_group_members_do_not_see_the_rows_that_are_left(sto
 
 
 def _use_again(store, home):
-    """A new chat with the id of a deleted one, and the file and the snapshot it writes."""
+    """A new chat with the id of a deleted one, with its file, its snapshot and what the context engine keeps of it."""
+    from plugins.context_engine.lcm.config import LCMConfig
+    from plugins.context_engine.lcm.engine import LCMEngine
     raw_holder(store)._execute_write(lambda conn: conn.execute(
         "INSERT INTO sessions(id, source, started_at) VALUES('gone', 'api_server', 1)"))
     (home / "sessions/gone.jsonl").write_text("the new chat")
     (home / "spawn-trees/gone").mkdir(parents=True, exist_ok=True)
     (home / "spawn-trees/gone/new.json").write_text(json.dumps({"session_id": "gone", "goal": "new"}))
+    engine = LCMEngine(config=LCMConfig(), hermes_home=str(home))
+    engine._store.append("gone", {"role": "user", "content": "the new chat"}, source="cli")
+    engine.shutdown()
 
 
 @pytest.mark.parametrize("late", ["the caller", "a second tick"])
@@ -545,11 +550,11 @@ def test_late_hooks_leave_the_files_of_a_chat_that_took_the_id_again(lcm_home, m
         emit, first = session_retention.emit_session_deleted, [True]
 
         def slow(*args, **kwargs):
-            told = emit(*args, **kwargs)
-            if first.pop() if first else False:
+            if first:
+                first.clear()
                 assert finish_deletes(other)
                 _use_again(other, lcm_home)
-            return told
+            return emit(*args, **kwargs)
         monkeypatch.setattr(session_retention, "emit_session_deleted", slow)
         removed = store.sessions.delete("gone", media_root=str(lcm_home / "media"))
         if late == "the caller":
@@ -558,7 +563,7 @@ def test_late_hooks_leave_the_files_of_a_chat_that_took_the_id_again(lcm_home, m
             finish_deletes(store)
         assert store.sessions.get("gone") is not None
     assert (lcm_home / "sessions/gone.jsonl").read_text() == "the new chat"
-    assert (lcm_home / "spawn-trees/gone/new.json").exists()
+    assert (lcm_home / "spawn-trees/gone/new.json").exists() and "gone" in _in_the_engine(lcm_home)
 
 
 def test_no_chat_can_take_the_id_while_its_files_go(store, tmp_path, monkeypatch):
