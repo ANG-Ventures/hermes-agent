@@ -8567,6 +8567,10 @@ def _dispatch_once_locked(
                     result.placement_waits[row["id"]] = (
                         f"{ADMIT_INELIGIBLE}: {force_host} is not eligible for this card ({_refusal})")
                     continue
+                if _start_held and force_host is None and route == "portable" and _klh.overdue(conn, row["id"]):
+                    # No pool host gave the overdue card a place: it is a loop of this host again, and waits as one.
+                    result.placement_waits[row["id"]] = _start_held
+                    continue
                 if _excluded is not None:
                     # t_ab345afe: no other host takes it; wait named, never the last-resort spawn.
                     result.placement_waits[row["id"]] = _kce.wait_reason(row["id"], _excluded, _refusal)

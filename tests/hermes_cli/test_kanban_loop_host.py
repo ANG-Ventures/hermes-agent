@@ -1561,7 +1561,8 @@ def test_a_card_no_host_takes_after_a_refusal_is_a_studio_loop_after_the_set_tim
         tick(conn)
         why = "no host took it within 10 min after a refusal by ace-ai"
         wake, = _events(tid, "mechanical_wake")
-        assert why in wake["text"] and "--host" not in wake["text"]
+        # ci-box has not refused it, so its loop still runs there (t_13996abf item 4) and the admit is a real way out
+        assert "studio_load " in wake["text"] and "--host any" in wake["text"]
         load1[0] = 10.0
         res, spawned = tick(conn)
         assert spawned == [(tid, False)] and res.placed == [(tid, "ace-ai")]
