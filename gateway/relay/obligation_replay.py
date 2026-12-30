@@ -4,6 +4,7 @@ import asyncio
 import logging
 
 from gateway.config import Platform
+from gateway.session_ingress_context import resume_link_waits
 
 logger = logging.getLogger("gateway.run")
 
@@ -203,6 +204,7 @@ def wire_relay_obligation_replay(runner, adapter):
         except ValueError:
             return
         _schedule_replay(runner, adapter, platform)
+        resume_link_waits(runner)  # turns whose drain stopped waiting for this link
 
     register(platform_ready)
 
