@@ -172,7 +172,8 @@ def workers(lanes: float, pause: float) -> dict:
     when each claim began, ended and how it went."""
     with contextlib.closing(kb.connect()) as conn:
         cards = [i for i, in conn.execute("SELECT id FROM tasks WHERE status = 'ready' ORDER BY id")]
-        kb.gated_claim(conn, cards.pop(), kb.claim_task)   # a gateway has long imported what a claim needs
+        with contextlib.suppress(lo.LinearOutRefused):   # a gateway has long imported what a claim needs
+            kb.gated_claim(conn, cards.pop(), kb.claim_task)
     stop, lanes = threading.Event(), int(lanes)
     wrote: dict = {"cards": [], "comments": [], "titles": {}}
     claims: list = []

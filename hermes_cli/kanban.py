@@ -462,18 +462,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             from hermes_cli.kanban_branch_base import run as _base_check
 
             return _base_check(args)
-        if action == "linear-sync":
-            from hermes_cli import kanban_backend_setting as kbs, kanban_linear_switch as lsw
-            board = resolved or kb.get_current_board()
-            if (rc := lsw.sync_refused(board, args)) is not None:
-                return rc
-            try:
-                kbs.check_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
-            except ValueError as exc:
-                return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
-            # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
-            if getattr(args, "rebuild", False):
-                return _cmd_linear_sync(args, recovery_board=resolved)
+        if action == "linear-sync" and (rc := _linear_sync_early(args, resolved)) is not None:
+            return rc
         if action == "show" and not kb.kanban_db_path(resolved).exists():
             recovered = _show_recovered(args, resolved)
             if recovered is not None:
@@ -578,6 +568,20 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
 
 # --- Linear backend (kanban.backend.boards.<slug>: linear) ---
+
+def _linear_sync_early(args: argparse.Namespace, resolved: Optional[str]) -> Optional[int]:
+    """What ends a ``linear-sync`` before the execution DB is opened, its exit code; None: go on."""
+    from hermes_cli import kanban_backend_setting as kbs, kanban_linear_switch as lsw
+    board = resolved or kb.get_current_board()
+    if (rc := lsw.sync_refused(board, args)) is not None:
+        return rc
+    try:
+        kbs.check_switches(kbs.linear_board_entry(kbs._board_owner_kanban_section(), board))
+    except ValueError as exc:
+        return _err(f"kanban: refused: kanban.linear.boards.{board}.{exc}", 2)
+    # Recovery owns only a sidecar; do not initialize the execution DB or flush pending writes.
+    return _cmd_linear_sync(args, recovery_board=resolved) if getattr(args, "rebuild", False) else None
+
 
 def _dispatch_verb(action: str, args: argparse.Namespace) -> int:
     """THE one place a ``_HANDLERS`` verb runs: all but those with nothing for Linear through :func:`_run_linear_verb`."""
@@ -6106,8 +6110,10 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         if dry_run:   # the scratch copy is by design not the board's own file: its enrollment, as enrolled
             capture = cap.enrollment(conn)
         else:
-            # the same check, now on the enrolled file; None: switched off since, and nothing below is sent
-            capture = (lo.linear_settings(conn) or (None, None, cap.enrollment(conn)))[2]
+            found = lo.linear_settings(conn)   # the same check, now on the enrolled file
+            if found is None:
+                return _fail(f"kanban: linear-sync: {lsw.reason(board)}", 3)
+            capture = found[2]
     except lo.LinearOutRefused as exc:
         return _fail(f"kanban: {exc}", 2)
     checkpoint_on = False

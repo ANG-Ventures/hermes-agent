@@ -77,12 +77,13 @@ def _record() -> Optional[dict]:
         return _EMPTY if sig is None else None
     kept = _CACHE.get(str(path))
     if kept is None or kept[0] != sig:
+        rec: Optional[dict] = None
         try:
             rec = json.loads(path.read_text(encoding="utf-8-sig"))
             boards, resumed = rec["boards"], rec["continue"]
             good = isinstance(boards, dict) and isinstance(resumed, list) and all(isinstance(b, dict) for b in boards.values())
         except (OSError, ValueError, KeyError, TypeError):
-            good, rec = False, None
+            good = False
         kept = _CACHE[str(path)] = (sig, rec if good else None)
     return kept[1]
 
@@ -125,7 +126,7 @@ def as_seen(section: dict) -> dict:
     backend = section.get("backend")
     boards = backend.get("boards") if isinstance(backend, dict) else None
     gone = {b: HERMES for b, v in boards.items() if v == LINEAR and off(b)} if isinstance(boards, dict) else {}
-    return {**section, "backend": {**backend, "boards": {**boards, **gone}}} if gone else section
+    return {**section, "backend": {**(backend or {}), "boards": {**(boards or {}), **gone}}} if gone else section
 
 
 def version() -> tuple:
