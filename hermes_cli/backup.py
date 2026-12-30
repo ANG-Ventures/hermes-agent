@@ -29,8 +29,8 @@ from sqlite_support import RETIRED_GENERATION_DIR_SUFFIX, is_zeroed_sqlite_file
 from agent.provider_media import GENERATED_SUBDIR
 from hermes_cli.archive_safe import archive_parts_or_empty, normalize_archive_parts
 from hermes_cli.backup_atomic import (
-    INCOMPLETE_ZIP_SUFFIX, _ZIP_MEMBER_READ_ERRORS, _atomic_output_path, _find_corrupt_members, manual_backup_destination,
-    publish_private_tree, salvage_path)
+    INCOMPLETE_ZIP_SUFFIX, _ZIP_MEMBER_READ_ERRORS, _atomic_output_path, _find_corrupt_members, is_kept_incomplete,
+    manual_backup_destination, publish_private_tree, salvage_path)
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import (
     _SAFE_COPY_BASE_BUDGET_S, _SAFE_COPY_BUDGET_PER_GB_S, _SAFE_COPY_STALL_DEADLINE_S, _safe_copy_budget_s, _safe_copy_db)
@@ -729,7 +729,7 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
             if _is_non_regular_path(fpath):
                 continue
             with suppress(OSError, ValueError):
-                if fpath.resolve() in (out_path.resolve(), salvage_path(out_path.resolve())):
+                if fpath.resolve() == out_path.resolve() or is_kept_incomplete(fpath):
                     continue
             yield fpath, rel
 
@@ -1616,7 +1616,7 @@ def _import_members_exclusive(
 
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            if target.suffix == ".db" or _is_database_member(zf, member) or (target.is_file() and is_database_file(target)):
+            if target.suffix == ".db" or _is_database_member(zf, member):
                 # Count before the write: afterwards the rows this import
                 # drops are gone and there is nothing left to compare.
                 before = _count_session_rows(target)

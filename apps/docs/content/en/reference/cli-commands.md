@@ -1222,7 +1222,7 @@ The backup uses SQLite's `backup()` API for safe copying, so it works correctly 
 
 **Exit status:** `0` only when every selected file landed in the archive. If some files could not be added, or a database in the archive fails SQLite's integrity check (`Backup incomplete: …`, each one named), the zip is kept so the rest can still be restored, but the command exits `1` — a cron or systemd timer will not report a partial archive as success, and `--keep` pruning is skipped so older complete archives survive. `2` means another backup was already running.
 
-**An archive already at the output path** (`-o latest.zip`) is replaced only by a new one that is complete and reads back whole. Otherwise it stays as it was and the new one is kept beside it as `latest.incomplete.zip`.
+**An archive already at the output path** (`-o latest.zip`) is replaced only by a new one that is complete and reads back whole. Otherwise it stays as it was and the new one is kept beside it as `latest.incomplete.zip`. The next incomplete one replaces that file; if you made a file with that name yourself, it is not touched and the new one is `latest-2.incomplete.zip`.
 
 **What's excluded from the zip:**
 

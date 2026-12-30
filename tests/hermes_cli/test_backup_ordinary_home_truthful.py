@@ -25,6 +25,7 @@ import sqlite3
 import zipfile
 from argparse import Namespace
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -506,6 +507,18 @@ def test_a_good_backup_replaces_the_archive_at_its_path(root, tmp_path):
     assert not (tmp_path / "latest.incomplete.zip").exists()
 
 
+def test_an_archive_that_is_not_good_replaces_only_another_one_like_it(root, tmp_path, capsys):
+    out, beside = tmp_path / "latest.zip", tmp_path / "latest.incomplete.zip"
+    assert _full_backup(out) is True and _full_backup(beside) is True
+    good = beside.read_bytes()
+    _zero_root_page(root / "state.db", "messages")
+    capsys.readouterr()
+    assert _full_backup(out) is False and _full_backup(out) is False
+    assert beside.read_bytes() == good
+    assert f"Backup incomplete: {tmp_path / 'latest-2.incomplete.zip'}" in capsys.readouterr().out
+    assert len(list(tmp_path.glob("latest*.zip"))) == 3  # the second failure took the place of the first
+
+
 def test_an_archive_kept_beside_the_good_one_inside_the_home_is_not_archived_again(root):
     out = root / "latest.zip"
     assert _full_backup(out) is True
@@ -538,6 +551,29 @@ def test_an_import_does_not_put_a_file_without_a_header_over_a_database_not_name
     assert len(_moves(full / HISTORY)) == 40
     said = capsys.readouterr().out
     assert "Import incomplete" in said and f"{HISTORY}: the archived database failed its integrity check" in said
+
+
+def test_an_import_does_not_put_a_file_without_a_header_over_a_memory_providers_database(
+        full, tmp_path, capsys, monkeypatch, install_memory_provider):
+    user = tmp_path / "user"
+    (user / ".memstore").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: user)
+    install_memory_provider(full, ".memstore")
+    (full / "config.yaml").write_text("memory:\n  provider: declaring\n", encoding="utf-8")
+    store, plain = user / ".memstore" / "history.sqlite", user / ".memstore" / "notes.db"
+    healthy = (full / HISTORY).read_bytes()
+    store.write_bytes(bytes(100) + healthy[100:])
+    with zipfile.ZipFile(tmp_path / "out.zip", "w") as archive:
+        archive.write(full / "config.yaml", "config.yaml")
+        archive.write(store, "_external/.memstore/history.sqlite")
+        archive.writestr("_external/.memstore/notes.db", "archived")
+    store.write_bytes(healthy)
+    plain.write_text("live", encoding="utf-8")  # a .db that is no SQLite database
+    assert _import(tmp_path / "out.zip") == 1
+    assert store.read_bytes() == healthy
+    assert plain.read_text(encoding="utf-8") == "archived"
+    said = capsys.readouterr().out
+    assert "history.sqlite: the archived database failed its integrity check" in said
 
 
 @pytest.mark.parametrize(("rel", "table"), [(HISTORY, "moves"), ("state.db", "messages")])

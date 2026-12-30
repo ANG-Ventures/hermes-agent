@@ -13,6 +13,8 @@ from hermes_cli.backup_staging import staged_backup_file
 from utils import fsync_directory
 
 INCOMPLETE_ZIP_SUFFIX = ".incomplete.zip"
+# Ends the zip comment of an archive a manual backup kept beside a good one.
+INCOMPLETE_MARK = b"\nIncomplete backup"
 _DIR_FSYNC_UNSUPPORTED = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
 
 try:  # zipfile already imports lzma (free); it is absent only from Pythons built without liblzma
@@ -130,10 +132,22 @@ def salvage_path(out_path: Path) -> Path:
     return out_path.with_name(out_path.stem + INCOMPLETE_ZIP_SUFFIX)
 
 
+def is_kept_incomplete(path: Path) -> bool:
+    """Whether ``path`` is an archive that :func:`manual_backup_destination` kept, not one a user made there."""
+    if not path.name.endswith(INCOMPLETE_ZIP_SUFFIX):
+        return False
+    try:
+        with zipfile.ZipFile(path) as zf:
+            return zf.comment.endswith(INCOMPLETE_MARK)
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
 def manual_backup_destination(partial: Path, out_path: Path, errors: list[str]) -> Path:
     """Where the finished archive ``partial`` of a manual backup goes. An archive already at ``out_path`` is
-    replaced only by one that is complete and reads back whole; any other goes to :func:`salvage_path`, and what
-    the read found is added to ``errors``. With nothing at ``out_path`` there is nothing to lose: it goes there."""
+    replaced only by one that is complete and reads back whole; any other is marked and goes to :func:`salvage_path`,
+    or to the next number where that holds anything but an archive marked so (it may be a good backup). What the
+    read found is added to ``errors``. With nothing at ``out_path`` there is nothing to lose: it goes there."""
     if not out_path.exists():
         return out_path
     if not errors:
@@ -144,8 +158,13 @@ def manual_backup_destination(partial: Path, out_path: Path, errors: list[str]) 
             errors.append(f"the new archive cannot be read back: {exc}")
     if not errors:
         return out_path
+    with zipfile.ZipFile(partial, "a") as zf:
+        zf.comment += INCOMPLETE_MARK
+    kept, number = salvage_path(out_path), 2
+    while kept.exists() and not is_kept_incomplete(kept):
+        kept, number = salvage_path(out_path.with_name(f"{out_path.stem}-{number}.zip")), number + 1
     print(f"\n{out_path} was left as it was: the new archive is not a good one and is kept beside it.")
-    return salvage_path(out_path)
+    return kept
 
 
 @contextmanager

@@ -34,10 +34,11 @@ drop_stale_root_modules()
 
 from agent.redact_approval_display import sanitize_command_for_display
 from hermes_cli.archive_safe import normalize_archive_parts
+from hermes_cli.backup_atomic import INCOMPLETE_MARK
 from hermes_cli.home_data_layout import PROFILE_HISTORY_STORES, external_lands_on_proxy_token
 from hermes_cli.import_record import protected_destination
 from hermes_cli.kanban_comment_archive import BOARD_NAME, restore_refusal
-from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar
+from hermes_cli.sqlite_safe_read import is_database_file, is_database_sidecar, read_header_bytes_preopen
 from hermes_constants import get_default_hermes_root, get_hermes_home, profile_name_for_home
 from persistence.core.admin import AdminUnsupported, StoreAdmin
 from persistence.core.errors import CopyNotWhole, PersistenceError, SessionFileRefused
@@ -1145,7 +1146,7 @@ def left_out_record(hermes_root: Path) -> bytes:
 def print_left_out(record: bytes, limit: int | None = 10) -> None:
     """Tell the user what :func:`left_out_record` recorded; silent for any other zip comment. ``limit``: files
     named before the list points at the archive; None names them all, for an archive the user will not have."""
-    header, *stores = record.decode("utf-8", "replace").split("\n")
+    header, *stores = record.removesuffix(INCOMPLETE_MARK).decode("utf-8", "replace").split("\n")
     if header != _LEFT_OUT_HEADER:
         return
     print(f"\n  {header} ({len(stores)} file(s)):")
@@ -1438,11 +1439,12 @@ def _default_new_file_mode() -> Optional[int]:
 _before_member_publish: ContextVar[Callable[[Path, Path], None] | None] = ContextVar("before_member_publish", default=None)
 
 
-def _refuse_damaged_database(staged: Path) -> None:
-    """``OSError`` when the member extracted to ``staged`` is a SQLite database that fails the integrity check."""
+def _refuse_damaged_database(staged: Path, target: Path) -> None:
+    """``OSError`` when the member extracted to ``staged`` fails the integrity check and is a SQLite database by its
+    header, or would replace one at ``target``. By the header alone: a provider's ``.db`` need not be SQLite."""
     from hermes_cli.backup import verify_sqlite_integrity
 
-    if not is_database_file(staged):
+    if not any(read_header_bytes_preopen(path, length=16) == b"SQLite format 3\0" for path in (staged, target)):
         return
     check = verify_sqlite_integrity(staged)
     for side in ("-wal", "-shm"):  # what the read of a WAL-mode database leaves
@@ -1488,7 +1490,7 @@ def _extract_member_atomically(
     delegate to the shared ``utils`` helpers rather than being re-derived here.
     The temp file is removed on any failure so a partial import leaves no
     residue.  A SQLite database, by its header and not its name, is published
-    only when it passes the integrity check; ``OSError`` otherwise.
+    only when it passes the integrity check, and nothing else replaces one; ``OSError`` otherwise.
 
     The one bit of the old file *not* carried across is setuid/setgid.  The
     replacement bytes come out of the zip, so preserving those would let an
@@ -1526,7 +1528,7 @@ def _extract_member_atomically(
                     shutil.copyfileobj(src, dst)
             dst.flush()
             os.fsync(dst.fileno())
-        _refuse_damaged_database(Path(tmp_name))
+        _refuse_damaged_database(Path(tmp_name), target)
         if before := _before_member_publish.get():
             before(Path(tmp_name), target)
         real_path = Path(atomic_replace(tmp_name, target))
