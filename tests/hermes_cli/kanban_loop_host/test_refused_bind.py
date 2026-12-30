@@ -95,3 +95,15 @@ def test_a_refusal_for_an_older_commit_or_by_another_host_keeps_the_bind(ported,
         kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ace-ai", "commit": "b" * 40, "rc": 96})
     _held_dispatch(conn, _plan(), spawn_limit=0, dry_run=True)
     assert asked == [] and _row(conn, tid) == ("scratch", pool) and kwt.ported_host(conn, tid, pool) == "ace-ai"
+
+
+def test_a_card_no_other_host_can_run_the_loop_of_keeps_its_bind(ported, monkeypatch):
+    """Prism 1f64b92b5ae9: handed over with no other loop host, the card was ported back to the host that refused it."""
+    conn, tid, pool, _repo, cloned = ported
+    asked = []
+    monkeypatch.setattr(kwt, "probe_clone", lambda host, path, runner=None: asked.append(host.name) or (True, "abc123"))
+    with kb.write_txn(conn):
+        kb._append_event(conn, tid, stub_mod.REFUSED, {"host": "ci-box", "commit": COMMIT, "rc": 96})
+    _held_dispatch(conn, _plan(), spawn_limit=0)
+    assert asked == [] and cloned == [] and _row(conn, tid) == ("scratch", pool)
+    assert kwt.ported_host(conn, tid, pool) == "ace-ai"

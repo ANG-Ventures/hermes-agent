@@ -65,7 +65,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from hermes_cli.kanban_studio_capability import placement_requirements
 from hermes_cli.kanban_records import RecordsUnreadable
@@ -1744,17 +1744,19 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run) -> Tuple[boo
     return True, (proc.stdout or "").strip()
 
 
-def bind_ends(conn, row, caps, host_name: Optional[str]) -> Tuple[List[str], bool]:
+def bind_ends(conn, row, caps, host_name: Optional[str], elsewhere: Callable[[], Any]) -> Tuple[List[str], bool]:
     """Why the port bind to ``host_name`` ends, as ``(missing, refused)``: :func:`hard_missing`, else whether that host
     refused this card's worker loop for the commit a stub would run there now and the card was declared a worktree:
     handed back, it is ported again, to a host that has not refused it (Prism dd82f445e06c). A card declared scratch
-    keeps its bind then: its hand-over is to the Studio only (:func:`materialize_handover`). No port: ``([], False)``."""
+    keeps its bind then: its hand-over is to the Studio only (:func:`materialize_handover`). So does a card that no
+    other host can run the loop of (``elsewhere``, its ``kanban_loop_host.loop_hosts``): it would be ported back to
+    this one, or it is no pool loop any more (Prism 1f64b92b5ae9). No port: ``([], False)``."""
     from hermes_cli.kanban_loop_host import refused_by
     if not host_name:
         return [], False
     missing = hard_missing(row, caps, host_name)
     return missing, not missing and host_name.lower() in {h.lower() for h in refused_by(conn, row["id"])} \
-        and declared_workspace(conn, row["id"])[0] == "worktree"
+        and declared_workspace(conn, row["id"])[0] == "worktree" and bool(elsewhere())
 
 
 def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts, *, dry_run: bool = False,

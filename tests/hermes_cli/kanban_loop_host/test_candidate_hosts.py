@@ -122,3 +122,18 @@ def test_an_overdue_card_still_loops_on_a_host_that_has_not_refused_it(root, loa
         res, spawned = _held_dispatch(conn, _ranked("ci-box", "ace-ai"), spawn_limit=0)
     assert spawned == [(tid, True)] and _hosts(tid) == ["ci-box"] and tid not in res.placement_waits
     assert _events(tid, loop_host.FALLBACK) == []
+
+
+def test_an_overdue_card_whose_last_loop_host_is_full_takes_a_free_routed_host(root, load1, monkeypatch):
+    """Prism edbae2fa481c: with the start line open the overdue card was asked of ci-box alone, its one loop host left,
+    which was full, and waited on every tick beside a free pool-9."""
+    _switch(root, monkeypatch, "ci-box", "ace-ai")
+    load1[0] = 10.0
+    plan = _three()
+    plan.slots["ci-box"] = plan.slots["ace-ai"] = 0
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="c", assignee="alpha", body="do it")
+        _refused(conn, tid)
+        _age_events(conn, tid, 11 * 60, stub_mod.REFUSED)
+        res, spawned = _held_dispatch(conn, plan, spawn_limit=0)
+    assert res.placed == [(tid, "pool-9")] and spawned == [(tid, False)] and tid not in res.placement_waits

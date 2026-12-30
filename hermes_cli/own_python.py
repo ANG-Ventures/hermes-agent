@@ -12,15 +12,21 @@ import sys
 from pathlib import Path
 
 
+_NAMED: dict[str, str] = {}
+
+
 def own_python() -> str:
-    """``sys.executable``, with a ``venv`` directory that is a link named by what it points at now. Only the
-    directory: ``bin/python`` itself links out of the venv, and resolving it would leave the venv. A venv that is a
-    plain directory and Windows give ``sys.executable`` as it is, so a compare with it by text still holds."""
-    python = Path(sys.executable)
-    venv = python.parent.parent
-    if not sys.executable or sys.platform == "win32" or not venv.is_symlink():
-        return sys.executable
-    return str(venv.resolve() / python.parent.name / python.name)
+    """``sys.executable``, with a ``venv`` directory that is a link named by what it pointed at when this module was
+    imported (the first call for another name): read later, the link may already be the next release's (Prism
+    2aceb86653b8). Only the directory: ``bin/python`` itself links out of the venv, and resolving it would leave the
+    venv. A venv that is a plain directory and Windows give ``sys.executable`` as it is, so a compare with it by text
+    still holds."""
+    if sys.executable not in _NAMED:
+        python = Path(sys.executable)
+        venv = python.parent.parent
+        linked = bool(sys.executable) and sys.platform != "win32" and venv.is_symlink()
+        _NAMED[sys.executable] = str(venv.resolve() / python.parent.name / python.name) if linked else sys.executable
+    return _NAMED[sys.executable]
 
 
 def module_hermes_argv() -> list[str]:
@@ -31,3 +37,6 @@ def module_hermes_argv() -> list[str]:
     a helper there named like a package (``attr.py``) cannot shadow an import.
     Not PYTHONSAFEPATH: tool subprocesses inherit env and need script-dir imports."""
     return [own_python(), "-P", "-m", "hermes_cli.main"]
+
+
+own_python()    # at import, one lstat: a deploy moves the link at any time after this process started

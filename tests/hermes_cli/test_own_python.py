@@ -94,7 +94,7 @@ def _execute_code_bad_project_venv(monkeypatch, tmp_path):
     from agent import session_client_env
     from tools import code_execution_env
     old = tmp_path / "old-venv" / "bin"
-    old.mkdir(parents=True)
+    old.mkdir(parents=True, exist_ok=True)
     (old / "python").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     (old / "python").chmod(0o755)
     monkeypatch.setattr(session_client_env, "toolchain_environ", lambda: {"VIRTUAL_ENV": str(old.parent)})
@@ -113,6 +113,7 @@ def test_a_child_started_after_a_deploy_still_imports_this_release(deployed, mon
     python = site(monkeypatch, tmp_path)[0]
     assert python == str(release / "bin" / "python")
     move()
+    assert site(monkeypatch, tmp_path)[0] == python     # Prism 2aceb86653b8: named once, not at each start
 
     def imported(interpreter):
         return subprocess.run([interpreter, "-c", "import relmark; print(relmark.NAME)"], check=True, timeout=60,

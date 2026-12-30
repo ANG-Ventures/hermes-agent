@@ -5700,11 +5700,11 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # placement.continuation says; an absent host waits, never re-clones.
         from hermes_cli import kanban_worktree_port as _kwt
         _ported = _kwt.ported_host(conn, row["id"], row["workspace_path"])
-        _missing, _refused = _kwt.bind_ends(conn, row, caps, _ported)
+        _missing, _refused = _kwt.bind_ends(conn, row, caps, _ported, lambda: _klh.loop_hosts(
+            conn, row, None, plan, row["assignee"] or default_assignee, board, {} if pause_cache is None else pause_cache))
         if _missing or _refused:
-            # t_f914c529: the card now needs what the port host cannot serve (t_cf13ff3b: re-routed with requires:
-            # studio-state after a ci-box run), or that host refused its worker loop (Prism dd82f445e06c). Hand it over once
-            # the clone there is proven clean and pushed; else it waits named there. Any other ported card keeps its bind.
+            # t_f914c529: the card now needs what the port host cannot serve, or that host refused its worker loop (Prism
+            # dd82f445e06c). Handed over once the clone there is proven clean and pushed; else it waits named there.
             _held = _kwt.release_port_bind(conn, row, _ported, _missing, getattr(plan.config, "pool_hosts", ()) or (),
                                            dry_run=getattr(plan, "continuation_dry_run", False), refused=_refused)
             if _held is not None:
@@ -8514,7 +8514,7 @@ def _dispatch_once_locked(
                     _only, _job, _excluded = _kce.exclude(conn, row, _only, _job, list(spillover.hosts))
             # A prose preference is soft (Prism 77c519869eff): ``_prefer`` first, ``_only`` the hard set (all admit any asks).
             _only, _prefer = (_only.fallback, _only) if isinstance(_only, _ProsePreferred) else (_only, None)
-            _pref_kw = {"prefer": tuple(_prefer), "prefer_wider": _prefer.wider} if _prefer and not _any_host else {}
+            _pref_kw = {"prefer": tuple(_prefer), "prefer_wider": _prefer.wider} if _prefer is not None and not _any_host else {}
             _only = _klh.candidate_hosts(_only, spillover, _host_loop, row, row_assignee, fallback_selection, conn=conn,
                                          route=route, force_host=force_host, studio_loop=studio_loop, cache=_pause_cache, board=board,
                                          left_out=lambda n: _khl.left_out(_host_limits(

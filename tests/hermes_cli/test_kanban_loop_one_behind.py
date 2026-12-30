@@ -157,7 +157,7 @@ def test_a_commit_floor_leaves_out_the_hosts_whose_commit_lacks_it(root, monkeyp
     floor = root / "state" / loop_host.FLOOR_FILE
 
     def fit(text=None):
-        loop_host._has_commit.cache_clear()
+        loop_host._CONTAINS.clear()
         floor.unlink(missing_ok=True)
         if text is not None:
             floor.write_text(text, encoding="utf-8")
@@ -171,7 +171,7 @@ def test_a_commit_floor_leaves_out_the_hosts_whose_commit_lacks_it(root, monkeyp
     assert fit(aside) == frozenset()                        # the deployed commit itself is proven not to have it
     floor.unlink()
     floor.mkdir()
-    loop_host._has_commit.cache_clear()
+    loop_host._CONTAINS.clear()
     assert loop_host.fit_hosts("do it") == {"ace-ai"}       # it cannot be read
     floor.rmdir()
     assert fit() == {"ace-ai", "pool-1"}
@@ -189,7 +189,23 @@ def test_a_table_for_the_commit_before_counts_only_while_that_commit_has_the_flo
     _switch(root, monkeypatch, "ace-ai", commit=before)
     monkeypatch.setattr(stub_mod, "ROOT", tmp_path)
     _deployed(monkeypatch, now=fix, before=before)
-    loop_host._has_commit.cache_clear()
+    loop_host._CONTAINS.clear()
     assert loop_host.fit_hosts("do it") == {"ace-ai"}
     (root / "state" / loop_host.FLOOR_FILE).write_text(fix, encoding="utf-8")
     assert loop_host.fit_hosts("do it") == frozenset()
+    # Prism 3819154a5c88: every host of that table is a deploy behind, so a floor nothing proves leaves none of them
+    (root / "state" / loop_host.FLOOR_FILE).write_text("c" * 40, encoding="utf-8")
+    assert loop_host.fit_hosts("do it") == frozenset()
+
+
+def test_an_answer_git_could_not_give_is_asked_again(root, monkeypatch, tmp_path):
+    """Prism a76ad4da8cd9: one failed git call was kept, and hosts below the floor stayed in for the process's life."""
+    floor, commit, says = "a" * 40, "b" * 40, [None, False]
+    monkeypatch.setattr(loop_host, "_contains", lambda *a: says.pop(0))
+    clock = [1000.0]
+    monkeypatch.setattr(loop_host.time, "monotonic", lambda: clock[0])
+    loop_host._CONTAINS.clear()
+    assert loop_host._has_commit(commit, floor) is None and loop_host._has_commit(commit, floor) is None
+    clock[0] += 61
+    assert loop_host._has_commit(commit, floor) is False and loop_host._has_commit(commit, floor) is False
+    assert says == []

@@ -914,6 +914,16 @@ def test_a_full_host_with_the_named_resource_leaves_the_hosts_the_ssh_words_reac
     assert _three_host_plan(full=("a", "b")).take("alpha", prefer=("a",), prefer_wider=[("a", "b")]).name == "c"
 
 
+def test_a_preference_emptied_by_an_exclusion_leaves_the_wider_one(kanban_home, monkeypatch):
+    """Prism 2fe6401d0371: the capability exclusion took the one host of the narrowest set. An empty first set dropped
+    the wider set with it, and c, which the card's ssh words do not reach, was picked beside a free b."""
+    monkeypatch.setattr(kbd, "_portable_only", lambda *a, **k: (kbd._ProsePreferred((), ("b", "c"), [("b",)]), None))
+    with kb.connect_closing() as conn:
+        tid = kb.create_task(conn, title="t", assignee="alpha", body="do it")
+        res, spawned = _tick(conn, _three_host_plan())
+    assert spawned == [(tid, "b")], res.placement_waits
+
+
 def test_admit_outside_the_prose_preference_is_not_host_reach(kanban_home):
     """`kanban admit --host ci-box` on a card whose prose prefers mbp-2026: the preference is not eligibility."""
     plan = _soft_plan(kanban_home)

@@ -148,16 +148,17 @@ def _readiness() -> str:
         return ""
     if read_for[1] == runtime_commit():
         return _floored(text, read_for[1])
-    return _floored(_BEHIND.sub("", text), read_for[1]) if read_for[1] == previous_commit() else ""
+    return _floored(_BEHIND.sub("", text), read_for[1], behind=True) if read_for[1] == previous_commit() else ""
 
 
-def _floored(table: str, commit: str) -> str:
+def _floored(table: str, commit: str, behind: bool = False) -> str:
     """``table``, which is about ``commit``, without the hosts whose commit lacks the floor: the one full sha in
     ``state/loop-host-commit-floor`` under the kanban home. A deploy leaves a host on the commit before it for up to
     half an hour, which is too long when the new commit is a security fix (Prism c545afb759f4). The operator sets it
     with ``git -C <runtime tree> rev-parse <fix> > <kanban home>/state/loop-host-commit-floor`` and removes the file to
     unset it. No file is no floor. The hosts a deploy behind go unless their commit is proven to have it, so also for
-    a file that cannot be read and a sha this tree does not know; every host goes when ``commit`` is proven not to."""
+    a file that cannot be read and a sha this tree does not know; every host goes when ``commit`` is proven not to.
+    ``behind``: ``commit`` is itself the one before the running one, so every host of ``table`` is a deploy behind."""
     from hermes_cli.kanban_db import kanban_home
     try:
         floor = (kanban_home() / "state" / FLOOR_FILE).read_text(encoding="utf-8-sig").strip()
@@ -165,15 +166,28 @@ def _floored(table: str, commit: str) -> str:
         return table
     except (OSError, UnicodeDecodeError):
         floor = ""
-    behind = _BEHIND.search(table)
-    if behind is not None and _has_commit(behind[1], floor) is not True:
+    line = _BEHIND.search(table)
+    if line is not None and _has_commit(line[1], floor) is not True:
         table = _BEHIND.sub("", table)
-    return "" if _has_commit(commit, floor) is False else table
+    has = _has_commit(commit, floor)
+    return table if has is True or (has is None and not behind) else ""
 
 
-@functools.lru_cache(maxsize=8)     # asked for every card of a tick, about the same two commits
+_CONTAINS: dict[tuple[str, str], tuple[Optional[bool], float]] = {}    # asked for every card of a tick, about two commits
+
+
 def _has_commit(commit: str, floor: str) -> Optional[bool]:
-    """Whether ``commit`` contains ``floor``; None when this process's tree cannot say (no sha, an unknown one)."""
+    """Whether ``commit`` contains ``floor``; None when this process's tree cannot say (no sha, an unknown one). A
+    None is asked again after a minute: git may only have failed this once (Prism a76ad4da8cd9)."""
+    known = _CONTAINS.get((commit, floor))
+    if known is None or (known[0] is None and time.monotonic() - known[1] >= 60):
+        if len(_CONTAINS) >= 8:
+            _CONTAINS.clear()
+        known = _CONTAINS[commit, floor] = (_contains(commit, floor), time.monotonic())
+    return known[0]
+
+
+def _contains(commit: str, floor: str) -> Optional[bool]:
     from hermes_cli.kanban_loop_stub import ROOT
     if not re.fullmatch(r"[0-9a-f]{40}", floor):
         return None
@@ -767,13 +781,15 @@ def candidate_hosts(only: Any, plan: Any, host_loop: Callable[..., bool], row: A
             return host_loop(row, plan.hosts[name], *how)
         return [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent and runs(n)] \
             or NoLoopHost(f"{NO_LOOP_HOST} ({_closed(conn, row, only, plan, silent, runs, how[0], board, cache, left_out)})")
-    if fit and refused_by(conn, row["id"]) and overdue(conn, row["id"]) is None:
+    late = overdue(conn, row["id"])
+    if fit and refused_by(conn, row["id"]) and late is None:
         # One that did not answer this tick's probe is no host left (Prism 096d1d43ef3f): the card waited on it alone.
         only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent] or only
     every_door = fit.intersection(*_also_answers().values())
     if fit and not every_door.issuperset(plan.hosts) and host_loop(row, route, *how):
+        # An overdue card is kept to them only while one has room (Prism edbae2fa481c): else any routed host, loop here.
         only = [n for n in loop_hosts(conn, row, only, plan, how[0], board, cache) if n not in silent
-                if n in every_door or host_loop(row, plan.hosts[n], *how)] or only
+                if not late or plan.slots.get(n) if n in every_door or host_loop(row, plan.hosts[n], *how)] or only
     # Also every tick on a home the board moved to: a pick that cannot run the loop starts nothing there, so the
     # allocator is asked only for hosts that can (it would pick the same unready host again each tick).
     if (guest_wait("") if force_host is None else start_hold(True, studio_loop, cache)) is None:
