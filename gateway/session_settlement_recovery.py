@@ -2,6 +2,7 @@
 import asyncio
 import logging
 
+from gateway.session_ingress_context import TurnNotStarted
 from gateway.session_persistence import authority_persistence
 from gateway.session_producer_lifecycle import drop_producer_turn
 from persistence.authority.admissions import SteerTransfers
@@ -514,6 +515,8 @@ async def run_claimed_admission(authority, ref, live, row, *, resume=None):
         authority.deferred_resets.pop(live.route, None)
         if isinstance(exc, ManagedWorkerHandedOff):
             raise  # The next owner will settle and deliver it.
+        if isinstance(exc, TurnNotStarted):
+            return await authority._unstart(ref, live, row, exc.down)
         from gateway.session_ingress import fire_post_delivery
         await fire_post_delivery(authority, admission_id)  # cancelled mid-turn: as an adapter task's finally
         if isinstance(exc, ManagedExecutionUnknown):
@@ -521,6 +524,7 @@ async def run_claimed_admission(authority, ref, live, row, *, resume=None):
         raise
     finally:
         authority.take_admission_raw(admission_id)  # also a claim that failed before execute_admission
+        authority.claimed.pop(admission_id, None)
     delivery = track_mutation(authority, settle_and_deliver(authority, live, ref, row, response, outcome))
     try:
         advance = await asyncio.shield(delivery)

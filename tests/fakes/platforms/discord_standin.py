@@ -27,6 +27,7 @@ import datetime as _dt
 import itertools
 import json
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -113,6 +114,8 @@ class DiscordStandin(StandinServer):
         self.channels: dict[str, dict[str, Any]] = {}
         self.dm_of_user: dict[str, str] = {}
         self.messages: dict[str, dict[str, Any]] = {}  # every message object by id (bot + inbound)
+        #: API method -> an event a test sets: the method is carried out, and its answer waits for the event.
+        self.answer_held: dict[str, threading.Event] = {}
         self.commands: list[dict[str, Any]] = []
         self.interactions: dict[str, dict[str, Any]] = {}  # token -> interaction payload
         self.files: dict[str, bytes] = {}
@@ -279,6 +282,9 @@ class DiscordStandin(StandinServer):
             self.record(name, {**params, "_error": repr(exc)}, body, faulted=True)
             return _json(body, status=500)
         self.record(name, params, result, faulted=status >= 400)
+        held = self.answer_held.get(name)
+        if held is not None:  # done, and Discord's answer is on its way: what a client that dies now never hears
+            await asyncio.get_running_loop().run_in_executor(None, held.wait, 120)
         if status == 204:
             return web.Response(status=204, headers=_bucket_headers())
         return _json(result, status=status, headers=limited[1] if limited else _bucket_headers())
@@ -393,6 +399,13 @@ class DiscordStandin(StandinServer):
         if not str(p.get("content") or "").strip() and not any(
                 p.get(k) for k in ("embeds", "components", "_files", "sticker_ids", "poll", "attachments")):
             return 400, {"message": "Cannot send an empty message", "code": 50006}
+        if p.get("enforce_nonce") and p.get("nonce") is not None:
+            # Discord: "checked for uniqueness in the past few minutes. If another message was created by the same
+            # author with the same nonce, that message will be returned and no new message will be created."
+            for posted in self.messages.values():
+                if posted["channel_id"] == cid and posted.get("nonce") == p["nonce"] \
+                        and posted["author"]["id"] == self._bot_user()["id"]:
+                    return 200, posted
         return 200, self._bot_message(cid, p)
 
     def _edit(self, cid: str, mid: str, p: dict[str, Any]) -> tuple[int, Any]:
