@@ -394,10 +394,10 @@ def test_an_idle_sync_does_not_make_the_confirmed_checkpoint_newer(board):
 def test_a_checkpoint_that_ended_before_it_was_noted_leaves_the_last_one(board):
     _do(kb.create_task, title="alpha card", body="")
     assert cli("linear-sync")["exit"] == 0
+    lsw._write(lsw._confirmed_path("default"), {"generation": 1, "at": 5})
     noted, path = _confirmed(), cp._path(cp.operational_path(kb.kanban_db_path()))
     witness = cp.read(path)
     cp._changed(path, witness, "pending")
-    os.utime(path, (1, 1))
     assert lsw.confirmed("default", witness) is witness and _confirmed() == noted
 
 
