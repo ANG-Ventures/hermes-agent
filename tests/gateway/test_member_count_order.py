@@ -1,6 +1,8 @@
 """Which source may change whether a stored DM is shared: the newest member count wins, however it arrives."""
 
+import asyncio
 import dataclasses
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -11,6 +13,7 @@ from gateway.platforms.base import MessageEvent, MessageType
 from gateway.queue_mgmt import merge_user_events
 from gateway.relay.ws_transport import _event_from_wire
 from gateway.session import SessionSource, SessionStore
+from tests.plugins.platforms.matrix.test_multi_member_dm_shared import ROOM, _adapter
 
 THREE = SessionSource(platform=Platform.MATRIX, chat_id="!r:example.org", chat_type="dm", user_id="@dana:example.org",
                       user_name="Dana", message_id="$1", shared_session=True)
@@ -76,3 +79,75 @@ def test_a_relayed_steer_without_the_flag_leaves_the_running_session_as_it_is(un
     live = SimpleNamespace(source=dataclasses.replace(THREE, shared_unproven=unproven))
     recounted(live, _relayed("$2", **flag))
     assert (live.source.shared_session, live.source.shared_unproven) == (after or (True, unproven))
+
+
+@pytest.mark.parametrize("shared_at, unproven, count, after", [
+    (2.0, False, (2, 1.0), (True, False)),   # older than the count of three it would end
+    (2.0, False, (2, 3.0), (False, False)),
+    (None, False, (2, 1.0), (False, False)),
+    (2.0, True, (2, 2.0), (False, False)),   # nobody was counted since: any count ends that
+    (2.0, True, (3, 2.0), (True, False)),
+])
+def test_a_running_session_goes_by_the_newest_count(shared_at, unproven, count, after):
+    live = SimpleNamespace(source=dataclasses.replace(THREE, members_counted_at=shared_at, shared_unproven=unproven))
+    recounted(live, _counted(*count))
+    assert (live.source.shared_session, live.source.shared_unproven) == after
+
+
+# ---- two requests for the member count in flight: message A's was sent first, then B's; C comes while the count is cached
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers_last", ["A", "B"])
+@pytest.mark.parametrize("a, b, same_moment, room", [
+    (3, 2, False, False), (2, 3, False, True),   # B's request is the newest
+    (3, 2, True, True), (2, 3, True, True),      # nobody can tell: shared
+    (None, 2, False, False), (None, 3, False, True),
+    (2, None, False, False), (3, None, False, True),   # the newest failed: C is not proven private
+])
+@pytest.mark.parametrize("before", [2, 3])
+async def test_a_room_goes_by_the_newest_request_whichever_answers_last(
+        shared, monkeypatch, before, a, b, same_moment, room, answers_last):
+    adapter, answers = _adapter(before), {"A": a, "B": b}
+    clock = iter(range(1, 1000))
+    monkeypatch.setattr("plugins.platforms.matrix.adapter.time", SimpleNamespace(
+        time=time.time, monotonic=lambda: 1000.0 if same_moment else 1000.0 + next(clock) / 1000))
+
+    async def source(name):
+        return (await adapter._resolve_message_context(
+            ROOM, "@dana:example.org", f"${name}", "hi", {"msgtype": "m.text", "body": "hi"}, {}))[5]
+    first = await source("before")
+    first.members_counted_at = 1.0
+    shared(first)
+    adapter._invalidate_room_identities()
+    gates, asked = {name: asyncio.Event() for name in answers}, []
+
+    async def count(_room):
+        name = "AB"[len(asked)]
+        asked.append(name)
+        await gates[name].wait()
+        return answers[name]
+    adapter._get_room_member_count = count
+    tasks = {}
+    for name in "AB":
+        tasks[name] = asyncio.create_task(source(name))
+        while name not in asked:
+            await asyncio.sleep(0)
+    sources, stored = {}, []
+    for name in ("B", "A") if answers_last == "A" else ("A", "B"):
+        gates[name].set()
+        sources[name] = await tasks[name]
+        stored += shared(sources[name])
+    late = await source("C")
+    assert len(asked) == 2
+    assert (stored[-1], late.shared_session, late.shared_unproven, *shared(late)) == (
+        room, room or b is None, b is None and not room, room)
+    assert sources["A"].shared_session or a == 2   # its own count, or none: this message was not proven private
+
+
+@pytest.mark.asyncio
+async def test_a_newer_request_that_fails_is_cached_as_before(monkeypatch):
+    adapter = _adapter(2)
+    await adapter._resolve_room_identity(ROOM)
+    adapter._get_room_member_count = lambda _room: asyncio.sleep(0, None)
+    assert (await adapter._resolve_room_identity(ROOM, force_refresh=True)).joined_member_count is None
+    assert (await adapter._resolve_room_identity(ROOM)).joined_member_count is None
