@@ -9,7 +9,9 @@ import threading
 
 import pytest
 
+from gateway.config import Platform
 from gateway.platforms.base import SendResult
+from gateway.session import SessionSource
 from tests.gateway.test_chat_reply_order import _chat, _stored
 from tests.gateway.test_owed_attachment_resend import DUPLICATE, Files, _boot
 from tests.waiting import async_wait_until
@@ -46,7 +48,7 @@ class Closing(Files):
         return await super()._upload(kind, path, caption)
 
 
-async def _queued_first(monkeypatch, adapter, reply, **lane):
+async def _queued_first(monkeypatch, adapter, reply, metadata=None):
     """A chat whose turn sends *reply* on the queued-first lane, then answers its follow-up."""
     chat = await _chat(monkeypatch, adapter=adapter)
     chat.returned, chat.follow_up = [], asyncio.Event()
@@ -55,8 +57,8 @@ async def _queued_first(monkeypatch, adapter, reply, **lane):
     async def turn(event, source, quick_key, run_generation):
         await chat.runner._mark_durable_active_turn(event, quick_key)
         chat.returned.append(await chat.runner._deliver_queued_first_response(
-            reply, source=source, adapter=adapter, metadata=None, event_message_id=event.message_id,
-            session_key=quick_key, inbound_message_id=event.message_id, **lane))
+            reply, source=source, adapter=adapter, metadata=metadata, event_message_id=event.message_id,
+            session_key=quick_key, inbound_message_id=event.message_id))
         await chat.follow_up.wait()
         return 'the follow-up'
     monkeypatch.setattr(chat.runner, '_handle_message_with_agent', turn)
@@ -92,6 +94,42 @@ async def test_the_next_boot_sends_each_missing_file_once(monkeypatch, tmp_path,
     assert waiting == (kind, files[2].name, '', files[2].read_bytes()), 'never started: no duplicate is possible'
     assert await _boot(chat, monkeypatch) == []
     assert set(_stored('delivery_obligations', 'state')) == {'delivered'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', ['the text', 'the file'])
+async def test_the_next_boot_sends_into_the_thread_the_reply_went_to(monkeypatch, tmp_path, queue, held):
+    """A top-level Slack DM without a session per thread, a top-level Mattermost or Buzz post: the reply goes into a
+    thread under the message, and the message's own source has no thread."""
+    from gateway.run import GatewayRunner
+    root = '1700000000.000100'
+    source = SessionSource(platform=Platform.SLACK, chat_id='D1', chat_type='dm', user_id='U1', message_id=root)
+    with monkeypatch.context() as patched:
+        patched.setattr(GatewayRunner, '_delivery_adapter_for', lambda self, source: None)
+        metadata = GatewayRunner.__new__(GatewayRunner)._run_agent_progress_threading(source, root, False)[2]
+    [file] = _files(monkeypatch, tmp_path, 'report.pdf')
+    threads = []
+
+    class Threads(Closing):
+        async def send(self, chat_id, content, reply_to=None, metadata=None):
+            threads.append(('text', (metadata or {}).get('thread_id')))
+            return await super().send(chat_id, content, reply_to, metadata)
+
+        async def send_document(self, chat_id, file_path, caption=None, metadata=None, **kwargs):
+            threads.append(('file', (metadata or {}).get('thread_id')))
+            return await super().send_document(chat_id, file_path, caption, **kwargs)
+    adapter = Threads('report.pdf' if held == 'the file' else None)
+    if held == 'the text':
+        adapter.hold('here')
+    chat = await _queued_first(monkeypatch, adapter, f'here MEDIA:{file}', metadata)
+    await asyncio.wait_for((adapter.uploading if held == 'the file' else adapter.entered['here']).wait(), 15)
+    await _cut(chat, queue)
+    if held == 'the text':
+        adapter.release('here')
+    live, threads[:] = list(threads), []
+    await _boot(chat, monkeypatch)
+    assert {thread for _kind, thread in live} == {root}
+    assert threads == [(kind, root) for kind in (['file'] if held == 'the file' else ['text', 'file'])]
 
 
 @pytest.mark.asyncio
