@@ -345,7 +345,7 @@ def _store_opener_mark(agent, messages: list[dict]) -> None:
     if mark is None:
         return
     rows = _opener_rows(messages, vars(agent).get("_current_turn_message_uid"), mark)
-    landed = bool(rows)
+    landed, first = bool(rows), None
     for row in rows:
         if mark or shared_mark(row) is None:   # a merge may have made a private opener shared
             mark_shared(row, mark)
@@ -355,8 +355,25 @@ def _store_opener_mark(agent, messages: list[dict]) -> None:
             logger.warning("the row that opened the turn was not looked up", exc_info=True)
             return
         landed = stored is not None and _merge_row_metadata(agent, stored, {SHARED_TURN: shared_mark(row)}) and landed
+        first = stored if row is rows[0] else first
+    if mark and first is not None:
+        landed = _mark_stored_behind(agent, first) and landed
     if landed:
         agent._opener_mark = None
+
+
+def _mark_stored_behind(agent, first: int) -> bool:
+    """A compaction may have written "private" on a stored row of the running turn that no dict stands for any more: the
+    repair joins a tool call to the summary before it. So the active rows behind *first* are read too."""
+    verbs = _user_row_verbs(agent)
+    try:
+        behind = [row_id for row_id in verbs.active_message_ids(agent.session_id) if row_id > first]
+        private = [row.id for row in verbs.get_messages_by_ids(agent.session_id, behind)
+                   if (row.display_metadata or {}).get(SHARED_TURN) is False] if behind else []
+    except Exception:
+        logger.warning("the stored rows of a shared turn were not read", exc_info=True)
+        return False
+    return all([_merge_row_metadata(agent, row_id, {SHARED_TURN: True}) for row_id in private])
 
 
 def _opener_rows(messages: list[dict], turn_uid: Any, mark: bool) -> list[dict]:

@@ -184,9 +184,11 @@ def test_a_correction_reaches_the_tool_round_a_compaction_kept(chat, monkeypatch
             monkeypatch.setattr(session_persistence, "_merge_row_metadata", fails_once)
     chat("ALPHA", correction="CHARLIE")
     chat("BRAVO", correction="ECHO" if corrected else None, before_correction=compacted)
+    kept = _private([row for row in chat.history() if row["role"] != "system"])   # a later load may hide a wrong mark
     chat("DELTA")
     text = chat.provider.transcripts[-1]
     if corrected:
+        assert kept == []
         assert seen == [False]   # the layout this is about
     assert [word in text for word in ("found DELTA", "found BRAVO", "c-BRAVO", "ECHO", "SUMMARY", "ALPHA")] == [
         True, not corrected, not corrected, False, False, False]
