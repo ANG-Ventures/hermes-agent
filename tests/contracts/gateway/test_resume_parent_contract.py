@@ -37,3 +37,31 @@ def test_resume_parent(backend, scope_a, case):
         with pytest.raises(AuthorityRefusal, match="invalid_params"):
             store.admissions.claim(**args)
         assert store.admissions.get(admission_id=queued.admission_id).status == "queued"
+
+
+@pytest.mark.parametrize("case", ["reply", "cut", "legacy"])
+def test_recovered_execution(backend, scope_a, case):
+    from tests.contracts.gateway.test_turn_facts_contract import _say
+
+    store = backend.open(scope_a)
+    epoch = _session(store)
+    _say(store, "assistant", "older reply")
+    _admit(store, epoch, "original")
+    claim = store.admissions.claim(epoch=epoch, session_id="s", turn_cause=None if case == "legacy" else "person")
+    user = _say(store, "user", "question")
+    if case == "reply":
+        reply = _say(store, "assistant", "answer")
+        assert store.turn_facts.finish(turn_id=claim.turn_id, user_row=user, reply_row=reply)
+    epoch = store.runtime.begin_epoch(instance_id="next")
+    assert store.admissions.recover(epoch=epoch) == 1
+    key = dict(session_id="s", generation=claim.generation, head_admission_id=claim.admission_id)
+    lookup = store.turn_facts.execution
+    for field, wrong in (("session_id", "other"), ("generation", 99), ("head_admission_id", "other")):
+        assert lookup(**{**key, field: wrong}) is None
+    if case == "legacy":
+        assert lookup(**key) is None
+    else:
+        turn, mark = lookup(**key)
+        assert turn == store.turn_facts.get(claim.turn_id)
+        assert mark == claim.transcript_mark and mark < user
+        assert turn.reply_row == (reply if case == "reply" else None)

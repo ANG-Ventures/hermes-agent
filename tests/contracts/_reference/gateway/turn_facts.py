@@ -158,6 +158,15 @@ class InMemoryTurnFacts:
     def get(self, turn_id):
         return self._tables().get('turn_facts', {}).get(turn_id)
 
+    def execution(self, *, session_id, generation, head_admission_id):
+        turns = self._tables().get('turn_facts', {}).values()
+        head = authority_state(self._store, self._store.scope).snapshot['admissions'].get(head_admission_id)
+        if not head or (head['target_session_id'], head['generation']) != (session_id, generation):
+            return None
+        turn = max((t for t in turns if (t.session_id, t.generation, t.head_admission_id)
+                    == (session_id, generation, head_admission_id)), key=lambda t: t.owner_epoch, default=None)
+        return (turn, head.get('transcript_mark')) if turn else None
+
     def cut(self, *, before_epoch):
         turns = self._tables().get('turn_facts', {}).values()
         admissions = authority_state(self._store, self._store.scope).snapshot['admissions']
