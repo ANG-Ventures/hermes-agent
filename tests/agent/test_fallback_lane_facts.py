@@ -241,6 +241,43 @@ def test_two_homes_asked_in_turn_keep_their_own_answers(lf, tmp_path):
                 assert lf.pool_words("claude-dtlr") == want
 
 
+def test_a_home_reached_through_a_link_reads_the_table_the_link_names_now(lf, tmp_path):
+    a, b, link = frozen._Home(tmp_path / "a"), frozen._Home(tmp_path / "b"), tmp_path / "current"
+    a.write_table()
+    b.write_table()
+    b.write_table(pools=_with_dtlr())                        # its own mtime
+
+    def words(root):
+        with frozen._bound(root):
+            return lf.pool_words("claude-dtlr")
+
+    try:
+        link.symlink_to(tmp_path / "a", target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform or account cannot create symlinks")
+    assert words(link) == words(tmp_path / "a") == _CAPS["claude-dtlr"]
+    link.unlink()
+    assert words(tmp_path / "a") == _CAPS["claude-dtlr"]      # the link is gone, the home is not
+    link.symlink_to(tmp_path / "b", target_is_directory=True)
+    assert words(link) == frozenset(_EVERYTHING)
+    assert words(tmp_path / "a") == _CAPS["claude-dtlr"]
+
+
+def test_the_memory_of_names_is_bounded(registry, lf, home):
+    for n in range(3 * lf._WORDS_KEPT):
+        assert lf.pool_words(f"vendor-{n}") is None
+    assert len(lf._read(lf._bound_home()).words) <= lf._WORDS_KEPT
+    assert lf.pool_words("claude-dtlr") == _CAPS["claude-dtlr"]
+
+
+@pytest.mark.parametrize("nobody", [None, "", "  "])
+def test_no_provider_has_no_capability_whatever_the_table_aliases(registry, lf, home, nobody):
+    home.write_table(aliases=[*(_TABLE.get("aliases") or ()), {"old": "", "new": "claude-apr"}])
+    assert lf.table_is_trusted() and fp.pool_can("claude-apr", "eligibility")
+    assert not fp.pool_can(nobody, "eligibility")
+    assert lf.lane_capabilities(nobody) == frozenset()
+
+
 # The three lists fallback_policy, chat_completion_helpers and fallback_wiring held until ontology A1 L3.
 _SEVEN = {"claude-apr", "claude-alr", "claude-alrs", "claude-alrf", "claude-dalrs", "claude-dalrf", "claude-bpr"}
 _THE_LISTS = {"eligibility": _SEVEN, "seat_attribution": _SEVEN, "session_affinity": _SEVEN - {"claude-bpr"}}

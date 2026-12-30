@@ -93,6 +93,9 @@ _TEXT_FIELDS = ("transport", "mode", "aux", "env_url_var", "env_key_var", "env_k
 _MALFORMED = (AttributeError, KeyError, OverflowError, TypeError, ValueError, re.error)
 
 
+_WORDS_KEPT = 512                              # names one home remembers an answer for; a full memory starts over
+
+
 class _Reading(NamedTuple):
     """What one home answers from until its table or its published facts change. Never edited, except that
     ``words`` fills."""
@@ -315,6 +318,8 @@ def _name(provider: Optional[str]) -> str:
 
 
 def _lane_in(home: _Home, reading: _Reading, name: str) -> Optional[LaneFacts]:
+    if not name:                               # before the aliases: none of them may name "no provider"
+        return None
     published = _published_facts(home, name)
     if published is not None:
         return published
@@ -387,6 +392,8 @@ def _words_in(home: _Home, reading: _Reading, name: str) -> Optional[frozenset[s
         return reading.words[name]
     except KeyError:                           # a pin has none, whatever seat its letter names today
         facts = _lane_in(home, reading, name)
+        if len(reading.words) >= _WORDS_KEPT:
+            reading.words.clear()
         words = reading.words[name] = reading.rows.get(facts.name) if facts and facts.face == "pool" else None
         return words
 
