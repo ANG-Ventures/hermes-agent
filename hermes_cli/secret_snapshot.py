@@ -103,8 +103,11 @@ def build_profile_secret_snapshot(hermes_home: Path, *, process_home: Optional[b
 
     Without *template_env*, the home's last snapshot is returned while nothing it was built from has changed."""
     home = Path(hermes_home)
-    if template_env is None and _cache_enabled(home):
-        return _cached_or_built(home, process_home, launch_env)
+    # The switch is asked only with a snapshot to return: the first bind can be for the token that a remote config
+    # backend's first read needs, which must read no config (``_bind_owner_secret_scope``).
+    key = (str(home), process_home, launch_env is not None)
+    if template_env is None and (key not in _CACHE or _cache_enabled(home)):
+        return _cached_or_built(key, home, process_home, launch_env)
     _count(home, "built")
     return _build(home, process_home=process_home, template_env=template_env, launch_env=launch_env)
 
@@ -140,8 +143,8 @@ _CACHE_KEPT = 256  # room for every profile of a host; a process that asks about
 
 
 def _cache_enabled(home: Path) -> bool:
-    """``gateway.profile_secret_cache`` in the root profile's ``config.yaml``, read on every call. Read raw: expanding
-    a ``${VAR}`` there would ask for a snapshot again. A config that cannot be read turns the cache off."""
+    """``gateway.profile_secret_cache`` in the root profile's ``config.yaml``, read before each reuse. Read raw: expanding a
+    ``${VAR}`` there would ask for a snapshot again. A config that cannot be read turns the cache off."""
     from utils import is_truthy_value
     from hermes_cli.config_backend import ConfigBackendUnavailable, read_config_doc_readonly
     from hermes_constants import profile_layout_root
@@ -155,9 +158,8 @@ def _cache_enabled(home: Path) -> bool:
     return is_truthy_value(section.get("profile_secret_cache") if isinstance(section, dict) else None, default=True)
 
 
-def _cached_or_built(home: Path, process_home: Optional[bool],
+def _cached_or_built(key: tuple[str, Optional[bool], bool], home: Path, process_home: Optional[bool],
                      launch_env: Optional[Mapping[str, str]]) -> ProfileSecretSnapshot:
-    key = (str(home), process_home, launch_env is not None)
     before = _inputs(home, process_home, launch_env)
     known = _CACHE.get(key)
     if known is not None and before is not None and known[0] == before:
