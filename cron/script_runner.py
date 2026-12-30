@@ -229,10 +229,11 @@ def _inflight_refire_spent() -> List[tuple]:
 def _inflight_refire_status() -> tuple:
     """``(spent, failed_keys)``. ``spent``: ``(job_id, elapsed_s)`` per in-flight run whose job
     could NOT be re-fired if killed now (the test ``request_restart_requeue`` applies) and whose last
-    run was ``ok`` or never recorded. A run that is itself the re-fire, a job at the cap, a job on
-    its final finite repetition, a one-shot or an unreadable job counts, so the bounded skew drain
-    waits for it instead of losing the run (Prism 05343ab9e749, cd1ea5071578).
-    ``failed_keys``: in-flight keys of re-fire-spent jobs whose last run failed. They do not hold
+    run was ``ok`` or never recorded. A job on its final finite repetition, a one-shot or an
+    unreadable job counts, so the bounded skew drain waits for it instead of losing the run (Prism
+    cd1ea5071578). A run that is itself a re-fire does not: it is cut and re-fired again, bounded by
+    ``cron/skew_cuts.py`` (t_87765894).
+    ``failed_keys``: in-flight keys of such jobs whose last run failed. They do not hold
     the drain (t_af461294): killing one more run of an already-red streak loses nothing, and their
     wait held every deploy for up to the script timeout. The bounded kill withholds their re-fire."""
     import cron.scheduler as sched
@@ -251,7 +252,7 @@ def _inflight_refire_status() -> tuple:
             with _profile_cron_scope(sched._inflight_home_path(home_key)):
                 job = get_job(job_id)
             # The in-flight run is not in repeat.completed yet: mark_job_run counts it.
-            available = restart_refire_refusal(job, run_counted=False) is None
+            available = restart_refire_refusal(job, run_counted=False, skew_cut=True) is None
         except Exception:
             logger.debug("re-fire lookup failed for %s", job_id, exc_info=True)
             available = False
@@ -634,8 +635,8 @@ class ScriptRunner:
     def _check_skew_bound(self) -> None:
         if time.monotonic() - self._draining_mono >= float(lanes.RUNNER_SKEW_DRAIN_MAX_S):
             # Bounded drain (t_c15baa4b), only while every in-flight job can still be re-fired:
-            # killing a run that is itself the re-fire (or a job at RESTART_REQUEUE_MAX) would lose
-            # it until its next schedule, so then the drain waits as before (Prism 05343ab9e749).
+            # killing a one-shot or a job's final repetition would lose it, so then the drain waits
+            # as before (Prism cd1ea5071578).
             spent, failed = _inflight_refire_status()
             if spent:
                 names = ", ".join(f"{job_id} {elapsed}s" for job_id, elapsed in spent)

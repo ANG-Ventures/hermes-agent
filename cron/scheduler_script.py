@@ -23,7 +23,7 @@ import time
 import uuid
 from cron.env_settings import cron_env_setting
 from cron.jobs import _ensure_cron_dir
-from cron import run_outcome
+from cron import run_outcome, skew_cuts
 from cron import script_outcome_records as _outcome_records
 from cron.run_outcome import RunOutcome
 from dataclasses import replace
@@ -548,14 +548,15 @@ def _job_for_text(job_id: Optional[str]) -> Optional[dict]:
         return None
 
 
-def _refire_allowed(job_id: Optional[str]) -> bool:
-    """Whether cron will accept the one re-fire of this run. ``mark_job_run`` has yet to count the run,
+def _refire_allowed(job_id: Optional[str], *, skew_cut: bool = False) -> bool:
+    """Whether cron will accept a re-fire of this run. ``mark_job_run`` has yet to count the run,
     and never counts a manual one (``cron/extra_fire.py``)."""
     from cron import extra_fire
     from cron.jobs import restart_refire_refusal
 
     job = _job_for_text(job_id)
-    return job is not None and restart_refire_refusal(job, run_counted=extra_fire.is_extra(job)) is None
+    return job is not None and restart_refire_refusal(
+        job, run_counted=extra_fire.is_extra(job), skew_cut=skew_cut) is None
 
 
 def drain_kill_followup(job: Optional[dict], *, refire: bool) -> str:
@@ -565,7 +566,7 @@ def drain_kill_followup(job: Optional[dict], *, refire: bool) -> str:
                 "killed run's processes are gone (normally within minutes), not at its next "
                 "scheduled time.")
     nxt = (job or {}).get("next_run_at") or "unknown"
-    return (f"It will NOT be re-fired (its one re-fire is already spent on a failing streak); "
+    return (f"It will NOT be re-fired (deploys cut it for its whole time limit, or its job cannot be re-queued); "
             f"next scheduled run: {nxt}.")
 
 
@@ -1042,13 +1043,18 @@ def _run_job_script(
             # script's own exit status (Prism b86087faa72f); its re-fire flag is set above. The
             # text says whether and when it runs again (t_fa0b5cff: "eligible" read as a promise
             # while the re-fire was withheld, and nobody could tell a night was lost). A key
-            # withheld before the kill (a re-fire-spent failing streak) is never re-fired; a tree
+            # withheld before the kill (its job cannot be re-queued) is never re-fired; a tree
             # that outlives the kill only DEFERS the re-fire (script_runner_rearm gated rows).
+            # Every deploy may cut and re-fire it again until the cut attempts add up to the job's
+            # script timeout (t_87765894).
             with _sched._script_procs_lock:
                 _withheld = _skew_key in _sched._refire_spent_withheld_job_ids
+            _cut_job = _job_for_text(job_id)
+            _cut_s = skew_cuts.seconds_cut_before(_cut_job) + int(time.monotonic() - _started)
+            _refire = not _withheld and _cut_s < script_timeout and _refire_allowed(job_id, skew_cut=True)
             return RunOutcome(
-                "cut_off", proc.returncode, "code_skew", not _withheld and _refire_allowed(job_id), stdout, stderr,
-                drain_kill_followup(_job_for_text(job_id), refire=not _withheld))
+                "cut_off", proc.returncode, "code_skew", _refire, stdout, stderr,
+                drain_kill_followup(_cut_job, refire=_refire), cut_s=_cut_s)
         outcome = run_outcome.from_exit(proc.returncode, stdout, stderr, findings_rc=findings_rc)
         if (
             job_id

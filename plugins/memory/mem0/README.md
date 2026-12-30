@@ -653,7 +653,9 @@ the turn starts (`on_turn_start`) and the turn waits for it at most
 `prefetch_wait_s` seconds (default 1.5) counted from the search start. If it is not done by then
 (and not done when the turn asks for it): no mem0 block this turn and one
 `mem0.prefetch_wait outcome=timeout elapsed_ms=...` line; the late result
-is dropped. `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
+is dropped. `prefetch_grace_ms` (default 0 = off, at most 1000) lets such a turn wait that much longer, counted from the moment it
+stops waiting; an answer that comes in that time is used and its line says `outcome=ok ... grace=1`. The store is still told
+`prefetch_wait_s`. `on_turn_start` returns a handle and the turn passes that same object to `prefetch`:
 the provider keeps no table of searches, so no other turn, session or caller can reach one, and a
 caller without a handle gets no block. A handle is used once; a result that is already done when
 its turn asks is used whatever its age. Every turn writes one `mem0.prefetch_wait` line with
