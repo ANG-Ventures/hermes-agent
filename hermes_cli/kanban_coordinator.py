@@ -122,6 +122,7 @@ READERS = {
     "notify-facts": "gateway.kanban_watchers_notifier:home_facts",
     "notify-receipt": "gateway.kanban_notify_suppress:home_record_suppressed",
     "notify-owner-scan": "gateway.kanban_owner_wake:home_scan",
+    "notify-wake-drop-reason": "gateway.kanban_wake_defer:home_drop_reason",
     "plugin-request": "hermes_cli.kanban_coordinator:_plugin_request",
     "events": "hermes_cli.kanban_coordinator:board_events",
     "board-live": "hermes_cli.kanban_coordinator:board_live",
