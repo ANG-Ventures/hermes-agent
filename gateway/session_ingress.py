@@ -7,6 +7,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppres
 from dataclasses import replace
 
 from gateway import inbound_record
+from gateway.obligation_resend import TEARDOWN
 from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.run_turn_setup_guard import TURN_MARKER_ATTRS
@@ -236,23 +237,28 @@ def _end_with_adapter(adapter, send):
 
 
 async def stoppable_reply(runner, route, source, adapter, send):
-    """Await *send*, a reply that goes out inside its own turn (a follow-up is chained to it). Neither /stop, /new nor
-    the teardown of *adapter* cancels a claimed turn, so there *send* is a task of its own, which they cut as any other
-    reply's sender. True, as for a delivered reply, when one did, and the turn goes on: after /stop or /new nothing is
-    owed, after a teardown the next boot sends what the ledger still owes (``ReplySend``)."""
-    if not (route and executing_admission.get()):
+    """Await *send*, a reply that goes out inside its own turn (a follow-up is chained to it), as a task of its own: a
+    teardown of *adapter* cuts it once the ledger holds what the next boot has to send (``ReplySend``), and after /stop
+    or /new nothing is owed. On the in-process queue they cancel the turn, which hands the cut on and ends with it.
+    They do not cancel a claimed turn, so there they cut *send* as any other reply's sender: True, as for a delivered
+    reply, and the turn goes on."""
+    if not route:
         return await send
     from gateway.platforms.base_attachment_ledger import ReplySend
-    from gateway.session_authorities import active_authority
-    sender = ReplySend(send)
-    _owe(active_authority(runner), route, sender, source, asyncio.Event())
-    _end_with_adapter(adapter, sender)
+    sender, turn = ReplySend(send), asyncio.current_task()
+    if executing_admission.get():
+        from gateway.session_authorities import active_authority
+        _owe(active_authority(runner), route, sender, source, asyncio.Event())
+        _end_with_adapter(adapter, sender)
     try:
         return await sender
     except asyncio.CancelledError:
-        if (turn := asyncio.current_task()) is None or turn.cancelling():
+        if turn is None or turn.cancelling():
             raise
         return True
+    finally:
+        if turn is not None and turn.cancelling() and sender.outlived_teardown():
+            raise asyncio.CancelledError(TEARDOWN)  # the turn's own cut waited for rows that never came
 
 
 def _marker_adopters(authority):

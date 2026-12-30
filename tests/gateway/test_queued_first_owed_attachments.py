@@ -135,8 +135,9 @@ async def test_the_next_boot_sends_into_the_thread_the_reply_went_to(monkeypatch
 @pytest.mark.asyncio
 @pytest.mark.parametrize('stopped', [False, True])
 async def test_a_teardown_while_the_files_are_read_still_owes_the_reply(
-        monkeypatch, tmp_path, durable_chat_queue, stopped):
-    """Nothing is in the ledger yet, and the turn goes on as if the reply was delivered."""
+        monkeypatch, tmp_path, queue, stopped):
+    """Nothing is in the ledger yet. The durable queue's turn goes on as if the reply was delivered, the other's ends
+    and clears its crash marker, so neither boot recovery would bring the reply back."""
     [file] = _files(monkeypatch, tmp_path, 'report.pdf')
     reading, read = threading.Event(), threading.Event()
 
@@ -151,14 +152,15 @@ async def test_a_teardown_while_the_files_are_read_still_owes_the_reply(
     try:
         if stopped:
             await chat.say('/stop')
-            await async_wait_until(lambda: chat.returned == [True], what='the turn to go on')
+            if queue == 'durable':
+                await async_wait_until(lambda: chat.returned == [True], what='the turn to go on')
         teardown = asyncio.create_task(chat.adapter.cancel_background_tasks())
         await asyncio.sleep(0)
         chat.adapter.closed.set()  # the read may outlast the teardown's patience
     finally:
         read.set()
     await teardown
-    await _cut(chat, 'durable')
+    await _cut(chat, queue)
     assert not [post for post in chat.adapter.posted if 'here' in post[0] or len(post) > 1]
     posts = await _boot(chat, monkeypatch)
     if stopped:
@@ -167,6 +169,30 @@ async def test_a_teardown_while_the_files_are_read_still_owes_the_reply(
     text, sent = posts
     assert 'here' in text[0] and sent == ('document', 'report.pdf', '', file.read_bytes())
     assert await _boot(chat, monkeypatch) == []
+
+
+@pytest.mark.asyncio
+async def test_a_teardown_ends_the_turn_when_the_read_is_followed_by_an_error(monkeypatch):
+    """In-process queue: the turn is the adapter's own task. A cut that waited for the reply's rows still ends it."""
+    from gateway.run import GatewayRunner
+    reading, read = threading.Event(), threading.Event()
+
+    class SlowRead(Closing):
+        def extract_media(self, content):
+            reading.set()
+            assert read.wait(30)
+            return [], ''
+    monkeypatch.setattr(GatewayRunner, '_queued_ledger_event', None)
+    chat = await _queued_first(monkeypatch, SlowRead(), 'MEDIA:/gone.pdf')
+    await async_wait_until(reading.is_set, what='the read')
+    [turn] = chat.adapter._session_tasks.values()
+    teardown = asyncio.create_task(chat.adapter.cancel_background_tasks())
+    await asyncio.sleep(0)
+    read.set()
+    await teardown
+    await asyncio.wait({turn}, timeout=15)
+    assert turn.cancelled() and chat.returned == []
+    assert not [post for post in chat.adapter.posted if post[0] == 'the follow-up']
 
 
 @pytest.mark.asyncio

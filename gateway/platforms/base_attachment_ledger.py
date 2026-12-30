@@ -179,8 +179,9 @@ async def owing_attachments(adapter: Any, event: Any, session_key: str, extracte
 
 
 class ReplySend(asyncio.Task):
-    """The send of a reply whose turn goes on after a cut and counts the reply as delivered. An adapter teardown
-    therefore cuts it only once its rows are saved: before that, nothing would tell the next boot what it owes."""
+    """The send of a reply whose turn, once cut, leaves the next boot nothing else to go by: it goes on and counts the
+    reply as delivered, or it ends and clears its crash marker. An adapter teardown therefore cuts it only once its
+    rows are saved."""
     _rows_saved = False
     _teardown_waits = False
 
@@ -189,6 +190,10 @@ class ReplySend(asyncio.Task):
             self._teardown_waits = True
             return True
         return super().cancel(msg)
+
+    def outlived_teardown(self) -> bool:
+        """It ended by itself after a teardown had asked for its cut."""
+        return self._teardown_waits and self.done() and not self.cancelled()
 
     async def rows_saved(self) -> None:
         self._rows_saved = True
