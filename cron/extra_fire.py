@@ -10,6 +10,8 @@ reads that stamp, so a crash between claim and completion leaves ``next_run_at``
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
+from cron import skew_cuts
+
 RESTORE_KEY = "manual_run_restore_at"  # trigger_job's overwritten next_run_at
 _CLAIM_KEY = "extra_slot"
 
@@ -24,8 +26,9 @@ def queued(job: dict[str, Any]) -> bool:
 
 def refire(job: dict[str, Any]) -> bool:
     """A restart re-fire the due scan queued with ``records.cron_occurrences`` on: a run-now with no slot under it
-    (``cron.jobs._apply_restart_requeue``)."""
-    return queued(job) and job[RESTORE_KEY] is None and bool(job.get("restart_requeue_count"))
+    (``cron.jobs._apply_restart_requeue``). A run cut by a deploy leaves its cut on the job, not a count."""
+    return queued(job) and job[RESTORE_KEY] is None and (
+        bool(job.get("restart_requeue_count")) or skew_cuts.open_cut(job) is not None)
 
 
 def restore_target(job: dict[str, Any]) -> Optional[str]:

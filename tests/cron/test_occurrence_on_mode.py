@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 
 import pytest
 
-from cron import executions, jobs, occurrence_store, quota_hold, shutdown_replay, store_pair, unreachable_retry
+from cron import (executions, jobs, occurrence_store, quota_hold, run_outcome, shutdown_replay, skew_cuts, store_pair,
+                  unreachable_retry)
 from cron import runtime_state as rs
 from tests.cron.test_occurrence_shadow import _claim, _dispatch, _job, _sql, _switch
 from tests.cron.test_occurrence_shadow import clock, fresh_process, home  # noqa: F401 -- pytest fixtures
@@ -39,13 +40,20 @@ def _locked(home):
 # --- the same fires as in shadow ---
 
 
+@pytest.mark.parametrize("cut", [None, run_outcome.RunOutcome("cut_off", cut_by="code_skew", refire=True, cut_s=10)],
+                         ids=["restart", "deploy"])
 @pytest.mark.parametrize("mode", ["shadow", "on"])
-def test_a_restart_refire_rearms_an_interval_job_like_any_tick_fire(home, clock, mode):
+def test_a_restart_refire_rearms_an_interval_job_like_any_tick_fire(home, clock, mode, cut):
     _switch(home, mode)
     jid = _job(schedule="every 30m")
     clock["now"] += timedelta(minutes=30)
     assert _dispatch() == [jid]
-    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid))
+    owner = _claim(jid)
+    with run_outcome.scope(jid):
+        if cut:
+            run_outcome.note(cut)
+        assert jobs.mark_job_run(jid, False, expected_fire_owner=owner)
+    assert bool(skew_cuts.open_cut(jobs.get_job(jid))) == bool(cut)
     assert jobs.request_restart_requeue(jid, "restart")
     clock["now"] += timedelta(minutes=1)
     fired = clock["now"]
@@ -107,6 +115,70 @@ def test_a_run_ahead_of_its_slot_does_not_use_the_slot_up(home, clock, monkeypat
     assert _sql(home, "SELECT max(due_at) FROM occurrences WHERE state='done'")[0][0] > retry.isoformat()
     clock["now"] = retry
     assert _dispatch() == [jid]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_slot_whose_only_run_came_early_still_fires(home, clock, monkeypatch, mode, legacy):
+    """As above, but the early run succeeds and the job waits for the very slot it was booked on."""
+    monkeypatch.setattr(occurrence_store, "_now", lambda: clock["now"].isoformat())
+    monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
+    _switch(home, mode)
+    jid = _job(schedule="every 2h")
+    clock["now"] += timedelta(hours=2)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, False, expected_fire_owner=_claim(jid))
+    clock["now"] += timedelta(minutes=59, seconds=30)
+    jobs.update_job(jid, {"schedule": "every 30m"})
+    clock["now"] += timedelta(seconds=30)
+    fires = []
+    for _ in range(4):
+        for due in _dispatch():
+            assert jobs.mark_job_run(due, True, expected_fire_owner=_claim(due))
+            fires.append(clock["now"].strftime("%H:%M"))
+        if legacy and len(fires) == 1:  # a store left so by a build that made no second row
+            with rs.transaction(home / "cron") as conn:
+                conn.execute("DELETE FROM occurrences WHERE state='due'")
+        clock["now"] += timedelta(minutes=30)
+    assert fires == ["11:00", "11:30", "12:00", "12:30"]
+
+
+@pytest.mark.parametrize("early_ok", [True, False])
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+def test_a_store_set_back_to_a_slot_that_was_run_again_goes_on(home, clock, monkeypatch, mode, early_ok):
+    """The slot's own row ended early, the run at the slot has a row of its own: that one proves the slot."""
+    monkeypatch.setattr(occurrence_store, "_now", lambda: clock["now"].isoformat())
+    monkeypatch.setattr(executions, "_hermes_now", lambda: clock["now"])
+    _switch(home, mode)
+    jid = _job(schedule="every 2h")
+
+    def tick(ok=True):
+        due = _dispatch()
+        for _ in due:
+            at = jobs.get_job(jid)["pending_slot"]["scheduled_at"]
+            run = executions.create_execution(jid, source="tick", scheduled_instant=at)["id"]
+            assert jobs.mark_job_run(jid, ok, expected_fire_owner=_claim(jid))
+            executions.finish_execution(run, success=ok)
+        return len(due)
+
+    clock["now"] += timedelta(hours=2)
+    assert tick(ok=False) == 1
+    clock["now"] += timedelta(minutes=59, seconds=30)
+    jobs.update_job(jid, {"schedule": "every 30m"})
+    clock["now"] += timedelta(seconds=30)
+    assert tick(ok=early_ok) == 1  # booked on the slot at 11:29:30
+    slot = jobs.get_job(jid)["next_run_at"]
+    clock["now"] += timedelta(minutes=30)
+    assert tick() == 1
+    clock["now"] += timedelta(minutes=5)
+    with jobs._jobs_lock():
+        stored = jobs.load_jobs()
+        stored[0]["next_run_at"] = slot
+        jobs.save_jobs(stored)
+    assert tick() == 0  # it ran
+    assert datetime.fromisoformat(jobs.get_job(jid)["next_run_at"]) > clock["now"]
+    clock["now"] += timedelta(minutes=30)
+    assert tick() == 1
 
 
 # --- cost, and a store that cannot be read ---
@@ -235,6 +307,26 @@ def test_a_dispatched_slot_survives_the_loss_of_its_row(home, clock):
     assert _dispatch() == [jid]
     assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
     assert _dispatch() == []
+
+
+@pytest.mark.parametrize("gone", ["dispatched", "next"])
+def test_a_dispatched_slot_survives_the_loss_of_one_row(home, clock, caplog, gone):
+    _switch(home, "on")
+    jid = _job(schedule="every 1h")
+    clock["now"] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    job = jobs.get_job(jid)
+    at = job["pending_slot"]["scheduled_at"] if gone == "dispatched" else job["next_run_at"]
+    with rs.transaction(home / "cron") as conn:
+        assert conn.execute("DELETE FROM occurrences WHERE due_at=?",
+                            (occurrence_store.scheduled_instant(at),)).rowcount == 1
+    clock["now"] += timedelta(minutes=1)
+    assert _dispatch() == [jid]
+    assert jobs.mark_job_run(jid, True, expected_fire_owner=_claim(jid))
+    assert _dispatch() == []
+    clock["now"] += timedelta(hours=1)
+    assert _dispatch() == [jid]
+    assert len(_said(caplog, "had no row")) == (gone == "dispatched")
 
 
 @pytest.mark.parametrize("mode", ["on", "off"])

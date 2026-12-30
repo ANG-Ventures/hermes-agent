@@ -27,6 +27,7 @@ from dataclasses import dataclass, fields
 from datetime import UTC, datetime
 from typing import Iterator, Literal, Optional
 
+from cron.constants import FIRE_CLAIM_SKEW_SECONDS
 from cron.occurrences import LedgerUnavailable, scheduled_instant
 
 Cause = Literal["schedule", "manual", "catch_up", "retry", "requeue", "replay"]
@@ -35,6 +36,10 @@ HoldReason = Literal["quota", "unreachable", "spread", "dispatch"]
 
 _CLOSED = ("done", "missed", "cancelled")
 _IS_OPEN = "state IN ('due','claimed','running','held','interrupted')"  # as idx_occ_open spells it
+# A run that ended well before the slot it is booked on proves nothing about that slot, as in
+# ``occurrences.proves_slot``. Not unixepoch(): that needs SQLite 3.38.
+_PROVES_SLOT = ("CAST(strftime('%s', updated_at) AS INTEGER) >= "
+                f"CAST(strftime('%s', due_at) AS INTEGER) - {FIRE_CLAIM_SKEW_SECONDS}")
 
 
 @dataclass(frozen=True)
@@ -263,16 +268,23 @@ def retryable_attempt(jid, instant):
 
 
 def newest_done(conn: sqlite3.Connection, jid: Optional[str]) -> dict[str, str]:
-    """The newest scheduled slot that is over, by job: of *jid*, or of every job (None). A run that ended well before
-    the slot it is booked on proves nothing about that slot, as in ``occurrences.proves_slot``."""
-    from cron.constants import FIRE_CLAIM_SKEW_SECONDS
-
-    # An extra manual run (including its retries) never consumes a scheduled slot.
+    """The newest scheduled slot that is over, by job: of *jid*, or of every job (None)."""
+    # An extra manual run (including its retries) never consumes a scheduled slot. A slot run again does: that run's
+    # row is a retry on the instant of the slot's own row.
     with _store_errors():
         return dict(conn.execute("SELECT job_id, max(due_at) FROM occurrences WHERE state='done' "
-                                 "AND cause IN ('schedule','catch_up') AND (? IS NULL OR job_id=?) "
-                                 "AND unixepoch(updated_at) >= unixepoch(due_at) - ? GROUP BY job_id",
-                                 (jid, jid, FIRE_CLAIM_SKEW_SECONDS)).fetchall())
+                                 "AND (cause IN ('schedule','catch_up') OR cause='retry' AND EXISTS (SELECT 1 FROM "
+                                 "occurrences own WHERE own.job_id=occurrences.job_id AND own.due_at=occurrences.due_at "
+                                 "AND own.cause='schedule')) AND (? IS NULL OR job_id=?) "
+                                 f"AND {_PROVES_SLOT} GROUP BY job_id", (jid, jid)).fetchall())
+
+
+def slot_kept(conn: sqlite3.Connection, jid: str, at: str) -> bool:
+    """Some row, open or over, stands for the slot *at*. False: none was made, all were lost, or every run booked on
+    it ended before it."""
+    with _store_errors():
+        return conn.execute(f"SELECT 1 FROM occurrences WHERE job_id=? AND due_at=? AND (state<>'done' OR {_PROVES_SLOT})",
+                            (jid, at)).fetchone() is not None
 
 
 @dataclass(frozen=True)
@@ -351,11 +363,16 @@ def _adopt(conn, job, jid):
     return behind
 
 
-def _lost(conn, job, jid, latest):
-    """The job waits for a slot that has no row at all, open or over: its rows were lost, not used up."""
-    at = scheduled_instant(job.get('next_run_at'))
-    return bool(at and (not latest or latest < at) and not conn.execute(
-        "SELECT 1 FROM occurrences WHERE job_id=? AND due_at=?", (jid, at)).fetchone())
+def _lost(conn, jid, value, latest):
+    """The job waits for the slot *value*, which has no row, open or over: it was lost, not used up."""
+    at = scheduled_instant(value)
+    return bool(at and (not latest or latest < at) and not slot_kept(conn, jid, at))
+
+
+def _dispatched(job):
+    """The slot a tick handed out and nobody has claimed."""
+    pending = job.get('pending_slot')
+    return pending.get('scheduled_at') if isinstance(pending, dict) else None
 
 
 def _advance_closed(conn, job, jid, latest, enabled):
@@ -422,12 +439,12 @@ def reconcile(conn, local, *, enabled, named=None):
             adopted += bool(rows)
             out.behind.extend((jid, *found) for found in _adopt(conn, job, jid))
             conn.execute('INSERT INTO mirror_state(k,v) VALUES (?,1)', (marker,))
-            markers.add(marker)
-            rows = waiting[jid] = open_for(conn, jid)
-        elif enabled and not rows and _lost(conn, job, jid, latest):
+            rows = open_for(conn, jid)
+        elif enabled and (_lost(conn, jid, _dispatched(job), latest)
+                          or not rows and _lost(conn, jid, job.get('next_run_at'), latest)):
             _adopt(conn, job, jid)
             out.lost.append(jid)
-            rows = waiting[jid] = open_for(conn, jid)
+            rows = open_for(conn, jid)
         copy = dict(job)
         _project(copy, rows)
         if not rows or not enabled:
