@@ -273,7 +273,7 @@ def test_check_finds_what_code_without_the_projection_wrote(board, fleet, monkey
 
 
 @pytest.mark.parametrize("flag, mode", [("--apply", "shadow"), ("--undo", "off"), ("--check", "shadow")])
-@pytest.mark.parametrize("wrong", ["no fleet file", "another owner"])
+@pytest.mark.parametrize("wrong", ["no fleet file", "another owner", "an owner inside this home"])
 def test_backfill_refuses_a_home_that_is_not_the_owners(board, fleet, monkeypatch, tmp_path, capsys, flag, mode, wrong):
     from hermes_cli import kanban_attr_backfill as backfill
 
@@ -287,7 +287,10 @@ def test_backfill_refuses_a_home_that_is_not_the_owners(board, fleet, monkeypatc
         (fleet / "fleet-roles.json").unlink()
     else:
         owner = tmp_path / "owner"
-        owner.mkdir()
+        if wrong == "an owner inside this home":   # Prism 01da822e86ff
+            owner = kb.kanban_home() / "profiles" / "studio"
+            (kb.kanban_home() / "config.yaml").write_text("{}")
+        owner.mkdir(parents=True)
         (owner / "config.yaml").write_text("{}")
         copy = sqlite3.connect(owner / "kanban.db")
         conn.backup(copy)

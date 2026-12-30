@@ -299,7 +299,9 @@ one. `kanban_db_attrs.is_repo` tells them apart, and the backfill's dry run coun
 card it edits with stale rows, and a reader cannot tell. A row has a time, but a body has none and
 `edited` events are pruned, so there is no fallback to the text. Before `records.attrs` or `records.placement` goes to `on`, and before a later slice that reads rows ships:
 
-1. Every gateway and every CLI that writes the board runs code with 2219.
+1. Every gateway and every CLI that writes the board runs code with hermes-agent 2552. Code with only 2219 writes rows,
+   but it reads a `no_pr:` line in an example as a declaration and can miss a scope below a list. The `no_pr` readers
+   check a body row against the text for this reason; the `scope_path` readers do not.
 2. `python -m hermes_cli.kanban_attr_backfill --db <board> --check` prints `different=0` for each board, in the board
    owner's home.
 3. The same check runs again at the cutover. If it differs, `--apply` and check once more.

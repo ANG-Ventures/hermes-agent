@@ -257,6 +257,14 @@ def test_tool_create_returns_scope_warning(board, monkeypatch):
     assert "scope_warning" not in d2
 
 
-def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it():
-    body = "- ```\n  scope: any\n  ```\n## Declared file scope\n- hermes_cli/a.py\n"
+@pytest.mark.parametrize("item", [
+    "- ```\n  scope: any\n  ```\n",
+    # an unclosed fence ends with its list item (CommonMark; Prism fcfaf162dbd9)
+    "- ```\n  scope: any\n\n",
+    "1. ~~~\n   scope: any\n",
+    "- example:\n\n  ```\n  scope: any\n\n",
+    "- a\n  - ```\n    scope: any\n\n  b\n",
+])
+def test_a_fence_in_a_list_item_does_not_swallow_the_scope_below_it(item):
+    body = item + "## Declared file scope\n- hermes_cli/a.py\n"
     assert kb.card_declared_scope(body) == (["hermes_cli/a.py"], "heading")

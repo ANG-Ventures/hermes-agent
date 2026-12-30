@@ -3,7 +3,8 @@
 In particular, started_by may also have source=body. Never retire it here.
 
 Before a reader decides on rows: code without this module leaves a card it creates with no rows and one it edits with
-stale rows, and no reader can tell. So every gateway and CLI that writes the board must run this module, and
+stale rows, and no reader can tell. Code with an older :func:`outside_fences` reads examples as declarations. So every
+gateway and CLI that writes the board must run this version of the module, and
 ``python -m hermes_cli.kanban_attr_backfill --check`` must say ``different=0`` on each board, again at the cutover.
 
 A ``repo`` row from a body may be a word that is not ``owner/name`` (``none``, a bare name): :func:`is_repo` is False.
@@ -100,22 +101,31 @@ def is_repo(value: str) -> bool:
     return bool(_VALIDATORS["repo"](value))
 
 
-_FENCE_OPEN = re.compile(r" {0,3}((?:(?:[-+*]|[0-9]{1,9}[.)]) +)*)(`{3,}|~{3,})")
+_LIST_ITEM = re.compile(r" *(?:(?:[-+*]|[0-9]{1,9}[.)]) +)+")
+_FENCE_OPEN = re.compile(r" {0,3}(?:(?:[-+*]|[0-9]{1,9}[.)]) +)*(`{3,}|~{3,})")
 
 
 def outside_fences(body: Optional[str]) -> list[str]:
     """The lines outside fenced code blocks: an example declares nothing. A fence, also one that opens a list item,
-    closes on its own marker, at least as long, with no info string and indented at most 3 columns (CommonMark)."""
+    closes on its own marker, at least as long, with no info string and indented at most 3 columns, or where the list
+    item it stands in ends (CommonMark)."""
     out: list[str] = []
-    fence, column = "", 0
+    fence, items = "", [0]   # the columns where the text of the open list items starts
     for line in (body or "").splitlines():
         text = line.expandtabs(4)
         mark = text.strip()
+        indent = len(text) - len(text.lstrip())
+        while mark and indent < items[-1]:
+            items.pop()
+            fence = ""
         if fence:
-            if mark.startswith(fence) and not mark.strip(fence[0]) and len(text) - len(text.lstrip()) <= column + 3:
+            if mark.startswith(fence) and not mark.strip(fence[0]) and indent <= items[-1] + 3:
                 fence = ""
-        elif m := _FENCE_OPEN.match(text):
-            fence, column = m[2], m.start(2) if m[1] else 0
+            continue
+        if item := _LIST_ITEM.match(text):
+            items.append(item.end())
+        if m := _FENCE_OPEN.match(text):
+            fence = m[1]
         else:
             out.append(line)
     return out
@@ -127,6 +137,12 @@ def declared_no_pr(body: Optional[str]) -> Optional[str]:
         if not line.expandtabs(4).startswith("    ") and (m := _NO_PR.fullmatch(line)):
             return (m[1] or "").strip() or "no-pr"
     return None
+
+
+def says_no_pr(rows: Iterable[Attr], body: Optional[str]) -> bool:
+    """Whether ``no_pr`` rows declare it. A body row needs its line in the text: code from before :func:`outside_fences`
+    writes one for an example too. A row somebody set needs nothing."""
+    return any(row.source != "body" or declared_no_pr(body) for row in rows)
 
 
 _DIFFERED: set[tuple[str, str]] = set()

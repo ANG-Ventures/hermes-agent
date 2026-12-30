@@ -38,11 +38,12 @@ def implementing(conn, task_id):
 
 
 def _no_pr(conn, task_id):
-    if record_switch.mode("attrs") == "on" and attrs.read_attrs(conn, task_id, "no_pr"):
-        return True
     from hermes_cli import kanban_db as kb
     task = kb.get_task(conn, task_id)
-    if task and attrs.declared_no_pr(task.body):
+    body = task.body if task else None
+    if record_switch.mode("attrs") == "on" and attrs.says_no_pr(attrs.read_attrs(conn, task_id, "no_pr"), body):
+        return True
+    if attrs.declared_no_pr(body):
         return True
     run = kb.latest_run(conn, task_id)
     meta = run.metadata if run else None

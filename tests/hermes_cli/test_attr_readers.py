@@ -78,6 +78,19 @@ def test_example_is_not_a_no_pr_declaration(board, monkeypatch, body):
     assert survivor._no_pr(board, kb.get_task(board, tid), None)
 
 
+def test_a_body_row_from_an_example_is_not_a_no_pr_declaration(board, monkeypatch):
+    """Prism 5ae113d5ef03: code that did not know fences left such rows; a row somebody set needs no text."""
+    from hermes_cli import kanban_card_state
+
+    mode(monkeypatch, 'on')
+    body = 'Example:\n```yaml\nno_pr: example\n```'
+    for source, declared in (('body', False), ('operator', True)):
+        tid = kb.create_task(board, title='report', body=body)
+        attrs.set_attr(board, tid, 'no_pr', 'example', source=source)
+        assert survivor._no_pr(board, kb.get_task(board, tid), {}) is declared
+        assert kanban_card_state._no_pr(board, tid) is declared
+
+
 def test_shadow_names_a_card_once(board, monkeypatch, caplog):
     first, second = (kb.create_task(board, title=t, body='there is no PR yet\nSee src/a.py') for t in 'ab')
     mode(monkeypatch, 'shadow')

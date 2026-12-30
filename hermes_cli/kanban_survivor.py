@@ -3287,7 +3287,7 @@ def _no_pr(conn, task, metadata):
     explicit = bool((metadata or {}).get("no_pr"))
     if mode != "off":
         try:
-            declared = explicit or bool(attrs.read_attrs(conn, task.id, "no_pr"))
+            declared = explicit or attrs.says_no_pr(attrs.read_attrs(conn, task.id, "no_pr"), task.body)
         except records.RecordsUnreadable as exc:
             if mode == "on":
                 raise SurvivorUnavailable(f"survivor_unavailable: cannot read no_pr for {task.id}") from exc

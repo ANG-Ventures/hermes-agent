@@ -17,9 +17,9 @@ from hermes_cli.kanban_archive_read import ARCHIVE_NAME
 def _wrong_home(db):
     """Why this home may not judge the board's rows, or None. Its config and its fleet files decide what they are."""
     home = kb.kanban_home()
-    owners = [p for p in db.resolve().parents if config_exists(p / "config.yaml")]
-    if owners and home.resolve() not in owners:
-        return f"{db} belongs to {owners[0]}, not to {home}: run this in the board owner's home"
+    owner = next((p for p in db.resolve().parents if config_exists(p / "config.yaml")), None)
+    if owner and home.resolve() != owner:
+        return f"{db} belongs to {owner}, not to {home}: run this in the board owner's home"
     if not pool.known_host_ids(home / "fleet"):
         return (f"{home / 'fleet' / pool.ROLES_FILE} names no host, so host and reach rows would be wrong: "
                 "run this in the board owner's home")
