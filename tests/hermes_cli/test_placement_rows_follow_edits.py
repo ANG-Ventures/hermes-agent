@@ -5,7 +5,8 @@ import pytest
 
 from hermes_cli import kanban_attr_backfill as backfill, kanban_db as kb, kanban_db_attrs as attrs
 from hermes_cli import kanban_db_dispatch as dispatch, kanban_pause_hold as pause, kanban_worker_pool as pool
-from tests.hermes_cli import test_dispatch_from_rows as rows
+from tests.hermes_cli import test_dispatch_from_rows as rows, test_kanban_access_bound as access
+from tests.hermes_cli import test_kanban_studio_capability_only as only, test_kanban_studio_default_deny as deny
 from tests.hermes_cli.test_dispatch_from_rows import _plan, card, tick
 
 board, home = rows.board, rows.home
@@ -191,6 +192,18 @@ def test_claim_waits_on_unreadable_rows(board, paused):
         kb.claim_task(conn, tid)
 
 
+def test_claim_of_a_card_with_no_origin_waits_on_unreadable_rows(board, paused):
+    """Prism ed036c8ebce9: the dispatcher holds this card too."""
+    conn, modes = board
+    tid = card(conn, "work")
+    conn.execute("UPDATE tasks SET origin_host=NULL WHERE id=?", (tid,))
+    conn.execute("ALTER TABLE task_attrs RENAME TO gone")
+    with pytest.raises(pause.PauseHeld, match="attrs_unreadable"):
+        kb.claim_task(conn, tid)
+    modes["placement"] = "shadow"
+    assert kb.claim_task(conn, tid) is not None
+
+
 # --- 5: the Studio reason an edit generates ------------------------------------------------------
 
 def test_studio_reason_of_an_edit(board, monkeypatch):
@@ -218,6 +231,54 @@ def test_studio_reason_of_an_edit(board, monkeypatch):
     modes["placement"] = "on"
     kb.edit_task(conn, tid, body=body)
     assert text(conn, tid) == body and need(conn, tid).hard == ("studio-state",)
+
+
+STUDIO_WORK = "host: studio\nlaunchctl print gui/501"
+
+
+@pytest.fixture
+def studio_card(board, monkeypatch):
+    conn, _ = board
+    monkeypatch.setattr("hermes_cli.kanban_studio_capability.create_reasons", lambda _: {"studio-state", "vault-write"})
+    tid = card(conn, "original")
+    kb.edit_task(conn, tid, body=STUDIO_WORK)
+    assert need(conn, tid).hard == ("studio-state",)
+    return conn, tid
+
+
+def test_a_heading_above_the_pin_keeps_the_generated_reason(studio_card):
+    """Prism 8112ded36ae9: the entry check reads only a pin on the first line; the router reads every line."""
+    conn, tid = studio_card
+    kb.edit_task(conn, tid, body="# Instructions\n" + STUDIO_WORK)
+    assert need(conn, tid).host == "studio" and need(conn, tid).hard == ("studio-state",)
+    kb.edit_task(conn, tid, body="# Instructions\nno pin")
+    assert need(conn, tid).host is None and need(conn, tid).hard == ()
+
+
+def test_work_that_needs_no_studio_retires_the_generated_reason(studio_card):
+    conn, tid = studio_card
+    kb.edit_task(conn, tid, body="host: studio\nplain work")
+    assert need(conn, tid).hard == ()
+
+
+def test_generated_reason_removed_by_hand_stays_removed(studio_card):
+    """Prism 00a86c780f46: until the pin or the reason itself changes."""
+    conn, tid = studio_card
+    attrs.remove_attr(conn, tid, "requires", "studio-state")
+    for body in (STUDIO_WORK, STUDIO_WORK + "\nmore prose"):
+        kb.edit_task(conn, tid, body=body)
+        assert need(conn, tid).hard == ()
+    kb.edit_task(conn, tid, body=STUDIO_WORK + "\nskill_view")
+    assert need(conn, tid).hard == ("studio-state",)
+
+
+@pytest.mark.parametrize("between", ["somewhere else", "host: studio\nplain work",
+                                     "requires: vault-write\n" + STUDIO_WORK, STUDIO_WORK + "\nrequires: vault-write"])
+def test_an_edit_can_bring_the_generated_reason_back(studio_card, between):
+    conn, tid = studio_card
+    kb.edit_task(conn, tid, body=between)
+    kb.edit_task(conn, tid, body=STUDIO_WORK)
+    assert need(conn, tid).hard == ("studio-state",)
 
 
 # --- 4, 6, 7, 8, 9: the way back to the text -----------------------------------------------------
@@ -251,6 +312,41 @@ def test_rollback_keeps_ignored_words_on_a_reach_line(board, capsys, monkeypatch
     attrs.remove_attr(conn, tid, "reach")
     assert to_body(capsys, "--apply").endswith("different=0\n")
     assert text(conn, tid).endswith("\n\nreach: legal -- ask them\nwork")
+
+
+@pytest.mark.parametrize("pin", ["any", "ci-b"])
+@pytest.mark.parametrize("first", ["host: ci-a\n", "```\nhost: ci-a\n```\n"])
+def test_rollback_replaces_only_the_pin_the_parser_reads(board, capsys, pin, first):
+    """Prism 5d12946d1f67: the first pin counts, a later host line is the author's text."""
+    conn, _ = board
+    tid = card(conn, first + "Expected config:\nhost: ci-b\n")
+    stored = text(conn, tid)
+    attrs.set_attr(conn, tid, "host", pin, source="reroute")
+    assert to_body(capsys, "--apply").endswith("different=0\n")
+    head, tail = stored.split(first)
+    assert text(conn, tid) == f"{head}host: {pin}\n" + first * first.startswith("`") + tail
+
+
+def test_rollback_never_deletes_a_later_host_line(board, capsys):
+    """With the pin gone the later line would become the pin: no text can say that, so none is written."""
+    conn, _ = board
+    tid = card(conn, "host: ci-a\nExpected config:\nhost: ci-b\n")
+    stored = text(conn, tid)
+    attrs.remove_attr(conn, tid, "host")
+    out = to_body(capsys, "--apply")
+    assert "not representable" in out and out.endswith("different=1\n")
+    assert text(conn, tid) == stored
+
+
+def test_rollback_reads_back_the_whole_text(board, capsys, monkeypatch):
+    conn, _ = board
+    tid = card(conn, "host: ci-a\nkeep me\nhost: ci-b\n")
+    stored = text(conn, tid)
+    attrs.set_attr(conn, tid, "host", "any", source="reroute")
+    rewrite = backfill._rewrite
+    for lost in ("keep me\n", "\nhost: ci-b"):
+        monkeypatch.setattr(backfill, "_rewrite", lambda body, wanted: rewrite(body, wanted).replace(lost, ""))
+        assert "not representable" in to_body(capsys, "--apply") and text(conn, tid) == stored
 
 
 @pytest.mark.parametrize("declared,row,stays", [
@@ -351,3 +447,114 @@ def test_real_planned_shadow_tick_answers_as_off(board, monkeypatch):
     pair = json.loads(json.loads(conn.execute(
         "SELECT payload FROM task_events WHERE kind='placement_diff' AND task_id=?", (moved,)).fetchone()[0])["pair"])
     assert (pair[0][0][1], pair[1][0][1]) == ("ace-ai", "ace-media")
+
+
+# --- from 2265: root over ssh, and the boot check ------------------------------------------------
+
+@pytest.mark.parametrize("body,hosts", [("host: ace-ai\n" + access.NAS, None), (access.NAS, ("ci-box", "ace-media"))])
+def test_served_root_over_ssh_routes_the_same_from_rows(board, monkeypatch, body, hosts):
+    """Prism 1c76a76cd685: the row view carries no command lines, so the dispatcher must read the card's own."""
+    conn, modes = board
+    monkeypatch.setattr(dispatch, "_capability_tick", lambda cfg: access._nas_ctx())
+    card(conn, body)
+
+    def answer(mode):
+        modes["placement"] = mode
+        plan = pool.plan([access._host(h, n) for n, h in enumerate(("ace-ai", "ci-box", "ace-media"))], {},
+                         probe=lambda h: (1.0, 16), config=access._nas_cfg())
+        plan.band, plan.spill_reason = "spilling", "load"
+        result = dispatch.dispatch_once(conn, spillover=plan, spawn_limit=4, reconcile_orphans=False, dry_run=True)
+        route, = result.routes
+        return {k: route[k] for k in ("route", "rule", "host", "outcome", "code")}
+
+    off = answer("off")
+    assert answer("on") == off
+    assert off["host"] in hosts if hosts else off["outcome"] == "held"
+
+
+def test_boot_check_reads_rows_through_the_store(board, tmp_path):
+    from hermes_cli import kanban_host_capabilities as caps, kanban_placement_failfast as failfast
+    from hermes_cli import kanban_records as records, kanban_worker_hosts as hosts
+    conn, _ = board
+    (tmp_path / caps.MAP_FILE).write_text(json.dumps(access.NAS_MAP))
+    (tmp_path / caps.INDEX_FILE).write_text("{}")
+    tid = card(conn, "work")
+    attrs.set_attr(conn, tid, "requires", "nas-admin", source="operator")
+    env = {hosts.PLACEMENT_ENV: json.dumps({"host": "ace-ai"}), caps.CAPS_ENV: json.dumps({"nas-admin": "enforce"})}
+    assert failfast.boot_check(tid, env, conn=conn, fleet_dir=tmp_path) == failfast.absent_line("nas-admin", "ace-ai")
+    conn.execute("DROP TABLE task_attrs")
+    with pytest.raises(records.RecordsAbsent):
+        failfast.boot_check(tid, env, conn=conn, fleet_dir=tmp_path)
+
+
+# --- from 2244: the dispatcher's readers of a card whose text says nothing -----------------------
+
+@pytest.fixture
+def studio_rows(board, home, monkeypatch):
+    """An empty card whose rows pin it to the Studio for studio-state, under Studio default-deny."""
+    conn, _ = board
+    monkeypatch.setattr(dispatch, "_capability_tick", lambda cfg: only._caps())
+    monkeypatch.setattr(dispatch, "_studio_last_resort", lambda *a: True)
+
+    def make(status="ready", allow=("studio-state", "review_lane")):
+        deny._cfg(home, True, list(allow))
+        tid = card(conn, "")
+        attrs.set_attr(conn, tid, "host", "studio", source="operator")
+        attrs.set_attr(conn, tid, "requires", "studio-state", source="operator")
+        conn.execute("UPDATE tasks SET body='', status=? WHERE id=?", (status, tid))
+        conn.commit()
+        return conn, tid
+    return make
+
+
+def admitted(conn, tid):
+    raw, = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='allocation' "
+                        "ORDER BY id DESC", (tid,)).fetchone()
+    return json.loads(raw)["studio_capability"]
+
+
+@pytest.mark.parametrize("status", ["ready", "review"])
+def test_empty_text_with_a_required_row_through_the_tick(studio_rows, status):
+    """Prism 96a035aa8f84: the review event names what the gate admitted on, as the ready one does."""
+    conn, tid = studio_rows(status)
+    _, spawned = deny._tick(conn, spillover=deny._plan(free=2), spawn_limit=4)
+    assert [t for t, _ in spawned] == [tid]
+    assert admitted(conn, tid)["capability"] == "studio-state"
+
+
+@pytest.mark.parametrize("status", ["ready", "review"])
+def test_empty_text_with_a_required_row_is_held_by_the_tick(studio_rows, status):
+    conn, tid = studio_rows(status, allow=())
+    result, spawned = deny._tick(conn, spillover=deny._plan(free=2), spawn_limit=4)
+    assert not spawned and result.placement_waits[tid].startswith("studio_default_deny:studio-state")
+
+
+def plain(conn, tid):
+    return dict(conn.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone())
+
+
+def test_held_origin_asks_the_rows_for_the_pin(board, paused, monkeypatch):
+    conn, _ = board
+    tid = card(conn, "")
+    attrs.set_attr(conn, tid, "host", "ci-a", source="operator")
+    monkeypatch.setattr(pause, "enabled", lambda: True)
+    monkeypatch.setattr(pause, "destination_wait", lambda host, cache: "paused")
+    assert dispatch._reroute_off_held_origin(conn, plain(conn, tid), "ci-a", {}) == ("origin", "ci-a")
+    assert dispatch._reroute_off_held_origin(conn, plain(conn, tid), "ci-b", {})[0] == "wait"
+
+
+def test_unreadable_rows_never_read_as_nothing_justified_it(studio_rows, monkeypatch):
+    conn, tid = studio_rows()
+    monkeypatch.setattr(dispatch, "_route_row_base", lambda *a, **kw: ("local", None))
+    conn.execute("ALTER TABLE task_attrs RENAME TO gone")
+    assert dispatch._route_row(conn, plain(conn, tid), deny._plan(free=2), caps=only._caps(), studio_on=True,
+                               rules_out={tid: "host_studio"}) == ("wait", "attrs_unreadable")
+
+
+def test_a_ported_card_whose_command_only_the_studio_serves(board):
+    from hermes_cli import kanban_worktree_port as port
+    conn, _ = board
+    tid = card(conn, access.NAS)
+    doc = {**access.NAS_MAP, "hosts": {"studio": {"capabilities": ["nas-admin"]}, "ace-ai": {"capabilities": []}}}
+    view = dispatch._PlacementRow(plain(conn, tid), need(conn, tid))
+    assert port.hard_missing(view, access._nas_ctx(doc, pool=("ace-ai",)), "ace-ai", conn=conn) == ["nas-admin"]

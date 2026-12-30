@@ -27,7 +27,8 @@ def _read_dm_role_auth_guild() -> Optional[int]:
     return guild_id if guild_id > 0 else None
 
 
-# All Discord prompt views share this setting; command approval waits have their own timeout.
+# Discord prompt views share this setting, except a clarify card, which lives as long as the agent waits;
+# command approval waits have their own timeout.
 _DISCORD_PROMPT_TIMEOUT_DEFAULT = 300
 _DISCORD_PROMPT_TIMEOUT_MIN = 30
 _DISCORD_PROMPT_TIMEOUT_MAX = int(MAX_SAFE_TIMEOUT_S)

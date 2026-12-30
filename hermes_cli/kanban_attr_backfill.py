@@ -57,25 +57,46 @@ def _prose_of(line, name, words):
     return left
 
 
-def _rewrite(body, wanted):
-    """``body`` with the declarations that differ from ``wanted`` replaced where they stood; nothing else moves."""
-    said = attrs.from_attrs(attrs.board_attrs(body))
-    changed = {name for name, a, b in zip(attrs.PLACEMENT, _answer(said), _answer(wanted)) if a != b}
-    cfg, hosts, aliases = attrs.pin_registry()
-    words = (*cfg.reach_aliases, *cfg.hosts)
-    kept, at = [], {}
-    fence = opened = None
+def _walk(body, words, hosts, aliases):
+    """``(line, placement name it declares, place in a code block: "open", "in" or None)``. The parser takes the
+    first pin it knows, quoted or not, so a later host line declares nothing: it is the author's text."""
+    fence, pinned = None, False
     for line in body.splitlines(keepends=True):
         name = _declared(line, words, hosts, aliases)
+        if name == "host":
+            name, pinned = None if pinned else name, True
         opening = None if fence else re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        yield line, name, "open" if opening else "in" if fence else None
         if opening:
-            marker, opened = opening[1], len(kept)
-            fence = re.compile(r" {0,3}" + marker + marker[0] + r"*\s*")
-        elif fence:
-            if name:   # the parser reads a quoted example too: leave it, and say the new pin above it
-                at.setdefault(name, opened)
-            if fence.fullmatch(line):
-                fence = None
+            fence = re.compile(r" {0,3}" + opening[1] + opening[1][0] + r"*\s*")
+        elif fence and fence.fullmatch(line):
+            fence = None
+
+
+def _changed(body, wanted):
+    said = attrs.from_attrs(attrs.board_attrs(body))
+    return {name for name, a, b in zip(attrs.PLACEMENT, _answer(said), _answer(wanted)) if a != b}
+
+
+def _outside(body, changed):
+    """The text around the declarations of ``changed``: a rollback must hand it back byte for byte."""
+    cfg, hosts, aliases = attrs.pin_registry()
+    words = (*cfg.reach_aliases, *cfg.hosts)
+    return "".join(line if block or name not in changed else _prose_of(line, name, words)
+                   for line, name, block in _walk(body, words, hosts, aliases)).rstrip("\n")
+
+
+def _rewrite(body, wanted):
+    """``body`` with the declarations that differ from ``wanted`` replaced where they stood; nothing else moves."""
+    changed = _changed(body, wanted)
+    cfg, hosts, aliases = attrs.pin_registry()
+    words = (*cfg.reach_aliases, *cfg.hosts)
+    kept, at, opened = [], {}, 0
+    for line, name, block in _walk(body, words, hosts, aliases):
+        if block == "open":
+            opened = len(kept)
+        elif block and name:   # the parser reads a quoted example too: leave it, and say the new pin above it
+            at.setdefault(name, opened)
         elif name in changed:
             at.setdefault(name, len(kept))
             kept += [text for text in (_prose_of(line, name, words),) if text]
@@ -146,7 +167,9 @@ def _restored(tid, ever, body, wanted):
     new = None if _only_rows_hold(wanted, hosts, aliases) else _rewrite(body or "", wanted)
     # Legacy declarations cannot encode arbitrary soft words. Never
     # promote them to hard, or claim rollback succeeded if lossy.
-    if new is None or _answer(attrs.from_attrs(attrs.board_attrs(new))) != _answer(wanted):
+    changed = _changed(body, wanted)
+    if (new is None or _answer(attrs.from_attrs(attrs.board_attrs(new))) != _answer(wanted)
+            or _outside(new, changed) != _outside(body or "", changed)):
         print(tid, "not representable; keep dispatch paused")
         return None
     return new

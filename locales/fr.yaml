@@ -1417,8 +1417,6 @@ platform:
       resolved_cancel: "Annulé"
     prompt:
       truncated_marker: "... [tronqué]"
-      clarify_title: "Hermes a besoin de votre réponse"
-      clarify_hint_buttons: "Choisissez une option ci-dessous, ou cliquez sur ✏️ Autre pour saisir une réponse personnalisée."
       clarify_hint_text: "Répondez dans ce canal avec votre réponse."
       default_hint: " (par défaut : {default})"
       update_title: "Mise à jour : réponse requise"
@@ -1427,6 +1425,8 @@ platform:
       affirm: "Oui"
       negate: "Non"
       other: "✏️ Autre (saisir une réponse)"
+      clarify_skip: "Passer"
+      clarify_skipped: "Question passée par {user}"
       clarify_already_answered: "Cette demande a déjà reçu une réponse~"
       clarify_not_delivered: "Votre réponse n'a pas été transmise. Appuyez à nouveau dans un instant."
       answered_by: "Réponse de {user} : {choice}"

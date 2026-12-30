@@ -188,6 +188,11 @@ def placement_lines(req: Requirements, *, include_host: bool = True) -> str:
     return "\n".join(f"{name}: {', '.join(values)}" for name, values in fields if values)
 
 
+def own_body(row):
+    """The card's own text: a routing view's ``body`` holds only declarations, not the commands the work runs."""
+    return getattr(row, "original", row)["body"]
+
+
 def from_attrs(rows) -> Requirements:
     need = [a for a in rows if a.name == "requires" and a.value != "none"]
     hosts = [a.value for a in rows if a.name == "host" and a.source != "body"] or [
@@ -260,9 +265,9 @@ def body_before(conn, task_id) -> Optional[str]:
 
 def before_edit(conn, task_id, body, studio):
     """``(text to store, stored text)`` of an edit. With placement on, a generated Studio reason is a row only."""
-    from hermes_cli.kanban_studio_pin import add_studio_reason
-
     if studio and record_switch.mode("placement") != "on":
+        from hermes_cli.kanban_studio_pin import add_studio_reason  # the pool code: no import for a plain read
+
         body = add_studio_reason(body, studio)
     return body, body_before(conn, task_id) if body is not None else None
 
@@ -271,10 +276,22 @@ def _placement_pairs(body):
     return {(r.name, r.value) for r in board_attrs(body) if r.name in PLACEMENT}
 
 
+def _reason_removed_by_hand(conn, task_id, old, before, note):
+    """The old text gave the pin this same reason, and the row generated for it is gone: a person took it out."""
+    from hermes_cli.kanban_studio_pin import studio_note
+
+    return (("host", "studio") in before and ("requires", "studio-state") not in before and studio_note(old) == note
+            and conn.execute("SELECT 1 FROM task_attrs WHERE task_id=? AND name='requires' AND value='studio-state' "
+                             "AND source='reroute' AND reason=? AND removed_at IS NOT NULL LIMIT 1",
+                             (task_id, note)).fetchone() is not None)
+
+
 def _apply_edit(conn, task_id, old, body, studio):
     """What an edit changed outranks an older row, except one an operator or a flag set (a soft flag word it
     declares does turn hard); what it left alone keeps its row, or keeps having none. Returns the declarations of
     the second kind: their row was removed by hand."""
+    from hermes_cli.kanban_studio_pin import studio_note
+
     before, after = _placement_pairs(old), _placement_pairs(body)
     pins = {value for name, value in after - before if name == "host"}
     for row in read_attrs(conn, task_id, *PLACEMENT):
@@ -283,11 +300,12 @@ def _apply_edit(conn, task_id, old, body, studio):
         hardened = pair in after - before and row.strength == "soft"
         if row.source == "flag" and hardened or row.source not in ("body", "operator", "flag") and (
                 hardened or pair in before - after or row.name == "host" and pins and row.value not in pins
-                or generated and pair not in after and (studio == "" or ("host", "studio") not in after)):
+                or generated and pair not in after and (("host", "studio") not in after or not studio_note(body))):
             remove_attr(conn, task_id, *pair)
     if studio and ("requires", "studio-state") not in after and not any(
             r.value == "studio-state" and r.source != "body" and r.strength == "hard"
-            for r in read_attrs(conn, task_id, "requires")):
+            for r in read_attrs(conn, task_id, "requires")
+    ) and not _reason_removed_by_hand(conn, task_id, old, before, studio):
         set_attr(conn, task_id, "requires", "studio-state", source="reroute", reason=studio)
     live = {(r.name, r.value) for r in read_attrs(conn, task_id, *PLACEMENT)}
     ever = {tuple(r) for r in conn.execute(
@@ -297,8 +315,8 @@ def _apply_edit(conn, task_id, old, body, studio):
 
 def sync_body(conn: sqlite3.Connection, task_id: str, body: Optional[str], old: Optional[str] = None,
               *, studio: Optional[str] = None) -> None:
-    """Project ``body`` into rows. An edit passes ``old`` (:func:`body_before`), and what it found out about a bare
-    Studio pin: ``studio`` is the generated reason, "" when the text needs none, None when nobody looked."""
+    """Project ``body`` into rows. An edit passes ``old`` (:func:`body_before`), and in ``studio`` the
+    reason generated for a bare Studio pin, if any."""
     mode = record_switch.mode("attrs")
     if mode == "off":
         return

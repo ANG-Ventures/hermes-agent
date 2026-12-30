@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Run every blocking lint check CI runs, locally, with the same pinned tools: the lint
 the workflow's guards, ruff and the code-health ratchet, plus the case-collision, lazy-deps,
-profile-archive and blob-size guards that CI runs in workflows of their own, the kanban
-board-access ratchet (its own lint.yml step) and the core/plugin boundary lint (a test).
+profile-archive and blob-size guards that CI runs in workflows of their own, every guard with
+its own lint.yml step (``_CI_ELSEWHERE``) and the core/plugin boundary lint (a test). The
+``lint-parity`` check fails when lint.yml's blocking steps and this list differ.
 
     python scripts/check                # what the diff vs the merge-base with origin/main can affect
     python scripts/check --full         # every check on the whole tree
+    python scripts/check --blocking     # leave out ty and health, which the fork's CI only reports
     python scripts/check --only health  # just the code-health ratchet (--only runs whole unless --changed)
     python scripts/check --staged       # judge the index (the pre-commit hook runs this)
     python scripts/check --commit REV   # judge one commit (the pre-push hook runs this)
@@ -27,14 +29,16 @@ green local run can still meet a CI ty error in an untouched importer. Hooks are
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 # Before the engine imports: they need 3.11 (tomllib), and an older python3 first on PATH would
@@ -145,21 +149,53 @@ _DIFF_GUARDS = {
     "blob-size": ["scripts/ci/check_blob_size.py"],
     "ty": ["scripts/ci/lint_baseline.py", "ty-gate"],
 }
-# Blocking in CI outside the "Run static guards" step, so a green run here used to meet them red there:
-# name -> (argv, the flag that takes the base commit or None).
-#   kanban-board-access: its own lint.yml step, graded against the pull request base's copy of the exceptions file;
-#   boundary: the test suite (tests/scripts/test_boundary_lint.py).
-# Each runs whole on every diff. A tree that does not carry the script (the fixture repos of
-# tests/scripts/test_code_health_cli.py) has nothing for it to judge.
+
+
+@dataclass(frozen=True)
+class _CiStep:
+    """A guard that blocks in CI outside the "Run static guards" step."""
+
+    argv: tuple[str, ...]
+    base_flag: str | None = None  # the flag that takes the base commit
+    selftest: bool = False  # CI runs `<script> --selftest` first
+    yaml: bool = False  # needs PyYAML, which only the test environment pins
+    scope: tuple[str, ...] | None = None  # --changed: run when a changed path has one of these prefixes; None: always
+
+
+# Every reader of the Python tree: also its own script and its ledger or allow file, all under scripts/.
+_PY = (".py", "scripts/")
+# These were red on main after a green run here (10 pull requests in 3 days, 2026-12-26 to 12-29).
+# Each runs whole: a verdict here depends on more than the changed file. A tree that does not carry
+# the script (the fixture repos of tests/scripts/test_code_health_cli.py, an older commit) has
+# nothing for it to judge; lint-parity fails when lint.yml names a script that is gone.
+#   kanban-board-access, slots-vocabulary: graded against the base's copy of their exceptions file;
+#   boundary: no lint.yml step, the test suite runs it (tests/scripts/test_boundary_lint.py).
 _CI_ELSEWHERE = {
-    "kanban-board-access": (["scripts/check_kanban_board_access.py"], "--base-ref"),
-    "boundary": (["scripts/boundary_lint.py", "--check"], None),
+    "kanban-board-access": _CiStep(("scripts/check_kanban_board_access.py",), base_flag="--base-ref"),
+    "boundary": _CiStep(("scripts/boundary_lint.py", "--check")),
+    "workflow-storms": _CiStep(("scripts/ci/workflow_trigger_storm_lint.py", "--repo", "."), selftest=True, yaml=True,
+                               scope=(".github/", "scripts/ci/workflow_trigger_storm_lint.py")),
+    "workflow-allowlist": _CiStep(("scripts/lints/public-workflow-allowlist-lint.py", "--repo", "."), yaml=True,
+                                  scope=(".github/", "scripts/lints/public-workflow-allowlist-lint.py")),
+    "lint-parity": _CiStep(("scripts/ci/check_lint_parity.py",)),
+    "slots-vocabulary": _CiStep(("scripts/lints/slots-vocabulary-lint.py",), base_flag="--base-ref", selftest=True),
+    "mem0-literals": _CiStep(("scripts/mem0_host_literal_lint.py",)),
+    "worktree-reasons": _CiStep(("scripts/check_worktree_local_reasons.py",), scope=_PY),
+    "lineage-readers": _CiStep(("scripts/check_kanban_lineage_readers.py",), scope=_PY),
+    "test-identity": _CiStep(("scripts/check_kanban_test_identity.py",), scope=_PY),
+    "liveness-patches": _CiStep(("scripts/check_liveness_patches.py",), scope=_PY),
+    "identifier-key": _CiStep(("scripts/check_identifier_key_compare.py",), scope=_PY),
+    "service-writers": _CiStep(("scripts/check_service_definition_writers.py",), scope=_PY),
+    "pause-hold": _CiStep(("scripts/check_pause_hold_route_entries.py",), selftest=True, scope=_PY),
+    "agent-pause": _CiStep(("scripts/check_studio_agent_pause_sites.py",), selftest=True, scope=_PY),
+    "loop-hold": _CiStep(("scripts/check_loop_hold_sites.py",), selftest=True, scope=_PY),
 }
+# Reports, not gates, in the fork's lint.yml (`continue-on-error`): --blocking leaves them out.
+_ADVISORY_IN_CI = frozenset({"ty", "health"})
 _CHECKS = (*_GUARDS, *_DIFF_GUARDS, *_CI_ELSEWHERE, "ruff", "health")
 # Run whole even in the changed scope: they judge a diff themselves (ty narrows its own head scan
 # with --changed), or reading the whole tree costs less than deciding what to skip.
-_WHOLE_IN_CHANGED_SCOPE = frozenset({"blob-size", "ty", "health", "case-collisions", "profile-archives",
-                                     *_CI_ELSEWHERE})
+_WHOLE_IN_CHANGED_SCOPE = frozenset({"blob-size", "ty", "health", "case-collisions", "profile-archives"})
 
 
 @dataclass
@@ -168,9 +204,14 @@ class _Job:
     cwd: Path = REPO
     env: dict[str, str] | None = None
     in_process: str | None = None
+    first: list[str] | None = None  # runs before argv; its failure is the job's
 
 
 def _run(job: _Job) -> tuple[int, str]:
+    if job.first is not None:
+        code, output = _run(replace(job, argv=job.first, first=None))
+        if code != 0:
+            return code, output
     proc = subprocess.run(
         job.argv, cwd=job.cwd, env=job.env, capture_output=True, text=True, encoding="utf-8",
         errors="replace", stdin=subprocess.DEVNULL, timeout=900, check=False,
@@ -198,14 +239,40 @@ def _tree_snapshot(tree: str) -> Iterator[tuple[Path, dict[str, str]]]:
     with tempfile.TemporaryDirectory(prefix="hermes-check-tree-") as tmp:
         root = Path(tmp) / "tree"
         root.mkdir()
+        # The snapshot is also a linked worktree of its own, for a guard that drops the git env and asks git
+        # about its root (scripts/lints/slots-vocabulary-lint.py).
+        admin = Path(tmp) / "gitdir"
+        admin.mkdir()
+        common = gitio.git(REPO, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+        head = gitio.commit_or_none(REPO, "HEAD") or "ref: refs/heads/main"
+        for path, text in ((admin / "HEAD", head), (admin / "commondir", common),
+                           (admin / "gitdir", (root / ".git").as_posix()), (root / ".git", f"gitdir: {admin.as_posix()}")):
+            path.write_text(text + "\n", encoding="utf-8", newline="\n")
         env = {**os.environ, "GIT_DIR": git_dir, "GIT_WORK_TREE": str(root),
-               "GIT_INDEX_FILE": str(Path(tmp) / "index")}
+               "GIT_INDEX_FILE": str(admin / "index")}
         _git_in(env, "read-tree", tree)
         # -f: on a case-insensitive filesystem paths that differ only by case are one file, and
         # without it the second one aborts the snapshot before the case-collision guard runs
         # (the guards read the index, which keeps both).
         _git_in(env, "checkout-index", "-a", "-f")
         yield root, env
+
+
+def _yaml_python() -> list[str]:
+    """lint.yml's interpreter for the guards that read workflow YAML; ours when it has PyYAML or uv is missing."""
+    uv = shutil.which("uv")
+    if uv is None or importlib.util.find_spec("yaml") is not None:
+        return [sys.executable]
+    return [uv, "run", "--no-project", "--python", "3.11", "--with", "pyyaml==6.0.3", "python"]
+
+
+def _ci_steps_for(changed: list[str]) -> set[str]:
+    """The ``_CI_ELSEWHERE`` guards a diff can affect."""
+    def hit(path: str, scope_part: str) -> bool:
+        return path.endswith(scope_part) if scope_part == ".py" else path.startswith(scope_part)
+
+    return {name for name, step in _CI_ELSEWHERE.items()
+            if step.scope is None or any(hit(path, part) for path in changed for part in step.scope)}
 
 
 def _jobs(names: list[str], base: str | None, head: str | None,
@@ -222,12 +289,15 @@ def _jobs(names: list[str], base: str | None, head: str | None,
             argv += ["--head", head] if head else []
             jobs[name] = _Job(argv, root, env)
         elif name in _CI_ELSEWHERE:
-            argv, base_flag = _CI_ELSEWHERE[name]
-            if not (root / argv[0]).is_file():
+            step = _CI_ELSEWHERE[name]
+            if not (root / step.argv[0]).is_file():
                 continue
-            if base_flag:  # the base the ratchet uses: the merge-base with origin/main unless --base names one
-                argv = [*argv, base_flag, base or gitio.default_base(REPO, gitio.commit_or_none(REPO, head) or "HEAD")]
-            jobs[name] = _Job([sys.executable, *argv], root, env)
+            python = _yaml_python() if step.yaml else [sys.executable]
+            argv = [*python, *step.argv]
+            if step.base_flag:  # the base the ratchet uses: the merge-base with origin/main unless --base names one
+                argv += [step.base_flag, base or gitio.default_base(REPO, gitio.commit_or_none(REPO, head) or "HEAD")]
+            first = [*python, step.argv[0], "--selftest"] if step.selftest else None
+            jobs[name] = _Job(argv, root, env, first=first)
         elif name == "ruff":
             # Fork: CI blocks on pyproject's [tool.ruff]; ruff.toml (upstream's rules) is only its advisory diff.
             jobs[name] = _Job([*resolve_ruff(root), "check", "--config", str(root / "pyproject.toml"), "."], root, env)
@@ -296,7 +366,7 @@ def _scoped_jobs(names: list[str], base: str | None, head: str | None, root: Pat
     triggers = scope.full_guard_triggers(changed, py, existing, root)
     whole = {*scope.select_fast_guards(changed, full_shebangs=triggers["shebangs"],
                                        extra_full=[n for n, hit in triggers.items() if hit]),
-             *_WHOLE_IN_CHANGED_SCOPE}
+             *_WHOLE_IN_CHANGED_SCOPE, *_ci_steps_for(changed)}
     if "ruff" in names and scope.ruff_needs_full(changed):
         whole.add("ruff")
     jobs = _jobs([n for n in names if n in whole], base, head, root, env)
@@ -422,6 +492,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="scripts/check", description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", help=f"comma list of: {', '.join(_CHECKS)}")
+    parser.add_argument("--blocking", action="store_true",
+                        help=f"leave out what CI only reports ({', '.join(sorted(_ADVISORY_IN_CI))}); the pool's push hook uses it")
     parser.add_argument("--base", help="base revision for the code-health ratchet and blob-size")
     scope_flags = parser.add_mutually_exclusive_group()
     scope_flags.add_argument("--changed", dest="scope", action="store_const", const="changed",
@@ -439,6 +511,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.scope is None:
         args.scope = "full" if args.only is not None else "changed"
     args.only = _selected(parser, args.only)
+    if args.blocking:
+        args.only = [name for name in args.only if name not in _ADVISORY_IN_CI]
     if args.install_hook:
         return install_hook(args.install_hook)
     if args.uninstall_hook:

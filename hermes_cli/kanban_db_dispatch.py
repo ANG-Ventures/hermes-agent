@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 from hermes_cli import kanban_board_ref as _refs, kanban_db_attrs as _attrs, record_switch
 from hermes_cli import kanban_host_affinity as _kha, kanban_host_limits as _khl, kanban_loop_host as _klh, kanban_orphan_scan
 from hermes_cli import kanban_records as _krec, kanban_run_workers as _krw, kanban_workspaces as _kws
+from hermes_cli import kanban_studio_allowlist as _ksallow
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.kanban_launch_grace import launching
 from hermes_cli.quiet_single_query import KANBAN_WORKER_EXIT_TRAILER
@@ -5335,13 +5336,14 @@ def _reroute_off_held_origin(conn, row, host: str, pause_cache: Optional[dict], 
     transfer exists, keep the origin and hold this card only. Empty origins
     already fall through origin_route after positive state-loss proof.
     """
-    from hermes_cli import kanban_pause_hold as _kph
+    from hermes_cli import kanban_pause_hold as _kph, kanban_studio_capability as _ksc
     cache = {} if pause_cache is None else pause_cache
     if _kph.follows_origin() or not _kph.enabled():
         return ("origin", host)
     why = _kph.destination_wait(host, cache)
     try:
-        pinned = _kph.pinned_to(row["body"], host, cache) if why else False
+        pinned = _kph.pinned_to(row["body"], host, cache,
+                                requirements=_ksc.placement_requirements(conn, row=row)) if why else False
     except Exception:
         return "wait", f"continuity_hold (origin_host_paused:{host} pin_registry_unreadable)"
     if why is None or pinned:
@@ -5498,8 +5500,11 @@ def _route_row(conn, row, plan, default_assignee: Optional[str] = None, native_c
         skills = tuple(s for s in (json.loads(row["skills"] or "[]") or []) if isinstance(s, str))
     except (TypeError, ValueError):
         skills = ()
-    why = _ksc.justify(rule=rule, affinity=aff.get(tid), body=row["body"], skills=skills,
-                       assignee=row["assignee"] or default_assignee, cmap=getattr(caps, "cmap", None))
+    try:
+        why = _ksc.justify(rule=rule, affinity=aff.get(tid), body=row["body"], skills=skills, conn=conn, row=row,
+                           assignee=row["assignee"] or default_assignee, cmap=getattr(caps, "cmap", None))
+    except _krec.RecordsUnreadable:
+        return "wait", "attrs_unreadable"
     kind = row["workspace_kind"] or "scratch"
     if why is None and rule == "workspace_kind":
         tail = (route[1] or "").rsplit(":", 1)[-1] if (route[1] or "").startswith("not_portable:workspace_kind:") \
@@ -5557,18 +5562,6 @@ def _studio_deny_unrouted(conn, row, ctx: dict, lane: str, default_assignee: Opt
                 "admit": _ksa.ADMIT_CAP}.get(lane, _ksa.NO_PLAN_CAP)
     return _ksa.unrouted_hold(conn, row, ctx.get("caps"), studio_on=ctx.get("studio_on", False), kcfg=ctx["kcfg"],
                               stand_in=stand_in, default_assignee=default_assignee)
-
-
-def _review_studio_capability(row, origin_host, caps, ctx: dict) -> Optional[dict]:
-    """What default-deny resolves for a LOCAL review start (declared / attached skill / ``review_lane``), or None
-    for a pool start or a tick with no capability map."""
-    if origin_host is not None:
-        return None
-    caps = caps if caps is not None else ctx.get("caps")
-    if caps is None:
-        return None
-    from hermes_cli import kanban_studio_allowlist as _ksa
-    return _ksa.resolved_capability(row, caps, _ksa.REVIEW_CAP)
 
 
 def _carry_split_plan(workspace_path, carry_budget):
@@ -5669,7 +5662,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
     from hermes_cli import kanban_continuation as _kcont
     if held and row["id"] in held:
         return held[row["id"]]
-    req = getattr(row, "requirements", None)
+    req, own_body = getattr(row, "requirements", None), _attrs.own_body(row)
     _origin = _kcont.origin_route(
         conn, row, plan.config, config=_root_kanban_cfg(),
         states=getattr(plan, "continuation_states", {}), caps=caps,
@@ -5701,7 +5694,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # placement.continuation says; an absent host waits, never re-clones.
         from hermes_cli import kanban_worktree_port as _kwt
         _ported = _kwt.ported_host(conn, row["id"], row["workspace_path"])
-        _missing = _kwt.hard_missing(row, caps, _ported) if _ported else []
+        _missing = _kwt.hard_missing(row, caps, _ported, conn=conn) if _ported else []
         if _missing:
             # t_f914c529: the card now needs what the port host cannot serve (t_cf13ff3b: re-routed with
             # requires: studio-state after a ci-box run). Hand it over once the clone there is proven clean and
@@ -5801,7 +5794,7 @@ def _route_row_base(conn, row, plan, default_assignee: Optional[str] = None,
         # A remote workspace binding is mandatory, just like a body host pin.
         cap_pin = bind[2] if bind and bind[2] else pin
         verdict = _khc.evaluate(
-            row["body"], skills, caps,
+            own_body, skills, caps,
             pin_host=cap_pin if cap_pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO) else None,
             any_pin=cap_pin == _kwp.PIN_ANY, requirements=req)
         if studio_on:
@@ -6484,7 +6477,7 @@ def _identity_only_unplanned(rows) -> dict:
                 skills = tuple(s for s in (json.loads(r["skills"] or "[]") or []) if isinstance(s, str))
             except (TypeError, ValueError):
                 skills = ()
-            v = _khc.evaluate(r["body"], skills, caps, requirements=getattr(r, "requirements", None),
+            v = _khc.evaluate(_attrs.own_body(r), skills, caps, requirements=getattr(r, "requirements", None),
                               pin_host=pin if pin not in (None, _kwp.PIN_ANY) else None,
                               any_pin=pin == _kwp.PIN_ANY)
             need = sorted(c.cap for c in v.enforced if c.cap in caps.cmap.identity_only
@@ -6522,7 +6515,7 @@ def _capabilities_unplanned(rows, result) -> None:
                 skills = tuple(s for s in (json.loads(r["skills"] or "[]") or []) if isinstance(s, str))
             except (TypeError, ValueError):
                 skills = ()
-            v = _khc.evaluate(r["body"], skills, caps, requirements=getattr(r, "requirements", None),
+            v = _khc.evaluate(_attrs.own_body(r), skills, caps, requirements=getattr(r, "requirements", None),
                               pin_host=pin if pin not in (None, _kwp.PIN_ANY, _kwp.PIN_STUDIO) else None)
             # portable() returns a pin route before the soft rule: only an
             # unpinned card is held by a soft requirement (Prism 9c7ca62a7410).
@@ -7432,7 +7425,7 @@ def _dispatch_once_locked(
         if dry_run:
             from hermes_cli.kanban_host_affinity import studio_affinity_unplanned
             studio_affinity_unplanned(
-                ready_rows, (default_assignee or "").strip() or None, result)
+                ready_rows, (default_assignee or "").strip() or None, result, conn=conn)
             _capabilities_unplanned(ready_rows, result)
         _kha.log_unplanned_pins(row_route)
     # An absent pool plan must not send a sticky continuation to Studio.
@@ -9238,6 +9231,7 @@ def _dispatch_once_locked(
                 result.placement_waits[row['id']] = _deny_wait
                 _review_deny_waits[row['id']] = _deny_wait
                 continue
+        _review_why = _ksallow.review_capability(conn, row, _caps or _deny_ctx.get("caps"), _review_origin_host)
         _dest_wait = (_kph.destination_wait(_review_origin_host.name, _pause_cache) if _review_origin_host is not None
                       else _klh.local_wait(_pause_cache))
         if _dest_wait is not None:                         # FWA destination fence, review lane (fe6a1ad69c44)
@@ -9425,8 +9419,7 @@ def _dispatch_once_locked(
                 placement={"route_class": "pin" if _review_origin_host else "local", "entry": "review",
                            # t_5d63270d (Prism c-0d4f28b3daf38893): the capability default-deny resolves for this
                            # local review start, for the replay; None = a pool start, or no capability map.
-                           "studio_capability": _review_studio_capability(row, _review_origin_host, _caps,
-                                                                          _deny_ctx)},
+                           "studio_capability": _review_why},
             ):
                 _kb._abort_lost_claim_spawn(conn, claimed, int(pid))
                 continue

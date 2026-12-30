@@ -29,9 +29,34 @@ vocabulary is then unknown: nothing moves on a broken file, the same rule as stu
 """
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Mapping, Optional
+
+from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
+
+
+def placement_requirements(conn=None, task_id="", *, row=None, cache=None) -> Optional[attrs.Requirements]:
+    """Reuse a dispatch view, or fetch one persisted card. None means parse the
+    legacy body (also used before create); unreadable rows never mean no needs.
+    """
+    req = getattr(row, "requirements", None)
+    if req is not None or conn is None or record_switch.mode("placement") != "on":
+        return req
+    if row is not None:
+        task_id = row["id"]
+    key = ("placement", task_id)
+    if cache is not None and key in cache:
+        return cache[key]
+    try:
+        req = attrs.batch_requirements(conn, [task_id])[task_id]
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        raise records.RecordsUnreadable("attrs_unreadable") from exc
+    if cache is not None:
+        cache[key] = req
+    return req
+
 
 KNOB = "studio_capability_only"
 WAIT_PREFIX = "studio_capability_only"
@@ -132,13 +157,15 @@ def studio_capability(requires, skills, cmap) -> Optional[dict]:
 
 
 def justify(*, rule: Optional[str], affinity: Optional[Mapping], body: Optional[str], skills,
-            assignee: Optional[str], cmap) -> Optional[dict]:
-    """What established a ``local`` route, or None when nothing a pool host lacks did."""
+            assignee: Optional[str], cmap, conn=None, task_id="", row=None) -> Optional[dict]:
+    """What established a ``local`` route, or None when nothing a pool host lacks did. Raises
+    :class:`kanban_records.RecordsUnreadable` when the card's rows cannot say."""
     from hermes_cli import kanban_host_capabilities as _khc
     from hermes_cli import kanban_worker_pool as _kwp
     rule = rule or ""
     aff = affinity or {}
-    declared = _khc.declared_words(body)
+    req = placement_requirements(conn, task_id, row=row)
+    declared = req.hard if req is not None else _khc.declared_words(body)
     if rule.startswith("access_bound:"):
         cap = rule.split(":", 1)[1]
         return _rec(cap, "declared" if cap in declared else "body", cap)
@@ -148,7 +175,7 @@ def justify(*, rule: Optional[str], affinity: Optional[Mapping], body: Optional[
             return None
         return _rec(cap, aff.get("matched_by") or "declared", aff.get("term") or cap)
     if rule == _kwp.STUDIO_NEEDS_RULE:
-        needs = sorted(_kwp.card_needs(body))
+        needs = [] if req is not None else sorted(_kwp.card_needs(body))
         caps = sorted({NEED_CAPS.get(n, n) for n in needs})
         return _rec(",".join(caps) or None, "body", ",".join(needs)) if needs else None
     if rule in ("studio_bound_skill", "studio_manifest"):

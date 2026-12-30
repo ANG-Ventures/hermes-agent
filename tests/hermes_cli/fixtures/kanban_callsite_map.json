@@ -124,6 +124,7 @@
    "hermes_cli.kanban_live_comments.poster_receipt",
    "hermes_cli.kanban_live_comments.record_context",
    "hermes_cli.kanban_parser.live_band_default",
+   "hermes_cli.kanban_records.placement_attrs_for_edit",
    "hermes_cli.kanban_requires_inherit.not_inherited_note",
    "hermes_cli.kanban_verb_input.build_coverage",
    "hermes_cli.kanban_verb_input.why_report"
@@ -385,6 +386,7 @@
   "hermes_cli.kanban_placement_view.task_block": "admin",
   "hermes_cli.kanban_pr_owner.pr_card_map": "admin",
   "hermes_cli.kanban_priority.set_asap": "record",
+  "hermes_cli.kanban_records.placement_attrs_for_edit": "local_policy",
   "hermes_cli.kanban_records_schema.card_origin": "local_only",
   "hermes_cli.kanban_records_schema.card_origins": "local_only",
   "hermes_cli.kanban_records_schema.edit_card_origin": "local_only",
@@ -989,6 +991,12 @@
     },
     {
      "callee": "hermes_cli.kanban_db_notify.rehome_card",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_records.placement_attrs_for_edit",
      "count": 1,
      "kind": "handle",
      "mode": "positional"

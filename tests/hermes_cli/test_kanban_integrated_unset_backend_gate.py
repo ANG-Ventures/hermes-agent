@@ -303,6 +303,31 @@ def _blob(rev: str, rel: str) -> str | None:
 # runs on the commit's text and the later edit is put back, so both arms carry it. When the later edit REMOVED a store
 # call the commit routed, a fourth text says what stood there before the commit: the revert turns the third into it.
 LATER_LINE_EDITS = (
+    # #2244 moved the Studio pin refusal of an edit, with its routed read, into kanban_studio_browser_pin.edit_preflight
+    ("hermes_cli/kanban.py",
+     '''        refusal, studio_pin = _ksbp.edit_preflight(
+            body, studio_pin_ok, lambda: kb.SqliteRecordStore(conn).get_task(args.task_id),
+            lambda: placement_attrs_for_edit(conn, args.task_id),
+        )
+        if refusal:
+            return _err(f"kanban edit: {refusal}", 2)
+''',
+     '''        if studio_pin:
+            # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).
+            old = kb.SqliteRecordStore(conn).get_task(args.task_id)
+            if old is None or _ksbp.verdict(old.body) is not None:
+                studio_pin = None
+            elif not studio_pin_ok:
+                return _err(f"kanban edit: {studio_pin}", 2)
+''',
+     '''        if studio_pin:
+            # Refuse only an edit that ADDS the pin: a card whose old body is already refused keeps editing (t_5ef4be2f).
+            old = kb.get_task(conn, args.task_id)
+            if old is None or _ksbp.verdict(old.body) is not None:
+                studio_pin = None
+            elif not studio_pin_ok:
+                return _err(f"kanban edit: {studio_pin}", 2)
+'''),
     # #2215 writes the send-back comment inside request_changes (human_mirror=), so the separate add_comment is gone
     ("hermes_cli/kanban.py",
      '''            return 1

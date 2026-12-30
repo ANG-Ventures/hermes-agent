@@ -202,7 +202,7 @@ async def test_slash_confirm_embed_is_header_only_card():
 
 
 @pytest.mark.asyncio
-async def test_clarify_embed_is_header_only_card():
+async def test_clarify_shows_the_question_once_and_no_embed():
     adapter = DiscordAdapter(PlatformConfig(enabled=True, token="***"))
     sent = _capture_channel(adapter)
 
@@ -210,5 +210,6 @@ async def test_clarify_embed_is_header_only_card():
         chat_id="555", question="Which environment should I deploy to?", choices=["staging", "prod"],
         clarify_id="cl1", session_key="discord:555")
 
-    assert "Which environment should I deploy to?" in sent["content"]
-    assert "Which environment should I deploy to?" not in _embed_text(sent["embed"])
+    assert sent["content"].count("Which environment should I deploy to?") == 1
+    assert "needs your input" not in sent["content"]
+    assert "embed" not in sent

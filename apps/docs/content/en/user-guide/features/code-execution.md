@@ -217,6 +217,8 @@ code_execution:
 
 **Large output.** Stdout over 50 KB is shown head-and-tail inline, and the full text is saved under `~/.hermes/cache/exec/` with the path included in the result, so the agent can page through it with `read_file` instead of re-running the script.
 
+**Git settings.** Git inside a script gets the credential helper that Hermes's own environment sets through `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, as in `terminal()`. The list may also hold `credential.useHttpPath`, a `url.https://<host>/.insteadOf` rewrite and `core.hooksPath`. Any other entry, such as an `http.extraheader` with a token, drops the whole list. Set `code_execution.git_lane_settings: false` to accept credential helpers only. The value is read when a kernel starts.
+
 ## How Tool Calls Work Inside Scripts
 
 When your script calls a function like `web_search("query")`:
