@@ -479,7 +479,7 @@ def recover_verb(board: str, *, post=None, token_source=None) -> int:
             return _err("kanban: delegate_task child contexts cannot rebuild this board", 2)
         kb._assert_live_board_tree_write_allowed(path.parent)
         def bind():
-            return lt.build(settings, post=post or lc.http_post, token_source=token_source).bind_recovery()
+            return lt.build(settings, post=post or lc.http_post, token_source=token_source, board=board).bind_recovery()
 
         result, comments, removals, unscoped, completeness, excluded, withheld, texts, past, as_of = rebuild(
             path, enrollment, bind=bind, board=board, settings=settings)

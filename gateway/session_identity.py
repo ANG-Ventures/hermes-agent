@@ -184,7 +184,8 @@ def refresh_shared(entry: SessionEntry, source: Optional[SessionSource], alone: 
         return False
     was, counted, last = entry.origin.shared_session, source.members_counted_at, entry.origin.members_counted_at
     newer = counted is not None and (last is None or counted > last)
-    flips = (alone and newer) if was else source.shared_session
+    # Nobody counted (Slack, a restored row) and nobody has: the flag may only be raised.
+    flips = (alone and newer) if was else source.shared_session and (newer or last is None)
     if flips or newer:
         entry.origin = replace_source(entry.origin, shared_session=was != flips, members_counted_at=counted if newer else last)
     return flips

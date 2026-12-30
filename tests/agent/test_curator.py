@@ -1295,7 +1295,7 @@ _FLEET_GATE = (
     "import argparse, json, os\n"
     "ap = argparse.ArgumentParser(); ap.add_argument('--home'); ap.add_argument('--json', action='store_true')\n"
     "ap.add_argument('names', nargs='+'); a = ap.parse_args()\n"
-    "bl = json.load(open(os.path.join(a.home, 'gate-blockers.json'))) if os.path.exists("
+    "bl = json.load(open(os.path.join(a.home, 'gate-blockers.json'), encoding='utf-8-sig')) if os.path.exists("
     "os.path.join(a.home, 'gate-blockers.json')) else {}\n"
     "print(json.dumps({'ok': True, 'skills': {n: {'archivable': not bl.get(n), 'blockers': bl.get(n, [])}"
     " for n in a.names}}))\n"

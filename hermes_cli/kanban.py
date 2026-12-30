@@ -6084,7 +6084,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
         return _err(msg, rc), None
 
     try:   # the gate's construction path; credentials through the caller's secret scope
-        unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source)
+        unbound = klt.build(enr, post=post or lc.http_post, token_source=token_source, board=board)
     except klt.TransportRefused:
         return _fail(f"kanban: refused: missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}", 2)
     try:  # one viewer query, before anything is created: a token of another workspace is refused
@@ -6187,7 +6187,7 @@ def _linear_sync_run(conn, board: str, enr: dict, args: argparse.Namespace, *, p
     quota_lines, failed = say.quota_report(tr.quota, enr["namespace"], tr.quota_paced or paced,
                                            any(o.sent for o in outs.values()))
     held += failed or (dry_run and bool(tr.quota_paced or paced))
-    sys.stdout.write(lines + gone + say.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
+    sys.stdout.write(lines + say.over_cap_bodies(conn, enr, outs) + gone + say.past_cap_text(conn) + say.secret_texts_note(tr.secret_texts))
     # publish refuses for ``refused`` and drops an older clean witness. With withheld_texts on it also decides whether
     # what is unsent is only refused texts, and with checkpoint_as_of on it names whatever is, at the time of the poll:
     # without one it can only end the older witness.
@@ -6241,7 +6241,7 @@ def _linear_bound(conn, verb: str):
         return _err(f"kanban: {verb}: refused: {why}; nothing changed", 2), None
     board, settings, capture = found
     try:
-        unbound = klt.build(settings, post=lc.http_post)
+        unbound = klt.build(settings, post=lc.http_post, board=board)
         tr = unbound.bind(conn)
     except klt.TransportRefused as exc:
         why = exc.code if exc.code != "credentials_missing" else f"missing {kms.ENV_CLIENT_ID} / {kms.ENV_CLIENT_SECRET}"

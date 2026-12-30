@@ -116,7 +116,7 @@ _cls("local_only", _KB,
      "apply_batch_route_writes", "arm_review_stale_alerts", "backfill_notify_sub_user_ids",
      "backfill_unhomed", "card_home_fields", "card_records", "clear_all_lane_model_overrides", "clear_lane_model_override",
      "clear_pin_flagship_reason", "created_skills_auto_added", "find_homeless_open_tasks",
-     "find_stranded_by_triage", "get_lane_model_override", "list_lane_model_overrides",
+     "find_stranded_by_triage", "get_lane_model_override", "list_lane_model_overrides", "own_cards",
      "pin_flagship_reason", "reset_stranded_workspace", "review_awaiting_human",
      "review_claim_run_for_session", "set_lane_model_override", "set_needs_input_page", "set_no_worker",
      "set_schedule_wake", "set_task_boomerang_wake", "set_task_model", "set_task_session",
@@ -177,7 +177,7 @@ _cls("admin", "hermes_cli.kanban_linear_rebuild.", "unconfirmed")
 # linear-sync quota pacing (t_bffe6909): is a first enrolment still going out (read only), and the intake lines
 # of one inbound poll, moved out of kanban.py into kanban_linear_say (read only)
 _cls("admin", "hermes_cli.kanban_linear_out.", "enrolling")
-_cls("admin", "hermes_cli.kanban_linear_say.", "intake_report", "past_cap_text")
+_cls("admin", "hermes_cli.kanban_linear_say.", "intake_report", "over_cap_bodies", "past_cap_text")
 _cls("admin", "hermes_cli.kanban_linear_moves.", "settle", "reconcile_status_requests")   # a person's status moves, in linear-sync (t_4ddd96ba)
 _cls("admin", "hermes_cli.kanban_linear_out.", "status_hold")
 _cls("admin", "hermes_cli.kanban_linear_person.", "keep_proof")   # linear-sync stores what it read of the team (t_003374ba)

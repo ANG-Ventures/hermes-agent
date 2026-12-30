@@ -11,6 +11,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from session_rules.shared_turns import each_shared_row_marked, mark_shared, shared_mark, tail_behind
+
 #: Recent exchanges preserved verbatim when ``/compress here`` has no explicit count.
 DEFAULT_KEEP_LAST = 2
 
@@ -138,6 +140,7 @@ def split_history_for_partial_compress(
     keep_last = max(keep_last, 1)
     if not history:
         return [], []
+    history = each_shared_row_marked(history)   # the row that says it for the tail may stay in the head
 
     # Walk backwards to the earliest of the most recent `keep_last` user-message starts.
     boundary = None
@@ -172,7 +175,7 @@ def rejoin_compressed_head_and_tail(
         return list(tail)
 
     head = list(compressed_head)
-    rest = list(tail)
+    rest = list(tail_behind(head, tail))
     last, first = head[-1], rest[0]
     last_role, first_role = last.get("role"), first.get("role")
 
@@ -181,7 +184,9 @@ def rejoin_compressed_head_and_tail(
         first_content = first.get("content")
         if isinstance(last_content, str) and isinstance(first_content, str):
             head[-1] = {**last, "content": f"{last_content}\n\n{first_content}"}
-            rest = rest[1:]
+            if shared_mark(first):
+                mark_shared(head[-1])
+            rest = tail_behind(head, list(tail[1:]))   # only the folded row holds words of both sides
         else:
             head.append({"role": "assistant" if first_role == "user" else "user", "content": ""})
 

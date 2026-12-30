@@ -75,6 +75,7 @@ from agent.usage_anchor import set_usage_anchor
 from process_identity import holder_namespace_token
 from session_rules.origin import stamp as stamp_origin
 from session_rules.session_ids import new_session_id as mint_session_id
+from session_rules.shared_turns import each_shared_row_marked, mark_rewritten, private_rows
 from agent.conversation_compression_watermark import held_archive_watermark, held_history_predates_commit
 from agent.conversation_compression_store import (
     _active_watermark, _capture_authoritative_cooldown_under_lease, _parent_deliberately_ended, _read_conversation,
@@ -1931,7 +1932,7 @@ def _direct_messages_for_pre_compress_memory(messages: Any) -> list[dict[str, An
     # Deferred import: context_compressor → turn_context → this module would form an import cycle.
     from agent.context_compressor import COMPRESSED_SUMMARY_METADATA_KEY
     direct_messages: list[dict[str, Any]] = []
-    for message in messages or []:
+    for message in each_shared_row_marked(messages) or []:
         if not isinstance(message, dict):
             continue
         role = message.get("role")
@@ -4115,6 +4116,7 @@ def _run_summary_phase(
                 focus_topic=focus_topic, check_stale=_raise_if_stale_attempt),
             compress_kwargs, commit_fence=commit_fence, attempt_generation=attempt.generation, hard_cancel_event=hard_cancel_event, snapshot=messages_before_compression, attempt=attempt,
             cost_sink=cost_sink)
+        mark_rewritten(compressed, private_rows(messages_before_compression))
         attempt.stages.enter("commit preparation")
     except AuxiliaryExplicitCancellation:
         try:
