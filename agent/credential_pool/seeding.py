@@ -678,10 +678,13 @@ def _hydrate_config_entry_env_rows(seed: _Seeder) -> None:
     for _name, config_entry in _iter_custom_providers():
         if _normalize_custom_pool_name(str(config_entry.get("provider_key") or "")) != seed.provider:
             continue
-        for env_var in {str(config_entry.get(k) or "").strip() for k in ("key_env", "api_key_env")}:
-            if f"env:{env_var}" in stored and (token := get_env_prefer_dotenv(env_var)):
-                seed.upsert(f"env:{env_var}", _env_payload(
-                    env_var=env_var, token=token, base_url=_norm_url(config_entry.get("base_url"))))
+        # A pool row is picked before the entry's own credential, so a filled one must not hide a key_cmd or api_key.
+        if str(config_entry.get("key_cmd") or "").strip() or auth_mod.has_usable_secret(config_entry.get("api_key")):
+            return
+        env_var = str(config_entry.get("key_env") or config_entry.get("api_key_env") or "").strip()
+        if f"env:{env_var}" in stored and (token := get_env_prefer_dotenv(env_var)):
+            seed.upsert(f"env:{env_var}", _env_payload(
+                env_var=env_var, token=token, base_url=_norm_url(config_entry.get("base_url"))))
         return
 
 

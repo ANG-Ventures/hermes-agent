@@ -47,7 +47,7 @@ class _Handler(BaseHTTPRequestHandler):
 
 @pytest.fixture
 def lane(tmp_path, monkeypatch):
-    """``lane(**row)`` writes a home whose stored pool row for the fallback carries ``row``."""
+    """``lane(entry, **row)`` writes a home whose fallback has ``entry`` in its config and ``row`` in its stored pool row."""
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.keys = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -60,14 +60,14 @@ def lane(tmp_path, monkeypatch):
     monkeypatch.setenv("LANE_KEY", KEY)
     monkeypatch.delenv("OLD_LANE_KEY", raising=False)
 
-    def configure(**row):
+    def configure(entry=None, **row):
         (home / "config.yaml").write_text(yaml.safe_dump({
             "model": {"provider": "main-lane", "default": "m"}, "agent": {"api_max_retries": 1},
             "fallback": {"local_relay_restart_wait_s": 0},  # the dead primary stays dead
             "providers": {
                 "main-lane": {"base_url": server.dead, "api_key": "test-key", "api_mode": "anthropic"},
                 "credit-lane": {"base_url": f"http://127.0.0.1:{server.server_address[1]}/face/lane/anthropic",
-                                "key_env": "LANE_KEY", "api_mode": "anthropic"}}}))
+                                "key_env": "LANE_KEY", "api_mode": "anthropic", **(entry or {})}}}))
         (home / "auth.json").write_text(json.dumps({"version": 1, "credential_pool": {"credit-lane": [
             {"id": "row1", "label": "LANE_KEY", "auth_type": "api_key", "priority": 0, "source": "env:LANE_KEY",
              "secret_fingerprint": fingerprint_secret_value(KEY), **row}]}}))
@@ -78,10 +78,14 @@ def lane(tmp_path, monkeypatch):
     server.server_close()
 
 
-# The second row was stored for a variable the entry no longer names, so nothing can fill it.
-@pytest.mark.parametrize("source", ["env:LANE_KEY", "env:OLD_LANE_KEY"])
-def test_a_refusing_primary_falls_back_to_the_env_key_lane(lane, source):
-    server = lane(source=source)
+BENCHED = {"last_status": "exhausted", "last_error_code": 402, "last_error_reset_at": time.time() + 10 * 86400}
+DEAD = {"last_status": "dead", "last_error_code": 401}
+RETIRED = {"source": "env:OLD_LANE_KEY"}  # stored for a variable the entry no longer names: nothing can fill it
+
+
+@pytest.mark.parametrize("row", [{}, RETIRED, {**RETIRED, **BENCHED}, {**RETIRED, **DEAD}])
+def test_a_refusing_primary_falls_back_to_the_env_key_lane(lane, row):
+    server = lane(last_status_at=time.time(), **row)
     agent = AIAgent(api_key="test-key", base_url=server.dead, provider="main-lane", model="m",
                     api_mode="anthropic_messages", quiet_mode=True, skip_context_files=True, skip_memory=True,
                     enabled_toolsets=[], fallback_model=[{"provider": "credit-lane", "model": "m"}])
@@ -95,9 +99,13 @@ def test_the_stored_row_gets_the_entrys_key_in_memory_only(lane, tmp_path):
     assert KEY not in (tmp_path / "home" / "auth.json").read_text()
 
 
-@pytest.mark.parametrize("status", [
-    {"last_status": "exhausted", "last_error_code": 402, "last_error_reset_at": time.time() + 10 * 86400},
-    {"last_status": "dead", "last_error_code": 401}])
+@pytest.mark.parametrize("entry", [{"key_cmd": "echo minted"}, {"api_key": "made-up-inline-key-0002"}])
+def test_the_stored_row_does_not_hide_a_credential_the_entry_prefers(lane, entry):
+    lane(entry)
+    assert load_pool("credit-lane").select() is None
+
+
+@pytest.mark.parametrize("status", [BENCHED, DEAD])
 def test_a_benched_env_key_lane_is_still_skipped(lane, status):
     lane(last_status_at=time.time(), **status)
     assert _candidate_pool_exhausted(None, "credit-lane", "m") is True
