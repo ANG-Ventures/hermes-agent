@@ -6,6 +6,7 @@ whose launcher the file starts and how to replace it; "fleet-managed" was wrong 
 Profile line (the misreading was seen on the Mac only, and under sudo the unit home is adopted after _cmd_status starts).
 """
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -15,8 +16,8 @@ from hermes_cli._launchers import installation_command
 from hermes_cli.gateway_service_launcher import _launcher_of
 
 START_HINT = "  Start it with the install or tool that wrote its service definition"
-LEAVES_ALONE = ("  This install leaves it alone. To replace it deliberately, run `hermes gateway install` with --force "
-                "or set HERMES_ALLOW_FOREIGN_SERVICE_OVERWRITE=1.")
+LEAVES_ALONE = ("  This install leaves it alone. To replace it deliberately, run `hermes --profile default gateway "
+                "install` with --force or set HERMES_ALLOW_FOREIGN_SERVICE_OVERWRITE=1.")
 
 
 def _hand_edited(starts):
@@ -178,12 +179,28 @@ def test_hand_edited_plist_names_the_program_launchd_runs(monkeypatch, tmp_path,
     assert _out_lines(capsys)[2:6] == _hand_edited(starts or _this_install())
 
 
-def test_the_replace_hint_names_the_profile_it_reports_on(monkeypatch, tmp_path, capsys):
-    """Without it the pasted command replaced the default profile's plist, not the one status named."""
-    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes" / "profiles" / "aegis"))
+@pytest.mark.parametrize(("reported", "sticky"), [("aegis", "default"), ("default", "aegis")])
+def test_the_replace_hint_reaches_the_profile_it_reports_on(monkeypatch, tmp_path, capsys, reported, sticky):
+    """Pasted into a new shell, the command must select the reported profile, not the sticky one."""
+    root = tmp_path / ".hermes"
+    aegis = root / "profiles" / "aegis"
+    aegis.mkdir(parents=True)
+    (aegis / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (root / "active_profile").write_text(sticky, encoding="utf-8")
+    homes = {"default": root, "aegis": aegis}
+    monkeypatch.setattr("sys.argv", ["hermes"])
+    monkeypatch.setenv("HERMES_HOME", str(homes[reported]))
+    from hermes_cli import main as hermes_main
+
     _launchd_status(monkeypatch, tmp_path, FLEET_PLIST, listed=False)
     gateway_cli.launchd_status()
-    assert _out_lines(capsys)[5] == LEAVES_ALONE.replace("hermes gateway", "hermes --profile aegis gateway")
+    command = _out_lines(capsys)[5].split("`")[1]
+
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr("sys.argv", [*command.split(), "--force"])
+    hermes_main._apply_profile_override()
+    assert os.environ["HERMES_HOME"] == str(homes[reported])
+    assert command.endswith("gateway install")
 
 
 def test_generated_stale_plist_keeps_start_advice(monkeypatch, tmp_path, capsys):

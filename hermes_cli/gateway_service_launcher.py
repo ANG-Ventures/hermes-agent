@@ -229,8 +229,8 @@ def _protected_plist_report(plist_path: Path) -> str:
     from hermes_cli.gateway import _profile_arg
 
     kind = "launchd plist"
-    # Without the profile the command would replace the default profile's plist instead of this one.
-    install = " ".join(filter(None, ("hermes", _profile_arg(), "gateway install")))
+    # Always name the profile: a bare command follows the sticky ``active_profile`` and could replace its plist.
+    install = f"hermes {_profile_arg() or '--profile default'} gateway install"
     leaves = (f"  This install leaves it alone. To replace it deliberately, run `{install}` with --force "
               f"or set {_FOREIGN_SERVICE_OVERWRITE_ENV}=1.")
     try:
