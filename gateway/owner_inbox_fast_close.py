@@ -1,11 +1,11 @@
-"""Record the owner's plain answer in an ask's own inbox post without a model turn (``gateway.owner_inbox.fast_close``).
+"""Record the owner's option key in a decision's own inbox post without a model turn (``gateway.owner_inbox.fast_close``).
 
-A model turn takes half a minute to run one ``approve.py close``. When his typed message can only be the answer, the
-gateway runs that command itself: a decision's message is one option key ("A", "rec b"); an approval's goes to ``close``
-as it is, whose own grammar takes a clear yes or no and refuses the rest. ``close`` reads the message back from Discord,
-so nothing here vouches for his words.
+A model turn takes half a minute to run one ``approve.py close``. When his typed message is one option key of a decision
+("A", "rec b"), the gateway runs that command itself. ``close`` reads the message back from Discord, so nothing here
+vouches for his words. An approval always gets the turn: the agent that reads his message says whether it is a yes, and
+no list of words does.
 
-Only the first message of a post qualifies. Once a session has talked with him there, a bare "yes" can answer that
+Only the first message of a post qualifies. Once a session has talked with him there, a bare "A" can answer that
 session's question instead of the ask. Everything not recorded goes on to the model turn.
 """
 
@@ -39,7 +39,7 @@ async def reply(runner: Any, event: Any, session_key: str) -> str | None:
             return None
         async with asyncio.timeout(owner_inbox_note.LOOKUP_CAP_S):
             asks = await owner_inbox_note.open_asks(str(event.source.chat_id))
-        if (reading := _reading(asks, event)) is None:
+        if not (reading := _reading(asks, event)):
             return None
         line = await _close(asks[0]["id"], event, reading)
     except Exception as exc:  # health: allow BLE001 -- a shortcut: whatever fails, the owner's turn must run
@@ -68,11 +68,11 @@ def _enabled() -> bool:
 
 
 def _reading(asks: list[dict], event: Any) -> str | None:
-    """The option key he chose, "" when ``close`` itself must read his words, None when this takes a model."""
+    """The option key he chose, None when this takes a model."""
     if len(asks) != 1 or asks[0]["state"] != "open" or owner_inbox_note.forum_post(asks[0]) != str(event.source.chat_id):
         return None
     if asks[0]["class"] != "decision":
-        return ""
+        return None
     named = _ONE_KEY.fullmatch(event.text.strip())
     keys = {option["key"].lower(): option["key"] for option in asks[0]["options"]}
     return keys.get(named[1].lower()) if named else None
@@ -84,7 +84,7 @@ async def _close(ask_id: str, event: Any, reading: str) -> str | None:
     started = time.monotonic()
     source = f"discord:{event.source.chat_id}:{event.message_id}"
     proc = await owner_inbox_note.start_approve(
-        "close", "--id", ask_id, "--via", "forum", "--source-msg", source, *(["--reading", reading] if reading else []))
+        "close", "--id", ask_id, "--via", "forum", "--source-msg", source, "--reading", reading)
     said: list[str] = []
     task = asyncio.create_task(_listen(proc, said))
     _running.add(task)
@@ -95,9 +95,8 @@ async def _close(ask_id: str, event: Any, reading: str) -> str | None:
                 "not recorded, the model turn takes it", time.monotonic() - started)
     if not recorded:
         return None
-    answer = reading or " ".join(event.text.split()).rstrip(" .!")
     woken = any(line.startswith("wake: done") for line in said)
-    return f"Recorded: {answer}. " + (
+    return f"Recorded: {reading}. " + (
         "The asking session has it." if woken else "It has not reached the asking session yet.")
 
 

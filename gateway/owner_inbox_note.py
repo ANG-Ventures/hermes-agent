@@ -116,7 +116,8 @@ def _render(asks: list[dict], event: Any, redact_pii: bool) -> str:
     known = event.message_id and not redact_pii
     message = f"{source.platform.value}:{chat_id}:{event.message_id}" if known else "<platform:chat:message id>"
     note = (f"Open inbox asks for this chat: {', '.join(names)}. If this message answers one, run approve.py close "
-            f"--id <id> --via {via} --source-msg {message} with his exact words; if he asks for more, approve.py "
+            f"--id <id> --via {via} --source-msg {message} --reading <the option key you read in his words, yes or no "
+            "for an approval>, once for each ask it answers; if he asks for more, approve.py "
             "needs-info. If it answers none, do nothing.")
     for ask_id in here:
         note += f" This thread IS ask {ask_id}: his message here is about that ask."
