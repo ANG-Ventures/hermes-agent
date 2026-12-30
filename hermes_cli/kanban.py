@@ -3174,7 +3174,7 @@ def _cmd_placement(args: argparse.Namespace) -> int:
         return _err(f"placement --fleet: cannot read {root / 'config.yaml'}: {exc}")
     kcfg = (root_cfg or {}).get("kanban") if isinstance(root_cfg, dict) else None
     gate_path = getattr(args, "gate", None)
-    rep = kpv.compute(root, boards=kpv.live_boards(), gate_state=_klg.read_state(gate_path and Path(gate_path).expanduser()),
+    rep = kpv.compute(root, boards=kpv.live_boards(), gate_state=_klg.read_state(gate_path and os.path.expanduser(gate_path)),
                       kanban_cfg=kcfg if isinstance(kcfg, dict) else {})
     if getattr(args, "json", False):
         _print_json(rep)

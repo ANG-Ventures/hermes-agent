@@ -18,6 +18,8 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -333,7 +335,8 @@ def test_the_gate_file_is_the_one_of_the_computer_it_is_typed_on(hosts, tmp_path
     here, away, card = _away(hosts)
     sides = [(here, tmp_path / "b"), (away, tmp_path / "a")]        # what `gate.json` and `~/gate.json` name on each side
     for env, folder in sides:
-        (folder / "gate.json").write_text(json.dumps({"band": f"band-of-{folder.name}"}))
+        for name in ("gate.json", "@gate.json", "~no-such-user"):
+            (folder / name).write_text(json.dumps({"band": f"band-of-{folder.name}"}))
         env["HOME"] = str(folder)
 
     def ask(env: dict, folder: Path, *argv: str) -> tuple:
@@ -342,7 +345,7 @@ def test_the_gate_file_is_the_one_of_the_computer_it_is_typed_on(hosts, tmp_path
                               timeout=120, check=False)
         return done.returncode, done.stdout, done.stderr
 
-    for named in ("gate.json", "~/gate.json"):
+    for named in ("gate.json", "~/gate.json", "@gate.json", "~no-such-user"):
         for env, folder in sides:
             code, out, err = ask(env, folder, "--fleet", f"--gate={named}")
             assert code == 0 and f"gate band=band-of-{folder.name} " in out, (named, folder, out, err)
@@ -423,3 +426,32 @@ def test_a_home_that_stops_taking_the_call_ends_it_at_the_time_limit(hosts, tmp_
     with ThreadPoolExecutor(1) as pool:
         assert pool.submit(kco._send_piped, pointer, {"argv": argv}).result(30) != 0
     assert "b did not answer within 3 s" in capfd.readouterr().err
+
+
+def test_a_stderr_nobody_reads_does_not_hold_up_the_time_limit(hosts, tmp_path, monkeypatch):
+    ssh, ended = tmp_path / "bin" / "ssh", threading.Event()
+    ssh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-c", "import time; time.sleep(60)"]) + "\n")
+    monkeypatch.setattr(kco, "CALL_S", 1)
+    popen, started = subprocess.Popen, []
+    monkeypatch.setattr(kco.subprocess, "Popen", lambda *a, **kw: started.append(popen(*a, **kw)) or started[-1])
+
+    class Full:
+        """A pipe that is full: a write waits until someone reads."""
+        def write(self, _text: str) -> int:
+            ended.wait(30)
+            return 0
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stderr", Full())
+    pointer = kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd="hermes", epoch=1)
+    with ThreadPoolExecutor(1) as pool:
+        call = pool.submit(kco._send_piped, pointer, {"argv": ["comment"]})
+        try:
+            while not started:
+                time.sleep(0.05)
+            assert started[0].wait(15) != 0
+        finally:
+            ended.set()
+        assert call.result(30) != 0

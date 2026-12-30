@@ -942,7 +942,7 @@ def _carried(args: argparse.Namespace) -> list[dict]:
     refused, files = kvi.input_refusal(args, args.kanban_action), []
     for option, token in _named_files(args).items():
         named = token[1:] if option in AT_PATH_FLAGS else token
-        path, sent = Path(named).expanduser(), {"option": option, "token": token}
+        path, sent = Path(os.path.expanduser(named)), {"option": option, "token": token}
         try:
             if refused:
                 raise OSError(errno.ECANCELED, f"not opened ({refused})", named)
@@ -995,10 +995,10 @@ def _send_piped(pointer: Pointer, payload: dict) -> int:
     to_home, said = proc.stdin, proc.stderr
     assert to_home is not None and said is not None      # PIPE
 
+    ended_by_limit = threading.Event()
+
     def give_up() -> None:
-        with contextlib.suppress(OSError):
-            print(f"kanban: {pointer.home} did not answer within {CALL_S} s; it may have run the call", file=sys.stderr,
-                  flush=True)
+        ended_by_limit.set()
         proc.kill()
 
     def tell(message: dict) -> threading.Timer:
@@ -1020,13 +1020,18 @@ def _send_piped(pointer: Pointer, payload: dict) -> int:
             if asked:
                 limit.cancel()
                 limit = tell(_own_stdin())
-        return proc.wait(CALL_S)
+        code = proc.wait(CALL_S)
     except BaseException:
         proc.kill()
         proc.wait()
         raise
     finally:
         limit.cancel()
+    if ended_by_limit.is_set():     # said after the kill: a stderr nobody reads must not hold the kill up
+        with contextlib.suppress(OSError):
+            print(f"kanban: {pointer.home} did not answer within {CALL_S} s; it may have run the call", file=sys.stderr,
+                  flush=True)
+    return code
 
 
 def kanban_entry(args: argparse.Namespace) -> int:
@@ -1116,7 +1121,7 @@ def _serve(payload: dict) -> int:
             landed = Path(tmp) / str(n) / Path(sent["name"]).name      # its own name: `attach` stores the basename
             landed.parent.mkdir()
             landed.write_bytes(base64.b64decode(sent["b64"]))
-            here = ("@" if sent["token"].startswith("@") else "") + str(landed)
+            here = ("@" if sent["option"] in AT_PATH_FLAGS else "") + str(landed)
             argv = _with_file(argv, sent["option"], sent["token"], here)
         # A caller of a version before `serve-piped` has read its stdin already and sent it with the request.
         return _serve_argv(argv, base64.b64decode(payload.get("stdin") or ""))
