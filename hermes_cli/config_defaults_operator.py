@@ -21,5 +21,7 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     # is recorded by the gateway itself (approve.py close) without a model turn. Read per message.
     # reach: owner_reach also covers the open asks filed as blocking: a text 15 silent minutes after the filing, then one
     # call for all of them. Same owner_ids, limits and stop file. Read at start from the root config only.
-    "owner_inbox": {"note": True, "fast_close": True, "reach": False},
+    # steer_answers: in busy_input_mode steer, the wake that carries his answer reaches a session inside a turn after
+    # its next tool result, as a gateway notice, instead of waiting for the turn to end. Read per wake.
+    "owner_inbox": {"note": True, "fast_close": True, "reach": False, "steer_answers": True},
 }
