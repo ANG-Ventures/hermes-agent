@@ -2359,8 +2359,8 @@ def _restore_quick_snapshot_exclusive(snapshot_id: str, home: Path) -> bool:
             if _restore_snapshot_entry(rel, src, dst):
                 restored += 1
                 state_restored = state_restored or rel == "state.db"
-            elif rel == "auth.json" or Path(rel).name in ("kanban.db", "kanban-archive.db"):
-                auth_restore_failed = True   # a board or its comment archive that was not put back is an incomplete restore
+            elif rel == "auth.json" or dst.suffix == ".db":
+                auth_restore_failed = True   # a database that was not put back (another process holds it) is an incomplete restore
         session_files, sessions_failed = restore_session_files(meta, _entry_paths, home, state_restored=state_restored)
         restored += session_files
 

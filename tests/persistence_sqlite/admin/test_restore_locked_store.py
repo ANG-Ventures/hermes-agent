@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from hermes_cli import backup_restore, backup_sqlite
+from hermes_cli import backup, backup_restore, backup_sqlite
 from hermes_cli.sqlite_safe_read import connect_tracked
 
 
@@ -80,4 +80,19 @@ def test_only_a_lock_ends_a_restore(tmp_path, monkeypatch):
     # An open store: the restore may not fall back to replacing the file.
     with contextlib.closing(connect_tracked(state)), backup_restore.before_store_publish(lambda: None):
         assert backup_restore._safe_restore_db(snap, state) is True
+    assert _marker(state) == [("snapshot",)]
+
+
+def test_a_snapshot_restore_that_left_a_held_store_as_it_was_is_not_a_success(tmp_path):
+    state, config = tmp_path / "state.db", tmp_path / "config.yaml"
+    _make_db(state, "snapshot", "wal")
+    config.write_text("a: 1\n")
+    snapshot = backup.create_quick_snapshot(hermes_home=tmp_path)
+    with contextlib.closing(sqlite3.connect(state)) as conn, conn:
+        conn.execute("UPDATE t SET v = 'live'")
+    config.write_text("a: 2\n")
+    with _held_by_another_process(state, "BEGIN IMMEDIATE"):
+        assert backup.restore_quick_snapshot(snapshot, hermes_home=tmp_path) is False
+    assert (_marker(state), config.read_text()) == ([("live",)], "a: 1\n")
+    assert backup.restore_quick_snapshot(snapshot, hermes_home=tmp_path) is True
     assert _marker(state) == [("snapshot",)]

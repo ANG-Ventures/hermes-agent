@@ -237,9 +237,9 @@ LOCK_WAIT_SECONDS = 5.0  # sqlite3's own default: how long a restore or a board 
 
 def _lock_wait_guard(progress=None):
     """The ``sqlite3`` backup progress callback for a restore into, or a copy of, a database others may hold open:
-    ``backup()`` alone retries a locked one for ever. Raises ``_SQLiteBackupTimeout``, which rolls the destination back, once it stayed
-    locked for ``LOCK_WAIT_SECONDS``. *progress* is called for every other step. Only a lock ends it, not
-    ``_copy_progress_guard``'s budget: *progress* may copy the whole database first."""
+    ``backup()`` alone retries a locked one for ever. Raises ``_SQLiteBackupTimeout``, which rolls the destination back,
+    once it stayed locked for ``LOCK_WAIT_SECONDS``. *progress* is called for every other step. Only a lock ends it,
+    not ``_copy_progress_guard``'s budget: *progress* may copy the whole database first."""
     waiting_since = time.monotonic()
 
     def _check_lock(status: int, remaining: int, total: int) -> None:
