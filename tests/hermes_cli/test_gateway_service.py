@@ -164,8 +164,7 @@ class TestServiceUnitRefreshOptOut:
     def _stale_unit(self, tmp_path, monkeypatch):
         unit_path = tmp_path / "gateway.service"
         # An outdated unit this install generated (its own launcher), so the refresh owns it.
-        monkeypatch.setattr(gateway_cli, "PROJECT_ROOT", Path("/home/u"))
-        unit_path.write_text("ExecStart=/home/u/.hermes/bin/hermes gateway run --old-flag\n", encoding="utf-8")
+        unit_path.write_text(f"ExecStart={gateway_cli.PROJECT_ROOT}/.hermes/bin/hermes gateway run --old-flag\n", encoding="utf-8")
         calls = []
         monkeypatch.setattr(gateway_cli, "get_systemd_unit_path", lambda system=False: unit_path)
         monkeypatch.setattr(gateway_cli, "systemd_unit_is_current", lambda system=False: False)
