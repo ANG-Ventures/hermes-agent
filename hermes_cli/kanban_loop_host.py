@@ -261,6 +261,13 @@ def overdue(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     return f"no host took it within {minutes} min after a refusal by {', '.join(sorted({e.payload['host'] for e in said}))}"
 
 
+def untaken(conn: sqlite3.Connection, row: Any, route: str, force_host: Optional[str], held: Any, refusal: str) -> str:
+    """The wait of a card no pool host gave a place: ``refusal``, the pool's. For an :func:`overdue` card while the
+    start line holds (``held``) it is the line's: with no host left to take it, the card is a loop of this host again
+    and waits as one, so its wake goes out."""
+    return held if held and force_host is None and route == "portable" and overdue(conn, row["id"]) else refusal
+
+
 def loop_hosts(conn: sqlite3.Connection, row: Any, only: Any, plan: Any, assignee: Optional[str],
                board: Optional[str], cache: dict) -> list[str]:
     """The hosts this card can use that can still run its loop: of its routed ones ``only`` (None = every pool host),

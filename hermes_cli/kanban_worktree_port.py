@@ -1744,13 +1744,17 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run) -> Tuple[boo
     return True, (proc.stdout or "").strip()
 
 
-def loop_refused(conn, task_id: str, host_name: str) -> bool:
-    """Whether the port host refused this card's worker loop for the commit a stub would run there now, and the card
-    was declared a worktree: handed back, it is ported again, to a host that has not refused it (Prism dd82f445e06c).
-    A card declared scratch keeps its bind: its hand-over is to the Studio only (:func:`materialize_handover`)."""
+def bind_ends(conn, row, caps, host_name: Optional[str]) -> Tuple[List[str], bool]:
+    """Why the port bind to ``host_name`` ends, as ``(missing, refused)``: :func:`hard_missing`, else whether that host
+    refused this card's worker loop for the commit a stub would run there now and the card was declared a worktree:
+    handed back, it is ported again, to a host that has not refused it (Prism dd82f445e06c). A card declared scratch
+    keeps its bind then: its hand-over is to the Studio only (:func:`materialize_handover`). No port: ``([], False)``."""
     from hermes_cli.kanban_loop_host import refused_by
-    return host_name.lower() in {h.lower() for h in refused_by(conn, task_id)} \
-        and declared_workspace(conn, task_id)[0] == "worktree"
+    if not host_name:
+        return [], False
+    missing = hard_missing(row, caps, host_name)
+    return missing, not missing and host_name.lower() in {h.lower() for h in refused_by(conn, row["id"])} \
+        and declared_workspace(conn, row["id"])[0] == "worktree"
 
 
 def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts, *, dry_run: bool = False,

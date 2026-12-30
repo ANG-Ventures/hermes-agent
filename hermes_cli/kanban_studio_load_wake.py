@@ -163,12 +163,13 @@ def notify(conn, waits: Mapping[str, str], *, kcfg: Optional[Mapping] = None, bo
 
 
 def notify_waits(conn, waits: Mapping[str, str], board: Optional[str], *routing: Any,
-                 fallback: Callable[[str, str], Any] = lambda task_id, assignee: None) -> None:
+                 ask: Optional[Callable[..., tuple]] = None) -> None:
     """The dispatcher's one call per tick: this wake, then the Studio default-deny wake and page. ``routing`` is what
-    the tick routed its cards by (``kanban_loop_host.host_left``); ``fallback`` is :func:`notify`'s."""
+    the tick routed its cards by (``kanban_loop_host.host_left``); ``ask`` is the tick's ``provider_admission``, asked
+    without booking for :func:`notify`'s ``fallback``."""
     from hermes_cli.kanban_db_dispatch import _root_kanban_cfg
     from hermes_cli.kanban_loop_host import host_left
     from hermes_cli.kanban_studio_allowlist import notify_holds
     notify(conn, waits, kcfg=_root_kanban_cfg(), board=board, routed=partial(host_left, conn, board, *routing),
-           fallback=fallback)
+           fallback=lambda task_id, assignee: None if ask is None else ask(task_id, assignee, book=False)[1])
     notify_holds(conn, waits)
