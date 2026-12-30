@@ -5734,13 +5734,10 @@ def _ruled_since_block(conn: sqlite3.Connection, task_id: str) -> bool:
             (task_id, *_BLOCK_REASON_EVENTS),
         ).fetchone()[0]
 
-    def question():
-        return max((w.opened_event_id for w in _kwaits.park(conn, task_id)
-                    if w.kind in ('ruling', 'person_step') and w.opened_event_id is not None), default=None)
-
     def legacy():
         return _kwaits.answer('answered', task_id, lambda: _answered_after(conn, task_id, latest()),
-                              lambda: _answered_after(conn, task_id, question()), hold=False)
+                              lambda: _answered_after(conn, task_id, _kwaits.question_event(conn, task_id)),
+                              hold=False)
 
     return _record_answer("decisions", task_id, "answered", legacy, lambda: _recorded_answer(conn, task_id, latest()))
 
@@ -5759,8 +5756,10 @@ def _answered_after(conn, task_id, event_id):
     # add_comment logs one ``commented`` event in the comment's own txn, so the
     # newest N comments are the N written after the block. A comment written by a
     # path that logs no event only shrinks that window (fails toward paging).
+    # The heartbeat term adds nothing but names idx_events_non_heartbeat: without it SQLite walks every comment
+    # event of the board, 0.13 s a card on a 5-million-event board.
     n = conn.execute(
-        "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'commented' AND id > ?",
+        "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'commented' AND kind != 'heartbeat' AND id > ?",
         (task_id, event_id),
     ).fetchone()[0]
     if not n:
@@ -5879,7 +5878,7 @@ def needs_input_page_candidates(
         return {tid: (reason or '').strip() for tid, reason, eid in conn.execute(
             "SELECT t.id,w.reason,w.opened_event_id FROM tasks t JOIN task_waits w ON w.task_id=t.id "
             "WHERE t.status IN ('blocked','triage') AND w.scope='park' AND w.state='open' "
-            "AND w.kind IN ('ruling','person_step') ORDER BY w.id")
+            f"AND {_kwaits.QUESTION_SQL} ORDER BY w.id")
             if not answered(tid, eid)}
 
     questions = _kwaits.answer('questions', 'board', legacy, typed_questions, hold={})
@@ -10666,8 +10665,8 @@ def _cycle_resume(conn, task_id):
 
 
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
-    return _review_answer(task_id, "resume", lambda: _event_resume(conn, task_id),
-                          lambda: _cycle_resume(conn, task_id))
+    return _kwaits.pruned_resume(conn, task_id) or _review_answer(
+        task_id, "resume", lambda: _event_resume(conn, task_id), lambda: _cycle_resume(conn, task_id))
 
 
 def _event_resume(conn, task_id):
@@ -10784,12 +10783,11 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
     except (sqlite3.Error, _krec.RecordsUnreadable):
         _log.warning("Cannot read park waits; holding promotions", exc_info=True)
         return 0
-    if repairs and _kwaits.mode() == 'on':
+    if repairs:   # at shadow too: comparing a card with waits not yet written logs a difference that is none
         with write_txn(conn):
             _kwaits.on_tick(conn, repairs)
-        repairs = []
     due = [row["id"] for row in conn.execute(cards).fetchall() if _promotes_to(conn, row, failure_limit)]
-    if not due and not repairs:
+    if not due:
         return 0
     promoted = 0
     with _krec.journal_at_commit(conn), write_txn(conn):
@@ -10807,8 +10805,6 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
                 {"status": resume_status} if resume_status != "ready" else None,
             )
             promoted += 1
-        if repairs:
-            _kwaits.on_tick(conn, repairs)
     return promoted
 
 
