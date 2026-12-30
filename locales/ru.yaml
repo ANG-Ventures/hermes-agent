@@ -606,6 +606,7 @@ gateway:
       message: "the last message"
     now_at: "↦ Now at — {who}:\n“{preview}”"
   update:
+    admin_managed: "Обновления на этом компьютере устанавливает ваш администратор"
     platform_not_messaging: "✗ /update доступен только на платформах обмена сообщениями. Выполните `hermes update` в терминале."
     not_git_repo: "✗ Не git-репозиторий — обновление невозможно."
     hermes_cmd_not_found: "✗ Не удалось найти команду `hermes`. Hermes запущен, но команда обновления не нашла исполняемый файл в PATH или через текущий интерпретатор Python. Попробуйте выполнить `hermes update` вручную в терминале."

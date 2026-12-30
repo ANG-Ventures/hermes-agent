@@ -606,6 +606,7 @@ gateway:
       message: "the last message"
     now_at: "↦ Now at — {who}:\n“{preview}”"
   update:
+    admin_managed: "Gli aggiornamenti su questo computer vengono installati dall'amministratore"
     platform_not_messaging: "✗ /update è disponibile solo dalle piattaforme di messaggistica. Esegui `hermes update` dal terminale."
     not_git_repo: "✗ Non è un repository git — impossibile aggiornare."
     hermes_cmd_not_found: "✗ Impossibile localizzare il comando `hermes`. Hermes è in esecuzione, ma il comando di aggiornamento non ha trovato l'eseguibile nel PATH o tramite l'interprete Python attuale. Prova a eseguire `hermes update` manualmente nel terminale."

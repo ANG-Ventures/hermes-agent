@@ -606,6 +606,7 @@ gateway:
       tool: "a tool result"
     now_at: "↦ Now at — {who}:\n“{preview}”"
   update:
+    admin_managed: "Bu bilgisayardaki güncellemeleri yöneticiniz yükler"
     platform_not_messaging: "✗ /update yalnızca mesajlaşma platformlarında kullanılabilir. Terminalden `hermes update` komutunu çalıştırın."
     not_git_repo: "✗ Git deposu değil — güncellenemiyor."
     hermes_cmd_not_found: "✗ `hermes` komutu bulunamadı. Hermes çalışıyor, ancak güncelleme komutu yürütülebilir dosyayı PATH'te veya mevcut Python yorumlayıcısı aracılığıyla bulamadı. Terminalde `hermes update` komutunu manuel olarak çalıştırmayı deneyin."

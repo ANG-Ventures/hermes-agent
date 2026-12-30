@@ -606,6 +606,7 @@ gateway:
       tool: "a tool result"
       user: "your message"
   update:
+    admin_managed: "此电脑的更新由你的管理员安装"
     platform_not_messaging: "✗ /update 仅在消息平台可用。请在终端运行 `hermes update`。"
     not_git_repo: "✗ 不是 git 仓库 — 无法更新。"
     hermes_cmd_not_found: "✗ 无法找到 `hermes` 命令。Hermes 正在运行，但更新命令无法在 PATH 上或通过当前 Python 解释器找到可执行文件。请尝试在终端中手动运行 `hermes update`。"

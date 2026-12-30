@@ -606,6 +606,7 @@ gateway:
       message: "the last message"
     now_empty: "↦ Now at — start of the thread (no messages left)."
   update:
+    admin_managed: "Opdaterings op hierdie rekenaar word deur jou administrateur geïnstalleer"
     platform_not_messaging: "✗ /update is slegs beskikbaar vanaf boodskapplatforms. Voer `hermes update` vanaf die terminale uit."
     not_git_repo: "✗ Nie 'n git-bewaarplek nie — kan nie opdateer nie."
     hermes_cmd_not_found: "✗ Kon nie die `hermes`-opdrag vind nie. Hermes loop, maar die opdateeropdrag kon nie die uitvoerbare lêer op PATH of via die huidige Python-vertolker vind nie. Probeer `hermes update` met die hand in jou terminale uitvoer."
