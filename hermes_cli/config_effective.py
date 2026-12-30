@@ -99,7 +99,7 @@ def _unlocked_effective_hit(config_path: Path, path_key: str, fail_closed: bool)
     return None if fail_closed and root_is_mapping is not True else copy.deepcopy(effective)
 
 
-def value_moves_only_with_files(config_path: Path, cache_sig: Optional[tuple[Any, ...]], section: str, key: str) -> bool:
+def value_moves_only_with_files(config_path: Path, cache_sig: tuple[Any, ...], section: str, key: str) -> bool:
     """Whether ``section.key`` of the effective config just read is settled by *cache_sig*
     (``config._load_config_cache_sig``, taken before that read): the read was a good parse of those files, and
     neither layer writes the value as a ``${VAR}``, which can move with no file changing."""

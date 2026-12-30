@@ -19,7 +19,13 @@ from .change_notice_log import ChangeNoticeLog
 from .method_ctx import HandlerRegistry, bind_module
 
 if TYPE_CHECKING:
+    from utils import is_truthy_value
+
     _served_profile_homes: set[Path]
+    _hermes_home: str | Path
+
+    def _load_cfg() -> dict: ...
+    def _active_config_path() -> Path: ...
 
     def profile_name_for_home(home: Path) -> str | None: ...
     def _launch_home() -> Path: ...
@@ -193,7 +199,7 @@ def _configured_skin() -> str:
     if known is not None and known[0] == sig:
         return known[1]
     name = configured_skin_name(_load_cfg())
-    if value_moves_only_with_files(path, sig, "display", "skin"):
+    if sig is not None and value_moves_only_with_files(path, sig, "display", "skin"):
         _skin_name_by_config[str(path)] = (sig, name)
     return name
 
