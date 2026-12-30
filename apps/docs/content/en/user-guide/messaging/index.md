@@ -448,6 +448,29 @@ gateway:
 
 `owner_ids` is read from the root `config.yaml` when each gateway starts.
 
+### Signed receipts of the owner's messages
+
+A script that waits for the owner's word (a restart gate, a purchase) needs proof that he wrote a message and that he did
+not take it back. On a host with a signing key, the Discord, Telegram and Matrix adapters append one signed line per message
+of his to `~/.local/state/hermes-owner-receipts/ledger.jsonl`, read from the platform's own event before anything else handles
+it: platform, chat, message and sender id, the time he sent it, text or voice, forwarded, edited, on Discord
+whether it was a direct message, and the SHA-256 of the words (not the words). An edit adds a line, and so does a deletion on Discord or Matrix; Telegram tells a bot of none.
+
+```yaml
+gateway:
+  owner_receipts:
+    owner_ids: {}         # platform -> id(s), as for owner_reach; empty (default) = the ids of owner_reach
+```
+
+- Make the key with `ssh-keygen -t ed25519 -N '' -C <host name> -f /etc/hermes-owner-receipts/signing.key`, owned by root and
+  readable by the gateway's account only through its group (`chmod 0440`), then restart the gateway. Without a key nothing is
+  written. No environment variable names another key or ledger.
+- A reader checks a line's `sig` over the exact text of its `body` with `ssh-keygen -Y verify -n hermes-owner-receipt`, and
+  compares the sender with an id of its own.
+- The key protects against a line written by anybody who cannot read it. A process that runs as the gateway's own account
+  can read it.
+- Encrypted Matrix messages get no line, and neither does a message the gateway fetched after it had been offline on Discord.
+
 ### Open asks in the owner's inbox
 
 Agents can file decisions for the owner in the approvals ledger of the host (`scripts/approvals/approve.py` under the
