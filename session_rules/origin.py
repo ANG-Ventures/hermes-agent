@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, MutableMapping, Optional
 
@@ -155,6 +157,7 @@ def is_human(msg: Any) -> bool:
 
 # Application entry points supply a resolver, never a mode captured from the first profile.
 _mode: Callable[[str], str] | None = None
+_batch_mode: ContextVar[str | None] = ContextVar("message_origin_mode", default=None)
 _seen: set[tuple] = set()
 _lock = threading.Lock()
 
@@ -162,6 +165,16 @@ _lock = threading.Lock()
 def bind_reader(mode: Callable[[str], str]) -> None:
     global _mode
     _mode = mode
+
+
+@contextmanager
+def reader_batch():
+    """Snapshot the active profile's switch for one synchronous projection."""
+    token = _batch_mode.set(_mode("message_origin") if _mode else "off")
+    try:
+        yield
+    finally:
+        _batch_mode.reset(token)
 
 
 @dataclass(frozen=True)
@@ -191,6 +204,9 @@ def reader(msg: Any) -> Authorship | None:
     """None delegates to that reader's historical vocabulary (they differ for unstamped rows)."""
     if not isinstance(msg, dict) or msg.get("role") != "user" or _mode is None:
         return None
+    mode = _batch_mode.get()
+    if mode == "off":
+        return None
     metadata = msg.get("display_metadata")
     layout = isinstance(metadata, Mapping) and ORIGIN_SPANS in metadata
     stored = known_origin(msg.get(ORIGIN))
@@ -201,7 +217,8 @@ def reader(msg: Any) -> Authorship | None:
                   and turns._legacy_summary(msg)))
     if not joined and stored is None:
         return None
-    mode = _mode("message_origin")
+    if mode is None:
+        mode = _mode("message_origin")
     if mode not in ("on", "shadow"):
         return None
     if spans := spans_of(msg):

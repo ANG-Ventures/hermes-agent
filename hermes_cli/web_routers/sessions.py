@@ -963,7 +963,14 @@ def _project_for_display(messages: list, *, home=None, inline_images: bool = Tru
     every retry (``refusing truncation without fallback``). Hide them the same way the
     Desktop collapses other display-only rows; typed notices stay for the timeline.
     """
+    from session_rules import origin
     from agent.compaction_display import project_compaction_message_for_display
+
+    with origin.reader_batch():
+        return _project_rows(messages, home, inline_images, project_compaction_message_for_display)
+
+
+def _project_rows(messages, home, inline_images, project_compaction_message_for_display):
     from session_rules.turns import (
         is_compaction_summary_message, is_compression_continuation_marker, steer_display_text, withheld_prompt_text,
     )
