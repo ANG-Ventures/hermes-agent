@@ -20349,15 +20349,10 @@ def _query_github_pr_state(repo: str, number: int) -> Optional[str]:
         # Never act on an older reading when this one could not see health.
         _PR_MERGE_HEALTH_CACHE.pop(key, None)
     else:
-        from hermes_cli.kanban_pr_status_kinds import without_review
-
-        # An open Prism finding is a review, not red CI (t_ba39110a).
+        from hermes_cli.kanban_pr_status_kinds import without_review  # an open Prism finding is not red CI
         merge_state, rollup = without_review(payload, repo, _RESPAWN_GUARD_PR_QUERY_TIMEOUT_SECONDS)
-        _PR_MERGE_HEALTH_CACHE[key] = {
-            "merge_state": merge_state,
-            "ci_red": _pr_rollup_is_red(rollup),
-            "hold_label": _pr_has_hold_label(payload.get("labels")),
-        }
+        _PR_MERGE_HEALTH_CACHE[key] = {"merge_state": merge_state, "ci_red": _pr_rollup_is_red(rollup),
+                                       "hold_label": _pr_has_hold_label(payload.get("labels"))}
     while len(_PR_MERGE_HEALTH_CACHE) > _PR_HEAD_REF_CACHE_LIMIT:
         _PR_MERGE_HEALTH_CACHE.pop(next(iter(_PR_MERGE_HEALTH_CACHE)))
     if payload.get("mergedAt"):

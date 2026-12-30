@@ -28,18 +28,23 @@ def is_review(status) -> bool:
             and (status.get("creator") or {}).get("id") == REVIEW_APP_BOT)
 
 
-def ci_state(statuses) -> str:
-    """The combined state of a status list (newest first) without the reviews: failure, pending or success."""
-    latest: dict = {}
-    for s in statuses:
-        if isinstance(s, dict) and not is_review(s):
-            latest.setdefault(str(s.get("context") or "").lower(), str(s.get("state") or ""))
-    states = set(latest.values())
+def newest_is_review(rows) -> Optional[bool]:
+    """Who set the newest ``prism`` row of a status list (newest first): True, the review App. None: unknown, the list was
+    not read or its one page no longer holds the row."""
+    newest = next((s for s in rows if isinstance(s, dict) and s.get("context") == REVIEW_CONTEXT), None) if isinstance(
+        rows, list) else None
+    return None if newest is None else is_review(newest)
+
+
+def ci_state(current) -> str:
+    """The combined state of a head's CURRENT statuses (``commits/<sha>/status``, one row for each context) when its
+    ``prism`` row is the review App's: failure, pending or success."""
+    states = {s.get("state") for s in current if isinstance(s, dict) and s.get("context") != REVIEW_CONTEXT}
     return "failure" if states & {"failure", "error"} else "pending" if "pending" in states else "success"
 
 
 def _set_by_review_app(repo: str, head: str, timeout: float) -> Optional[bool]:
-    """Who set the head's newest ``prism`` status; None when the list cannot be read."""
+    """newest_is_review() of the head's status list."""
     try:
         proc = subprocess.run(
             ["gh", "api", f"repos/{repo}/commits/{head}/statuses?per_page=100"],
@@ -48,18 +53,17 @@ def _set_by_review_app(repo: str, head: str, timeout: float) -> Optional[bool]:
         rows = json.loads(proc.stdout or "null") if proc.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    if not isinstance(rows, list):
-        return None
-    newest = next((s for s in rows if isinstance(s, dict) and s.get("context") == REVIEW_CONTEXT), None)
-    return newest is not None and is_review(newest)
+    return newest_is_review(rows)
 
 
 def without_review(payload: dict, repo: str, timeout: float) -> tuple:
     """``gh pr view``'s (mergeStateStatus, statusCheckRollup) as they are without the review App's status. GitHub calls a
     PR UNSTABLE for ANY status that is not green; with nothing else in the way it is CLEAN."""
     state, rollup = str(payload.get("mergeStateStatus") or "").upper() or None, payload.get("statusCheckRollup")
+    if not isinstance(rollup, list):
+        return state, rollup
     mine = [r for r in rollup if isinstance(r, dict) and r.get("__typename") == "StatusContext"
-            and r.get("context") == REVIEW_CONTEXT] if isinstance(rollup, list) else []
+            and r.get("context") == REVIEW_CONTEXT]
     head = payload.get("headRefOid")
     if not head or all(r.get("state") == "SUCCESS" for r in mine):
         return state, rollup

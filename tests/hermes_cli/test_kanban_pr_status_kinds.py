@@ -98,13 +98,42 @@ def test_ci_report_waits_for_prism_not_for_the_fast_tier(creator, state, other, 
     rows += [{"context": "lint/x", "state": other, "creator": {"id": OTHER}}] if other else []
 
     def gh(path, *flags):
-        if path.endswith("/status"):  # GitHub's combined answer names no creator
+        if path.endswith("/status?per_page=100"):  # GitHub's combined answer names no creator
             return {"state": state, "total_count": len(rows), "statuses": [
                 {k: v for k, v in r.items() if k != "creator"} for r in rows]}
         assert path.endswith("/statuses?per_page=100") and flags == ("--jq", "{statuses: .}")
         return {"statuses": rows} if creator else None
 
     assert fr._ci_report(gh, "o/r", HEAD, [{"name": "ci", "status": "completed", "conclusion": "success"}]) == want
+
+
+@pytest.mark.parametrize(("current", "history", "want"), [
+    # a red lint older than the one page of history still counts
+    ([("prism", "failure"), ("lint", "failure")], [("prism", "failure", APP)], "commit status failure"),
+    # another creator's older `prism` is not the current one
+    ([("prism", "failure")], [("prism", "failure", APP), ("prism", "failure", OTHER)], ""),
+    # the page does not hold the current `prism` row: who set it is unknown
+    ([("prism", "failure")], [("lint", "success", OTHER)], "commit status failure")])
+def test_ci_report_grades_the_current_statuses_and_asks_the_history_only_who(current, history, want):
+    def gh(path, *flags):
+        if "/statuses?" in path:
+            return {"statuses": [{"context": c, "state": s, "creator": {"id": i}} for c, s, i in history]}
+        return {"state": "failure", "total_count": len(current),
+                "statuses": [{"context": c, "state": s} for c, s in current]}
+
+    assert fr._ci_report(gh, "o/r", HEAD, [{"name": "ci", "status": "completed", "conclusion": "success"}]) == want
+
+
+def test_a_page_without_the_row_is_unknown_and_is_asked_again(monkeypatch):
+    rows = [{"context": "lint", "state": "success", "creator": {"id": OTHER}}]
+    monkeypatch.setattr(kinds, "_SEEN", {})
+    monkeypatch.setattr(kinds.subprocess, "run",
+                        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout=json.dumps(rows)))
+    payload = {"headRefOid": HEAD, "mergeStateStatus": "UNSTABLE", "statusCheckRollup": [
+        GREEN, {"__typename": "StatusContext", "context": "prism", "state": "FAILURE", "startedAt": "t1"}]}
+    assert kinds.without_review(payload, "o/r", 5) == (None, [GREEN])
+    rows.insert(0, {"context": "prism", "state": "failure", "creator": {"id": APP}})
+    assert kinds.without_review(payload, "o/r", 5) == ("CLEAN", [GREEN])
 
 
 # A new reader of commit statuses asks kanban_pr_status_kinds, or says here why it need not.
