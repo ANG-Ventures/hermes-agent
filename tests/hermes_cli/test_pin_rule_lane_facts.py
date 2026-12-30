@@ -316,6 +316,33 @@ def test_a_colon_route_keeps_its_lane_without_a_lane_table(tmp_path, monkeypatch
             ("claude-dtlx-7", OPUS), ("claude-btpr", OPUS)]
 
 
+@pytest.mark.parametrize("sep", ["/", ":"])
+def test_an_alias_in_front_of_the_model_is_refused_too(tmp_path, monkeypatch, registry, sep):
+    """The store writes ``claude-bridge/<model>`` as claude-bpx-0; the name the caller wrote is judged first."""
+    import providers
+
+    known = providers.get_provider_profile
+    seat = providers.ProviderProfile(name="claude-bpx-0", aliases=("claude-bridge",), base_url="http://127.0.0.1:9/v1")
+    monkeypatch.setattr(providers, "get_provider_profile",
+                        lambda n: seat if n in ("claude-bridge", "claude-bpx-0") else known(n))
+    monkeypatch.setattr(jobs, "_require_known_job_route", lambda *a, **k: None)
+    ct.set_current_agent_model(None, None)
+    alias, real = (["--model", f"{name}{sep}{OPUS}"] for name in ("claude-bridge", "claude-bpx-0"))
+    why = ["--pin-sub", "seat test"]
+    with jobs.use_cron_store(tmp_path / "cron"):
+        assert jobs._resolve_stored_model_pair(alias[1], None) == (OPUS, "claude-bpx-0")
+        assert _cron_cli("create", "every 2h", "Check", *alias, *why) == 1
+        assert jobs.load_jobs() == []
+        assert _cron_cli("create", "every 2h", "Check", "--model", OPUS, "--provider", "claude-alr") == 0
+        (job,) = jobs.load_jobs()
+        assert _cron_cli("edit", job["id"], *alias, *why) == 1
+        assert jobs.get_job(job["id"])["provider"] == "claude-alr"
+        # The seat by its own name, with a reason, is what the refusal asks for.
+        assert _cron_cli("edit", job["id"], *real, *why) == 0
+        assert jobs.get_job(job["id"])["provider"] == "claude-bpx-0"
+        assert _cron_cli("edit", job["id"], *alias, *why) == 1
+
+
 def test_an_auto_job_made_on_a_pin_rides_its_pool(cron_store):
     """The person picked the seat for the chat, so the job is asked for nothing."""
     ct.set_current_agent_model("claude-alx-7", OPUS)

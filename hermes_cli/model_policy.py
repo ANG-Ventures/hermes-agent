@@ -714,13 +714,23 @@ def _seatless_pin_error(name: str) -> Optional[str]:
 
 def pinned_job_route_error(
     job: Mapping[str, Any], reason: Optional[str], before: Optional[Mapping[str, Any]] = None,
+    *, asked: tuple[Any, Any] = (None, None),
 ) -> Optional[str]:
     """Why a scheduled job may not be stored on its routes (its own and its ``fallback`` chain).
 
     Only a route this write adds is judged, so a stored job keeps the one it has. A
     fallback seat made the job's own route is an added one: every run then tries it.
     A script job runs on no route.
+
+    ``asked`` is the primary ``(model, provider)`` as the caller wrote it. The store turns
+    ``claude-bridge/<model>`` into claude-bpx-0, so only this pair still shows the alias.
     """
+    model, provider = asked
+    if not job.get("no_agent") and not provider:  # an explicit provider wins over the model's prefix
+        alias = next(filter(PRE_RENAME_PROVIDER_ALIAS_RE.match, _route_provider_names(model, None)), None)
+        if alias:
+            return pinned_sub_provider_error(None, alias, pin_sub_reason=reason)
+
     def routes(record: Mapping[str, Any]) -> list[tuple[Any, Any]]:
         if record.get("no_agent"):
             return []

@@ -5535,7 +5535,8 @@ def create_job(
         # An auto pin inherits the creating agent's elected primary; it is
         # not a caller-chosen flagship route (same rule as the tool path).
         allow_flagship_reason = _AUTO_PIN_FLAGSHIP_REASON
-    f["model"], f["provider"] = _resolve_stored_model_pair(f["model"], f["provider"])
+    asked = (f["model"], f["provider"])
+    f["model"], f["provider"] = _resolve_stored_model_pair(*asked)
     from hermes_cli.model_policy import validate_worker_model
 
     flagship_reason = validate_worker_model(
@@ -5630,7 +5631,7 @@ def create_job(
     if pin_sub_reason and pin_sub_reason.strip():
         job["model_repin_reason"] = pin_sub_reason.strip()  # the reason key that travels with a job's route
     _apply_a_lane_default_fallback(job)
-    _require_pin_reason(job, pin_sub_reason)
+    _require_pin_reason(job, pin_sub_reason, asked=asked)
     if job["enabled"]:
         _run_cron_write_guard(job, "create")
 
@@ -5736,11 +5737,13 @@ def _require_known_job_route(
                     flag="--force-model")
 
 
-def _require_pin_reason(job: dict[str, Any], reason: Any, before: Optional[dict[str, Any]] = None) -> None:
-    """Refuse a route this write adds that pins one Claude seat with no stated reason."""
+def _require_pin_reason(job: dict[str, Any], reason: Any, before: Optional[dict[str, Any]] = None,
+                        *, asked: tuple[Any, Any]) -> None:
+    """Refuse a route this write adds that pins one Claude seat with no stated reason. ``asked`` is the
+    ``(model, provider)`` the caller wrote, before the store resolved it."""
     from hermes_cli.model_policy import pinned_job_route_error
 
-    error = pinned_job_route_error(job, reason, before)
+    error = pinned_job_route_error(job, reason, before, asked=asked)
     if error:
         raise ValueError(error)
 
@@ -5921,6 +5924,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
         _pre_resolution_provider = (
             updates["provider"] if "provider" in updates else job.get("provider")
         )
+        asked = (updates.get("model"), updates.get("provider"))
         if resolve_model_update(job, updates) and not str(updates.get("allow_flagship_reason") or "").strip():
             updates["allow_flagship_reason"] = _AUTO_PIN_FLAGSHIP_REASON
         if isinstance(updates.get("model"), str) and updates["model"].strip():
@@ -5974,7 +5978,7 @@ def update_job(job_id: str, updates: dict[str, Any]) -> Optional[dict[str, Any]]
             updated.pop("force_model_reason", None)
             if "model" in updates and not str(_force or "").strip():  # --force-model keeps the literal
                 updated["model"] = _slot_for_current_id(updated.get("model"), updated.get("provider"))
-        _require_pin_reason(updated, updates.get("model_repin_reason"), job)
+        _require_pin_reason(updated, updates.get("model_repin_reason"), job, asked=asked)
         _reject_terminal_activation(job, updated, job_id)
         # Re-check on the MERGED record; scoped to changed fields so legacy records keep loading.
         if {"monitor_script", "monitor_url", "no_agent", "script"}.intersection(updates):
