@@ -19,7 +19,13 @@ from .change_notice_log import ChangeNoticeLog
 from .method_ctx import HandlerRegistry, bind_module
 
 if TYPE_CHECKING:
+    from utils import is_truthy_value
+
     _served_profile_homes: set[Path]
+    _hermes_home: str | Path
+
+    def _load_cfg() -> dict: ...
+    def _active_config_path() -> Path: ...
 
     def profile_name_for_home(home: Path) -> str | None: ...
     def _launch_home() -> Path: ...
@@ -160,12 +166,48 @@ def _files_sig(paths) -> tuple:
     return tuple(sorted(entries))
 
 
+# config.yaml path -> (signature of it and the managed config, the skin name they configure). An effective
+# config read copies the whole document and, for a served profile, resolves its secrets to check every
+# ``${VAR}``: too much for each home on every 0.5 s tick.
+_skin_name_by_config: dict[str, tuple[tuple, str]] = {}
+
+
+def _skin_stat_first() -> bool:
+    """``gateway.skin_watch_stat_first`` in the root profile's ``config.yaml``."""
+    from hermes_cli.config_effective import load_user_config_raw_last_good
+    from hermes_constants import profile_layout_root
+
+    gateway = load_user_config_raw_last_good(profile_layout_root(Path(_hermes_home)) / "config.yaml").get("gateway")
+    return is_truthy_value(gateway.get("skin_watch_stat_first") if isinstance(gateway, dict) else None, default=True)
+
+
+def _configured_skin() -> str:
+    """The active home's configured skin name, read again only when a config file's stat signature moved."""
+    from agent.safe_worker_policy import worker_config_snapshot
+    from hermes_cli.config import _load_config_cache_sig
+    from hermes_cli.config_effective import value_moves_only_with_files
+    from hermes_cli.skin_engine import configured_skin_name
+
+    if worker_config_snapshot() is not None:  # its config is that snapshot, not the file
+        return configured_skin_name(_load_cfg())
+    path = _active_config_path()
+    try:
+        sig = _load_config_cache_sig(path)[1]
+    except OSError:
+        sig = None
+    known = _skin_name_by_config.get(str(path))
+    if known is not None and known[0] == sig:
+        return known[1]
+    name = configured_skin_name(_load_cfg())
+    if sig is not None and value_moves_only_with_files(path, sig, "display", "skin"):
+        _skin_name_by_config[str(path)] = (sig, name)
+    return name
+
+
 def _skin_sig() -> tuple[str, float | None]:
     """(active skin name, its user-file mtime). Built-ins have no file, so only
     their name moves; a user skin's mtime lets an in-place color edit repaint too."""
-    from hermes_cli.skin_engine import configured_skin_name
-
-    name = configured_skin_name(_load_cfg())
+    name = _configured_skin()
     try:
         return name, (_watcher_home() / "skins" / f"{name}.yaml").stat().st_mtime
     except OSError:
@@ -350,13 +392,16 @@ def _broadcast_profile_skin(home: Path, payload: dict) -> None:
 
 def _broadcast_skin_if_changed() -> None:
     """Emit ``skin.changed`` when the active skin moved, via the SAME live path as
-    ``/skin`` so every surface repaints. The check is a dict lookup + one stat per home.
+    ``/skin`` so every surface repaints. The check is a few stats per home (``_configured_skin``).
 
     Profile-bound TUIs stay isolated to their own home; host-scoped multiplexed Desktop/Webapp
     sockets receive profile-tagged ``skin.changed`` events for both the launch home and every
     served sibling profile home.
     """
     global _last_skin_sig
+    with contextlib.suppress(Exception):  # an unreadable root config must not cost the other homes this pass
+        if not _skin_stat_first():
+            _skin_name_by_config.clear()  # every home's config is read on this pass
     transports = by_home, host_scoped = _skin_transports()
     launch = _watcher_home()
     launch_resolved = _resolve_path_cached(launch)
