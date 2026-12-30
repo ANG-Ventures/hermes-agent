@@ -2064,13 +2064,14 @@ def _create_quick_snapshot_locked(
                 # it) and name the db as failed, so a restore keeps the live rows instead of
                 # reading this as a json-only snapshot (72fe227c70de).
                 failed_dbs.append(_CRON_RUNTIME_REL)
-                print(f"  ⚠ Snapshot: cron runtime db NOT captured (jobs.json only): {exc}")
+                kept = "this snapshot holds no cron jobs"
                 try:
                     if store_pair.capture_definitions(home, staging_dir / store_pair.CRON_DIR):
                         manifest[_CRON_JOBS_REL] = (staging_dir / _CRON_JOBS_REL).stat().st_size
+                        kept = "jobs.json only"
                 except (store_pair.PairRefused, OSError, RuntimeError) as exc2:
                     logger.warning("Could not snapshot %s: %s", _CRON_JOBS_REL, exc2)
-                    print(f"  ⚠ Snapshot: cron jobs.json NOT captured either; this snapshot holds no cron jobs: {exc2}")
+                print(f"  ⚠ Snapshot: cron runtime db NOT captured ({kept}): {exc}")
             continue
         src = home / rel
         if not src.exists():

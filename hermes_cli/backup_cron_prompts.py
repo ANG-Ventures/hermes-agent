@@ -75,7 +75,8 @@ def _snapshot_prompts_by_id(snap_doc: Any) -> dict[str, str]:
 def _restore_degraded_prompts(
     jobs: list[Any], snap_prompts: dict[str, str], *, apply: bool
 ) -> list[str]:
-    """Ids of jobs whose prompt is degraded AND the snapshot has a usable prompt for;
+    """Ids of jobs whose prompt is degraded AND the snapshot has another, usable prompt for (an
+    unnamed job is named after its own prompt, so prompt == name alone is no loss);
     with ``apply`` the prompt field (only) is restored in place."""
     restored: list[str] = []
     for job in jobs:
@@ -83,7 +84,7 @@ def _restore_degraded_prompts(
             continue
         job_id = str(job.get("id", ""))
         snap_prompt = snap_prompts.get(job_id)
-        if snap_prompt is None:
+        if snap_prompt in (None, job.get("prompt")):
             continue
         if apply:
             job["prompt"] = snap_prompt

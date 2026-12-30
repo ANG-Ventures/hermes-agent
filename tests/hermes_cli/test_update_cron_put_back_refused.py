@@ -84,8 +84,8 @@ def test_a_refused_put_back_is_in_the_update_output(homes, monkeypatch, capsys, 
     assert out.count("could NOT be put back") == 1  # the healthy profile is not named
     assert f"PID {pid} " in out
     assert ("⚠️  Profile 'work': " in out) is (hit != active)
-    hermes = "hermes -p work" if hit == "work" else "hermes"
-    assert f"run `{hermes}` and enter `/backup snapshot restore {snap_id}`" in out
+    # -p even for default (bare `hermes` follows the sticky profile), --cli (the TUI refuses a restore)
+    assert f"run `hermes -p {hit} --cli` and enter `/backup snapshot restore {snap_id}`" in out
     assert _jobs(homes[hit]) == after_loss
 
     monkeypatch.setenv("HERMES_HOME", str(homes[hit]))  # the printed command, once the holder is gone
@@ -104,4 +104,28 @@ def test_a_snapshot_without_the_cron_jobs_says_so(homes, monkeypatch, capsys):
     snap_id = backup.create_quick_snapshot(label="pre-update", hermes_home=home)
 
     assert not (backup._quick_snapshot_root(home) / snap_id / "cron/jobs.json").exists()
-    assert "this snapshot holds no cron jobs" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "this snapshot holds no cron jobs" in out and "jobs.json only" not in out
+
+
+def test_an_unchanged_job_named_after_its_prompt_is_no_loss(homes, monkeypatch, capsys):
+    home = homes["default"]
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    with cj.use_cron_store(home):
+        cj.create_job(prompt="Check the queue", schedule="every 5m")
+    assert ("Check the queue", "Check the queue") in _jobs(home)
+    snapshot = backup.create_quick_snapshot(label="pre-update", hermes_home=home)
+    capsys.readouterr()
+
+    with _held(home):
+        update_cmd_config._check_and_apply_config_migration(assume_yes=True, pre_update_snapshot_id=snapshot)
+
+    assert "prompt(s)" not in capsys.readouterr().out
+
+
+def test_the_holders_command_line_is_redacted(homes, monkeypatch):
+    monkeypatch.setenv("HERMES_HOME", str(homes["default"]))
+    key = "sk-proj-" + "a1B2" * 10
+    said = update_cmd_config._not_put_back("job(s) were lost", {
+        "lost": 1, "reason": f"held by PID 7 (tool --api-key {key})", "snapshot_id": "s"})
+    assert "PID 7 (tool" in said and key not in said
