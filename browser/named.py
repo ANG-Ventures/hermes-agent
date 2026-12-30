@@ -5,6 +5,9 @@
 small file per chat, so it survives a gateway restart: a chat that picked an account must not wake up in another
 browser. With a choice made nothing stands in for that browser: an unknown name, a bad address or a closed browser
 is an error naming it (``unavailable_error``), and the override is a dead URL meanwhile.
+
+A name in ``browser.named_browsers_explicit_only`` is never that remembered choice: naming it picks it for the calling
+turn only, in memory, until the chat's next ``browser_navigate``.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 from urllib.parse import urlsplit
 
+from agent.aux_accounting import get_blackbox_turn
 from agent.delegation_context import current_delegation_id, delegation_root_session_id, is_delegated_child_context
 from agent.proxy_bypass import is_loopback_host, loopback_request_kwargs
 from browser.session_cloud import browser_cfg
@@ -24,6 +28,8 @@ from utils.files import atomic_write_text
 
 ORDINARY = "default"  # reserved: browser_navigate(browser="default") returns the chat to the ordinary browser
 _PROBE_TIMEOUT_S = 5.0
+# choice file of a chat -> (turn id, explicit-only name) of its last explicit-only navigate; void in any other turn.
+_turn_picks: dict[Path, tuple[str, str]] = {}
 
 
 class Current(NamedTuple):
@@ -41,6 +47,14 @@ def named_browsers() -> dict[str, str]:
             return {}
         return {str(name): str(address or "").strip() for name, address in value.items() if str(name) != ORDINARY}
     return browser_cfg("named_browsers", {}, parse)
+
+
+def explicit_only() -> frozenset[str]:
+    """``browser.named_browsers_explicit_only``, read on every call. A bare name counts as a list of one."""
+    def parse(value) -> frozenset[str]:
+        names = [value] if isinstance(value, str) else value or ()
+        return frozenset(str(name) for name in names) - {ORDINARY}
+    return browser_cfg("named_browsers_explicit_only", frozenset(), parse)
 
 
 def _loopback_url(address: str) -> str:
@@ -79,18 +93,62 @@ def _read_choice(chat: str) -> str:
         return ""
 
 
+def _turn() -> str:
+    """The running agent turn, bound for all of it (its tool calls included); "" outside one."""
+    turn = get_blackbox_turn()
+    return turn[1] if turn else ""
+
+
+def _picked() -> str:
+    """The explicit-only browser this very chat (never its subagents) named in this turn, else ""."""
+    chats = _chats()
+    turn, name = _turn_picks.get(_choice_file(chats[0]), ("", "")) if chats else ("", "")
+    return name if turn == _turn() else ""
+
+
+def end_pick() -> None:
+    """The chat navigates without naming a browser: its turn's explicit-only pick is over."""
+    if chats := _chats():
+        _turn_picks.pop(_choice_file(chats[0]), None)
+
+
+def end_call() -> None:
+    """After a navigate. A call outside any turn has no rest of the turn to keep its pick for."""
+    if not _turn():
+        end_pick()
+
+
 def chosen() -> str:
     """The name the calling chat chose, "" for the ordinary browser and on an identity lease, which outranks the
-    choice. A name that left the config is still the choice: dropping it would move the chat to another account."""
+    choice. A name that left the config is still the choice: dropping it would move the chat to another account.
+    A remembered name that is explicit-only now is no choice."""
     if browser_lease.selected() is not None:
         return ""
-    name = next((name for chat in _chats() if (name := _read_choice(chat))), "")
+    if name := _picked():
+        return name
+    barred = explicit_only()
+    name = next((name for chat in _chats() if (name := _read_choice(chat)) and name not in barred), "")
     return "" if name == ORDINARY else name
 
 
+def dropped_choice() -> str:
+    """The chat's remembered name that ``chosen`` passes over because it is explicit-only now, else ""."""
+    chats = _chats()
+    if not chats or browser_lease.selected() is not None or _picked():
+        return ""
+    name = _read_choice(chats[0])
+    return name if name in explicit_only() else ""
+
+
+def forget() -> None:
+    """Delete the calling chat's remembered choice."""
+    _choice_file(_chats()[0]).unlink(missing_ok=True)
+
+
 def choose(name: str) -> Optional[str]:
-    """Point the calling chat at ``name`` from now on; error text, or None. A closed browser is still chosen, so
-    a later call without a name fails too instead of acting on the previous account."""
+    """Point the calling chat at ``name`` from now on, or for this turn if it is explicit-only; error text, or None.
+    A closed browser is still chosen, so a later call without a name fails too instead of acting on the previous
+    account."""
     if browser_lease.selected() is not None:
         return "browser and lease_identity cannot be combined: this run is on an identity lease"
     if name != ORDINARY and name not in named_browsers():
@@ -99,6 +157,10 @@ def choose(name: str) -> Optional[str]:
     if not chats:
         return f"Browser {name!r} was not selected: this call belongs to no chat to remember it for"
     path = _choice_file(chats[0])
+    if name in explicit_only():
+        _turn_picks[path] = (_turn(), name)
+        return None
+    end_pick()
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_text(path, name)
     return None
@@ -108,6 +170,8 @@ def carry_choice(old_session_id: str, new_session_id: str) -> None:
     """Compression gave the conversation a new session id: keep its browser."""
     if name := _read_choice(old_session_id):
         atomic_write_text(_choice_file(new_session_id), name)
+    if pick := _turn_picks.pop(_choice_file(old_session_id), None):
+        _turn_picks[_choice_file(new_session_id)] = pick
 
 
 def _unknown(name: str) -> str:
@@ -157,6 +221,16 @@ def is_left_behind(cdp_url: str, ordinary: str) -> bool:
     address = urlsplit(cdp_url).netloc
     named_addresses = {urlsplit(_loopback_url(a)).netloc for a in named_browsers().values()}
     return address in named_addresses and address != urlsplit(ordinary).netloc
+
+
+def is_barred(cdp_url: str, opened_as: str, ordinary: str) -> bool:
+    """The same for an explicit-only browser. ``opened_as`` is the name the chat was on when it reached ``cdp_url``:
+    a browser may advertise another loopback address than its configured one, so the URL alone does not tell."""
+    addresses = {name: urlsplit(_loopback_url(a)).netloc for name, a in named_browsers().items()}
+    barred = explicit_only()
+    here = {urlsplit(cdp_url).netloc, addresses.get(opened_as, "")} - {""}
+    return urlsplit(ordinary).netloc not in here and (
+        opened_as in barred or any(address in here for name, address in addresses.items() if name in barred))
 
 
 def unavailable_error() -> Optional[str]:

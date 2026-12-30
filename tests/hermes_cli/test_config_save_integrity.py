@@ -39,10 +39,12 @@ class _ReadFaults:
 
     def __init__(self, monkeypatch, path):
         import utils
+        from agent import redact_home_files
         self.path, self.count, self.fail_at, real = str(path), 0, 0, utils.fast_safe_load
 
         def flaky(stream):
-            if getattr(stream, "name", None) == self.path:
+            # not the log mask's own look at the file, which any thread may take at any time
+            if getattr(stream, "name", None) == self.path and not getattr(redact_home_files._LOCAL, "busy", False):
                 self.count += 1
                 if self.count == self.fail_at:
                     raise OSError(errno.EMFILE, "Too many open files")

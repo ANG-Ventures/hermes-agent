@@ -27,6 +27,7 @@ from tools import browser_tool_lifecycle as _lifecycle
 from tools import browser_tool_lightpanda_fallback as _lp
 from tools import browser_tool_real_profile as _real_profile
 from tools import browser_tool_snapshot as _snapshot
+from tools import browser_use_target
 
 _DOCKER_PULL = "docker pull ghcr.io/nousresearch/hermes-agent:latest"
 _CHROMIUM_INSTALL = "hermes pm install chromium (system libraries: npx playwright install-deps chromium)"
@@ -335,11 +336,16 @@ def sync_named_browser(task_id: Optional[str]) -> None:
         sessions = [s for key in (task_id, f"{task_id}{_bt._LOCAL_SUFFIX}") if (s := _bt._active_sessions.get(key))]
     if any((s.get("named_browser") or "") != now.name or (now.name and s.get("cdp_url") != now.ws_url) for s in sessions):
         _lifecycle.cleanup_browser(task_id)
+    route = browser_use_target.route_for_task(task_id)  # the page browser_exec left open, which the vault acts on
+    barred_url = ""
+    if route and not now.name and named.is_barred(route.cdp_url, route.named_browser, _cdp._get_cdp_override_raw()):
+        browser_use_target.retire_route(task_id)
+        barred_url = route.cdp_url
     supervisor = SUPERVISOR_REGISTRY.get(task_id)  # browser_exec's has no session here
     if supervisor is None or not (now.name or named.named_browsers()):
         return
     if (supervisor.cdp_url != now.ws_url if now.name else
-            named.is_left_behind(supervisor.cdp_url, _cdp._get_cdp_override_raw())):
+            supervisor.cdp_url == barred_url or named.is_left_behind(supervisor.cdp_url, _cdp._get_cdp_override_raw())):
         SUPERVISOR_REGISTRY.stop(task_id)
 
 

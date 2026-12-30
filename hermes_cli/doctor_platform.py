@@ -110,7 +110,7 @@ def _report_database_holders(name: str, db_path: Path) -> None:
     an all-clear (the scan is the same fail-closed authority repair/VACUUM/checkpoint admission uses)."""
     from persistence.core.admin import AdminUnsupported
     from persistence_assembly import open_store_admin
-    from sqlite_support import describe_holder_pid
+    from sqlite_support import name_holder_pid
     admin = open_store_admin(db_path)
     if isinstance(admin, AdminUnsupported):
         return
@@ -122,7 +122,7 @@ def _report_database_holders(name: str, db_path: Path) -> None:
         else:
             by_pid.setdefault(pid, set()).add(Path(target.removesuffix(" (deleted)")).name)
     for pid in sorted(by_pid):
-        check_info(f"{name} is held by {describe_holder_pid(pid)}: {', '.join(sorted(by_pid[pid]))}")
+        check_info(f"{name} is held by {name_holder_pid(pid)}: {', '.join(sorted(by_pid[pid]))}")
     if unknown:
         check_warn(f"{name}: cannot prove the database is quiet",
                    f"(holder scan incomplete: {unknown[0][:120]}" + (f"; +{len(unknown) - 1} more" if len(unknown) > 1 else "") + ")")

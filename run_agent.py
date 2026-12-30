@@ -92,6 +92,7 @@ def _gateway_origin_json(agent: "AIAgent") -> Optional[str]:
 
 
 from agent.iteration_budget import IterationBudget
+from agent.turn_author import is_notice, turn_speakers
 from hermes_cli.env_loader import load_hermes_dotenv
 from hermes_cli.timeouts import get_provider_request_timeout, get_provider_stale_timeout
 
@@ -1098,14 +1099,24 @@ class AIAgent(
             return
         # Stashed by build_turn_context() for this turn, None on a human turn.
         turn_author = getattr(self, "_turn_author", None)
+        # A notice the gateway injected still names the session's user as its author; an API request or a bot's
+        # delivery has the same kind but is its author's text (the gateway says so per turn).
+        machinery = is_notice(turn_author) or (getattr(self, "_turn_display_kind", None) in MACHINERY_DISPLAY_KINDS
+                                               and not getattr(self, "_turn_authored", False))
         # t_0171c33b: card numbers never reach a memory provider, its capture queue or the prefetch search.
         try:
-            from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep
+            from agent.redact_cards import card_knob, mask_card_numbers, mask_card_numbers_deep, mask_card_numbers_speakers
+            # Who wrote what, when several people of a shared chat wrote in the turn. The gateway says per turn whether
+            # the chat is shared: a group DM has chat_type "dm" too.
+            shared = getattr(self, "_turn_shared", False) or (getattr(self, "_chat_type", None) or "dm") != "dm"
+            speakers = turn_speakers(turn_author, user_text, getattr(self, "_turn_words", None),
+                                     parts=getattr(self, "_turn_parts", None), machinery=machinery, shared=shared)
             if card_knob("mask_card_numbers_memory_capture"):
                 user_text, response_text = mask_card_numbers(user_text), mask_card_numbers(response_text)
                 # Providers get a masked copy of the transcript; the stored rows stay as they are. The texts and the
                 # rows are masked alike, so a provider that finds the turn by matching the reply still finds it.
                 messages, turn_author = mask_card_numbers_deep(messages), mask_card_numbers_deep(turn_author)
+                speakers = speakers and mask_card_numbers_speakers(speakers)
         except Exception:
             return
         try:
@@ -1116,10 +1127,12 @@ class AIAgent(
             turn_user_at = getattr(self, "_turn_user_at", None)
             if turn_user_at is not None:
                 sync_kwargs["turn_user_at"] = turn_user_at
-            # A notice the gateway injected still names the session's user as its author; an API request or a bot's
-            # delivery has the same kind but is its author's text (the gateway says so per turn).
-            if getattr(self, "_turn_display_kind", None) in MACHINERY_DISPLAY_KINDS and not getattr(self, "_turn_authored", False):
+            if machinery:
                 sync_kwargs["turn_is_machinery"] = True
+            if speakers:
+                sync_kwargs["turn_speakers"] = speakers
+            if shared:
+                sync_kwargs["turn_shared"] = True
             self._memory_manager.sync_all(user_text, response_text, **sync_kwargs)
             # Sibling of the build_turn_context() prefetch gate: don't key recall on zero-signal prompts.
             if not is_trivial_prompt(user_text):

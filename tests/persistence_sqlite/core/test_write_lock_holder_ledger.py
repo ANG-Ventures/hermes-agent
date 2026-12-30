@@ -428,8 +428,8 @@ def test_records_without_a_commit_phase_still_render(db, monkeypatch):
     ledger.mkdir(mode=0o700, exist_ok=True)
     now = time.time()
     (ledger / "424242.json").write_text(json.dumps({
-        "pid": 424242, "seq": 1, "who": "PID 424242 (old)", "op": "append_messages_batch",
+        "pid": 424242, "seq": 1, "who": "PID 424242 (old --token x)", "op": "append_messages_batch",
         "since": now - 10, "state": "released", "held_s": 9.0, "released_at": now - 1,
     }), encoding="utf-8")
     lines = lockowners.recent_ledger_holders(db.db_path, 60.0)
-    assert lines == ["PID 424242 (old) held the write lock for 9s (append_messages_batch), released 1s ago"], lines
+    assert lines == ["PID 424242 held the write lock for 9s (append_messages_batch), released 1s ago"], lines

@@ -9,7 +9,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs"
 import { resolve, join, relative, posix } from "path"
 import productIdentity from "../product-identity.cjs"
-import { COMMIT_TAG_RE, channelBuildRequest, releaseVersion } from "../../../scripts/msix-shared.mjs"
+import { COMMIT_TAG_RE, adminManagedBuild, channelBuildRequest, releaseVersion } from "../../../scripts/msix-shared.mjs"
 import { validateBundleEnvironment } from "./bundle-env.mjs"
 import { execFileSync } from "child_process"
 
@@ -264,6 +264,9 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
   }[variant]
   if (!updateMechanism) throw new Error(`Unknown desktop variant: ${variant}`)
   if (channelBuild && (updateMechanism === 'external' || platform === 'linux')) throw new Error('Channel builds require a supported native update owner')
+  const adminManaged = adminManagedBuild(env)
+  // Both own their update path by definition: the Store re-signs and ships, a channel has a native updater.
+  if (adminManaged && (channelBuild || variant === 'store')) throw new Error('HERMES_DESKTOP_MANAGED does not apply to Store or channel builds')
   const bundled = variant === 'bundled' || variant === 'store'
   if (bundled && !payload?.runtime?.commands?.hermes) {
     throw new Error('PM payload has no completed launch contract; stage the bundle before packaging')
@@ -273,7 +276,8 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
     payload: variant === "store" ? "bundled" : variant || "bootstrap",
     distribution: "desktop-app",
 
-    updateMechanism: commitBuild ? 'external' : updateMechanism,
+    updateMechanism: commitBuild || adminManaged ? 'external' : updateMechanism,
+    ...(adminManaged ? { adminManagedUpdates: true } : {}),
     tag: channelBuild?.receiverCandidate ? channelBuild.releaseTag : env.HERMES_PAYLOAD_TAG || null,
     ...(bundleEnv ? { bundleEnv } : {}),
     ...(bundled ? { runtime: payload.runtime } : {})

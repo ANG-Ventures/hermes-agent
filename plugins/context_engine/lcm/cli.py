@@ -24,10 +24,18 @@ def register_cli(parser: argparse.ArgumentParser) -> None:
                        help="Only this session, also if a resume would search it")
     which.add_argument("--all", action="store_true", help="Also the sessions whose next resume would search them")
     bind.add_argument("--apply", action="store_true", help="Write the ids (back up lcm.db first)")
+    check = commands.add_parser(
+        "check-copy", help="Deep-check the search indexes in a backup's copy of lcm.db",
+        description="Read a copy of this profile's lcm.db, print pass, fail or unchecked for each search index, and "
+                    "keep the result for /lcm doctor. Refuses a live database.")
+    check.add_argument("file", type=Path, metavar="FILE", help="The copy, for example last night's backup")
 
 
 def lcm_command(args: argparse.Namespace) -> int:
     from hermes_constants import get_hermes_home
 
+    if args.lcm_command == "check-copy":
+        from .deep_check import run as check_copy
+        return check_copy(Path(get_hermes_home()), args.file)
     from .bind_stored import run
     return run(Path(get_hermes_home()), session_id=args.session, every=args.all, apply=args.apply)

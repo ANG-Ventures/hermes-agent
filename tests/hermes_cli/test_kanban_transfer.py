@@ -19,8 +19,10 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
+import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 
@@ -584,3 +586,37 @@ def test_a_review_card_and_the_board_side_tables_survive_an_import(kanban_root, 
         assert conn.execute("SELECT COUNT(*) FROM task_events WHERE kind != 'imported'").fetchone()[0] == events
         assert conn.execute(
             "SELECT COUNT(*) FROM task_status_audit WHERE source = 'exporter'").fetchone()[0] == audits
+
+
+def test_an_export_refuses_a_board_another_process_keeps_locked(kanban_root, tmp_path):
+    _seed_board()
+    db = kb.kanban_db_path("alpha")
+    with contextlib.closing(sqlite3.connect(db)) as conn:  # a WAL reader is never locked out
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    out, copy = tmp_path / "alpha.tar.gz", tmp_path / "copy.db"
+    refusals = []
+
+    def refused(fn):
+        try:
+            fn()
+        except OSError as exc:  # what the CLI and the board move report
+            refusals.append(str(exc))
+
+    hold = ("import sqlite3, sys; c = sqlite3.connect(sys.argv[1], isolation_level=None); "
+            "c.execute('BEGIN EXCLUSIVE'); print('held', flush=True); sys.stdin.read()")
+    proc = subprocess.Popen([sys.executable, "-c", hold, str(db)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline() == "held\n"
+        threads = [threading.Thread(target=refused, args=(fn,), daemon=True)
+                   for fn in (lambda: kt.export_board("alpha", str(out)), lambda: kt._snapshot_db(db, copy))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(45)
+            assert not thread.is_alive(), "still waiting for the lock"
+    finally:
+        proc.kill()
+        proc.communicate()
+    assert len(refusals) == 2 and all(f"PID {proc.pid} " in why and "run the copy again" in why for why in refusals)
+    assert not out.exists() and not copy.exists()
+    assert kt.export_board("alpha", str(out))["counts"]["tasks"] == 2

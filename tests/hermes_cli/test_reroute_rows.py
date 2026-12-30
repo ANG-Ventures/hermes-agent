@@ -114,11 +114,8 @@ def test_studio_edit(board, monkeypatch):
     tid = card(conn, 'original')
     body = 'host: studio\nlaunchctl print gui/501'
     assert kb.edit_task(conn, tid, body=body)
-    # t_37b5a355 owns edit_task; unlike creation, edits still insert the line.
-    assert kb.get_task(conn, tid).body == (
-        'host: studio\nrequires: studio-state (auto: card names studio_launchd)\n'
-        'launchctl print gui/501'
-    )
+    assert kb.get_task(conn, tid).body == body   # like creation: the reason is a row (t_37b5a355)
+    assert attrs.requirements(conn, tid).hard == ('studio-state',)
 
 
 def test_studio_create(board, monkeypatch):

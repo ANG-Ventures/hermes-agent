@@ -33,9 +33,9 @@ async def test_response_store_writes_leave_the_loop_and_read_back_at_once(api, o
     put_threads = []
     real_put = ResponseStore.put
 
-    def _put(self, response_id, data):
+    def _put(self, response_id, data, **kwargs):
         put_threads.append(threading.get_ident())
-        return real_put(self, response_id, data)
+        return real_put(self, response_id, data, **kwargs)
 
     monkeypatch.setattr(ResponseStore, 'put', _put)
     app = web.Application()

@@ -195,7 +195,12 @@ def is_retry_fire(job: dict[str, Any], next_run: str) -> bool:
     The expression fingerprint keeps a direct ``jobs.json`` schedule edit from inheriting the
     exception, as in ``cron.quota_hold.is_recovery_fire``.
     """
+    from cron.occurrence_store import active_row
+
     state = job.get(STATE_KEY) or {}
+    row = active_row(job, state="held", at=next_run)
+    if row and row.hold_reason == "unreachable":
+        return row.cause == "retry" and row.schedule_key == (job.get("schedule") or {}).get("expr")
     return state.get("at") == next_run and state.get("expr") == (job.get("schedule") or {}).get("expr")
 
 

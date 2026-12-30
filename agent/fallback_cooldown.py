@@ -204,3 +204,28 @@ def _is_entitlement_rejected(agent, provider: str, model: str) -> bool:
         return True
     from hermes_cli.model_normalize import normalize_model_for_provider
     return (provider, normalize_model_for_provider(model, provider)) in rejected
+
+
+def _candidate_pool_exhausted(agent, fb_provider: str, fb_model: str) -> bool:
+    """True when every credential the candidate would use sits in an exhaustion cooldown longer
+    than the retry loop's longest wait (the 600s Retry-After cap): switching to it only fails the
+    turn the same way the primary just did (#89401). A short throttle still gets its chance, and so
+    does a pool whose rows all lack their key, whatever status they carry: selection never picks such a
+    row (a retired variable's, say), and the route may resolve a key elsewhere (``key_env``)."""
+    pool = getattr(agent, "_credential_pool", None)
+    if pool is None or (getattr(pool, "provider", "") or "").strip().lower() != fb_provider:
+        try:
+            from agent.credential_pool import load_pool
+            pool = load_pool(fb_provider)
+        except Exception:
+            return False
+    if pool is None or not pool.has_credentials() or pool.has_available(model=fb_model):
+        return False
+    from agent.credential_pool import AUTH_TYPE_API_KEY, STATUS_DEAD, STATUS_EXHAUSTED
+    keyed = [entry for entry in pool.entries() if entry.auth_type != AUTH_TYPE_API_KEY or entry.runtime_api_key]
+    if not keyed:
+        return False
+    until = pool.next_available_at(model=fb_model)
+    if until is None:  # no wait information: spent only if a row was really benched or rejected
+        return any(entry.last_status in {STATUS_DEAD, STATUS_EXHAUSTED} for entry in keyed)
+    return until - time.time() > 600

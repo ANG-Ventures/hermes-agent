@@ -355,6 +355,11 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
 
     # Fast-fail for UX only; the durable trust boundary is in kanban_db, since children can
     # import DB mutators directly.
+    if action in ('waits', 'attr') and args.parts:
+        if len(args.parts) == 1:
+            args.task_id = args.parts[0]
+        elif args.parts[0] != 'close':
+            args.task_id = args.parts[1]
     if _is_delegated_child_cli_mutation(args):
         refusal = "delegate_task child contexts cannot mutate Kanban tasks via the CLI"
         _record_refused_block(args, refusal)
@@ -473,8 +478,8 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 return recovered
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:   # linear-sync --dry-run, linear-secrets, comment-archive open their board themselves: no init or migration here
-            if not read_only and action not in ("linear-secrets", "comment-archive") and not (
+        try:   # linear-sync --dry-run, linear-secrets, comment-archive, landing-undo open their boards themselves: no init here
+            if not (read_only or getattr(args, "records_undo", False) or action in ("linear-secrets", "comment-archive")) and not (
                     action == "linear-sync" and getattr(args, "dry_run", False)):
                 with kb.connect_closing():
                     pass
@@ -502,8 +507,9 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
             _record_refused_block(args, refusal)
             return _err(f"kanban: {refusal}")
         actor_scope = contextlib.nullcontext()
-        caller_sid = _caller_session_id() if action in _HOME_GUARDED_ACTIONS else None
-        if action in _HOME_GUARDED_ACTIONS and not caller_sid:
+        guarded = action in _HOME_GUARDED_ACTIONS or (action in ("waits", "attr") and len(args.parts) > 1)
+        caller_sid = _caller_session_id() if guarded else None
+        if guarded and not caller_sid:
             # No chat-session identity (plain shell, cron opener, launchd):
             # the guard is session-vs-session, so an unattributed caller is
             # never refused -- behaviour is exactly as before the guard.
@@ -511,7 +517,7 @@ def kanban_command(args: argparse.Namespace, *, stage_reader=None) -> int:
                 "note: no session identity \u2014 home-session guard skipped",
                 file=sys.stderr,
             )
-        elif action in _HOME_GUARDED_ACTIONS:
+        elif guarded:
             actor_scope = kb.mutation_actor(
                 session_ids=(caller_sid,),
                 profile=_profile_author(),
@@ -735,6 +741,9 @@ def _is_delegated_child_cli_mutation(args: argparse.Namespace) -> bool:
         return False  # checked under the write lock by kanban_records_close
     if action == "boards":
         if (getattr(args, "boards_action", None) or "list") not in _DELEGATED_CHILD_DENIED_BOARD_ACTIONS:
+            return False
+    elif action in ("waits", "attr"):
+        if len(args.parts) <= 1:
             return False
     elif action not in _DELEGATED_CHILD_DENIED_ACTIONS:
         return False
@@ -1187,10 +1196,13 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 _default_priority = live_band_default(conn, _priority_author)
                 if _default_priority is None:
                     _default_priority = create_default_priority(args.created_by)
+            overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
             _event_mark = kb.SqliteRecordStore(conn).max_event_id()
             task_id = kb.SqliteRecordStore(conn).create_task(
                 title=args.title,
                 body=args.body,
+                typed_attrs=kb.card_flags(vars(args)),
+                flag_overrides=overrides,
                 assignee=args.assignee,
                 created_by=_author,
                 workspace_kind=ws_kind,
@@ -1244,20 +1256,21 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 time_gate_guard=True,
                 i_mean_blocks=bool(getattr(args, "i_mean_blocks", False)),
             )
+            audit = overrides.get("audit", {})
             # Only a card THIS call created holds the overridden body: an idempotent hit returns an older
             # card whose body never had these words (Prism c460b998ad15).
-            if unknown and unknown_ok and conn.execute(
+            if (unknown or "unknown" in audit) and unknown_ok and conn.execute(
                     "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
                     (task_id, _event_mark)).fetchone():
-                _krw.record_override(conn, task_id, args.body, unknown_ok, verb="create",
+                _krw.record_override(conn, task_id, audit.get("unknown", args.body), unknown_ok, verb="create",
                                      actor=_profile_author())
-            if studio_pin and studio_pin_ok and conn.execute(
+            if (studio_pin or "studio" in audit) and studio_pin_ok and conn.execute(
                     "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'created' AND id > ?",
                     (task_id, _event_mark)).fetchone():
-                _ksbp.record_override(conn, task_id, args.body, studio_pin_ok, actor=_profile_author())
-            if retired and retired_ok and any(  # only a card THIS call created (as above), via the store
+                _ksbp.record_override(conn, task_id, audit.get("studio", args.body), studio_pin_ok, actor=_profile_author())
+            if (retired or "retired" in audit) and retired_ok and any(  # only a card THIS call created (as above), via the store
                     e.kind == "created" and e.id > _event_mark for e in kb.SqliteRecordStore(conn).list_events(task_id)):
-                if (note := _krr.override_note(args.body, retired_ok, actor=_profile_author())):
+                if (note := _krr.override_note(audit.get("retired", args.body), retired_ok, actor=_profile_author())):
                     kb.SqliteRecordStore(conn).add_comment(task_id, _profile_author(), note)
             task = kb.SqliteRecordStore(conn).get_task(task_id)
             # Notice only when THIS call created the card and auto-added the
@@ -1812,6 +1825,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
             if recovered is not None:
                 return recovered
             return _err(f"no such task: {args.task_id}")
+        records = {key: rows for key in ("waits", "attrs") if (rows := kb.card_records(key, [args.task_id], conn=conn))}
         comments = kb.SqliteRecordStore(conn).list_comments(args.task_id)
         events = kb.SqliteRecordStore(conn).list_events(args.task_id)
         parent_links = kb.SqliteRecordStore(conn).parent_links(args.task_id)
@@ -1857,6 +1871,7 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
     if want_json:
         _print_json({
             "task": {**_task_to_dict(task), **home},
+            **{key: [vars(row) for row in rows] for key, rows in records.items()},
             "home": _home_label(task.session_id, unhomed=task.unhomed),
             "level": level,
             "card_origin": card_origin,
@@ -1890,6 +1905,9 @@ def _cmd_show(args: argparse.Namespace, *, stage_reader=None) -> int:
         print(f"  {label + ':':<11}{value}")
 
     print(f"Task {task.id}: {task.title}")
+    for key, rows in records.items():
+        for row in rows:
+            field(key, row)
     for diagnostic in diagnostics:
         field("integrity", f"{diagnostic.kind}: {diagnostic.detail}")
     field("status", task.status + (f"  [{_fmt_refusal(refusal)}]" if refusal else "")
@@ -3174,7 +3192,7 @@ def _cmd_placement(args: argparse.Namespace) -> int:
         return _err(f"placement --fleet: cannot read {root / 'config.yaml'}: {exc}")
     kcfg = (root_cfg or {}).get("kanban") if isinstance(root_cfg, dict) else None
     gate_path = getattr(args, "gate", None)
-    rep = kpv.compute(root, boards=kpv.live_boards(), gate_state=_klg.read_state(gate_path),
+    rep = kpv.compute(root, boards=kpv.live_boards(), gate_state=_klg.read_state(gate_path and os.path.expanduser(Path(gate_path))),
                       kanban_cfg=kcfg if isinstance(kcfg, dict) else {})
     if getattr(args, "json", False):
         _print_json(rep)
@@ -4070,7 +4088,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
         except OSError as exc:
             return _err(f"kanban edit: --body-file: {exc}", 2)
     do_result = result is not None
-    do_fields = title is not None or body is not None
+    typed_attrs = kb.card_flags(vars(args))
+    do_fields = title is not None or body is not None or bool(typed_attrs)
     do_model = model_override is not None or clear_model
     new_session = getattr(args, "session", None)
     do_session = new_session is not None
@@ -4137,6 +4156,17 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 retired = None
             elif not retired_ok:
                 return _err(f"kanban edit: {retired}", 2)
+        overrides = dict(unknown=unknown_ok, studio=studio_pin_ok, retired=retired_ok)
+        def edit_fields():
+            return kb.SqliteRecordStore(conn).edit_task(
+                args.task_id, title=title, body=body, typed_attrs=typed_attrs,
+                flag_overrides=overrides,
+                result=result, summary=summary, metadata=metadata,
+            )
+
+        # Reject invalid declarations before any independent edit commits.
+        if typed_attrs and not edit_fields():
+            return _err(f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)")
         if asap_arg is not None:
             try:
                 if not kb.SqliteRecordStore(conn).set_asap(args.task_id, asap_arg):
@@ -4222,18 +4252,15 @@ def _cmd_edit(args: argparse.Namespace) -> int:
                 if (_canon := slot_store_note(new_model, _stored.model_override if _stored else None)):
                     print(f"Model {_canon}")
         if do_result or do_fields:
-            ok = kb.SqliteRecordStore(conn).edit_task(
-                args.task_id, title=title, body=body,
-                result=result, summary=summary, metadata=metadata,
-            )
-            if not ok:
+            if not typed_attrs and not edit_fields():
                 return _err(f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)")
-            if unknown and unknown_ok:
-                _krw.record_override(conn, args.task_id, body, unknown_ok, verb="edit",
+            audit = overrides.get("audit", {})
+            if (unknown or "unknown" in audit) and unknown_ok:
+                _krw.record_override(conn, args.task_id, audit.get("unknown", body), unknown_ok, verb="edit",
                                      actor=_profile_author())
-            if studio_pin and studio_pin_ok:
-                _ksbp.record_override(conn, args.task_id, body, studio_pin_ok, actor=_profile_author())
-            if retired and retired_ok and (note := _krr.override_note(body, retired_ok, actor=_profile_author())):
+            if (studio_pin or "studio" in audit) and studio_pin_ok:
+                _ksbp.record_override(conn, args.task_id, audit.get("studio", body), studio_pin_ok, actor=_profile_author())
+            if (retired or "retired" in audit) and retired_ok and (note := _krr.override_note(audit.get("retired", body), retired_ok, actor=_profile_author())):
                 kb.SqliteRecordStore(conn).add_comment(args.task_id, _profile_author(), note)
             print(f"Edited {args.task_id}")
     return rc
@@ -4260,7 +4287,8 @@ def _cmd_block(args: argparse.Namespace) -> int:
     reason = reason or None
     kind = getattr(args, "kind", None)
     from hermes_cli import kanban_human_ask
-    ask_refusal = kanban_human_ask.refusal(kind, reason)
+    wait = getattr(args, "wait", None)
+    ask_refusal = kanban_human_ask.refusal(kind, reason, wait)
     if ask_refusal:
         return _err(ask_refusal)
     until: Optional[int] = None
@@ -4290,7 +4318,7 @@ def _cmd_block(args: argparse.Namespace) -> int:
                     reason=reason,
                     kind=kind,
                     expected_run_id=_worker_run_id_for(tid),
-                    until=until,
+                    until=until, wait=wait,
                 )
             except kb.BlockRefused as exc:
                 failed.append(tid)
@@ -4397,6 +4425,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             if not already and not kb.SqliteRecordStore(conn).schedule_task(
                 tid,
                 reason=reason,
+                wait=getattr(args, "wait", None),
                 expected_run_id=_worker_run_id_for(tid),
                 wake_at=wake_at,
             ):
@@ -4406,10 +4435,10 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
             if not already:
                 _status_comment()
                 print(f"Scheduled {tid}" + (f": {reason}" if reason else ""))
-            if wake_at is None:
+            if wake_at is None or (not already and getattr(args, "wait", None)):
                 continue
             ok, err = kb.set_schedule_wake(
-                conn, tid, wake_at=wake_at, actor=author, reason=reason,
+                conn, tid, wake_at=wake_at, actor=author, reason=reason, wait=getattr(args, "wait", None),
             )
             if ok and already:
                 # The wake reset is the only mutation on an already-scheduled card.
@@ -4421,6 +4450,14 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
                 when = time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(wake_at))
                 print(f"Wake set {tid} at {when} (dispatcher promotes on its next tick at/after)")
     return 0 if not failed else 1
+
+
+def _cmd_records_input(args):
+    for row in kb.card_records(args.kanban_action, args.parts, check=getattr(args, 'check', False),
+                               reason=getattr(args, 'reason', None), on=getattr(args, 'on', None),
+                               author=_profile_author()):
+        print(row)
+    return 0
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
@@ -6362,6 +6399,7 @@ _HANDLERS = {
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
     "complete": _cmd_complete, "edit": _cmd_edit, "update": _cmd_edit, "block": _cmd_block,
+    "waits": _cmd_records_input, "attr": _cmd_records_input,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "requeue": _cmd_requeue, "workspace": _cmd_workspace, "reopen": _cmd_reopen,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,

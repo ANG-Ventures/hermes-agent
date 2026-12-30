@@ -147,7 +147,7 @@ OUT_TABLES = ("kanban_linear_out_sent", "kanban_linear_out_confirmed", "kanban_l
               "kanban_linear_out_issue_ack", "kanban_linear_out_link_kind", "kanban_linear_out_format",
               "kanban_linear_out_move", "kanban_linear_out_history", cap.LINEAR_PANEL_TABLE, "kanban_linear_out_put_back",
               "kanban_linear_out_drift", "kanban_linear_out_drift_at",   # by the first finding (kanban_linear_drift)
-              "kanban_linear_out_person_proof", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # each created by its first row
+              "kanban_linear_out_person_proof", "kanban_linear_out_hold_end", sr.TABLE, sr.KNOWN_TABLE, *km.TABLES)   # by their first row
 REFUSE_TOO_LARGE = "linear_enrol_too_large"
 REFUSE_FORMAT = "comment_index_format_mismatch"   # t_eb9d3edf
 
@@ -888,11 +888,10 @@ def hold_rejected_text(conn: sqlite3.Connection, card: str, reason: str) -> None
 
 
 def _hold_reason(rev: Revision, remote: Optional[dict], fields: list) -> str:
-    """``person_edit`` and every held field; priority with both values (``local=<L> linear=<bucket>``)."""
-    parts = [f if f != "priority" else
-             f"priority local={rev.payload['state'].get('priority')} linear={_guard(f, _guarded(remote)[f])}"
-             for f in fields]
-    return " ".join(["person_edit", *parts])
+    """``person_edit`` and every held field; priority with both values (``local=<L> linear=<bucket>``). No field: a mismatch."""
+    local = rev.payload["state"].get("priority")
+    parts = [f if f != "priority" else f"priority local={local} linear={_guard(f, _guarded(remote)[f])}" for f in fields]
+    return " ".join(["person_edit", *parts]) if parts else "readback_mismatch"
 
 
 def _hold(conn: sqlite3.Connection, rev: Revision, remote: Optional[dict], reason: str, comments: Any) -> None:
@@ -1034,8 +1033,9 @@ def _after_send(conn: sqlite3.Connection, rev: Revision, before: Optional[dict],
         return PENDING, reason  # nothing visible, or a raised send that changed nothing: not landed (yet)
     if rev.kind != "card" or li.later_save(conn, transport, rev, remote):   # t_608c7a7b: a person did, during a send without a text
         return PENDING, "readback_mismatch"  # comments append-only, links outbound only: retried next flush
-    _hold(conn, rev, remote, "readback_mismatch", comments)
-    return CONFLICT, "readback_mismatch"
+    alone = before is None and _matches(remote, rev.payload, ("priority",))   # a first record: named, for a release to decide on
+    _hold(conn, rev, remote, why := _hold_reason(rev, remote, ["priority"] if alone else []), comments)
+    return CONFLICT, why.partition(" ")[0]
 
 
 def _refusal(conn: sqlite3.Connection, transport: Transport, rev: Revision) -> str:
@@ -1518,8 +1518,9 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                     tally[card][2] = tally[card][2] or raised[i]
                     tally[card][3].add(rev.key)
                 continue
+            if after.get(i) is None:   # not read, or a good reply without its issue: neither says anything of the send
+                person.landed_unread(conn, transport, rev, i in getattr(transport, "priority_taken", ()), i in raised or alias_error)
             if i not in after:
-                person.landed_unread(conn, transport, rev, i in raised or alias_error)
                 stop(card, PENDING, "read_failed")
                 continue
             # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole
@@ -1579,7 +1580,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             prior is not None and prior != _guard("priority", live["priority"]))
         if getattr(transport, "person_edits", False):
             from hermes_cli import kanban_linear_person as person
-            return person.release(conn, transport, card, reason, first, stands, held_priority)
+            return person.release(conn, transport, card, reason, first, stands)
         # H1: the read put the card's current local header on Linear's text; only that comes off for the baseline,
         # and ``person`` keeps it on the local body. A Linear text led by ``origin:`` is never applied.
         before = (cap._state(conn, "card", card) or {}).get("body")
@@ -1613,7 +1614,7 @@ def clear_conflict(conn: sqlite3.Connection, card: str, transport: Transport, *,
             if stands == "person":
                 conn.execute("UPDATE tasks SET title = ?, body = ?, priority = CASE WHEN ? THEN ? ELSE priority END WHERE id = ?",
                              (found["title"], found["body"], held_priority and "priority" in baseline, live["priority"], card))
-                kb.sync_body(conn, card, found["body"])
+                kb.sync_body(conn, card, found["body"], local or "")
             conn.execute("DELETE FROM kanban_linear_out_conflict WHERE kind = 'card' AND key = ?", (card,))
     return found
 

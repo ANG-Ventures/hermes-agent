@@ -557,7 +557,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "auto_local_for_private_urls": True,
         "refuse_identity_sites": True,  # refuse sites browser_route.py marks refuse-builtin (tools/browser_identity_route.py)
         "cdp_url": "",  # persistent CDP endpoint for attaching to an existing Chromium/Chrome
-        "named_browsers": {},  # {name: "http://127.0.0.1:<port>"} a chat picks from by name (browser/named.py)
+        "named_browsers": {}, "named_browsers_explicit_only": [],  # {name: "http://127.0.0.1:<port>"}, [name] (browser/named.py)
         # Consent to browse with the user's REAL logins locally: runs on a Hermes-managed SNAPSHOT
         # of the ACTIVE default-Chromium profile (Local State -> profile.last_used; cookies, logins,
         # prefs copied and re-synced per fresh session) driven by Hermes' packaged Chromium. The
@@ -918,18 +918,18 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # (auto = 1h for human-paced sessions — cli/tui/desktop/messaging — and 5m for subagent, cron,
     # oneshot, webhook, kanban, api_server, tool, batch, curator); falsy ("off", null, ...) disables caching.
     # route_ttl_ceilings {<provider>: "5m"|"1h"} overrides a profile's prompt_cache_max_ttl.
-    # preserve_thinking_window: the thinking replay window
-    # of every preserve_thinking lane (a-family Claude): "contiguous" sends every turn's thinking back
-    # until compaction (each request reads the last one from cache); "latest" is the kill switch back
-    # to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
+    # preserve_thinking_window: the thinking replay window of every preserve_thinking lane (a-family Claude):
+    # "contiguous" sends every turn's thinking back until compaction (each request reads the last one from cache);
+    # "latest" is the kill switch back to the newest-turn-only window. A providers.<name>.preserve_thinking_window key still wins.
     # keep_tool_arg_order: Claude relay lanes replay tool-call arguments in the generated key order;
     # false (or "false"/"no"/"off"/"0") sorts them on every lane again (read at agent init).
     # session_tail_split: OpenAI-wire routes send the API-time tail (personality, task brief) as its own
     # system part; false sends two parts everywhere (read per send). Anthropic-wire routes and Claude
     # relay lanes always send two (agent.prompt_caching.session_tail_split_prompt).
+    # relay_seat_hint: name the conversation's last seat to our pool relay, so another relay host keeps it (per send).
     "prompt_caching": {"cache_ttl": "auto", "route_ttl_ceilings": {},
                        "preserve_thinking_window": "contiguous", "keep_tool_arg_order": True,
-                       "session_tail_split": True},
+                       "session_tail_split": True, "relay_seat_hint": True},
     # OpenRouter settings. response_cache: X-OpenRouter-Cache header — identical requests return
     # cached responses at zero billing; independent of Anthropic prompt caching. response_cache_ttl:
     # seconds (1-86400), only used when response_cache is on. min_coding_score (0.0-1.0):
@@ -2597,7 +2597,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # Needs-input pager (t_c8ca40b4): a card blocked needs_input with
         # priority >= 100, or whose origin: line names a Discord channel id,
         # pages that channel once per (card, reason) and re-pages every 2 h
-        # while it waits (#alerts too at priority >= 200). Per card:
+        # while it waits; a block that woke a session pages at 20 min. Per card:
         # `hermes kanban edit <id> --no-page`.
         "needs_input_pager": True,
         # Also page a card parked as `dependency` on a parent that is blocked.
@@ -3143,7 +3143,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # host 127.0.0.1:7890"). Per-platform vars (DISCORD_PROXY, TELEGRAM_PROXY, ...) are still
         # honored.
         "trust_env": True,
-        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach, owner_inbox
+        **OPERATOR_DEFAULTS,  # page_on_turn_error, owner_reach, owner_receipts, owner_inbox
         # Media delivery. False: any emitted file path is delivered natively unless under the
         # credential/system denylist (/etc, /proc, ~/.ssh, ~/.aws, ~/.hermes/.env, auth.json). True:
         # files must be under the Hermes cache, media_delivery_allow_dirs, or fresher than

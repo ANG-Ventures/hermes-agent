@@ -15,9 +15,13 @@ What replay restores, and what it deliberately does not:
 * **Comment bodies -- the reason this exists.** ``comment_body`` records carry
   the full text, so threads written after the snapshot come back. On
   2026-09-21 the subs-ace comment threads were the ONLY unrecoverable part of
-  the wipe (card t_357330bf); everything else could be reconstructed.
+  the wipe (card t_357330bf); everything else could be reconstructed. A comment
+  keeps its id, which events and records refer to.
 * **Status / lifecycle events** are replayed into ``task_events`` so the
   audit trail is continuous across the restore seam.
+* **Close conditions** come back from ``close_condition`` records, each the whole
+  row as committed. Nothing is read out of a comment. A settlement made under a
+  grant that the snapshot lacks reads as unreadable, never as settled.
 * It does **not** attempt to synthesise task ROWS that never existed in the
   snapshot from event records alone. An event says a task was created; it does
   not carry the full row. Such tasks are reported as ``orphan_events`` for an
@@ -25,8 +29,8 @@ What replay restores, and what it deliberately does not:
   exactly the failure mode this card is about.
 
 Replay is idempotent: re-running against the same snapshot and journal produces
-the same DB. Comments are matched on (task_id, author, body, created_at) so a
-second pass inserts nothing.
+the same DB. A comment is present when its id is taken and (task_id, author,
+body, created_at) match; a line without an id is matched on those four alone.
 """
 
 from __future__ import annotations
@@ -37,7 +41,7 @@ import sqlite3
 from pathlib import Path
 from typing import Optional
 
-from hermes_cli import kanban_journal
+from hermes_cli import kanban_journal, kanban_records_close
 
 __all__ = ["replay_into", "ReplayResult"]
 
@@ -58,6 +62,8 @@ class ReplayResult:
         self.grant_ids_dropped = 0
         self.grants_revoked = 0
         self.grants_closed = 0
+        self.closes_restored = 0
+        self.closes_dropped = 0
         self.snapshot_ts: float = 0.0
 
     def as_dict(self) -> dict:
@@ -72,6 +78,8 @@ class ReplayResult:
             "grant_ids_dropped": self.grant_ids_dropped,
             "grants_revoked": self.grants_revoked,
             "grants_closed": self.grants_closed,
+            "closes_restored": self.closes_restored,
+            "closes_dropped": self.closes_dropped,
             "snapshot_ts": self.snapshot_ts,
         }
 
@@ -110,6 +118,11 @@ def _snapshot_watermark(conn: sqlite3.Connection) -> float:
             except (TypeError, ValueError):
                 continue
     return newest
+
+
+def _event_payload(kind: str, payload: dict) -> dict:
+    # Even with stamping off, later backfill must recognize copied evidence.
+    return {**payload, "replayed": True} if kind == "commented" else payload
 
 
 def replay_into(
@@ -153,6 +166,7 @@ def replay_into(
             str(r[0]) for r in conn.execute("SELECT id FROM tasks").fetchall()
         }
 
+        closes = kanban_records_close.Replay(conn, kanban_journal.read_entries(board))
         for record in kanban_journal.read_entries(board):
             result.entries_read += 1
             try:
@@ -202,8 +216,9 @@ def replay_into(
                 if has_grant_col:
                     dupe_sql += " AND grant_id IS ?"
                     dupe_args.append(grant_id)
-                dupe = conn.execute(dupe_sql, dupe_args).fetchone()
-                if dupe:
+                # An equal comment under another id is a second post, as long as this id is free.
+                comment_id = closes.comment_id(payload)
+                if comment_id is None and conn.execute(dupe_sql, dupe_args).fetchone():
                     result.comments_already_present += 1
                     continue
                 if has_grant_col and grant_id and (ksg.parse_granted_author(author) or (None, None))[1] == grant_id:
@@ -224,8 +239,8 @@ def replay_into(
                         continue
                 # grant_id survives the restore into a migrated board; into a
                 # pre-migration board the marked author still carries the grant id.
-                cols = ["task_id", "author", "body", "run_id", "session_ref", "created_at"]
-                vals = [task_id, author, body, record.get("run_id"),
+                cols = ["id", "task_id", "author", "body", "run_id", "session_ref", "created_at"]
+                vals = [comment_id, task_id, author, body, record.get("run_id"),
                         payload.get("session_ref"), created]
                 if has_grant_col:
                     cols.append("grant_id")
@@ -290,15 +305,16 @@ def replay_into(
                     ).rowcount
                 continue
 
+            if closes.took(kind, task_id, payload):
+                continue
+
             # Every other kind is a lifecycle event: replay it so the audit
             # trail is continuous across the restore seam.
             if not kind or not task_id:
                 continue
             import json as _json
 
-            if kind == "commented":
-                # Even with stamping off, later backfill must recognize copied evidence.
-                payload = {**payload, "replayed": True}
+            payload = _event_payload(kind, payload)
             pl = _json.dumps(payload, ensure_ascii=False) if payload else None
             run_id = record.get("run_id")
             if kind in ("placement", "allocation") and run_id is not None:
@@ -327,7 +343,7 @@ def replay_into(
                 "SELECT 1 FROM task_events WHERE task_id = ? AND kind = ? "
                 "AND created_at = ?",
                 (task_id, kind, int(ts)),
-            ).fetchone()
+            ).fetchone() if kind != kanban_records_close.EVENT_KIND else closes.had_event(task_id, payload, int(ts))
             if dupe:
                 continue
             conn.execute(
@@ -337,6 +353,7 @@ def replay_into(
             )
             result.events_restored += 1
 
+        result.closes_restored, result.closes_dropped = closes.finish()
         conn.commit()
     finally:
         conn.close()

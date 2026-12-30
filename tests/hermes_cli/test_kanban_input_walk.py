@@ -8,17 +8,21 @@ argument of every verb the parser has, so one added later is walked without bein
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import functools
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from queue import SimpleQueue
 
 import pytest
 
@@ -48,8 +52,8 @@ CALLS: dict = {
         "--json": (["--body", "fix", "--finding", "one", "--lens", "all=done"], FACTS),
         "--coverage": (["--body", "fix", "--finding", "one", "--lens", "all=done"], FACTS)}),
 }
-# A path of the computer that answers, like the default it stands in for (`<root>/load_gate.json`): not sent with the call.
-HOMES_OWN_FILE = {("allocation", "--gate")}
+# verb -> {argument that names a file and never stdin: what else the call needs}
+FILE_ONLY: dict = {"attach": {"path": []}, "allocation": {"--gate": ["--fleet"]}}
 
 
 class _Read(BaseException):
@@ -96,7 +100,7 @@ def _calls_with(path: tuple, parser: argparse.ArgumentParser, card: str, token: 
     required = [a for a in actions if a.required]
     for free in (a for a in actions if not a.choices and a.type is None):
         name = free.option_strings[-1] if free.option_strings else free.dest
-        extra = CALLS.get(path[0], ([], {}))[1].get(name, ([], ""))[0]
+        extra = CALLS.get(path[0], ([], {}))[1].get(name, ([], ""))[0] or FILE_ONLY.get(path[0], {}).get(name, [])
         flags, words = list(extra), []
         for action in dict.fromkeys([*required, free]):
             value = token if action is free else _value(action, card)
@@ -170,10 +174,9 @@ def test_every_option_that_reads_an_input_is_in_calls(hosts, tmp_path, monkeypat
                     opens.add(name)
                     assert token in kco._named_files(_parse().parse_args(argv)).values(), f"not sent with the call: {argv}"
     assert declared <= reads, f"say in CALLS what else {declared - reads} need to read stdin"
-    unread = {name for name in files - opens if (verb, name) not in HOMES_OWN_FILE}
-    assert not unread, f"say in CALLS what else {unread} need to read their file"
+    assert files <= opens, f"say in CALLS what else {files - opens} need to read their file"
     assert reads == covered, f"add {reads - covered} of `{verb}` to CALLS"
-    assert opens == (covered or ({"path"} if verb == "attach" else set()))
+    assert opens == (covered or set(FILE_ONLY.get(verb, ())))
 
 
 def test_a_verb_that_is_not_sent_reads_nothing(hosts, monkeypatch, capsys):
@@ -326,3 +329,150 @@ def test_a_stdin_cut_off_on_the_way_is_not_a_shorter_text(hosts):
         assert done.returncode == 2 and "ASKED\n" in done.stderr and said in done.stderr, done.stderr
     with kbc.connect_closing() as conn:
         assert kb.list_comments(conn, card) == []
+
+
+def test_the_gate_file_is_the_one_of_the_computer_it_is_typed_on(hosts, tmp_path):
+    here, away, card = _away(hosts)
+    sides = [(here, tmp_path / "b"), (away, tmp_path / "a")]        # what `gate.json` and `~/gate.json` name on each side
+    for env, folder in sides:
+        for name in ("gate.json", "@gate.json", "~no-such-user"):
+            (folder / name).write_text(json.dumps({"band": f"band-of-{folder.name}"}))
+        env["HOME"] = str(folder)
+
+    def ask(env: dict, folder: Path, *argv: str) -> tuple:
+        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "--board", "default", "allocation", *argv],
+                              env=env, cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8",
+                              timeout=120, check=False)
+        return done.returncode, done.stdout, done.stderr
+
+    for named in ("gate.json", "~/gate.json", "@gate.json", "~no-such-user"):
+        for env, folder in sides:
+            code, out, err = ask(env, folder, "--fleet", f"--gate={named}")
+            assert code == 0 and f"gate band=band-of-{folder.name} " in out, (named, folder, out, err)
+    # not there where it is typed, though the board's home has a file of that path
+    (tmp_path / "b" / "only-on-b.json").write_text('{"band": "band-of-b"}')
+    code, out, err = ask(away, tmp_path / "a", "--fleet", "--gate", "only-on-b.json")
+    assert code == 0 and "gate band=? " in out, (out, err)
+    os.mkfifo(tmp_path / "pipe")            # one card's block does not read the gate: nothing opens it
+    assert ask(away, tmp_path / "a", card, "--gate", str(tmp_path / "pipe")) == ask(here, tmp_path / "b", card)
+
+
+def test_a_body_file_is_the_same_file_with_the_board_away(hosts, tmp_path):
+    here, away, card = _away(hosts)
+    home, cwd = tmp_path / "typist", tmp_path / "work"
+    (cwd / "~").mkdir(parents=True)
+    home.mkdir()
+    (cwd / "~" / "body.md").write_text("")
+    for env, text in ((here, "typed here"), (away, "typed away")):
+        (home / "body.md").write_text(text)
+        done = subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "--board", "default", "edit", card,
+                               "--body-file", "./~/body.md"], env={**env, "HOME": str(home)}, cwd=cwd,
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", timeout=120,
+                              check=False)
+        assert done.returncode == 0, done.stderr
+        with kbc.connect_closing() as conn:
+            assert kb.get_task(conn, card).body == text
+
+
+def _typed(argv: list, env: dict, *, script: Path | None = None) -> tuple[int, str, str]:
+    """The answer to a command an agent types into its terminal tool, or to one in a script it runs there."""
+    command = shlex.join([sys.executable, "-m", "hermes_cli.main", *argv])
+    if script is not None:
+        script.write_text(f"{command}\n")
+        command = f"/bin/sh {shlex.quote(str(script))}"
+    wrapper = 'export HERMES_AGENT="${HERMES_AGENT:-true}"\neval ' + "'" + command.replace("'", "'\\''") + "'\nexit $?"
+    done = subprocess.run(["bash", "-c", wrapper], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          encoding="utf-8", timeout=120, check=False)
+    return done.returncode, done.stdout, done.stderr
+
+
+@pytest.mark.parametrize("verb", kvi.INLINE_PROSE_VERBS)
+def test_text_with_shell_characters_is_refused_alike(hosts, tmp_path, verb):
+    here, away, card = _away(hosts)
+    base, options = CALLS[verb]
+    call = ["kanban", *(card if word == "CARD" else word for word in base), *options["--body-file"][0], "--body", "a -> b"]
+    typed = [_typed(call, env) for env in (here, away)]
+    assert "prose with shell shapes: use --body-file" in "".join(typed[0][1:]), typed[0]
+    assert typed[1] == typed[0]
+    in_script = [_typed(call, env, script=tmp_path / "script.sh") for env in (here, away)]
+    assert "prose with shell shapes" not in "".join(in_script[0][1:]), in_script[0]
+    assert in_script[1] == in_script[0]
+
+
+def test_a_slash_sends_whether_an_agent_typed_it(hosts, monkeypatch):
+    _, away, card = _away(hosts)
+    hosts("a")
+    for typed in (True, False):
+        monkeypatch.setattr(kvi, "_typed_in_agent_shell", lambda answer=typed: answer)
+        assert ("prose with shell shapes" in kco.run_slash(f"comment {card} --body 'a -> b'")) is typed
+
+
+def test_a_caller_of_the_version_before_keeps_its_piped_text(hosts):
+    """It read its stdin itself and sent it with the request to ``serve``; hosts are not updated at one moment."""
+    env, _, card = _away(hosts)
+
+    def old_caller(*argv: str, text: str) -> subprocess.CompletedProcess:
+        call = {"argv": list(argv), "env": {}, "hand": False, "external_server": False, "files": [],
+                "stdin": base64.b64encode(text.encode()).decode()}
+        return subprocess.run([sys.executable, "-m", "hermes_cli.main", "kanban", "coordinator", "serve"], env=env,
+                              input=json.dumps(call) + "\n", capture_output=True, text=True, encoding="utf-8", timeout=120,
+                              check=False)
+
+    edited = old_caller("edit", card, "--body-file", "-", text="the new text")
+    assert edited.returncode == 0, edited.stderr
+    created = old_caller("--board", "default", "create", "made", "--assignee", "alpha", "--body-file", "-", "--json",
+                         text="its text")
+    assert created.returncode == 0, created.stderr
+    with kbc.connect_closing() as conn:
+        assert kb.get_task(conn, card).body == "the new text"
+        assert "its text" in (kb.get_task(conn, json.loads(created.stdout)["id"]).body or "")
+
+
+@pytest.mark.parametrize("taken", ["nothing", "the request"])
+def test_a_home_that_stops_taking_the_call_ends_it_at_the_time_limit(hosts, tmp_path, monkeypatch, capfd, taken):
+    """More than a pipe holds: the write waits until the other side reads."""
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-c", (
+        "import json, sys, time\n"
+        "if sys.argv[1] == 'the request': print(json.loads(sys.stdin.buffer.raw.readline())['ask'], file=sys.stderr, flush=True)\n"
+        "time.sleep(60)"), taken]) + "\n")
+    monkeypatch.setattr(kco, "CALL_S", 3)
+    monkeypatch.setattr(kco, "_own_stdin", lambda: {"b64": "x" * 1_000_000})
+    argv = ["x" * 1_000_000] if taken == "nothing" else ["comment"]
+    pointer = kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd="hermes", epoch=1)
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(kco._send_piped, pointer, {"argv": argv}).result(30) != 0
+    assert "b did not answer within 3 s" in capfd.readouterr().err
+
+
+def test_a_stderr_nobody_reads_does_not_hold_up_the_time_limit(hosts, tmp_path, monkeypatch):
+    ssh, ended = tmp_path / "bin" / "ssh", threading.Event()
+    ssh.write_text("#!/bin/sh\nexec " + shlex.join([sys.executable, "-c", "import time; time.sleep(60)"]) + "\n")
+    monkeypatch.setattr(kco, "CALL_S", 1)
+    popen, started = subprocess.Popen, SimpleQueue()
+
+    def start(*args, **kw) -> subprocess.Popen:
+        proc = popen(*args, **kw)
+        started.put(proc)
+        return proc
+
+    monkeypatch.setattr(kco.subprocess, "Popen", start)
+
+    class Full:
+        """A pipe that is full: a write waits until someone reads."""
+        def write(self, _text: str) -> int:
+            ended.wait(30)
+            return 0
+
+        def flush(self) -> None:
+            pass
+
+    monkeypatch.setattr(sys, "stderr", Full())
+    pointer = kco.Pointer(state=kco.AWAY, home="b", ssh="b", remote_cmd="hermes", epoch=1)
+    with ThreadPoolExecutor(1) as pool:
+        call = pool.submit(kco._send_piped, pointer, {"argv": ["comment"]})
+        try:
+            assert started.get(timeout=15).wait(15) != 0
+        finally:
+            ended.set()
+        assert call.result(30) != 0

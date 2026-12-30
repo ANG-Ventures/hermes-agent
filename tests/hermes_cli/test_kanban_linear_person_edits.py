@@ -1025,7 +1025,7 @@ def test_a_hold_is_said_once_on_the_issue_with_the_way_out(b):
     (said,) = b.said()
     assert "The title here in Linear and on the kanban board are not the same" in said and AGENT in said
     for stands in ("person", "agent"):
-        assert f"`hermes kanban linear-release {b.card} --stands {stands}`" in said
+        assert f"`hermes kanban --board default linear-release {b.card} --stands {stands}`" in said
     assert b.notes() == []                                         # our own words never come back as a person's
 
     assert b.run("linear-release", b.card, "--stands", "agent")["exit"] == 0 and b.sync()["exit"] == 0

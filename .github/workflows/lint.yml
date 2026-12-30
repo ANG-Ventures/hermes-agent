@@ -172,6 +172,12 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
         run: python scripts/check_kanban_lineage_readers.py
 
+      # A lock holder's command line can hold a password, and refusals that name the holder reach chats and the
+      # dashboard (t_0c132a23). Only a reasoned, terminal-only caller may quote the arguments.
+      - name: Forbid quoting a lock holder's command line without a reason
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.python }}
+        run: python scripts/check_holder_pid_callers.py
+
       # Kanban store slice 1 (S1-D): raw board access (opens, SQL on board tables, handle escapes,
       # dynamic SQL) outside the store modules only shrinks. Each use is a reviewed exception keyed
       # by call site in scripts/kanban_board_access_exceptions.json; on a pull request the file is

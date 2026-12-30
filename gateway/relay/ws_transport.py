@@ -264,6 +264,8 @@ def _event_from_wire(raw: dict[str, Any]) -> MessageEvent:
         # Thread id this channel message's reply WILL be auto-threaded into, so the
         # initiating message and its in-thread follow-ups share ONE session.
         prospective_thread_id=src.get("prospective_thread_id"),
+        # A group DM is typed ``dm``: only this flag says that several people write in it.
+        shared_session=src.get("chat_type") == "dm" and src.get("shared_session") is True,
         # Stamped here, never read off the wire: this event arrived over the
         # authenticated relay WS. Authz keys upstream trust off THIS flag, not
         # ``platform`` (which is the UNDERLYING platform, not ``relay``).

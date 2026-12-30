@@ -1,6 +1,7 @@
-"""A retained Responses chain whose transcript was deleted, continued with a fresh Idempotency-Key,
-moves to a new generation: it is neither refused forever (``not_found``) nor allowed to recreate
-the deleted transcript id. The history comes from the response store, so nothing is lost.
+"""A retained Responses chain whose transcript a housekeeping sweep pruned, continued with a fresh
+Idempotency-Key, moves to a new generation: it is neither refused forever (``not_found``) nor allowed to
+recreate the pruned transcript id. The history comes from the response store, so nothing is lost. A chain
+the user deleted is refused instead (``test_responses_replay_after_delete``).
 """
 import json
 import sqlite3
@@ -8,7 +9,7 @@ import sqlite3
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from tests.fixtures.storage_holder import reclaim_tombstones
+from tests.gateway.test_derived_generation_after_sweep import _sweep
 
 _API_KEY = 'test-key'
 _AUTH = {'Authorization': 'Bearer ' + _API_KEY}
@@ -20,7 +21,7 @@ _AUTH = {'Authorization': 'Bearer ' + _API_KEY}
     ('/v1/responses', 'conversation'),
     ('/v1/runs', 'previous_response_id'),
 ])
-async def test_a_deleted_chain_continues_on_a_new_generation(api, owner, path, continuation):
+async def test_a_swept_chain_continues_on_a_new_generation(api, owner, path, continuation):
     from gateway.session_authority import SessionAuthority
     from gateway.session_results import execution_result
 
@@ -33,16 +34,14 @@ async def test_a_deleted_chain_continues_on_a_new_generation(api, owner, path, c
     app = web.Application()
     app.router.add_post('/v1/responses', api._handle_responses)
     app.router.add_post('/v1/runs', api._handle_runs)
-    app.router.add_delete('/api/sessions/{session_id}', api._handle_delete_session)
     async with TestClient(TestServer(app)) as client:
         opened = await client.post('/v1/responses', json={'input': 'remember 42', 'conversation': 'project'},
                                    headers={**_AUTH, 'Idempotency-Key': 'first'})
         assert opened.status == 200, await opened.text()
         response_id = json.loads(await opened.text())['id']
-        deleted_sid = api._current_response_store().get(response_id)['session_id']
-        assert (await client.delete('/api/sessions/' + deleted_sid, headers=_AUTH)).status == 200
-        reclaim_tombstones(owner.persistence)
-        # Past the horizon is a later process: a fresh authority over the same store.
+        swept_sid = api._current_response_store().get(response_id)['session_id']
+        _sweep(owner, swept_sid)
+        # A later process: a fresh authority over the same store.
         owner.runner.session_authority = SessionAuthority(
             owner.runner, profile_id='default', instance_id='later', persistence=owner.persistence,
             epoch=owner.persistence.runtime.begin_epoch(instance_id='later'))
@@ -51,7 +50,7 @@ async def test_a_deleted_chain_continues_on_a_new_generation(api, owner, path, c
                                     headers={**_AUTH, 'Idempotency-Key': 'fresh'})
         body = await resumed.text()
         assert resumed.status in (200, 202), f'{resumed.status}: {body}'
-        assert owner.persistence.sessions.get(deleted_sid) is None, 'the deleted transcript id was recreated'
+        assert owner.persistence.sessions.get(swept_sid) is None, 'the pruned transcript id was recreated'
 
 
 @pytest.mark.asyncio

@@ -15,6 +15,9 @@ from aiohttp.test_utils import TestClient, TestServer
 from gateway.config import PlatformConfig
 from gateway.platforms.api_server import APIServerAdapter
 
+# Stored answers are read back here, which needs the home's state.db.
+pytestmark = pytest.mark.usefixtures("home_state_db")
+
 REASONING = "Let me think about this carefully."
 
 

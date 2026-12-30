@@ -473,3 +473,16 @@ def test_pooled_lane_name_off_its_relay_gets_no_lane(dl_relays, provider, url):
     assert rh._pool_affinity_headers(agent) == {}
     eh = _openai_wire(agent)
     assert _LANE not in eh and _LANE_SRC not in eh and _SESSION not in eh, f"{provider} @ {url}: {eh}"
+
+
+def test_the_seat_binding_of_a_served_call_rides_the_next_built_request(live_relays):
+    """t_eaf51086: recorder and request builder, both real; the binding comes back as the hint."""
+    from types import SimpleNamespace
+
+    from agent.fork_ext import seat_hint
+
+    agent = _pinned("claude-alr", _LIVE_URLS["claude-alr"], session_id="sid_seat_hint")
+    assert seat_hint.SEAT_HINT_HEADER not in _headers(agent)
+    reply = SimpleNamespace(usage=None, pool_headers={"x-pool-served-by": "sub-vps-7", "x-pool-binding": "=sub-vps-7"})
+    cch._record_successful_api_call(agent, reply)
+    assert _headers(agent)[seat_hint.SEAT_HINT_HEADER] == "=sub-vps-7"

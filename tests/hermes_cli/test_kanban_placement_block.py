@@ -486,5 +486,6 @@ def test_pin_body_is_the_only_dispatcher_code_that_writes_a_host_pin():
                         and str(node.values[0].value).lower().startswith("host: ") \
                         and any(isinstance(v, ast.FormattedValue) for v in node.values):
                     writers.add((path.name, fn.name))
-    # _reason_pin builds a probe string for resolve_pin; it never reaches a body.
-    assert writers == {("kanban_placement_block.py", "pin_body"), ("kanban_placement_block.py", "_reason_pin")}
+    # _reason_pin and apply_card_flags build a probe string for resolve_pin; it never reaches a body.
+    assert writers == {("kanban_placement_block.py", "pin_body"), ("kanban_placement_block.py", "_reason_pin"),
+                       ("kanban_db.py", "apply_card_flags")}

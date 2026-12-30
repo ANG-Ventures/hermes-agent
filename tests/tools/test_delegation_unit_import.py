@@ -624,7 +624,7 @@ def test_force_refuses_a_store_that_a_process_holds_and_says_who(home, unit, cap
         assert _import_unit(own.name, "--force") == 1
         said = capsys.readouterr().out
         assert "was not touched" in said and "--even-if-held" in said
-        assert (f"process {runner.pid} " in said and "state.db open" in said) if held == "open" else "holds its write lock" in said
+        assert (f"process {runner.pid} " in said and "has state.db" in said) if held == "open" else "holds its write lock" in said
         assert (own.is_dir(), _landed(home), Path(f"{own}.left").exists()) == (True, [], True)
         assert _import_unit(own.name, "--even-if-held") == 1 and "was not touched" in capsys.readouterr().out, "not without --force"
         other.close()

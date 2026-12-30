@@ -20,7 +20,7 @@ import threading
 import time
 from agent.i18n import t
 from agent.session_activity import format_iteration_progress
-from gateway import inbound_record, inbox_log, owner_inbox_note, wake_digest
+from gateway import inbound_record, inbox_log, owner_inbox_note, owner_inbox_steer, wake_digest
 from approval.slash_confirm import approval_input_words  # catalog plugins import it from here (scripts/ci/catalog_core_imports)
 from gateway.config import Platform
 from gateway.drain_notice import drain_notice
@@ -212,7 +212,7 @@ def _render_wake_digest(state: dict) -> str:
 # gateway steer accepted into the agent's CURRENT steer buffer. It lives on the agent because the buffer
 # does: a recursive follow-up reuses the cached agent while the session slot may still hold the previous
 # turn's context (Prism e08366573530). Every drain of the buffer MOVES those entries into
-# ``_STEER_DRAINED_ATTR`` as a ``(drained_text, entries)`` snapshot, so a leftover is classified from the
+# ``_STEER_DRAINED_ATTR`` as a ``(drained_text, entries, words)`` snapshot, so a leftover is classified from the
 # entries it was built from, never from the live buffer, which a later steer may already have refilled
 # (Prism 83626dd6bc5a, 96e62751d3d9, t_506536db r5). One per-agent lock serialises steer+record against
 # the drain, so no entry can land on the wrong side of a drain.
@@ -266,7 +266,7 @@ def _provenance_lock(agent: Any) -> Optional[threading.Lock]:
                 if text:
                     entries = _attrs.pop(_STEER_ENTRIES_ATTR, None) or []
                     drained = _attrs.setdefault(_STEER_DRAINED_ATTR, [])
-                    drained.append((text, entries))
+                    drained.append((text, entries, inbound_record.drained_words(_attrs, text)))
                     del drained[:-_STEER_ENTRIES_MAX]
                     row = getattr(agent, "_turn_user_row", None)
                     if row is not None:
@@ -336,7 +336,7 @@ def steer_with_provenance(agent: Any, verb: Any, text: str, *, internal: bool, e
     text = owner_inbox_note.with_staged_note(text, event)
     record = inbound_record.display_metadata(event).get(inbound_record.KEY) if event is not None else None
     lock = _provenance_lock(agent) if agent is not None else None
-    with lock if lock is not None else contextlib.nullcontext():
+    with inbound_record.steering(event, internal), lock if lock is not None else contextlib.nullcontext():
         fresh = _steer_buffer_empty(agent)
         _RECORDING.active = True
         try:
@@ -390,9 +390,9 @@ def _drained_display_metadata(attrs: dict, lock: Any, text: Any) -> dict:
     """``inbound_record.steer_display_metadata`` of the newest drain snapshot whose text is *text*; ``{}``
     when none is (the text was not drained through the gateway wrapper)."""
     with lock:
-        for drained_text, entries in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
+        for drained_text, entries, words in reversed(list(attrs.get(_STEER_DRAINED_ATTR) or ())):
             if drained_text == text:
-                return inbound_record.steer_display_metadata(drained_text, entries)
+                return inbound_record.steer_display_metadata(drained_text, entries, words)
     return inbound_record.steer_display_metadata(text, ())
 
 
@@ -471,7 +471,7 @@ def leftover_steer_is_internal(agent: Any, leftover: Optional[str]) -> bool:
     remainder = (leftover or "").strip()
     if not remainder or not drained:
         return False
-    text, entries = drained[-1]
+    text, entries, _words = drained[-1]
     if (text or "").strip() != remainder or not entries or not all(entry[1] for entry in entries):
         return False
     for entry_text, *_ in entries:
@@ -1980,7 +1980,10 @@ class GatewayBusySessionMixin:
             )
             return False
         put_back, behind = self._take_queued_followup(session_key, adapter, event)
-        if not self._try_agent_verb(running_agent, "steer", steer_text, session_key, event=event):
+        if owner_inbox_steer.is_answer(event):
+            running_agent.add_gateway_notice(owner_inbox_steer.notice(steer_text))
+            behind = []   # it never waits in the steer buffer, so it leaves no place to mark
+        elif not self._try_agent_verb(running_agent, "steer", steer_text, session_key, event=event):
             put_back()
             return False
         # The items still queued arrived after this one: an unread leftover of the steer goes ahead
@@ -2537,8 +2540,11 @@ class GatewayBusySessionMixin:
         if event.internal and (event.allow_gateway_control
                                or (event.metadata or {}).get("hermes_gateway_wake")):
             adapter = self._delivery_adapter_for(event.source)
-            if adapter and session_key in getattr(adapter, "_pending_messages", {}):
+            answer = owner_inbox_steer.is_answer(event)
+            if adapter and (answer or session_key in getattr(adapter, "_pending_messages", {})):
                 self._queue_or_replace_pending_event(session_key, event)
+                if answer:
+                    await owner_inbox_steer.hand_over(self, event, session_key)
                 return True
             if _is_watch_notification_event(event):   # it lands in the empty head slot: evictable (t_270034fa)
                 event._watch_pristine = _watch_content(event)
@@ -2605,15 +2611,8 @@ class GatewayBusySessionMixin:
                 await self._ref_followup_behind_refs(session_key, running_agent, event.source)
         else:
             event._gateway_accepted = True  # the running turn has the text
-        # Store the message so it's processed as the next turn after the current run finishes (or is
-        # interrupted). Skip this for a successful steer — the text already landed inside the run and must
-        # NOT also be replayed as a next-turn user message. Route through _queue_or_replace_pending_event
-        # (the same FIFO infrastructure used by busy queue-mode and /queue) rather than a raw
-        # merge_pending_message_event(merge_text=True). The raw merge newline-joins consecutive TEXT
-        # follow-ups into a SINGLE pending turn, destroying message boundaries — so two separate user
-        # messages sent while the agent was busy (interrupt mode, or a steer that fell back to queue)
-        # arrived as one mashed-together turn (#43066 sub-bug 2). The FIFO path gives each text its own turn
-        # in arrival order while still preserving photo-burst / album merge semantics for media.
+        # Never the raw merge_pending_message_event(merge_text=True) above: it joined two messages sent while
+        # the agent was busy into one turn (#43066 sub-bug 2). The FIFO keeps photo-burst / album merges.
         await self._busy_interrupt_and_ack(event, session_key, adapter, _busy_state, running_agent, _steer,
                                            refused=not event._gateway_accepted)
         return True
