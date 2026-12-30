@@ -6172,8 +6172,8 @@ RESTART_REQUEUE_MAX_AGE_SECONDS = DEFAULT_ONESHOT_CATCHUP_SECONDS
 # re-fire in one scan is deferred n * this many seconds; the first fires now.
 RESTART_REQUEUE_STAGGER_S = 300
 # t_fa0b5cff: a row may ask the script runner's code-skew drain to let its in-flight run finish
-# instead of terminating it at ``RUNNER_SKEW_DRAIN_MAX_S``, for at most this many seconds of run
-# time (measured from the run's start). Past it the run is cut like any other (one re-fire).
+# instead of terminating it at the drain's bound (``lanes.skew_drain_max_s``), for at most this many
+# seconds of run time (from the run's start). Past it the run is cut like any other (one re-fire).
 DRAIN_FINISH_KEY = "drain_finish_s"
 
 
