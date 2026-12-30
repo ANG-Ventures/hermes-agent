@@ -1246,7 +1246,7 @@ def _mains_default_spawn():
     return scope["_default_spawn"]
 
 
-def _capture(spawn, monkeypatch, tmp_path, body, placed=True):
+def _capture(spawn, monkeypatch, tmp_path, body, placed=True, **how):
     got = {}
 
     class FakeProc:
@@ -1264,7 +1264,7 @@ def _capture(spawn, monkeypatch, tmp_path, body, placed=True):
     with kb.connect_closing() as conn:
         task = kb.get_task(conn, os.environ["HERMES_KANBAN_TASK"])
     task.body = body
-    spawn(task, str(tmp_path), placement=host if placed else None)
+    spawn(task, str(tmp_path), placement=host if placed else None, **how)
     return got
 
 

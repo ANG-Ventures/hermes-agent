@@ -242,6 +242,17 @@ def _refuse_model_test_rig() -> None:
         exit_single_query(KANBAN_TERMINAL_PROVIDER_EXIT_CODE)
 
 
+def _refuse_wrong_board() -> None:
+    """End a real Kanban worker whose pinned file holds another board (``records.board_refs: 'on'``). A plain crash:
+    the refusal is the run's error, and ``kanban.failure_limit`` of them in a row block the card with it."""
+    from agent.delegation_context import owned_kanban_task
+    from hermes_cli.kanban_board_ref import start_refusal
+    from hermes_cli.quiet_single_query import exit_single_query
+    if owned_kanban_task() and (refusal := start_refusal()):
+        print(refusal, file=sys.stderr, flush=True)
+        exit_single_query(1)
+
+
 def _run_quiet_single_query(cli, effective_query, emitter=None):
     """Quiet (-Q) one-shot turn: run, print the response (stderr for errors/session_id), then sys.exit with the automation exit code.
     With a ``StreamJsonEmitter`` the final answer and the exit line become the terminal ``result`` JSONL record instead.
@@ -679,6 +690,7 @@ def _run_single_query_mode(cli, query, image, quiet, oneshot, stream_json: bool 
     os.environ["HERMES_SINGLE_QUERY_SESSION"] = "1"
     from hermes_cli.quiet_single_query import exit_single_query
     if execution.current().task_id:
+        _refuse_wrong_board()       # before registration: that reads the board and swallows the refusal
         from tools.kanban_tools import register_current_worker_from_env
         if not register_current_worker_from_env():
             # No exit trailer: the task log now belongs to the run that replaced this one.

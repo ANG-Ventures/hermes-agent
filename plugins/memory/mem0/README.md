@@ -1,6 +1,14 @@
-# Mem0 Memory Provider
+# Fleet memory provider (plugin `mem0`)
 
-Server-side LLM fact extraction with semantic search and hybrid multi-signal retrieval via the Mem0 Platform v3 API.
+**The fleet's memory store is Hindsight** (`https://hindsight.ace`, bank `ace`) for reads and writes since 2026-12-24:
+`"backend": "hindsight"` in `mem0.json` ("Backends" below). Our mem0 server is stopped since 2026-12-25 and kept for a
+rollback only. The plugin folder, `mem0.json` and the `MEM0_*` variables keep their historical names. The store itself is
+documented in `ANG-Ventures/mem0-selfhost-deploy`: `docs/HINDSIGHT-OPS.md` and `hindsight/README.md`.
+
+The tools are named `memory_*`. The old `mem0_*` names still work as hidden aliases for one release.
+
+Without a `backend` key the plugin talks to Mem0: the Platform v3 API, a self-hosted server, or the in-process SDK. The next
+sections, up to "Backends", and "OSS (Self-Hosted) Mode" are about that.
 
 ## Requirements
 
@@ -87,6 +95,7 @@ The fleet's profiles are on the last row, `backend: hindsight`, since 2026-12-24
 | `hindsight_key_refresh` | off | on a 401 the client reads `hindsight_api_key` from this file again and, if it differs, retries the call once: a rotated (or rolled back) key reaches a running gateway without a restart. Not when the file now names another host or bank |
 | `capture_drain_workers` | `1` | how many queued rows one process sends at once, a whole number from 1 to 8 (anything else logs a warning and runs 1); ignored on `backend: mem0` |
 | `supersedes_retires` | `false` | a correction forgets the fact it replaces ("Corrections" below); ignored on `backend: mem0` |
+| `hindsight_direct_delete_cap` | off | With keyed tools, direct deletes cannot use `force` to exceed `max_bulk` (default 25). Confirmed linked and filter deletes retain their review override. |
 | `hindsight_curate` | off | forget and delete through the routes of our Hindsight fork: a single fact, `delete_linked`, by filter at any size, a wait for a running write (the four bullets from "One fact of a turn" below) |
 | `hindsight_atomic_delete` | off | on `backend: hindsight`, run destructive tools as single-ID calls or batches over keyed changes and typed restore (below); does not enable the tools by itself |
 | `hindsight_bank` | the `user_id` | the bank is the user scope, so this is used only with `pin_user_id: true`; otherwise each sender keeps their own bank |
@@ -220,8 +229,8 @@ On `backend: hindsight` (`hindsight_backend.py`):
   missing route refuses the call; even inspection must never reach the legacy delete handler. If an invalid Hindsight
   configuration falls back to mem0 for reads, these tools are disabled, not redirected to mem0. On either backend,
   an unreadable or malformed `mem0.json` disables forget, restore and delete even with the environment override.
-  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete` and `hindsight_curate`
-  accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
+  This includes non-JSON constants and an invalid explicit backend. `hindsight_atomic_delete`, `hindsight_curate` and
+  `hindsight_direct_delete_cap` accept only JSON booleans. Omission means off; strings (even `"false"`), numbers and null disable destructive calls.
   Search and save still use what they can read. Repair the file and start a new session.
   Only an explicit Busy can repeat the same key and generation, and only while 12 seconds of the call are left: the store
   takes up to 10 to say that another transaction holds the memory. Then the call ends with **not applied** and the store's
@@ -569,7 +578,7 @@ not done; the boundary is the label.
 
 ## Troubleshooting
 
-### "mem0 memory store is DOWN"
+### "memory store is DOWN"
 
 The tool reply says DOWN when the store cannot be reached (connection refused, timeout, DNS,
 5xx) or the circuit breaker is open. It is never an empty result, and the model is told to say
@@ -624,7 +633,7 @@ whose agent tree predates the module: `ssh host 'python3 - --home ~/.hermes' < p
 Self-hosted mode: the store was unreachable (connection refused, timeout, 5xx, or the
 circuit breaker was open), so the fact went into the durable capture queue
 (`<home>/state/mem0-capture/capture_queue.db`, row `kind='conclude'`) and the tool returned
-`{"result": "queued (store unreachable); will land when mem0 is back", "queued": true}`.
+`{"result": "queued (store unreachable); will land when the store is back", "queued": true}`.
 The drain worker lands it with an `infer=false` POST once the store answers again. On `backend: mem0`
 extraction never runs on these rows; on `hindsight` it does ("Saves" above). They drain even when `capture` is off. Before each
 write it looks the fact up by `dedup_hash`, so a retried or re-issued conclude is written once.

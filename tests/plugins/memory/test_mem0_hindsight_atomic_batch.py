@@ -231,6 +231,26 @@ def test_store_fact_aliases_are_one_target(batch, monkeypatch, linked):
     assert out["deleted"] == len(expected) and [b["id"] for b in writes(hs)] == expected
 
 
+def test_direct_delete_review_cannot_be_forced(batch, make):
+    _, hs, _ = batch
+    p = make("hindsight", hindsight_atomic_delete=True, hindsight_direct_delete_cap=True)
+    backend._chain(hs, n=25)
+    ids = [f"old-{i}" for i in range(25)]
+    out = _call(p, DELETE, memory_id="new", memory_ids=ids, force=True)
+    assert "force does not lift" in out.get("error", "") and not hs.calls and not p._ledger_path().exists()
+    schema = next(s for s in p.get_tool_schemas() if s["name"] == DELETE)
+    assert "not direct" in schema["parameters"]["properties"]["force"]["description"]
+    assert _call(p, DELETE, memory_ids=ids + ids[:1], force=True)["deleted"] == 25
+    assert len(writes(hs)) == 25 and "new" in hs.docs
+
+
+def test_direct_cap_does_not_block_confirmed_linked_force(batch, make):
+    _, hs, _ = batch
+    p = make("hindsight", hindsight_atomic_delete=True, hindsight_direct_delete_cap=True, max_bulk=1)
+    dry, out = backend._linked(p, force=True)
+    assert dry["dry_run"] and out["deleted"] == 3 and len(writes(hs)) == 3
+
+
 def test_default_flags_keep_single_replies(batch):
     p, hs, _ = batch
     out = _call(p, FORGET, memory_id="old-0", force=False, restore=False)

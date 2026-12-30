@@ -419,8 +419,9 @@ gateway:
   a text or call. A gateway that runs no platform with an id is ignored as a whole.
 - iMessages and SMS from him count when the host keeps a text store (`var/text-portal/text.db` under the root home).
   `imessage` then needs his phone number with country code and the e-mail address of his Apple account. Nothing is sent
-  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind. A text can take a minute to
-  reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
+  while the store has no `imessage` id, cannot be read, or is more than 5 minutes behind with the Mac's own Messages.
+  Another phone line that is behind stops nothing: the text's ledger line names it under `unread_lines`, and an answer
+  he sent there may be missed. A text can take a minute to reach the store, and editing an old one does not count. The store cannot tell when the phone has stopped passing
   texts on to the Mac.
 - Texts and calls go through `skills-shared/communication/get-ace-attention` under the root home. Without that script
   nothing is sent.
@@ -449,10 +450,18 @@ answers one and closes it. The note repeats on each of his messages while an ask
 gateway:
   owner_inbox:
     note: true            # default; false = no note
+    fast_close: true      # default; false = every answer takes a model turn
     reach: false          # default; true = text and call him about blocking asks
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
+
+With `fast_close`, the gateway records a plain answer itself and starts no model turn. This covers his first typed
+message in an ask's own Discord forum post. For a decision, the whole message must be one option key, alone or after
+`rec`, `option` or `pick` ("A", "rec b"). For an approval, `approve.py close` judges his words and takes only a clear yes
+or no. The gateway then posts one line, such as "Recorded: A. The asking session has it." Anything else gets the normal
+turn: a voice message, an attachment, extra words, an answer that `approve.py` refuses or does not record within 20
+seconds, and every message after a session has already replied in that post.
 
 With `reach: true`, [reaching the owner](#reaching-the-owner-about-a-blocking-question) also covers the open asks that
 were filed as blocking. After 15 silent minutes since the filing, `approve.py text` texts him that ask. 15 minutes after
