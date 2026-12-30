@@ -266,10 +266,11 @@ def test_a_command_that_copies_the_live_file_stops_while_a_gateway_runs(engine, 
     assert "refused" not in handle_lcm_command(command, engine)
 
 
-def test_the_gateway_of_the_root_counts_for_a_profile_it_may_serve(engine, monkeypatch):
-    from hermes_constants import get_default_hermes_root
-
-    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda home: 7 if home == get_default_hermes_root() else None)
+def test_the_gateway_of_the_root_counts_for_a_profile_it_may_serve(engine, tmp_path, monkeypatch):
+    profile = tmp_path / "home" / "profiles" / "other"
+    profile.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(profile))
+    monkeypatch.setattr("gateway.status.live_gateway_pid_for_home", lambda home: 7 if home == tmp_path / "home" else None)
     assert "pid 7" in handle_lcm_command("backup", engine)
 
 
