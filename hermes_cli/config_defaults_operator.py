@@ -32,4 +32,8 @@ OPERATOR_DEFAULTS: dict[str, Any] = {
     # from changed (hermes_cli/secret_snapshot.py). False builds them on every use. Read on every use from the root
     # config only, so a change needs no restart.
     "profile_secret_cache": True,
+    # The skin watcher looks at each served profile's config twice a second. True reads one only after its file (or the
+    # managed config) changed on disk (tui_gateway/change_watcher.py); False reads them all every time. Read on every
+    # pass from the root config only, so a change needs no restart.
+    "skin_watch_stat_first": True,
 }
