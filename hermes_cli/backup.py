@@ -2094,8 +2094,9 @@ def _create_quick_snapshot_locked(
             continue
         src = home / rel
         if not src.exists():
+            if src.suffix == ".db" and src.is_symlink():
+                failed_dbs.append(rel)  # a link to a file that is gone: there is a store, and no copy of it
             continue
-
         if src.is_dir():
             # Walk the directory and record each file individually in the
             # manifest so restore can treat them uniformly.  Empty dirs are
@@ -2151,9 +2152,7 @@ def _create_quick_snapshot_locked(
         # missing state.db backup looked like a successful pre-update snapshot
         # (#68474). Surface this on stdout where operators actually look.
         print("  ⚠ CRITICAL: could not snapshot DB file(s): " + ", ".join(failed_dbs))
-        print(
-            f"  ⚠ If sessions disappear after the update, check {root}. {_snapshot_recovery_hint()}"
-        )
+        print(f"  ⚠ If sessions disappear after the update, check {root}. {_snapshot_recovery_hint()}")
         logger.error("Quick snapshot failed to capture DB file(s): %s", ", ".join(failed_dbs))
 
     if not manifest:

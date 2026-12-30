@@ -208,3 +208,10 @@ def test_a_whole_quick_backup_exits_0(home, capsys):
     _live(home / BOARD).close()
     backup.cmd_backup(Namespace(quick=True, label=None))
     assert capsys.readouterr().err == ""
+
+
+def test_a_store_behind_a_dead_link_is_named_too(home, capsys):
+    (home / "state.db").symlink_to(home.parent / "unmounted" / "state.db")
+    with pytest.raises(SystemExit):
+        backup.cmd_backup(Namespace(quick=True, label=None))
+    assert "database(s): state.db" in capsys.readouterr().err
