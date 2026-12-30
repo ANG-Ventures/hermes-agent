@@ -64,8 +64,8 @@ _SQL_IN_CHUNK = 900
 logger = logging.getLogger("hermes_state")
 _PRUNE_TX_BATCH = 200
 
-# A step of the index scrub that cannot have the write lock this soon leaves the rest to the next call.
-_INDEX_SCRUB_PATIENCE_S = 1.0
+# A step of the index scrub that cannot have the write lock within this leaves the rest to the next call.
+_INDEX_SCRUB_PATIENCE_S = 5.0
 
 
 def _group_lineage_batches(
@@ -640,8 +640,13 @@ class SQLiteSessionMaintenance(SessionPortability):
             deadline = time.monotonic() + budget_s
             while True:
                 began = time.monotonic()
-                if holder._execute_write(scrub_index_step, patience_s=_INDEX_SCRUB_PATIENCE_S):
-                    return True
+                try:
+                    if holder._execute_write(scrub_index_step, patience_s=_INDEX_SCRUB_PATIENCE_S):
+                        return True
+                except sqlite3.OperationalError as exc:
+                    if is_sqlite_lock_error(exc):
+                        return False
+                    raise
                 took = time.monotonic() - began
                 if time.monotonic() + took >= deadline:
                     return False

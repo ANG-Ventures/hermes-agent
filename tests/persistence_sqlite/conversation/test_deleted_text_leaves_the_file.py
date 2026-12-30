@@ -1,13 +1,14 @@
 """The text of a deleted chat is in neither ``state.db`` nor its ``-wal`` after the delete.
 
 SQLite frees a deleted row's pages without clearing them, so the text stayed readable in the file until they were
-reused. Single words of it can stay in the full-text index until its segments merge; its sentences do not."""
+reused. Its words leave the full-text index later, on the gateway's tick (``housekeeping/test_index_scrub.py``)."""
 import sqlite3
 from contextlib import closing
 
 import pytest
 
 import session_retention
+import sqlite_support
 from gateway.run_housekeeping_disk import housekeeping_settled_results
 from persistence.authority.runtime import SessionGone
 from persistence.conversation.messages import NewMessage, ReplaceMode
@@ -15,9 +16,11 @@ from persistence.conversation.sessions import NewSession
 from persistence.sqlite._state.repair import _connect_repair_durable
 from persistence.sqlite.admin import _backup
 from persistence.sqlite.admin._doctor import _header_mode
+from persistence.sqlite.housekeeping import maintenance
 from persistence_assembly import open_persistence, open_store_admin, profile_scope
 from session_retention import after_sessions_removed, session_gone
 from tests.fixtures.storage_holder import raw_holder
+from tui_gateway import server
 from hermes_cli import sqlite_safe_read
 from hermes_cli.backup_restore import _restore_db_pages
 
@@ -120,3 +123,63 @@ def test_a_writer_outside_the_store_zeroes_what_it_frees_too(tmp_path, monkeypat
     monkeypatch.setattr(sqlite_safe_read, "connect_tracked", traced)
     assert write(live, copy)
     assert ran[0] == "PRAGMA secure_delete=ON"
+
+
+def test_a_delete_during_the_scrub_of_another_stays_due(store, tmp_path, monkeypatch):
+    """Its text can have reached the ``-wal`` after the checkpoint that answers the first."""
+    checkpoint = maintenance.truncating_checkpoint
+
+    def then_another_delete(conn, db_path):
+        done = checkpoint(conn, db_path)
+        store.sessions.delete("gone too", media_root=str(tmp_path / "media"))
+        return done
+    store.sessions.delete("gone", media_root=str(tmp_path / "media"))
+    with monkeypatch.context() as raced:
+        raced.setattr(maintenance, "truncating_checkpoint", then_another_delete)
+        assert store.maintenance.scrub_wal()
+    assert store.maintenance.scrub_due()
+    assert store.maintenance.scrub_wal() and not store.maintenance.scrub_due()
+
+
+def test_a_damaged_wal_is_not_brought_into_the_store(store, tmp_path):
+    """A handle that never read the damage would copy it over the main file."""
+    store.sessions.delete("gone", media_root=str(tmp_path / "media"))
+    wal = tmp_path / "state.db-wal"
+    good, before = wal.read_bytes(), (tmp_path / "state.db").read_bytes()
+    with open(wal, "r+b") as fh:
+        fh.write(b"\0" * 32)
+    try:
+        assert not store.maintenance.scrub_wal() and store.maintenance.scrub_due()
+        assert (tmp_path / "state.db").read_bytes() == before and wal.stat().st_size == len(good)
+    finally:
+        with open(wal, "r+b") as fh:
+            fh.write(good[:32])
+    assert store.maintenance.scrub_wal() and not store.maintenance.scrub_due()
+
+
+def test_no_truncating_checkpoint_on_a_sqlite_with_the_wal_reset_bug(tmp_path, monkeypatch):
+    with closing(sqlite3.connect(tmp_path / "any.db", isolation_level=None)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("CREATE TABLE said (text)")
+        size = (tmp_path / "any.db-wal").stat().st_size
+        assert size
+        with monkeypatch.context() as old:
+            old.setattr(sqlite_support, "is_sqlite_wal_reset_vulnerable", lambda: True)
+            assert not sqlite_support.empty_wal(conn, wait_ms=0)
+            assert (tmp_path / "any.db-wal").stat().st_size == size
+        assert sqlite_support.empty_wal(conn, wait_ms=0) and not (tmp_path / "any.db-wal").stat().st_size
+
+
+@pytest.mark.parametrize("gone", ["hook", "session.mutate"])
+def test_a_deleted_chats_delegation_snapshots_go_too(store, tmp_path, monkeypatch, gone):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    for session_id in ("one", "other"):
+        store.sessions.create(NewSession(session_id=session_id, source="tui"))
+        saved = server._methods["spawn_tree.save"](1, {"session_id": session_id, "subagents": [{"goal": SAID}]})
+        assert "error" not in saved
+    removed = store.sessions.delete("one", media_root=str(tmp_path / "media"))
+    if gone == "hook":
+        after_sessions_removed(store, tmp_path, removed, reason="delete")
+    else:
+        session_gone(store, SessionGone(removed, "delete"))
+    assert [path.name for path in (tmp_path / "spawn-trees").iterdir()] == ["other"]
