@@ -160,9 +160,8 @@ def _session_key_or_err(rid, session, module: str, label: str):
 
 def _user_turn_indices(session):
     """(history, indices of user-originated turns) minus ephemeral scaffolding. Call under history_lock."""
-    is_user = _tools_mod("session_rules.turns").user_originated_turn_view
     history = _history_without_ephemeral_scaffolding(session.get("history", []))
-    return history, [i for i, m in enumerate(history) if is_user(m) is not None]
+    return history, _tools_mod("session_rules.origin").user_indices(history)
 
 
 def _rewind_prelude(rid, session, cmd: str, empty_msg: str):

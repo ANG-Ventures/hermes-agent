@@ -30,8 +30,8 @@ _GROUP_PROBE_FAILED_MSG = "Could not verify this group. Try again after the gate
 
 def _history_user_indices(history: list) -> list:
     """Indices of canonical live-user turns, including composite carriers."""
-    from session_rules.turns import user_originated_turn_view
-    return [i for i, m in enumerate(history) if user_originated_turn_view(m) is not None]
+    from session_rules.origin import user_indices
+    return user_indices(history)
 
 
 def _message_row_id(msg: dict):

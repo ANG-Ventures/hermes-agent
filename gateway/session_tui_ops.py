@@ -355,12 +355,11 @@ async def _rewind_last_turn(connection, ref, taken=None):
     owner's revision-fenced ``rewind`` mutation; 0 when the transcript has no user turn, or when that turn
     ended before the checkpoint taken at ``taken`` (``/undo`` already removed the turn that made it)."""
     authority = connection.authority
-    from session_rules.turns import user_originated_turn_view
+    from session_rules.origin import user_indices
     from gateway.session_local_recovery import local_history
     from agent.checkpoints.undo_hint import rollback_rewinds_newest_turn
     rows = [row for row in await asyncio.to_thread(local_history, authority, ref) if not row.get('archived')]
-    users = [i for i, row in enumerate(rows) if isinstance(row.get('row_id'), int)
-             and user_originated_turn_view(row) is not None]
+    users = [i for i in user_indices(rows) if isinstance(rows[i].get('row_id'), int)]
     if not users or not rollback_rewinds_newest_turn(rows, users, taken):
         return 0
     target = rows[users[-1]]['row_id']

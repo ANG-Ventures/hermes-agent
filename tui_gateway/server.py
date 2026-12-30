@@ -3480,15 +3480,15 @@ def _history_to_messages(history: list[dict], *, profile_home=None, image_urls: 
     """``image_urls=False`` is the ``inline_images=false`` projection (#116511): image parts render ``[image]``
     so a remote client's history read stays kilobytes instead of re-transmitting every stored attachment."""
     from agent.history_commentary import project_history_commentary
+    from session_rules.origin import reader_batch
     from session_rules.turns import withheld_prompt_text
     from tui_gateway.display_bounds import bounded_display_metadata, bounded_display_text
 
     messages = []
     tool_call_args = {}
-    for m in history:
-        if not isinstance(m, dict):
-            continue
-        m = project_compaction_message_for_display(m)
+    with reader_batch(profile_home):
+        shown = [project_compaction_message_for_display(m) for m in history if isinstance(m, dict)]
+    for m in shown:
         if m is None:
             continue
         role = m.get("role")

@@ -722,10 +722,10 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             self._session_db.reopen_session(target_id)
         _sync_agent_to_session(self, target_id, parent_session_id=old_session_id, reason="resume")
         title_part = f" \"{session_meta['title']}\"" if session_meta.get("title") else ""
-        from agent.context_compressor import is_user_originated_turn
+        from session_rules.origin import user_indices
         # Count only user-originated turns: legacy compaction handoffs are durable role=user rows
         # without display_kind.
-        msg_count = len([m for m in self._resume_display_history if is_user_originated_turn(m)])
+        msg_count = len(user_indices(self._resume_display_history))
         if self.conversation_history:
             _cp("  " + _tn("resume.resumed", msg_count, session_id=target_id, title=title_part,
                            total=len(self.conversation_history)))
@@ -845,8 +845,8 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin, CLIHandoffMixin):
             _retire_agent(self)  # the next turn rebuilds off the persistent App Server route
             _cp(_dim_line("  Persistent reasoning stays with the original session; the branch uses the config "
                           "effort (`/reasoning persistent` to opt in here)."))
-        from session_rules.origin import human_answer
-        msg_count = sum(human_answer(m, "branch", m.get("role") == "user") for m in self.conversation_history)
+        from session_rules.origin import human_count
+        msg_count = human_count(self.conversation_history, "branch")
         _cp("  " + _tn("branch.branched", msg_count, title=branch_title),
             f"  {_t('branch.original_session', session_id=parent_session_id)}",
             f"  {_t('branch.branch_session', session_id=new_session_id)}")
