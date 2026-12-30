@@ -52,6 +52,7 @@ def homes(tmp_path, monkeypatch):
     (profile / "auth.json").write_text('{"providers": {}}', encoding="utf-8")
     kco.write_pointer(moved, kco.Pointer(kco.HERE, socket.gethostname(), epoch=1, origin="the-studio"))
     (moved / "config.yaml").write_text("kanban:\n  placement:\n    allocd: 'on'\n", encoding="utf-8")
+    monkeypatch.setattr(kh, "load_table", lambda root: object())       # the fleet home's host table is there
     return first, moved, use
 
 
@@ -168,6 +169,53 @@ def test_a_file_the_first_home_dropped_from_a_profile_leaves_the_moved_home_too(
     assert sorted(p.name for p in there.iterdir()) == ["kept.py", "made-here.log"]
 
 
+def test_a_carried_file_name_with_a_newline_in_it_deletes_no_file_of_the_homes_own(homes):
+    """Prism 6082a14bf582, round 2: the list of carried files is not split at a newline."""
+    first, moved, use = homes
+    skills = first / "profiles" / "alpha" / "skills"
+    skills.mkdir()
+    (skills / "local.py\nsuffix.py").write_text("one file\n", encoding="utf-8")
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
+    there = moved / "profiles" / "alpha" / "skills"
+    assert (there / "local.py\nsuffix.py").is_file()
+    (there / "local.py").write_text("made on the moved home\n", encoding="utf-8")
+    (first / "profiles" / "alpha" / "SOUL.md").write_text("changed\n", encoding="utf-8")
+    assert khf.take(moved, khf.bundle(first))["want"] == {}
+    assert (there / "local.py").is_file() and (there / "local.py\nsuffix.py").is_file()
+
+
+def test_a_profile_the_first_home_no_longer_has_is_no_pool_profile_of_the_moved_home(homes):
+    """Prism bcba47ffbbb1, round 2: under ``studio_only`` the pool's profiles are the directories with a
+    ``config.yaml``, so a carried one must go when the first home stops sending it."""
+    first, moved, use = homes
+    for root in (first, moved):
+        sidecar = {k: v for k, v in SIDECAR.items() if k != "profiles"}
+        (root / "fleet" / kwp.SIDECAR_FILE).write_text(json.dumps({**sidecar, "studio_only": []}), encoding="utf-8")
+    assert khf.take(moved, khf.bundle(use(first)))["want"] == {}
+    there = moved / "profiles" / "alpha"
+    (there / "made-here.log").write_text("a file of this home's own\n", encoding="utf-8")
+    assert kwp.derived_profiles(moved / "profiles", []) == ("alpha",)
+    # a pool the first home cannot read is no proof that the profile is gone: the send fails, nothing is retired
+    (first / "fleet" / kwp.SIDECAR_FILE).write_text("{", encoding="utf-8")
+    with pytest.raises(OSError):
+        khf.bundle(first)
+    (first / "fleet" / kwp.SIDECAR_FILE).write_text(json.dumps({**sidecar, "studio_only": ["alpha"]}), encoding="utf-8")
+    got = khf.take(moved, khf.bundle(first))
+    assert got["want"] == {} and "profile:alpha" not in got["units"]
+    assert kwp.derived_profiles(moved / "profiles", []) == ()
+    assert sorted(p.name for p in there.iterdir()) == ["made-here.log"]
+
+
+def test_a_moved_home_without_a_host_table_places_nothing(homes, monkeypatch):
+    """Prism 2f8669e487ba, round 2: without the table a take falls back to slots and is booked nowhere."""
+    first, moved, use = homes
+    sent = khf.bundle(use(first))
+    use(moved)
+    assert khf.take(moved, sent)["want"] == {} and khf.fault(moved) == ""
+    monkeypatch.setattr(kh, "load_table", lambda root: None)
+    assert "so a take has no host table" in khf.fault(moved) and _pool(moved).refused == "unreadable"
+
+
 def test_a_unit_this_module_does_not_carry_is_neither_written_nor_deleted(homes):
     """Prism bcba47ffbbb1."""
     _first, moved, _use = homes
@@ -240,8 +288,9 @@ def test_a_move_between_two_homes_that_are_not_the_first_needs_the_first_one_rep
     with pytest.raises(kco.MoveRefused, match="first on the-studio.*Pass --also"):
         kco.move(kco.MovePlan(to="c"))
     assert all(argv[1] == "status" for argv in ends.asked)
-    with pytest.raises(kco.MoveRefused, match="asked: files-out"):      # repointed: the move goes on
-        kco.move(kco.MovePlan(to="c", also=("s",)))
+    with pytest.raises(kco.MoveRefused, match="asked: reaches"):        # repointed: the first home, which will send,
+        kco.move(kco.MovePlan(to="c", also=("s",)))                     # is asked whether it reaches the new one
+    assert ends.asked[-1] == ("s", "reaches", "--ssh", "c", "--remote-cmd", "hermes", "--home", "ci")
 
 
 def test_only_the_boards_first_home_sends(homes, monkeypatch):

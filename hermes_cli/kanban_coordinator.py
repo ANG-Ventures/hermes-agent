@@ -841,6 +841,9 @@ def move(plan: MovePlan) -> dict:
     if reach and (plan.to == HERE or reach != plan.to):
         # the old home will call the new one by these two, and send it worker profiles: asked now, not after the move
         src.call("reaches", "--ssh", reach, "--remote-cmd", plan.remote_cmd, "--home", new["host"])
+    for host, there in zip(plan.also, others):      # the first home, when it is neither end: it is the one that sends
+        if reach and same_host(origin, there["host"]) and not same_host(origin, new["host"]):
+            End(host, plan.remote_cmd).call("reaches", "--ssh", reach, "--remote-cmd", plan.remote_cmd, "--home", new["host"])
     if not any(same_host(origin, there["host"]) for there in (old, new, *others)):
         raise MoveRefused(f"the board was first on {origin}, which keeps sending the board's home the files its "
                           f"dispatcher reads and would go on sending them to {old['host']}; nothing was changed. Pass "

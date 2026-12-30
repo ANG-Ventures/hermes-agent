@@ -72,7 +72,10 @@ def _worker_profiles(root: Path) -> list[str]:
     """The profiles a pool host of this home's pool serves, that exist here."""
     from hermes_cli import kanban_worker_pool as kwp
     from hermes_cli.profiles import profile_exists
-    return sorted(n for n in kwp.read_pool(root / "fleet").profiles if n != "default" and profile_exists(n))
+    pool = kwp.read_pool(root / "fleet")
+    if pool.refused:        # no proof that a profile is gone: the send fails, and the home retires none
+        raise OSError("; ".join(pool.warnings) or f"the pool is refused ({pool.refused})")
+    return sorted(n for n in pool.profiles if n != "default" and profile_exists(n))
 
 
 def _profile_unit(home: Path) -> dict:
@@ -142,24 +145,45 @@ def _take_profile(root: Path, name: str, sent: dict, sender: str) -> str:
         return f"{home} is a profile of this computer's own (no {MARK}); it is not written over"
     home.mkdir(parents=True, exist_ok=True)
     _write(home / MARK, (sender + "\n").encode())
-    try:
-        before = set((home / SENT_FILES).read_text(encoding="utf-8-sig").splitlines())
-    except OSError:
-        before = set()
+    before = _carried(home)
     with tarfile.open(fileobj=io.BytesIO(base64.b64decode(sent["tar"])), mode="r:gz") as tar:
         members = [m for m in tar if m.name not in (*_PROFILE_TEXT, MEMORY)]
         now = {m.name for m in members if not m.isdir()}
-        for gone in before - now:       # the first home no longer has it: a loop sent from here must not get it
-            if gone and (home / gone).resolve().is_relative_to(home.resolve()):
-                (home / gone).unlink(missing_ok=True)
+        _unlink_under(home, before - now)   # the first home no longer has them: a loop sent from here must not get them
         tar.extractall(home, members=members, filter="data")
-    _write(home / SENT_FILES, "".join(name + "\n" for name in sorted(now)).encode())
+    _write(home / SENT_FILES, json.dumps(sorted(now)).encode())
     for text in (*_PROFILE_TEXT, MEMORY):
         if text in sent["texts"]:
             _write(home / text, base64.b64decode(sent["texts"][text]), 0o600)
         else:
             (home / text).unlink(missing_ok=True)
     return ""
+
+
+def _carried(home: Path) -> set:
+    """The files the last send wrote into the profile directory ``home`` (a JSON list: a name may hold a newline)."""
+    try:
+        names = json.loads((home / SENT_FILES).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return set()
+    return {n for n in names if isinstance(n, str)} if isinstance(names, list) else set()
+
+
+def _unlink_under(home: Path, names) -> None:
+    top = home.resolve()
+    for name in names:
+        path = (home / name).resolve()
+        if path != top and path.is_relative_to(top):
+            path.unlink(missing_ok=True)
+
+
+def _retire_profile(root: Path, name: str) -> None:
+    """The first home no longer sends this profile: take back what was carried, so this home's pool does not offer
+    it (a pool profile is a directory with a ``config.yaml``). What this computer put there itself stays."""
+    from hermes_cli.kanban_loop_stub import MEMORY
+    home = root / "profiles" / _profile_dir(name).name
+    if (home / MARK).is_file():
+        _unlink_under(home, [*_carried(home), *_PROFILE_TEXT, MEMORY, SENT_FILES, MARK])
 
 
 def take(root: Path, sent: dict) -> dict:
@@ -184,6 +208,9 @@ def take(root: Path, sent: dict) -> dict:
         elif unit in FILES:
             _write(root / unit, base64.b64decode(content["b64"]))
             held[unit] = digest
+    for unit in held:
+        if unit.startswith(_PROFILE) and unit not in sent["digests"]:
+            _retire_profile(root, unit[len(_PROFILE):])
     held = {unit: digest for unit, digest in held.items() if sent["digests"].get(unit)}
     stamp = {"from": sent.get("from") or "", "at": time.time(), "units": held, "want": want}
     _write(root / "kanban" / STAMP, (json.dumps(stamp, indent=2) + "\n").encode())
@@ -214,6 +241,8 @@ def _books_in_allocd() -> str:
     if isinstance(placement, dict) and placement.get("read_signal", True) is False:
         return ("kanban.placement.read_signal is false, so a take has no host table and is booked nowhere; "
                 "set it to true")
+    if kh.load_table(kh.ledger_root()) is None:
+        return f"{kh.table_path(kh.ledger_root())} is absent or refused, so a take has no host table and is booked nowhere"
     return ""
 
 
