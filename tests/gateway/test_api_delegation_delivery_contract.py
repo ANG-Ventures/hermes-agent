@@ -46,7 +46,10 @@ async def test_detached_dispatch_requires_a_declared_consumer(monkeypatch):
     assert all(r["status"] == 202 for r in runs.values())
     for name in ("caller_history", "response_chain"):
         assert runs[name]["runtime"]["target"] is None
-        assert runs[name]["runtime"]["history"] == [{"role": "user", "content": "caller snapshot"}]
+        snapshot = {"role": "user", "content": "caller snapshot"}
+        if name == "caller_history":
+            snapshot["origin"] = "client"  # server-restored snapshots keep their original provenance
+        assert runs[name]["runtime"]["history"] == [snapshot]
     assert runs["session"]["runtime"]["target"] == "child"
     assert runs["session"]["runtime"]["history"] == result["resumed_history"]
     assert runs["declared_key"]["runtime"]["target"] == "declared"

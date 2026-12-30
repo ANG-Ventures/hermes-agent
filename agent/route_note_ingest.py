@@ -142,7 +142,7 @@ def relabel_client_history(history: list) -> list:
     turn (a stateless client resends its transcript raw). Rows typed ``display_kind="route_note"`` are the
     harness's own notes replayed from a server-side store and pass unchanged (E11(b)); a client-built row
     never carries that key."""
-    return [dict(row, content=relabel_route_note_content(row["content"]))
+    return [dict(row, content=relabel_route_note_content(row["content"]), origin="client")
             if isinstance(row, dict) and row.get("role") == "user" and "content" in row
             and row.get("display_kind") != ROUTE_NOTE_DISPLAY_KIND else row
             for row in history]  # sidecar-exempt: user rows supplied by the client

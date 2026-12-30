@@ -675,6 +675,9 @@ class GatewayTurnPersistenceMixin:
         if prepared.persist_user_display_kind:
             _user_entry["display_kind"] = prepared.persist_user_display_kind
         from gateway.response_filters import persisted_user_metadata_for_event
+        from gateway.session_results import event_origin
+        if origin := event_origin(event):
+            _user_entry["origin"] = origin
         _event_meta = persisted_user_metadata_for_event(event)
         if prepared.persistence_owner or _event_meta:
             _user_entry["display_metadata"] = {

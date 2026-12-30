@@ -1,0 +1,91 @@
+"""Single-part provenance at the last trusted producer, before the first durable write."""
+from types import SimpleNamespace
+
+import pytest
+
+from agent.turn_context import _stage_turn_user_message
+from gateway.config import Platform
+from gateway.platforms.base import MessageEvent, merge_pending_message_event
+from gateway.platforms.api_server_openai_routes import _parse_conversation_history
+from gateway.run_goals import GatewayGoalsMixin
+from gateway.run_turn_persistence import GatewayTurnPersistenceMixin
+from gateway.session import SessionSource
+from gateway.session_context import _SESSION_TURN_EVENT
+from gateway.session_results import run_as_claimed
+from persistence_assembly import open_persistence, profile_scope
+from tests.fixtures.storage_read import conversation
+from tests.fixtures.storage_seed import seed_messages, seed_session
+from tools.delegate_tool_fork import fork_run_inputs
+
+
+def _stage(agent, text, **kwargs):
+    return _stage_turn_user_message(agent, text, None, None, None, None, None)[0]
+
+
+def _gateway(event):
+    agent = SimpleNamespace()
+    agent.run_conversation = lambda text, **kw: _stage(agent, text, **kw)
+    token = _SESSION_TURN_EVENT.set(event)
+    try:
+        row = run_as_claimed(agent, event.text, {})
+    finally:
+        _SESSION_TURN_EVENT.reset(token)
+    prepared = SimpleNamespace(persist_user_message=None, message_text=event.text, persist_user_timestamp=None,
+                               persist_user_display_kind=None, persistence_owner=None)
+    fallback = GatewayTurnPersistenceMixin._hmwa_user_transcript_entry(event, prepared, 1)
+    assert row.get("origin") == fallback.get("origin")
+    assert row["content"] == fallback["content"] == event.text
+    return row
+
+
+def _events():
+    source = SessionSource(Platform.TELEGRAM, "chat")
+    for kind in ("kanban", "goal", "process", "cron"):
+        yield GatewayGoalsMixin._synthetic_prompt_event(source, "same", internal=True, wake_kind=kind)
+    yield MessageEvent(text="same", source=source, metadata={"origin": "wake"})
+    steer = MessageEvent(text="same", source=source)
+    steer._leftover_steer = True
+    yield steer
+
+
+def test_single_part_store(tmp_path):
+    child = SimpleNamespace(platform="subagent", _fork_history=[])
+    frame, _ = fork_run_inputs(child, "same")
+    rows = [_gateway(event) for event in _events()] + [_stage(child, frame)]
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        for i, row in enumerate(rows):
+            seed_session(db, str(i), "cli")
+            seed_messages(db, str(i), row)
+        assert [conversation(db, str(i))[0].get("origin") for i in range(len(rows))] == [
+            "wake", "continuation", "wake", "cron", "human", "steer", "branch_task"]
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("claim", [{}, {"origin": "human"}])
+def test_client_history(tmp_path, claim):
+    history, error = _parse_conversation_history([{"role": "user", "content": "same", **claim}])
+    assert error is None
+    db = open_persistence(profile_scope(home=tmp_path))
+    try:
+        seed_session(db, "api", "api_server")
+        seed_messages(db, "api", *history)
+        assert conversation(db, "api")[0].get("origin") == "client"
+    finally:
+        db.close()
+
+
+def test_merged_and_admitted_are_unknown():
+    from gateway.session_queue_batch import compile_claim, claimed_goal_reply
+    wake, goal, _, _, person, _ = _events()
+    for event in (wake, goal):
+        merge_pending_message_event({"s": event}, "s", person, merge_text=True)
+        assert event.text == "same\nsame"
+        assert "origin" not in _gateway(event)
+    user = dict(request_id="ask", payload={"text": "same"}, principal_id="human", seq=1)
+    notice = dict(admission_id="job", payload={"text": "done", "local_automation_v1": {"identity": "job"}})
+    for claim in (user, compile_claim(user, [user, notice])):
+        event = MessageEvent(text=claim["payload"]["text"], source=person.source)
+        event._goal_reply = claimed_goal_reply(claim)
+        assert "origin" not in _gateway(event)
