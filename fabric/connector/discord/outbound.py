@@ -38,7 +38,8 @@ from gateway.slash_access import _coerce_id_list
 logger = logging.getLogger(__name__)
 
 #: The operations :class:`DiscordOutbound` carries out, for ``discord_descriptor``.
-DISCORD_OPS = ("send", "edit", "typing", "follow_up", "send_media", "prompt", "react", "thread_create")
+DISCORD_OPS = ("send", "edit", "delete", "typing", "follow_up", "send_media", "prompt", "prompt_close", "react",
+               "thread_create")
 
 # The adapter's "send_path_degraded" makes a session host's ledger wait for the *relay* to reconnect, but here the
 # relay is up and Discord is not. The word "network" makes the host retry, then its ledger redeliver on a timer.
@@ -98,9 +99,9 @@ class DiscordOutbound:
     def __init__(self, adapter: Any, server: ConnectorServer, now: Callable[[], float] = time.monotonic) -> None:
         self._adapter, self._server, self._now = adapter, server, now
         self._ops: dict[str, Callable[[Frame], Awaitable[dict[str, Any]]]] = {
-            "send": self._send, "edit": self._edit, "typing": self._typing, "follow_up": self._follow_up,
-            "send_media": self._send_media, "prompt": self._prompt, "react": self._react,
-            "thread_create": self._thread_create}
+            "send": self._send, "edit": self._edit, "delete": self._delete, "typing": self._typing,
+            "follow_up": self._follow_up, "send_media": self._send_media, "prompt": self._prompt,
+            "prompt_close": self._prompt_close, "react": self._react, "thread_create": self._thread_create}
         self._albums: dict[str, _Album] = {}
         self._commands: OrderedDict[str, _Command] = OrderedDict()  # by interaction id
         self._sent: OrderedDict[str, asyncio.Future[SendResult]] = OrderedDict()  # by send_key
@@ -154,12 +155,20 @@ class DiscordOutbound:
         return _answer(result)
 
     async def _edit(self, action: Frame) -> dict[str, Any]:
-        # The frame does not say whether this is the last edit. The adapter would cut an oversized preview short and
-        # report success; refused, the host sends the text it has not shown yet as a new message.
-        if len(self._adapter.format_message(action["content"])) > self._adapter.MAX_MESSAGE_LENGTH:
+        # A reply's last edit says so (``finalize``): the adapter then posts what does not fit the message as
+        # continuations. Any other edit it would cut short and report success; refused, the host sends the text
+        # it has not shown yet as a new message.
+        last = action.get("finalize") is True
+        if not last and len(self._adapter.format_message(action["content"])) > self._adapter.MAX_MESSAGE_LENGTH:
             return _failed("the edit does not fit one Discord message")
         return _answer(await self._adapter.edit_message(action["chat_id"], action["message_id"], action["content"],
-                                                        metadata=action.get("metadata")))
+                                                        finalize=last, metadata=action.get("metadata")))
+
+    async def _delete(self, action: Frame) -> dict[str, Any]:
+        """Delete a message of the bot's, as the adapter does for a local connection (a host removes the cut
+        beginning of a streamed reply it then posts whole)."""
+        deleted = await self._adapter.delete_message(action["chat_id"], action["message_id"])
+        return {"success": True} if deleted else _failed("Discord did not delete the message")
 
     async def _typing(self, action: Frame) -> dict[str, Any]:
         """One POST. The adapter's ``send_typing`` starts a loop that only ``stop_typing`` ends, and no frame says
@@ -337,6 +346,25 @@ class DiscordOutbound:
         self._albums.pop(_target(action), None)
         return _answer(await self._adapter._send_prompt(action["chat_id"], action.get("metadata"), build,
                                                         fail_log="relay prompt"))
+
+    async def _prompt_close(self, action: Frame) -> dict[str, Any]:
+        """Switch off the buttons of a question its host says is answered, as the adapter's own card does when
+        pressed. The host says so: a press it refused (someone else's question) leaves them on."""
+        import discord
+
+        try:
+            channel = await self._adapter._resolve_channel(_target(action))
+            message = await channel.fetch_message(int(action["message_id"]))
+            view = discord.ui.View(timeout=None)
+            for row in message.components:
+                for button in row.children:
+                    view.add_item(discord.ui.Button(label=button.label, style=button.style,
+                                                    custom_id=button.custom_id, disabled=True))
+            view.stop()
+            await message.edit(view=view)
+        except Exception as exc:  # health: allow BLE001 -- the host has the answer whatever Discord says here
+            return _failed(f"prompt_close: {exc}")
+        return {"success": True}
 
     @staticmethod
     def _card_title(action: Frame) -> str:

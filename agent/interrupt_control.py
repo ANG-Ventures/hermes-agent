@@ -675,6 +675,7 @@ class InterruptControlMixin:
     """interrupt()/hard_interrupt()/clear_interrupt()/steer()/redirect() (see module docstring)."""
 
     _tool_interrupt_reason: Optional[str]  # cleared by _reset_interrupt_flags; declared for the type checker
+    _hard_interrupt_requested: threading.Event  # set by a hard cancel; declared for the type checker
     _turn_user_intervened: bool  # set per turn by reset_intervention / _note_input_joined
     _turn_input_joined_at: float = 0.0  # when the newest message joined the turn; 0.0 = none did
 
@@ -1088,6 +1089,18 @@ class InterruptControlMixin:
         """Accept steers again: a new turn is starting on this agent."""
         with _ic_lock(self, "_pending_steer_lock"):
             self._steer_closed = False
+
+    def _open_for_next_turn(self) -> bool:
+        """This cached agent is handed its next turn: it accepts steers again, and an interrupt that reached
+        it after its last loop had ended (a message that came while the reply was still being delivered) is
+        dropped. True when one was. Nothing could name this turn before now, so that interrupt is the ended
+        turn's: left set, the session turn lease read it as "stop before this turn starts" and the message
+        that raised it never ran. A hard stop (a person's Stop) is kept."""
+        self._open_steer()
+        if self._interrupt_requested is not True or self._hard_interrupt_requested.is_set():
+            return False
+        self.clear_interrupt()
+        return True
 
     def _drain_leftover_steer(self) -> Optional[str]:
         """The turn finalizer's drain: return and clear the ticketless steers (they become the next user

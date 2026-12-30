@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 import sys
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -58,9 +59,17 @@ class Posted:
         self.attachments, self.embed, self.view = list(files), embed, view
         self.reactions = []
 
-    async def edit(self, *, content=None, attachments=None):
+    async def edit(self, *, content=None, attachments=None, view=None):
         self.content = self.content if content is None else content
         self.attachments = self.attachments if attachments is None else attachments
+        self.view = self.view if view is None else view
+
+    async def delete(self):
+        del self.channel.posted[self.id]
+
+    @property
+    def components(self):
+        return [SimpleNamespace(children=self.view.children)] if self.view else []
 
     async def add_reaction(self, emoji):
         self.reactions.append(emoji)
@@ -286,7 +295,8 @@ async def test_typing_is_asked_for_as_often_as_natively(held, host, server):
 
 @pytest.mark.asyncio
 async def test_an_operation_the_connector_does_not_know_is_refused(host, held):
-    assert {*DISCORD_OPS} == {"send", "edit", "typing", "follow_up", "send_media", "prompt", "react", "thread_create"}
+    assert {*DISCORD_OPS} == {"send", "edit", "delete", "typing", "follow_up", "send_media", "prompt", "prompt_close",
+                              "react", "thread_create"}
     answer = await host._transport.send_outbound({"op": "pin", "chat_id": CHAT})
     assert answer == {"success": False, "error": "unsupported op pin"}
     assert held._client.shown() == []
@@ -416,6 +426,28 @@ async def test_a_press_reaches_the_host_that_asked(held, host, monkeypatch):
     assert answers == [("q1", "blue")]
     pressed.response.defer.assert_awaited_once()
     pressed.followup.send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_answered_question_takes_no_second_press(held, host, monkeypatch):
+    """As the adapter's own card: once answered, its buttons are switched off, and a press that was already on
+    its way answers nothing."""
+    answers = []
+    monkeypatch.setattr("approval.clarify_gateway.resolve_gateway_clarify", lambda *a: answers.append(a) or True)
+    channel = held._client.channels[13]
+    posted = await ask(host, held, "clarify")
+    [(_, listener)] = held._client.listeners
+    await listener(press(channel, posted, "blue"))
+    await async_wait_until(lambda: all(button.disabled for button in posted.view.children),
+                           what="the answered question's buttons switched off")
+    assert [button.label for button in posted.view.children] == ["red", "blue", "✏️ Other (type answer)"]
+    assert posted.content.startswith("❓ Which one?")
+    await listener(press(channel, posted, "red"))
+    after = await ask(host, held, "clarify")
+    assert not any(button.disabled for button in after.view.children), "a question nobody answered stays open"
+    await listener(press(channel, after, "red"))
+    await async_wait_until(lambda: len(answers) > 1, what="the next question's answer")  # the link keeps the order
+    assert answers == [("q1", "blue"), ("q1", "red")]
 
 
 @pytest.mark.asyncio
@@ -648,6 +680,67 @@ async def test_a_streamed_reply_that_outgrows_its_message_loses_nothing(held, ho
     await asyncio.wait_for(running, 20)
     shown = "\n".join(m["text"] for m in held._client.shown())
     assert [n for n in range(75) if f"w{n:03}" not in shown] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cut", ["between edits", "during an edit", "longer than a reply is tried again"])
+async def test_a_streamed_reply_the_link_cut_is_finished_in_the_message_it_began(cut, server, held, host, monkeypatch):
+    """The link to the holder drops while a reply streams, and is back after the reply is complete. The reply's
+    beginning is in the chat already: it is edited up to the whole reply (what does not fit goes on in a new
+    message). It was left as it was cut, and the whole reply was posted beside it.
+
+    A cut longer than ``SEND_AGAIN_S``: the edit is given up, the reply is sent whole when the link is back, and
+    the cut beginning is then removed."""
+    from gateway.run import GatewayRunner
+
+    monkeypatch.setattr("gateway.relay.holder_link.discord_holder", lambda: object())  # this host is behind a holder
+    transport, carry_out = host._transport, server.outbound
+    monkeypatch.setattr(transport._redial, "next_delay", lambda: 0.01)
+    seed(held)
+    lines = [f"{n:03} streamed text for row 4 streamed text for row 4 \n" for n in range(1, 60)]
+    text = "".join(lines)
+    assert len(text) > held.MAX_MESSAGE_LENGTH
+    consumer = GatewayStreamConsumer(host, CHAT, StreamConsumerConfig(edit_interval=0, buffer_threshold=1, cursor=""),
+                                     initial_reply_to_id=QUESTION)
+    running = asyncio.create_task(consumer.run())
+    consumer.on_delta(text[:479])
+    await async_wait_until(lambda: any(len(m["text"] or "") == 479 for m in held._client.shown()), what="the beginning")
+    transport.hold_redial()
+    if cut == "during an edit":
+        async def link_breaks(link, _frame):
+            await link.ws.close()
+            return {"success": False, "error": "never reached Discord"}
+        server.outbound = link_breaks
+        consumer.on_delta(text[479:600])
+    else:
+        await server.link_for(HOST).ws.close()
+    await async_wait_until(lambda: not transport.is_platform_ready("discord"), what="the link gone")
+    server.outbound = carry_out
+    consumer.on_delta(text[600 if cut == "during an edit" else 479:])
+    consumer.finish()
+    with suppress(asyncio.TimeoutError):  # the turn gives its stream this long, then ends it
+        await asyncio.wait_for(running, 5)
+    assert [len(m["text"]) for m in held._client.shown()[1:]] == [479]
+
+    response = {"final_response": text}
+    turn_ctx = SimpleNamespace(stream_consumer_holder=[consumer], source=SimpleNamespace(chat_id=CHAT), session_key="k")
+    runner = SimpleNamespace(
+        _run_agent_stream_confirmed_final_delivery=GatewayRunner._run_agent_stream_confirmed_final_delivery)
+    back = partial(asyncio.get_running_loop().call_later, 0.5, transport.release_redial)
+    if long_cut := cut == "longer than a reply is tried again":
+        monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 0.2)
+    else:
+        back()  # the link is back while the edit is tried again
+    await GatewayRunner._run_agent_mark_streamed_delivery(runner, response, turn_ctx)
+    if long_cut:
+        assert not response.get("already_sent")
+        monkeypatch.setattr("gateway.relay.holder_link.SEND_AGAIN_S", 240.0)
+        back()  # ... and only while the reply is sent whole
+    if not response.get("already_sent"):  # the gateway's normal final send
+        await host._send_with_retry(CHAT, text, reply_to=QUESTION)
+    shown = [m["text"] for m in held._client.shown()[1:]]
+    assert [sum(part.count(line.strip()) for part in shown) for line in lines] == [1] * len(lines), [len(p) for p in shown]
+    assert shown[0].startswith(lines[0]) and len(shown[0]) > 479, "no cut beginning is left"
 
 
 # ---- history, and the switch ----------------------------------------------------------------------------------------
