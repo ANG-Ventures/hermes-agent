@@ -65,6 +65,7 @@
    "hermes_cli.kanban_db.backfill_notify_sub_user_ids",
    "hermes_cli.kanban_db.backfill_unhomed",
    "hermes_cli.kanban_db.card_home_fields",
+   "hermes_cli.kanban_db.card_records",
    "hermes_cli.kanban_db.clear_all_lane_model_overrides",
    "hermes_cli.kanban_db.clear_lane_model_override",
    "hermes_cli.kanban_db.clear_pin_flagship_reason",
@@ -250,6 +251,7 @@
   "hermes_cli.kanban_db.board_stats": "record",
   "hermes_cli.kanban_db.build_worker_context": "record",
   "hermes_cli.kanban_db.card_home_fields": "local_only",
+  "hermes_cli.kanban_db.card_records": "local_only",
   "hermes_cli.kanban_db.child_ids": "record",
   "hermes_cli.kanban_db.child_links": "record",
   "hermes_cli.kanban_db.clear_all_lane_model_overrides": "local_only",
@@ -949,7 +951,7 @@
     },
     {
      "callee": "hermes_cli.kanban_db.SqliteRecordStore",
-     "count": 6,
+     "count": 5,
      "kind": "handle",
      "mode": "positional"
     },
@@ -1036,17 +1038,25 @@
      "kind": "store"
     },
     {
-     "callee": "hermes_cli.kanban_db.edit_task",
-     "count": 1,
-     "kind": "store"
-    },
-    {
      "callee": "hermes_cli.kanban_db.get_task",
      "count": 3,
      "kind": "store"
     },
     {
      "callee": "hermes_cli.kanban_priority.set_asap",
+     "count": 1,
+     "kind": "store"
+    }
+   ],
+   "_cmd_edit.edit_fields": [
+    {
+     "callee": "hermes_cli.kanban_db.SqliteRecordStore",
+     "count": 1,
+     "kind": "handle",
+     "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.edit_task",
      "count": 1,
      "kind": "store"
     }
@@ -1878,6 +1888,12 @@
      "count": 1,
      "kind": "handle",
      "mode": "positional"
+    },
+    {
+     "callee": "hermes_cli.kanban_db.card_records",
+     "count": 1,
+     "kind": "handle",
+     "mode": "keyword"
     },
     {
      "callee": "hermes_cli.kanban_db.workspace_refusal_state",
