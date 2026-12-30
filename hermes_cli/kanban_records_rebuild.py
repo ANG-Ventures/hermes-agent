@@ -1,11 +1,13 @@
 """Reconstruct D1 records without re-running the verbs that produced the history."""
 from __future__ import annotations
 
+import argparse
+import json
 import sqlite3
-from collections import Counter
+from collections import Counter, deque
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -17,12 +19,51 @@ from hermes_cli import kanban_records_pr_state as state, kanban_records_prs as p
 from hermes_cli import kanban_records_reviews as reviews, kanban_sign_grants as grants
 
 _TABLES = ('card_prs', 'review_cycles', 'pr_verdicts', 'decisions', 'close_conditions', 'pr_holds', 'pr_links')
-_OPEN = "status NOT IN ('done','archived')"
+_OPEN = "t.status NOT IN ('done','archived')"
+# Archiving a card that was never done leaves completed_at empty; the status audit has the time.
+_CLOSED_AT = ('coalesce(t.completed_at,(SELECT max(a.changed_at) FROM task_status_audit a '
+              'WHERE a.task_id=t.id AND a.new_status=t.status))')
+_RATE = 50.0  # per minute: the fleet's gh shim refuses a caller after 600 requests in 10 minutes
+_WORKERS = 4
+_BACKOFF_S, _BACKOFF_MAX_S = 5.0, 300.0
+_GIVE_UP = 8  # failures in a row; the pauses between them add up to 615 s, longer than the shim's window
+_RECHECK_S = 86400  # a PR that was not merged yet can change, so its kept answer counts for a day
+
+
+def _since(text):
+    from hermes_cli.kanban_db_schedule import parse_until_iso
+
+    at = parse_until_iso(text)
+    if at is None:
+        raise argparse.ArgumentTypeError(f'expected an ISO date such as 2026-12-15, got {text!r}')
+    return at
+
+
+def _rate(text):
+    try:
+        rate = float(text)
+    except ValueError:
+        rate = 0.0
+    if not 0 < rate < float('inf'):
+        raise argparse.ArgumentTypeError(f'expected lookups per minute above 0, got {text!r}')
+    return rate
 
 
 def setup_parser(sub):
-    parser = sub.add_parser('rebuild', help='Preview D1 records from runs, events and comments')
-    parser.add_argument('--open-cards', action='store_true', help='Exclude done and archived cards')
+    parser = sub.add_parser(
+        'rebuild', help='Preview D1 records from runs, events and comments',
+        description=f"Rebuild {', '.join(_TABLES)} from runs, events and comments. pr_changes is not written "
+                    "here: 'hermes kanban records change-set' writes it, one row per PR head. "
+                    "The state of each PR is asked from GitHub first. Answers are kept in "
+                    "<board file>.pr-lookups.jsonl, so running the same command again asks only for the "
+                    "missing ones. Nothing is written to the board while an answer is missing.")
+    cards = parser.add_mutually_exclusive_group()
+    cards.add_argument('--open-cards', action='store_true', help='Exclude done and archived cards')
+    cards.add_argument('--since', type=_since, metavar='DATE',
+                       help='Open cards, plus only the done and archived cards closed on or after DATE (ISO; '
+                            'a bare date is local midnight). A card with no recorded close time is left out')
+    parser.add_argument('--rate', type=_rate, default=_RATE, metavar='N',
+                        help='PR lookups per minute, retries included (default: %(default)g)')
     parser.add_argument('--apply', action='store_true', help='Commit the records (default: preview only)')
     parser.add_argument('--into', type=Path, help='Replay with original proof on an existing offline copy only')
     parser.set_defaults(records_run=_command)
@@ -69,13 +110,19 @@ def _cycle(c, tid, assignee, created):
               (tid, implementer, reviewer, at, event))
 
 
-def _own(c, only_open):
+def _scope(args):
+    """The SQL condition on tasks ``t`` that selects the cards to rebuild."""
+    if args.open_cards:
+        return _OPEN
+    return '1' if args.since is None else f'({_OPEN} OR {_CLOSED_AT}>={args.since})'
+
+
+def _own(c, scope):
     from hermes_cli import kanban_db as kb, kanban_open_pr as op
 
-    where = ' AND t.' + _OPEN if only_open else ''
     for run, tid, at, data in c.execute(
             'SELECT r.id,r.task_id,r.started_at,r.metadata FROM task_runs r JOIN tasks t ON t.id=r.task_id '
-            'WHERE r.metadata IS NOT NULL' + where + ' ORDER BY r.id'):
+            f'WHERE r.metadata IS NOT NULL AND {scope} ORDER BY r.id'):
         own = kb._json_dict(data).get('own_prs')
         if own:
             for ref in op.split_fleet(op.extract_pr_refs(metadata={'own_prs': own}))[0]:
@@ -89,16 +136,108 @@ def _known(c, tid, key):
                         and not prs._implementer(c, *key))
 
 
-def _states(c, only_open):
+def _answers(path):
+    """The usable answers earlier runs kept. A line cut off by a kill is skipped, so that PR is asked again."""
+    kept = {}
+    try:
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+    except FileNotFoundError:
+        return kept
+    for line in lines:
+        try:
+            row = json.loads(line)
+            if row['state'] == 'MERGED' or row['at'] > time.time() - _RECHECK_S:
+                kept[row['repo'], row['number']] = {'state': row['state']}
+        except (ValueError, KeyError, TypeError):
+            continue
+    return kept
+
+
+def _ask(todo, rate, keep):
+    """Ask GitHub for each PR in ``todo`` at ``rate`` per minute and yield ``(key, answered)`` per request.
+
+    A failed lookup pauses every lookup, longer for each failure in a row, and goes to the back of the queue.
+    After ``_GIVE_UP`` failures in a row the rest is left for the next run.
+    """
     from hermes_cli import kanban_open_pr as op
 
-    keys = {key for tid, _, _, key in _own(c, only_open) if not _known(c, tid, key)}
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        return dict(zip(keys, pool.map(lambda key: op.query_pr_state(*key), keys)))
+    running, streak, paused_at, next_at = {}, 0, 0.0, 0.0
+    with ThreadPoolExecutor(max_workers=_WORKERS) as pool:
+        while todo or running:
+            due = next_at - time.monotonic()
+            free = todo and len(running) < _WORKERS
+            if free and due <= 0:
+                key = todo.popleft()
+                started = time.monotonic()
+                next_at = started + 60 / rate
+                running[pool.submit(op.query_pr_state, *key)] = key, started
+                continue
+            if not running:
+                time.sleep(due)
+                continue
+            for future in wait(running, timeout=due if free else None, return_when=FIRST_COMPLETED).done:
+                key, started = running.pop(future)
+                answer = future.result()
+                if answer:
+                    streak = 0
+                    keep(key, answer)
+                else:
+                    todo.append(key)
+                    if started >= paused_at:  # lookups already under way when a pause began count once
+                        paused_at = time.monotonic()
+                        pause = min(_BACKOFF_S * 2 ** streak, _BACKOFF_MAX_S)
+                        next_at = max(next_at, paused_at + pause)
+                        streak += 1
+                        if streak < _GIVE_UP:
+                            print(f'no answer for {key[0]}#{key[1]}; next lookup in {pause:g} s', file=sys.stderr)
+                yield key, bool(answer)
+            if streak >= _GIVE_UP:
+                todo.clear()
 
 
-def _owners(c, only_open, states, copy):
-    for tid, run, at, key in _own(c, only_open):
+def _states(c, scope, path, rate):
+    keys = {key for tid, _, _, key in _own(c, scope) if not _known(c, tid, key)}
+    kept = _answers(path)
+    states = {key: kept[key] for key in keys if key in kept}
+    reused, begun = len(states), time.monotonic()
+    requests, failed = Counter(), set()
+    todo = deque(sorted(keys - states.keys()))
+    if not todo:
+        print(f'lookups: asked 0, reused {reused}, failed 0')
+        return states
+    with path.open('a+b') as file:
+        if file.tell():
+            file.seek(-1, 2)
+            if file.read(1) != b'\n':
+                file.write(b'\n')
+
+        def keep(key, answer):
+            states[key] = answer
+            row = dict(repo=key[0], number=key[1], state=answer['state'], at=int(time.time()))
+            file.write(json.dumps(row).encode() + b'\n')
+            file.flush()
+
+        try:
+            for key, answered in _ask(todo, rate, keep):
+                requests[key] += 1
+                (failed.discard if answered else failed.add)(key)
+                if answered and len(states) % 100 == 0:
+                    print(f'{len(states)} of {len(keys)} PRs answered', file=sys.stderr)
+        finally:
+            left = len(keys) - len(states) - len(failed)
+            print(f'lookups: asked {len(requests)}, reused {reused}, failed {len(failed)}, not reached {left} '
+                  f'({requests.total()} requests, {time.monotonic() - begun:.0f} s)')
+    missing = sorted(keys - states.keys())
+    if missing:
+        names = ', '.join(f'{repo}#{number}' for repo, number in missing[:5])
+        raise ValueError(f'no answer from GitHub for {len(missing)} PRs ({names}{", ..." if missing[5:] else ""}); '
+                         f'no records written. The answers so far are in {path}: run the same command again to '
+                         'ask only for the missing ones')
+    return states
+
+
+def _owners(c, scope, states, copy):
+    for tid, run, at, key in _own(c, scope):
         if _known(c, tid, key):
             continue
         if not states.get(key):
@@ -226,12 +365,12 @@ def restored(c, cid, *, actor_proof=None):
     _comment(c, row, copy=False, opened=status not in ('done','archived'), local=True, journal=True, tables=tables)
 
 
-def _fill(c, only_open, states, copy, local):
+def _fill(c, scope, states, copy, local):
     from hermes_cli import kanban_db as kb
 
-    _owners(c, only_open, states, copy)
-    for tid, status, assignee, created in c.execute('SELECT id,status,assignee,created_at FROM tasks' +
-                                                   (' WHERE ' + _OPEN if only_open else '')):
+    _owners(c, scope, states, copy)
+    for tid, status, assignee, created in c.execute(
+            f'SELECT t.id,t.status,t.assignee,t.created_at FROM tasks t WHERE {scope}'):
         if status == 'review' or (status == 'running' and kb._retry_status_for_run(c, tid) == 'review'):
             _cycle(c, tid, assignee, created)
         holds = []
@@ -311,10 +450,11 @@ def _command(args):
                     c.executemany('INSERT INTO pr_links VALUES(?,?,?,?,?,?,?,?,?,?,?)',
                                   source.execute('SELECT * FROM pr_links'))
                 default = None
-            states = _states(c, args.open_cards)  # no network inside a write transaction
+            scope = _scope(args)
+            states = _states(c, scope, path.with_name(path.name + '.pr-lookups.jsonl'), args.rate)  # no network inside a write transaction
             with kb.write_txn(c):
                 before = _counts(c, default)
-                _fill(c, args.open_cards, states, copy, copy or not args.apply)
+                _fill(c, scope, states, copy, copy or not args.apply)
                 after = _counts(c, default)
         print(f"{board}: {'applied' if args.apply else 'dry run'}")
         if not copy:
@@ -322,6 +462,9 @@ def _command(args):
         for table in _TABLES:
             print(f'{table}: {before[table]} -> {after[table]} (+{after[table] - before[table]})')
         return 0
+    except KeyboardInterrupt:
+        print('records rebuild: interrupted, no records written; run the same command again to resume', file=sys.stderr)
+        return 130
     except (OSError, ValueError, sqlite3.Error) as exc:
         print(f'records rebuild: {exc}', file=sys.stderr)
         return 1
