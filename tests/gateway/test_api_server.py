@@ -247,12 +247,12 @@ class _FakeGoogleChatAdapter:
 
 
 @pytest.fixture
-def adapter():
+def adapter(home_state_db):
     return _make_adapter()
 
 
 @pytest.fixture
-def auth_adapter():
+def auth_adapter(home_state_db):
     return _make_adapter(api_key="sk-secret")
 
 

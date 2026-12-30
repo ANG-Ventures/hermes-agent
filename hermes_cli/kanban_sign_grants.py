@@ -169,8 +169,10 @@ def card_pr_keys(conn: sqlite3.Connection, task_id: str) -> set:
     row = conn.execute("SELECT result FROM tasks WHERE id = ?", (task_id,)).fetchone()
     runs = [{"summary": s, "metadata": m} for s, m in conn.execute(
         "SELECT summary, metadata FROM task_runs WHERE task_id = ? ORDER BY id", (task_id,))]
-    card = {"result": row[0] if row else None, "runs": runs}
-    return {f"{repo.lower()}#{number}" for repo, number in card_prs(card)}
+    card = {"id": task_id, "result": row[0] if row else None, "runs": runs}
+    from hermes_cli import kanban_records_prs as prs
+    refs = card_prs(card, read_rows=lambda tid: prs.prs_for_card(tid, open_only=False, conn=conn))
+    return _pr_keys(f"{repo}#{number}" for repo, number in refs)
 
 
 def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_id: Optional[str] = None,
@@ -181,6 +183,15 @@ def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_
     profiles = sorted({str(p).strip() for p in profiles or () if str(p).strip()})
     if not profiles:
         return set()
+    from hermes_cli import record_switch
+    from hermes_cli.kanban_open_pr import compare_prs
+
+    candidates = set(candidates or ())
+    mode = record_switch.mode("prs")
+    if mode != "off":
+        typed = _row_authored(conn, profiles, task_id, candidates)
+        if mode == "on":
+            return typed
     marks = ",".join("?" * len(profiles))
     out: set = set()
     if task_id:
@@ -193,6 +204,27 @@ def authored_pr_keys(conn: sqlite3.Connection, profiles: Iterable[str], *, task_
                 f"SELECT metadata FROM task_runs WHERE profile IN ({marks}) AND metadata LIKE ?",
                 (*profiles, f"%{number}%")):
             out |= _run_meta_pr_keys(meta) & {key}
+    if mode == "shadow":
+        compare_prs(task_id or sorted(candidates), "authored", out, typed)
+    return out
+
+
+def _row_authored(conn, profiles, task_id, candidates):
+    from hermes_cli import kanban_db as kb, kanban_records_prs as prs
+    from hermes_cli.kanban_pr_gate import parse_pr_refs
+
+    rows = prs.prs_for_card(task_id, open_only=False, conn=conn) if task_id else []
+    for key in candidates:
+        for ref in parse_pr_refs(key, default_repo=None):
+            rows.extend(prs.cards_for_pr(ref.repo, ref.number, open_only=False, conn=conn))
+    out = set()
+    for row in rows:
+        # A transfer ends ownership, not authorship. Repeated handbacks do
+        # not replace the link's run id, so protect later authors as well.
+        if row.role != prs.IMPLEMENTS or row.end_reason == "mistake":
+            continue
+        if any(run.profile in profiles for run in kb.list_runs(conn, row.task_id)):
+            out.add(f"{row.repo}#{row.number}")
     return out
 
 

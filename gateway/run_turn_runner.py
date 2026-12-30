@@ -88,12 +88,6 @@ def _renders_exec_approval_buttons(adapter_cls: type) -> bool:
     return getattr(adapter_cls, "send_exec_approval", None) is not None
 
 
-# Rendered on a native clarify card whose wait ended without a click (mirrors the notice the
-# Slack click handler shows on a dead entry).
-def _clarify_expired_notice() -> str:
-    return t("gateway.clarify.expired")
-
-
 # run_conversation result keys the gateway projection carries verbatim so a finite viewer's
 # `-z --usage-file` ledger (hermes_cli/oneshot._USAGE_KEYS) reads what the in-process path did.
 _LEDGER_PASSTHROUGH_KEYS = (
@@ -942,10 +936,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         return post_ask(self, questions)
 
     def _ask_clarify_question(self, question, choices, multi_select, rearm: bool = True) -> tuple[str, bool]:
-        """One card: register, send, wait, then retire it (no answer) or re-arm (answer).
+        """One card: register, send, wait, then retire it and re-arm (answer).
         Returns ``(response, answered)``; the caller decides what "no answer" means."""
         from gateway.run_turn_runner_clarify_delivery import (
-            UNDELIVERED_NO_SURFACE, _clarify_send_then_wait, deliver_clarify, text_fallback_coro)
+            UNDELIVERED_NO_SURFACE, _clarify_send_then_wait, deliver_clarify, retire_card, text_fallback_coro)
         from approval import clarify_gateway as clarify_mod, gate
         import uuid
         ctx = self._ctx
@@ -1013,15 +1007,9 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
             settle_prompt(authority, session_id, clarify_id)  # the wait ended: a later owner must not restore it
         # Branch on the explicit flag, never on the text: a real answer can start with '[' (a
         # "[A] staging" label, "[urgent] ..." free text) and must not be mistaken for a sentinel.
-        if not answered:
-            # No answer arrived (timeout, /new, run end): retire the native card so it stops
-            # looking answerable. Adapters without a persistent card have no such method.
-            retire = getattr(type(adapter), "retire_clarify_card", None)
-            if callable(retire):
-                self._schedule(
-                    retire(adapter, clarify_id, _clarify_expired_notice()),
-                    "Clarify card retire failed to schedule")
-        elif rearm:
+        if (retired := retire_card(adapter, clarify_id, response, answered)) is not None:
+            self._schedule(retired, "Clarify card retire failed to schedule")
+        if answered and rearm:
             # Reopen typing IMMEDIATELY, not on the LLM's first post-answer token (native streaming
             # otherwise re-seeds lazily on the first delta: ~48s of dead air). request_reopen_seed is
             # a no-op outside the reopen-pending native state.
@@ -1454,8 +1442,8 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                 kwargs["relay_metadata"] = api['relay_metadata']  # main: api_server forwards body.metadata
             if _accepts_keyword(agent.run_conversation, "turn_author"):
                 # Sent on every transport: a provider gating durable writes needs the bot flag in a DM too.
-                from gateway.inbound_record import turn_author
-                kwargs["turn_author"], agent._turn_authored = turn_author(api, ctx.source)
+                from gateway.inbound_record import turn_author, turn_writers
+                (kwargs["turn_author"], agent._turn_authored), (agent._turn_parts, agent._turn_shared) = turn_author(api, ctx.source), turn_writers(ctx.source)
             if ctx.title_user_message is not None:
                 kwargs["title_user_message"] = ctx.title_user_message
             if persist_user_message is not None:

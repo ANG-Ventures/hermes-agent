@@ -292,6 +292,7 @@ class MemoryManager:
         # construction path keeps writing.
         self._agent_context = "primary"
         self._chat_type = ""  # of the chat this agent answers in; "" outside a messaging chat
+        self._chat_shared = False  # a turn said several people write there: a group DM has chat_type "dm"
         self._history: SessionHistory | None = None
         self._cron_retention = CronRunRetention()  # a quiet cron run hands nothing over (memory_cron_retention)
         self._tool_call_keywords_cache: dict[int, Optional[frozenset[str]]] = {}
@@ -325,7 +326,7 @@ class MemoryManager:
         provider to keep. Asked at every hand-off, so an edit of the config reaches running chats. Recall is not
         gated, nor is a save the agent makes with a memory tool. The config is the bound profile's: a caller may name
         that profile by its secret scope alone (``caller_scope``), with the process's own home still active."""
-        return self._chat_type not in ("", "dm") and not in_owner_home(self._bound_scope, group_memory_capture)()
+        return (self._chat_shared or self._chat_type not in ("", "dm")) and not in_owner_home(self._bound_scope, group_memory_capture)()
 
     def _tool_call_keywords(self, provider: MemoryProvider) -> Optional[frozenset[str]]:
         """The keywords ``provider.handle_tool_call`` declares; None when it takes any (``**kwargs``, or
@@ -614,18 +615,22 @@ class MemoryManager:
     def sync_all(self, user_content: str, assistant_content: str, *, session_id: str = "",
                  messages: Optional[list[dict[str, Any]]] = None,
                  turn_author: Optional[dict[str, Any]] = None,
-                 turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None) -> None:
+                 turn_user_at: Optional[float] = None, turn_is_machinery: Optional[bool] = None,
+                 turn_speakers: Optional[list[dict[str, Any]]] = None, turn_shared: Optional[bool] = None) -> None:
         """Sync a completed turn to all providers on the background worker.
 
         Never inline: a provider's ``sync_turn`` may block for minutes, which kept ``run_conversation``
         open after the user saw the response. The single worker also serializes writes (turn N before N+1).
-        ``turn_author``, ``turn_user_at`` (when this turn's user message arrived) and ``turn_is_machinery`` (the
-        runtime wrote the user side, not ``turn_author``) reach only providers whose ``sync_turn`` accepts them.
+        ``turn_author``, ``turn_user_at`` (when this turn's user message arrived), ``turn_is_machinery`` (the
+        runtime wrote the user side, not ``turn_author``), ``turn_speakers`` (``agent.turn_author.turn_speakers``:
+        each message of a user side that several people of a shared chat wrote) and ``turn_shared`` (several people
+        write in the chat, a group DM's too) reach only providers whose ``sync_turn`` accepts them.
 
         Everything forwarded is provider egress: turn strings, the author's name and id AND the ``messages`` transcript slice
         (tool outputs included) go through ``_redact_for_provider`` so secrets are never archived
         verbatim in a provider's store (#115104).
         """
+        self._chat_shared = self._chat_shared or bool(turn_shared)
         if self._fork_turn_hooks_suppressed() or not self._cron_retention.admit_turn(assistant_content):
             return
         providers = list(self._providers)
@@ -633,14 +638,17 @@ class MemoryManager:
         if not clean_user_content or not self._owner_allows("sync_turn") or self._group_chat_kept_out():
             return
         redacted_messages = None  # never the raw transcript
+        if turn_speakers:
+            turn_speakers = [{**s, "text": self._strip_skill_scaffolding(s["text"]) or ""} for s in turn_speakers]
+        labels = (turn_author, turn_speakers)
         if messages is not None and any(self._may_take_messages(p) for p in providers):
-            clean_user_content, assistant_content, redacted_messages, turn_author = _redact_for_provider(
-                clean_user_content, assistant_content, messages, labels=(turn_author,))
+            clean_user_content, assistant_content, redacted_messages, turn_author, turn_speakers = _redact_for_provider(
+                clean_user_content, assistant_content, messages, labels=labels)
         else:
-            clean_user_content, assistant_content, turn_author = _redact_for_provider(
-                clean_user_content, assistant_content, unsent=messages, labels=(turn_author,))
+            clean_user_content, assistant_content, turn_author, turn_speakers = _redact_for_provider(
+                clean_user_content, assistant_content, unsent=messages, labels=labels)
         optional_kwargs = {"messages": redacted_messages, "turn_author": turn_author, "turn_user_at": turn_user_at,
-                           "turn_is_machinery": turn_is_machinery}
+                           "turn_is_machinery": turn_is_machinery, "turn_speakers": turn_speakers, "turn_shared": turn_shared}
 
         def _sync(provider: MemoryProvider) -> None:
             kwargs: dict[str, Any] = {"session_id": session_id}

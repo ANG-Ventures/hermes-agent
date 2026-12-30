@@ -1113,12 +1113,20 @@ def refuse_if_held(conn, task_id: str) -> None:
     if not enabled():
         return
     row = conn.execute("SELECT origin_host, status, body FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    origin = row[0] if row is not None else None
+    if row is None:
+        return
+    origin, body = row[0], row[2] or ""
+    from hermes_cli import kanban_db_attrs as attrs, kanban_records as records, record_switch
+    if row[1] != "review" and record_switch.mode("placement") == "on":
+        try:   # the declarations the dispatcher routed by (kanban_db_dispatch._PlacementRow)
+            body = attrs.placement_lines(attrs.requirements(conn, task_id))
+        except records.RecordsUnreadable:
+            raise PauseHeld(str(origin or "unset"), "attrs_unreadable", task_id) from None
     if not origin:
         return
     # A review opener keeps the origin-keyed hold (body=None): a review run needs the checkout its PR work lives in.
     # Any other claim is scoped by the card's pin (t_72362742) and, with soft release, its hard needs (t_05d03cc4).
-    verdict = decide(origin, task_id, {}, body=None if row[1] == "review" else (row[2] or ""), conn=conn)
+    verdict = decide(origin, task_id, {}, body=None if row[1] == "review" else body, conn=conn)
     if verdict is not None and verdict[0] == "wait":
         # A soft-release hold appends `` needs <what>)``; the id is what precedes it (Prism aa3d4ed90b2c).
         manifest_id = verdict[1].split(" needs ", 1)[0].split(":", 1)[1].rstrip(")")

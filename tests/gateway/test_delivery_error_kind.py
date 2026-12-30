@@ -185,6 +185,8 @@ async def test_deferred_timer_sends_once_across_second_restart(monkeypatch, kind
     _execute("UPDATE delivery_obligations SET updated_at=updated_at-186")
     runner._flood_redelivery_wakes["slack", "default"].set()
     await asyncio.wait_for(timer, timeout=10)
+    # The timer's pass hands the row to its chat's own task (#2159); wait for that send too.
+    await asyncio.wait_for(asyncio.gather(*runner._chat_resends.lines.values()), timeout=10)
     adapter.send.assert_awaited_once()
     row = read("ob-1")
     assert row["state"] == "delivered" and row["attempts"] == dl.MAX_ATTEMPTS

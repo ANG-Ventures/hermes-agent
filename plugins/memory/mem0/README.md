@@ -135,8 +135,48 @@ The surface is the platform's label. The sender is the display name the platform
 merged from several people's messages names them all. Examples:
 `Telegram, sender Dana`, `Slack, sender U0123`, `Slack, bot Relay`, `Local session at the machine, the owner`,
 `Telegram, sender not known`. A turn the gateway started itself (a finished process, a scheduled wake) reads
-`Telegram, automatic notice, not a person's words`. Read when a provider is built (a new session). Turns stored before keep
-their text, and `memory_conclude` saves get no such line.
+`Telegram, automatic notice, not a person's words`. In a merged turn a bot is `bot Relay` behind the people:
+`Telegram, sender Dana and bot Relay`. A name is shown as its owner chose it: somebody called `Lee and Dana` reads as two
+people.
+
+In a shared chat (anything but a DM of one person) the text of each message is a block: every line of it starts with
+`> `, so nothing a person writes can read as a name, as the first line or as somebody else's message. One person's turn is
+`user: > I ordered gloves`. When several wrote, each message stands behind its writer's name: `user: Dana: > I ordered
+gloves`, then `Lee: > please order masks`. Messages the queue merged into one turn (`queue_release_mode: merged`, a photo
+burst) are the exception: they are one block behind all the names, and who wrote which part is not recorded. In front of a
+block a name keeps only its letters, digits, emoji and usual name marks. In a DM of one person the text is stored as he
+wrote it, without names or `> `. Neither the names nor the `> ` count toward the
+16,000-character limit of a captured turn.
+
+A group DM is a shared chat: Slack's, and a Matrix room without a name that has more than two members or whose member count
+is not known, and a Buzz DM that `buzz dms list` names more than one other participant of. Some Buzz relays return an empty
+list there; such a DM is stored as one person's. A chat behind the relay connector counts as a group DM when the connector
+sends `shared_session`. A turn the gateway starts itself in a group DM knows it once somebody has written there.
+
+In a shared chat somebody else may write while a turn runs. What happens then depends on `display.busy_input_mode`:
+
+- `queue`: that message becomes its own turn, under its sender's name.
+- `steer`: a message the running turn did not read becomes the next turn, under its own sender's name. **One the turn
+  did read is in no document**, with the setting on or off.
+- `interrupt` (the default): it depends on what the turn is doing when the message comes.
+  - The model is answering: the message corrects the running turn, and one document holds both. The first line names
+    everyone, and the correction says when it came: `Lee, during the turn: > please order masks`. A correction by the
+    turn's own sender adds no names. Two accounts whose display names look alike (`Sam` and `Sam!`) get their ids
+    behind it (`Sam (U1)`).
+  - A tool is running: the message is handed over as in `steer`. **Once the turn has read it, it is in no document.**
+  - The turn runs in the Codex app-server: the message goes to Codex directly and is in no document.
+
+A message the running turn did not read keeps its sender when the gateway restarts before its turn runs. An automatic
+notice that was handed back unread is stored as a notice.
+
+Text that a Desktop or API client writes, into a running turn or into an idle chat, carries no sender. In a shared chat it
+is `an unknown sender`'s (a turn of nothing else: `sender not known`); in a DM of one person it counts as the one person's.
+
+Before hermes-agent had this (t_cca42d0c, 2026-12-29) `steer` and `interrupt` always stored the second person's words
+under the first one's name in a shared chat. A gateway still on an older build needs `queue`.
+
+The setting is read when a provider is built (a new session). Turns stored before keep their text, and `memory_conclude`
+saves get no such line.
 
 **What a background review may save.** Three `mem0.json` keys, read when a provider is built. All leave today's behaviour
 when absent, and none touches a foreground save or a replayed fact.

@@ -2,20 +2,31 @@
 from __future__ import annotations
 
 import sqlite3
+import time
+from pathlib import Path
+from typing import Optional
 
 from hermes_cli import kanban_records as _krec, record_switch
+
+
+# A connection keeps its answer this long. No dispatcher tick is shorter (kanban.dispatch_interval_seconds, floor 1 s),
+# so a connection that never ticks (linear-watch holds one for days) follows a flipped switch within a tick too.
+_LANDING_AGE_S = 1.0
 
 
 def _landing_mode(conn, *, refresh=False) -> str:
     # Read batches start at connection open or recompute_ready. A write_txn
     # has its own clock: never reuse a pre-lock decision for the locked recheck.
-    batch = getattr(conn, "txn_clock", None) if conn is not None and conn.in_transaction else conn
-    cached = getattr(batch, "_landing_mode", None)
-    if not refresh and cached is not None:
+    in_txn = conn is not None and conn.in_transaction
+    batch = getattr(conn, "txn_clock", None) if in_txn else conn
+    cached, read_at = getattr(batch, "_landing_mode", ("off", None))
+    now = time.monotonic()
+    # One transaction keeps one answer, however long it runs.
+    if not refresh and read_at is not None and (in_txn or now - read_at < _LANDING_AGE_S):
         return cached
     mode = record_switch.mode("landing")
     if hasattr(batch, "__dict__"):
-        vars(batch)["_landing_mode"] = mode
+        vars(batch)["_landing_mode"] = (mode, now)
     return mode
 
 
@@ -23,9 +34,10 @@ def _landing_on(conn, *, refresh=False) -> bool:
     return _landing_mode(conn, refresh=refresh) == "on"
 
 
-def unreleased_sql(conn=None) -> str:
-    """Additional gate predicate for task_links AS l. Keep raw links for provenance and placement."""
-    if not _landing_on(conn):
+def unreleased_sql(conn=None, *, home: Optional[Path] = None) -> str:
+    """Additional gate predicate for task_links AS l. Keep raw links for provenance and placement.
+    ``home``: the root that owns ``conn``'s board, when it is not this process's own."""
+    if not (_landing_on(conn) if home is None else record_switch.mode("landing", home=home) == "on"):
         return ""
     return (" AND (l.kind IS NOT 'after-merge' OR NOT EXISTS (SELECT 1 FROM task_link_releases r "
             "WHERE r.parent_id=l.parent_id AND r.child_id=l.child_id AND r.released_why NOT LIKE 'shadow:%'))")

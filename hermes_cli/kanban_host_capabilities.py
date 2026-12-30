@@ -706,9 +706,13 @@ def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap, *,
         for s in attached:
             for c in cmap.index.get(skill_key(s), ()):
                 reqs.append(Requirement(cap_of(c), HARD, SKILL, s))
+    # ``ssh <alias> ... sudo`` on an alias a capability serves (t_79c2259b): HARD, like a declared word, because
+    # the work cannot run without that access. It is read from the command, so rows never replace it.
+    access = [Requirement(cap_of(cap), HARD, ACCESS, f"ssh-root:{alias}") for alias, cap in ssh_root_hits(body, cmap)]
     if requirements is not None:
         # Named skills are soft; attached skills above always use this tick's index.
         reqs.extend(Requirement(cap_of(w), SOFT, NAMED_SKILL, w) for w in requirements.soft)
+        reqs.extend(access)
         return reqs, none
     if cmap.index_error is None:
         # Skill names are case-insensitive everywhere in the fleet: the cheap
@@ -722,10 +726,7 @@ def derive(body: Optional[str], skills: Iterable[str], cmap: CapabilityMap, *,
             if name in listed or _named_skill_re(name).search(text):
                 for c in caps:
                     reqs.append(Requirement(cap_of(c), SOFT, NAMED_SKILL, name))
-    for alias, cap in ssh_root_hits(body, cmap):
-        # ``ssh <alias> ... sudo`` on an alias a capability serves (t_79c2259b): HARD, like a
-        # declared word, because the work cannot run without that access.
-        reqs.append(Requirement(cap_of(cap), HARD, ACCESS, f"ssh-root:{alias}"))
+    reqs.extend(access)
     seen = set()
     for cap, rx in cmap.sniff:
         if cap in seen:

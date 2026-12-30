@@ -5903,6 +5903,7 @@ class GatewayRunner(
         source: Any = None,
         *,
         reason: Optional[str] = None,
+        writers: Optional[dict[str, Any]] = None,
     ) -> bool:
         """Spool a follow-up the draining gateway cannot run; next boot replays it.
 
@@ -5915,6 +5916,9 @@ class GatewayRunner(
         not the derived ``pending`` string, so the boot replay is the same
         event that was parked. An event with a field that cannot be stored
         durably is refused and logged as lost by field name.
+
+        ``writers`` (``inbound_record.leftover_writers``) says who wrote an
+        eventless ``pending``: ``source`` names only the turn's opener.
         """
         from gateway.fork_ext.restart_followups import (
             admission_fields,
@@ -5963,6 +5967,7 @@ class GatewayRunner(
                 text = pending
         else:
             text = pending if isinstance(pending, str) else ""
+            fields = writers or None
         src = getattr(pending_event, "source", None) or source
         src_dict = None
         try:

@@ -1,4 +1,4 @@
-"""D2: project park events into task_waits. Read and settle explicit park waits and track ready-card spawn holds."""
+"""D2: project park and review events into task_waits. Read and settle explicit park waits and track ready-card spawn holds."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -142,7 +142,9 @@ def open_wait(conn: sqlite3.Connection, task_id: str, *, scope: str, kind: str, 
               on_actor: Optional[str] = None, release_by: str = "auto", due_at: Optional[int] = None,
               resume_status: Optional[str] = None, reason: Optional[str] = None, source: str = "declared",
               event_id: Optional[int] = None, run_id: Optional[int] = None, opened_by: Optional[str] = None) -> int:
-    target = _target(kind, target)
+    # A review can precede PR publication or have no PR at all. Keep declared specs strict.
+    if not (source in ('event', 'backfill') and scope == 'review' and _ONLY_SCOPE.get(kind) == scope and target is None):
+        target = _target(kind, target)
     if scope not in SCOPES or release_by not in RELEASE_BY:
         raise WaitRefused(f"unknown scope {scope!r} or release_by {release_by!r}")
     if _ONLY_SCOPE.get(kind, scope) != scope:
@@ -339,6 +341,108 @@ def _open(conn, task_id, specs, data, event_id, run_id, source):
                          (event_id, wid))
 
 
+def card_turn(conn: sqlite3.Connection, task_id: str) -> Optional[Wait]:
+    return next(iter(open_waits(conn, task_id, scope='review')), None)
+
+
+def _review_prs(conn, args):
+    first = {}
+    for tid, repo, number, ended in conn.execute(
+            "SELECT task_id,repo,number,ended_at FROM card_prs WHERE role='implements' "
+            "AND (ended_at IS NULL OR end_reason='merged') "
+            "AND task_id IN (SELECT value FROM json_each(?)) "
+            "ORDER BY ended_at IS NOT NULL,id", args):
+        first.setdefault(tid, (repo, number, ended))
+    return first
+
+
+def _approved(conn, task_id, repo, number):
+    from hermes_cli import kanban_records_reviews as reviews
+
+    # D1 clears the head when an approval is invalidated by its own comment.
+    verdict = conn.execute(
+        "SELECT v.verdict,v.head_sha,c.id,c.open_event,c.opened_at FROM pr_verdicts v "
+        "JOIN review_cycles c ON c.id=v.cycle_id AND c.task_id=v.task_id "
+        "WHERE v.task_id=? AND c.closed_at IS NULL AND v.verdict IN ('approve','changes_requested') "
+        "AND (? IS NULL OR (v.repo IS NULL AND v.number IS NULL) OR (v.repo=? AND v.number=?)) "
+        "ORDER BY v.id DESC LIMIT 1", (task_id, repo, repo, number)).fetchone()
+    if not verdict or verdict[0] != 'approve' or not verdict[1]:
+        return False
+    # A switch-off or raw exit can leave D1's cycle open. Use its read-only
+    # episode checks, never its mutating cycle repair during a preview.
+    seen = reviews._seen(conn, task_id)
+    after = verdict[3] or 0
+    return not (reviews._ended_by_event(conn, task_id, after, seen.event)
+                or reviews._entered_again(conn, task_id, after, seen.event)
+                or reviews._ended_raw(conn, task_id, verdict[2:], seen))
+
+
+def _review_spec(conn, task_id, reviewer, prs):
+    from hermes_cli.kanban_db import is_review_hold_assignee
+
+    repo, number, ended = prs.get(task_id, (None, None, None))
+    target = f'{repo}#{number}' if repo else None
+    if ended is not None and conn.execute(
+            "SELECT 1 FROM close_conditions WHERE task_id=? AND kind='evidence' AND state='open'",
+            (task_id,)).fetchone():
+        return 'live_evidence', target, None
+    # After merge the review lane owns final closure, not the lander.
+    if ended is None and _approved(conn, task_id, repo, number):
+        return 'land', target, None
+    if is_review_hold_assignee(reviewer):
+        return 'checks', target, None
+    return 'verdict', target, reviewer
+
+
+def _review(conn, task_id, status, *, apply, event_id=None, run_id=None, reviewer=None, prs=None):
+    from hermes_cli import kanban_db as kb
+
+    current = open_waits(conn, task_id, scope='review')
+    if status != 'review' and not (status == 'running' and kb._retry_status_for_run(conn, task_id) == 'review'):
+        # An operator can declare a verdict before review. Absence of a review
+        # episode is not an exit; only release the projection on ordinary repair.
+        if status is not None:
+            current = [w for w in current if w.source != 'declared']
+        if not current:
+            return False
+        if apply:
+            close_waits(conn, task_id, ids=[w.id for w in current], state='released')
+        return True
+    if reviewer is None:
+        task = kb.get_task(conn, task_id)
+        if task is None:
+            return False
+        reviewer = task.assignee
+    if prs is None:
+        prs = _review_prs(conn, (json.dumps([task_id]),))
+    spec = _review_spec(conn, task_id, reviewer, prs)
+    if len(current) == 1 and (current[0].kind, current[0].target, current[0].on_actor) == spec:
+        return False
+    if apply:
+        if current:
+            close_waits(conn, task_id, scope='review', state='satisfied')
+        kind, target, actor = spec
+        open_wait(conn, task_id, scope='review', kind=kind, target=target, on_actor=actor,
+                  source='event' if event_id is not None else 'backfill', event_id=event_id, run_id=run_id)
+    return True
+
+
+def _repair_reviews(conn, candidates, apply):
+    from hermes_cli import kanban_db as kb
+
+    if candidates is None:
+        cards = {task.id: task for status in ('review', 'running') for task in kb.list_tasks(conn, status=status)}
+        candidates = {w.task_id for w in find_open(conn, scope='review') if w.source != 'declared'} - cards.keys()
+    else:
+        cards = {}
+    for tid in candidates:
+        if task := kb.get_task(conn, tid):
+            cards[tid] = task
+    prs = _review_prs(conn, (json.dumps(list(cards)),)) if cards else {}
+    return [tid for tid, task in sorted(cards.items())
+            if _review(conn, tid, task.status, apply=apply, reviewer=task.assignee, prs=prs)]
+
+
 def open_overlap(conn, task_id, event_id, data):
     # Supersede the previous event; each matched card is a distinct target.
     hits = data.get('overlaps')
@@ -478,6 +582,8 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
         automatic = [w.id for w in park(conn, task_id) if w.kind == 'breaker' and w.release_by == 'auto']
         if automatic:
             close_waits(conn, task_id, ids=automatic, state='released', closed_by='assigned')
+    _review(conn, task_id, None if kind == 'changes_requested' else status, apply=True,
+            event_id=event_id, run_id=run_id, reviewer=data.get('reviewer') if kind == 'review_requested' else None)
     if status != 'ready':
         close_waits(conn, task_id, scope='spawn', state='released')
     if status not in PARKED and status != 'triage':
@@ -499,7 +605,14 @@ def _event(conn, task_id, kind, data, event_id, run_id, landing):
             close_waits(conn, task_id, scope='park', state='withdrawn',
                         ids=[wait.id for wait in park(conn, task_id) if wait.id != wid])
             return
-        close_waits(conn, task_id, scope='park', state='withdrawn')
+        carried = set(data.get('carried_wait_ids', ())) if kind == 'schedule_wake_set' else set()
+        if carried:
+            parked = open_waits(conn, task_id, scope='park')
+            retained = {(w.kind, w.target, w.due_at) for w in parked if w.id in carried}
+            specs = [spec for spec in specs if spec not in retained]
+            close_waits(conn, task_id, state='withdrawn', ids=[w.id for w in parked if w.id not in carried])
+        else:
+            close_waits(conn, task_id, scope='park', state='withdrawn')
         _open(conn, task_id, specs, data, event_id, run_id, 'declared' if data.get('waits') else 'event')
 
 
@@ -555,9 +668,13 @@ def _repair(conn, task_id, status, body, waits, *, apply):
     settled = set()
     for wid, name, origin, opened, state, target, due, writer, closer, release_by, opener in waits:
         stale = origin != eid if origin is not None else audit and opened < audit[0]
+        # A reschedule changes the deadline, not the origin of retained predicates.
+        carried = kind == 'schedule_wake_set' and wid in data.get('carried_wait_ids', ())
+        if carried:
+            stale = False
         if state != 'open':
             # A deliberate close is not a hole. Never resurrect a predicate from this park.
-            if closer != 'wait_reconcile' and not stale and (origin is not None or (eid is None and audit)):
+            if closer != 'wait_reconcile' and not stale and (carried or origin is not None or (eid is None and audit)):
                 missing.discard((name, target, due))
                 if closer == 'pr_gate' and state == 'satisfied':
                     settled.add((name, target, due))
@@ -608,10 +725,11 @@ def reconcile(conn, candidates=None, *, apply=True):
             "WHERE w.scope='park' AND t.status IN ('blocked','scheduled','triage')"
             " AND (?1 IS NULL OR w.task_id IN (SELECT value FROM json_each(?1)))", args):
         by_card.setdefault(tid, []).append(wait)
-    return stale + [tid for tid, status, body in conn.execute(
+    parked = stale + [tid for tid, status, body in conn.execute(
         "SELECT id,status,body FROM tasks WHERE status IN ('blocked','scheduled','triage')"
         " AND (?1 IS NULL OR id IN (SELECT value FROM json_each(?1))) ORDER BY id", args)
         if _repair(conn, tid, status, body, by_card.get(tid, ()), apply=apply)]
+    return list(dict.fromkeys(parked + _repair_reviews(conn, candidates, apply)))
 
 
 def pending_repairs(conn):

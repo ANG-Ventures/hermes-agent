@@ -7,7 +7,7 @@ methods so a subclass (the local session adapter) can opt out of ledgering.
 """
 import asyncio
 import logging
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional
 
@@ -24,6 +24,15 @@ def reply_still_sending(adapter: Any, session_key: str) -> bool:
     return sender is not None and not sender.done() and sender is not asyncio.current_task()
 
 
+async def run_to_end(update: Awaitable[None]) -> None:
+    """Finish a ledger update of a cancelled sender: a teardown right behind a /stop cancels the sender again, and must
+    not leave the stopped reply's rows owed to the next boot. The caller raises the first cancel afterwards."""
+    task = asyncio.ensure_future(update)
+    while not task.done():
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait({task})
+
+
 async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_content: str,
                          send: Callable[[Any, Optional[str], dict[str, Any]], Awaitable[Any]], *,
                          metadata: Optional[dict[str, Any]] = None,
@@ -33,17 +42,23 @@ async def ledger_bracket(adapter: Any, event: Any, session_key: str, text_conten
     would have no tenant to send to."""
     delivery_adapter = adapter._final_delivery_adapter(event.source)
     send_metadata = delivery_adapter._final_delivery_metadata(event.source, metadata or {})
-    obligation_id = await adapter._record_delivery_obligation(
+    recording = asyncio.ensure_future(adapter._record_delivery_obligation(
         event, session_key, text_content, delivery_adapter, is_ephemeral_response,
-        routing_metadata=send_metadata)
+        routing_metadata=send_metadata))
     try:
+        obligation_id = await asyncio.shield(recording)
         result = await send(delivery_adapter, obligation_id, send_metadata)
     except asyncio.CancelledError as cut:
-        # /stop and /new: nothing is owed any more, or the next boot would send the reply the user stopped. Any
-        # other cancel leaves the row for that boot.
-        if obligation_id is not None and USER_STOP in cut.args:
-            await adapter._finalize_delivery_obligation(
-                obligation_id, SimpleNamespace(success=True), event, delivery_adapter)
+        # /stop and /new: nothing is owed any more, or the next boot would send the reply the user stopped. A cancel
+        # does not end the thread that writes the row, so let it land first. Any other cancel leaves the row for that
+        # boot, as far as it was written.
+        if USER_STOP in cut.args:
+            await run_to_end(recording)
+            if (stopped := recording.result()) is not None:
+                await run_to_end(adapter._finalize_delivery_obligation(
+                    stopped, SimpleNamespace(success=True), event, delivery_adapter))
+        else:
+            recording.cancel()
         raise
     if obligation_id is not None:
         await adapter._finalize_delivery_obligation(obligation_id, result, event, delivery_adapter)
@@ -148,8 +163,10 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
         _ledger_id = getattr(event, "ledger_message_id", None)
         if _ledger_id is None:
             _ledger_id = getattr(event, "message_id", "")
+        attachment = (routing_metadata or {}).get("attachment")
+        from gateway.platforms.base_attachment_ledger import attachment_ref
         obligation_id = compute_obligation_id(
-            session_key, str(_ledger_id or ""), text_content)
+            session_key, str(_ledger_id or ""), attachment_ref(attachment) if attachment else text_content)
         await asyncio.to_thread(
             record_obligation, obligation_id=obligation_id, session_key=session_key,
             platform=str(getattr(source.platform, "value", source.platform)),
@@ -157,7 +174,7 @@ async def record_final_obligation(adapter: Any, event: Any, session_key: str, te
             content=text_content,
             adapter_profile=getattr(delivery_adapter, "_owner_profile", None),
             routing_metadata=routing_metadata)
-        if "attachment" not in (routing_metadata or {}):  # one waits its turn (``base_attachment_ledger``)
+        if not attachment:  # one waits its turn (``base_attachment_ledger``)
             await asyncio.to_thread(mark_attempting, obligation_id)
         return obligation_id
     except Exception:

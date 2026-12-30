@@ -16,9 +16,16 @@ the steer row the agent writes (``steer_display_metadata``, t_b8fbfc54); a row b
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Any, NamedTuple
+
+from agent.interrupt_control import steer_senders
+from agent.turn_author import NOTICE, UNKNOWN, joined_names, joint_senders, sender_names
+from gateway.run_status_filter import status_chat_type
+
+logger = logging.getLogger(__name__)
 
 KEY = "inbound_record"
 # Telegram ``Message`` media attributes, checked in order; the first one present names the record's ``kind``.
@@ -99,6 +106,7 @@ def mark_merged(target: Any, *others: Any) -> None:
             who = {getattr(e, "user_id", None) or getattr(getattr(e, "source", None), "user_id", None) for e in (target, *others)}
             typed = len(who) == 1 and None not in who and all(p and not any(s[1] for s in p) for p in parts)
             target._said = tuple(s for p in parts for s in p or ()) if typed else ()
+        target._parts = None   # its text is no longer the joined steers
         target._senders = tuple(dict.fromkeys(s for e in (target, *others) for s in _senders(e)))
     except Exception:
         pass
@@ -109,8 +117,8 @@ def mark_merged(target: Any, *others: Any) -> None:
 
 
 def _senders(event: Any) -> tuple:
-    """``(id, name)`` of everyone whose words *event* holds: its own sender, or those of the batch it became. The
-    sender rides on the event, else its source (a shared observed-group source has no user)."""
+    """Everyone whose words *event* holds, ``(id, name)`` or a bot's ``(id, name, True)``: its own sender, or those of
+    the batch it became. The sender rides on the event, else its source (a shared observed-group source has no user)."""
     if batch := getattr(event, "_senders", None):
         return tuple(map(tuple, batch))   # lists when the event was replayed after a restart
     source = getattr(event, "source", None)
@@ -118,14 +126,74 @@ def _senders(event: Any) -> tuple:
     sender_id, name = getattr(who, "user_id", None) or None, getattr(who, "user_name", None) or None
     if name is None and sender_id is not None and sender_id == getattr(source, "user_id", None):
         name = getattr(source, "user_name", None) or None
-    return ((sender_id, name),)
+    return (_sender(source, sender_id, name),)
+
+
+def _sender(source: Any, sender_id: Any, name: Any) -> tuple:
+    """One sender of ``_senders``. ``is_bot`` is the flag of *source*'s own user."""
+    is_bot = bool(getattr(source, "is_bot", False)) and getattr(source, "user_id", None) in (None, sender_id)
+    return (sender_id, name, True) if is_bot else (sender_id, name)
+
+
+def steering(event: Any, internal: bool) -> Any:
+    """``interrupt_control.steer_senders`` of the words *event* steers into a running turn: unknown without an event."""
+    return steer_senders(NOTICE if internal else _senders(event))
+
+
+def shared_chat(source: Any) -> bool:
+    """Whether several people write in *source*'s chat, also in one its adapter keys ``dm`` (a Slack group DM)."""
+    return (status_chat_type(source) or "dm") != "dm"
+
+
+def drained_words(attrs: dict, text: str) -> Any:
+    """``(senders, text)`` of each message in *text*, the agent's last steer drain: read off the drained parts, never by
+    matching words, which two people may share. None for a drain that kept no parts (a stand-in agent)."""
+    drained, parts = attrs.get("_steer_last_drain") or (None, None)
+    return tuple(w for part in parts for w in part.words or ((part.senders, part.text),)) if parts and drained == text else None
+
+
+def leftover_writers(meta: Any, source: Any) -> dict[str, Any]:
+    """The ``MessageEvent`` fields that say who wrote the turn an unread steer becomes. None of them (it is *source*'s own
+    user's) in a DM of one person. In a ``shared_chat`` words nobody recorded a sender for are an unknown sender's, and
+    notices alone are nobody's (``NOTICE``)."""
+    if not shared_chat(source):
+        return {}
+    words = getattr(meta, "words", None) or ()
+    return {"_senders": joint_senders(who for who, _text in words) or UNKNOWN, "_parts": words}
+
+
+def client_writers(source: Any, text: Any) -> dict[str, Any]:
+    """The ``MessageEvent`` fields of *text* that a Desktop or API client sent into *source*'s idle chat: no sender came
+    with it, and in a ``shared_chat`` the user on *source* is only the last one who opened it."""
+    return {"_senders": UNKNOWN, "_parts": ((UNKNOWN, text),)} if shared_chat(source) else {}
+
+
+def share_as_stored(runner: Any, source: Any) -> Any:
+    """*source*, rebuilt from routing fields for a turn the gateway opens, marked shared when the chat's stored session is:
+    a group DM is keyed ``dm``, so its fields alone read as a chat of one person. A failed lookup leaves *source* as it
+    is: the turn matters more than the name its memory carries."""
+    try:
+        store = getattr(runner, "session_store", None)
+        if store is not None and source.chat_type == "dm" and not source.shared_session:
+            entry = store.lookup_by_session_key(store._generate_session_key(source))
+            source.shared_session = getattr(getattr(entry, "origin", None), "shared_session", False) is True
+    except Exception:  # noqa: BLE001 -- see above
+        logger.warning("could not read whether chat %s is a group DM", getattr(source, "chat_id", None), exc_info=True)
+    return source
+
+
+def turn_writers(source: Any) -> tuple:
+    """``(MessageEvent._parts, shared_chat)`` of the turn this context runs. Per turn: people join a room while its agent
+    is cached."""
+    from gateway.session_context import _SESSION_TURN_EVENT
+    return getattr(_SESSION_TURN_EVENT.get(), "_parts", None), shared_chat(source)
 
 
 def turn_author(api: Any, source: Any) -> tuple:
     """``(author, authored)`` of the turn this context runs, for memory attribution only. ``authored``: the text is
     somebody's although the turn is ``internal`` (that flag is dispatch trust: an API request and a bot's delivery
     carry it too), so it is no notice of the gateway's. A batch of several senders is nobody's alone: it has every
-    name (``names``) and no id."""
+    name (``names``), ``_senders`` (``senders``) and no ``id``, and is a bot's only when bots alone wrote it."""
     from gateway.session_context import _SESSION_TURN_EVENT
     from gateway.session_ingress import admission_author
     if api is not None:
@@ -133,12 +201,14 @@ def turn_author(api: Any, source: Any) -> tuple:
     event = _SESSION_TURN_EVENT.get()
     if stamped := admission_author.get():
         return stamped, bool((getattr(event, "metadata", None) or {}).get("turn_author"))
-    senders = _senders(event) if event is not None else ((source.user_id or None, source.user_name or None),)
-    is_bot = bool(getattr(source, "is_bot", False))
+    senders = (_senders(event) if event is not None
+               else (_sender(source, source.user_id or None, source.user_name or None),))
+    is_bot = all(any(bot) for _id, _name, *bot in senders)
     if len(senders) > 1:
-        names = [n or i or "an unknown sender" for i, n in senders]
-        return {"id": None, "name": " and ".join(names), "names": names, "is_bot": is_bot}, False
-    sender_id, name = senders[0]
+        [names] = sender_names([senders])
+        return {"id": None, "name": joined_names(names), "names": names, "senders": list(senders),
+                "is_bot": is_bot}, False
+    sender_id, name, *_bot = senders[0]
     return {"id": sender_id, "name": name, "is_bot": is_bot}, False
 
 
@@ -236,9 +306,10 @@ def _words(recorded: Any) -> tuple:
 class SteerMetadata(dict):
     """``steer_display_metadata``'s dict plus ``said``: ``(sender id, words per message)`` of each steer in the text
     that the gateway took consent words from (``run_busy._steer_consent``); None = the text was not steered through the
-    gateway. An attribute, so it is never persisted."""
+    gateway. ``words``: ``drained_words`` of the text. Attributes, so they are never persisted."""
 
     said: Any = None
+    words: Any = None
 
 
 def leftover_said(meta: Any, source: Any) -> Any:
@@ -254,7 +325,7 @@ def followup_words(event: Any, meta: Any, source: Any) -> tuple:
     return sender_words(event) if event is not None else _words(leftover_said(meta, source))
 
 
-def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
+def steer_display_metadata(drained_text: Any, entries: Any, words: Any = None) -> dict:
     """``display_metadata`` for the ONE user row a drained steer buffer becomes (t_b8fbfc54). ``entries`` are the
     gateway's provenance entries for that buffer, ``(text, internal, record)``. The row carries the record only
     when it is exactly one entry, that entry is the whole drained text and it has a record; a row built from
@@ -263,6 +334,7 @@ def steer_display_metadata(drained_text: Any, entries: Any) -> dict:
     entries = [e for e in entries or () if isinstance(e, tuple) and len(e) >= 2]
     out = SteerMetadata()
     out.said = [e[3][1:] for e in entries if len(e) > 3 and e[3]]
+    out.words = words
     recs = [e[2] for e in entries if len(e) > 2 and isinstance(e[2], dict)]
     if not recs:
         return out

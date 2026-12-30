@@ -373,6 +373,8 @@ Semantics are honest at-least-once:
   still sending, is redelivered with a visible
   "♻️ Recovered reply — … may be a duplicate" prefix. Ambiguity is labeled,
   never silently resent.
+- A **file attached to a response** is redelivered by the same two rules. If the file is gone or its
+  content has changed since the response, the chat gets a notice with its name instead.
 - A final send refused by **flood control** (such as Telegram rate limits) is retried automatically
   after the recorded penalty expires, without requiring a reconnect or restart.
   A restart during the penalty adopts the stored reply without spending a retry
@@ -457,17 +459,16 @@ answers one and closes it. The note repeats on each of his messages while an ask
 gateway:
   owner_inbox:
     note: true            # default; false = no note
-    fast_close: true      # default; false = every answer takes a model turn
+    fast_close: true      # default; false = an option key takes a model turn too
     reach: false          # default; true = text and call him about blocking asks
 ```
 
 The lookup may take at most 2 seconds. If it fails or the script is absent, the turn runs without the note.
 
-With `fast_close`, the gateway records a plain answer itself and starts no model turn. This covers his first typed
-message in an ask's own Discord forum post. For a decision, the whole message must be one option key, alone or after
-`rec`, `option` or `pick` ("A", "rec b"). For an approval, `approve.py close` judges his words and takes only a clear yes
-or no. The gateway then posts one line, such as "Recorded: A. The asking session has it." Anything else gets the normal
-turn: a voice message, an attachment, extra words, an answer that `approve.py` refuses or does not record within 20
+With `fast_close`, the gateway records an option key itself and starts no model turn. This covers his first typed
+message in a decision's own Discord forum post, when the whole message is one option key, alone or after `rec`, `option`
+or `pick` ("A", "rec b"). The gateway then posts one line, such as "Recorded: A. The asking session has it." Anything else gets the normal
+turn: every answer to an approval (the agent reads whether it is a yes), a voice message, an attachment, extra words, an answer that `approve.py` refuses or does not record within 20
 seconds, and every message after a session has already replied in that post.
 
 With `reach: true`, [reaching the owner](#reaching-the-owner-about-a-blocking-question) also covers the open asks that
