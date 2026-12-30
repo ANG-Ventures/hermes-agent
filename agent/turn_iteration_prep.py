@@ -349,10 +349,12 @@ def _deliver_pending_steer_at_tool_tail(agent: Any, messages: Any, current_turn_
     # Fork: steer references commit only where the steer is injected (t_e74ebaf9), and a delegate child's
     # steer ledger settles once a model reads the row (#1585/#1595).
     from agent.agent_runtime_helpers import commit_steer_refs_at_injection, note_steer_injected
+    from agent.gateway_notice import insert_gateway_notice
     commit_steer_refs_at_injection(agent, True)
+    noticed = insert_gateway_notice(agent, messages, at)  # a steer drained below goes in ahead of it
     steer_text = agent._drain_pending_steer()
     if not steer_text:
-        return False
+        return noticed
     from agent.interrupt_control import notify_steer_drained
     from agent.voice_turn_route import spoken_steer_row
     messages.insert(at, spoken_steer_row(agent, steer_text))

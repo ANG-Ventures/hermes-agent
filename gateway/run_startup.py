@@ -18,7 +18,7 @@ from contextlib import nullcontext, suppress
 from contextvars import copy_context
 from pathlib import Path
 from agent.i18n import t
-from gateway import owner_reach
+from gateway import owner_reach, owner_receipts
 from gateway.config import Platform
 from gateway.delivery import looks_like_telegram_private_chat_id, prime_revived_egress
 from gateway.obligation_resend import chat_resends
@@ -2079,7 +2079,7 @@ class GatewayStartupMixin:
         startup_retryable_errors: list[str] = []
         self._startup_parked_platforms = False  # fresh boot: no platform has failed yet
         self._startup_ownership_conflict = self._startup_secondary_retry_queued = False
-        await owner_reach.listen()
+        await asyncio.gather(owner_reach.listen(), owner_receipts.listen(getattr(self, "_primary_profile_name", "default")))
         (
             _aborted, enabled_platform_count, _multiplex_skipped_platforms, _pending_connects
         ) = await self._start_prefilter_platforms()

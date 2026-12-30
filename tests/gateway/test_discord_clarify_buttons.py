@@ -383,6 +383,12 @@ async def test_many_long_choices_fit_content_and_render_literally():
     ("Is *this* it?", "\u2753 Is *this* it?"),  # its own markup would end the bold early
     ("```\nrm -r x?\n```\nRun it?", "```\nrm -r x?\n```\n\u2753 **Run it?**"),
     ("```\nls\n```", "\u2753\n```\nls\n```"),
+    ("> Context\n> Which environment?", "\u2753\n> Context\n> Which environment?"),  # Markdown of a whole line
+    ("- old?\n- new?", "\u2753\n- old?\n- new?"),
+    ("1. old?\n2. new?", "\u2753\n1. old?\n2. new?"),
+    ("## Pick\n- a", "\u2753\n## Pick\n- a"),
+    ("**Which one?**", "\u2753 **Which one?**"),  # markup inside a line needs no line of its own
+    ("-5 or 5?", "\u2753 -5 or 5?"),
     ("Why " + "x" * 300 + "?", "\u2753 Why " + "x" * 300 + "?"),
 ])
 def test_only_the_question_line_is_marked(question, body):
@@ -440,18 +446,29 @@ class TestSkipButton:
         assert cm.attempt_text_response("cidSr", "yes") == cm.TEXT_RESOLVED
         interaction = _make_interaction(user_id="42")
         await view.children[0].callback(interaction)
-        await view.on_timeout()
+        await view.retire("answered: yes")
         assert entry.response == "yes"
         assert interaction.response.send_message.await_args.kwargs["ephemeral"] is True
         interaction.response.edit_message.assert_not_called()
         view._message.edit.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_skip_works_as_long_as_the_agent_waits(self, monkeypatch):
+    async def test_the_buttons_have_no_timer_of_their_own(self, monkeypatch):
+        """discord.py drops a view whose timer fired: a tap on it goes nowhere while the agent still waits."""
         from approval import clarify_gateway as cm
-        for configured, expected in ((3600, 3600), (0, None)):
+        for configured in (3600, 0):
             monkeypatch.setattr(cm, "get_clarify_timeout", lambda value=configured: value)
-            assert self._open_card(f"cidT{configured}")[1].timeout == expected
+            assert self._open_card(f"cidT{configured}")[1].timeout is None
+
+    @pytest.mark.asyncio
+    async def test_an_answered_open_card_tells_a_late_tap_so_then_lets_go(self, monkeypatch):
+        from approval import clarify_gateway as cm
+        monkeypatch.setattr(cm, "get_clarify_timeout", lambda: 0.05)
+        _entry, view = self._open_card("cidSl")
+        assert cm.attempt_text_response("cidSl", "yes") == cm.TEXT_RESOLVED
+        await view.retire("answered: yes")
+        assert not view.is_finished()
+        await async_wait_until(view.is_finished, timeout=20)
 
 
 @pytest.mark.asyncio
@@ -512,10 +529,8 @@ class TestCardLivesAsLongAsTheWait:
             posted = clock.now
 
             async def wait(seconds):
-                """Let time pass; discord.py ends a view whose timeout is over."""
+                """Let time pass."""
                 clock.now = posted + seconds
-                if view.timeout is not None and seconds >= view.timeout and not view.is_finished():
-                    await view.on_timeout()
             return SimpleNamespace(turn=turn, view=view, entry=entry, wait=wait, message=message, adapter=adapter,
                                    skip=view.children[-1])
         yield start
@@ -580,6 +595,28 @@ class TestCardLivesAsLongAsTheWait:
         await self._settled(card)
         assert card.view.is_finished()
         assert card.message.edit.await_count == (1 if choices else 0)
+
+    @pytest.mark.asyncio
+    async def test_an_answer_in_another_viewer_ends_the_card(self, ask):
+        from approval import clarify_gateway as cm
+        card = await ask(["a", "b"])
+        assert cm.resolve_gateway_clarify(card.entry.clarify_id, "b")
+        assert (await self._settled(card))["answers"] == {"q0": "b"}
+        await async_wait_until(lambda: card.message.edit.await_count, timeout=20)
+        assert card.view.is_finished()
+        assert card.message.edit.await_args.kwargs["content"].endswith("answered: b")
+
+    @pytest.mark.asyncio
+    async def test_a_question_that_ends_before_its_view_exists(self):
+        """The retire call found no card yet; the card that is posted late must not look open."""
+        adapter = _make_adapter(allowed_users={"42"})
+        await adapter.retire_clarify_card("cidV", "expired")
+        message = MagicMock(id=5, edit=AsyncMock())
+        channel = MagicMock(send=AsyncMock(return_value=message))
+        adapter._client.get_channel = MagicMock(return_value=channel)
+        await adapter.send_clarify(chat_id="9001", question="Which?", choices=["a"], clarify_id="cidV", session_key="s")
+        assert channel.send.await_args.kwargs["view"].is_finished()
+        assert "expired" in message.edit.await_args.kwargs["content"]
 
     @pytest.mark.asyncio
     async def test_a_question_that_ends_before_its_card_is_posted(self):

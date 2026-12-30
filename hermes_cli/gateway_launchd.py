@@ -839,7 +839,8 @@ def launchd_install(force: bool = False, *, start_now: bool = True, force_unit_p
     new_plist = _gw().generate_launchd_plist()
     if gateway_service_owner.refuse_service_write(new_plist, "launchd plist"):
         sys.exit(1)
-    if plist_path.exists() and _gw()._refuse_foreign_service_overwrite(plist_path, "launchd plist", force=force):
+    if plist_path.exists() and _gw()._refuse_foreign_service_overwrite(
+            plist_path, "launchd plist", force=force, force_unit_path=force_unit_path):
         sys.exit(1)
     print(f"Installing launchd service to: {plist_path}")
     _gw()._prepare_service_launcher()

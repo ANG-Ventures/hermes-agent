@@ -837,8 +837,11 @@ class Asked:
 def configured_owner_ids() -> dict[str, frozenset[str]]:
     """``gateway.owner_reach.owner_ids``: platform -> one id or a list of ids."""
     from hermes_cli.config import read_host_root_config
-    ids = ((read_host_root_config().get("gateway") or {}).get("owner_reach") or {}).get("owner_ids") or {}
-    return {str(p): frozenset(map(str, v if isinstance(v, list) else [v])) for p, v in ids.items() if v}
+    return ids_by_platform(((read_host_root_config().get("gateway") or {}).get("owner_reach") or {}).get("owner_ids"))
+
+
+def ids_by_platform(ids: Any) -> dict[str, frozenset[str]]:
+    return {str(p): frozenset(map(str, v if isinstance(v, list) else [v])) for p, v in (ids or {}).items() if v}
 
 
 def inbox_reach_enabled() -> bool:

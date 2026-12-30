@@ -350,12 +350,7 @@ def hard_requirements(cmap, body: Optional[str], skills: Iterable[str], *, requi
     if cmap is None or not cmap.valid:
         return []
     reqs, _none = khc.derive(body, skills, cmap, requirements=requirements)
-    hard = {r.cap for r in reqs if r.strength == khc.HARD}
-    if requirements is not None:
-        # Row derivation returns before structural SSH access checks. These are
-        # hard constraints from the command, not declarations a row replaces.
-        hard.update(cmap.canonical(cap) for _, cap in khc.ssh_root_hits(body, cmap))
-    return sorted(hard)
+    return sorted({r.cap for r in reqs if r.strength == khc.HARD})
 
 
 def decide(cmap, host: str, requirements: Iterable[str], modes: Mapping[str, str]) -> Optional[str]:
@@ -521,26 +516,12 @@ def boot_check(task_id: str, environ: Optional[Mapping[str, str]] = None, *,
     own = conn is None
     conn = kb.connect() if own else conn
     try:
-        from hermes_cli import kanban_db_attrs as attrs, record_switch
+        from hermes_cli.kanban_db_attrs import from_attrs
+        from hermes_cli.kanban_records import placement_attrs_for_edit
         row = conn.execute("SELECT body, skills FROM tasks WHERE id = ?", (task_id,)).fetchone()
         # The body hash cannot attest to row-only edits. Re-derive on every row-mode boot.
-        requirements = None
-        if row and record_switch.mode('placement') == 'on':
-            from hermes_cli.kanban_db_notify import rows_one_by_one
-            # Membership is fixed by the ID query. A concurrent replacement retires
-            # the old ID, so checking removed_at again could drop both versions.
-            declared = []
-            for _, attr in rows_one_by_one(
-                conn, "SELECT name,value,strength,source,reason,set_by,set_at FROM task_attrs WHERE id=?",
-                ids_sql="SELECT id FROM task_attrs WHERE task_id=? AND removed_at IS NULL "
-                        "AND name IN ('requires','host','reach') ORDER BY id", params=(task_id,),
-            ):
-                if isinstance(attr, Exception):
-                    raise attr
-                if attr is None:
-                    return indeterminate_line(host) if _any_enforced(modes) else None
-                declared.append(attrs.Attr(*attr))
-            requirements = attrs.from_attrs(declared)
+        declared = placement_attrs_for_edit(conn, task_id) if row else None
+        requirements = None if declared is None else from_attrs(declared)
     finally:
         if own:
             conn.close()

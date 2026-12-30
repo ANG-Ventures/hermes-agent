@@ -243,7 +243,7 @@ def test_moa_save_refuses_transient_read_failure_without_losing_config(tmp_path,
     """A recovered second read must not turn the first read's fallback into a full write."""
     from starlette.testclient import TestClient
 
-    from hermes_cli import config as config_mod
+    from agent import redact_home_files
     from hermes_cli.web_server import _SESSION_HEADER_NAME, _SESSION_TOKEN, app
 
     _seed(tmp_path, monkeypatch, _three_presets(), operator_settings={"keep": None})
@@ -255,7 +255,9 @@ def test_moa_save_refuses_transient_read_failure_without_losing_config(tmp_path,
     failed_reads = []
 
     def fail_once(stream):
-        if getattr(stream, "name", None) == str(config_path) and not failed_reads:
+        # The log thread reads this file too, for the values it masks: that look must not take the save's failure.
+        masking = getattr(redact_home_files._LOCAL, "busy", False)
+        if getattr(stream, "name", None) == str(config_path) and not failed_reads and not masking:
             failed_reads.append(str(config_path))
             raise OSError(errno.EMFILE, "Too many open files")
         return real_load(stream)

@@ -816,6 +816,12 @@ class InterruptControlMixin:
                 logger.warning("steer reference commit failed; the item stays queued", exc_info=True)
         return committed
 
+    def add_gateway_notice(self, text: str) -> None:
+        """Hand over a notice no person wrote. Call it only from a reference's commit: the injection site that ran
+        the commit takes it at once (``insert_gateway_notice``), so it never waits in, or joins, the steer buffer."""
+        self.__dict__.setdefault("_gateway_notices", []).append(text)
+        self._turn_input_joined_at = time.time()  # /goal: news joined the turn; the user did not step in
+
     def _settle_turn_end_steer(self) -> TurnEndSettlement:
         """Turn end: read the user's Stop, close steering and clear the interrupt as ONE step under the lock
         ``interrupt()`` publishes with, then take the leftover steer. A Stop published first drops the steer

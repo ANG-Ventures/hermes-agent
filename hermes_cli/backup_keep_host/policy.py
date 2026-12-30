@@ -596,7 +596,8 @@ class KeepHostImport:
         if not errors and not problems:
             try:
                 removed = self._prune()
-            except (OSError, RuntimeError) as exc:  # RuntimeError: the cron store's lock is degraded
+            # RuntimeError: the cron store's lock is degraded. PairRefused: another process holds its database.
+            except (OSError, RuntimeError, store_pair.PairRefused) as exc:
                 problems.append(f"  removing files the backup does not have: {exc}")
             else:
                 if removed:

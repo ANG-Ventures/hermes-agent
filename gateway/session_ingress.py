@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 
+from gateway import inbound_record
 from gateway.platforms.base_delivery_ledger import USER_STOP
 from gateway.platforms.event import MessageEvent, ProcessingOutcome
 from gateway.run_turn_setup_guard import TURN_MARKER_ATTRS
@@ -182,11 +183,11 @@ async def previous_reply_out(authority, ref, live):
 def waits_out_external_drain(authority, ref, row):
     """A person's message, which an operator's external drain keeps queued: claimed, the turn gate in
     ``_handle_message`` would answer it with the maintenance notice and settle it. That gate lets internal and API
-    turns run, and managed workers never reach it. A finite prompt (``chat -q``) still gets the notice: its caller
-    waits for a verdict."""
+    turns run (an automation row is restored as an internal event), and managed workers never reach it. A finite
+    prompt (``chat -q``) still gets the notice: its caller waits for a verdict."""
     payload = row['payload']
     if 'native_text_v1' in payload:
-        return True
+        return 'automation' not in payload['native_text_v1']
     from gateway.config import Platform
     from gateway.session_managed_worker import managed_policy
     from gateway.session_operator import is_viewer_input
@@ -225,6 +226,33 @@ def cancel_owed_reply(authority, route):
             sender.add_done_callback(expected.discard)
             sender.cancel(USER_STOP)  # nothing is owed: the next boot does not send it either
     return stopped
+
+
+def _end_with_adapter(adapter, send):
+    """The teardown of *adapter* cancels the task *send*, as it does an adapter task's own send."""
+    if (sends := getattr(adapter, '_background_tasks', None)) is not None:
+        sends.add(send)
+        send.add_done_callback(sends.discard)
+
+
+async def stoppable_reply(runner, route, source, adapter, send):
+    """Await *send*, a reply that goes out inside its own turn (a follow-up is chained to it). Neither /stop, /new nor
+    the teardown of *adapter* cancels a claimed turn, so there *send* is a task of its own, which they cut as any other
+    reply's sender. True, as for a delivered reply, when one did, and the turn goes on: after /stop or /new nothing is
+    owed, after a teardown the next boot sends what the ledger still owes (``ReplySend``)."""
+    if not (route and executing_admission.get()):
+        return await send
+    from gateway.platforms.base_attachment_ledger import ReplySend
+    from gateway.session_authorities import active_authority
+    sender = ReplySend(send)
+    _owe(active_authority(runner), route, sender, source, asyncio.Event())
+    _end_with_adapter(adapter, sender)
+    try:
+        return await sender
+    except asyncio.CancelledError:
+        if (turn := asyncio.current_task()) is None or turn.cancelling():
+            raise
+        return True
 
 
 def _marker_adopters(authority):
@@ -478,8 +506,10 @@ async def _execute_claimed(authority, ref, row):
         event = restore_native(row['payload'], authority.runner)
     else:
         from gateway.session_ingress_media import restore_attachments
-        event = MessageEvent(text=row['payload']['text'], source=live.source,
-                             message_id=row['admission_id'], **restore_attachments(row['payload']))
+        text = row['payload']['text']
+        writers = {} if row_turn_author(local_policy, row) else inbound_record.client_writers(live.source, text)
+        event = MessageEvent(text=text, source=live.source, message_id=row['admission_id'],
+                             **restore_attachments(row['payload']), **writers)
         if 'local_automation_v1' in row['payload']:
             from gateway.session_automation import restore_local_automation
             event = restore_local_automation(authority, ref, row)
@@ -763,9 +793,7 @@ async def _send_settled(authority, admission_id, delivery):
     assert send is not None  # deliver_settled runs this as a task
     _owe(authority, getattr(event, '_reply_route', None) or session_key, send,
          getattr(event, 'source', None), asyncio.Event())
-    if (sends := getattr(adapter, '_background_tasks', None)) is not None:
-        sends.add(send)  # ended with the adapter, as an adapter task's own send is
-        send.add_done_callback(sends.discard)
+    _end_with_adapter(adapter, send)
     outcome, owed = ProcessingOutcome.FAILURE, False
     try:
         with await _execution_scope(authority, home), _adapter_turn(adapter, event):

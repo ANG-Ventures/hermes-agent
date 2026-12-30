@@ -6,12 +6,14 @@ from __future__ import annotations
 import sqlite3
 import subprocess
 import sys
+import threading
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pytest
 
 from persistence import PermanentStoreError, PersistenceError, ProfileScope, StoreContention
+from persistence.core.admin import HealthCheckUnavailable
 from persistence.sqlite import SQLiteBackend
 from persistence.sqlite.admin import SQLiteStoreAdmin, _doctor
 from tests.fixtures.storage_seed import seed_messages, seed_session
@@ -183,6 +185,30 @@ def test_write_health_reason_on_a_held_file_probes_a_snapshot(store_path):
     with _held(store_path):
         assert _admin(store_path).write_health_reason(should_fix=False) is not None
     assert _dump(store_path) == before
+
+
+def test_write_health_reason_does_not_wait_for_ever_for_a_locked_file(store_path):
+    with closing(sqlite3.connect(store_path)) as conn:  # a WAL reader is never locked out
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    hold = ("import sqlite3, sys; c = sqlite3.connect(sys.argv[1], isolation_level=None); "
+            "c.execute('BEGIN EXCLUSIVE'); print('ready', flush=True); sys.stdin.read()")
+    reasons = []
+    proc = subprocess.Popen([sys.executable, "-c", hold, str(store_path)], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline() == "ready\n"
+        thread = threading.Thread(
+            target=lambda: reasons.append(_admin(store_path).write_health_reason(should_fix=False)), daemon=True)
+        thread.start()
+        thread.join(45)
+        assert not thread.is_alive(), "still waiting for the lock"
+    finally:
+        proc.kill()
+        proc.communicate()
+    [reason] = reasons
+    assert isinstance(reason, HealthCheckUnavailable)  # never read as damage, which --fix would repair
+    assert f"PID {proc.pid} " in reason and "run the check again" in reason
+    assert _admin(store_path).write_health_reason(should_fix=False) is None
 
 
 # exclusive repair guard

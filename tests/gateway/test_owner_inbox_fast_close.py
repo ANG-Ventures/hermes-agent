@@ -1,4 +1,4 @@
-"""The owner's plain answer in an inbox post is recorded without a model turn; everything else still gets its turn.
+"""The owner's option key in an inbox post is recorded without a model turn; everything else still gets its turn.
 
 A message goes through the real adapter guard and the real runner. ``approve.py`` is a stand-in that prints what the
 real one prints; only the model call and the platform wire are fakes.
@@ -29,7 +29,7 @@ RECORDED = """print("approve: " + sys.argv[3] + " answered via forum", flush=Tru
 print("forum: done (post is answered)", flush=True)
 """
 WOKEN = 'print("wake: done (wake delivered)", flush=True)\n'
-REFUSED = 'print("approve: refused: not a clear yes or no", file=sys.stderr); sys.exit(2)\n'
+REFUSED = 'print("approve: refused: the message was edited", file=sys.stderr); sys.exit(2)\n'
 
 
 class Post:
@@ -89,12 +89,11 @@ async def test_an_option_key_closes_a_decision_without_a_turn(post, text, key):
 
 
 @pytest.mark.asyncio
-async def test_a_plain_yes_closes_an_approval_without_a_turn(post):
+@pytest.mark.parametrize("text", ["yes", "no", "yes, go ahead"])
+async def test_an_approval_is_read_by_the_agent_never_by_the_gateway(post, text):
     post.asks(RESTART)
-    await post.says("yes, go ahead")
-    assert post.closes == [_close_of("A48")]  # no reading: approve.py's own grammar decides
-    assert post.boot.turns == []
-    assert post.boot.replies == ["Recorded: yes, go ahead. The asking session has it."]
+    await post.says(text)
+    assert post.closes == [] and post.boot.turns == [text]
 
 
 @pytest.mark.asyncio
@@ -135,13 +134,13 @@ async def test_a_post_without_one_open_ask_of_its_own_gets_its_turn(post, asks):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("close", [REFUSED, "sys.exit(1)\n", "print('approve: A48 already answered via chat')\n"],
+@pytest.mark.parametrize("close", [REFUSED, "sys.exit(1)\n", "print('approve: A47 already answered via chat')\n"],
                          ids=["refused", "error", "already answered"])
 async def test_a_close_that_records_nothing_falls_through(post, close):
-    post.asks(RESTART, close=close)
-    await post.says("yes once the backup is done")
-    assert post.closes == [_close_of("A48")]
-    assert post.boot.turns == ["yes once the backup is done"]
+    post.asks(DECISION, close=close)
+    await post.says("A")
+    assert post.closes == [_close_of("A47", "--reading", "A")]
+    assert post.boot.turns == ["A"]
 
 
 @pytest.mark.asyncio

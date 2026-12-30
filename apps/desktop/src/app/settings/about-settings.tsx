@@ -5,6 +5,7 @@ import { UpdateStatusCard, VersionBundleNotice, VersionHero } from '@/components
 import { hasVersionDetailRows, VersionDetails } from '@/components/version-details'
 import type { DesktopVersionInfo } from '@/global'
 import { useI18n } from '@/i18n'
+import { adminManagesUpdates } from '@/lib/admin-managed-updates'
 import { RefreshCw } from '@/lib/icons'
 import { $cloudOwnsUpdates } from '@/store/cloud-updates'
 import { notifyError } from '@/store/notifications'
@@ -24,7 +25,7 @@ import {
 import { packagedUpdateChannel, sourceUpdateChannel, sourceUpdateTrack } from '@/store/updates-channel'
 
 import { MachineVersionList } from './machine-version-rows'
-import { SectionHeading, SettingsContent, ToggleRow } from './primitives'
+import { ListRow, SectionHeading, SettingsContent, ToggleRow } from './primitives'
 import {
   SettingsCard,
   SettingsDisclosure,
@@ -103,6 +104,12 @@ function AppUpdatesSettings({ includeUninstall }: AppUpdatesSettingsProps): Reac
     <SettingsContent>
       <VersionHero version={version} />
       <div className="mx-auto mt-4 w-full max-w-2xl">
+        {adminManagesUpdates() && (
+          <>
+            <SectionHeading icon={RefreshCw} title={t.settings.about.updates} />
+            <AdminManagedUpdates />
+          </>
+        )}
         {!cloudOwned.client && (
           <>
             <SectionHeading icon={RefreshCw} title={t.settings.about.updates} />
@@ -153,20 +160,24 @@ function RedesignAbout({ clientOwned, includeUninstall, remote, showBackend, ver
     (sourceUpdateChannel(clientStatus, 'client') !== null || packagedUpdateChannel(clientStatus, version) !== null)
   const hasBackendChannel = showBackend && sourceUpdateChannel(backendStatus, 'backend') !== null
   const hasPrestage = !clientOwned && Boolean(prestage?.supported)
-  const showDetails = Boolean(
-    version && hasVersionDetailRows(version, { channel: Boolean(track), showVersions: false })
-  )
+  // The machine list names every version; a managed build has no list, so the details do.
+  const showVersions = adminManagesUpdates()
+  const showDetails = Boolean(version && hasVersionDetailRows(version, { channel: Boolean(track), showVersions }))
 
   return (
     <SettingsContent>
       <SettingsPageDescription>{pages.intro.about}</SettingsPageDescription>
       <SettingsOverview>
         <VersionBundleNotice version={version} />
-        <MachineVersionList
-          checkWindowBackend={showBackend}
-          id={settingElementId(SETTING_IDS.about.updates)}
-          remote={remote}
-        />
+        {adminManagesUpdates() ? (
+          <AdminManagedUpdates />
+        ) : (
+          <MachineVersionList
+            checkWindowBackend={showBackend}
+            id={settingElementId(SETTING_IDS.about.updates)}
+            remote={remote}
+          />
+        )}
         {(hasClientChannel || hasBackendChannel || hasPrestage) && (
           <SettingsGroup title={t.settings.about.updates}>
             <SettingsCard>
@@ -183,12 +194,25 @@ function RedesignAbout({ clientOwned, includeUninstall, remote, showBackend, ver
         )}
         {showDetails && version && (
           <SettingsDisclosure description={pages.about.detailsDesc} title={t.settings.sections.advanced}>
-            <VersionDetails showVersions={false} target={detailsTarget} version={version} />
+            <VersionDetails showVersions={showVersions} target={detailsTarget} version={version} />
           </SettingsDisclosure>
         )}
         {includeUninstall && <UninstallSection />}
       </SettingsOverview>
     </SettingsContent>
+  )
+}
+
+/** All a managed build says about updates: who installs them. */
+function AdminManagedUpdates(): ReactElement {
+  const about = useI18n().t.settings.about
+
+  return (
+    <SettingsGroup title={about.updates}>
+      <SettingsCard>
+        <ListRow id={settingElementId(SETTING_IDS.about.updates)} title={about.adminManaged} />
+      </SettingsCard>
+    </SettingsGroup>
   )
 }
 

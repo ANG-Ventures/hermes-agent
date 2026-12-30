@@ -65,8 +65,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from hermes_cli.kanban_db_attrs import own_body
 from hermes_cli.kanban_studio_capability import placement_requirements
 from hermes_cli.kanban_records import RecordsUnreadable
 
@@ -1705,15 +1706,20 @@ def hard_missing(row, caps, host: str, *, conn=None) -> List[str]:
         req = placement_requirements(conn, row=row)
     except RecordsUnreadable:
         return []  # keep the bind; never hand over on an unknown requirement
-    reqs, _none = _khc.derive(row["body"], skills, caps.cmap, requirements=req)
+    reqs, _none = _khc.derive(own_body(row), skills, caps.cmap, requirements=req)
     pool = tuple(getattr(caps, "pool_hosts", ()) or ()) + (host,)
     return sorted({r.cap for r in reqs if r.strength == "hard" and not _khc._satisfied(r.cap, caps, host)
                    and not any(r.cap in _khc._host_caps(caps, h.lower()) for h in pool)})
 
 
-def probe_clone(host, path: str, runner: Callable = subprocess.run) -> Tuple[bool, str]:
+NOT_ON_BRANCH = "HEAD is not on origin's card branch or trunk, so the next clone would start without it"
+
+
+def probe_clone(host, path: str, runner: Callable = subprocess.run, within: Optional[str] = None) -> Tuple[bool, str]:
     """``(True, head sha or "" when the path is gone)`` when the clone on ``host`` passes ``_REMOTE_PROOF`` (clean,
-    no stash, every local commit on a remote, HEAD on a remote ref), else ``(False, why)``. Read-only.
+    no stash, every local commit on a remote, HEAD on a remote ref), else ``(False, why)``. Read-only. ``within``
+    (the card branch, for a card that is ported again): HEAD must also be on origin's copy of that branch as this
+    clone last saw it, or on origin's HEAD when it has none, the two places the next clone starts from (Prism 1af6474ce9e7).
 
     The ssh runs under a router reservation on ``host`` (zero footprint, short TTL, released after): the router sees
     every ssh the fleet opens on a host (spawn-site lint). A refusal keeps the card held, named."""
@@ -1721,6 +1727,11 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run) -> Tuple[boo
     from hermes_cli.kanban_survivor import _REMOTE_PROOF
     from hermes_cli.kanban_worker_pool import _ssh_argv
     cmd = "python3 -c " + shlex.quote(_REMOTE_PROOF) + " " + shlex.quote(path)
+    if within:
+        cmd = (f'h=$({cmd}) || exit; echo "$h"; [ -n "$h" ] || exit 0; cd {shlex.quote(path)}; '
+               f'r=refs/remotes/origin/{shlex.quote(within)}; git rev-parse -q --verify "$r" >/dev/null || '
+               'r=refs/remotes/origin/HEAD; git merge-base --is-ancestor HEAD "$r" || '
+               f'{{ echo {shlex.quote(NOT_ON_BRANCH)} >&2; exit 9; }}')
     try:
         grant = alloc_client.admit("kanban", job_id=f"port-probe:{host.name}:{path}", ttl_s=PROBE_LEASE_S,
                                    footprint={"ram_gb": 0.0, "threads": 0.0}, candidates=[host.name])
@@ -1744,23 +1755,43 @@ def probe_clone(host, path: str, runner: Callable = subprocess.run) -> Tuple[boo
     return True, (proc.stdout or "").strip()
 
 
+def bind_ends(conn, row, caps, host_name: Optional[str], elsewhere: Callable[[], Any]) -> Tuple[List[str], bool]:
+    """Why the port bind to ``host_name`` ends, as ``(missing, refused)``: :func:`hard_missing`, else whether that host
+    refused this card's worker loop for the commit a stub would run there now and the card was declared a worktree:
+    handed back, it is ported again, to a host that has not refused it (Prism dd82f445e06c). A card declared scratch
+    keeps its bind then: its hand-over is to the Studio only (:func:`materialize_handover`). So does a card that no
+    other host can run the loop of (``elsewhere``, its ``kanban_loop_host.loop_hosts``): it would be ported back to
+    this one, or it is no pool loop any more (Prism 1f64b92b5ae9). No port: ``([], False)``."""
+    from hermes_cli.kanban_loop_host import refused_by
+    if not host_name:
+        return [], False
+    missing = hard_missing(row, caps, host_name, conn=conn)
+    return missing, not missing and host_name.lower() in {h.lower() for h in refused_by(conn, row["id"])} \
+        and declared_workspace(conn, row["id"])[0] == "worktree" and bool(elsewhere())
+
+
 def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts, *, dry_run: bool = False,
-                      runner: Callable = subprocess.run) -> Optional[str]:
-    """Hand a ported card back from ``host_name``, which cannot serve ``missing``. None = handed over (re-pointed,
-    ``worktree_handed_over`` written; simulated under ``dry_run``), else the wait reason that keeps it held."""
+                      runner: Callable = subprocess.run, refused: bool = False) -> Optional[str]:
+    """Hand a ported card back from ``host_name``, which cannot serve ``missing`` or (``refused``) refused its worker
+    loop. None = handed over (re-pointed, ``worktree_handed_over`` written; simulated under ``dry_run``), else the
+    wait reason that keeps it held."""
     from hermes_cli import kanban_db as _kb
     tid, old = row["id"], row["workspace_path"]
     port_id, port = _newest_event(conn, tid, PORTED_EVENT)
     # no str.format: a brace in the path, host or a capability must not raise inside the tick (Prism 1ca2affda3f7)
     def held(why: str) -> str:
-        return (f"{STRANDED_PREFIX}:{host_name} ({old}: {why}; the card needs {', '.join(missing)}, which "
-                f"{host_name} cannot serve. Push or drop that clone's work and the next tick hands the card over to a "
-                f"fresh clone)")
+        cause = f"{host_name} refused the card's worker loop" if refused and not missing else \
+            f"the card needs {', '.join(missing)}, which {host_name} cannot serve"
+        return (f"{STRANDED_PREFIX}:{host_name} ({old}: {why}; {cause}. Push or drop that clone's work and the next "
+                f"tick hands the card over to a fresh clone)")
     memo = _probe_memo.get((tid, port_id))
     if memo is not None and time.monotonic() - memo[0] < PROBE_RETRY_S:
         return memo[1]
     host = next((h for h in pool_hosts or () if h.name.lower() == host_name.lower()), None)
-    ok, got = (False, "port host is not in the worker registry") if host is None else probe_clone(host, old, runner)
+    # Handed back after a refusal the card is ported again, from origin's card branch: the clone's head must be there.
+    again = {"within": port.get("branch") or f"wt/{tid}"} if refused and not missing else {}
+    ok, got = (False, "port host is not in the worker registry") if host is None else \
+        probe_clone(host, old, runner, **again)
     # t_7eb1cbbb: a card declared ``worktree:<repo>`` goes back to that worktree (the spawn puts its branch at the
     # clone's head first, :func:`materialize_handover`); only a card declared scratch gets a fresh scratch path.
     kind, new = declared_workspace(conn, tid)
@@ -1777,6 +1808,8 @@ def release_port_bind(conn, row, host_name: str, missing: List[str], pool_hosts,
     payload = {"from_host": host_name, "workspace": old, "path": new, "kind": kind, "repo": port.get("repo"),
                "mirror": port.get("mirror"), "branch": port.get("branch") or f"wt/{tid}", "head": got or None,
                "missing": missing}
+    if refused:
+        payload["refused"] = True
     if not got:
         payload["head_note"] = "no clone at the port path: the branch on origin is used"
     with _kb.write_txn(conn):

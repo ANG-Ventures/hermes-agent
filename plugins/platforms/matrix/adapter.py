@@ -87,7 +87,7 @@ from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitiz
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
 from plugins.platforms.matrix.adapter_catch_up import CatchUpRateLimited, MatrixCatchUp, resolve_catch_up_window
 from plugins.platforms.matrix.reactions.redaction import schedule_reaction_redaction
-from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin, _is_permanent_matrix_auth_error
+from plugins.platforms.matrix.adapter_sync import MatrixIntakeMixin, _is_permanent_matrix_auth_error, matrix_receipts
 from plugins.platforms.matrix.voice_mention import ParkedVoices, VoiceGate, has_voice_marker, is_voice_event
 
 logger = logging.getLogger(__name__)
@@ -2010,6 +2010,7 @@ class MatrixAdapter(MatrixIntakeMixin, BasePlatformAdapter):
         self._warn_encrypted_drops(rooms_join, client)
         nb = sync_data.get("next_batch")  # incremental syncs resume from here
         await self._backfill_limited_timelines(client, rooms_join, known, since)
+        self.read_receipts(matrix_receipts, sync_data)  # after the backfill: a deletion can lie in the part cut off
         if self._catchup_rooms is not None and since:
             # The first batch after a resumed cursor: its events in rooms we were already in, and
             # those after our own join in a room joined meanwhile, are new to us by stream

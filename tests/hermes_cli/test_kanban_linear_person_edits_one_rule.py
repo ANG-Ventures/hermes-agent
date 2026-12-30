@@ -60,10 +60,10 @@ def table(tmp_path, monkeypatch, all_assignees_spawnable):
     """A plain ``real_text`` board, as every live one is, with a rule that refuses :data:`RULED`."""
     real = citation.validate_fields
 
-    def rule(conn, fields):
+    def rule(conn, fields, **kw):
         if any(RULED in (text or "") for _, text in fields):
             raise ValueError("synthetic rule")
-        return real(conn, fields)
+        return real(conn, fields, **kw)
     monkeypatch.setattr(citation, "validate_fields", rule)
     monkeypatch.setattr("agent.redact.known_secret_classes", lambda text: ())
     b = Board(tmp_path, monkeypatch)

@@ -149,7 +149,9 @@ wrote it, without names or `> `. Neither the names nor the `> ` count toward the
 16,000-character limit of a captured turn.
 
 A group DM is a shared chat: Slack's, and a Matrix room without a name that has more than two members or whose member count
-is not known. Buzz's DMs can have several members too, but its adapter does not say so: they are stored as DMs of one person.
+is not known, and a Buzz DM that `buzz dms list` names more than one other participant of. Some Buzz relays return an empty
+list there; such a DM is stored as one person's. A chat behind the relay connector counts as a group DM when the connector
+sends `shared_session`. A turn the gateway starts itself in a group DM knows it once somebody has written there.
 
 In a shared chat somebody else may write while a turn runs. What happens then depends on `display.busy_input_mode`:
 
@@ -159,21 +161,16 @@ In a shared chat somebody else may write while a turn runs. What happens then de
 - `interrupt` (the default): it depends on what the turn is doing when the message comes.
   - The model is answering: the message corrects the running turn, and one document holds both. The first line names
     everyone, and the correction says when it came: `Lee, during the turn: > please order masks`. A correction by the
-    turn's own sender adds no names. Two accounts with one display name get their ids behind it (`Sam (U1)`).
+    turn's own sender adds no names. Two accounts whose display names look alike (`Sam` and `Sam!`) get their ids
+    behind it (`Sam (U1)`).
   - A tool is running: the message is handed over as in `steer`. **Once the turn has read it, it is in no document.**
   - The turn runs in the Codex app-server: the message goes to Codex directly and is in no document.
 
-Text that a Desktop or API client writes into a running turn carries no sender. In a shared chat it is `an unknown
-sender`'s (a turn of nothing else: `sender not known`); in a DM of one person it counts as the one person's.
+A message the running turn did not read keeps its sender when the gateway restarts before its turn runs. An automatic
+notice that was handed back unread is stored as a notice.
 
-**Still stored under the wrong name**, in a shared chat (card t_2ed8242a):
-
-- A message the running turn did not read (`steer`, or `interrupt` while a tool runs), when the gateway is shutting down for
-  a restart. It is saved for the next start without its sender, and its turn is stored as the opener's.
-- Text sent from the Desktop while no turn is running in the chat. It is stored as the opener's.
-
-The same goes for a Buzz DM of several people (no card yet): `steer` and `interrupt` store the second person's words as the
-opener's.
+Text that a Desktop or API client writes, into a running turn or into an idle chat, carries no sender. In a shared chat it
+is `an unknown sender`'s (a turn of nothing else: `sender not known`); in a DM of one person it counts as the one person's.
 
 Before hermes-agent had this (t_cca42d0c, 2026-12-29) `steer` and `interrupt` always stored the second person's words
 under the first one's name in a shared chat. A gateway still on an older build needs `queue`.

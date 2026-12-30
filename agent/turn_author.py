@@ -23,6 +23,9 @@ _BOT = "bot "
 # Between the messages of a joined text: steers, or corrections handed back together (``_redirect_text``).
 _PART_GAPS = ("\n\n[Additional user correction]\n", "\n")
 
+# Letters and symbols that show as nothing, and the letters a memory provider drops because they look like a colon.
+_UNSEEN = "\u115f\u1160\u3164\uffa0\u2800" + "\u02d0\ua4fd"
+
 _MAX_FIELD_LEN = 200
 _MAX_CHAIN_HOPS = 1000
 
@@ -103,15 +106,22 @@ def parse_turn_author(raw: Any) -> Optional[dict[str, Any]]:
         return None
 
 
+def _look(name: str) -> str:
+    """What is left of *name* for a reader: its letters, digits and emoji in one case. Coarser than what a provider keeps
+    of a name (mem0's ``attribution._plain``), so two names it writes alike are alike here too."""
+    return "".join(c for c in name if c not in _UNSEEN
+                   and (unicodedata.category(c)[0] in "LN" or unicodedata.category(c) == "So")).casefold()
+
+
 def sender_names(groups: Any) -> list[list[str]]:
-    """The name to show for each sender of *groups* (one group per message), a bot's behind "bot". Two accounts that
-    show the same name are told apart by their ids."""
+    """The name to show for each sender of *groups* (one group per message), a bot's behind "bot". Two accounts whose
+    names look the same are told apart by their ids."""
     shown = [[(i, " ".join((_clean_text(n) or _clean_text(i) or UNKNOWN_SENDER).split()), _BOT if any(bot) else "")
               for i, n, *bot in g] for g in groups]
     accounts: dict[str, set] = {}
     for sender_id, name, _bot in (s for group in shown for s in group if s[0]):   # no id: maybe the same person
-        accounts.setdefault(name, set()).add(sender_id)
-    return [[f"{bot}{n} ({i})" if i and len(accounts[n]) > 1 else bot + n for i, n, bot in group] for group in shown]
+        accounts.setdefault(_look(name), set()).add(sender_id)
+    return [[f"{bot}{n} ({i})" if i and len(accounts[_look(n)]) > 1 else bot + n for i, n, bot in group] for group in shown]
 
 
 def joined_names(names: Any) -> str:
@@ -123,6 +133,11 @@ def joint_senders(groups: Any) -> tuple:
     """Everyone who wrote in a text joined from several, ``steer_senders`` each. One nobody recorded a sender for is an
     unknown sender's: beside a known one it must not pass for his."""
     return tuple(dict.fromkeys(s for group in groups for s in group or UNKNOWN))
+
+
+def is_notice(author: Optional[dict[str, Any]]) -> bool:
+    """Whether a turn's only writer is ``NOTICE``: a notice handed back unread runs as a turn without its display kind."""
+    return bool(author) and (author.get("id"), author.get("name")) == NOTICE[0]
 
 
 def note_corrections(agent: Any, opener: str, corrections: Any) -> None:
@@ -142,21 +157,38 @@ def _messages(parts: Any, text: str) -> list:
     return list(parts) if at and at == len(text) else []
 
 
+def _unlabelled(parts: Any, text: str) -> str:
+    """*text* without the name the gateway put in front of it (``[Name] ``, ``gateway.session.label_shared_sender``), when
+    *parts* (its messages, as they were written) says who wrote it: the name is the chat's opener's, whoever wrote. Any
+    other text is returned as it is."""
+    for gap in _PART_GAPS if parts else ():
+        said = gap.join(said for _who, said in parts)
+        at = text.find(said) if said else len(text)   # a file without a word: the label ends the text
+        while at >= 0:
+            label = text.rfind("[", 0, at) if text.startswith("] ", max(at - 2, 0)) else -1
+            if label >= 0 and not {"]", "\n"} & set(text[label:at - 2]):
+                return text[:label] + text[at:]
+            at = text.find(said, at + 1) if said else -1
+    return text
+
+
 def turn_speakers(author: Optional[dict[str, Any]], text: str, words: Any, *, parts: Any = (), machinery: bool = False,
                   shared: bool = False) -> Optional[list]:
     """``[{"names", "text", "during"}]`` of a *shared* chat's turn that several wrote in, one per message; None for any
-    other turn. *words* is what ``note_corrections`` kept (``during`` the turn), *parts* the messages its opening *text*
-    was joined from; unknown ones make one record with all their names. Words without a recorded sender (a Desktop or
-    API client) are an unknown sender's."""
+    other turn, except one whose text the gateway put a name in front of (``_unlabelled``): a single record, without that
+    name. *words* is what ``note_corrections`` kept (``during`` the turn), *parts* the messages its opening *text* was
+    joined from; unknown ones make one record with all their names. Words without a recorded sender (a Desktop or API
+    client) are an unknown sender's."""
     if not shared:
         return None
     author = author or {}
-    (_none, opening), *corrections = words or [(None, text)]
+    (_none, labelled), *corrections = words or [(None, text)]
+    opening = _unlabelled(parts, labelled)
     batch = author.get("senders") or [(None, name) for name in author.get("names") or ()]
     opener = NOTICE if machinery else batch or ((author.get("id"), author.get("name"), author.get("is_bot")),)
     said = _messages(parts, opening) or [(opener, opening)]
     groups = [who or UNKNOWN for who, _text in (*said, *corrections)]
-    if len(groups) == 1 or len({s[0] or tuple(s[:2]) for group in groups for s in group}) == 1:
+    if opening == labelled and (len(groups) == 1 or len({s[0] or tuple(s[:2]) for group in groups for s in group}) == 1):
         return None
     return [{"names": names, "text": message, "during": n >= len(said)}
             for n, (names, (_who, message)) in enumerate(zip(sender_names(groups), (*said, *corrections)))]
