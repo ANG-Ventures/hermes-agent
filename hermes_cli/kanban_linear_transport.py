@@ -1491,15 +1491,16 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
             if update:
                 self._mutate("IssueUpdate", {"id": iid, "input": update})
         elif previous is None:
-            if self.large and (issue.get("title") != title or self._native_values(issue) != (
-                    str(st["status"]).capitalize(), fields["priority"])):
+            live, moved = issue.get("priority"), self._native_values(issue)[0] != str(st["status"]).capitalize()
+            if (self.large and (issue.get("title") != title or moved)) or not (
+                    _same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)) or (
+                    live != fields["priority"] and lo.confirmed_guard(self.conn, rev.key, "priority") is None):
+                # our create landed without its record and the text has changed since: never update over it. Nor over a
+                # priority (B3) when none was ever confirmed: after a lost read-back nothing would hold a person's
                 raise TransportRefused("unconfirmed_create_differs")
-            if not (_same(issue.get("title"), title) and self._ours("card", iid, issue.get("description"), body)
-                    and issue.get("priority") == fields["priority"]):   # B3: priority as text: no record, no baseline
-                # our create landed without its record and the text has changed since: never update over it
-                raise TransportRefused("unconfirmed_create_differs")
-            if (issue.get("priority"), (issue.get("state") or {}).get("name")) != (
-                    fields["priority"], str(st["status"]).capitalize()):
+            if live != fields["priority"]:   # a lost record: this one leaves it alone, and its read-back holds the card
+                del fields["priority"]
+            if moved:
                 self._mutate("IssueUpdate", {"id": iid, "input": fields})
             # else: the create landed whole (a process lost before its record went): only the record is sent
         else:   # B3: only the guarded fields off the confirmed tuple; a priority Linear holds already is not sent
