@@ -21,6 +21,10 @@ once the state has also gone unused for ``worktrees.install_state_retention_days
 recreates ``inputs/`` and every launch takes a generation lease (moving its
 dir under ``leases/``), so a checkout that still exists behind a mount boundary and is used at all
 keeps its state. One unused for longer is rebuilt by ``hermes pm repair`` / the next activation.
+
+``hermes pm gc`` is an operator's explicit request, so it does not wait for that retention: a missing
+checkout anywhere counts as gone once its state is unused for :data:`GONE_CHECKOUT_MIN_AGE_SECONDS`
+(a checkout being set up is never raced). The automatic sweeps never pass it.
 """
 
 from __future__ import annotations
@@ -35,6 +39,8 @@ from pathlib import Path
 from pm.filesystem import long_root
 
 logger = logging.getLogger(__name__)
+
+GONE_CHECKOUT_MIN_AGE_SECONDS = 86400
 
 
 def _provably_deleted(root: Path, data_root: Path) -> bool:
@@ -89,13 +95,19 @@ def _is_orphan(state: Path, data_root: Path, retention: float | None) -> bool:
         retention is not None and time.time() - _last_used(state) > retention)
 
 
-def orphan_install_states(installs: Path) -> list[Path]:
+def _unused_limit(installs: Path, unused_for: float | None) -> float | None:
+    limits = [limit for limit in (_retention_seconds(installs.parent), unused_for) if limit is not None]
+    return min(limits, default=None)
+
+
+def orphan_install_states(installs: Path, *, unused_for: float | None = None) -> list[Path]:
     """State dirs whose recorded checkout is provably deleted, or missing and unused past the
-    retention period. Dirs without a record, and dirs whose checkout exists, are left alone."""
+    retention period (or *unused_for* seconds, when that is shorter). Dirs without a record, and
+    dirs whose checkout exists, are left alone."""
     if not installs.is_dir():
         return []
     data_root = installs.resolve().parent
-    retention = _retention_seconds(installs.parent)
+    retention = _unused_limit(installs, unused_for)
     return [state for state in sorted(installs.iterdir()) if _is_orphan(state, data_root, retention)]
 
 
@@ -114,14 +126,14 @@ def _install_lock(state: Path):
         yield held
 
 
-def _leased(state: Path) -> bool:
+def _leased(state: Path, *, prune: bool = True) -> bool:
     """True while a generation lease (dependency env or PM runtime) is held."""
     from hermes_cli.runtime_state import leases_held
 
     for generations in (state / "environments", state / "pm-runtime" / "generations"):
         if generations.is_dir():
             for generation in generations.iterdir():
-                if generation.is_dir() and leases_held(generation):
+                if generation.is_dir() and leases_held(generation, prune=prune):
                     return True
     return False
 
@@ -153,16 +165,23 @@ def _remove_contents(state: Path) -> bool:
     return not any(child.name not in _KEPT_UNTIL_LAST for child in state.iterdir())
 
 
-def collect_orphan_install_states(installs: Path) -> list[Path]:
-    """Remove every unheld orphan state dir under *installs*; returns what was removed.
+def collect_orphan_install_states(installs: Path, *, unused_for: float | None = None,
+                                  dry_run: bool = False) -> list[Path]:
+    """Remove every unheld orphan state dir under *installs*; returns what was removed, or with
+    *dry_run* what would be. *unused_for* is :func:`orphan_install_states`'s.
 
     Each candidate is re-checked under its install lock right before removal: removing a large
     orphan takes long enough for another state to be synced or launched (lease taken and
     released) since the candidates were listed, and that use must keep it."""
     if not installs.is_dir():
         return []
+    if dry_run:
+        # Leases are only read: pruning one moves its dir's mtime, the clock _last_used reads,
+        # and the real run after this one would then keep the state as just used.
+        return [state for state in orphan_install_states(installs, unused_for=unused_for)
+                if not _leased(state, prune=False)]
     data_root = installs.resolve().parent
-    retention = _retention_seconds(installs.parent)
+    retention = _unused_limit(installs, unused_for)
     removed: list[Path] = []
     for state in [s for s in sorted(installs.iterdir()) if _is_orphan(s, data_root, retention)]:
         with _install_lock(state) as locked:

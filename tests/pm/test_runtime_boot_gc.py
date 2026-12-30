@@ -113,15 +113,15 @@ def test_cmd_gc_prints_leased_generation_skips(tmp_path, monkeypatch, capsys):
     """The summary names the pinned generations so a zero reclaim is diagnosable from the output alone."""
     from pm import cli as pm_cli
 
-    def fake_collect(project, *, min_age_seconds=86400, leased_generations=None):
+    def fake_collect(project, *, min_age_seconds=86400, leased_generations=None, dry_run=False):
         if leased_generations is not None:
             leased_generations.append(tmp_path / "980a1ba1c0ffee")
         return [tmp_path / "gone"]
 
     monkeypatch.setattr("hermes_cli.runtime_state.collect_generations", fake_collect)
     monkeypatch.setattr("pm.runtime.collect_runtime_generations", lambda root: [object()])
-    monkeypatch.setattr("pm.install_states.collect_orphan_install_states", lambda root: [])
-    monkeypatch.setattr(pm_cli, "_gc_store", lambda store, facts: (1, 2))
+    monkeypatch.setattr("pm.install_states.collect_orphan_install_states", lambda root, **_: [])
+    monkeypatch.setattr(pm_cli, "_gc_store", lambda store, facts, **_: (1, 2))
     monkeypatch.setattr("pm.paths.writable_store_root", lambda: tmp_path / "store")
     monkeypatch.setattr("pm.lock.Facts", lambda root: None)
     monkeypatch.setattr("pm.paths.repo_root", lambda: tmp_path)

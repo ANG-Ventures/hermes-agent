@@ -350,6 +350,22 @@ class Facts:
             _write(self.path, {"schema": SCHEMA, "packages": packages})
         self._packages = packages
 
+    def drop_owners(self, gone: set[str]) -> None:
+        """Remove the *gone* installs from every row's owners. A row keeps its last owners: an
+        empty list reads as "written before owners were recorded", which gc never judges dead."""
+        packages = _read(self.path, strict=True)["packages"]
+        changed = False
+        for fact in packages.values():
+            for row in _tool_rows(fact):
+                owners = row.get("owners") or []
+                kept = [owner for owner in owners if owner not in gone]
+                if kept and kept != owners:
+                    row["owners"] = kept
+                    changed = True
+        if changed:
+            _write(self.path, {"schema": SCHEMA, "packages": packages})
+        self._packages = packages
+
     def entries_in_use(self) -> set[str]:
         return {fact["entry"] for name in self._packages
                 for fact in self.variants(name)}
