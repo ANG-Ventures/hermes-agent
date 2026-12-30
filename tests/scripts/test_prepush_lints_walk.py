@@ -64,6 +64,7 @@ PLANTS: dict[str, dict[str, str]] = {
     "mem0-literals": {"docs/{0}-store.md": "mem0 at http://127.0.0.1:8888\n"},
     "worktree-reasons": {"hermes_cli/kanban_worktree_port.py": "WHY_{0} = '{0}'\n"},
     "lineage-readers": {"hermes_cli/{0}_lineage.py": "import os\n\nX = os.environ.get('HERMES_KANBAN_LINEAGE')\n"},
+    "holder-pid": {"hermes_cli/{0}_holder.py": "def f(holders, pid):\n    return holders.describe_holder_pid(pid)\n"},
     "test-identity": {"tests/test_{0}_card.py": "import subprocess\n\n\ndef test_x():\n"
                                                 "    subprocess.run(['hermes', 'kanban', 'create', 'x'])\n"},
     "liveness-patches": {"tests/test_{0}_kill.py": "import os\n\n\ndef test_x(monkeypatch):\n"
