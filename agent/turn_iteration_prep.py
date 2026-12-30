@@ -19,7 +19,8 @@ from typing import Any, Dict, List, Tuple
 
 from agent import execution
 from agent.display import KawaiiSpinner
-from agent.interrupt_control import interrupt_issuer, interrupted_during_api_call_reason, steer_senders
+from agent.interrupt_control import (
+    interrupt_issuer, interrupted_during_api_call_reason, redirect_row_display_metadata, steer_senders)
 from agent.turn_author import note_corrections
 from agent.turn_context import drop_stale_api_content
 from agent.turn_context_compaction import _reanchor
@@ -573,12 +574,10 @@ def apply_retry_restarts(
             # next user turn (result["pending_steer"]) instead of losing it to clear_interrupt().
             _unapplied = agent._drain_pending_redirect(unapplied=True)
             if _unapplied:
-                from agent.prompt_builder import steer_row_display_metadata
                 from agent.voice_turn_route import spoken_mode
                 _voice = spoken_mode(vars(agent).get("_redirect_last_drain_voices") or [None])
                 _words = vars(agent).get("_redirect_last_drain_words") or ()
-                _record = steer_row_display_metadata(
-                    agent, _unapplied, redirect_parts=vars(agent).get("_redirect_last_drain_parts")).get("inbound_record")
+                _record = redirect_row_display_metadata(agent, _unapplied).get("inbound_record")
                 with steer_senders(None, tuple(_words), _record):
                     agent.steer(_unapplied, **({"voice": _voice} if _voice else {}))
             return _verdict("break")

@@ -349,6 +349,26 @@ def last_drained_steer_parts(agent, steer_text: str) -> list:
     return [(part.text, part.voice) for part in parts]
 
 
+def steer_row_display_metadata(agent: Any, text: str, **drained: Any) -> dict[str, Any]:
+    """What the gateway's hook on *agent* says the row for *text* carries, ``{}`` without one. *drained*:
+    ``redirect_parts``, the parts of the redirect *text* joins; without it *text* is a steer drain's."""
+    from agent.prompt_builder import STEER_ROW_DISPLAY_METADATA_ATTR
+    hook = getattr(agent, "__dict__", {}).get(STEER_ROW_DISPLAY_METADATA_ATTR) if agent is not None else None
+    if not callable(hook):
+        return {}
+    try:
+        meta = hook(text, **drained)
+    except Exception:
+        logger.debug("steer row display_metadata lookup failed", exc_info=True)
+        return {}
+    return dict(meta) if isinstance(meta, dict) else {}
+
+
+def redirect_row_display_metadata(agent: Any, text: str) -> dict[str, Any]:
+    """``steer_row_display_metadata`` of the redirect ``_drain_pending_redirect`` last returned as *text*."""
+    return steer_row_display_metadata(agent, text, redirect_parts=vars(agent).get("_redirect_last_drain_parts") or ())
+
+
 def _redirect_text(parts: list[SteerPart]) -> Optional[str]:
     return "\n\n[Additional user correction]\n".join(part.text for part in parts) or None
 

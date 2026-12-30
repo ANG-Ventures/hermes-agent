@@ -398,11 +398,7 @@ def _apply_active_turn_redirect(agent: Any, messages: list[dict[str, Any]], text
     # Transcript shows the user's own words; the provider replays the scaffolded form.
     row = {"role": "user", "content": text, "api_content": correction, "origin": "steer"}
     from agent.interrupt_control import stage_redirect_row
-    from agent.prompt_builder import steer_row_display_metadata
     from agent.voice_turn_route import flag_spoken_redirect
-    # The platform message's inbound record, as on a steer row: a gate reads it as proof of who wrote this.
-    if meta := steer_row_display_metadata(agent, text, redirect_parts=vars(agent).get("_redirect_last_drain_parts")):
-        row["display_metadata"] = meta
     staged_row = flag_spoken_redirect(agent, row)
     append_message(messages, staged_row)
     stage_redirect_row(agent, text, staged_row)
