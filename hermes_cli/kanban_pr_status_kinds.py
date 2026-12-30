@@ -21,7 +21,7 @@ REVIEW_CONTEXT = "prism"
 REVIEW_APP_BOT = 333972100  # hermes-home config/landing-policy.json prism_record_reader.bot_id
 REVIEW_APP = 5078964  # the App's own id: ``app.id`` of its check runs
 _GREEN = frozenset({"SUCCESS", "SKIPPED", "NEUTRAL"})
-_SEEN: dict[tuple, bool] = {}  # (repo, head, kind, startedAt) of a rollup's `prism` row -> the review App set it
+_SEEN: dict[tuple, bool] = {}  # (repo, head, kind, its red `prism` rows) -> the review App set them all
 _SEEN_KEEP = 512  # one entry per review of an open PR's head; the oldest goes first
 
 
@@ -101,7 +101,7 @@ def without_review(payload: dict, repo: str, timeout: float) -> tuple:
                 and r.get(field) == REVIEW_CONTEXT and _state(r) not in _GREEN]
         if not mine:
             continue
-        key = (repo, head, kind, mine[0].get("startedAt"))
+        key = (repo, head, kind, *((r.get("startedAt"), _state(r)) for r in mine))  # a rerun of either is a new question
         if key not in _SEEN:
             answer = _set_by_review_app(repo, head, kind, timeout)
             if answer is not None:

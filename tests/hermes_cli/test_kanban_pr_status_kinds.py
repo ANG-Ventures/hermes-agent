@@ -212,6 +212,22 @@ def test_another_apps_prism_run_does_not_make_the_review_red(gh, monkeypatch, ot
     assert needs() == want
 
 
+def test_another_apps_prism_run_that_fails_later_is_not_hidden_by_the_first_answer(monkeypatch):
+    runs = [{"name": "prism", "conclusion": "failure", "app": {"id": kinds.REVIEW_APP}},
+            {"name": "prism", "conclusion": "success", "app": {"id": 15368}}]
+    monkeypatch.setattr(kinds, "_SEEN", {})
+    monkeypatch.setattr(kinds.subprocess, "run", lambda *a, **k: types.SimpleNamespace(
+        returncode=0, stdout=json.dumps({"check_runs": runs})))
+
+    def red():
+        rows = [dict(GREEN, name="prism", conclusion=r["conclusion"].upper(), startedAt=f"t{i}") for i, r in enumerate(runs)]
+        payload = {"headRefOid": HEAD, "mergeStateStatus": "BLOCKED", "statusCheckRollup": rows}
+        return kb._pr_rollup_is_red(kinds.without_review(payload, "o/r", 5)[1])
+    assert red() is False
+    runs[1]["conclusion"] = "failure"
+    assert red() is True
+
+
 def test_a_page_without_the_row_is_unknown_and_is_asked_again(monkeypatch):
     rows = [{"context": "lint", "state": "success", "creator": {"id": OTHER}}]
     monkeypatch.setattr(kinds, "_SEEN", {})
