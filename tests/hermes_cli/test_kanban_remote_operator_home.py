@@ -28,8 +28,10 @@ def _actor(aid, label, kind="operator_agent", aliases=()):
 
 
 @pytest.fixture
-def board(tmp_path, monkeypatch):
-    """A board whose operator chat was moved off its configured session by ``/resume`` (no parent link)."""
+def board(tmp_path, monkeypatch, request):
+    """A board whose operator chat was moved off its configured session by ``/resume`` (no parent link).
+
+    Parametrized indirectly with a profile name, that profile owns the chat and the default gateway serves it."""
     from gateway.config import GatewayConfig, Platform
     from gateway.session import SessionSource, SessionStore
 
@@ -38,9 +40,15 @@ def board(tmp_path, monkeypatch):
     for name in [k for k in os.environ if k.startswith(_IDENTITY)]:
         monkeypatch.delenv(name)
     kb.init_db()
-    store = SessionStore(home / "sessions", GatewayConfig(sessions_dir=home / "sessions"))
+    served = getattr(request, "param", None)
+    if served:
+        for name in (served, "peer"):  # "peer" is the cards' assignee
+            (home / "profiles" / name).mkdir(parents=True)
+            (home / "profiles" / name / "config.yaml").write_text("{}\n")
+    store = SessionStore(home / "sessions", GatewayConfig(sessions_dir=home / "sessions",
+                                                          multiplex_profiles=bool(served)))
     resumed, named = (store.get_or_create_session(SessionSource(
-        platform=Platform.DISCORD, chat_id=chat, chat_type="group", user_id="u1", scope_id="g1"))
+        platform=Platform.DISCORD, chat_id=chat, chat_type="group", user_id="u1", scope_id="g1", profile=served))
         for chat in ("chat-before", "chat-op"))
     store.switch_session(named.session_key, resumed.session_id)
     (home / "config").mkdir(exist_ok=True)
@@ -74,6 +82,27 @@ def test_remote_operator_agent_card_is_homed_and_wakes_the_live_session(board, p
     with kb.connect_closing() as conn:
         assert [(s["chat_id"], s["delivery_mode"], s["notifier_profile"])
                 for s in kbn.list_notify_subs(conn, card["id"])] == [("chat-op", "notify+wake", "default")]
+
+
+@pytest.mark.parametrize("board", ["ops"], indirect=True)
+def test_a_chat_of_a_profile_the_default_gateway_serves_is_followed(board):
+    """The rows are in the served profile's state.db, the route in the default gateway's."""
+    home, live_sid = board
+    assert kb.session_owner_profile(live_sid) == "ops"
+    card = _create("operator", "--created-by", "agora")
+    assert card["home"] == live_sid
+    with kb.connect_closing() as conn:
+        assert [(s["chat_id"], s["notifier_profile"]) for s in kbn.list_notify_subs(conn, card["id"])] == [
+            ("chat-op", "ops")]
+
+
+def test_a_sandbox_board_under_a_profile_finds_its_own_session(board, monkeypatch):
+    """Its home is no profile of the root it is nested in, so no profile owns the session."""
+    from hermes_cli import kanban_verb_input, profiles
+
+    home, live_sid = board
+    monkeypatch.setattr(profiles, "_get_default_hermes_home", lambda: home / "outer")
+    assert kanban_verb_input._operator_session_for("agora") == live_sid
 
 
 @pytest.mark.parametrize("creator", [["--created-by", "some-cron"], ["--created-by", "apollo"], []])

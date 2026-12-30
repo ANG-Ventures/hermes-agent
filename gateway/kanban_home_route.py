@@ -163,8 +163,11 @@ def read_owned_session_row(session_id: str) -> Optional[dict]:
 
 
 def read_routed_session_id(session_key: Optional[str], home: Optional[Path] = None) -> Optional[str]:
-    """Blocking, READ-ONLY: the session the gateway of ``home`` (the active profile's when None) routes
-    ``session_key`` to now, or ``None``.
+    """Blocking, READ-ONLY: the session the gateway routes ``session_key`` to now, or ``None``.
+
+    ``home`` is the home of the profile that owns the chat, the active one when None. A key in a named profile's
+    namespace was made by the default profile's multiplexed gateway, which keeps every served profile's routes in
+    its own state.db; an ``agent:main`` key by the gateway that runs from ``home``.
 
     This is the chat's current session even after ``/resume``, which links no parent. A failed read
     raises :class:`SessionLookupError`."""
@@ -175,7 +178,11 @@ def read_routed_session_id(session_key: Optional[str], home: Optional[Path] = No
 
         from gateway.config import gateway_sessions_dir
         from persistence_assembly import open_persistence_reader, profile_scope
+        from session_keys import profile_from_session_key
+        from hermes_cli.profiles import get_profile_dir
 
+        if (profile_from_session_key(session_key) or "default") != "default":
+            home = get_profile_dir("default")
         home = home or profile_scope().profile_dir
         scope = str(gateway_sessions_dir(home).resolve())
         with open_persistence_reader(home) as store:
