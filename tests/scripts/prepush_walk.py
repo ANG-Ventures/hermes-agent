@@ -19,7 +19,6 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from functools import cached_property
 
 import pytest
 
@@ -178,56 +177,47 @@ def per_push(test):
 
 
 class Walk:
-    """What one part's checks print at main and at each push. A push is run when it is first asked for."""
+    """What one part's checks print at main and at each push."""
 
-    def __init__(self, tmp, part):
+    def __init__(self, tmp, part, pool):
         self.names = part_checks(part)
         self.hook = _hook()
         clone = _Clone(tmp / "clone")
-        self._main = main = clone.commit(clone.tree, clone.planted("planta", "plantb"))
+        main = clone.commit(clone.tree, clone.planted("planta", "plantb"))
         readme = clone.commit(main + "^{tree}", {"README.md": clone.text("README.md") + b"\none more line\n"})
         # planta moves down a line in every file, plantb is fixed, and a file goes under its allowance in two guards:
         # an inherited red that the push makes smaller, with the advisory that prints
         under = {next(rel for rel, hits in _TMP_BASELINE.items() if hits > 1 and clone.text(rel)): b"/" + b"tmp/x\n",
                  next(rel for rel in _LIVENESS_BASELINE if clone.text(rel)): b"\n"}
         fixed = clone.commit(clone.tree, {**clone.planted("planta", moved=True), **under})
-        self._where = self.hook.checker(str(clone.path), main, str(tmp))
-        self._runs = dict(zip(PUSHES, ((main, "--full"), (main, "--full"), (readme, "--changed"), (fixed, "--changed")),
-                              strict=True))
+        where = self.hook.checker(str(clone.path), main, str(tmp))
 
-    def _red(self, push):
-        """{red check: its lines} of one push."""
-        sha, scope = self._runs[push]
+        def red(sha, scope):
+            """{red check: its lines} of one push."""
+            _, report = self.hook.check(sys.executable, where, time.monotonic() + 380, scope, "--only",
+                                        ",".join(self.names), "--commit", sha, "--base", main)
+            assert "scripts/check: " in report, report[-3000:]
+            return self.hook.failures(report)
 
-        def check():
-            return self.hook.check(sys.executable, self._where, time.monotonic() + 380, scope, "--only",
-                                   ",".join(self.names), "--commit", sha, "--base", self._main)
-
-        # A slice shares four cores: at normal priority the test files beside this one ran past their 60 s. On Linux
-        # nice() is the calling thread's, and what it starts inherits it.
-        nice = os.nice if sys.platform == "linux" else None
-        with ThreadPoolExecutor(max_workers=1, initializer=nice, initargs=(19,)) as pool:
-            _, report = pool.submit(check).result()
-        assert "scripts/check: " in report, report[-3000:]
-        return self.hook.failures(report)
-
-    @cached_property
-    def main(self):
-        return self._red("main")
+        runs = ((main, "--full"), (main, "--full"), (readme, "--changed"), (fixed, "--changed"))
+        self._red = {push: pool.submit(red, *run) for push, run in zip(PUSHES, runs, strict=True)}
 
     def judge(self, push):
+        main, red = self._red["main"].result(), self._red[push].result()
         if push == "main":
             unknown = [name for name in self.names if name not in PLANTS and name not in _DIFF_ONLY]
             assert not unknown, f"{unknown}: no row in PLANTS: plant one finding each prints"
             planted = {name for name in self.names if name in PLANTS}
-            assert set(self.main) == planted, f"green on its plant: {planted - set(self.main)}; {self.main}"
-            return
-        red = self._red(push)
-        new = self.hook.added(red, self.main)
-        assert new == [], (push, {name: (red[name], self.main.get(name)) for name in new})
+            assert set(main) == planted, f"green on its plant: {planted - set(main)}; {main}"
+        new = self.hook.added(red, main)
+        assert new == [], (push, {name: (red[name], main.get(name)) for name in new})
 
 
 @pytest.fixture(scope="module")
 def walk(request, tmp_path_factory):
     """The walk of the part the test file names in ``PART``."""
-    return Walk(tmp_path_factory.mktemp("walk"), request.module.PART)
+    # A slice shares four cores: at normal priority the test files beside this one ran past their 60 s. On Linux
+    # nice() is the calling thread's, and what it starts inherits it.
+    nice = os.nice if sys.platform == "linux" else None
+    with ThreadPoolExecutor(max_workers=2, initializer=nice, initargs=(19,)) as pool:
+        yield Walk(tmp_path_factory.mktemp("walk"), request.module.PART, pool)
