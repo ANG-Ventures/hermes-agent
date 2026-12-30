@@ -42,3 +42,14 @@ def test_read_only_copy_is_unowned_unless_its_lock_is_held(tmp_path, lock):
     finally:
         for parent, _dirs, _files in os.walk(tmp_path):
             os.chmod(parent, 0o755)
+
+
+def test_a_profile_with_an_unreadable_directory_is_removed(tmp_path):
+    from hermes_cli.profiles_remove import _rmtree_make_writable, _rmtree_with_retry
+    home = tmp_path / 'profiles' / 'p'
+    locked = home / 'sub' / 'locked'
+    locked.mkdir(parents=True)
+    (locked / 'file').write_text('x')
+    locked.chmod(0)
+    _rmtree_with_retry(home, _rmtree_make_writable)
+    assert not home.exists()
