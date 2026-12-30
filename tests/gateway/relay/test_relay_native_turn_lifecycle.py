@@ -668,6 +668,61 @@ async def test_a_turn_due_while_the_link_stays_down_runs_when_it_is_back_however
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('ends', ['the gateway stops', 'the bound passes'])
+async def test_the_wait_for_a_link_ends_when_the_gateway_stops_and_at_its_bound(tmp_path, monkeypatch, ends):
+    """The reader of PR 2381, A4: the wait above had no end, and a gateway told to stop while a turn waited took
+    46 and 49 s to stop (base: 1 s). A stop ends the wait within ``_STOP_CHECK_S``; a link that never comes back
+    ends it after ``RELAY_LINK_MAX_WAIT_S``. Either way the turn is refused as it was after the old 30 s."""
+    from gateway import session_ingress_context
+    monkeypatch.setattr(session_ingress_context, '_STOP_CHECK_S', 0.05)
+    if ends == 'the bound passes':
+        monkeypatch.setattr(session_ingress_context, 'RELAY_LINK_MAX_WAIT_S', 0.3)
+    async with _gateway(tmp_path, 'relay-wait-ends', reconnect=True) as (runner, authority, send, outgoing, adapter):
+        running, finish = asyncio.Event(), asyncio.Event()
+
+        async def slow(_event):
+            running.set()
+            await finish.wait()
+            execution_result.get()['result'] = {'final_response': 'reply first', 'messages': []}
+            return 'reply first'
+        executed = _stub_model(runner, monkeypatch, {'first': slow})
+        transport = adapter._transport
+        wait_platform_ready, waits, refused, claim = transport.wait_platform_ready, [], [], authority._claim_next
+
+        async def wait_for_link(*args):
+            waits.append(args)
+            await wait_platform_ready(*args)
+        monkeypatch.setattr(transport, 'wait_platform_ready', wait_for_link)
+
+        async def claim_next(*args):
+            try:
+                return await claim(*args)
+            except AuthorityRefusal as exc:
+                refused.append(exc.reason)
+                raise
+        monkeypatch.setattr(authority, '_claim_next', claim_next)
+        await send('1700000000.030000', 'D-end', 'first')
+        await asyncio.wait_for(running.wait(), timeout=20)
+        await send('1700000000.030100', 'D-end', 'second', thread_id='1700000000.030000')
+        await async_wait_until(lambda: 'buf-1700000000.030100' in _acked(outgoing), timeout=20, what='its ACK')
+        send.described.clear()
+        transport._outbound_timeout_s = 0.05
+        old = transport._ws
+        await send.links[-1].close()
+        await async_wait_until(lambda: transport._ws not in (None, old), timeout=10, what='the next link, not ready')
+        finish.set()
+        await async_wait_until(lambda: len(waits) >= 2, timeout=20, what='the second turn waits for its link')
+        if ends == 'the gateway stops':
+            monkeypatch.setattr(runner, '_draining', True)
+        await asyncio.sleep(0.6)  # the bound, and a stop check, several times over
+        seen = len(waits)
+        await asyncio.sleep(0.3)
+        assert len(waits) == seen and executed == ['first'], (seen, len(waits), refused)
+        assert refused[-1:] == ['permission_denied']
+        monkeypatch.setattr(runner, '_draining', False)
+
+
+@pytest.mark.asyncio
 async def test_a_buffered_frame_handled_with_no_socket_reaches_the_handler():
     """The fifth reader's D4: a transport with no socket has dropped no link, so the frame is not one of a link
     being dropped. It was dropped with no word; main calls the handler."""

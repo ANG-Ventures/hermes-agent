@@ -551,6 +551,9 @@ def pending_retries(now: Optional[float] = None) -> list[dict[str, Any]]:
         # Reconnect-only rows are re-claimed by the reconnect sweep, and by the timer at a few fixed ages only:
         # a timer on the failure's own stamp would claim and release them every tick until the adapter is back.
         if not row.error_kind and row.retry_after is None and is_reconnect_only(row.last_error):
+            # Only a send the platform's own path refused: a row with no route has nothing a later try could find.
+            if str(row.last_error or "").strip().lower() != "send_path_degraded":
+                continue
             due = reconnect_only_timer(row.created_at, row.updated_at, row.attempts)
         else:
                 due = retry_not_before(

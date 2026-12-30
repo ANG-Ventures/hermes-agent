@@ -375,15 +375,15 @@ def test_a_home_that_never_named_a_holder_connects_from_its_token_whatever_canno
     before there was a switch, Discord connects from the token in ``.env``."""
     load({"require_mention": True})
     holder_switch._answers.clear()                               # the next process
-    read_text = Path.read_text
+    read_bytes = Path.read_bytes
 
     def no_descriptor(path, *args, **kwargs):
         if path.name == holder_switch.LAST_ANSWER_FILE:
             _too_many_open_files()
-        return read_text(path, *args, **kwargs)
+        return read_bytes(path, *args, **kwargs)
     with monkeypatch.context() as failing:
         failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
-        failing.setattr(Path, "read_text", no_descriptor)
+        failing.setattr(Path, "read_bytes", no_descriptor)
         started = load_gateway_config()
     assert (started.yaml_unreadable, _connections(started)) == (True, (True, False))
 
@@ -687,15 +687,15 @@ def test_a_read_that_fails_under_a_secret_scope_before_the_answer_is_kept_stays_
 
 
 @pytest.mark.parametrize("damage", ["", '{"url": "http://127.0.0.1:18840", "bot_', "not json", '{"holder": 1}', "[1, 2]",
-                                    '{"url": 1, "bot_id": 2, "gateway_id": 3}'],
-                         ids=["empty", "cut-short", "not-json", "other-keys", "a-list", "not-text"])
+                                    '{"url": 1, "bot_id": 2, "gateway_id": 3}', b"\x80\x81\xfe garbage"],
+                         ids=["empty", "cut-short", "not-json", "other-keys", "a-list", "not-text", "not-utf-8"])
 def test_a_damaged_kept_answer_is_said_and_connects_nowhere_until_a_read_writes_it_anew(
         load, monkeypatch, tmp_path, caplog, damage):
     """The sixth reader's d: read as "no holder was ever named", with no log line; with config.yaml unreadable
     too the gateway connected to Discord itself, beside the holder."""
     kept = tmp_path / holder_switch.LAST_ANSWER_FILE
     _runner(monkeypatch, load({"connection": "holder", "holder": HOLDER}))
-    kept.write_text(damage)
+    kept.write_bytes(damage if isinstance(damage, bytes) else damage.encode())
     holder_switch._answers.clear()
     with monkeypatch.context() as failing, caplog.at_level("ERROR", logger="gateway.relay"):
         failing.setattr(config_loader, "read_yaml_layers", _too_many_open_files)
@@ -704,6 +704,27 @@ def test_a_damaged_kept_answer_is_said_and_connects_nowhere_until_a_read_writes_
     holder_switch._answers.clear()
     _runner(monkeypatch, load({"connection": "holder", "holder": HOLDER}))
     assert json.loads(kept.read_text()) == HOLDER
+
+
+@pytest.mark.parametrize("discord", [{"require_mention": True}, {"connection": "local", "holder": HOLDER}],
+                         ids=["no-switch", "local"])
+def test_a_gateway_with_its_own_connection_never_opens_the_kept_answer(load, monkeypatch, tmp_path, discord):
+    """The reader of PR 2381, B3: a kept answer of bytes that are not UTF-8, left in a home that once named a
+    holder, stopped the gateway from starting (``UnicodeDecodeError``), also with ``connection: local``: on the
+    way back. A config.yaml that names no holder is the whole answer; the file is not read, and is removed."""
+    kept = tmp_path / holder_switch.LAST_ANSWER_FILE
+    kept.write_bytes(b"\x80\x81\xfe garbage")
+    def not_read(read):
+        def reads(path, *args, **kwargs):
+            assert path.name != holder_switch.LAST_ANSWER_FILE, "the kept answer was opened"
+            return read(path, *args, **kwargs)
+        return reads
+    monkeypatch.setattr(Path, "read_bytes", not_read(Path.read_bytes))
+    monkeypatch.setattr(Path, "read_text", not_read(Path.read_text))
+    config = load(discord)
+    assert _connections(config) == (True, False) and discord_holder() is None
+    _runner(monkeypatch, config)
+    assert not kept.exists()
 
 
 def test_a_switched_off_discord_stays_off(load):

@@ -256,6 +256,12 @@ def restore_provenance(runner, source, provenance):
 
 #: How often a turn that is due while its relay link is down says that it still waits for the next link.
 RELAY_LINK_WAIT_S = 30.0
+#: The most such a turn waits. Ten minutes: five times the longest cut a holder's link is tested with (120 s) and
+#: ten times the last window of a relay's re-dial ladder (60 s), so a connector or holder that restarts, however
+#: slowly, finds its turns still waiting; a link that is gone for good does not hold a turn, and the stop of its
+#: gateway, without end. After it the turn is refused as it was after the 30 s this bound replaces.
+RELAY_LINK_MAX_WAIT_S = 600.0
+_STOP_CHECK_S = 1.0  # a gateway that stops ends the wait within this
 
 
 def _relay_transport(runner, provenance):
@@ -264,19 +270,25 @@ def _relay_transport(runner, provenance):
     return getattr(registries.get(provenance.get('transport_profile'), {}).get(Platform.RELAY), '_transport', None)
 
 
-async def _wait_for_link(transport, platform):
-    """Until *platform* has a link on *transport*, however long that takes: the row was stored and acknowledged,
-    so the connector never gives it again, and a turn refused for the missing link is a message nobody answers.
-    Returns at once on a transport that will have no link (closing, or its credential revoked). Says every
-    ``RELAY_LINK_WAIT_S`` that it still waits."""
+def _stopping(runner):
+    return getattr(runner, '_draining', False) is True  # set when its stop begins
+
+
+async def _wait_for_link(runner, transport, platform):
+    """Until *platform* has a link on *transport*: the row was stored and acknowledged, so the connector never
+    gives it again, and a turn refused for the missing link is a message nobody answers. Gives up (False) after
+    ``RELAY_LINK_MAX_WAIT_S``, when the gateway stops, and at once on a transport that will have no link
+    (closing, or its credential revoked). Says every ``RELAY_LINK_WAIT_S`` that it still waits."""
     waited = 0.0
-    while not (transport._closing or transport.auth_revoked or transport.is_platform_ready(platform)):
-        await transport.wait_platform_ready(platform, RELAY_LINK_WAIT_S)
-        if transport._closing or transport.auth_revoked or transport.is_platform_ready(platform):
-            return
-        waited += RELAY_LINK_WAIT_S
-        logger.warning("relay: a %s turn has waited %.0f s for its link; it runs when the link is back",
-                       platform, waited)
+    while not transport.is_platform_ready(platform):
+        if transport._closing or transport.auth_revoked or _stopping(runner) or waited >= RELAY_LINK_MAX_WAIT_S:
+            return False
+        await transport.wait_platform_ready(platform, min(_STOP_CHECK_S, RELAY_LINK_WAIT_S))
+        before, waited = waited, waited + min(_STOP_CHECK_S, RELAY_LINK_WAIT_S)
+        if waited // RELAY_LINK_WAIT_S > before // RELAY_LINK_WAIT_S and not transport.is_platform_ready(platform):
+            logger.warning("relay: a %s turn has waited %.0f s for its link; it runs when the link is back",
+                           platform, waited)
+    return True
 
 
 async def relay_link_ready(runner, provenance):
@@ -286,7 +298,7 @@ async def relay_link_ready(runner, provenance):
         return
     transport = _relay_transport(runner, provenance)
     if hasattr(transport, 'wait_platform_ready'):
-        await _wait_for_link(transport, provenance.get('platform'))
+        await _wait_for_link(runner, transport, provenance.get('platform'))
 
 
 async def claim_when_linked(authority, ref, live):
@@ -296,9 +308,8 @@ async def claim_when_linked(authority, ref, live):
         try:
             return await authority._claim_next(ref, live)
         except RelayLinkDown as down:
-            if down.transport._closing or down.transport.auth_revoked:
-                raise  # this transport will have no link: the refusal stands
-            await _wait_for_link(down.transport, down.platform)
+            if not await _wait_for_link(getattr(authority, 'runner', None), down.transport, down.platform):
+                raise  # no link came, or none will: the refusal stands
 
 
 async def reauthorize_roles(runner, source, provenance):

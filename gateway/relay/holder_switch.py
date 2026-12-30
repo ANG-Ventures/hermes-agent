@@ -42,7 +42,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from hermes_cli.urllib_security import require_tls_or_loopback
 
@@ -140,7 +140,7 @@ def discord_holder(*, log: bool = False) -> Optional[Holder]:
     if read_from is not None and known is not None and known[0] == read_from:
         holder, why_not = known[1], known[2]
     else:
-        last = _last_answer(home, asker)
+        last = _Last(home, asker)
         answer = with_yaml_fallback(
             home, lambda: _decide(home, read_yaml_layers(home, strict_managed=True), last), lambda: None)
         holder, why_not, _was_read = _keep(home, read_from, answer, last)
@@ -156,7 +156,7 @@ def loaded_holder(home: Any, cfg: Optional[dict], asked: tuple) -> tuple[Optiona
     from gateway.config_loader import with_yaml_fallback
 
     asker, read_from = asked
-    last = _last_answer(home, asker)
+    last = _Last(home, asker)
     answer = None if cfg is None else with_yaml_fallback(
         home, lambda: _decide(home, copy.deepcopy(cfg), last), lambda: None)
     known = _answers.get(str(home))
@@ -165,6 +165,21 @@ def loaded_holder(home: Any, cfg: Optional[dict], asked: tuple) -> tuple[Optiona
     holder, why_not, was_read = _keep(home, read_from, answer, last)
     _say(why_not, True)
     return holder, was_read
+
+
+class _Last:
+    """The holder the settings last named to the asker, read when it is first needed: a load whose config.yaml
+    names no holder and is not empty never opens the kept answer, so a damaged one left by a holder that is
+    switched off cannot touch it."""
+
+    def __init__(self, home: Any, asker: tuple) -> None:
+        self._home, self._asker, self._read = home, asker, False
+        self._holder: Optional[Holder] = None
+
+    def __call__(self) -> Optional[Holder]:
+        if not self._read:
+            self._holder, self._read = _last_answer(self._home, self._asker), True
+        return self._holder
 
 
 def asked(home: Any) -> tuple[tuple, Optional[tuple]]:
@@ -200,11 +215,11 @@ def _last_answer(home: Any, asker: tuple) -> Optional[Holder]:
 
 
 def _keep(home: Any, read_from: Optional[tuple], answer: Optional[tuple[Optional[Holder], list[str]]],
-          last: Optional[Holder]) -> tuple[Optional[Holder], list[str], bool]:
+          last: Callable[[], Optional[Holder]]) -> tuple[Optional[Holder], list[str], bool]:
     """``(holder, why not, was read)``. *answer* is what the settings say now, kept for the next ask; None when
     they could not be read, and the holder is then *last*, the one they last named."""
     if answer is None:
-        return last, [], False
+        return last(), [], False
     holder, why_not = answer
     if read_from is not None:
         _answers[str(home)] = (read_from, holder, why_not)
@@ -217,24 +232,24 @@ def remember(home: Any, loaded: Optional[tuple[Optional[Holder], bool]]) -> None
     if loaded is None or not loaded[1]:
         return
     path = Path(home) / LAST_ANSWER_FILE
-    if loaded[0] != _read_last_answer(path):
+    if loaded[0] is None or loaded[0] != _read_last_answer(path):  # none is kept as no file: nothing to read
         _write_last_answer(path, loaded[0])
 
 
 def _read_last_answer(path: Path) -> Optional[Holder]:
     """The holder *path* keeps; None when it keeps none; :data:`NOT_KNOWN` when it is there and cannot be read."""
     try:
-        text = path.read_text(encoding="utf-8-sig")
+        raw = path.read_bytes()
     except FileNotFoundError:
         return None
     except OSError as exc:
         return _not_read(path, exc)
     try:
-        kept = Holder(**json.loads(text))
+        kept = Holder(**json.loads(raw.decode("utf-8-sig")))  # bytes that are no UTF-8 raise a ValueError too
         if not all(isinstance(value, str) for value in asdict(kept).values()):
             raise TypeError("its values must be text")
     except (ValueError, TypeError) as exc:
-        # There, and not an answer (empty, cut short, other keys): read as "none", a start that cannot read
+        # There, and not an answer (empty, cut short, other keys, not text): read as "none", a start that cannot read
         # config.yaml either connected from the token beside the holder, with no line. The next load that
         # reads config.yaml writes the file anew.
         logger.error("the Discord holder answer kept in %s is damaged (%s): this gateway opens no Discord "
@@ -290,7 +305,7 @@ def _yaml_version(home: Any) -> tuple:
             config_version_or_none(managed / "config.yaml") if managed is not None else None)
 
 
-def _decide(home: Any, cfg: Any, last: Optional[Holder]) -> tuple[Optional[Holder], list[str]]:
+def _decide(home: Any, cfg: Any, last: Callable[[], Optional[Holder]]) -> tuple[Optional[Holder], list[str]]:
     """``(holder, why not)`` as *cfg*, one read of *home*'s YAML, says. Raises when *cfg* is no answer: a block the
     loader cannot process, or a config.yaml that named a holder (*last*) and is now empty, which is a write that
     has not finished, not the order to connect to Discord from here."""
@@ -304,7 +319,7 @@ def _decide(home: Any, cfg: Any, last: Optional[Holder]) -> tuple[Optional[Holde
         # a holder that may still run.
         return (NOT_KNOWN if config.extra.get("connection") == "holder" else None), []
     if "connection" not in config.extra:
-        if last is not None and not _user_settings(home):
+        if not _user_settings(home) and last() is not None:
             raise ValueError("config.yaml named a Discord holder and is empty or gone now")
         return None, []
     try:
