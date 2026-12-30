@@ -187,3 +187,24 @@ def test_an_import_over_a_database_under_another_name_leaves_no_foreign_wal(home
         assert not backup.run_import(Namespace(zipfile=str(out), force=True))
         assert writer.execute("SELECT count(*) FROM t").fetchone() == (1501,)
     assert _read(home / rel) == ([("ok",)], 1501)
+
+
+@pytest.mark.parametrize("config", [True, False], ids=["the rest is kept", "nothing else to keep"])
+def test_a_quick_backup_that_left_a_database_out_exits_1_and_names_it(home, capsys, config):
+    """It exited 0, so a timer took the night for backed up (t_6d41d3a1)."""
+    (home / BOARD).parent.mkdir(parents=True)
+    (home / BOARD).write_bytes(b"not a database" * 100)
+    if not config:
+        (home / "config.yaml").unlink()
+    with pytest.raises(SystemExit) as exc:
+        backup.cmd_backup(Namespace(quick=True, label="nightly"))
+    out, err = capsys.readouterr()
+    assert exc.value.code == 1 and BOARD in err
+    assert ("State snapshot created: " in out) is config  # what a caller finds the rest by
+    assert "No state files found" not in out
+
+
+def test_a_whole_quick_backup_exits_0(home, capsys):
+    _live(home / BOARD).close()
+    backup.cmd_backup(Namespace(quick=True, label=None))
+    assert capsys.readouterr().err == ""

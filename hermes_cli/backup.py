@@ -1969,11 +1969,14 @@ def create_quick_snapshot(
     hermes_home: Optional[Path] = None,
     keep: Optional[int] = None,
     max_file_size: Optional[int] = None,
+    failed_dbs: Optional[list[str]] = None,
 ) -> Optional[str]:
-    """Create one atomic quick snapshot while holding the shared backup slot."""
+    """Create one atomic quick snapshot while holding the shared backup slot. *failed_dbs* takes the name of each
+    database it holds no good copy of, also when it kept nothing."""
     home = hermes_home or get_hermes_home()
     with _backup_operation_lock(home):
-        return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size)
+        return _create_quick_snapshot_locked(label=label, hermes_home=home, keep=keep, max_file_size=max_file_size,
+                                             failed_dbs=[] if failed_dbs is None else failed_dbs)
 
 
 def _snapshot_named(src: Path, dst: Path, rel: str, failed_dbs: list[str]) -> bool:
@@ -1994,6 +1997,7 @@ def _create_quick_snapshot_locked(
     hermes_home: Optional[Path] = None,
     keep: Optional[int] = None,
     max_file_size: Optional[int] = None,
+    *, failed_dbs: list[str],  # filled: present *.db that could not be snapshotted
 ) -> Optional[str]:
     """Create a quick state snapshot of critical files.
 
@@ -2057,7 +2061,6 @@ def _create_quick_snapshot_locked(
     logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
 
     manifest: dict[str, int] = {}  # rel_path -> file size
-    failed_dbs: list[str] = []  # present *.db that could not be snapshotted
     # #68805: track protected DB files skipped for size — they are snapshot
     # incompleteness just like a failed copy, so pruning must be suppressed
     # to preserve the older complete snapshot that may contain the only
@@ -2805,16 +2808,19 @@ def cmd_backup(args) -> None:
 
 
 def run_quick_backup(args) -> None:
-    """CLI entry point for hermes backup --quick."""
-    label = getattr(args, "label", None)
-    snap_id = create_quick_snapshot(label=label)
+    """CLI entry point for hermes backup --quick. Exits 1 when a database was left out; the rest is kept."""
+    failed_dbs: list[str] = []
+    snap_id = create_quick_snapshot(label=getattr(args, "label", None), failed_dbs=failed_dbs)
     if snap_id:
         print(f"State snapshot created: {snap_id}")
         snaps = list_quick_snapshots()
         print(f"  {len(snaps)} snapshot(s) stored in {display_hermes_home()}/state-snapshots/")
         print(f"  Restore with: /backup snapshot restore {snap_id}")
-    else:
+    elif not failed_dbs:
         print("No state files found to snapshot.")
+    if failed_dbs:
+        print(f"Quick backup incomplete, no good copy of database(s): {', '.join(failed_dbs)}", file=sys.stderr)
+        raise SystemExit(1)
 
 
 # ---------------------------------------------------------------------------
