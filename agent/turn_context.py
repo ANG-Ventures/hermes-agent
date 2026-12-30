@@ -1038,7 +1038,7 @@ def _stage_turn_user_message(
     if bound and bound[0] is agent:
         origin = bound[1]
     else:
-        origin = {"subagent": "branch_task", "cron": "cron", "api_server": "client"}.get(getattr(agent, "platform", None))
+        origin = {"subagent": "branch_task", "cron": "cron", "api_server": "client"}.get(_str_attr(agent, "platform"))
     if origin and user_msg is not pending_cli_message:
         from session_rules.origin import stamp
         stamp(user_msg, origin)
