@@ -503,27 +503,81 @@ def _undo_board(path, *, apply: bool) -> str:
         f"; backup {backup}" if backup else "")
 
 
-def _cmd_landing_undo(args: argparse.Namespace) -> int:
-    """A board that cannot be read or backed up is named and left as it is, and the others are still done."""
+def _switch_boards(args: argparse.Namespace, name: str) -> list:
+    """The board files a switch covers: every live board of the home, unless the caller names one."""
     from hermes_cli import kanban_db as kb
 
-    if args.apply and caller_proof()[1] == "worker_run":
-        raise ValueError("landing-undo changes whole boards: an operator runs it, not a card's worker")
-    # The switch covers every board of the home, so the undo does too, unless the caller names one.
     if args.board or kb.raw_db_pin():
         paths = [kb.kanban_db_path()]
         if not kb._pin_tree_agrees(paths[0].resolve(), kb.kanban_home().resolve()):
-            raise ValueError(f"{paths[0]} belongs to another home, whose records.landing was not read: run it from there")
+            raise ValueError(f"{paths[0]} belongs to another home, whose records.{name} was not read: run it from there")
     else:
         paths = [kb._board_db_path_ignoring_pin(b["slug"]) for b in kb.list_boards(include_archived=False)]
+    return [p for p in paths if p.is_file()]
+
+
+def _cmd_landing_undo(args: argparse.Namespace) -> int:
+    """A board that cannot be read or backed up is named and left as it is, and the others are still done."""
+    if args.apply and caller_proof()[1] == "worker_run":
+        raise ValueError("landing-undo changes whole boards: an operator runs it, not a card's worker")
     failed = 0
-    for path in (p for p in paths if p.is_file()):
+    for path in _switch_boards(args, "landing"):
         try:
             print(f"{path}: {_undo_board(path, apply=args.apply)}")
         except (sqlite3.Error, OSError, RuntimeError) as exc:   # RuntimeError: what connect raises for a corrupt board
             failed = 1
             print(f"{path}: nothing changed: {type(exc).__name__}: {exc}", file=sys.stderr)
     return failed
+
+
+# --- records.attrs: may it go on? -----------------------------------------------------------------
+
+def scope_gaps(conn: sqlite3.Connection) -> tuple[list[str], list[str], int]:
+    """``(declared, prose, open cards)``: the open cards that hand back unrestricted once the rows alone decide, because
+    their declared scope has no row, or because their text only names paths in prose and so never gets one."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_attrs import read_attrs
+
+    declared, prose = [], []
+    ids = [row[0] for row in conn.execute("SELECT id FROM tasks WHERE status NOT IN ('done','archived') ORDER BY id")]
+    for tid in ids:
+        task = kb.get_task(conn, tid)
+        if task is None or read_attrs(conn, tid, "scope_path"):
+            continue
+        paths, source = kb.card_declared_scope(task.body)
+        if source != "inferred":
+            declared.append(tid)
+        elif paths:
+            prose.append(tid)
+    return declared, prose, len(ids)
+
+
+def _cmd_scope_check(args: argparse.Namespace) -> int:
+    """Reads only. A board that cannot be read is a no, and so is finding no board."""
+    from hermes_cli import kanban_db as kb
+
+    paths = _switch_boards(args, "attrs")
+    total = missing = only_prose = 0
+    refused = not paths
+    for path in paths:
+        try:
+            with _reading(path), contextlib.closing(kb.connect_readonly(path)) as conn:
+                conn.row_factory = sqlite3.Row   # get_task reads by name
+                conn.execute("BEGIN")
+                declared, prose, cards = scope_gaps(conn)
+        except RecordsUnreadable as exc:
+            refused = True
+            print(f"{path}: {exc}")
+            continue
+        total, missing, only_prose = total + cards, missing + len(declared), only_prose + len(prose)
+        for tid in declared:
+            print(f"{path}: {tid}: declared scope, no row")
+        for tid in prose if args.list_prose else ():
+            print(f"{path}: {tid}: prose only")
+    print(f"boards={len(paths)} open={total} declared_without_row={missing} prose_only={only_prose}")
+    refused = refused or bool(missing)
+    print("REFUSED: records.attrs may not go to 'on' yet" if refused else "scope rows are complete")
+    return int(refused)
 
 
 # --- hermes kanban records ... ------------------------------------------------------------------
@@ -541,13 +595,18 @@ def setup_parser(p: argparse.ArgumentParser) -> None:
                                             "their old form and clear the landing records, on every board")
     p.add_argument("--apply", action="store_true", help="Back up each board, then change it (default: only count)")
     p.set_defaults(records_switch="landing", records_undo=True, records_run=_cmd_landing_undo)
+    p = sub.add_parser("scope-check", help="Before records.attrs goes to 'on': exit 1 while an open card on any board "
+                                           "declares a file scope that has no row. Reads only")
+    p.add_argument("--list-prose", action="store_true",
+                   help="Also name the cards whose paths are prose only: 'on' leaves their handback unrestricted")
+    p.set_defaults(records_run=_cmd_scope_check)
 
 
 def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
     """``(exit code, why)`` when the verb writes nothing, so the CLI opens no board for it. Else None, with
     ``args.task_id`` set, from which the CLI finds the board."""
-    if getattr(args, "records_verb", None) == "rebuild":
-        # Dispatch before auto-init: neither a dry run nor --into can migrate the selected board.
+    if getattr(args, "records_verb", None) in ("rebuild", "scope-check"):
+        # Dispatch before auto-init: neither a dry run, --into nor a check can migrate the selected board.
         return (0, "")
     mode = record_switch.mode(args.records_switch)
     if getattr(args, "records_undo", False):   # the other way round: a writer still at work would leave new rows
@@ -559,7 +618,7 @@ def nothing_to_do(args: argparse.Namespace) -> Optional[tuple[int, str]]:
 
 
 def cmd_records(args: argparse.Namespace) -> int:
-    if getattr(args, "records_verb", None) == "rebuild":
+    if getattr(args, "records_verb", None) in ("rebuild", "scope-check"):
         return args.records_run(args)
     nothing = nothing_to_do(args)
     if nothing is None:

@@ -6,6 +6,7 @@ import pytest
 from hermes_cli import kanban_after_merge as am, kanban_attr_backfill as backfill, kanban_branch_base as base
 from hermes_cli import kanban_db as kb, kanban_db_attrs as attrs, kanban_records as records
 from tests.hermes_cli import test_kanban_after_merge as after_merge
+from tests.hermes_cli.test_card_landing import undo as verb
 from tests.hermes_cli.test_kanban_after_merge import _oracle, _parent_with_pr
 
 kanban_home = after_merge.kanban_home
@@ -203,25 +204,25 @@ def test_scope_check_refuses_until_declared_scopes_have_rows(kanban_home, capsys
         ids = {name: kb.create_task(conn, title=name, body=body, assignee="builder") for name, body in bodies.items()}
         conn.execute("UPDATE tasks SET status='done' WHERE id=?", (ids["closed"],))
     path = kb.kanban_db_path(board="second")
-    assert backfill.main(["--scope-check", "--list-prose"]) == 1
-    said = capsys.readouterr().out
-    assert f"{path} {ids['block']} declared scope, no row" in said and f"{ids['any']} declared scope, no row" in said
-    assert f"{path} {ids['prose']} prose only" in said
+    rc, said = verb(capsys, "records", "scope-check", "--list-prose")
+    assert rc == 1
+    assert f"{path}: {ids['block']}: declared scope, no row" in said and f"{ids['any']}: declared scope, no row" in said
+    assert f"{path}: {ids['prose']}: prose only" in said
     assert ids["none"] not in said and ids["closed"] not in said
-    assert said.endswith("open=4 declared_without_row=2 prose_only=1\n"
-                         "REFUSED: do not set records.attrs to 'on'; backfill the declared scopes first\n")
+    assert said.endswith("boards=2 open=4 declared_without_row=2 prose_only=1\n"
+                         "REFUSED: records.attrs may not go to 'on' yet\n")
     cfg.write_text("records: {attrs: shadow}\n")
     assert backfill.main(["--db", str(path), "--apply"]) == 0
     capsys.readouterr()
-    assert backfill.main(["--scope-check"]) == 0
-    assert capsys.readouterr().out == "open=4 declared_without_row=0 prose_only=1\nscope rows are complete\n"
+    assert verb(capsys, "records", "scope-check") == (
+        0, "boards=2 open=4 declared_without_row=0 prose_only=1\nscope rows are complete\n")
 
 
 def test_scope_check_refuses_a_board_without_the_table(board, capsys):
     kb.create_task(board, title="scope", body="## Declared file scope\n- src/a.py\n", assignee="builder")
     board.execute("DROP TABLE task_attrs")
-    assert backfill.main(["--scope-check"]) == 1
-    assert "no table task_attrs" in capsys.readouterr().out
+    rc, said = verb(capsys, "records", "scope-check")
+    assert rc == 1 and "no table task_attrs" in said and "REFUSED" in said
 
 
 def test_marker_has_no_effect(board, monkeypatch):
