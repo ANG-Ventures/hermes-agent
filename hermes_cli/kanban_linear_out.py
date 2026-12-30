@@ -1518,8 +1518,9 @@ def _send_batch(conn: sqlite3.Connection, transport: Any, batch: list, comments:
                     tally[card][2] = tally[card][2] or raised[i]
                     tally[card][3].add(rev.key)
                 continue
+            if after.get(i) is None:   # not read, or a good reply without its issue: neither says anything of the send
+                person.landed_unread(conn, transport, rev, i in getattr(transport, "priority_taken", ()), i in raised or alias_error)
             if i not in after:
-                person.landed_unread(conn, transport, rev, i in raised or alias_error)
                 stop(card, PENDING, "read_failed")
                 continue
             # a reply naming another alias's error may have applied none of this one (live Linear rolls the whole

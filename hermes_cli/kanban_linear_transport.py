@@ -817,7 +817,7 @@ class LinearTransport(Requests, SplitWire, WriteBatch, MaskWire, AttributionUpgr
         return failed, alias_error
 
     def _collect_revisions(self, revs: list) -> tuple[dict, list]:
-        failed, owners, self.turned_away, self.put_back_refused, self._reread = {}, [], set(), set(), None
+        failed, owners, self.turned_away, self.put_back_refused, self.priority_taken, self._reread = {}, [], set(), set(), set(), None
         for i, rev in enumerate(revs):
             start = len(self._collect)
             owned = self.owned.copy() if self.large else None
