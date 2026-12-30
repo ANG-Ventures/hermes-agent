@@ -469,6 +469,10 @@ gateway:
   compares the sender with an id of its own.
 - The key protects against a line written by anybody who cannot read it. A process that runs as the gateway's own account
   can read it.
+- On Discord the gateway first asks the API for the message (one GET per message of his, so the bot needs Read Message
+  History) and signs only if the live message has his author id and the same words and no bot or webhook wrote it. The line
+  then has `read_back`. If the API does not confirm it within 15 seconds, no line is written and the gateway log says why.
+  On Telegram and Matrix the author is the one the platform's event names.
 - Encrypted Matrix messages get no line, and neither does a message the gateway fetched after it had been offline on Discord.
 
 ### Open asks in the owner's inbox

@@ -5,6 +5,11 @@ back. Each platform adapter reads that from the platform's raw event, in the one
 (``OwnerIntakeMixin.read_receipts``), ahead of any handler, merge or queue. Nothing an agent can post reaches that
 place as him: message text, transcripts, injected turns and wakes never pass it.
 
+Where the adapter can ask the platform's API for the message (``read_back``: Discord), the event alone is not enough: the
+receipt is signed only when the live message has the same author and words and no bot or webhook wrote it. Any other
+answer, or none, means no receipt, and the log says why: he is then asked again. Telegram has no call that reads a
+message, and Matrix is not asked: there the author is still the one the raw event names. iMessage gets no receipts.
+
 One JSON line per event is appended to ``ledger.jsonl`` of this account's state folder::
 
     {"body": "<the receipt as JSON text>", "sig": "<base64 SSHSIG of exactly that text>"}
@@ -32,7 +37,7 @@ import logging
 import os
 import struct
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
@@ -43,12 +48,17 @@ KEY = Path("/etc/hermes-owner-receipts/signing.key")
 NAMESPACE = b"hermes-owner-receipt"
 REMEMBER_S = 48 * 3600  # an edit or a deletion is matched to messages this old; no gate takes one older than a day
 TAIL_BYTES = 4_000_000
+READ_BACK_S = 15  # the Discord client waits out a rate limit by itself; a gate does not wait that long
 
 
 def ledger_path() -> Path:
     """In the home the password database gives this account, whatever ``$HOME`` says."""
     import pwd  # health: allow PLC0415 -- not on Windows, where no key and so no ledger exists
     return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local/state/hermes-owner-receipts/ledger.jsonl"  # windows-footgun: ok -- see the import
+
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
 def receipt(chat_id: Any, message_id: Any, *, event: str = "message", sender_id: Any = None, sent_at: Any = None,
@@ -59,7 +69,7 @@ def receipt(chat_id: Any, message_id: Any, *, event: str = "message", sender_id:
     return {"event": event, "chat_id": str(chat_id), "message_id": str(message_id),
             "sender_id": None if sender_id is None else str(sender_id), "sent_at": sent_at, "kind": kind,
             "forwarded": bool(forwarded), "edited": bool(edited or event == "edited"), "dm": dm,
-            "text_sha256": None if text is None else hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()}
+            "text_sha256": None if text is None else _hash(text)}
 
 
 class Desk(NamedTuple):
@@ -67,6 +77,26 @@ class Desk(NamedTuple):
     ids: frozenset[str]  # his user ids on the platform
     knows: Callable[[Any, Any], bool]  # (chat id, message id): that message has a receipt
     receipt: Callable[..., dict] = receipt
+
+
+class Live(NamedTuple):
+    """A message as the platform's API shows it now."""
+    author_id: str
+    automated: bool  # a bot or a webhook wrote it
+    text: str
+
+
+# (chat id, message id) -> the fields of Live; raises when the message cannot be read
+ReadBack = Callable[[str, str], Awaitable[tuple[str, bool, str]]]
+
+
+def _mismatch(row: dict, live: Live) -> str:
+    """Why the live message does not confirm *row*; "" when it does."""
+    if live.author_id != row["sender_id"]:
+        return "the live message has another author"
+    if live.automated:
+        return "a bot or a webhook wrote the live message"
+    return "" if _hash(live.text) == row["text_sha256"] else "the live message has other words"
 
 
 def _string(value: bytes) -> bytes:
@@ -99,6 +129,8 @@ class OwnerReceipts:
     def __init__(self, signer: Signer, ledger: Path, profile: str, owner_ids: dict[str, frozenset[str]]) -> None:
         self.signer, self.ledger, self.profile, self.owner_ids = signer, ledger, profile, owner_ids
         self._seen: dict[tuple[str, str, str, str, str], float] = {}  # what was signed, so a repeated sync signs nothing twice
+        self._pending: set[tuple[str, str, str, str]] = set()  # messages being read back
+        self._reading: set[asyncio.Future] = set()
         self._unwritten: list[bytes] = []  # lines the disk refused so far; only the disk thread touches it
         self._disk = ThreadPoolExecutor(max_workers=1, thread_name_prefix="owner-receipts")  # in order, off the loop
         ledger.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -134,10 +166,52 @@ class OwnerReceipts:
         return True
 
     def knows(self, platform: str, profile: str, chat_id: Any, message_id: Any) -> bool:
-        """A receipt for that message exists: a deletion names no author, so it is matched to it. By profile, as Telegram
-        counts message ids per bot and his chat id is the same with each."""
+        """A receipt for that message exists or is being proven: a deletion names no author, so it is matched to it. By
+        profile, as Telegram counts message ids per bot and his chat id is the same with each."""
         want = (platform, profile, str(chat_id), str(message_id))
-        return any(k[:4] == want for k in self._seen)
+        return want in self._pending or any(k[:4] == want for k in self._seen)
+
+    def take(self, platform: str, profile: str, row: dict, read_back: Optional[ReadBack]) -> None:
+        """Sign *row*; a message whose platform can be asked, only once ``read_back`` has confirmed it."""
+        key = (platform, profile, row["chat_id"], row["message_id"])
+        if row["event"] != "message" or read_back is None:
+            self._pending.discard(key)  # changed or taken back before it was confirmed: it gets no receipt
+            self.add(platform, profile, row)
+        elif not self.knows(*key):
+            self._pending.add(key)
+            task = asyncio.get_running_loop().create_task(self._confirm(key, row, read_back))
+            self._reading.add(task)
+            task.add_done_callback(self._reading.discard)
+        elif key not in self._pending:
+            self._disk.submit(self._append)  # signed before: only write what the disk refused then
+
+    async def _confirm(self, key: tuple[str, str, str, str], row: dict, read_back: ReadBack) -> None:
+        platform, profile, chat_id, message_id = key
+        try:
+            # Never cancelled: discord.py 2.7.1 blocks its client for good when a request that waits out a global rate
+            # limit is. After the timeout it ends by itself, and what it answers then is dropped.
+            asked = asyncio.ensure_future(read_back(chat_id, message_id))
+            self._reading.add(asked)
+            asked.add_done_callback(self._read)
+            if not (await asyncio.wait({asked}, timeout=READ_BACK_S))[0]:
+                raise TimeoutError
+            live = Live(*asked.result())
+            why = _mismatch(row, live) or ("" if key in self._pending else "it was edited or deleted meanwhile")
+            if not why:
+                self.add(platform, profile, {**row, "read_back": {
+                    "at": time.time(), "author_id": live.author_id, "automated": live.automated,
+                    "text_sha256": _hash(live.text)}})
+        except Exception as exc:  # health: allow BLE001 -- any failure means no receipt; no traceback, it can quote the text
+            why = f"it could not be read back ({type(exc).__name__} {getattr(exc, 'status', '')}".rstrip() + ")"
+        finally:
+            self._pending.discard(key)
+        if why:
+            logger.warning("owner receipts: none for %s message %s in %s: %s", platform, message_id, chat_id, why)
+
+    def _read(self, asked: asyncio.Future) -> None:
+        self._reading.discard(asked)
+        if not asked.cancelled():
+            asked.exception()  # taken here, or asyncio logs a late one with its traceback
 
     def add(self, platform: str, profile: str, row: dict) -> None:
         now = time.time()
@@ -185,7 +259,7 @@ _active: Optional[OwnerReceipts] = None
 _failed: set[str] = set()
 
 
-def read(adapter: Any, reader: Callable[..., Iterable[dict]], raw: Any) -> None:
+def read(adapter: Any, reader: Callable[..., Iterable[dict]], raw: Any, read_back: Optional[ReadBack] = None) -> None:
     """Sign what ``reader(raw, desk)`` finds in one raw event of ``adapter``. Never raises: a failure costs a
     receipt, never the message."""
     book, platform = _active, adapter.platform.value
@@ -194,7 +268,7 @@ def read(adapter: Any, reader: Callable[..., Iterable[dict]], raw: Any) -> None:
     try:
         profile = getattr(adapter, "_hermes_profile_name", None) or book.profile
         for row in reader(raw, Desk(ids, functools.partial(book.knows, platform, profile))):
-            book.add(platform, profile, row)
+            book.take(platform, profile, row, read_back)
     except Exception as exc:  # health: allow BLE001 -- must never reach the intake path; no traceback, it can quote the text
         if platform not in _failed:
             _failed.add(platform)
